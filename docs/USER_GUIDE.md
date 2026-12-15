@@ -198,37 +198,39 @@ nothing else to install.
 
 | Shortcut | Action |
 |---|---|
-| Ctrl+L | Focus address bar (selects all) |
-| Ctrl+F | Focus search (current folder) |
-| Ctrl+Shift+F | Search everywhere (global index) |
-| Ctrl+S (in Search everywhere) | Save search as collection |
-| Ctrl+T / Ctrl+W | New tab / close tab |
-| Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
-| Ctrl+Shift+P | Command palette |
-| Ctrl+A | Select all |
-| Ctrl+C / Ctrl+X / Ctrl+V | Copy / cut / paste |
-| Ctrl+Shift+C | Copy path |
-| Ctrl+Shift+N | New folder |
-| Ctrl+H | Show/hide hidden files |
-| F2 | Rename |
-| F5 | Refresh |
-| F6 or Tab (dual pane) | Switch pane |
-| Space | Quick Look |
-| Enter | Open selection |
-| Backspace | Up one folder |
-| Delete | Move to Trash |
-| ↑ / ↓ (Shift extends) | Move selection |
-| Ctrl+1 / 2 / 3 / 4 | List / Grid / Columns / Gallery view |
-| Ctrl+` | Toggle terminal pane |
-| Ctrl+, | Settings |
-| Ctrl+Shift+D | Toggle drag shelf |
-| Ctrl+Alt+V | Paste clipboard as file |
-| Alt+Enter | Properties dialog |
-| ← / → | Move selection (grid/gallery); back / drill in (columns) |
-| Esc | Clear search / close dialog / quit |
-| Ctrl+Z / Ctrl+Y | Undo / redo file operation (text fields: text undo) |
+| `Ctrl+L` | Focus address bar (selects all) |
+| `Ctrl+F` | Focus search (current folder) |
+| `Ctrl+Shift+F` | Search everywhere (global index) |
+| `Ctrl+S` (in Search everywhere) | Save search as collection |
+| `Ctrl+T` / `Ctrl+W` | New tab / close tab |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
+| `Ctrl+Shift+P` | Command palette |
+| `Ctrl+A` | Select all |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / cut / paste |
+| `Ctrl+Shift+C` | Copy path |
+| `Ctrl+Shift+N` | New folder |
+| `Ctrl+H` | Show/hide hidden files |
+| `F2` | Rename |
+| `F5` | Refresh |
+| `F6` | Switch pane (dual pane) |
+| `Tab` / `Shift+Tab` | Cycle keyboard focus |
+| `Space` | Quick Look |
+| `Enter` | Open selection |
+| `Backspace` | Up one folder |
+| `Delete` | Move to Trash |
+| `↑` / `↓` (`Shift` extends) | Move selection |
+| `Ctrl+1` / `2` / `3` / `4` | List / Grid / Columns / Gallery view |
+| `Ctrl+Shift+V` | Toggle preview pane |
+| `Ctrl+`` | Toggle terminal pane |
+| `Ctrl+,` | Settings |
+| `Ctrl+Shift+D` | Toggle drag shelf |
+| `Ctrl+Alt+V` | Paste clipboard as file |
+| `Alt+Enter` | Properties dialog |
+| `←` / `→` | Move selection (grid/gallery); back / drill in (columns) |
+| `Esc` | Clear focus / clear search / close dialog / quit |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / redo file operation (text fields: text undo) |
 
-In text fields: Home/End, Shift+arrows to select, Ctrl+A select all.
+In text fields: `Home`/`End`, `Shift`+arrows to select, `Ctrl+A` select all.
 
 ## Settings
 
