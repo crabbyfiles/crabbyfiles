@@ -7,6 +7,17 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Files: natural-sort ordering corpus (#918)
+- Tests for `crabby_core::path_input::natural_cmp` over a fixed corpus:
+  number widths, leading zeros, numbers at start/end, multiple digit
+  runs, case, non-ASCII names, extension-only differences, and digit
+  runs longer than `u64`. Asserts the expected order, that shuffled
+  copies sort identically (seeded PRNG), and that the comparator is
+  antisymmetric and transitive with no ties between distinct names.
+- Tie-breaking is now documented on `natural_cmp`. No behaviour change.
+- Limit: non-ASCII names sort by code point after lowercasing, not by
+  locale collation.
+
 ### Mail: IMAP NOTIFY push notifications (2026-12-22)
 - **RFC 5465 NOTIFY protocol surface** (AI-assisted,
   Roshan-directed; chief lane 3), previously zero code —

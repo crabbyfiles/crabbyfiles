@@ -1318,6 +1318,13 @@ pub fn resolve_path_input(
 /// Natural sort comparison: digit runs compare numerically
 /// (`file2` < `file10`), everything else case-insensitively
 /// with a case-sensitive tiebreak for determinism.
+///
+/// Tie-breaking is explicit: a digit run compares by value (leading
+/// zeros ignored, so arbitrarily long runs are never truncated), then
+/// by fewer leading zeros first (`a1` < `a01` < `a001`); a character
+/// compares by lowercase, then by code point (`APPLE` < `apple`).
+/// Two different strings never compare `Equal`, so the order is total
+/// and sorting any permutation yields the same result.
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     let a_chars: Vec<char> = a.chars().collect();
     let b_chars: Vec<char> = b.chars().collect();
@@ -2370,6 +2377,114 @@ mod tests {
         let mut names = vec!["file10", "file2", "File1", "file02", "a"];
         names.sort_by(|a, b| natural_cmp(a, b));
         assert_eq!(names, vec!["a", "File1", "file2", "file02", "file10"]);
+    }
+
+    /// Expected ascending natural order of the corpus. Groups are
+    /// separated by leading character so the order is easy to audit.
+    fn natural_corpus_expected() -> Vec<String> {
+        let mut v: Vec<String> = [
+            // digits sort before letters; numeric, not textual
+            "1abc",
+            "2abc",
+            "10abc",
+            // number widths and leading zeros: value, then fewer zeros first
+            "a1",
+            "a01",
+            "a001",
+            "a2",
+            "a10",
+            // case: at the first differing char, uppercase sorts first
+            "FRUIT",
+            "Fruit",
+            "fruit",
+            "fruit2",
+            "fruit10",
+            // names differing only by extension
+            "report",
+            "report.PDF",
+            "report.pdf",
+            "report.txt",
+            // several digit runs in one name
+            "v1.2.9",
+            "v1.2.10",
+            "v1.10.1",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        // digit runs longer than u64::MAX (20 digits) compare by value
+        v.push(format!("x{}", "9".repeat(25)));
+        v.push(format!("x1{}", "0".repeat(25)));
+        v.push(format!("y{}", "1".repeat(40)));
+        v.push(format!("y0{}", "1".repeat(40)));
+        // non-ASCII: ordered by code point after lowercasing (no locale collation)
+        v.push("zebra".to_string());
+        v.extend(
+            ["Éclair", "éclair", "éclairs"]
+                .iter()
+                .map(|s| s.to_string()),
+        );
+        v
+    }
+
+    /// Deterministic xorshift64 so shuffles are reproducible.
+    fn xorshift64(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    #[test]
+    fn natural_corpus_has_expected_order() {
+        let expected = natural_corpus_expected();
+        let mut got = expected.clone();
+        got.reverse();
+        got.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(got, expected, "left: {got:?}");
+    }
+
+    #[test]
+    fn natural_corpus_shuffles_sort_identically() {
+        let expected = natural_corpus_expected();
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..32 {
+            let mut got = expected.clone();
+            for i in (1..got.len()).rev() {
+                let j = (xorshift64(&mut seed) % (i as u64 + 1)) as usize;
+                got.swap(i, j);
+            }
+            got.sort_by(|a, b| natural_cmp(a, b));
+            assert_eq!(got, expected, "left: {got:?}");
+        }
+    }
+
+    #[test]
+    fn natural_corpus_is_antisymmetric_and_transitive() {
+        let names = natural_corpus_expected();
+        for a in &names {
+            assert_eq!(natural_cmp(a, a), Ordering::Equal);
+            for b in &names {
+                // Distinct names never compare Equal: ties are broken
+                // by code point and leading-zero count, so the order is total.
+                let ab = natural_cmp(a, b);
+                assert_eq!(ab, natural_cmp(b, a).reverse(), "left: {a:?} vs {b:?}");
+                if a != b {
+                    assert_ne!(ab, Ordering::Equal, "left: {a:?} vs {b:?}");
+                }
+                for c in &names {
+                    if ab == Ordering::Less && natural_cmp(b, c) == Ordering::Less {
+                        assert_eq!(
+                            natural_cmp(a, c),
+                            Ordering::Less,
+                            "left: {a:?} < {b:?} < {c:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
