@@ -9690,3 +9690,105 @@ mod proof27_tests {
         assert_eq!(rules.state.pref("opacity_floor"), "90");
     }
 }
+
+#[cfg(test)]
+mod proof28_tests {
+    use super::*;
+
+    fn set(key: &str, value: &str) -> PanelAction {
+        PanelAction::Set {
+            key: key.into(),
+            value: value.into(),
+        }
+    }
+
+    #[test]
+    fn proof28_agent_tighten_only_covers_remaining_loosening_keys() {
+        // Sibling keys the tighten-only lists omitted.
+        let mut menu = PanelSurface::in_memory(PanelKind::DesktopMenu);
+        assert!(menu
+            .apply(set("show_recycle_bin", "false"), true)
+            .is_applied());
+        assert!(
+            !menu
+                .apply(set("show_recycle_bin", "true"), false)
+                .is_applied(),
+            "agent re-showed recycle bin"
+        );
+        let mut flyout = PanelSurface::in_memory(PanelKind::Flyout);
+        assert!(
+            !flyout
+                .apply(set("saver_threshold_pct", "10"), false)
+                .is_applied(),
+            "agent lowered saver threshold (saver engages later)"
+        );
+        let mut snip = PanelSurface::in_memory(PanelKind::Snip);
+        assert!(
+            !snip.apply(set("recording_fps", "60"), false).is_applied(),
+            "agent raised recording fps"
+        );
+        assert!(
+            !snip.apply(set("delay_secs", "30"), false).is_applied(),
+            "agent raised snip delay"
+        );
+        let mut widgets = PanelSurface::in_memory(PanelKind::Widgets);
+        assert!(widgets
+            .apply(set("refresh_policy", "manual"), true)
+            .is_applied());
+        assert!(
+            !widgets
+                .apply(set("refresh_policy", "hourly"), false)
+                .is_applied(),
+            "agent re-enabled widget refresh"
+        );
+        let mut taskview = PanelSurface::in_memory(PanelKind::TaskView);
+        assert!(
+            !taskview
+                .apply(set("active_desktop", "d2"), false)
+                .is_applied(),
+            "agent switched active desktop"
+        );
+        let mut emoji = PanelSurface::in_memory(PanelKind::Emoji);
+        assert!(
+            !emoji.apply(set("insert_mode", "type"), false).is_applied(),
+            "agent switched insert mode to typing"
+        );
+        let mut oobe = PanelSurface::in_memory(PanelKind::Oobe);
+        assert!(
+            !oobe
+                .apply(set("never_block_existing", "false"), false)
+                .is_applied(),
+            "agent weakened never_block_existing"
+        );
+        // Quiet hours: shrinking the window loosens.
+        let mut notif = PanelSurface::in_memory(PanelKind::NotifGroups);
+        assert!(
+            !notif
+                .apply(set("quiet_start_hour", "23"), false)
+                .is_applied(),
+            "agent shrank quiet hours from the start"
+        );
+        assert!(
+            !notif.apply(set("quiet_end_hour", "6"), false).is_applied(),
+            "agent shrank quiet hours from the end"
+        );
+    }
+
+    #[test]
+    fn proof28_parse_checked_refuses_header_only_kiosk() {
+        // Clear refuses to empty these panels because at least
+        // one item must remain; a header-only state file must
+        // not load as a ready panel with zero items.
+        for (kind, text) in [
+            (PanelKind::Kiosk, "panel=kiosk\n"),
+            (PanelKind::Oobe, "panel=oobe\n"),
+            (PanelKind::InputMethod, "panel=inputmethod\n"),
+            (PanelKind::Greeter, "panel=greeter\n"),
+        ] {
+            assert!(
+                PanelState::parse_checked(kind, text).is_err(),
+                "header-only {kind:?} state parsed ready"
+            );
+        }
+    }
+}

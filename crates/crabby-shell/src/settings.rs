@@ -7770,3 +7770,140 @@ mod proof27_tests {
         assert!(ok.contains("text/html=chromium.desktop"), "{ok}");
     }
 }
+
+#[cfg(test)]
+mod proof28_tests {
+    use super::*;
+
+    fn agent(require_confirmation: bool) -> AgentApi {
+        let mut api = AgentApi::new(
+            Settings {
+                agent_access: true,
+                ..Default::default()
+            },
+            Snapshot::default(),
+            AgentPermissions {
+                can_read: true,
+                can_write: true,
+                require_confirmation,
+            },
+        );
+        api.apply_system_writes = false;
+        api
+    }
+
+    #[test]
+    fn proof28_agent_reset_requires_confirmation_for_sensitive_and_consequential() {
+        // Sensitive rows need host confirmation on every reset,
+        // even when the host disabled confirmation generally:
+        // a category/all reset must not launder that away.
+        let mut api = agent(false);
+        api.settings.auto_login = true;
+        assert!(
+            api.reset(Some("category:Users"), false).is_err(),
+            "unconfirmed category reset touched sensitive rows"
+        );
+        assert!(
+            api.settings.auto_login,
+            "auto_login reset without confirmation"
+        );
+        assert!(
+            api.reset(None, false).is_err(),
+            "unconfirmed reset-all accepted"
+        );
+        assert!(api.settings.auto_login);
+        // Consequential ids need confirmation when the host
+        // requires it, exactly as set does.
+        let mut api = agent(true);
+        api.settings.power_plan = "performance".into();
+        assert!(
+            api.reset(Some("power.plan"), false).is_err(),
+            "consequential reset without confirmation accepted"
+        );
+        assert_eq!(api.settings.power_plan, "performance");
+        assert!(api.reset(Some("power.plan"), true).is_ok());
+    }
+
+    #[test]
+    fn proof28_apply_choice_out_of_range_is_not_false_success() {
+        let mut s = Settings::default();
+        s.power_plan = "evil".into();
+        let (effect, status) = apply(&mut s, "power.plan", Action::Choice(999));
+        assert_eq!(
+            effect,
+            Effect::None,
+            "out-of-range choice emitted backend effect"
+        );
+        assert!(
+            !status.contains("Evil"),
+            "out-of-range choice reported forged value as chosen: {status}"
+        );
+        assert_eq!(s.power_plan, "evil", "value must stay untouched on refusal");
+        let mut s = Settings::default();
+        s.language = "de".into();
+        let (effect, status) = apply(&mut s, "time.language", Action::Choice(999));
+        assert_eq!(effect, Effect::None);
+        assert!(
+            !status.contains("English"),
+            "false language label: {status}"
+        );
+        assert_eq!(s.language, "de");
+    }
+
+    #[test]
+    fn proof28_plan_set_refuses_garbage_values() {
+        // The plan is the confirmation surface: it must not
+        // bless values set() would refuse.
+        let api = agent(true);
+        for (id, value) in [
+            ("network.wifi", "banana"),
+            ("power.plan", "ludicrous"),
+            ("display.brightness", "banana"),
+        ] {
+            assert!(
+                api.plan_set(id, value).is_err(),
+                "plan_set blessed garbage {id}={value}"
+            );
+        }
+        assert!(api.plan_set("network.wifi", "on").is_ok());
+    }
+
+    #[test]
+    fn proof28_autostart_flip_refuses_invalid_entry() {
+        // A [Desktop Entry] group that parse_autostart refuses
+        // (no Name/Type/Exec, garbage Hidden) must not flip
+        // "successfully" into a still-unparseable entry.
+        for text in [
+            "[Desktop Entry]\nExec=browser\n",
+            "[Desktop Entry]\nName=Browser\nExec=browser\nType=Application\nHidden=banana\n",
+            "[Desktop Entry]\nName=Browser\nExec=browser\nType=Application\nHidden=true\nHidden=false\n",
+        ] {
+            assert_eq!(
+                autostart_set_enabled(text, false),
+                text,
+                "invalid entry flipped: {text:?}"
+            );
+            assert_eq!(autostart_set_enabled(text, true), text);
+        }
+        let entry = "[Desktop Entry]\nName=Browser\nExec=browser\nType=Application\n";
+        let disabled = autostart_set_enabled(entry, false);
+        assert_eq!(
+            parse_autostart(&disabled, "browser.desktop").map(|e| e.enabled),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn proof28_confirmation_for_covers_auto_login_and_nearby() {
+        let s = Settings::default();
+        let snap = Snapshot::default();
+        assert!(
+            confirmation_for("accounts.auto_login", Action::Toggle, &s, &snap).is_some(),
+            "enabling auto-login needs no GUI confirmation"
+        );
+        assert!(
+            confirmation_for("privacy.nearby_discoverable", Action::Toggle, &s, &snap).is_some(),
+            "enabling nearby discoverable needs no GUI confirmation"
+        );
+    }
+}

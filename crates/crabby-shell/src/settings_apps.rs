@@ -3536,3 +3536,138 @@ mod proof27_tests {
         assert_eq!(plan.reclaim_bytes, u64::MAX, "reclaim bytes wrapped");
     }
 }
+
+#[cfg(test)]
+mod proof28_tests {
+    use super::*;
+
+    fn entry(id: &str) -> StartupEntry {
+        StartupEntry {
+            id: id.into(),
+            name: id.into(),
+            command: format!("{id} --background"),
+            enabled: true,
+            delay_secs: 0,
+            impact: StartupImpact::Low,
+            source: StartupSource::XdgAutostart,
+        }
+    }
+
+    #[test]
+    fn proof28_apply_uninstall_forged_plan_cannot_remove_other_startup_or_renamed_app() {
+        let mut apps = InstalledApps::new();
+        apps.add(InstalledApp::new(
+            "org.example.browser",
+            "Example Browser",
+            "browser",
+        ))
+        .unwrap();
+        apps.add(InstalledApp::new(
+            "org.example.mail",
+            "Example Mail",
+            "mail",
+        ))
+        .unwrap();
+        let mut defaults = DefaultApps::new();
+        let mut startup = StartupApps::new();
+        startup.add(entry("org.example.browser")).unwrap();
+        startup.add(entry("org.example.mail")).unwrap();
+        let mut perms = AppPermissions::new();
+        // Hand-built confirmed plan for the browser that also
+        // names the mail app's startup entry.
+        let mut forged = UninstallPlan {
+            app_id: "org.example.browser".into(),
+            app_name: "Example Browser".into(),
+            remove_data: true,
+            reclaim_bytes: 0,
+            kept_data_bytes: 0,
+            affected_defaults: Vec::new(),
+            startup_entry_ids: vec!["org.example.mail".into()],
+            explicit_permissions: 0,
+            requires_admin: false,
+            warnings: Vec::new(),
+            state: PlanState::Confirmed,
+        };
+        let outcome = apply_uninstall(
+            &mut apps,
+            &mut defaults,
+            &mut startup,
+            &mut perms,
+            &mut forged,
+        );
+        assert!(
+            outcome.is_err() || startup.entries().iter().any(|e| e.id == "org.example.mail"),
+            "forged plan removed another app's startup entry: {outcome:?}"
+        );
+
+        // Plan confirmed for one name must not uninstall a
+        // different app that later took the same id.
+        let mut apps = InstalledApps::new();
+        apps.add(InstalledApp::new(
+            "org.example.browser",
+            "Example Browser",
+            "browser",
+        ))
+        .unwrap();
+        let mut plan = UninstallPlan::build(
+            &apps,
+            &DefaultApps::new(),
+            &StartupApps::new(),
+            &AppPermissions::new(),
+            "org.example.browser",
+            true,
+        )
+        .unwrap();
+        plan.confirm("Example Browser").unwrap();
+        apps.remove("org.example.browser").unwrap();
+        apps.add(InstalledApp::new(
+            "org.example.browser",
+            "Totally Different",
+            "other",
+        ))
+        .unwrap();
+        let outcome = apply_uninstall(
+            &mut apps,
+            &mut DefaultApps::new(),
+            &mut StartupApps::new(),
+            &mut AppPermissions::new(),
+            &mut plan,
+        );
+        assert!(outcome.is_err(), "renamed app uninstalled: {outcome:?}");
+        assert!(apps.get("org.example.browser").is_some());
+    }
+
+    #[test]
+    fn proof28_optional_feature_uninstall_checks_transitive_dependents() {
+        let feature = |id: &str, deps: &[&str], installed: bool| OptionalFeature {
+            id: id.into(),
+            name: id.into(),
+            description: String::new(),
+            category: String::new(),
+            installed,
+            size_bytes: 0,
+            requires_restart: false,
+            dependencies: deps.iter().map(|d| d.to_string()).collect(),
+        };
+        let mut features = OptionalFeatures::new();
+        features.add(feature("feat-a", &["feat-b"], true)).unwrap();
+        features.add(feature("feat-b", &["feat-c"], false)).unwrap();
+        features.add(feature("feat-c", &[], true)).unwrap();
+        let out = features.set_installed("feat-c", false);
+        assert!(
+            out.is_err(),
+            "transitively-needed feature uninstalled: {out:?}"
+        );
+        assert!(features.get("feat-c").unwrap().installed);
+    }
+
+    #[test]
+    fn proof28_compare_versions_huge_numeric_component() {
+        assert!(compare_versions("99999999999999999999999.0", "1.0") > 0);
+        assert!(compare_versions("1.0", "99999999999999999999999.0") < 0);
+        let mut app = InstalledApp::new("org.example.app", "App", "app");
+        app.version = "1.0".into();
+        app.update_version = Some("99999999999999999999999.0".into());
+        assert!(app.update_available(), "huge update version not seen");
+    }
+}

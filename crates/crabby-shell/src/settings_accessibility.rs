@@ -2524,3 +2524,38 @@ mod proof27_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof28_tests {
+    use super::*;
+
+    #[test]
+    fn proof28_decision_denies_when_audit_cannot_retain_entries() {
+        // Proof27: an Allow the audit log would not record
+        // downgrades. An audit config that retains nothing
+        // (zero entries / zero retention) is the same silent
+        // Allow through a sibling field.
+        let mut agent = AgentAccessSettings {
+            enabled: true,
+            default_permission: Permission::Allow,
+            ..Default::default()
+        };
+        assert_eq!(
+            agent.decision(AgentAction::ToggleMagnifier, 100),
+            Permission::Allow
+        );
+        agent.audit.max_entries = 0;
+        assert_ne!(
+            agent.decision(AgentAction::ToggleMagnifier, 100),
+            Permission::Allow,
+            "allowed with max_entries=0 audit"
+        );
+        agent.audit.max_entries = 10_000;
+        agent.audit.retention_days = 0;
+        assert_ne!(
+            agent.decision(AgentAction::ToggleMagnifier, 100),
+            Permission::Allow,
+            "allowed with retention_days=0 audit"
+        );
+    }
+}

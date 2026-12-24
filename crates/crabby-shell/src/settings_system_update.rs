@@ -3907,3 +3907,231 @@ mod proof27_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof28_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, MockRunner};
+
+    #[test]
+    fn proof28_auxiliary_present_but_failing_is_partial_not_up_to_date() {
+        // System manager answered clean, but flatpak is present
+        // and failed: that is not "everything is up to date".
+        let mut u = UpdateConfig::default();
+        let runner = MockRunner::new()
+            .on(&["apt", "list", "--upgradable"], CommandOutput::ok(""))
+            .on(
+                &["flatpak", "remote-ls", "--updates", "--columns=application"],
+                CommandOutput::fail("flatpak remote unreachable"),
+            );
+        let outcome = u.check_for_updates_with(5000, &runner, "ID=ubuntu\n");
+        assert!(
+            !matches!(outcome, CheckOutcome::Checked { .. }),
+            "failing auxiliary reported as full Checked: {outcome:?}"
+        );
+        assert!(
+            !outcome.summary().contains("everything is up to date"),
+            "{}",
+            outcome.summary()
+        );
+        assert_eq!(u.last_successful_check, None);
+        // Absent auxiliary (runner Err) still Checked (proof27).
+        let mut u = UpdateConfig::default();
+        let runner = MockRunner::new().on(&["apt", "list", "--upgradable"], CommandOutput::ok(""));
+        let outcome = u.check_for_updates_with(6000, &runner, "ID=ubuntu\n");
+        assert!(
+            matches!(outcome, CheckOutcome::Checked { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(u.last_successful_check, Some(6000));
+    }
+
+    #[test]
+    fn proof28_failed_system_manager_is_not_answered_clean() {
+        // dnf metadata chatter plus a sync error is not a clean check.
+        let mut u = UpdateConfig::default();
+        let runner = MockRunner::new().on(
+            &["dnf", "check-update"],
+            CommandOutput {
+                success: false,
+                stdout: "Last metadata expiration check: 0:01:00 ago.\nError: Failed to synchronize cache\n".into(),
+                stderr: "Error: Failed to synchronize cache".into(),
+            },
+        );
+        let outcome = u.check_for_updates_with(5000, &runner, "ID=fedora\n");
+        assert!(
+            !matches!(outcome, CheckOutcome::Checked { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(u.last_successful_check, None);
+        // pacman failure: empty stdout, error on stderr.
+        let mut u = UpdateConfig::default();
+        let runner = MockRunner::new().on(
+            &["pacman", "-Qu"],
+            CommandOutput::fail("error: failed to synchronize all databases"),
+        );
+        let outcome = u.check_for_updates_with(6000, &runner, "ID=arch\n");
+        assert!(
+            !matches!(outcome, CheckOutcome::Checked { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(u.last_successful_check, None);
+        // pacman no-updates shape (exit 1, both streams empty) is clean.
+        let mut u = UpdateConfig::default();
+        let runner = MockRunner::new().on(
+            &["pacman", "-Qu"],
+            CommandOutput {
+                success: false,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+        );
+        let outcome = u.check_for_updates_with(7000, &runner, "ID=arch\n");
+        assert!(
+            matches!(
+                outcome,
+                CheckOutcome::Checked {
+                    total_updates: 0,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        // apt failure with one parseable line is not a partial success:
+        // only dnf has the exit-100-with-updates shape.
+        let mut u = UpdateConfig::default();
+        let runner = MockRunner::new().on(
+            &["apt", "list", "--upgradable"],
+            CommandOutput {
+                success: false,
+                stdout: "curl/jammy 7.81 amd64 [upgradable from: 7.80]\n".into(),
+                stderr: "E: dpkg was interrupted".into(),
+            },
+        );
+        let outcome = u.check_for_updates_with(8000, &runner, "ID=ubuntu\n");
+        assert!(
+            !matches!(outcome, CheckOutcome::Checked { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(u.last_successful_check, None);
+    }
+
+    #[test]
+    fn proof28_snap_table_not_suppressed_by_up_to_date_phrase() {
+        let out = parse_snap_updates(
+            "Name  Version  Rev  Size  Publisher  Notes\ncore22  1  2  3  canonical  base\nwarning: cache is not up to date\n",
+        );
+        assert_eq!(out, vec!["core22"]);
+        assert_eq!(
+            parse_snap_updates("All snaps up to date.\n"),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn proof28_decide_denies_when_audit_or_redaction_off() {
+        let mut s = AgentSettings::default();
+        s.agent.enabled = true;
+        s.agent
+            .set_permission(ActionCategory::RunCommands, Permission::Allow)
+            .unwrap();
+        assert_eq!(
+            decide(&s, ActionCategory::RunCommands, false),
+            Decision::Allow
+        );
+        s.audit.enabled = false;
+        assert_ne!(
+            decide(&s, ActionCategory::RunCommands, false),
+            Decision::Allow,
+            "agent allowed with audit off"
+        );
+        s.audit.enabled = true;
+        s.audit.redact_secrets = false;
+        assert_ne!(
+            decide(&s, ActionCategory::RunCommands, false),
+            Decision::Allow,
+            "agent allowed with redaction off"
+        );
+        // Forged audit that cannot retain entries is audit-off in effect.
+        s.audit.redact_secrets = true;
+        s.audit.max_entries = 0;
+        assert_ne!(
+            decide(&s, ActionCategory::RunCommands, false),
+            Decision::Allow
+        );
+        s.audit.max_entries = 10_000;
+        s.audit.retention_days = 0;
+        assert_ne!(
+            decide(&s, ActionCategory::RunCommands, false),
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn proof28_spaced_secret_assignment_is_sensitive_and_redacted() {
+        // Built from parts: no credential-shaped literal in source.
+        let key = ["pass", "word"].concat();
+        let value = ["hunt", "er2"].concat();
+        for text in [
+            format!("{key} = {value}"),
+            format!("{key} : {value}"),
+            format!("api_key = {value}"),
+            format!("token = {value}"),
+        ] {
+            assert!(looks_sensitive(&text), "not sensitive: {text:?}");
+            assert!(
+                matches!(
+                    ClipboardConfig::default().should_store(&text),
+                    StoreDecision::Reject(_)
+                ),
+                "stored: {text:?}"
+            );
+            let redacted = redact_secrets(&text);
+            assert!(
+                !redacted.contains(&value),
+                "leaked: {text:?} -> {redacted:?}"
+            );
+        }
+        // Prose mentioning the word is not an assignment.
+        let prose = format!("the {key} field is on the left");
+        assert!(!looks_sensitive(&prose));
+    }
+
+    #[test]
+    fn proof28_duplicate_config_keys_do_not_flip_agent_access() {
+        let text = "agent.enabled=false\nagent.enabled=true\n\
+                    agent.perm.run_commands=deny\nagent.perm.run_commands=allow\n";
+        let (s, warnings) = SystemUpdateSettings::from_config_text(text);
+        assert!(!warnings.is_empty(), "duplicate keys produced no warning");
+        assert!(!s.agent.agent.enabled, "duplicate flipped agent.enabled on");
+        assert_eq!(
+            s.agent.agent.permission(ActionCategory::RunCommands),
+            Permission::Deny,
+            "duplicate flipped run_commands to allow"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof28_reset_refuses_symlinked_config_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-reset-link-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let victim = base.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("settings.toml"), "theme=\"dark\"\n").unwrap();
+        std::os::unix::fs::symlink(&victim, base.join("crabby")).unwrap();
+        let out = reset_crabby_settings(&base.join("crabby"), 4242);
+        assert!(out.is_err(), "reset followed symlinked config dir: {out:?}");
+        assert!(
+            victim.join("settings.toml").exists(),
+            "victim settings deleted"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

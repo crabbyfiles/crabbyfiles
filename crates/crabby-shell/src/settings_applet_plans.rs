@@ -1964,3 +1964,59 @@ mod proof27_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof28_tests {
+    use super::*;
+
+    fn drive(mount: &str) -> OptimizeDriveInput {
+        OptimizeDriveInput {
+            mount: mount.into(),
+            filesystem: "ext4".into(),
+            media: MemberMedia::Ssd,
+            size_bytes: 100,
+            free_bytes: 50,
+        }
+    }
+
+    #[test]
+    fn proof28_optimize_refuses_relative_or_parent_mounts_and_canonical_duplicates() {
+        for mount in ["--recursive", "relative/path", "../etc", "/mnt/../etc"] {
+            let out = plan_optimize(&[drive(mount)]);
+            assert!(out.is_err(), "mount {mount:?} planned actionable: {out:?}");
+        }
+        // Canonically identical mounts are duplicates.
+        for pair in [("/", "//"), ("/mnt/a", "/mnt/a/")] {
+            let out = plan_optimize(&[drive(pair.0), drive(pair.1)]);
+            assert!(out.is_err(), "duplicate mounts {pair:?} planned: {out:?}");
+        }
+        assert!(plan_optimize(&[drive("/mnt/a")]).is_ok());
+    }
+
+    #[test]
+    fn proof28_pool_and_profile_ids_refuse_whitespace_and_option_like() {
+        let member = |id: &str| PoolMember {
+            id: id.into(),
+            size_bytes: 1 << 30,
+            media: MemberMedia::Ssd,
+            is_system: false,
+            is_boot: false,
+            has_data: false,
+        };
+        for id in ["   ", "--force", "disk a", " disk-a "] {
+            let out = plan_storage_pool(&PoolPlanRequest {
+                members: vec![member(id)],
+                resiliency: PoolResiliency::Simple,
+                acknowledge_data_erasure: false,
+            });
+            assert!(out.is_err(), "pool member id {id:?} accepted: {out:?}");
+        }
+        // Whitespace-padded twin is a duplicate, not a second disk.
+        let out = plan_storage_pool(&PoolPlanRequest {
+            members: vec![member("disk-a"), member(" disk-a ")],
+            resiliency: PoolResiliency::Simple,
+            acknowledge_data_erasure: false,
+        });
+        assert!(out.is_err(), "padded duplicate member accepted: {out:?}");
+    }
+}

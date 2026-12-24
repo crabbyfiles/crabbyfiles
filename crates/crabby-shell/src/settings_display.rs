@@ -4036,3 +4036,106 @@ mod proof27_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof28_tests {
+    use super::*;
+
+    #[test]
+    fn proof28_config_unknown_monitor_field_creates_no_phantom() {
+        // Unknown top-level keys are ignored without side
+        // effects; an unknown monitor field must not manufacture
+        // an enabled monitor, and an empty monitor id must not
+        // sanitise into a real one.
+        let parsed = DisplaySettings::from_config_str("monitor.FOO.bogus=1\n").unwrap();
+        assert!(
+            parsed.monitors.is_empty(),
+            "phantom monitor: {:?}",
+            parsed.monitors
+        );
+        let parsed = DisplaySettings::from_config_str("monitor.HDMI-A-1.enabeld=false\n").unwrap();
+        assert!(
+            parsed.monitors.is_empty(),
+            "typo created monitor: {:?}",
+            parsed.monitors
+        );
+        assert!(
+            DisplaySettings::from_config_str("monitor..enabled=true\n").is_err(),
+            "empty monitor id accepted"
+        );
+        // Empty/control ICC profile is not a profile.
+        assert!(
+            DisplaySettings::from_config_str("monitor.eDP-1.icc_profile=\n").is_err(),
+            "empty icc_profile accepted"
+        );
+        // Custom night-light schedule without both bounds must
+        // not silently invent 21:00-07:00.
+        assert!(
+            DisplaySettings::from_config_str("night_light.schedule=custom\n").is_err(),
+            "custom schedule without bounds accepted"
+        );
+        assert!(
+            DisplaySettings::from_config_str(
+                "night_light.schedule=custom\nnight_light.start_minute=1200\n"
+            )
+            .is_err(),
+            "custom schedule with one bound accepted"
+        );
+    }
+
+    #[test]
+    fn proof28_validate_rejects_disconnected_or_unknown_enabled_monitor() {
+        let mut m = MonitorSettings::new(
+            MonitorId::new("HDMI-A-1"),
+            DisplayMode::new(Resolution::new(1920, 1080), RefreshRate::from_hz(60)),
+        );
+        m.primary = true;
+        let settings = DisplaySettings {
+            monitors: vec![m],
+            ..Default::default()
+        };
+        // No enumeration supplied: unknown, not a failure.
+        assert!(settings.validate(&[]).is_ok());
+        let disconnected = MonitorInfo {
+            id: MonitorId::new("HDMI-A-1"),
+            connector: ConnectorKind::Hdmi,
+            connected: false,
+            display_name: None,
+            manufacturer: None,
+            modes: vec![DisplayMode::new(
+                Resolution::new(1920, 1080),
+                RefreshRate::from_hz(60),
+            )],
+            diagonal_inches: None,
+        };
+        assert!(
+            settings.validate(&[disconnected]).is_err(),
+            "disconnected primary validated ready"
+        );
+        let other = MonitorInfo {
+            id: MonitorId::new("DP-1"),
+            connector: ConnectorKind::DisplayPort,
+            connected: true,
+            display_name: None,
+            manufacturer: None,
+            modes: vec![DisplayMode::new(
+                Resolution::new(1920, 1080),
+                RefreshRate::from_hz(60),
+            )],
+            diagonal_inches: None,
+        };
+        assert!(
+            settings.validate(&[other]).is_err(),
+            "unknown enabled monitor validated ready"
+        );
+    }
+
+    #[test]
+    fn proof28_displayplacer_empty_screen_id_refused() {
+        assert_eq!(
+            parse_displayplacer_list("Persistent screen id: \nResolution: 1920x1080\n"),
+            None,
+            "empty persistent screen id accepted"
+        );
+    }
+}

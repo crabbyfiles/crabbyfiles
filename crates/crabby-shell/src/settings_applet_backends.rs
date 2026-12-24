@@ -3853,3 +3853,72 @@ mod proof27_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof28_tests {
+    use super::*;
+
+    fn roots(tag: &str) -> BackendRoots {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-appletbe-proof28-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        BackendRoots {
+            state_dir: base.join("applets"),
+            config_home: base.join("config"),
+        }
+    }
+
+    #[test]
+    fn proof28_power_canonicalisation_refuses_garbage_nonbool_scalars() {
+        // Proof27 refused duplicate scalars and garbage bools;
+        // garbage numeric/enum/timeout/permission scalars must
+        // not silently default and canonicalise clean either,
+        // and out-of-range values must not be clamped into a
+        // plausible state the caller never wrote.
+        for text in [
+            "saver.threshold_pct=banana\n",
+            "saver.threshold_pct=999\n",
+            "profile.ac=ludicrous\n",
+            "buttons.power=explode\n",
+            "timeouts.ac.sleep=soon\n",
+            "timeouts.ac.sleep=99999\n",
+            "agent.max_actions_per_session=many\n",
+            "agent.audit.max_entries=0\n",
+            "charge_limit.start_pct=banana\n",
+            "critical.action=explode\n",
+        ] {
+            let out = canonical_text("power", text);
+            assert!(out.is_err(), "power state accepted: {text:?} -> {out:?}");
+        }
+        // A canonical scalar still canonicalises.
+        assert!(canonical_text("power", "saver.threshold_pct=25\n").is_ok());
+    }
+
+    #[test]
+    fn proof28_sync_garbage_override_preserves_existing_backend_value() {
+        // An override the model refuses is reported unmerged and
+        // "stays stored-only" — it must not reset the existing
+        // backend value to the model default on its way through.
+        let r = roots("garbage-override");
+        std::fs::create_dir_all(&r.state_dir).unwrap();
+        std::fs::write(state_file(&r, "fonts"), "fonts.show_hidden=true\n").unwrap();
+        let report = sync_module(
+            &r,
+            "fonts",
+            &[("fonts.show_hidden".into(), "banana".into())],
+        )
+        .unwrap();
+        assert_eq!(report.merged, 0);
+        assert_eq!(report.unmerged, 1);
+        assert!(
+            state_scalars(&r, "fonts").contains(&("fonts.show_hidden".into(), "true".into())),
+            "garbage override reset existing backend value: {:?}",
+            state_scalars(&r, "fonts")
+        );
+    }
+}
