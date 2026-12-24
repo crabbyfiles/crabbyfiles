@@ -1311,7 +1311,11 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// Thresholding states 1..=3, CellWidth/CellLength
 /// state a positive dithering-matrix dimension
 /// together (never beside Thresholding 1, no
-/// dithering/halftoning), FillOrder states 1 or 2,
+/// dithering/halftoning; a stated conversion, 2/3
+/// or the cell matrix, states a bilevel image, so
+/// never beside a non-grayscale photometric or
+/// sample depths all above one bit), FillOrder
+/// states 1 or 2,
 /// JPEGProc
 /// states 1 or 14, InkSet states 1 or 2 (1, CMYK,
 /// stating four inks against a stated ink/name/
@@ -3002,6 +3006,25 @@ fn png_exif_exact(data: &[u8]) -> bool {
         // not to have happened. Alone, beside 2, and
         // beside 3 it states as before.
         if thresholding_value == Some(1) && cell_width {
+            return false;
+        }
+        // Thresholding 2/3 state that conversion to a
+        // bilevel image, and the cell dimensions its
+        // matrix: a bilevel image is one bit per
+        // sample in a grayscale (0/1) photometric, so
+        // beside a stated non-grayscale photometric,
+        // or stated sample depths all above one bit,
+        // the conversion states an image the other
+        // tags deny. Thresholding 1 states no
+        // conversion (it is also the default) and
+        // differing depths stay unpinned, as an extra
+        // sample may sit beside the bilevel one.
+        if (matches!(thresholding_value, Some(2 | 3)) || cell_width)
+            && (photometric.is_some_and(|photo| !matches!(photo, 0 | 1))
+                || bps_values
+                    .as_ref()
+                    .is_some_and(|depths| !depths.is_empty() && depths.iter().all(|d| *d > 1)))
+        {
             return false;
         }
         // InkNames names each stated ink once.
@@ -6349,7 +6372,8 @@ fn icc_tag_element_exact(
 /// trailing-space-padded signatures or zero, the
 /// version minor/bugfix byte is BCD, a version 2
 /// profile states no version 4 element type
-/// (mluc/mAB/mBA/para/clro/clrt/ncl2), the creation
+/// (mluc/mAB/mBA/para/clro/clrt/ncl2/psei/dict/cicp),
+/// the creation
 /// date is a real calendar date, and a non-zero
 /// profile ID is the MD5 of the profile with flags,
 /// rendering intent, and the ID itself zeroed, and
@@ -6538,15 +6562,26 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
         }
         // The mluc, mAB/mBA, para, clro, clrt, and
         // ncl2 element types were introduced in ICC
-        // version 4, and the psei type in profile
-        // version 4.3, so a version 2 profile states
+        // version 4, the psei type in profile version
+        // 4.3, and the dict and cicp types in profile
+        // version 4.4, so a version 2 profile states
         // no element of those types, whichever tag
         // carries it (its named-colour list is the
-        // ncol form).
+        // ncol form; the minor-version axis within
+        // version 4 stays unpinned).
         if profile[8] == 2
             && matches!(
                 &profile[offset..offset + 4],
-                b"mluc" | b"mAB " | b"mBA " | b"para" | b"clro" | b"clrt" | b"ncl2" | b"psei"
+                b"mluc"
+                    | b"mAB "
+                    | b"mBA "
+                    | b"para"
+                    | b"clro"
+                    | b"clrt"
+                    | b"ncl2"
+                    | b"psei"
+                    | b"dict"
+                    | b"cicp"
             )
         {
             return None;
