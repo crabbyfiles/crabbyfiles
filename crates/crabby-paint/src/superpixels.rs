@@ -74,7 +74,9 @@ fn canvas_ok(canvas: &Canvas) -> bool {
 pub struct SuperpixelCenter {
     pub x: f32,
     pub y: f32,
-    /// Mean colour, opaque ARGB.
+    /// Mean colour, ARGB with mean alpha (alpha-0
+    /// canonicalises to 0; semi-transparent regions keep
+    /// semi-transparent centres, proof27).
     pub color: u32,
     pub count: usize,
 }
@@ -126,14 +128,14 @@ impl SuperpixelMap {
             && !self.centers.is_empty()
             && self.centers.iter().all(|c| {
                 // Producer centres are means of pixel
-                // coordinates with an opaque (or canonical
-                // alpha-0) colour; forged positions/colours
-                // refuse (proof26).
+                // coordinates with a mean-alpha colour
+                // (proof27; alpha-0 hidden RGB still
+                // canonicalises in consumers, proof11);
+                // forged positions refuse (proof26).
                 c.x.is_finite()
                     && c.y.is_finite()
                     && (0.0..=(self.width - 1) as f32).contains(&c.x)
                     && (0.0..=(self.height - 1) as f32).contains(&c.y)
-                    && matches!(c.color >> 24, 0 | 0xff)
                     && c.count > 0
             })
             && self
@@ -170,9 +172,16 @@ pub fn slic(
     let (w, h) = (canvas.width as usize, canvas.height as usize);
     let n = w * h;
     let k = k.min(n);
-    // Work cap: pixels x iterations bounded (the search
-    // windows revisit each pixel a few times per round).
-    let iterations = iterations.min((67_108_864usize / n.max(1)).max(1));
+    // Work budget: pixels x iterations bounded (the
+    // search windows revisit each pixel a few times per
+    // round). Past the budget refuse instead of silently
+    // running fewer iterations than requested and
+    // returning an indistinguishable map (proof27).
+    if n.checked_mul(iterations)
+        .is_none_or(|work| work > 67_108_864)
+    {
+        return None;
+    }
     // Grid step for ~k centres.
     let step = ((n as f32 / k as f32).sqrt()).max(1.0);
     let cols = ((w as f32 / step).ceil() as usize).max(1);
@@ -290,15 +299,35 @@ pub fn slic(
     for &label in &labels {
         counts[label as usize] += 1;
     }
+    // Mean alpha per region: centre colour is the
+    // premultiplied mean unpremultiplied by mean alpha,
+    // so a transparent canvas yields transparent centres
+    // and a semi canvas semi centres, not opaque
+    // black/grey (proof27).
+    let mut alpha_sums = vec![0f64; region_count];
+    for (idx, &label) in labels.iter().enumerate() {
+        alpha_sums[label as usize] += (canvas.pixels[idx] >> 24) as f64;
+    }
     for ci in 0..region_count {
         if counts[ci] > 0 {
             remap[ci] = out_centers.len() as u32;
             let c = centers[ci];
-            let ch = |v: f32| v.round().clamp(0.0, 255.0) as u32;
+            let mean_alpha = alpha_sums[ci] / counts[ci] as f64;
+            let alpha = mean_alpha.round().clamp(0.0, 255.0) as u32;
+            let color = if alpha == 0 {
+                0
+            } else {
+                let ch = |v: f32| {
+                    (v as f64 * 255.0 / mean_alpha.max(1.0))
+                        .round()
+                        .clamp(0.0, 255.0) as u32
+                };
+                (alpha << 24) | (ch(c[2]) << 16) | (ch(c[3]) << 8) | ch(c[4])
+            };
             out_centers.push(SuperpixelCenter {
                 x: c[0],
                 y: c[1],
-                color: 0xff00_0000 | (ch(c[2]) << 16) | (ch(c[3]) << 8) | ch(c[4]),
+                color,
                 count: counts[ci],
             });
         }
@@ -470,6 +499,7 @@ pub fn merge_similar(map: &SuperpixelMap, threshold: f32) -> SuperpixelMap {
         counts[li] += 1;
     }
     let mut colour_sums = vec![[0f64; 3]; merged_count];
+    let mut alpha_sums = vec![0f64; merged_count];
     for (old, centre) in map.centers.iter().enumerate() {
         let root = find(&mut parent, old);
         if let Some(&new) = root_to_new.get(&root) {
@@ -477,19 +507,34 @@ pub fn merge_similar(map: &SuperpixelMap, threshold: f32) -> SuperpixelMap {
             for ch in 0..3 {
                 colour_sums[new as usize][ch] += c[ch] as f64 * centre.count as f64;
             }
+            alpha_sums[new as usize] += (centre.color >> 24) as f64 * centre.count as f64;
         }
     }
     let centers = (0..merged_count)
         .map(|i| {
             let count = counts[i].max(1);
-            let ch = |v: f64| (v / count as f64).round().clamp(0.0, 255.0) as u32;
+            // Mean alpha preserved (proof27): an accepted
+            // alpha-0 centre no longer launders into
+            // opaque black even when nothing merges.
+            let mean_alpha = alpha_sums[i] / count as f64;
+            let alpha = mean_alpha.round().clamp(0.0, 255.0) as u32;
+            let color = if alpha == 0 {
+                0
+            } else {
+                let ch = |v: f64| {
+                    (v / count as f64 * 255.0 / mean_alpha.max(1.0))
+                        .round()
+                        .clamp(0.0, 255.0) as u32
+                };
+                (alpha << 24)
+                    | (ch(colour_sums[i][0]) << 16)
+                    | (ch(colour_sums[i][1]) << 8)
+                    | ch(colour_sums[i][2])
+            };
             SuperpixelCenter {
                 x: (sums[i][0] / count as f64) as f32,
                 y: (sums[i][1] / count as f64) as f32,
-                color: 0xff00_0000
-                    | (ch(colour_sums[i][0]) << 16)
-                    | (ch(colour_sums[i][1]) << 8)
-                    | ch(colour_sums[i][2]),
+                color,
                 count: counts[i],
             }
         })

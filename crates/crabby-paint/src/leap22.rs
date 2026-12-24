@@ -105,13 +105,17 @@ fn channels01(px: u32) -> [f32; 3] {
     ]
 }
 
-/// Write transformed RGB back under the pixel's alpha,
+/// Write transformed premultiplied RGB back under the
+/// pixel's alpha, unpremultiplying to straight RGB (the
+/// premultiplied value was previously stored as straight,
+/// darkening every semi-transparent pixel, proof27) and
 /// canonicalising alpha-0 output to transparent black.
 fn with_alpha(px: u32, rgb: [f32; 3]) -> u32 {
-    if px >> 24 == 0 {
+    let a = (px >> 24) as f32 / 255.0;
+    if a == 0.0 {
         0
     } else {
-        (px & 0xFF00_0000) | (argb(rgb[0], rgb[1], rgb[2]) & 0x00FF_FFFF)
+        (px & 0xFF00_0000) | (argb(rgb[0] / a, rgb[1] / a, rgb[2] / a) & 0x00FF_FFFF)
     }
 }
 
@@ -980,8 +984,10 @@ pub fn estimate_atmospheric_light(
 /// Transmission map `t = 1 - omega * dark(I / A)`: the
 /// fraction of scene light surviving to the camera, per
 /// pixel. `omega` in `(0, 1]` (0.95 keeps a little haze for
-/// depth cueing). Airlight channels are floored so a black
-/// estimate cannot divide by zero.
+/// depth cueing). Airlight channels below the 0.05 floor
+/// refuse instead of silently substituting a brighter
+/// airlight (proof27); [`dehaze`] floors its own estimate
+/// consistently before calling.
 pub fn transmission_map(
     canvas: &Canvas,
     airlight: [f32; 3],
@@ -992,7 +998,7 @@ pub fn transmission_map(
         || !omega.is_finite()
         || omega <= 0.0
         || omega > 1.0
-        || airlight.iter().any(|v| !(0.0..=1.0).contains(v))
+        || airlight.iter().any(|v| !(0.05..=1.0).contains(v))
         || radius > MAX_DARK_RADIUS
     {
         return None;
@@ -1002,11 +1008,7 @@ pub fn transmission_map(
     if w.checked_mul(h)?.checked_mul(side)? > MAX_LEAP22_WORK {
         return None;
     }
-    let a = [
-        airlight[0].clamp(0.05, 1.0),
-        airlight[1].clamp(0.05, 1.0),
-        airlight[2].clamp(0.05, 1.0),
-    ];
+    let a = airlight;
     let norm_min: Vec<f32> = canvas
         .pixels
         .iter()
@@ -1146,7 +1148,10 @@ pub fn dehaze(canvas: &Canvas, spec: DehazeSpec) -> Option<(Canvas, DehazeReport
         return None;
     }
     let dark = dark_channel(canvas, spec.radius)?;
-    let airlight = estimate_atmospheric_light(canvas, &dark, 0.001)?;
+    // Floor the estimate once, here, so the transmission
+    // map, the recovery and the report all describe the
+    // same airlight (proof27).
+    let airlight = estimate_atmospheric_light(canvas, &dark, 0.001)?.map(|v| v.clamp(0.05, 1.0));
     let raw_t = transmission_map(canvas, airlight, spec.omega, spec.radius)?;
     let t = if spec.refine_radius > 0 {
         box_filter_field(&raw_t, canvas.width, canvas.height, spec.refine_radius)?
@@ -1161,10 +1166,13 @@ pub fn dehaze(canvas: &Canvas, spec: DehazeSpec) -> Option<(Canvas, DehazeReport
         t_sum += ti as f64;
         t_min = t_min.min(ti);
         let c = channels01(px);
+        // Recovery in premultiplied space: the airlight
+        // term scales with alpha like the pixel does.
+        let a = (px >> 24) as f32 / 255.0;
         let j = [
-            (c[0] - airlight[0]) / ti + airlight[0],
-            (c[1] - airlight[1]) / ti + airlight[1],
-            (c[2] - airlight[2]) / ti + airlight[2],
+            (c[0] - airlight[0] * a) / ti + airlight[0] * a,
+            (c[1] - airlight[1] * a) / ti + airlight[1] * a,
+            (c[2] - airlight[2] * a) / ti + airlight[2] * a,
         ];
         out.pixels[i] = with_alpha(px, j);
     }
@@ -1203,10 +1211,14 @@ pub fn apply_haze(canvas: &Canvas, depth: &[f32], airlight: [f32; 3], beta: f32)
     for (i, &px) in canvas.pixels.iter().enumerate() {
         let t = (-beta * depth[i]).exp();
         let c = channels01(px);
+        // Premultiplied space: haze colour scales with
+        // alpha, so depth 0 / beta 0 is the identity at
+        // every alpha (proof27).
+        let a = (px >> 24) as f32 / 255.0;
         let j = [
-            c[0] * t + airlight[0] * (1.0 - t),
-            c[1] * t + airlight[1] * (1.0 - t),
-            c[2] * t + airlight[2] * (1.0 - t),
+            c[0] * t + airlight[0] * a * (1.0 - t),
+            c[1] * t + airlight[1] * a * (1.0 - t),
+            c[2] * t + airlight[2] * a * (1.0 - t),
         ];
         out.pixels[i] = with_alpha(px, j);
     }

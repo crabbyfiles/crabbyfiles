@@ -26,8 +26,10 @@
 //!   error), which is how you sanity-check an untrusted LUT
 //!   before applying it to a document.
 //!
-//! Hostile-input rules: lattice size clamped to
-//! `2..=MAX_LUT_SIZE`, entry counts checked in `u64` before
+//! Hostile-input rules: identity/from_fn lattice size
+//! clamped to `2..=MAX_LUT_SIZE` (compose refuses
+//! out-of-range sizes as the NaN sentinel, proof27),
+//! entry counts checked in `u64` before
 //! allocation, non-finite samples refused or sanitised to the
 //! domain, pixel counts capped, no panics.
 
@@ -368,10 +370,41 @@ impl Lut3d {
         out
     }
 
+    /// Refusal sentinel: NaN entries, no title, so
+    /// report/sample/apply cannot read as a real look
+    /// (proof26 NaN blend; proof27 compose/size/strength).
+    fn refused(size: usize) -> Lut3d {
+        let size = size.clamp(2, MAX_LUT_SIZE);
+        Lut3d {
+            size,
+            title: None,
+            domain_min: [0.0; 3],
+            domain_max: [1.0; 3],
+            data: vec![[f32::NAN; 3]; size * size * size],
+        }
+    }
+
+    fn is_refused(&self) -> bool {
+        !(2..=MAX_LUT_SIZE).contains(&self.size)
+            || self.data.len() != self.size * self.size * self.size
+            || self.data.iter().flatten().any(|v| !v.is_finite())
+            || self
+                .domain_min
+                .iter()
+                .chain(&self.domain_max)
+                .any(|v| !v.is_finite())
+    }
+
     /// Fold `self` then `other` into one lattice of `size`:
     /// `result(x) = other(self(x))`, sampled tetrahedrally.
-    /// The result's domain is `self`'s domain.
+    /// The result's domain is `self`'s domain. A refused
+    /// operand or a size outside `2..=MAX_LUT_SIZE` yields
+    /// the NaN refusal sentinel instead of laundering into
+    /// a plausible identity/clamped lattice (proof27).
     pub fn compose(&self, other: &Lut3d, size: usize) -> Lut3d {
+        if self.is_refused() || other.is_refused() || !(2..=MAX_LUT_SIZE).contains(&size) {
+            return Lut3d::refused(2);
+        }
         // `from_fn` hands us grid positions; the composed
         // lattice keeps self's domain, so evaluate at the
         // domain input for each position. Evaluating at the
@@ -393,21 +426,19 @@ impl Lut3d {
     /// identity entry, so applying the copy at strength 1
     /// equals applying `self` at `strength`.
     pub fn blended(&self, strength: f32) -> Lut3d {
-        if strength.is_nan() {
-            // NaN strength must not launder into a titled
-            // identity look (proof26): refusal sentinel is
-            // NaN entries with no title, so report/sample/
-            // apply cannot read as a real look.
-            let mut out = self.clone();
-            out.title = None;
-            for entry in &mut out.data {
-                *entry = [f32::NAN; 3];
-            }
-            return out;
+        if !(0.0..=1.0).contains(&strength) {
+            // Out-of-range strength (NaN included) must
+            // not clamp/launder into a titled identity or
+            // full-strength look (proof26/27): refusal
+            // sentinel is NaN entries with no title.
+            return Lut3d::refused(self.size);
         }
-        let strength = clamp01(strength);
         let grid = Lut3d::identity(self.size);
         let mut out = self.clone();
+        if strength == 0.0 {
+            // Identity must not keep the look's title.
+            out.title = None;
+        }
         for (entry, g) in out.data.iter_mut().zip(&grid.data) {
             // Lerp toward the input colour at this lattice
             // position (domain-aware), so strength 0 is a

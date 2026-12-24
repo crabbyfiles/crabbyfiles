@@ -797,12 +797,9 @@ mod tests {
             "next-IFD cycle"
         );
         let bad_orient = (0x0112u16, 3u16, 1u32, [9, 0, 0, 0]);
-        assert_eq!(
-            parse_exif_tiff(&make_exif(&[bad_orient], 0))
-                .unwrap()
-                .orientation,
-            None
-        );
+        // Out-of-range orientation refuses, not absent
+        // (proof27; this pin previously recorded None).
+        assert!(parse_exif_tiff(&make_exif(&[bad_orient], 0)).is_err());
         // Gamut mask refuses oversized hand-built canvas.
         let wide = Canvas {
             width: 10_000,

@@ -74,14 +74,16 @@ pub struct Palette {
 
 impl Palette {
     pub fn new(name: impl Into<String>, colors: Vec<u32>) -> Self {
-        // Take before mapping: collecting a hostile
-        // multi-million-colour vec only to truncate it
-        // allocated the whole thing again.
-        let colors: Vec<u32> = colors
-            .into_iter()
-            .take(MAX_PALETTE_COLORS)
-            .map(opaque_swatch)
-            .collect();
+        // Oversize construction is loud, not a silent
+        // truncation to a different palette: the refusal
+        // shape is an empty colour list (proof27).
+        if colors.len() > MAX_PALETTE_COLORS {
+            return Self {
+                name: sanitize_palette_name(&name.into()),
+                colors: Vec::new(),
+            };
+        }
+        let colors: Vec<u32> = colors.into_iter().map(opaque_swatch).collect();
         Self {
             name: sanitize_palette_name(&name.into()),
             colors,
@@ -102,8 +104,14 @@ impl Palette {
     /// Serialize as a GIMP palette. The name is sanitised
     /// (no newlines/control characters, capped) so a palette
     /// named by a hostile file cannot inject extra lines
-    /// into the export.
+    /// into the export. An empty or oversize (forged)
+    /// palette exports as the empty refusal sentinel
+    /// instead of a colourless file our own importer
+    /// rejects, or a silently truncated one (proof27).
     pub fn to_gpl(&self) -> String {
+        if self.colors.is_empty() || self.colors.len() > MAX_PALETTE_COLORS {
+            return String::new();
+        }
         let name = sanitize_palette_name(&self.name);
         let mut out = String::new();
         out.push_str("GIMP Palette\n");
@@ -112,7 +120,7 @@ impl Palette {
             if name.is_empty() { "Untitled" } else { &name }
         ));
         out.push_str("Columns: 8\n#\n");
-        for &raw in self.colors.iter().take(MAX_PALETTE_COLORS) {
+        for &raw in &self.colors {
             // Hand-built palettes may bypass `new`; never
             // export a transparent pixel's hidden RGB.
             let c = opaque_swatch(raw);

@@ -89,13 +89,16 @@ impl Psf {
         })
     }
 
-    /// Gaussian PSF, `sigma` in pixels (0.1..=16.0), radius
-    /// covering about 3 sigma. Out-of-range sigma refuses.
+    /// Gaussian PSF, `sigma` in pixels, radius covering
+    /// 3 sigma. Sigma whose support would exceed
+    /// [`MAX_PSF_SIDE`] refuses instead of silently
+    /// truncating to a narrower PSF (sigma 16 previously
+    /// returned an effective sigma ~14, proof27).
     pub fn gaussian(sigma: f32) -> Option<Self> {
-        if !(0.1..=16.0).contains(&sigma) {
+        if !(0.1..=(MAX_PSF_SIDE / 2) as f32 / 3.0).contains(&sigma) {
             return None;
         }
-        let radius = ((sigma * 3.0).ceil() as usize).clamp(1, MAX_PSF_SIDE / 2);
+        let radius = ((sigma * 3.0).ceil() as usize).max(1);
         let side = 2 * radius + 1;
         let mut kernel = vec![0.0f32; side * side];
         for y in 0..side {
@@ -113,13 +116,16 @@ impl Psf {
     /// coordinates). Samples the segment densely so diagonal
     /// motion has no gaps.
     pub fn motion(length: f32, angle_deg: f32) -> Option<Self> {
-        if !(1.0..=MAX_PSF_SIDE as f32).contains(&length) || !angle_deg.is_finite() {
+        // Length past 2 * (MAX_PSF_SIDE / 2) splats its
+        // endpoints outside the kernel; refuse rather
+        // than renormalise a shorter motion (proof27).
+        if !(1.0..=(MAX_PSF_SIDE - 1) as f32).contains(&length) || !angle_deg.is_finite() {
             return None;
         }
         // Reduce first, as in filters::motion_blur_kernel:
         // a huge finite angle must not reach to_radians().
         let angle_deg = angle_deg.rem_euclid(360.0);
-        let radius = ((length / 2.0).ceil() as usize).clamp(1, MAX_PSF_SIDE / 2);
+        let radius = ((length / 2.0).ceil() as usize).max(1);
         let side = 2 * radius + 1;
         let theta = angle_deg.to_radians();
         let (dx, dy) = (theta.cos(), theta.sin());
@@ -188,10 +194,13 @@ impl Psf {
     /// `scale` sets the first zero at about `3.83 * scale`
     /// pixels.
     pub fn airy(scale: f32) -> Option<Self> {
-        if !(0.2..=8.0).contains(&scale) {
+        // Support radius is 8 * scale; past the side cap
+        // the first diffraction ring was silently cut
+        // (proof27), so refuse instead.
+        if !(0.2..=(MAX_PSF_SIDE / 2) as f32 / 8.0).contains(&scale) {
             return None;
         }
-        let radius = ((scale * 8.0).ceil() as usize).clamp(1, MAX_PSF_SIDE / 2);
+        let radius = ((scale * 8.0).ceil() as usize).max(1);
         let side = 2 * radius + 1;
         let mut kernel = vec![0.0f32; side * side];
         for y in 0..side {

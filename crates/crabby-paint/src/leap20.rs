@@ -1410,10 +1410,20 @@ impl ScalarField {
         acc
     }
 
-    /// Numerical gradient at a world point (central
-    /// differences of the trilinear interpolant).
+    /// Numerical gradient at a world point (differences
+    /// of the trilinear interpolant; one-sided at the
+    /// border so the magnitude is not halved by the
+    /// sample clamp). Points outside the volume refuse
+    /// instead of reporting a false flat gradient
+    /// arbitrarily far away (proof27). [`ScalarField::sample`]
+    /// keeps its documented border clamp.
     pub fn gradient(&self, p: [f64; 3]) -> Option<[f64; 3]> {
         if !self.validate() || p.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        let dims = [self.width, self.height, self.depth];
+        let spacing = self.spacing as f64;
+        if (0..3).any(|axis| p[axis] < 0.0 || p[axis] > (dims[axis] - 1) as f64 * spacing) {
             return None;
         }
         let grad = self.gradient_unchecked(p);
@@ -1422,12 +1432,18 @@ impl ScalarField {
 
     fn gradient_unchecked(&self, p: [f64; 3]) -> [f64; 3] {
         let e = self.spacing as f64 * 0.5;
+        let dims = [self.width, self.height, self.depth];
+        let spacing = self.spacing as f64;
         let mut grad = [0f64; 3];
         for axis in 0..3 {
+            let max = (dims[axis] - 1) as f64 * spacing;
+            // Shift the stencil inside at the border
+            // instead of clamping one side onto it.
+            let centre = p[axis].clamp(e, (max - e).max(e));
             let mut plus = p;
             let mut minus = p;
-            plus[axis] += e;
-            minus[axis] -= e;
+            plus[axis] = centre + e;
+            minus[axis] = centre - e;
             grad[axis] = (self.sample_unchecked(plus) - self.sample_unchecked(minus)) / (2.0 * e);
         }
         grad

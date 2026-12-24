@@ -22,9 +22,11 @@
 //!   connected components that touch the marker, removes
 //!   everything else without distorting kept shapes.
 //!
-//! Honest limits: operations act on the R, G and B channels
-//! independently (the centre pixel's alpha is preserved, so
-//! a transparent region is not eroded into existence);
+//! Honest limits: operations act on premultiplied R, G
+//! and B independently (the centre pixel's alpha is
+//! preserved, so a transparent region is not eroded into
+//! existence, and alpha-1 colour cannot dilate at full
+//! strength, proof27);
 //! borders use clamped (replicated) edge pixels, which
 //! slightly favours edge features over zero-padding;
 //! skeletonisation is 8-connected Zhang–Suen, so diagonal
@@ -180,14 +182,33 @@ fn usable(canvas: &Canvas) -> bool {
 }
 
 fn rgb(px: u32) -> [u32; 3] {
-    // Transparent pixels have no colour to erode/dilate.
-    if px >> 24 == 0 {
-        return [0; 3];
-    }
+    // Premultiplied: transparent pixels have no colour to
+    // erode/dilate, and alpha-1 white dilates as 1, not
+    // 255 (proof27).
+    let a = px >> 24;
+    let scale = |v: u32| (v * a + 127) / 255;
+    [
+        scale((px >> 16) & 0xff),
+        scale((px >> 8) & 0xff),
+        scale(px & 0xff),
+    ]
+}
+
+fn straight_rgb(px: u32) -> [u32; 3] {
     [(px >> 16) & 0xff, (px >> 8) & 0xff, px & 0xff]
 }
 
 fn pack(alpha: u32, c: [u32; 3]) -> u32 {
+    if alpha == 0 {
+        return 0;
+    }
+    // `c` is premultiplied; unpremultiply by the alpha
+    // being written.
+    let unscale = |v: u32| ((v * 255 + alpha / 2) / alpha).min(255);
+    (alpha << 24) | (unscale(c[0]) << 16) | (unscale(c[1]) << 8) | unscale(c[2])
+}
+
+fn pack_straight(alpha: u32, c: [u32; 3]) -> u32 {
     if alpha == 0 {
         return 0;
     }
@@ -348,9 +369,9 @@ pub fn morphology(
 /// Luma (Rec. 601, composited over black by alpha so a
 /// transparent pixel reads dark, matching mask intuition).
 pub(crate) fn luma(px: u32) -> f32 {
-    let a = (px >> 24) as f32 / 255.0;
+    // `rgb` is already premultiplied.
     let c = rgb(px);
-    (0.299 * c[0] as f32 + 0.587 * c[1] as f32 + 0.114 * c[2] as f32) * a
+    0.299 * c[0] as f32 + 0.587 * c[1] as f32 + 0.114 * c[2] as f32
 }
 
 /// Threshold to a two-level canvas: luma `> threshold` is
@@ -497,7 +518,7 @@ pub fn reconstruct_by_dilation(marker: &Canvas, mask: &Canvas) -> Option<Canvas>
             .zip(a.pixels.iter().zip(b.pixels.iter()))
         {
             let alpha = (pa >> 24).min(pb >> 24);
-            *o = pack(alpha, rgb(*o));
+            *o = pack_straight(alpha, straight_rgb(*o));
         }
         out
     };
@@ -523,7 +544,7 @@ pub fn reconstruct_by_dilation(marker: &Canvas, mask: &Canvas) -> Option<Canvas>
                     a = a.max(src.pixels[(sy * w + sx) as usize] >> 24);
                 }
                 let idx = (y * w + x) as usize;
-                grown.pixels[idx] = pack(a, rgb(grown.pixels[idx]));
+                grown.pixels[idx] = pack_straight(a, straight_rgb(grown.pixels[idx]));
             }
         }
         let next = clip(&grown, mask);
