@@ -213,21 +213,18 @@ fn proof28_gauss_rule_polish_accuracy() {
         (200, 0.009_950_248_756_218_905),
         (254, 0.007_843_137_254_901_961),
     ] {
-        // Compensated moment sum: the plain sum's own
-        // rounding would mask the rule's error.
-        let mut sum = 0.0;
-        let mut comp = 0.0;
+        // Moment sum in double-double (including x^k by
+        // repeated DD multiplication): f64 powi/sum
+        // rounding would mask the rule's own error.
+        let mut sum = crate::numeric::Dd::from(0.0);
         for (x, w) in xs.iter().zip(&ws) {
-            let term = w * x.powi(k);
-            let next = sum + term;
-            if sum.abs() >= term.abs() {
-                comp += (sum - next) + term;
-            } else {
-                comp += (term - next) + sum;
+            let mut pow = crate::numeric::Dd::from(1.0);
+            for _ in 0..k {
+                pow = pow.mul_f64(*x);
             }
-            sum = next;
+            sum = sum.add(pow.mul_f64(*w));
         }
-        rel_close(sum + comp, want, 5e-15, "GL128 moment");
+        rel_close(sum.value(), want, 5e-15, "GL128 moment");
     }
     let (xs, ws) = gauss_jacobi(32, 0.5, 1.5).unwrap();
     for (k, want) in [
@@ -236,19 +233,15 @@ fn proof28_gauss_rule_polish_accuracy() {
         (20, 0.025_160_880_188_796_123),
         (40, 0.009_377_705_504_789_787),
     ] {
-        let mut sum = 0.0;
-        let mut comp = 0.0;
+        let mut sum = crate::numeric::Dd::from(0.0);
         for (x, w) in xs.iter().zip(&ws) {
-            let term = w * x.powi(k);
-            let next = sum + term;
-            if sum.abs() >= term.abs() {
-                comp += (sum - next) + term;
-            } else {
-                comp += (term - next) + sum;
+            let mut pow = crate::numeric::Dd::from(1.0);
+            for _ in 0..k {
+                pow = pow.mul_f64(*x);
             }
-            sum = next;
+            sum = sum.add(pow.mul_f64(*w));
         }
-        rel_close(sum + comp, want, 2e-15, "GJ32 moment");
+        rel_close(sum.value(), want, 2e-15, "GJ32 moment");
     }
 }
 

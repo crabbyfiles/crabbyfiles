@@ -901,8 +901,25 @@ fn two_atanh(z: &BigFloat) -> Option<BigFloat> {
 }
 
 fn ln2_at(prec: usize) -> Option<BigFloat> {
+    // Cached per precision: ln/exp recomputed ln 2 by
+    // series on every call, which dominated the
+    // BigFloat log-space kernels built on them (proof28:
+    // a binomial PMF took ~0.2 s in a debug build).
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<usize, BigFloat>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some(v) = map.get(&prec) {
+            return Some(v.clone());
+        }
+    }
     let third = BigFloat::one_at(prec)?.div(&BigFloat::from_i64_at(3, prec)?)?;
-    two_atanh(&third)
+    let value = two_atanh(&third)?;
+    if let Ok(mut map) = cache.lock() {
+        map.insert(prec, value.clone());
+    }
+    Some(value)
 }
 
 /// Natural logarithm at the operand's precision (guard
@@ -986,10 +1003,24 @@ fn arctan_inv(n: i64, prec: usize) -> Option<BigFloat> {
 /// π at `prec` bits by Machin's formula
 /// `16·arctan(1/5) − 4·arctan(1/239)` at guard precision.
 pub fn bigfloat_pi(prec: usize) -> Option<BigFloat> {
+    // Cached per precision (see ln2_at).
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<usize, BigFloat>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some(v) = map.get(&prec) {
+            return Some(v.clone());
+        }
+    }
     let g = guard_prec(prec)?;
     let a = arctan_inv(5, g)?.mul(&BigFloat::from_i64_at(16, g)?)?;
     let b = arctan_inv(239, g)?.mul(&BigFloat::from_i64_at(4, g)?)?;
-    a.sub(&b)?.round_to(prec, FloatRounding::NearestEven)
+    let value = a.sub(&b)?.round_to(prec, FloatRounding::NearestEven)?;
+    if let Ok(mut map) = cache.lock() {
+        map.insert(prec, value.clone());
+    }
+    Some(value)
 }
 
 /// e at `prec` bits, as `exp(1)`.
