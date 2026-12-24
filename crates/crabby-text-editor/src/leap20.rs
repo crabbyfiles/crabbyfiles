@@ -2061,6 +2061,19 @@ fn render_fields(
             name.len() > MAX_LEAP20_OUTPUT.saturating_sub(out.len()),
             "prototext: output too large",
         )?;
+        // Forged names must reparse as the same field
+        // (proof28: "x: 1\ny" rendered as two fields).
+        let name_ok = if name.starts_with('[') && name.ends_with(']') && name.len() > 2 {
+            name[1..name.len() - 1]
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-'))
+        } else {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/'))
+        };
+        reject_if(!name_ok, "prototext: field name is not representable")?;
         out.push_str(&"  ".repeat(indent));
         out.push_str(name);
         match value {
@@ -2102,6 +2115,14 @@ fn render_value(v: &TextValue, indent: usize, depth: usize, out: &mut String) ->
                 s.len() > MAX_LEAP20_OUTPUT.saturating_sub(out.len()),
                 "prototext: output too large",
             )?;
+            // Must reparse as the same identifier, not as
+            // extra fields or a float literal (proof28;
+            // true/false are the parser's own Ident form).
+            let ident_ok = !s.is_empty()
+                && !s.bytes().next().unwrap().is_ascii_digit()
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && !matches!(s.as_str(), "nan" | "inf");
+            reject_if(!ident_ok, "prototext: identifier is not representable")?;
             out.push_str(s);
         }
         TextValue::Str(bytes) => {
@@ -2670,6 +2691,19 @@ fn validate_der_node(node: &DerNode, at: usize) -> Res<()> {
         }
         23 | 24 => {
             let s = std::str::from_utf8(b).map_err(|_| bad("der: time not ASCII"))?;
+            // DER form only (proof28): Z zone, seconds
+            // present. Offset forms are BER; parse_der_time
+            // stays lenient for as_time() conversion of
+            // forged nodes, but decode/encode refuse them.
+            let digits_len = if node.tag == 23 { 12 } else { 14 };
+            let strict = s.ends_with('Z')
+                && s.len() > digits_len
+                && s.as_bytes()[..digits_len].iter().all(u8::is_ascii_digit)
+                && (s.len() == digits_len + 1
+                    || (node.tag == 24 && matches!(s.as_bytes()[digits_len], b'.' | b',')));
+            if !strict {
+                return Err(bad("der: time not in DER Z form with seconds"));
+            }
             parse_der_time(s, node.tag == 23).map_err(|e| bad(&e.message))?;
         }
         30 => {

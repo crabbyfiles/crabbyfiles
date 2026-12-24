@@ -1521,7 +1521,9 @@ fn glob_tokens(segment: &str) -> Vec<GlobToken> {
             '[' => {
                 let mut j = i + 1;
                 let mut negated = false;
-                if j < chars.len() && (chars[j] == '!' || chars[j] == '^') {
+                // Git wildmatch: only [!...] negates; a leading
+                // ^ is a literal class member (proof28).
+                if j < chars.len() && chars[j] == '!' {
                     negated = true;
                     j += 1;
                 }
@@ -2626,6 +2628,15 @@ impl<'a> SelectorParser<'a> {
                 if first && c.is_ascii_digit() {
                     return Err(self.err("identifier starts with a digit"));
                 }
+                // '-' followed by a digit is not an ident
+                // start either (proof28: .-5 scored valid);
+                // an escaped digit (\-5 / -\35) still is.
+                if first
+                    && c == '-'
+                    && matches!(self.chars.get(self.pos + 1), Some(d) if d.is_ascii_digit())
+                {
+                    return Err(self.err("identifier starts with -digit"));
+                }
                 out.push(c);
                 self.pos += 1;
                 first = false;
@@ -2908,7 +2919,13 @@ impl<'a> SelectorParser<'a> {
                 }
             }
         }
+        let mut seen_pseudo_element = false;
         loop {
+            // A pseudo-element must end its compound
+            // (proof28: div::before.a scored valid).
+            if seen_pseudo_element && matches!(self.peek(), Some('#' | '.' | '[' | ':')) {
+                return Err(self.err("pseudo-element must be last in its compound"));
+            }
             match self.peek() {
                 Some('#') => {
                     self.pos += 1;
@@ -2952,6 +2969,13 @@ impl<'a> SelectorParser<'a> {
                         // identifier argument adds nothing
                         // (proof27).
                         let mut contribution = Specificity::new(0, 0, 1);
+                        // Known functional pseudo-elements
+                        // require their argument (proof28:
+                        // bare ::slotted scored valid).
+                        if matches!(name.as_str(), "slotted" | "part" | "highlight") && !functional
+                        {
+                            return Err(self.err("pseudo-element needs an argument"));
+                        }
                         if functional {
                             let inner = self.paren_group()?;
                             if name == "slotted" {
@@ -2961,12 +2985,14 @@ impl<'a> SelectorParser<'a> {
                             }
                         }
                         spec.add(contribution);
+                        seen_pseudo_element = true;
                         self.record(
                             SelectorPartKind::PseudoElement,
                             format!("::{name}"),
                             contribution,
                         );
                     } else if LEGACY_PSEUDO_ELEMENTS.contains(&name.as_str()) && !functional {
+                        seen_pseudo_element = true;
                         spec.add(Specificity::new(0, 0, 1));
                         self.record(
                             SelectorPartKind::PseudoElement,

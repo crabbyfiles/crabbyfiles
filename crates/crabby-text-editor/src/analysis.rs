@@ -594,9 +594,16 @@ pub fn rewrap_text(text: &str, width: usize) -> String {
     if text.is_empty() {
         return String::new();
     }
+    // Preserve CRLF endings (proof28: CRLF prose silently
+    // rewrote to LF while fenced lines kept CRLF).
+    let crlf = text.contains("\r\n");
+    let ending = if crlf { "\r\n" } else { "\n" };
     let final_newline = text.ends_with('\n');
     let body = text.strip_suffix('\n').unwrap_or(text);
-    let src: Vec<&str> = body.split('\n').collect();
+    let src: Vec<&str> = body
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
     let mut out: Vec<String> = Vec::new();
     let mut i = 0usize;
     // (char, run): tilde fences and long fences pass
@@ -658,9 +665,9 @@ pub fn rewrap_text(text: &str, width: usize) -> String {
         out.extend(rewrap_paragraph(para, first, width));
         i = j;
     }
-    let mut result = out.join("\n");
+    let mut result = out.join(ending);
     if final_newline {
-        result.push('\n');
+        result.push_str(ending);
     }
     result
 }

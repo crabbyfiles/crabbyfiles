@@ -211,6 +211,12 @@ impl KeyStroke {
         if self.alt || self.meta {
             out.push_str("M-");
         }
+        // Shift must survive rendering unless an uppercase
+        // letter already implies it (proof28: Shift+Tab
+        // rendered as TAB and reparsed unshifted).
+        if self.shift && !matches!(self.key, Key::Char(c) if c.is_ascii_uppercase()) {
+            out.push_str("S-");
+        }
         match self.key {
             Key::Enter => out.push_str("RET"),
             Key::Escape => out.push_str("ESC"),

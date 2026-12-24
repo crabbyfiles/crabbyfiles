@@ -559,8 +559,18 @@ pub fn audit_bytes(bytes: &[u8]) -> EncodingAudit {
     let utf8 = audit_utf8(bytes);
     let single_byte = audit_single_byte(bytes);
     let line_endings = census_line_endings(scan);
-    let nul_bytes = scan.iter().filter(|&&b| b == 0).count();
-    let control_bytes = scan
+    // True totals over the whole input, not the capped
+    // scan (proof28; bytes/truncated were made honest in
+    // proof27 but the counts still described the head).
+    // The likely-encoding ratios below use the scan length
+    // as their denominator, so keep scan counts for those.
+    let nul_bytes = bytes.iter().filter(|&&b| b == 0).count();
+    let control_bytes = bytes
+        .iter()
+        .filter(|&&b| b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t'))
+        .count();
+    let scan_nul = scan.iter().filter(|&&b| b == 0).count();
+    let scan_control = scan
         .iter()
         .filter(|&&b| b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t'))
         .count();
@@ -571,7 +581,7 @@ pub fn audit_bytes(bytes: &[u8]) -> EncodingAudit {
         Some(BomKind::Utf32Le) => LikelyEncoding::Utf32Le,
         Some(BomKind::Utf32Be) => LikelyEncoding::Utf32Be,
         None => {
-            if nul_bytes > 0 && nul_bytes * 4 > scan.len() {
+            if scan_nul > 0 && scan_nul * 4 > scan.len() {
                 // Dense NULs without a BOM: binary or a
                 // BOM-less UTF-16/32 the decoder's heuristic
                 // owns; the audit only flags it.
@@ -581,7 +591,7 @@ pub fn audit_bytes(bytes: &[u8]) -> EncodingAudit {
                 // a clean scanned head is still most likely
                 // UTF-8 rather than Windows-1252.
                 LikelyEncoding::Utf8
-            } else if control_bytes * 10 > scan.len().max(1) {
+            } else if scan_control * 10 > scan.len().max(1) {
                 LikelyEncoding::Binary
             } else {
                 LikelyEncoding::Windows1252

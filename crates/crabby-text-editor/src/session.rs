@@ -290,7 +290,7 @@ impl SessionState {
                 u8::from(self.find.regex),
                 self.find
                     .current_match_start
-                    .map(|n| n.to_string())
+                    .map(|n| n.min(MAX_SESSION_BYTES).to_string())
                     .unwrap_or_else(|| "-".into()),
                 escape(&self.find.query),
                 escape(&self.find.replace),
@@ -307,7 +307,11 @@ impl SessionState {
             out.push_str(&format!(
                 "tab	{}	{}	{}
 ",
-                path, tab.cursor, tab.scroll_line,
+                path,
+                // Forged offsets clamp like font/active do
+                // (proof28: usize::MAX round-tripped).
+                tab.cursor.min(MAX_SESSION_BYTES),
+                tab.scroll_line.min(MAX_SESSION_BYTES),
             ));
         }
         let mut fold_budget = MAX_TOTAL_FOLDS;

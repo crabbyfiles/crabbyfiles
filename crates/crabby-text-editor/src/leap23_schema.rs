@@ -1029,11 +1029,24 @@ fn generation_best_effort(schema: &V) -> bool {
 pub fn generate_example(schema: &JsonValue, seed: u64) -> Result<JsonValue> {
     check_val("schema", schema)?;
     let example = Gen(schema, Rng(seed), 0).gen(schema, 0)?;
-    if generation_best_effort(schema) {
-        return Ok(example);
-    }
     match validate(schema, &example) {
         Ok(report) if report.valid => Ok(example),
+        // Best-effort exemption, narrowed (proof28): only
+        // errors attributable to the unsynthesized keywords
+        // are exempt; a pattern elsewhere no longer excuses
+        // a minLength violation.
+        Ok(report)
+            if generation_best_effort(schema)
+                && !report.truncated
+                && report.errors.iter().all(|e| {
+                    matches!(
+                        e.keyword.as_str(),
+                        "pattern" | "patternProperties" | "not" | "$ref"
+                    ) || e.schema_path.split('/').any(|seg| seg == "not")
+                }) =>
+        {
+            Ok(example)
+        }
         Ok(_) => err("generated example does not validate against schema"),
         Err(e) => Err(e),
     }
@@ -1472,13 +1485,31 @@ fn diff(old: &V, new: &V, segs: &mut Vec<String>, out: &mut Changes, steps: &mut
     }
     // contains/not/propertyNames join the child-diff loop
     // (proof27: content changes under them diffed as empty;
-    // added/removed is already reported above). Note the
-    // breaking/non-breaking polarity inside `not` is not
-    // inverted -- heuristic diff, chief-call if that matters.
+    // added/removed is already reported above). Polarity
+    // inside `not` inverts (proof28): tightening the inner
+    // schema loosens the outer one.
     for key in
         "items additionalProperties contains not propertyNames allOf anyOf oneOf".split_whitespace()
     {
         match key {
+            "not" => {
+                if let (Some(a), Some(b)) = (old.get(key), new.get(key)) {
+                    if is_sch(a) && is_sch(b) {
+                        let mut inner: Changes = Vec::new();
+                        diff(a, b, &mut sub_path(segs, key, ""), &mut inner, steps);
+                        for mut change in inner {
+                            change.kind = match change.kind {
+                                Breaking => NonBreaking,
+                                NonBreaking => Breaking,
+                                Info => Info,
+                            };
+                            if out.len() < MAX_DIFF_CHANGES {
+                                out.push(change);
+                            }
+                        }
+                    }
+                }
+            }
             "allOf" | "anyOf" | "oneOf" => {
                 if let (Some(a), Some(b)) =
                     (old.get(key).and_then(as_arr), new.get(key).and_then(as_arr))
