@@ -11747,4 +11747,183 @@ mod address_list_corpus_912_tests {
             assert_eq!(emails(raw), *expected, "input {raw:?}");
         }
     }
+
+    /// Issue #912 follow-up: an unterminated comment or quote
+    /// opened after a complete entry must not swallow the
+    /// rest of the field. Unlike an unterminated '<' or tag,
+    /// a ','/';' inside a comment/quote can be legitimate
+    /// data, so resync is only sound once the comment/quote
+    /// is known never to close: addresses inside a closed
+    /// comment/quote are data and must never be extracted.
+    /// The broken entry keeps its existing reading (a bare
+    /// mailbox before a comment parses, as with a closed
+    /// comment; trailing comment/quote material after an
+    /// angle-addr, or a quote after a bare mailbox, is
+    /// refused, as closed); its neighbours survive. With no
+    /// complete entry before the opener, or no separator
+    /// inside the unterminated tail, the tail stays
+    /// untrusted exactly as the corpus above pins.
+    #[test]
+    fn issue912_unterminated_comment_or_quote_after_complete_entry_resyncs() {
+        let cases: &[(&str, &[&str])] = &[
+            // Unterminated comment after a bare mailbox: the
+            // mailbox and the neighbours after the separator
+            // inside the comment all survive.
+            (
+                "maya@example.com (tag, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "maya@example.com (tag; sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "x@w.com, maya@example.com (tag, sam@example.com, lee@example.com",
+                &[
+                    "x@w.com",
+                    "maya@example.com",
+                    "sam@example.com",
+                    "lee@example.com",
+                ],
+            ),
+            (
+                "Team: maya@example.com (tag; sam@example.com;",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "maya@[127.0.0.1] (tag, sam@example.com",
+                &["maya@[127.0.0.1]", "sam@example.com"],
+            ),
+            (
+                "\"a,b\"@example.com (tag, sam@example.com",
+                &["\"a,b\"@example.com", "sam@example.com"],
+            ),
+            // A second unterminated comment in the recovered
+            // tail resyncs the same way.
+            (
+                "maya@example.com (tag, sam@example.com (note, lee@example.com",
+                &["maya@example.com", "sam@example.com", "lee@example.com"],
+            ),
+            // Trailing comment/quote after an angle-addr and
+            // a quote after a bare mailbox keep their closed
+            // reading: that entry is refused, neighbours kept.
+            (
+                "Maya <maya@example.com> (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "Maya <maya@example.com> \"tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@example.com \"tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@example.com \"tag; sam@example.com",
+                &["sam@example.com"],
+            ),
+            // Junk before the mailbox: entry refused as
+            // closed, neighbour recovered.
+            (
+                "Maya maya@example.com (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // Closed comment/quote data is never extracted,
+            // however address-shaped it is.
+            (
+                "maya@example.com (see sam@example.com, lee@example.com), bob@example.com",
+                &["maya@example.com", "bob@example.com"],
+            ),
+            (
+                "maya@example.com \"tag, sam@example.com\", bob@example.com",
+                &["bob@example.com"],
+            ),
+            (
+                "maya@example.com (tag (inner, sam@example.com), lee@example.com), bob@example.com",
+                &["maya@example.com", "bob@example.com"],
+            ),
+            // Escaped separators are data; an escaped
+            // backslash does not escape the separator after it.
+            (
+                r"maya@example.com (tag\, still, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                r"maya@example.com (tag\\, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (r"maya@example.com (tag\, sam@example.com", &[]),
+            (r#"maya@example.com "tag\, sam@example.com"#, &[]),
+            (
+                r#"maya@example.com "tag\\, sam@example.com"#,
+                &["sam@example.com"],
+            ),
+            // A separator inside a nested comment is nested
+            // data; one at the outer level resyncs.
+            ("maya@example.com (tag (inner, sam@example.com", &[]),
+            (
+                "maya@example.com (tag (inner) , sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            // No complete entry before the opener: the
+            // unterminated tail stays untrusted (corpus rule).
+            ("(tag, sam@example.com", &[]),
+            ("Maya (tag, sam@example.com", &[]),
+            ("\"tag, sam@example.com", &[]),
+            ("Maya \"tag, sam@example.com", &[]),
+            // No separator inside the tail: dropped whole.
+            ("maya@example.com (tag", &[]),
+            ("maya@example.com \"tag", &[]),
+            // A closed comment/quote must not leave a stale
+            // resync point for a later unterminated tail.
+            (
+                "maya@example.com (tag), (unterminated, sam@example.com",
+                &["maya@example.com"],
+            ),
+            (
+                "maya@example.com \"tag\", \"unterminated, sam@example.com",
+                &[],
+            ),
+            // Plain entries and closed comments are unchanged.
+            (
+                "maya@example.com (Maya), sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "maya@example.com, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(emails(raw), *expected, "input {raw:?}");
+        }
+        // Seeded placement: however many completed entries
+        // precede it, the entries after the separator inside
+        // the unterminated comment survive.
+        let mut state: u64 = 0x9120_2026_1811;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..64 {
+            let before = (next() % 5) as usize;
+            let after = 1 + (next() % 5) as usize;
+            let mut raw = String::new();
+            let mut expected: Vec<String> = Vec::new();
+            for i in 0..before {
+                raw.push_str(&format!("pre{i}@example.com, "));
+                expected.push(format!("pre{i}@example.com"));
+            }
+            raw.push_str("maya@example.com (tag");
+            expected.push("maya@example.com".to_string());
+            for i in 0..after {
+                raw.push_str(&format!(", post{i}@example.com"));
+                expected.push(format!("post{i}@example.com"));
+            }
+            assert_eq!(emails(&raw), expected, "input {raw:?}");
+        }
+    }
 }
