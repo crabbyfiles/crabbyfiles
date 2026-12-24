@@ -39181,4 +39181,140 @@ mod proof223b_tests {
             "PNG eXIf component value depth cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof291_png_exif_transfer_function_depth_count() {
+        // TransferFunction states one table entry per
+        // possible sample value, or three such tables
+        // (the 256/768-entry forms proof244 pins, and
+        // the three-table agreement with the colour
+        // components checked there): its count is
+        // 2^BitsPerSample or 3 * 2^BitsPerSample, as
+        // ColorMap states 3 * 2^BitsPerSample entries
+        // and GrayResponseCurve 2^BitsPerSample
+        // densities. Beside a stated uniform depth
+        // other than eight bits the pinned 256/768
+        // counts therefore state a table for a depth
+        // the image does not state. Differing sample
+        // depths state no single exponent, as with
+        // ColorMap/GrayResponseCurve, and with no
+        // BitsPerSample the counts state as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let exif = |entries: &[Vec<u8>], extra: &[u8]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(extra);
+            d
+        };
+        // SHORT entries in tag order, external values
+        // past the IFD.
+        let main = |entries: &[(u16, Vec<u16>)]| {
+            let mut at = 8 + 2 + 12 * entries.len() + 4;
+            let mut built = Vec::new();
+            let mut extra = Vec::new();
+            for (tag, values) in entries {
+                let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+                if bytes.len() <= 4 {
+                    let mut field = [0u8; 4];
+                    field[..bytes.len()].copy_from_slice(&bytes);
+                    built.push(entry(*tag, 3, values.len() as u32, field));
+                } else {
+                    built.push(entry(
+                        *tag,
+                        3,
+                        values.len() as u32,
+                        (at as u32).to_le_bytes(),
+                    ));
+                    extra.extend_from_slice(&bytes);
+                    at += bytes.len();
+                    if at % 2 != 0 {
+                        extra.push(0);
+                        at += 1;
+                    }
+                }
+            }
+            rgb(exif(&built, &extra))
+        };
+        let case = |bps: Option<&[u16]>, count: usize| {
+            let mut entries: Vec<(u16, Vec<u16>)> = Vec::new();
+            if let Some(bps) = bps {
+                entries.push((0x0102, bps.to_vec()));
+            }
+            entries.push((0x012D, vec![0; count]));
+            main(&entries)
+        };
+        for (png, label) in [
+            (case(Some(&[8]), 256), "pin: TransferFunction 256 at 8 bits"),
+            (
+                case(Some(&[8, 8, 8]), 768),
+                "pin: TransferFunction 768 at 8 bits",
+            ),
+            (case(None, 256), "pin: TransferFunction 256 no depth stated"),
+            (case(None, 768), "pin: TransferFunction 768 no depth stated"),
+            (
+                case(Some(&[8, 16]), 256),
+                "pin: TransferFunction differing depths unpinned",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (case(Some(&[4]), 256), "TransferFunction 256 at 4 bits"),
+            (case(Some(&[16]), 256), "TransferFunction 256 at 16 bits"),
+            (case(Some(&[1]), 256), "TransferFunction 256 at 1 bit"),
+            (
+                case(Some(&[4, 4, 4]), 768),
+                "TransferFunction 768 at 4 bits",
+            ),
+            (
+                case(Some(&[16, 16, 16]), 768),
+                "TransferFunction 768 at 16 bits",
+            ),
+            (case(Some(&[32]), 768), "TransferFunction 768 at 32 bits"),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf TransferFunction depth count cases wrong: {bad:?}"
+        );
+    }
 }
