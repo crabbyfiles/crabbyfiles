@@ -411,7 +411,7 @@ impl ConfigTree {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut tree = ConfigTree::default();
         let mut skipped = 0usize;
-        for line in text.lines() {
+        for line in config_lines(text) {
             // Leading whitespace only: trailing whitespace is
             // part of a str:/list: value (validate_value
             // accepts it, esc emits it literally), so trimming
@@ -438,6 +438,18 @@ impl ConfigTree {
         }
         Ok((tree, skipped))
     }
+}
+
+/// Lines split on \n, \r\n, or a lone \r. `str::lines()`
+/// misses the lone-CR ending some editors write, which
+/// collapsed the whole file into one corrupt line and lost
+/// every setting. Own exports never carry a literal CR in a
+/// value (esc emits %0D, and validate_value refuses the raw
+/// control char), so a raw CR is always line framing. The
+/// empty segment a \r\n pair yields is a blank line, which
+/// import already skips uncounted.
+fn config_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.split(['\n', '\r'])
 }
 
 fn esc(s: &str) -> String {
@@ -508,7 +520,7 @@ impl ConfigEditorSettings {
         // copies counted (an appended line must not flip it).
         let mut seen_wrapper = false;
         let mut rest = Vec::new();
-        for line in text.lines() {
+        for line in config_lines(text) {
             match line.trim().split_once('=') {
                 Some(("config_editor.show_protected", v)) => match v.trim() {
                     "true" | "false" if !seen_wrapper => {
@@ -785,6 +797,51 @@ mod tests {
         assert_eq!(tree.get("ui.glass"), Some(&ConfigValue::Bool(true)));
         let (tree, skipped) = ConfigTree::import(" \u{feff}ui.theme=str:dark").unwrap();
         assert_eq!(tree.get("ui.theme"), None, "mid-line BOM fabricated a key");
+        assert_eq!(skipped, 1);
+    }
+
+    #[test]
+    fn chief1711_lone_cr_line_endings_round_trip() {
+        // str::lines() splits on \n and \r\n only, so an
+        // export whose line endings an editor converted to
+        // lone CR (classic Mac / some Windows tools) arrived
+        // as ONE line: the wrapper value swallowed the rest
+        // of the file, counted corrupt, and every setting
+        // was lost while the file looked intact.
+        let mut settings = ConfigEditorSettings {
+            show_protected: false,
+            ..Default::default()
+        };
+        settings
+            .tree
+            .set("ui.theme", ConfigValue::Str("dark ".into()))
+            .unwrap();
+        settings
+            .tree
+            .set("ui.glass", ConfigValue::Bool(true))
+            .unwrap();
+        let cr_text = settings.to_text().replace('\n', "\r");
+        let (back, skipped) = ConfigEditorSettings::from_text_counted(&cr_text).unwrap();
+        assert_eq!(skipped, 0, "CR-only own export counted corrupt");
+        assert_eq!(back, settings, "CR-only endings lost settings");
+        // Mixed endings in one file, trailing space before a
+        // CR still part of the str: value, comment uncounted.
+        let (tree, skipped) =
+            ConfigTree::import("# note\rui.theme=str:dark \r\nui.glass=bool:true\nui.size=num:5\r")
+                .unwrap();
+        assert_eq!(skipped, 0, "mixed endings counted corrupt");
+        assert_eq!(
+            tree.get("ui.theme"),
+            Some(&ConfigValue::Str("dark ".into()))
+        );
+        assert_eq!(tree.get("ui.glass"), Some(&ConfigValue::Bool(true)));
+        assert_eq!(tree.get("ui.size"), Some(&ConfigValue::Number(5)));
+        // An escaped %0D is value data, not a line ending:
+        // it still decodes to a control char validate_value
+        // refuses, counted, and fabricates no following key.
+        let (tree, skipped) = ConfigTree::import("ui.note=str:a%0Dui.glass=bool:true").unwrap();
+        assert_eq!(tree.get("ui.note"), None);
+        assert_eq!(tree.get("ui.glass"), None, "escaped CR fabricated a key");
         assert_eq!(skipped, 1);
     }
 
