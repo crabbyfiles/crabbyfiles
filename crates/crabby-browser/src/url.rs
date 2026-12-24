@@ -365,7 +365,10 @@ fn mathematical_alphanumeric_ascii(c: char) -> Option<char> {
 /// letters/digits (U+1D400..=U+1D7FF bold/italic/script/
 /// fraktur/double-struck/sans/monospace, plus the
 /// letterlike symbols filling those alphabets' holes),
-/// so such a spelling is the same host as
+/// and the Roman numerals (U+2160..=U+217F, capital and
+/// small, expanding to one-to-four ASCII letters; the
+/// archaic U+2180.. forms map to non-ASCII and stay
+/// unmapped), so such a spelling is the same host as
 /// the plain form (enclosed/script loopback included),
 /// never a distinct origin. Forms UTS46 maps to
 /// non-alphanumeric ASCII (parenthesized letters to
@@ -448,6 +451,23 @@ fn decode_host_spelling(host: &str) -> Option<String> {
             '\u{209a}' => mapped.push('p'),
             '\u{209b}' => mapped.push('s'),
             '\u{209c}' => mapped.push('t'),
+            // Roman numerals, capital and small: each
+            // expands to its ASCII letter sequence
+            // (I..XII, then L/C/D/M; case kept, callers
+            // lowercase).
+            '\u{2160}'..='\u{217f}' => {
+                const ROMAN: [&str; 16] = [
+                    "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII", "L",
+                    "C", "D", "M",
+                ];
+                let cp = c as u32;
+                let expansion = ROMAN[(cp % 0x10) as usize];
+                if cp < 0x2170 {
+                    mapped.push_str(expansion);
+                } else {
+                    mapped.push_str(&expansion.to_ascii_lowercase());
+                }
+            }
             c => match mathematical_alphanumeric_ascii(c) {
                 Some(ascii) => mapped.push(ascii),
                 None => mapped.push(c),
@@ -2846,5 +2866,100 @@ mod tests {
         ] {
             assert!(parse_absolute(bad).is_none(), "{bad}");
         }
+    }
+    #[test]
+    fn roman_numeral_host_spellings_canonicalize() {
+        // Next UTS46 class after mathematical
+        // alphanumerics: Roman numerals
+        // (U+2160..=U+217F, capital and small) map to
+        // plain ASCII letter sequences in
+        // domain-to-ASCII -- several expand to multiple
+        // letters (VIII, XII) -- so they are the same
+        // host as the ASCII spelling, never a distinct
+        // origin, and Roman-spelled localhost is
+        // loopback, not a public domain. (Verified
+        // against Node's WHATWG URL parser, codepoint
+        // by codepoint.)
+        for (raw, host) in [
+            // Every capital (U+2160..=U+216F) and small
+            // (U+2170..=U+217F) numeral, in order.
+            ("\u{2160}", "i"),
+            ("\u{2161}", "ii"),
+            ("\u{2162}", "iii"),
+            ("\u{2163}", "iv"),
+            ("\u{2164}", "v"),
+            ("\u{2165}", "vi"),
+            ("\u{2166}", "vii"),
+            ("\u{2167}", "viii"),
+            ("\u{2168}", "ix"),
+            ("\u{2169}", "x"),
+            ("\u{216a}", "xi"),
+            ("\u{216b}", "xii"),
+            ("\u{216c}", "l"),
+            ("\u{216d}", "c"),
+            ("\u{216e}", "d"),
+            ("\u{216f}", "m"),
+            ("\u{2170}", "i"),
+            ("\u{2171}", "ii"),
+            ("\u{2172}", "iii"),
+            ("\u{2173}", "iv"),
+            ("\u{2174}", "v"),
+            ("\u{2175}", "vi"),
+            ("\u{2176}", "vii"),
+            ("\u{2177}", "viii"),
+            ("\u{2178}", "ix"),
+            ("\u{2179}", "x"),
+            ("\u{217a}", "xi"),
+            ("\u{217b}", "xii"),
+            ("\u{217c}", "l"),
+            ("\u{217d}", "c"),
+            ("\u{217e}", "d"),
+            ("\u{217f}", "m"),
+        ] {
+            let u = parse_absolute(&format!("https://{raw}.example.com/a"))
+                .unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, format!("{host}.example.com"), "{raw}");
+            assert!(!u.is_local(), "{raw}");
+        }
+        // Multi-letter expansions compose inside a
+        // label, mixed with plain ASCII.
+        for (raw, host) in [
+            (
+                "https://\u{216f}\u{216f}\u{2169}\u{2169}\u{2163}.example.com/a",
+                "mmxxiv.example.com",
+            ),
+            (
+                "https://chapter\u{2177}.example.com/a",
+                "chapterviii.example.com",
+            ),
+            // Percent-encoded UTF-8 Roman decodes, then maps.
+            (
+                "https://%e2%85%bcocalhost.example.com/a",
+                "localhost.example.com",
+            ),
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, host, "{raw}");
+            assert!(!u.is_local(), "{raw}");
+        }
+        // Roman-spelled localhost canonicalizes and
+        // classifies local in every entry point.
+        let roman_localhost = "\u{217c}ocalhost";
+        let local = parse_absolute(&format!("http://{roman_localhost}/app")).unwrap();
+        assert_eq!(local.host, "localhost");
+        assert!(local.is_local());
+        assert!(is_local_host(roman_localhost));
+        assert!(is_local_host(&format!("dev.{roman_localhost}")));
+        assert_eq!(
+            web(&format!("{roman_localhost}:8080/app")).display(),
+            "http://localhost:8080/app"
+        );
+        // A Roman localhost file host is the empty host.
+        assert_eq!(
+            parse_absolute(&format!("file://{roman_localhost}/share"))
+                .unwrap()
+                .host,
+            ""
+        );
     }
 }
