@@ -599,9 +599,10 @@ fn default_port(scheme: &str) -> Option<u16> {
 
 /// Parse an absolute `scheme://authority/path?query#frag` URL
 /// (special schemes other than file also accept any number
-/// of authority slashes, including none). Returns None for
+/// of authority slashes, including none; `file:` follows
+/// its own WHATWG state machine below). Returns None for
 /// anything malformed or with an empty host (except
-/// `file://`, whose host may be empty).
+/// `file:`, whose host may be empty).
 pub fn parse_absolute(raw: &str) -> Option<ParsedUrl> {
     let cleaned = preprocess_url_input(raw);
     let raw = cleaned.as_str();
@@ -646,10 +647,13 @@ pub fn parse_absolute(raw: &str) -> Option<ParsedUrl> {
     // slashes above), so `https:example.com`,
     // `https:/example.com` and `https:///example.com` are
     // the same URL as `https://example.com`, matching
-    // urlpattern. File keeps its own `file://` shape and
-    // non-special schemes still require `://`; an empty
-    // authority after the skipped slashes fails below.
-    let rest = if matches!(scheme.as_str(), "http" | "https" | "ws" | "wss" | "ftp") {
+    // urlpattern. File keeps everything after the colon
+    // for its own state machine below, and non-special
+    // schemes still require `://`; an empty authority
+    // after the skipped slashes fails below.
+    let rest = if scheme == "file" {
+        rest
+    } else if matches!(scheme.as_str(), "http" | "https" | "ws" | "wss" | "ftp") {
         rest.trim_start_matches('/')
     } else {
         rest.strip_prefix("//")?
@@ -662,37 +666,78 @@ pub fn parse_absolute(raw: &str) -> Option<ParsedUrl> {
         Some((a, q)) => (a, Some(encode_url_component(q))),
         None => (before_frag, None),
     };
-    // Windows file URLs: file://C:\path, file://C:/path and
-    // file:///C:/path all mean the local drive path. Normalize
-    // backslashes first so authority/path splitting works.
-    let file_rest;
-    let before_query = if scheme == "file" {
-        file_rest = before_query.replace('\\', "/");
-        &file_rest
-    } else {
-        before_query
-    };
-    let (authority, path) = match before_query.find('/') {
-        Some(i) => (&before_query[..i], &before_query[i..]),
-        None => (before_query, "/"),
-    };
     if scheme == "file" {
-        let drive = authority.len() == 2
-            && authority.as_bytes()[0].is_ascii_alphabetic()
-            && authority.as_bytes()[1] == b':';
-        let (host, path) = if drive {
-            (String::new(), format!("/{authority}{path}"))
-        } else {
-            (
-                canonicalize_ip_host(
+        // WHATWG file state machine (backslashes already
+        // became slashes above): only `//` introduces an
+        // authority. One slash, no slash, or a bare
+        // relative segment is a local path with an empty
+        // host, so `file:/tmp/x`, `file:tmp/x` and
+        // `file:///tmp/x` are one URL. A localhost
+        // authority is the empty host, never a distinct
+        // origin; other hosts (including `sub.localhost`)
+        // stay. `|` is the legacy drive-letter colon:
+        // `file:C|/x`, `file:/C|/x`, `file:///C|/x` and
+        // `file://C|/x` all mean `/C:/x`, as `file://C:/x`
+        // already did. A file authority takes no port or
+        // userinfo: the host decode below refuses the
+        // `:`/`@` spellings instead of dropping them.
+        let drive_pipe = |path: &str| -> String {
+            let b = path.as_bytes();
+            if b.len() >= 3
+                && b[0] == b'/'
+                && b[1].is_ascii_alphabetic()
+                && b[2] == b'|'
+                && (b.len() == 3 || b[3] == b'/')
+            {
+                format!("/{}:{}", &path[1..2], &path[3..])
+            } else {
+                path.to_string()
+            }
+        };
+        let (host, path) = if let Some(after) = before_query.strip_prefix("//") {
+            let (authority, path) = match after.find('/') {
+                Some(i) => (&after[..i], &after[i..]),
+                None => (after, "/"),
+            };
+            let drive = authority.len() == 2
+                && authority.as_bytes()[0].is_ascii_alphabetic()
+                && matches!(authority.as_bytes()[1], b':' | b'|');
+            if drive {
+                (String::new(), format!("/{}:{path}", &authority[..1]))
+            } else if let Some(stripped) = authority.strip_prefix('[') {
+                // Bracketed IPv6 file host, canonicalized
+                // like any other scheme's; no tail (port).
+                let (h, tail) = stripped.split_once(']')?;
+                if !tail.is_empty() {
+                    return None;
+                }
+                h.parse::<std::net::Ipv6Addr>().ok()?;
+                (
+                    canonicalize_ip_host(&h.to_ascii_lowercase()),
+                    drive_pipe(path),
+                )
+            } else {
+                let host = canonicalize_ip_host(
                     decode_host_spelling(authority)?
                         .to_lowercase()
                         .trim_end_matches('.'),
-                ),
-                path.to_string(),
-            )
+                );
+                let host = if host == "localhost" {
+                    String::new()
+                } else {
+                    host
+                };
+                (host, drive_pipe(path))
+            }
+        } else {
+            let path = if before_query.starts_with('/') {
+                before_query.to_string()
+            } else {
+                format!("/{before_query}")
+            };
+            (String::new(), drive_pipe(&path))
         };
-        if !host.is_empty() && host != "localhost" && !host_is_valid(&host) {
+        if !host.is_empty() && !host_is_valid(&host) {
             return None;
         }
         return Some(ParsedUrl {
@@ -704,6 +749,10 @@ pub fn parse_absolute(raw: &str) -> Option<ParsedUrl> {
             fragment: fragment.filter(|f| !f.is_empty()),
         });
     }
+    let (authority, path) = match before_query.find('/') {
+        Some(i) => (&before_query[..i], &before_query[i..]),
+        None => (before_query, "/"),
+    };
     // Strip any userinfo; we never store credentials in history.
     let authority = authority.rsplit('@').next().unwrap_or(authority);
     let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
@@ -2060,15 +2109,14 @@ mod tests {
             parse_absolute("file://127%2e1/share").unwrap().host,
             "127.0.0.1"
         );
-        assert_eq!(
-            parse_absolute("file://%6cocalhost/share").unwrap().host,
-            "localhost"
-        );
+        // A decoded localhost file host canonicalizes to
+        // the empty host (WHATWG file host state).
+        assert_eq!(parse_absolute("file://%6cocalhost/share").unwrap().host, "");
         assert_eq!(
             parse_absolute("file://localhost\u{3002}/share")
                 .unwrap()
                 .host,
-            "localhost"
+            ""
         );
         // Decoding happens once and never conjures authority
         // structure: encoded slash/@/colon/brackets/space/NUL,
