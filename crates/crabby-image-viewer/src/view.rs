@@ -380,6 +380,12 @@ pub fn blit_transformed(
     let y1 = (clip.bottom() * k).ceil() as i32;
     let (fw, fh) = (fb.width() as i32, fb.height() as i32);
     let pixels = fb.pixels_mut();
+    // An over-cap framebuffer reports its claimed dims
+    // with empty storage; indexing it panicked. A forged
+    // dims/storage mismatch is not paintable.
+    if fw <= 0 || fh <= 0 || pixels.len() as u64 != fw as u64 * fh as u64 {
+        return;
+    }
     for fy in y0.max(0)..y1.min(fh) {
         let ly = (fy as f32 + 0.5) / k;
         for fx in x0.max(0)..x1.min(fw) {

@@ -1494,6 +1494,15 @@ pub fn jpeg_segments(data: &[u8]) -> (Vec<JpegSegment>, AuditReport) {
             }
             0xE1 => {
                 let body = &data[payload.clone()];
+                if body.starts_with(b"http://ns.adobe.com/xmp/extension/\0") {
+                    // Extension carrier: the reader voids
+                    // the whole XMP packet beside one, audit
+                    // recognised neither it nor the conflict.
+                    report.error(
+                        "jpeg-xmp-extension-carrier",
+                        "XMP extension APP1 segment present",
+                    );
+                }
                 let what = if body.starts_with(b"Exif\0\0") {
                     Some(("EXIF", "jpeg-exif-present"))
                 } else if body.starts_with(b"http://ns.adobe.com/xap/1.0/\0") {
@@ -2178,6 +2187,7 @@ pub fn png_chunks(data: &[u8]) -> (Vec<PngChunk>, AuditReport) {
     let mut plte_entries = 0usize;
     let mut frame_has_data = true;
     let mut splt_names: HashSet<Vec<u8>> = HashSet::new();
+    let mut seen_xmp_carrier = false;
     let mut trns_before_plte = false;
     let mut bkgd_before_plte = false;
     let mut interlace = 0u8;
@@ -2772,6 +2782,17 @@ pub fn png_chunks(data: &[u8]) -> (Vec<PngChunk>, AuditReport) {
                 // XMP-carrying text chunks get the packet
                 // sub-audit: garbage XMP audited clean.
                 if body.starts_with(b"XML:com.adobe.xmp\0") {
+                    if seen_xmp_carrier {
+                        // Two XMP carriers: the reader voids
+                        // the packet as ambiguous; audit
+                        // checked each in isolation and
+                        // reported info only.
+                        report.error(
+                            "png-duplicate-xmp-carrier",
+                            "second XML:com.adobe.xmp text chunk",
+                        );
+                    }
+                    seen_xmp_carrier = true;
                     let rest = &body[b"XML:com.adobe.xmp\0".len()..];
                     let packet: Option<Vec<u8>> =
                         match &kind {
@@ -3563,7 +3584,11 @@ fn gif_lzw_exact(stream: &[u8], min_code: u8, want: u64, table_entries: usize) -
         }
         first_code = false;
         if code == clear {
-            dict = fresh(clear);
+            // Literals 0..clear are never overwritten, so
+            // truncating restores the fresh dictionary;
+            // rebuilding it per clear code made clear-code
+            // spam allocate/write 256 entries per code.
+            dict.truncate(clear as usize);
             next_code = eoi + 1;
             width = min_code + 1;
             prev = None;
@@ -4265,7 +4290,11 @@ pub fn audit_bmp(data: &[u8]) -> AuditReport {
         Some(need) => {
             // Palette RGBQUAD reserved bytes are zero.
             let palette_at = 14 + dib_size as u64;
-            for i in 0..palette_entries {
+            // Bound by the palette a bpp<=8 image can
+            // carry: raw biClrUsed=0xFFFFFFFF iterated
+            // ~4.3 billion failing reads over a tiny file
+            // (the over-count is already errored above).
+            for i in 0..palette_entries.min(256) {
                 if data
                     .get((palette_at + i * 4 + 3) as usize)
                     .is_some_and(|&b| b != 0)
@@ -6646,6 +6675,13 @@ pub fn audit_pfm(data: &[u8]) -> AuditReport {
         pos += 2;
     } else {
         pos += 1;
+    }
+    if pos > data.len() {
+        // Scale token ended exactly at EOF: no separator
+        // or body follows, and the sample slice below
+        // panicked on the past-end start.
+        report.error("pfm-truncated-body", "header ends at EOF with no body");
+        pos = data.len();
     }
     let w: u64 = tokens[0].parse().unwrap_or(0);
     let h: u64 = tokens[1].parse().unwrap_or(0);

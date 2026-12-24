@@ -387,6 +387,12 @@ pub(crate) fn container_has_image(data: &[u8]) -> bool {
             // CRC-intact: a bad IDAT CRC (or, for a palette
             // image, a bad PLTE CRC) reported XMP for bytes
             // strip/embed/audit refuse.
+            if kind == b"IHDR" && pos != 8 {
+                // A second IHDR is a second geometry claim:
+                // strip/embed/audit refuse it, the reader
+                // claimed metadata under the first.
+                return false;
+            }
             if kind == b"IDAT" || (kind == b"PLTE" && ihdr_facts.3 == 3) {
                 let stored = u32::from_be_bytes(data[end - 4..end].try_into().unwrap());
                 if crate::hostile::crc32(&data[pos + 4..pos + 8 + len]) != stored {
@@ -484,6 +490,15 @@ pub(crate) fn container_has_image(data: &[u8]) -> bool {
         let mut canvas: Option<(u64, u64)> = None;
         let mut still: Option<(u64, u64)> = None;
         let mut frames = 0usize;
+        // VP8X flag/order parity with audit: reserved
+        // bytes/bits, flags claiming absent chunks (or
+        // chunks the flags deny), EXIF/XMP before the
+        // image, and ALPH beside VP8L all audit as errors
+        // while the reader claimed the packet.
+        let mut vp8x_flags: Option<u8> = None;
+        let mut have: Vec<[u8; 4]> = Vec::new();
+        let mut still_alpha = false;
+        let mut frame_alpha = false;
         let mut pos = 12usize;
         while pos + 8 <= end {
             let kind: [u8; 4] = data[pos..pos + 4].try_into().unwrap();
@@ -491,11 +506,22 @@ pub(crate) fn container_has_image(data: &[u8]) -> bool {
             let Some(body) = data.get(pos + 8..pos + 8 + len) else {
                 return false;
             };
+            if matches!(&kind, b"EXIF" | b"XMP ") && still.is_none() && frames == 0 {
+                return false; // metadata before the image chunk
+            }
+            if &kind == b"ALPH" {
+                still_alpha = true;
+            }
+            have.push(kind);
             match &kind {
                 b"VP8X" => {
                     if canvas.is_some() || pos != 12 || body.len() != 10 {
                         return false;
                     }
+                    if body[1] != 0 || body[2] != 0 || body[3] != 0 || body[0] & 0b1100_0001 != 0 {
+                        return false; // reserved bytes/flag bits
+                    }
+                    vp8x_flags = Some(body[0]);
                     canvas = webp_canvas(body);
                     if canvas.is_none() {
                         return false;
@@ -519,6 +545,16 @@ pub(crate) fn container_has_image(data: &[u8]) -> bool {
                     {
                         return false;
                     }
+                    if &kind == b"VP8L" {
+                        if have.contains(b"ALPH") {
+                            return false; // ALPH beside VP8L
+                        }
+                        if body.len() >= 5
+                            && (u32::from_le_bytes(body[1..5].try_into().unwrap()) >> 28) & 1 != 0
+                        {
+                            still_alpha = true;
+                        }
+                    }
                     still = Some(dims);
                 }
                 b"ANMF" => {
@@ -537,12 +573,24 @@ pub(crate) fn container_has_image(data: &[u8]) -> bool {
                         let Some(sub_body) = sub.get(8..8 + sub_len) else {
                             return false;
                         };
+                        if &sub_kind == b"ALPH" {
+                            frame_alpha = true;
+                        }
                         if matches!(&sub_kind, b"VP8 " | b"VP8L") {
                             if frame_image
                                 || crate::hostile::webp_image_dims(&sub_kind, sub_body)
                                     != Some((fw, fh))
                             {
                                 return false;
+                            }
+                            if &sub_kind == b"VP8L"
+                                && sub_body.len() >= 5
+                                && sub_body[0] == 0x2F
+                                && (u32::from_le_bytes(sub_body[1..5].try_into().unwrap()) >> 28)
+                                    & 1
+                                    != 0
+                            {
+                                frame_alpha = true;
                             }
                             frame_image = true;
                         }
@@ -571,6 +619,21 @@ pub(crate) fn container_has_image(data: &[u8]) -> bool {
         }
         if pos != end {
             return false;
+        }
+        if let Some(flags) = vp8x_flags {
+            if (flags & 0x10 != 0) != (still_alpha || frame_alpha) {
+                return false;
+            }
+            for (bit, kind) in [
+                (0x20u8, *b"ICCP"),
+                (0x08, *b"EXIF"),
+                (0x04, *b"XMP "),
+                (0x02, *b"ANIM"),
+            ] {
+                if (flags & bit != 0) != have.contains(&kind) {
+                    return false;
+                }
+            }
         }
         match (still, frames, canvas) {
             // A still image must be the canvas the VP8X
@@ -5504,6 +5567,20 @@ fn strip_webp(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
                         .into(),
                 );
             }
+            // A still image must be the canvas the VP8X
+            // declares (reader gate/audit parity): strip
+            // certified the mismatch and embed wrote a
+            // packet that does not read back.
+            if let Some(canvas) = canvas {
+                let kind4: [u8; 4] = kind.try_into().unwrap();
+                if crate::hostile::webp_image_dims(&kind4, &data[pos + 8..pos + 8 + len])
+                    != Some(canvas)
+                {
+                    return Err(
+                        "strip metadata: WebP image header does not match the VP8X canvas".into(),
+                    );
+                }
+            }
             seen_image = true;
             seen_still = true;
         }
@@ -6637,6 +6714,17 @@ fn embed_webp(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
                 return Err(
                     "embed XMP: WebP image chunk header is unreadable/over the pixel cap".into(),
                 );
+            }
+            // Still-vs-canvas parity with strip/reader/audit.
+            if let Some(canvas) = canvas {
+                let kind4: [u8; 4] = kind.try_into().unwrap();
+                if crate::hostile::webp_image_dims(&kind4, &data[pos + 8..pos + 8 + len])
+                    != Some(canvas)
+                {
+                    return Err(
+                        "embed XMP: WebP image header does not match the VP8X canvas".into(),
+                    );
+                }
             }
             seen_image = true;
             seen_still = true;
