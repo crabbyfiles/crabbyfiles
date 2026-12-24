@@ -789,6 +789,17 @@ pub fn execute_batch<E: ActuatorExecutor + ?Sized>(
         .refusals
         .iter()
         .any(|(action, _)| *action == IdleAction::Lock);
+    // Recorded refusals bind every action (proof28), not
+    // only Lock: a hand-built batch carrying both a plan and
+    // a refusal for one action is a shape plan_batch never
+    // emits, and the plan must not run.
+    let recorded_refusal = |action: IdleAction| {
+        batch
+            .refusals
+            .iter()
+            .find(|(a, _)| *a == action)
+            .map(|(_, reason)| reason.as_str())
+    };
     // Stable sort: declaration order, input order within an
     // action. `plan_batch` already emits this order, so its
     // batches are unaffected.
@@ -799,7 +810,9 @@ pub fn execute_batch<E: ActuatorExecutor + ?Sized>(
     // when its argv is the planner's command for the action
     // (a forged plan is refused below, not planned).
     let candidate = |action: IdleAction| plans.iter().copied().find(|p| p.action == action);
-    let runnable = |action: IdleAction| candidate(action).is_some_and(argv_matches_action);
+    let runnable = |action: IdleAction| {
+        recorded_refusal(action).is_none() && candidate(action).is_some_and(argv_matches_action)
+    };
     let hibernate_runnable = runnable(IdleAction::HibernateRequest);
     // A suspend that will actually be attempted: a runnable
     // sleep/hibernate not already blocked by a recorded
@@ -822,6 +835,16 @@ pub fn execute_batch<E: ActuatorExecutor + ?Sized>(
             None
         };
         seen.push(plan.action);
+        if let Some(reason) = recorded_refusal(plan.action) {
+            if plan.action == IdleAction::Lock {
+                lock_blocked = true;
+            }
+            results.push((
+                plan.action,
+                Err(format!("not attempted: recorded refusal: {reason}")),
+            ));
+            continue;
+        }
         if let Some(reason) = coalesced {
             results.push((plan.action, Err(format!("not attempted: {reason}"))));
             continue;

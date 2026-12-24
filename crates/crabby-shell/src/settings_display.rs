@@ -863,6 +863,8 @@ pub enum DisplayError {
     NoMonitors,
     DuplicateMonitor(MonitorId),
     UnknownMonitor(MonitorId),
+    /// Enabled monitor enumerated but not connected (proof28).
+    DisconnectedMonitor(MonitorId),
     NoPrimary,
     MultiplePrimaries,
     PrimaryDisabled(MonitorId),
@@ -887,7 +889,10 @@ pub enum DisplayError {
     InvalidPosition(MonitorId),
     MirrorResolutionMismatch,
     InvalidSleepTimeout(u16),
-    ParseError { line: usize, message: String },
+    ParseError {
+        line: usize,
+        message: String,
+    },
     PermissionDenied(AgentPermission),
 }
 
@@ -898,6 +903,7 @@ impl fmt::Display for DisplayError {
             NoMonitors => write!(f, "no displays configured"),
             DuplicateMonitor(id) => write!(f, "duplicate display {id}"),
             UnknownMonitor(id) => write!(f, "unknown display {id}"),
+            DisconnectedMonitor(id) => write!(f, "display {id} is not connected"),
             NoPrimary => write!(f, "no primary display selected"),
             MultiplePrimaries => write!(f, "more than one primary display"),
             PrimaryDisabled(id) => write!(f, "primary display {id} is disabled"),
@@ -1015,10 +1021,34 @@ impl DisplaySettings {
             if !m.mode.refresh.is_valid() {
                 return Err(DisplayError::InvalidRefresh(m.id.clone(), m.mode.refresh));
             }
-            if let Some(info) = infos.iter().find(|i| i.id == m.id) {
-                if !info.supports_mode(m.mode) {
+            // When hardware was enumerated, an enabled monitor
+            // must be in it and connected (proof28): a primary
+            // that is unplugged or never enumerated is not
+            // ready. Disabled stored monitors may be absent
+            // (docked/undocked profiles), and empty `infos`
+            // means enumeration unknown, not failure.
+            if m.enabled && !infos.is_empty() {
+                match infos.iter().find(|i| i.id == m.id) {
+                    None => return Err(DisplayError::UnknownMonitor(m.id.clone())),
+                    Some(info) if !info.connected => {
+                        return Err(DisplayError::DisconnectedMonitor(m.id.clone()));
+                    }
+                    Some(info) => {
+                        if !info.supports_mode(m.mode) {
+                            return Err(DisplayError::UnsupportedMode(m.id.clone(), m.mode));
+                        }
+                    }
+                }
+            } else if let Some(info) = infos.iter().find(|i| i.id == m.id) {
+                if info.connected && !info.supports_mode(m.mode) {
                     return Err(DisplayError::UnsupportedMode(m.id.clone(), m.mode));
                 }
+            }
+            if m.hdr.sdr_brightness_pct > 100 {
+                return Err(DisplayError::InvalidBrightness(
+                    m.id.clone(),
+                    m.hdr.sdr_brightness_pct,
+                ));
             }
             if !m.scale.is_valid() {
                 return Err(DisplayError::InvalidScale(m.id.clone(), m.scale.percent));
@@ -1069,7 +1099,12 @@ impl DisplaySettings {
                 }
             }
             if m.color.space == ColorSpace::CustomIcc
-                && m.color.icc_profile.as_deref().unwrap_or("").is_empty()
+                && m.color
+                    .icc_profile
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .is_empty()
             {
                 return Err(DisplayError::MissingIccProfile(m.id.clone()));
             }
@@ -1381,6 +1416,16 @@ impl DisplaySettings {
                         let Some((id, field)) = rest.split_once('.') else {
                             return Err(err(line, "expected monitor.<id>.<field>"));
                         };
+                        if id.trim().is_empty() {
+                            return Err(err(line, "empty monitor id"));
+                        }
+                        if !MONITOR_FIELDS.contains(&field) {
+                            // Unknown monitor field: ignore the
+                            // line entirely (proof28). Creating
+                            // the monitor first manufactured an
+                            // enabled display from a typo.
+                            continue;
+                        }
                         // Key by the sanitised id (proof27): raw
                         // ids that sanitise alike are one monitor,
                         // not two entries with the same MonitorId.
@@ -1443,7 +1488,12 @@ impl DisplaySettings {
                                 m.color.space = ColorSpace::from_name(value)
                                     .ok_or_else(|| err(line, "unknown color space"))?
                             }
-                            "icc_profile" => m.color.icc_profile = Some(value.to_string()),
+                            "icc_profile" => {
+                                if value.is_empty() || value.chars().any(|c| c.is_control()) {
+                                    return Err(err(line, "empty or control icc_profile"));
+                                }
+                                m.color.icc_profile = Some(value.to_string())
+                            }
                             "color_temperature_k" => {
                                 m.color.temperature_k =
                                     Some(parse_range(value, 1000, 12000)? as u16)
@@ -1514,10 +1564,16 @@ impl DisplaySettings {
             }
         }
         if nl_custom {
-            settings.night_light.schedule = NightLightSchedule::Custom {
-                start: nl_start.unwrap_or(21 * 60),
-                end: nl_end.unwrap_or(7 * 60),
+            // Both bounds required (proof28): inventing
+            // 21:00-07:00 for a half-written custom schedule
+            // is a silent repair.
+            let (Some(start), Some(end)) = (nl_start, nl_end) else {
+                return Err(err(
+                    text.lines().count().max(1),
+                    "custom night light schedule needs start and end minutes",
+                ));
             };
+            settings.night_light.schedule = NightLightSchedule::Custom { start, end };
         }
         settings.monitors = order.iter().filter_map(|id| monitors.remove(id)).collect();
         Ok(settings)
@@ -2289,11 +2345,17 @@ pub fn parse_displayplacer_list(text: &str) -> Option<(String, Option<Resolution
             }
         } else if id.is_some() {
             if let Some(rest) = line.strip_prefix("Resolution:") {
-                return Some((id?, Resolution::parse(rest.trim())));
+                let id = id?;
+                // Empty id is not an identity (proof28): the
+                // caller's hex/all() check is vacuous on "".
+                if id.is_empty() {
+                    return None;
+                }
+                return Some((id, Resolution::parse(rest.trim())));
             }
         }
     }
-    id.map(|i| (i, None))
+    id.filter(|i| !i.is_empty()).map(|i| (i, None))
 }
 
 /// Fixed Windows mode-set template. Only validated integers are

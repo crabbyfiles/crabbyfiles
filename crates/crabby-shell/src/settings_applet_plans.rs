@@ -98,7 +98,16 @@ impl MemberMedia {
 }
 
 fn valid_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= MAX_PLAN_ID_LEN && id.chars().all(|c| !c.is_control())
+    // Same strict shape as valid_display_id (proof28):
+    // whitespace-only, space-bearing, or option-like ids are
+    // not identities, and a padded twin must not read as a
+    // distinct member/profile.
+    !id.is_empty()
+        && id.len() <= MAX_PLAN_ID_LEN
+        && !id.starts_with(['.', '-'])
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 // ------------------------------------------------------------ storage spaces
@@ -724,13 +733,30 @@ pub fn plan_optimize(drives: &[OptimizeDriveInput]) -> Result<OptimizePlan, Vec<
     let mut seen_mounts: Vec<String> = Vec::new();
     for drive in drives {
         let mount = drive.mount.trim();
-        if mount.is_empty() || mount.len() > MAX_MOUNT_LEN || mount.chars().any(|c| c.is_control())
+        // Mounts are absolute paths with no parent component
+        // (proof28, mirroring the color planner's profile
+        // paths): relative, option-like, or `..`-escaping
+        // mounts are not actionable TRIM targets.
+        if mount.is_empty()
+            || mount.len() > MAX_MOUNT_LEN
+            || mount.chars().any(|c| c.is_control())
+            || !mount.starts_with('/')
+            || mount.split('/').any(|component| component == "..")
         {
             refusals.push(OptimizeRefusal::InvalidMount {
                 mount: drive.mount.clone(),
             });
         }
-        if seen_mounts.iter().any(|m| m == mount) {
+        // Canonically identical mounts are duplicates:
+        // `/` vs `//`, `/mnt/a` vs `/mnt/a/`.
+        let canonical_mount = {
+            let parts: Vec<&str> = mount
+                .split('/')
+                .filter(|c| !c.is_empty() && *c != ".")
+                .collect();
+            format!("/{}", parts.join("/"))
+        };
+        if seen_mounts.iter().any(|m| m == &canonical_mount) {
             let refusal = OptimizeRefusal::DuplicateMount {
                 mount: mount.to_string(),
             };
@@ -738,7 +764,7 @@ pub fn plan_optimize(drives: &[OptimizeDriveInput]) -> Result<OptimizePlan, Vec<
                 refusals.push(refusal);
             }
         } else {
-            seen_mounts.push(mount.to_string());
+            seen_mounts.push(canonical_mount);
         }
         let filesystem = drive.filesystem.trim();
         if filesystem.is_empty()

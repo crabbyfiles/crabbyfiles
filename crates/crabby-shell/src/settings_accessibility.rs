@@ -994,6 +994,15 @@ impl AgentAccessSettings {
         if !self.audit.enabled {
             return Permission::Deny;
         }
+        // An audit log configured to retain nothing is the
+        // silent unlogged Allow proof27 banned, through a
+        // sibling field (proof28): retention/max-entries
+        // outside the ranges validate() accepts deny here.
+        if !(1..=365).contains(&self.audit.retention_days)
+            || !(100..=1_000_000).contains(&self.audit.max_entries)
+        {
+            return Permission::Deny;
+        }
         let requested = self
             .grants
             .iter()

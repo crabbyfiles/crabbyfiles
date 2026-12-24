@@ -204,12 +204,16 @@ pub fn format_bytes(bytes: u64) -> String {
 /// Compare dotted numeric versions (`1.10.0` > `1.9.9`); non-numeric
 /// suffixes compare lexically per component. Returns -1/0/1.
 pub fn compare_versions(a: &str, b: &str) -> i32 {
-    let parts = |v: &str| -> Vec<(u64, String)> {
+    // Numeric components compare as digit strings (proof28):
+    // a component past u64 must not parse-fail to 0 and read
+    // as older than 1.0.
+    let parts = |v: &str| -> Vec<(String, String)> {
         v.trim_start_matches('v')
             .split('.')
             .map(|p| {
                 let digits: String = p.chars().take_while(|c| c.is_ascii_digit()).collect();
-                (digits.parse().unwrap_or(0), p[digits.len()..].to_string())
+                let numeric = digits.trim_start_matches('0').to_string();
+                (numeric, p[digits.len()..].to_string())
             })
             .collect()
     };
@@ -217,8 +221,15 @@ pub fn compare_versions(a: &str, b: &str) -> i32 {
     for i in 0..pa.len().max(pb.len()) {
         let (na, sa) = pa.get(i).cloned().unwrap_or_default();
         let (nb, sb) = pb.get(i).cloned().unwrap_or_default();
-        if na != nb {
-            return if na < nb { -1 } else { 1 };
+        // Longer digit string (leading zeros stripped) is the
+        // larger number; equal length compares lexically.
+        let numeric = na.len().cmp(&nb.len()).then_with(|| na.cmp(&nb));
+        if numeric != std::cmp::Ordering::Equal {
+            return if numeric == std::cmp::Ordering::Less {
+                -1
+            } else {
+                1
+            };
         }
         // A bare release outranks a suffixed pre-release (1.0 > 1.0rc1).
         match (sa.is_empty(), sb.is_empty()) {
@@ -964,10 +975,26 @@ impl OptionalFeatures {
             }
             Ok(plan)
         } else {
+            // Transitive installed dependents (proof28): an
+            // installed feature depending through an
+            // uninstalled intermediate still breaks if this
+            // feature goes, so walk the reverse-dependency
+            // closure, not only direct dependents.
+            let mut closure: Vec<String> = vec![id.to_string()];
+            let mut i = 0;
+            while i < closure.len() {
+                let current = closure[i].clone();
+                for f in &self.features {
+                    if f.dependencies.iter().any(|d| d == &current) && !closure.contains(&f.id) {
+                        closure.push(f.id.clone());
+                    }
+                }
+                i += 1;
+            }
             let dependents: Vec<String> = self
                 .features
                 .iter()
-                .filter(|f| f.installed && f.id != id && f.dependencies.iter().any(|d| d == id))
+                .filter(|f| f.installed && f.id != id && closure.contains(&f.id))
                 .map(|f| f.id.clone())
                 .collect();
             if !dependents.is_empty() {
@@ -1301,6 +1328,23 @@ pub fn apply_uninstall(
     if !app.uninstallable() {
         return Err(AppsError::SystemAppProtected(plan.app_id.clone()));
     }
+    // Plan coherence (proof28): confirmation was typed for
+    // plan.app_name, so a different app that later took the
+    // id must not be uninstalled under it; and startup ids
+    // build() only ever fills with the app's own id, so a
+    // forged plan naming another app's startup entry is
+    // refused before anything mutates.
+    if !plan.app_name.trim().eq_ignore_ascii_case(app.name.trim())
+        || plan.startup_entry_ids.iter().any(|id| id != &plan.app_id)
+    {
+        return Err(AppsError::ConfirmationMismatch);
+    }
+    // Reclaim is recomputed from the app, never trusted from
+    // a hand-built plan.
+    let reclaim_bytes = app
+        .size_bytes
+        .saturating_add(app.cache_bytes)
+        .saturating_add(if plan.remove_data { app.data_bytes } else { 0 });
     apps.remove(&plan.app_id)?;
     let removed_defaults = defaults.remove_owned_by(&plan.app_id);
     let mut removed_startup_entries = 0;
@@ -1313,7 +1357,7 @@ pub fn apply_uninstall(
     plan.state = PlanState::Executed;
     Ok(UninstallOutcome {
         app_id: plan.app_id.clone(),
-        reclaimed_bytes: plan.reclaim_bytes,
+        reclaimed_bytes: reclaim_bytes,
         removed_defaults,
         removed_startup_entries,
         revoked_permissions,
@@ -2938,7 +2982,7 @@ pub fn execute_uninstall_with(
         a.leg_refused(&label, "system app is protected from uninstall");
         return a.finish("Uninstall");
     }
-    if plan.app_id != app.id {
+    if plan.app_id != app.id || !plan.app_name.trim().eq_ignore_ascii_case(app.name.trim()) {
         a.leg_refused(&label, "plan does not match the app");
         return a.finish("Uninstall");
     }

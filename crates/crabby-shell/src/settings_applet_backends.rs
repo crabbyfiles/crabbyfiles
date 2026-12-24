@@ -689,6 +689,14 @@ fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
                     )
                 })
                 .collect();
+            // Canonical scalar values, for the verbatim check
+            // below (proof28).
+            let canonical_scalars: std::collections::BTreeMap<&str, &str> = canonical
+                .lines()
+                .filter_map(|l| l.split_once('='))
+                .filter(|(k, _)| !matches!(k.trim(), "wake_timer" | "app_policy"))
+                .map(|(k, v)| (k.trim(), v.trim()))
+                .collect();
             let mut seen_scalars: std::collections::BTreeSet<&str> =
                 std::collections::BTreeSet::new();
             for line in text.lines() {
@@ -725,6 +733,18 @@ fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
                 if bool_keys.contains(key) && !matches!(value, "true" | "false") {
                     return Err(format!(
                         "power state refused: {key} is not a boolean: {value:?}"
+                    ));
+                }
+                // Every scalar must survive verbatim (proof28):
+                // garbage numeric/enum/timeout/permission values
+                // parse() silently defaults, out-of-range values
+                // sanitized() silently clamps, and a sensitive
+                // Allow silently downgrades — none of those is
+                // the state the caller wrote, so the strict
+                // backend refuses instead of laundering it.
+                if canonical_scalars.get(key) != Some(&value) {
+                    return Err(format!(
+                        "power state refused: {key}={value:?} does not survive canonicalisation"
                     ));
                 }
             }
@@ -1322,14 +1342,14 @@ pub fn sync_module(
         }
         applied.push((key.clone(), translated));
     }
-    let (canonical, skipped) = canonical_text(module, &lines.join("\n"))?;
+    let (mut canonical, mut skipped) = canonical_text(module, &lines.join("\n"))?;
     // Probes canonicalize per override; bound that work
     // for pathological override sets (exact-match counting
     // still applies beyond the cap).
     let allow_probes = applied.len() <= 256;
-    let merged = applied
+    let surviving: Vec<bool> = applied
         .iter()
-        .filter(|(key, translated)| {
+        .map(|(key, translated)| {
             override_survives(
                 module,
                 &base_lines,
@@ -1339,7 +1359,31 @@ pub fn sync_module(
                 allow_probes,
             )
         })
-        .count();
+        .collect();
+    if surviving.iter().any(|ok| !ok) {
+        // An unmerged override "stays stored-only" (proof28):
+        // rebuild from the base plus only the surviving
+        // overrides, so a garbage value cannot reset an
+        // existing backend value to the model default on its
+        // way through the merge.
+        let mut rebuilt = base_lines.clone();
+        for ((key, translated), ok) in applied.iter().zip(&surviving) {
+            if !ok {
+                continue;
+            }
+            match rebuilt
+                .iter()
+                .position(|l| l.split_once('=').map(|(k, _)| k.trim()) == Some(key.as_str()))
+            {
+                Some(i) => rebuilt[i] = format!("{key}={translated}"),
+                None => rebuilt.push(format!("{key}={translated}")),
+            }
+        }
+        let (rebuilt_canonical, rebuilt_skipped) = canonical_text(module, &rebuilt.join("\n"))?;
+        canonical = rebuilt_canonical;
+        skipped = rebuilt_skipped;
+    }
+    let merged = surviving.iter().filter(|ok| **ok).count();
     let mut report = SyncReport {
         state_file: state_file(roots, module),
         merged,
