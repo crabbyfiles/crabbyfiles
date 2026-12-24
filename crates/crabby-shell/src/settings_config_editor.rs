@@ -74,7 +74,22 @@ impl ConfigValue {
             ConfigValue::Number(n) => format!("num:{n}"),
             ConfigValue::Bool(b) => format!("bool:{b}"),
             ConfigValue::List(items) => {
-                let joined: Vec<String> = items.iter().map(|i| esc(i)).collect();
+                // An empty item encodes as %00: esc() never
+                // emits it (a literal "%00" item escapes to
+                // "%2500", and NUL itself is a control char
+                // validate_value refuses), and without a marker
+                // a one-item list holding "" would export as
+                // bare `list:` — the empty list's text.
+                let joined: Vec<String> = items
+                    .iter()
+                    .map(|i| {
+                        if i.is_empty() {
+                            "%00".to_string()
+                        } else {
+                            esc(i)
+                        }
+                    })
+                    .collect();
                 format!("list:{}", joined.join("|"))
             }
         }
@@ -96,7 +111,13 @@ impl ConfigValue {
                 if rest.is_empty() {
                     return Some(ConfigValue::List(Vec::new()));
                 }
-                let items: Vec<String> = rest.split('|').map(unesc).collect();
+                // %00 is the empty-item marker to_text emits;
+                // legacy empty items around separators (and
+                // bare `list:` above) keep their meaning.
+                let items: Vec<String> = rest
+                    .split('|')
+                    .map(|i| if i == "%00" { String::new() } else { unesc(i) })
+                    .collect();
                 if items.len() > MAX_LIST_ITEMS {
                     return None;
                 }
@@ -675,6 +696,45 @@ mod tests {
         );
         assert_eq!(hand.get("ui.glass"), Some(&ConfigValue::Bool(true)));
         assert_eq!(hand.get("ui.size"), Some(&ConfigValue::Number(5)));
+    }
+
+    #[test]
+    fn chief1611_single_empty_list_item_round_trips() {
+        // A list holding one empty string is a legal value
+        // (validate_value accepts it), but it exported as
+        // `list:` — the same text as the empty list — so
+        // import silently returned `List([])` at skipped == 0.
+        let mut tree = ConfigTree::default();
+        tree.set("ui.one_empty", ConfigValue::List(vec!["".into()]))
+            .unwrap();
+        tree.set("ui.empty", ConfigValue::List(Vec::new())).unwrap();
+        tree.set(
+            "ui.mixed",
+            ConfigValue::List(vec!["".into(), "a".into(), "".into()]),
+        )
+        .unwrap();
+        // An item that merely spells the empty-item marker
+        // must stay distinct from an actually empty item.
+        tree.set("ui.marker", ConfigValue::List(vec!["%00".into()]))
+            .unwrap();
+        let (back, skipped) = ConfigTree::import(&tree.export()).unwrap();
+        assert_eq!(skipped, 0, "own export counted corrupt");
+        assert_eq!(back, tree, "empty list item changed on import");
+        // Legacy text keeps its meaning: bare `list:` is the
+        // empty list, and empty items around separators in
+        // hand-written text stay empty items.
+        let (hand, skipped) =
+            ConfigTree::import("ui.empty=list:\nui.mixed=list:|a|\nui.marker=list:%2500").unwrap();
+        assert_eq!(skipped, 0, "legacy lines counted skipped");
+        assert_eq!(hand.get("ui.empty"), Some(&ConfigValue::List(Vec::new())));
+        assert_eq!(
+            hand.get("ui.mixed"),
+            Some(&ConfigValue::List(vec!["".into(), "a".into(), "".into()]))
+        );
+        assert_eq!(
+            hand.get("ui.marker"),
+            Some(&ConfigValue::List(vec!["%00".into()]))
+        );
     }
 
     #[test]
