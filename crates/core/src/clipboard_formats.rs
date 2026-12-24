@@ -568,11 +568,14 @@ pub fn encode_mac_filenames_plist(paths: &[PathBuf]) -> String {
 }
 
 /// Decode macOS `NSFilenamesPboardType`. Only `<string>` entries
-/// directly inside the top array are read; entities are unescaped,
-/// CDATA sections decode as literal character data, comments
-/// / processing instructions are not markup anywhere in the scan,
-/// a DOCTYPE internal subset is stepped over whole, and markup
-/// nested inside any other element is not an entry or entry list.
+/// directly inside the top array are read; entities are unescaped
+/// (predefined and numeric references, plus general internal
+/// entities declared in a DOCTYPE internal subset — external
+/// entities are never fetched), CDATA sections decode as literal
+/// character data, comments / processing instructions are not
+/// markup anywhere in the scan, a DOCTYPE internal subset is
+/// stepped over whole, and markup nested inside any other element
+/// is not an entry or entry list.
 pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
     if !text.contains("<plist") {
         return None;
@@ -594,6 +597,11 @@ pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
     // is stepped over with its subtree instead of shadowing it.
     let mut search = text;
     let mut open: Vec<&str> = Vec::new();
+    // General internal entities declared in a DOCTYPE internal
+    // subset, collected as the declaration is stepped over so
+    // string entries can expand them (`&dir;/a.txt`).
+    let mut entities = PlistEntities::new();
+    let mut entities_seen = std::collections::HashSet::new();
     let array_content = loop {
         let lt = search.find('<')?;
         search = &search[lt..];
@@ -626,10 +634,13 @@ pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
         // comments/PIs/entity declarations inside; step over the
         // whole declaration so markup spelled in the subset (a
         // fake `<array>` after a `>` inside a subset comment)
-        // cannot become the entry list.
+        // cannot become the entry list. Internal entity
+        // declarations in the subset are collected on the way
+        // past for expansion in string entries.
         if let Some(after_name) = search.strip_prefix("<!DOCTYPE") {
             if after_name.starts_with([' ', '\t', '\r', '\n']) {
                 let end = plist_doctype_end(search)?;
+                parse_plist_entities(&search[..=end], &mut entities, &mut entities_seen);
                 search = &search[end + 1..];
                 continue;
             }
@@ -666,6 +677,7 @@ pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
     // the scan and dropping the entries after it.
     let mut rest = array_content;
     let mut open: Vec<&str> = vec!["array"];
+    let mut expansion = PlistEntityExpansion::new();
     while !open.is_empty() {
         let Some(lt) = rest.find('<') else { break };
         rest = &rest[lt..];
@@ -701,7 +713,9 @@ pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
                         rest = &rest[gt + 1..];
                         continue;
                     }
-                    let Some((s, tail)) = plist_string_content(&rest[gt + 1..]) else {
+                    let Some((s, tail)) =
+                        plist_string_content(&rest[gt + 1..], &entities, &mut expansion)
+                    else {
                         break;
                     };
                     rest = tail;
@@ -769,9 +783,18 @@ fn plist_non_element_tail(rest: &str) -> Option<Option<&str>> {
 /// the entry — some plist writers emit CDATA for filenames
 /// containing `&` or `<`); comments and processing
 /// instructions contribute nothing; other text is
-/// entity-unescaped. `None` on truncated damage (no close,
+/// entity-unescaped, expanding the DOCTYPE internal entities
+/// in `entities` under the shared `expansion` budgets. An
+/// entry whose expansion exceeds its budget comes back empty
+/// (counted skipped by the caller) rather than truncated into
+/// a bogus path. `None` on truncated damage (no close,
 /// unterminated CDATA/comment/PI).
-fn plist_string_content(after: &str) -> Option<(String, &str)> {
+fn plist_string_content<'a>(
+    after: &'a str,
+    entities: &PlistEntities,
+    expansion: &mut PlistEntityExpansion,
+) -> Option<(String, &'a str)> {
+    expansion.begin_entry();
     let mut out = String::new();
     let mut rest = after;
     loop {
@@ -781,12 +804,21 @@ fn plist_string_content(after: &str) -> Option<(String, &str)> {
         if let Some(after_name) = rest.strip_prefix("</string") {
             let tail = after_name.trim_start_matches([' ', '\t', '\r', '\n']);
             if let Some(tail) = tail.strip_prefix('>') {
-                return Some((out, tail));
+                return Some((
+                    if expansion.overflow {
+                        String::new()
+                    } else {
+                        out
+                    },
+                    tail,
+                ));
             }
         }
         if let Some(cdata) = rest.strip_prefix("<![CDATA[") {
             let end = cdata.find("]]>")?;
-            out.push_str(&cdata[..end]);
+            if !expansion.overflow {
+                out.push_str(&cdata[..end]);
+            }
             rest = &cdata[end + "]]>".len()..];
             continue;
         }
@@ -810,7 +842,12 @@ fn plist_string_content(after: &str) -> Option<(String, &str)> {
         if chunk_end == 0 {
             return None; // empty rest: no close before EOF
         }
-        out.push_str(&xml_unescape(&rest[..chunk_end]));
+        let decoded = xml_unescape(&rest[..chunk_end], entities, expansion);
+        if expansion.overflow {
+            out.clear();
+        } else {
+            out.push_str(&decoded);
+        }
         rest = &rest[chunk_end..];
     }
 }
@@ -837,13 +874,18 @@ fn plist_doctype_end(rest: &str) -> Option<usize> {
             i += 1;
             continue;
         }
-        if let Some(after) = rest[i..].strip_prefix("<!--") {
-            i += "<!--".len() + after.find("-->")? + "-->".len();
-            continue;
-        }
-        if let Some(after) = rest[i..].strip_prefix("<?") {
-            i += "<?".len() + after.find("?>")? + "?>".len();
-            continue;
+        // Only slice at a `<`: byte-stepping through multibyte
+        // text (a quoted entity value naming a café folder)
+        // must not slice inside a character.
+        if bytes[i] == b'<' {
+            if let Some(after) = rest[i..].strip_prefix("<!--") {
+                i += "<!--".len() + after.find("-->")? + "-->".len();
+                continue;
+            }
+            if let Some(after) = rest[i..].strip_prefix("<?") {
+                i += "<?".len() + after.find("?>")? + "?>".len();
+                continue;
+            }
         }
         match bytes[i] {
             b'"' | b'\'' => quote = Some(bytes[i]),
@@ -896,38 +938,338 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
-fn xml_unescape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
+/// General internal entities declared in a DOCTYPE internal
+/// subset, name to replacement text. Replacement text keeps
+/// general entity references literal (XML bypasses them in an
+/// entity value); they expand when the entity is referenced.
+type PlistEntities = std::collections::HashMap<String, String>;
+
+/// Caps keeping entity expansion from amplifying a small
+/// payload: declarations collected, name length, nesting depth,
+/// expansions and expanded bytes per entry and per payload. An
+/// entry that exceeds a budget is skipped whole, never
+/// truncated into a bogus path.
+const MAX_PLIST_ENTITIES: usize = 256;
+const MAX_PLIST_ENTITY_NAME_LEN: usize = 128;
+const MAX_PLIST_ENTITY_DEPTH: usize = 16;
+const MAX_PLIST_ENTITY_EXPANSIONS_PER_ENTRY: usize = 8_192;
+const MAX_PLIST_ENTITY_EXPANSIONS_TOTAL: usize = 65_536;
+
+/// Shared expansion budgets across one payload's entries, so
+/// many entries referencing one large entity cannot amplify
+/// work or memory past the text-payload cap either.
+struct PlistEntityExpansion {
+    entry_output_budget: usize,
+    total_output_budget: usize,
+    entry_expansions_left: usize,
+    total_expansions_left: usize,
+    overflow: bool,
+}
+
+impl PlistEntityExpansion {
+    fn new() -> Self {
+        Self {
+            entry_output_budget: MAX_CLIPBOARD_PATH_LEN,
+            total_output_budget: MAX_CLIPBOARD_TEXT_BYTES,
+            entry_expansions_left: MAX_PLIST_ENTITY_EXPANSIONS_PER_ENTRY,
+            total_expansions_left: MAX_PLIST_ENTITY_EXPANSIONS_TOTAL,
+            overflow: false,
+        }
+    }
+    fn begin_entry(&mut self) {
+        self.entry_output_budget = MAX_CLIPBOARD_PATH_LEN;
+        self.entry_expansions_left = MAX_PLIST_ENTITY_EXPANSIONS_PER_ENTRY;
+        self.overflow = false;
+    }
+    /// Append text produced by entity expansion, charged
+    /// against both budgets; exceeding either marks overflow.
+    fn push_expanded(&mut self, out: &mut String, text: &str) {
+        if text.len() > self.entry_output_budget || text.len() > self.total_output_budget {
+            self.overflow = true;
+            return;
+        }
+        self.entry_output_budget -= text.len();
+        self.total_output_budget -= text.len();
+        out.push_str(text);
+    }
+}
+
+/// Byte length of the XML name at the start of `s` (entity
+/// names in declarations and references), 0 when `s` does not
+/// start with a name. Always a char boundary; declarations
+/// past the name cap are refused by the caller.
+fn xml_entity_name_len(s: &str) -> usize {
+    let mut len = 0;
+    for (i, c) in s.char_indices() {
+        let ok = if i == 0 {
+            c.is_alphabetic() || matches!(c, '_' | ':')
+        } else {
+            c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ':')
+        };
+        if !ok {
+            break;
+        }
+        len = i + c.len_utf8();
+    }
+    len
+}
+
+/// A numeric character reference at the start of `tail`
+/// (`&#65;`, `&#x41;`, leading zeros allowed): the character
+/// and bytes consumed. `None` for anything else — no digits, a
+/// sign, a missing `;`, or a value that is not a character —
+/// so the caller keeps the spelling literal.
+fn parse_char_ref(tail: &str) -> Option<(char, usize)> {
+    let after = tail.strip_prefix("&#")?;
+    let (hex, digits) = match after.strip_prefix('x') {
+        Some(hex_digits) => (true, hex_digits),
+        None => (false, after),
+    };
+    let digit_len = digits
+        .find(|c: char| {
+            if hex {
+                !c.is_ascii_hexdigit()
+            } else {
+                !c.is_ascii_digit()
+            }
+        })
+        .unwrap_or(digits.len());
+    if digit_len == 0 || !digits[digit_len..].starts_with(';') {
+        return None;
+    }
+    let significant = digits[..digit_len].trim_start_matches('0');
+    // U+10FFFF is the largest character: 7 decimal / 6 hex
+    // significant digits at most; more is not a character.
+    if significant.len() > if hex { 6 } else { 7 } {
+        return None;
+    }
+    let value = if significant.is_empty() {
+        0
+    } else if hex {
+        u32::from_str_radix(significant, 16).ok()?
+    } else {
+        significant.parse().ok()?
+    };
+    let c = char::from_u32(value)?;
+    Some((c, tail.len() - digits.len() + digit_len + 1))
+}
+
+/// Entity-value text with character references expanded and
+/// general entity references left literal, per XML
+/// replacement-text construction (`&dir;` inside a value
+/// expands only when the outer entity is referenced).
+fn expand_char_refs(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
     while let Some(pos) = rest.find('&') {
         out.push_str(&rest[..pos]);
         let tail = &rest[pos..];
-        let Some(semi) = tail.find(';').filter(|&i| i <= 10) else {
-            out.push('&');
-            rest = &tail[1..];
-            continue;
-        };
-        let entity = &tail[1..semi];
-        let decoded = match entity {
-            "amp" => Some('&'),
-            "lt" => Some('<'),
-            "gt" => Some('>'),
-            "quot" => Some('"'),
-            "apos" => Some('\''),
-            _ => entity
-                .strip_prefix("#x")
-                .and_then(|h| u32::from_str_radix(h, 16).ok())
-                .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()))
-                .and_then(char::from_u32),
-        };
-        match decoded {
-            Some(c) => out.push(c),
-            None => out.push_str(&tail[..=semi]),
+        match parse_char_ref(tail) {
+            Some((c, consumed)) => {
+                out.push(c);
+                rest = &tail[consumed..];
+            }
+            None => {
+                out.push('&');
+                rest = &tail[1..];
+            }
         }
-        rest = &tail[semi + 1..];
     }
     out.push_str(rest);
     out
+}
+
+/// Collect general internal entity declarations from a DOCTYPE
+/// declaration's internal subset into `entities`. The first
+/// declaration of a name wins, including an external one:
+/// external entities (`SYSTEM`/`PUBLIC`) are marked seen and
+/// never stored or fetched, parameter entities (`<!ENTITY %`)
+/// are a separate namespace and ignored, and a declaration
+/// spelled inside a subset comment, processing instruction, or
+/// quoted literal declares nothing. A replacement text holding
+/// a raw `<` would be markup when included, not filename text,
+/// so such an entity is not stored either; `&lt;` in a value
+/// still expands to a literal `<` at reference time.
+fn parse_plist_entities(
+    decl: &str,
+    entities: &mut PlistEntities,
+    seen: &mut std::collections::HashSet<String>,
+) {
+    let mut rest = decl;
+    while !rest.is_empty() {
+        match plist_non_element_tail(rest) {
+            None => return, // unterminated comment/PI
+            Some(Some(tail)) => {
+                rest = tail;
+                continue;
+            }
+            Some(None) => {}
+        }
+        // A quoted literal elsewhere in the subset (an ATTLIST
+        // default, a notation identifier) is data: an entity
+        // declaration spelled inside one declares nothing.
+        if rest.starts_with(['"', '\'']) {
+            let quote = &rest[..1];
+            match rest[1..].find(quote) {
+                Some(end) => rest = &rest[1 + end + 1..],
+                None => return,
+            }
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("<!ENTITY") {
+            if after.starts_with([' ', '\t', '\r', '\n']) {
+                parse_plist_entity_declaration(after, entities, seen);
+                // Step over the whole declaration, quoted `>`
+                // included, whatever it declared.
+                match plist_tag_end(rest) {
+                    Some(end) => rest = &rest[end + 1..],
+                    None => return,
+                }
+                continue;
+            }
+        }
+        // Advance to the next markup or quote opener, past the
+        // first character whatever its encoding length.
+        let first_len = rest.chars().next().map_or(0, char::len_utf8);
+        match rest[first_len..].find(['<', '"', '\'']) {
+            Some(next) => rest = &rest[first_len + next..],
+            None => return,
+        }
+    }
+}
+
+/// One `<!ENTITY ...>` declaration body (`after` is the text
+/// past `<!ENTITY`, starting with whitespace); stores it in
+/// `entities` when it is a usable general internal entity.
+fn parse_plist_entity_declaration(
+    after: &str,
+    entities: &mut PlistEntities,
+    seen: &mut std::collections::HashSet<String>,
+) {
+    let s = after.trim_start_matches([' ', '\t', '\r', '\n']);
+    if s.starts_with('%') {
+        return; // parameter entity: not a general entity
+    }
+    let name_len = xml_entity_name_len(s);
+    if name_len == 0
+        || name_len > MAX_PLIST_ENTITY_NAME_LEN
+        || !s[name_len..].starts_with([' ', '\t', '\r', '\n'])
+    {
+        return;
+    }
+    let name = &s[..name_len];
+    if !seen.insert(name.to_string()) {
+        return; // first declaration wins
+    }
+    let def = s[name_len..].trim_start_matches([' ', '\t', '\r', '\n']);
+    // Only a quoted entity value is an internal entity. An
+    // external definition (`SYSTEM`/`PUBLIC`, optionally with
+    // `NDATA`) stays seen-but-unstored: never fetched.
+    let Some(quote) = def.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+        return;
+    };
+    let Some(value_end) = def[quote.len_utf8()..].find(quote) else {
+        return;
+    };
+    let value = &def[quote.len_utf8()..quote.len_utf8() + value_end];
+    let tail = def[quote.len_utf8() + value_end + quote.len_utf8()..]
+        .trim_start_matches([' ', '\t', '\r', '\n']);
+    if !tail.starts_with('>') {
+        return;
+    }
+    let replacement = expand_char_refs(value);
+    if replacement.contains('<')
+        || replacement.len() > MAX_CLIPBOARD_PATH_LEN
+        || entities.len() >= MAX_PLIST_ENTITIES
+    {
+        return;
+    }
+    entities.insert(name.to_string(), replacement);
+}
+
+/// Unescape one text chunk of a plist `<string>` entry:
+/// predefined entities, numeric character references (leading
+/// zeros allowed), and general internal entities from
+/// `entities`, expanded recursively under `expansion`'s
+/// budgets. An undefined or cyclic reference (nesting past
+/// the depth cap) stays literal, as before; a reference that
+/// is not well-formed (`&amp` with no `;`, `&#+65;`) is text.
+fn xml_unescape(s: &str, entities: &PlistEntities, expansion: &mut PlistEntityExpansion) -> String {
+    let mut out = String::with_capacity(s.len());
+    expand_xml_text(s, entities, expansion, 0, &mut out);
+    out
+}
+
+fn expand_xml_text(
+    s: &str,
+    entities: &PlistEntities,
+    expansion: &mut PlistEntityExpansion,
+    depth: usize,
+    out: &mut String,
+) {
+    // Text at depth 0 is the entry's own spelling, bounded by
+    // the payload; text produced by an entity is charged to
+    // the expansion budgets.
+    fn push_text(expansion: &mut PlistEntityExpansion, depth: usize, out: &mut String, text: &str) {
+        if depth == 0 {
+            out.push_str(text);
+        } else {
+            expansion.push_expanded(out, text);
+        }
+    }
+    let mut rest = s;
+    while let Some(pos) = rest.find('&') {
+        push_text(expansion, depth, out, &rest[..pos]);
+        if expansion.overflow {
+            return;
+        }
+        let tail = &rest[pos..];
+        if let Some((c, consumed)) = parse_char_ref(tail) {
+            let mut buf = [0u8; 4];
+            push_text(expansion, depth, out, c.encode_utf8(&mut buf));
+            rest = &tail[consumed..];
+            continue;
+        }
+        let name_len = xml_entity_name_len(&tail[1..]);
+        if name_len == 0 || !tail[1 + name_len..].starts_with(';') {
+            push_text(expansion, depth, out, "&");
+            rest = &tail[1..];
+            continue;
+        }
+        let name = &tail[1..1 + name_len];
+        let consumed = 1 + name_len + 1;
+        let predefined = match name {
+            "amp" => Some("&"),
+            "lt" => Some("<"),
+            "gt" => Some(">"),
+            "quot" => Some("\""),
+            "apos" => Some("'"),
+            _ => None,
+        };
+        match predefined {
+            Some(text) => push_text(expansion, depth, out, text),
+            None => match entities.get(name) {
+                Some(value) if depth < MAX_PLIST_ENTITY_DEPTH => {
+                    if expansion.entry_expansions_left == 0 || expansion.total_expansions_left == 0
+                    {
+                        expansion.overflow = true;
+                        return;
+                    }
+                    expansion.entry_expansions_left -= 1;
+                    expansion.total_expansions_left -= 1;
+                    expand_xml_text(value, entities, expansion, depth + 1, out);
+                }
+                // Undefined, external, or cyclic past the depth
+                // cap: keep the reference literal.
+                _ => push_text(expansion, depth, out, &tail[..consumed]),
+            },
+        }
+        if expansion.overflow {
+            return;
+        }
+        rest = &tail[consumed..];
+    }
+    push_text(expansion, depth, out, rest);
 }
 
 // ---------------------------------------------------------------------------
@@ -1755,6 +2097,68 @@ mod tests {
                 .iter()
                 .any(|p| p.to_string_lossy().contains("evil")
                     || p.to_string_lossy().contains("passwd")),
+            "got {:?}",
+            parsed.paths
+        );
+    }
+
+    #[test]
+    fn mac_plist_entity_expansion_is_bounded() {
+        // Nested entities must not amplify a tiny payload into
+        // unbounded work or memory (billion-laughs shape): an
+        // entry whose expansion exceeds the budget is skipped
+        // whole, and the entries after it are still read.
+        let refs = |name: &str| format!("&{name};").repeat(10);
+        let text = format!(
+            "<!DOCTYPE plist [\n\
+             <!ENTITY a \"0123456789\">\n\
+             <!ENTITY b \"{}\">\n\
+             <!ENTITY c \"{}\">\n\
+             <!ENTITY d \"{}\">\n\
+             <!ENTITY e \"{}\">\n\
+             ]>\n\
+             <plist version=\"1.0\"><array>\n\
+             <string>&e;</string>\n\
+             <string>/after.txt</string>\n\
+             </array></plist>",
+            refs("a"),
+            refs("b"),
+            refs("c"),
+            refs("d")
+        );
+        let parsed = decode_mac_filenames_plist(&text).unwrap();
+        assert_eq!(parsed.paths, paths(&["/after.txt"]));
+        assert_eq!(parsed.skipped, 1);
+    }
+
+    #[test]
+    fn mac_plist_entity_scan_survives_multibyte_subset_text() {
+        // Hostile subset text must never panic the scan: a
+        // multibyte character before a declaration, and an
+        // entity name whose multibyte tail crosses the name
+        // cap (refused, reference stays literal).
+        let text = "<!DOCTYPE plist [é <!ENTITY dir \"/tmp\">]>\
+                    <plist version=\"1.0\"><array>\
+                    <string>&dir;/a.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(parsed.paths, paths(&["/tmp/a.txt"]));
+        let long_name = format!("{}é", "a".repeat(127));
+        let text = format!(
+            "<!DOCTYPE plist [<!ENTITY {long_name} \"/evil\">]>\
+             <plist version=\"1.0\"><array>\
+             <string>&{long_name};/x.txt</string>\
+             <string>/after.txt</string>\
+             </array></plist>"
+        );
+        let parsed = decode_mac_filenames_plist(&text).unwrap();
+        assert_eq!(parsed.paths.len(), 2, "got {:?}", parsed.paths);
+        assert_eq!(parsed.paths.last(), Some(&PathBuf::from("/after.txt")));
+        assert!(
+            !parsed
+                .paths
+                .iter()
+                .any(|p| p.to_string_lossy().contains("evil")),
             "got {:?}",
             parsed.paths
         );
