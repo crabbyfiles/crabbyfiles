@@ -1310,7 +1310,9 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// densities (agreeing with a stated BitsPerSample),
 /// Thresholding states 1..=3, CellWidth/CellLength
 /// state a positive dithering-matrix dimension
-/// together, FillOrder states 1 or 2, JPEGProc
+/// together (never beside Thresholding 1, no
+/// dithering/halftoning), FillOrder states 1 or 2,
+/// JPEGProc
 /// states 1 or 14, InkSet states 1 or 2 (1, CMYK,
 /// stating four inks against a stated ink/name/
 /// DotRange count),
@@ -1465,6 +1467,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let (mut composite_state, mut source_number, mut source_times) =
             (None::<u16>, false, false);
         let (mut cell_width, mut cell_length) = (false, false);
+        let mut thresholding_value: Option<u16> = None;
         let (mut number_of_inks, mut dot_range_count) = (None::<u64>, None::<u64>);
         let mut ink_names_count: Option<u64> = None;
         let mut indexed_value: Option<u16> = None;
@@ -1843,8 +1846,12 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 }
                 // Thresholding: bilevel conversion, 1
                 // none, 2 ordered dither/halftone, or 3
-                // randomized.
-                0x0107 => ty == 3 && n == 1 && (1..=3).contains(&short1(value)),
+                // randomized (its agreement with the
+                // cell dimensions is checked below).
+                0x0107 => {
+                    thresholding_value = Some(short1(value));
+                    ty == 3 && n == 1 && (1..=3).contains(&short1(value))
+                }
                 // CellWidth/CellLength: the dithering/
                 // halftoning matrix dimensions, positive
                 // SHORTs stating the matrix together
@@ -2986,6 +2993,15 @@ fn png_exif_exact(data: &[u8]) -> bool {
         }
         // CellWidth/CellLength state one matrix.
         if cell_width != cell_length {
+            return false;
+        }
+        // That matrix is the dithering/halftoning
+        // matrix used to create the file, so beside
+        // Thresholding 1 (no dithering or halftoning)
+        // it states a matrix for a conversion stated
+        // not to have happened. Alone, beside 2, and
+        // beside 3 it states as before.
+        if thresholding_value == Some(1) && cell_width {
             return false;
         }
         // InkNames names each stated ink once.
@@ -6333,7 +6349,7 @@ fn icc_tag_element_exact(
 /// trailing-space-padded signatures or zero, the
 /// version minor/bugfix byte is BCD, a version 2
 /// profile states no version 4 element type
-/// (mluc/mAB/mBA/para), the creation
+/// (mluc/mAB/mBA/para/clro/clrt/ncl2), the creation
 /// date is a real calendar date, and a non-zero
 /// profile ID is the MD5 of the profile with flags,
 /// rendering intent, and the ID itself zeroed, and
@@ -6520,16 +6536,17 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
         {
             return None;
         }
-        // The mluc, mAB/mBA, para, clro, and clrt
-        // element types were introduced in ICC
+        // The mluc, mAB/mBA, para, clro, clrt, and
+        // ncl2 element types were introduced in ICC
         // version 4, and the psei type in profile
         // version 4.3, so a version 2 profile states
         // no element of those types, whichever tag
-        // carries it.
+        // carries it (its named-colour list is the
+        // ncol form).
         if profile[8] == 2
             && matches!(
                 &profile[offset..offset + 4],
-                b"mluc" | b"mAB " | b"mBA " | b"para" | b"clro" | b"clrt" | b"psei"
+                b"mluc" | b"mAB " | b"mBA " | b"para" | b"clro" | b"clrt" | b"ncl2" | b"psei"
             )
         {
             return None;
