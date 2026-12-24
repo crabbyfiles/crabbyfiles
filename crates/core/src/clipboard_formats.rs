@@ -1339,6 +1339,27 @@ mod tests {
     }
 
     #[test]
+    fn seeded_mac_plist_cdata_is_text_not_markup() {
+        // A CDATA section is character data, not markup: inside a
+        // <string> its content is the literal filename (some plist
+        // writers emit CDATA for names with & or <), and at array
+        // level a CDATA block is not an element, so <string>
+        // markup inside it is not a filename entry. Decoding the
+        // section markers as path text pastes a bogus path;
+        // harvesting the inner markup pastes a file never listed.
+        let text = "<plist version=\"1.0\"><array>\n\
+                    <string><![CDATA[/tmp/Fish & Chips <1>.txt]]></string>\n\
+                    <![CDATA[note > <string>/not-an-entry.txt</string>]]>\n\
+                    <string>/tmp/plain &amp; simple.txt</string>\n\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["/tmp/Fish & Chips <1>.txt", "/tmp/plain & simple.txt"])
+        );
+    }
+
+    #[test]
     fn caps_and_dedupe() {
         let mut text = String::from("copy\n");
         for i in 0..(MAX_CLIPBOARD_PATHS + 5) {
