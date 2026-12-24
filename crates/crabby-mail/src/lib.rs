@@ -794,11 +794,21 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
         if comment_depth > 0 {
             // RFC 5322 comments `(like this)` carry no address;
             // drop them (nested, backslash-escaped) so a comment
-            // comma cannot split an address.
+            // comma cannot split an address. A closed comment
+            // leaves one space, as in `strip_address_comments`:
+            // it is a token separator, so tokens never join
+            // across it into a mailbox no other reader agrees
+            // on (`maya@exam(comment)ple.com` is not
+            // `maya@example.com`).
             match ch {
                 '\\' if !escaped => escaped = true,
                 '(' if !escaped => comment_depth += 1,
-                ')' if !escaped => comment_depth -= 1,
+                ')' if !escaped => {
+                    comment_depth -= 1;
+                    if comment_depth == 0 {
+                        cur.push(' ');
+                    }
+                }
                 _ => escaped = false,
             }
             if ch != '\\' {
