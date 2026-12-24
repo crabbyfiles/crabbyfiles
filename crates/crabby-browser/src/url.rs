@@ -365,7 +365,10 @@ fn mathematical_alphanumeric_ascii(c: char) -> Option<char> {
 /// letters/digits (U+1D400..=U+1D7FF bold/italic/script/
 /// fraktur/double-struck/sans/monospace, plus the
 /// letterlike symbols filling those alphabets' holes),
-/// so such a spelling is the same host as
+/// and the Roman numerals (U+2160..=U+217F, capital and
+/// small, expanding to one-to-four ASCII letters; the
+/// archaic U+2180.. forms map to non-ASCII and stay
+/// unmapped), so such a spelling is the same host as
 /// the plain form (enclosed/script loopback included),
 /// never a distinct origin. Forms UTS46 maps to
 /// non-alphanumeric ASCII (parenthesized letters to
@@ -448,6 +451,23 @@ fn decode_host_spelling(host: &str) -> Option<String> {
             '\u{209a}' => mapped.push('p'),
             '\u{209b}' => mapped.push('s'),
             '\u{209c}' => mapped.push('t'),
+            // Roman numerals, capital and small: each
+            // expands to its ASCII letter sequence
+            // (I..XII, then L/C/D/M; case kept, callers
+            // lowercase).
+            '\u{2160}'..='\u{217f}' => {
+                const ROMAN: [&str; 16] = [
+                    "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII", "L",
+                    "C", "D", "M",
+                ];
+                let cp = c as u32;
+                let expansion = ROMAN[(cp % 0x10) as usize];
+                if cp < 0x2170 {
+                    mapped.push_str(expansion);
+                } else {
+                    mapped.push_str(&expansion.to_ascii_lowercase());
+                }
+            }
             c => match mathematical_alphanumeric_ascii(c) {
                 Some(ascii) => mapped.push(ascii),
                 None => mapped.push(c),
