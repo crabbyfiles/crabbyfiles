@@ -342,7 +342,15 @@ impl Lut3d {
         strength: f32,
         method: LutMethod,
     ) -> Option<usize> {
-        if !is_consistent_canvas(canvas) || canvas.pixels.len() > MAX_LUT_PIXELS {
+        // The fallible surface refuses a refused lattice
+        // and an out-of-range strength instead of reporting
+        // Some(0) / painting the clamped strength (proof29;
+        // apply_pixel's documented clamping is unchanged).
+        if !is_consistent_canvas(canvas)
+            || canvas.pixels.len() > MAX_LUT_PIXELS
+            || self.is_refused()
+            || !(0.0..=1.0).contains(&strength)
+        {
             return None;
         }
         let mut changed = 0usize;
@@ -484,6 +492,12 @@ impl Lut3d {
     /// at 6 decimal places). Round-trips through
     /// [`parse_cube`].
     pub fn to_cube_string(&self) -> String {
+        // A refused lattice exports as the empty refusal
+        // sentinel, not NaN rows our own parser rejects
+        // (proof29, cf. palette to_gpl proof27).
+        if self.is_refused() {
+            return String::new();
+        }
         let mut out = String::new();
         if let Some(title) = &self.title {
             let clean: String = title
@@ -680,13 +694,17 @@ pub fn parse_cube(text: &str) -> Result<Lut3d, String> {
                     .filter(|r| !r.contains('"'))
                     .ok_or("TITLE is not a single quoted string")?;
                 // Title content is external text landing in
-                // the UI: format/control chars strip and
-                // length caps, as proof round 9 pinned.
+                // the UI: format/control chars strip, as
+                // proof round 9 pinned. An overlong title
+                // refuses instead of truncating into a
+                // different look's name (proof29).
+                if inner.chars().count() > MAX_LUT_TITLE_CHARS {
+                    return Err("TITLE is longer than the title cap".into());
+                }
                 title = Some(
                     inner
                         .chars()
                         .filter(|c| !c.is_control() && !is_invisible_name_char(*c))
-                        .take(MAX_LUT_TITLE_CHARS)
                         .collect(),
                 );
             }

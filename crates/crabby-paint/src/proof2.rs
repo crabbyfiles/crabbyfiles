@@ -753,10 +753,18 @@ mod tests {
         icc[16..20].copy_from_slice(b"RGB ");
         icc[20..24].copy_from_slice(b"XYZ ");
         icc[36..40].copy_from_slice(b"acsp");
+        // D50 PCS illuminant + tag element header (proof29).
+        for (i, v) in [0x0000_f6d6u32, 0x0001_0000, 0x0000_d32d]
+            .iter()
+            .enumerate()
+        {
+            icc[68 + i * 4..72 + i * 4].copy_from_slice(&v.to_be_bytes());
+        }
         icc[128..132].copy_from_slice(&1u32.to_be_bytes());
         icc[132..136].copy_from_slice(b"desc");
         icc[136..140].copy_from_slice(&144u32.to_be_bytes());
         icc[140..144].copy_from_slice(&16u32.to_be_bytes());
+        icc[144..148].copy_from_slice(b"desc"); // tag element type (proof29)
         assert!(parse_icc(&icc).is_ok());
         let mut bad = icc.clone();
         bad[0..4].copy_from_slice(&9999u32.to_be_bytes());

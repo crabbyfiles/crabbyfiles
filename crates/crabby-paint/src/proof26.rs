@@ -548,7 +548,15 @@ mod tests {
         // Empty eXIf is not an EXIF block.
         let png = png_with(8, 6, &[png_chunk(b"eXIf", &[])]);
         assert!(parse_png_metadata(&png).is_err(), "empty eXIf certified");
-        let png = png_with(8, 6, &[png_chunk(b"eXIf", b"II*\0")]);
+        // A complete TIFF block parses (proof29: eXIf must
+        // carry one, not just a header fragment).
+        let mut tiff = b"II*\0\x08\0\0\0\x01\0".to_vec();
+        tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+        tiff.extend_from_slice(&3u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&[6, 0, 0, 0]);
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        let png = png_with(8, 6, &[png_chunk(b"eXIf", &tiff)]);
         assert!(parse_png_metadata(&png).is_ok());
     }
 

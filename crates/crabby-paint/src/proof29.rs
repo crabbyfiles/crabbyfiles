@@ -115,7 +115,10 @@ mod tests {
         let mut ok = icc(&[(b"desc", 144, 16)]);
         ok[44..48].copy_from_slice(&3u32.to_be_bytes());
         ok[56..64].copy_from_slice(&15u64.to_be_bytes());
-        assert!(parse_icc(&ok).is_ok(), "defined flag/attribute bits refused");
+        assert!(
+            parse_icc(&ok).is_ok(),
+            "defined flag/attribute bits refused"
+        );
     }
 
     #[test]
@@ -182,11 +185,7 @@ mod tests {
     #[test]
     fn proof29_exif_ascii_must_be_printable() {
         for raw in [&b"Ca\x01non\0"[..], b"Caf\xc3\xa9\0", b"Canon\x7f\0"] {
-            let bytes = exif(
-                &[(0x010f, 2, raw.len() as u32, extra_offset(1))],
-                raw,
-                0,
-            );
+            let bytes = exif(&[(0x010f, 2, raw.len() as u32, extra_offset(1))], raw, 0);
             assert!(
                 parse_exif_tiff(&bytes).is_err(),
                 "non-printable ASCII {raw:?} lossy-decoded"
@@ -200,7 +199,10 @@ mod tests {
     fn proof29_exif_empty_ascii_is_corrupt_not_absent() {
         // Count 1, just the NUL: present but empty.
         let bytes = exif(&[(0x010f, 2, 1, [0, 0, 0, 0])], &[], 0);
-        assert!(parse_exif_tiff(&bytes).is_err(), "empty Make read as absent");
+        assert!(
+            parse_exif_tiff(&bytes).is_err(),
+            "empty Make read as absent"
+        );
         // Whitespace-only trims to absent the same way.
         let bytes = exif(&[(0x010f, 2, 3, [b' ', b' ', 0, 0])], &[], 0);
         assert!(
@@ -272,7 +274,10 @@ mod tests {
         let mut extra = vec![0u8];
         extra.extend_from_slice(b"Canon\0");
         let bytes = exif(&[(0x010f, 2, 6, odd.to_le_bytes())], &extra, 0);
-        assert!(parse_exif_tiff(&bytes).is_err(), "odd value offset certified");
+        assert!(
+            parse_exif_tiff(&bytes).is_err(),
+            "odd value offset certified"
+        );
         // IFD0 itself at an odd offset.
         let mut b = Vec::new();
         b.extend_from_slice(b"II");
@@ -376,7 +381,10 @@ mod tests {
         p.extend_from_slice(&counts);
         p.push(0);
         let bad = jpeg(&[seg(0xc4, &p), sof0(), sos_and_scan()]);
-        assert!(list_jpeg_segments(&bad).is_err(), "DHT count mismatch certified");
+        assert!(
+            list_jpeg_segments(&bad).is_err(),
+            "DHT count mismatch certified"
+        );
         // SOF length disagrees with its component count, and
         // zero-height frame.
         let mut p = vec![8u8];
@@ -392,7 +400,10 @@ mod tests {
         p.push(1);
         p.extend_from_slice(&[1, 0x11, 0]);
         let bad = jpeg(&[seg(0xc0, &p), sos_and_scan()]);
-        assert!(list_jpeg_segments(&bad).is_err(), "zero-height SOF certified");
+        assert!(
+            list_jpeg_segments(&bad).is_err(),
+            "zero-height SOF certified"
+        );
         // SOS length disagrees with its component count.
         let mut bad = jpeg(&[sof0(), seg(0xda, &[3, 1, 0])]);
         bad.extend_from_slice(&[0x11, 0xff, 0xd9]);
@@ -407,9 +418,15 @@ mod tests {
         let bad = jpeg(&[sof0(), sof0(), sos_and_scan()]);
         assert!(list_jpeg_segments(&bad).is_err(), "two frames certified");
         let bad = jpeg(&[dqt(0), dqt(0), sof0(), sos_and_scan()]);
-        assert!(list_jpeg_segments(&bad).is_err(), "duplicate DQT id certified");
+        assert!(
+            list_jpeg_segments(&bad).is_err(),
+            "duplicate DQT id certified"
+        );
         let bad = jpeg(&[dht(0x00), dht(0x00), sof0(), sos_and_scan()]);
-        assert!(list_jpeg_segments(&bad).is_err(), "duplicate DHT id certified");
+        assert!(
+            list_jpeg_segments(&bad).is_err(),
+            "duplicate DHT id certified"
+        );
         // Distinct table ids are fine.
         let ok = jpeg(&[dqt(0), dqt(1), sof0(), dht(0x00), dht(0x10), sos_and_scan()]);
         assert!(list_jpeg_segments(&ok).is_ok(), "distinct tables refused");
@@ -419,7 +436,10 @@ mod tests {
     fn proof29_jpeg_jfif_app0_consistent() {
         // APP0 that is neither JFIF nor JFXX.
         let bad = jpeg(&[seg(0xe0, &[0u8; 14]), sof0(), sos_and_scan()]);
-        assert!(list_jpeg_segments(&bad).is_err(), "anonymous APP0 certified");
+        assert!(
+            list_jpeg_segments(&bad).is_err(),
+            "anonymous APP0 certified"
+        );
         // Thumbnail dimensions claim bytes the segment lacks.
         let mut p = b"JFIF\0".to_vec();
         p.extend_from_slice(&[1, 1, 1]);
@@ -446,7 +466,10 @@ mod tests {
         }
         // Two JFIF headers.
         let bad = jpeg(&[jfif_app0(), jfif_app0(), sof0(), sos_and_scan()]);
-        assert!(list_jpeg_segments(&bad).is_err(), "duplicate JFIF certified");
+        assert!(
+            list_jpeg_segments(&bad).is_err(),
+            "duplicate JFIF certified"
+        );
     }
 
     #[test]
@@ -461,10 +484,16 @@ mod tests {
         assert!(list_jpeg_segments(&ok).is_ok(), "honest Exif APP1 refused");
         // Exif header with no TIFF block behind it.
         let bad = jpeg(&[exif_app1(b"ZZZZ"), sof0(), sos_and_scan()]);
-        assert!(list_jpeg_segments(&bad).is_err(), "bogus Exif APP1 certified");
+        assert!(
+            list_jpeg_segments(&bad).is_err(),
+            "bogus Exif APP1 certified"
+        );
         // Two Exif APP1 segments: readers disagree.
         let bad = jpeg(&[exif_app1(&tiff), exif_app1(&tiff), sof0(), sos_and_scan()]);
-        assert!(list_jpeg_segments(&bad).is_err(), "duplicate Exif certified");
+        assert!(
+            list_jpeg_segments(&bad).is_err(),
+            "duplicate Exif certified"
+        );
         // XMP namespace header with no packet behind it.
         let mut p = b"http://ns.adobe.com/xap/1.0/\0".to_vec();
         let bad = jpeg(&[seg(0xe1, &p), sof0(), sos_and_scan()]);
@@ -537,10 +566,7 @@ mod tests {
         let ok = png_with(&[png_chunk(b"zTXt", b"Key\0\0\x78\x9c\x00")]);
         assert!(parse_png_metadata(&ok).is_ok(), "zlib zTXt refused");
         // Compressed iTXt payload likewise.
-        let bad = png_with(&[png_chunk(
-            b"iTXt",
-            b"Key\0\x01\0en\0Key\0\x00\x00\x00",
-        )]);
+        let bad = png_with(&[png_chunk(b"iTXt", b"Key\0\x01\0en\0Key\0\x00\x00\x00")]);
         assert!(parse_png_metadata(&bad).is_err(), "non-zlib iTXt certified");
     }
 
@@ -571,7 +597,10 @@ mod tests {
             png_chunk(b"gAMA", &100_000u32.to_be_bytes()),
             png_chunk(b"sRGB", &[0]),
         ]);
-        assert!(parse_png_metadata(&bad).is_err(), "sRGB + gAMA 1.0 certified");
+        assert!(
+            parse_png_metadata(&bad).is_err(),
+            "sRGB + gAMA 1.0 certified"
+        );
         let ok = png_with(&[
             png_chunk(b"gAMA", &45_455u32.to_be_bytes()),
             png_chunk(b"sRGB", &[0]),
@@ -582,7 +611,10 @@ mod tests {
             png_chunk(b"sRGB", &[0]),
             png_chunk(b"gAMA", &100_000u32.to_be_bytes()),
         ]);
-        assert!(parse_png_metadata(&bad).is_err(), "gAMA after sRGB certified");
+        assert!(
+            parse_png_metadata(&bad).is_err(),
+            "gAMA after sRGB certified"
+        );
     }
 
     #[test]
@@ -699,14 +731,23 @@ mod tests {
     fn proof29_gpl_name_refuses_instead_of_truncating() {
         let long = "x".repeat(129);
         let text = format!("GIMP Palette\nName: {long}\n255 0 0\n");
-        assert!(Palette::from_gpl(&text).is_err(), "overlong GPL name truncated");
+        assert!(
+            Palette::from_gpl(&text).is_err(),
+            "overlong GPL name truncated"
+        );
         // Invisible format characters in the name are not
         // silently stripped into a different identity.
         let text = "GIMP Palette\nName: a\u{200b}b\n255 0 0\n";
-        assert!(Palette::from_gpl(text).is_err(), "invisible GPL name stripped");
+        assert!(
+            Palette::from_gpl(text).is_err(),
+            "invisible GPL name stripped"
+        );
         let exact = "x".repeat(128);
         let text = format!("GIMP Palette\nName: {exact}\n255 0 0\n");
-        assert!(Palette::from_gpl(&text).is_ok(), "128-char GPL name refused");
+        assert!(
+            Palette::from_gpl(&text).is_ok(),
+            "128-char GPL name refused"
+        );
     }
 
     // --- poisson matte ---
@@ -723,9 +764,7 @@ mod tests {
         // Opaque foreground / background (the photo case) and
         // transparent background stay legal.
         let c = Canvas::from_pixels(2, 1, vec![0xffff_0000, 0x0000_0000]).unwrap();
-        assert!(
-            alpha_matte(&c, &[Trimap::Foreground, Trimap::Background], 10).is_some()
-        );
+        assert!(alpha_matte(&c, &[Trimap::Foreground, Trimap::Background], 10).is_some());
     }
 
     #[test]

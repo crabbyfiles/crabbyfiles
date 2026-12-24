@@ -338,6 +338,13 @@ pub fn alpha_matte(
     for (i, t) in trimap.iter().enumerate() {
         match t {
             Trimap::Foreground => {
+                // Definite foreground asserts alpha 1; on a
+                // transparent pixel there is no foreground
+                // colour to assert it of (proof29). Opaque
+                // background stays legal (the photo case).
+                if canvas.pixels[i] >> 24 == 0 {
+                    return None;
+                }
                 alpha[i] = 1.0;
                 has_fg = true;
             }
@@ -448,6 +455,17 @@ pub fn composite_matte(
         || alpha.iter().any(|a| !(0.0..=1.0).contains(a))
         || !solid(background)
         || !solid(spill)
+    {
+        return None;
+    }
+    // A positive matte alpha over a transparent pixel
+    // would fabricate foreground from stored RGB
+    // (premultiplied black) that is not there (proof29).
+    if canvas
+        .pixels
+        .iter()
+        .zip(alpha)
+        .any(|(&px, &a)| px >> 24 == 0 && a > 0.0)
     {
         return None;
     }

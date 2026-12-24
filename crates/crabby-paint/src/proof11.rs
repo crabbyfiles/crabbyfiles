@@ -376,6 +376,13 @@ mod tests {
         b[16..20].copy_from_slice(b"RGB ");
         b[20..24].copy_from_slice(b"XYZ ");
         b[36..40].copy_from_slice(b"acsp");
+        // D50 PCS illuminant + tag element header (proof29).
+        for (i, v) in [0x0000_f6d6u32, 0x0001_0000, 0x0000_d32d]
+            .iter()
+            .enumerate()
+        {
+            b[68 + i * 4..72 + i * 4].copy_from_slice(&v.to_be_bytes());
+        }
         b[64..68].copy_from_slice(&intent.to_be_bytes());
         b[80..84].copy_from_slice(b"CRAB");
         b[128..132].copy_from_slice(&(tags.len() as u32).to_be_bytes());
@@ -384,6 +391,11 @@ mod tests {
             b[at..at + 4].copy_from_slice(*sig);
             b[at + 4..at + 8].copy_from_slice(&off.to_be_bytes());
             b[at + 8..at + 12].copy_from_slice(&sz.to_be_bytes());
+            // Tag element type signature (proof29).
+            let off = *off as usize;
+            if off + 4 <= b.len() {
+                b[off..off + 4].copy_from_slice(b"desc");
+            }
         }
         b
     }
@@ -422,6 +434,10 @@ mod tests {
                 field.resize(4, 0);
                 b.extend_from_slice(&field);
             } else {
+                // TIFF value offsets are word-aligned (proof29).
+                if (data_start + external.len()) % 2 != 0 {
+                    external.push(0);
+                }
                 let offset = (data_start + external.len()) as u32;
                 b.extend_from_slice(&offset.to_le_bytes());
                 external.extend_from_slice(raw);

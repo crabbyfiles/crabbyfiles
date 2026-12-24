@@ -121,16 +121,16 @@ mod tests {
         let mut small = Canvas::new(8, 8, 0xff40_4040);
         let bw = Palette::new("BW", vec![0xff00_0000, 0xffff_ffff]);
         assert!(small.quantize_to_palette(&bw, true) > 0);
-        // A forged palette past the colour cap is read as
-        // its first MAX colours everywhere, like to_gpl:
-        // a colour only present past the cap cannot win.
+        // A forged palette past the colour cap refuses
+        // nearest-matching instead of reading its first
+        // MAX colours (proof29, cf. to_gpl proof27).
         let mut colors = vec![0xff00_0000; crate::palette::MAX_PALETTE_COLORS];
         colors.push(0xffff_ffff);
         let forged = Palette {
             name: "forged".into(),
             colors,
         };
-        assert_eq!(forged.nearest(0xffff_ffff), Some(0xff00_0000));
+        assert_eq!(forged.nearest(0xffff_ffff), None);
     }
 
     #[test]

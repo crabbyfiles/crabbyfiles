@@ -524,10 +524,18 @@ mod tests {
         b[16..20].copy_from_slice(b"RGB ");
         b[20..24].copy_from_slice(b"XYZ ");
         b[36..40].copy_from_slice(b"acsp");
+        // D50 PCS illuminant + tag element header (proof29).
+        for (i, v) in [0x0000_f6d6u32, 0x0001_0000, 0x0000_d32d]
+            .iter()
+            .enumerate()
+        {
+            b[68 + i * 4..72 + i * 4].copy_from_slice(&v.to_be_bytes());
+        }
         b[128..132].copy_from_slice(&1u32.to_be_bytes());
         b[132..136].copy_from_slice(b"desc");
         b[136..140].copy_from_slice(&144u32.to_be_bytes());
         b[140..144].copy_from_slice(&16u32.to_be_bytes());
+        b[144..148].copy_from_slice(b"desc"); // tag element type (proof29)
         b
     }
 
