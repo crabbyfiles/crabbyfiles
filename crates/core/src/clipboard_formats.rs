@@ -216,7 +216,11 @@ pub fn file_uri_for_path(path: &std::path::Path) -> String {
 /// Local path from a `file://` URI, or `None` for non-file URIs,
 /// remote hosts, and malformed input. Accepts `file:///path`,
 /// `file://localhost/path`, `file:/path`, and Windows drive forms
-/// (`file:///C:/path`, `file:///C|/path` legacy).
+/// (`file:///C:/path`, `file:///C|/path` legacy). A decoded path
+/// opening with two separators (`file:////host/share`,
+/// `file:///%5C%5Chost%5Cshare`) is a UNC form, however it was
+/// spelled, and is refused — mirroring
+/// `links::path_from_file_url`.
 pub fn path_from_file_uri(uri: &str) -> Option<PathBuf> {
     let uri = uri.trim();
     let rest = uri
@@ -245,6 +249,20 @@ pub fn path_from_file_uri(uri: &str) -> Option<PathBuf> {
     };
     let decoded = percent_decode(&path_part)?;
     if decoded.contains('\0') || decoded.len() > MAX_CLIPBOARD_PATH_LEN {
+        return None;
+    }
+    // A decoded path opening with two separators (`//host/share`,
+    // `/\host\share`, or the percent-encoded spellings) is a UNC
+    // remote-host form on Windows and implementation-defined on
+    // POSIX. It must not slip past the remote-host refusal above
+    // just because the URI authority was empty/localhost: refuse
+    // rather than guess which reader's meaning wins (parity with
+    // `links::path_from_file_url`). The deliberate Windows
+    // `file://host/share` -> `\\host\share` form above opens with
+    // backslashes, not `/`, and is unaffected; a backslash deeper
+    // in the path stays filename data.
+    let db = decoded.as_bytes();
+    if db.len() >= 2 && db[0] == b'/' && matches!(db[1], b'/' | b'\\') {
         return None;
     }
     // /C:/... or /C|/... -> C:\... (only when it really looks like
@@ -454,13 +472,18 @@ pub fn encode_cf_hdrop(paths: &[PathBuf]) -> Vec<u8> {
 }
 
 /// Decode Windows `CF_HDROP` (wide or ANSI). The header's pFiles
-/// offset is honored; malformed/truncated payloads yield whatever
-/// complete paths precede the damage, never a panic.
+/// offset is honored (an offset into the 20-byte header itself is
+/// refused, never reinterpreted as path data); malformed/truncated
+/// payloads yield whatever complete paths precede the damage,
+/// never a panic.
 pub fn decode_cf_hdrop(data: &[u8], effect: ClipboardEffect) -> Option<FileClipboard> {
     if data.len() < 20 {
         return None;
     }
     let offset = u32::from_le_bytes(data[0..4].try_into().ok()?) as usize;
+    if offset < 20 {
+        return None; // pFiles must not point into the DROPFILES header
+    }
     let wide = i32::from_le_bytes(data[16..20].try_into().ok()?) != 0;
     let body = data.get(offset..)?;
     let mut out = FileClipboard::new(ClipboardFormat::CfHdrop);
@@ -487,17 +510,33 @@ pub fn decode_cf_hdrop(data: &[u8], effect: ClipboardEffect) -> Option<FileClipb
                 if cur.len() > MAX_CLIPBOARD_PATH_LEN {
                     out.skipped += 1;
                     cur.clear();
-                    // Resync at the next terminator.
+                    // Resync at the next terminator, consuming it:
+                    // leaving it for the outer loop would read as
+                    // the double-NUL end of list (empty `cur`) and
+                    // silently drop every following path.
                     while i + 1 < body.len() && u16::from_le_bytes([body[i], body[i + 1]]) != 0 {
                         i += 2;
+                    }
+                    if i + 1 < body.len() {
+                        i += 2; // consume the terminator
                     }
                 }
             }
         }
     } else {
-        for chunk in body.split(|&b| b == 0) {
+        // Only NUL-terminated entries are complete paths: an
+        // unterminated tail is truncated damage (the wide branch
+        // likewise never flushes its unterminated `cur`), not a
+        // possibly shortened filename to paste.
+        let mut start = 0;
+        for (i, &b) in body.iter().enumerate() {
+            if b != 0 {
+                continue;
+            }
+            let chunk = &body[start..i];
+            start = i + 1;
             if chunk.is_empty() {
-                break;
+                break; // double NUL: end of list
             }
             if chunk.len() > MAX_CLIPBOARD_PATH_LEN {
                 out.skipped += 1;
@@ -529,28 +568,227 @@ pub fn encode_mac_filenames_plist(paths: &[PathBuf]) -> String {
 }
 
 /// Decode macOS `NSFilenamesPboardType`. Only `<string>` entries
-/// inside the top array are read; entities are unescaped.
+/// directly inside the top array are read; entities are unescaped,
+/// CDATA sections decode as literal character data, and comments
+/// / processing instructions are not markup anywhere in the scan.
 pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
-    if !text.contains("<plist") || !text.contains("<array") {
+    if !text.contains("<plist") {
         return None;
     }
-    let mut out = FileClipboard::new(ClipboardFormat::MacFilenamesPlist);
-    let mut rest = text;
-    while let Some(start) = rest.find("<string>") {
-        rest = &rest[start + "<string>".len()..];
-        let Some(end) = rest.find("</string>") else {
-            break;
-        };
-        let raw = &rest[..end];
-        rest = &rest[end + "</string>".len()..];
-        let s = xml_unescape(raw);
-        if s.is_empty() || s.contains('\0') || s.len() > MAX_CLIPBOARD_PATH_LEN {
-            out.skipped += 1;
-        } else {
-            out.push(PathBuf::from(s));
+    // Scope the scan to the top array: `<string>` elements
+    // elsewhere in the document (a dict before the array,
+    // trailing markup after its close) are not filename entries
+    // and must not be harvested as paths. A self-closing
+    // `<array/>` has no entries. A missing close is truncated
+    // damage; complete entries before it still count, as with
+    // the other decoders. The search walks markup tokens rather
+    // than substring-matching `<array`, so a fake array spelled
+    // inside a comment, processing instruction, or CDATA section
+    // before the real one does not become the entry list.
+    let mut search = text;
+    let array_content = loop {
+        let lt = search.find('<')?;
+        search = &search[lt..];
+        match plist_non_element_tail(search) {
+            None => return None, // unterminated comment/PI: truncated
+            Some(Some(tail)) => {
+                search = tail;
+                continue;
+            }
+            Some(None) => {}
         }
+        if let Some(after) = search.strip_prefix("<![CDATA[") {
+            let end = after.find("]]>")?;
+            search = &after[end + "]]>".len()..];
+            continue;
+        }
+        if let Some(after_name) = search.strip_prefix("<array") {
+            // `<arrayx>` is a different element, not the top array.
+            if after_name.starts_with(['>', '/', ' ', '\t', '\r', '\n']) {
+                let tag_end = plist_tag_end(after_name)?;
+                if after_name[..tag_end].trim_end().ends_with('/') {
+                    break "";
+                }
+                break &after_name[tag_end + 1..];
+            }
+        }
+        // Any other tag (xml declaration is a PI, above; DOCTYPE,
+        // <plist>, a dict before the array): step over it.
+        let gt = plist_tag_end(search)?;
+        search = &search[gt + 1..];
+    };
+    let mut out = FileClipboard::new(ClipboardFormat::MacFilenamesPlist);
+    // Walk tags tracking container depth (1 = directly inside
+    // the top array). A nested <array>/<dict> is not a filename
+    // entry and its <string> children are not entries either;
+    // scanning flat would harvest them and then stop at the
+    // nested close, dropping every real entry after it. XML
+    // comments and processing instructions are not elements at
+    // all. Depth returning to 0 is the top array's close: stop,
+    // whatever markup follows.
+    let mut rest = array_content;
+    let mut depth = 1usize;
+    while depth > 0 {
+        let Some(lt) = rest.find('<') else { break };
+        rest = &rest[lt..];
+        match plist_non_element_tail(rest) {
+            None => break, // unterminated comment/PI: truncated
+            Some(Some(tail)) => {
+                rest = tail;
+                continue;
+            }
+            Some(None) => {}
+        }
+        // A CDATA section is character data, not an element:
+        // `<string>` markup inside one is not a filename entry.
+        if let Some(after) = rest.strip_prefix("<![CDATA[") {
+            match after.find("]]>") {
+                Some(end) => rest = &after[end + "]]>".len()..],
+                None => break,
+            }
+            continue;
+        }
+        if depth == 1 {
+            // `<string>` entries may carry attributes or
+            // whitespace (`<string xml:space="preserve">`,
+            // `<string >`) and may be self-closing (`<string/>`,
+            // an empty entry); `<stringx>` is another element.
+            // Matching only the exact `<string>` spelling drops
+            // those entries silently.
+            if let Some(after_name) = rest.strip_prefix("<string") {
+                if after_name.starts_with(['>', '/', ' ', '\t', '\r', '\n']) {
+                    let Some(gt) = plist_tag_end(rest) else { break };
+                    if rest[..gt].trim_end().ends_with('/') {
+                        out.skipped += 1; // self-closing: empty entry
+                        rest = &rest[gt + 1..];
+                        continue;
+                    }
+                    let Some((s, tail)) = plist_string_content(&rest[gt + 1..]) else {
+                        break;
+                    };
+                    rest = tail;
+                    if s.is_empty() || s.contains('\0') || s.len() > MAX_CLIPBOARD_PATH_LEN {
+                        out.skipped += 1;
+                    } else {
+                        out.push(PathBuf::from(s));
+                    }
+                    continue;
+                }
+            }
+        }
+        let closing = rest.starts_with("</");
+        let name_start = if closing { 2 } else { 1 };
+        let name_end = rest[name_start..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .map(|i| i + name_start)
+            .unwrap_or(rest.len());
+        let name = &rest[name_start..name_end];
+        let Some(gt) = plist_tag_end(rest) else { break };
+        let self_closing = !closing && rest[..gt].trim_end().ends_with('/');
+        match (closing, name, self_closing) {
+            (false, "array" | "dict", false) => depth += 1,
+            (true, "array" | "dict", _) => depth -= 1,
+            _ => {}
+        }
+        rest = &rest[gt + 1..];
     }
     Some(out)
+}
+
+/// If `rest` opens an XML comment or processing instruction,
+/// the markup after its close: neither is an element, so
+/// `<array>`/`<string>` spelled inside one is not an entry
+/// list or an entry, wherever it appears. `Some(None)` when
+/// `rest` opens neither; `None` on an unterminated comment/PI
+/// (truncated damage — nothing after it can be trusted to be
+/// outside it).
+fn plist_non_element_tail(rest: &str) -> Option<Option<&str>> {
+    if let Some(after) = rest.strip_prefix("<!--") {
+        let end = after.find("-->")?;
+        return Some(Some(&after[end + "-->".len()..]));
+    }
+    if let Some(after) = rest.strip_prefix("<?") {
+        let end = after.find("?>")?;
+        return Some(Some(&after[end + "?>".len()..]));
+    }
+    Some(None)
+}
+
+/// Character content of a plist `<string>` element, up to its
+/// `</string>` close, plus the markup after the close. CDATA
+/// sections contribute their content literally (no entity
+/// decoding, and a `</string>` spelled inside one does not end
+/// the entry — some plist writers emit CDATA for filenames
+/// containing `&` or `<`); comments and processing
+/// instructions contribute nothing; other text is
+/// entity-unescaped. `None` on truncated damage (no close,
+/// unterminated CDATA/comment/PI).
+fn plist_string_content(after: &str) -> Option<(String, &str)> {
+    let mut out = String::new();
+    let mut rest = after;
+    loop {
+        // End tags allow whitespace before `>` (`</string >`);
+        // missing that spelling runs the scan past the close and
+        // merges the following entry into this path.
+        if let Some(after_name) = rest.strip_prefix("</string") {
+            let tail = after_name.trim_start_matches([' ', '\t', '\r', '\n']);
+            if let Some(tail) = tail.strip_prefix('>') {
+                return Some((out, tail));
+            }
+        }
+        if let Some(cdata) = rest.strip_prefix("<![CDATA[") {
+            let end = cdata.find("]]>")?;
+            out.push_str(&cdata[..end]);
+            rest = &cdata[end + "]]>".len()..];
+            continue;
+        }
+        match plist_non_element_tail(rest) {
+            None => return None, // unterminated comment/PI
+            Some(Some(tail)) => {
+                rest = tail;
+                continue;
+            }
+            Some(None) => {}
+        }
+        // Plain text up to the next markup opener. A stray `<`
+        // that opens none of the above is kept literal, as
+        // before; it cannot hide the real close because the
+        // close is checked first at every position.
+        let chunk_end = if rest.starts_with('<') {
+            1
+        } else {
+            rest.find('<').unwrap_or(rest.len())
+        };
+        if chunk_end == 0 {
+            return None; // empty rest: no close before EOF
+        }
+        out.push_str(&xml_unescape(&rest[..chunk_end]));
+        rest = &rest[chunk_end..];
+    }
+}
+
+/// Index of the `>` ending the tag `rest` opens, ignoring `>`
+/// inside quoted attribute values (`<string data="a>b">`): the
+/// first raw `>` there is attribute data, and treating it as
+/// the tag end desyncs every following entry. `None` when the
+/// tag never closes (truncated damage).
+fn plist_tag_end(rest: &str) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    for (i, &b) in rest.as_bytes().iter().enumerate() {
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'>' => return Some(i),
+                _ => {}
+            },
+        }
+    }
+    None
 }
 
 fn xml_escape(s: &str) -> String {
@@ -1027,6 +1265,38 @@ mod tests {
     }
 
     #[test]
+    fn seeded_file_uri_double_separator_is_not_a_local_path() {
+        // Mirror of the `links::path_from_file_url` refusal: a
+        // decoded path opening with two separators is a UNC
+        // (remote-host) form on Windows and implementation-defined
+        // on POSIX, so it must not slip past the remote-host
+        // refusal just because the URI authority was empty or
+        // `localhost`. Raw, percent-encoded, and mixed `/` + `\`
+        // spellings all name the same remote share.
+        for uri in [
+            "file:////evil.example/share/x",
+            "file://localhost//evil.example/share/x",
+            "file:///%5C%5Cevil.example%5Cshare%5Cx",
+            "file:///%5cevil.example%5cshare",
+            "file:///\\evil.example\\share\\x",
+            "file:/%5C%5Cevil.example%5Cshare",
+        ] {
+            assert_eq!(path_from_file_uri(uri), None, "accepted: {uri}");
+        }
+        // A single leading separator stays a plain local path, and
+        // an encoded backslash inside a component stays filename
+        // data on POSIX.
+        assert_eq!(
+            path_from_file_uri("file:///tmp/a%5Cb"),
+            Some(PathBuf::from("/tmp/a\\b"))
+        );
+        assert_eq!(
+            path_from_file_uri("file://localhost/tmp/a"),
+            Some(PathBuf::from("/tmp/a"))
+        );
+    }
+
+    #[test]
     fn uri_list_and_gnome_encode_round_trip() {
         let src = paths(&["/tmp/a b.txt", "/tmp/ünïcode.txt"]);
         let parsed = parse_clipboard_text(&encode_uri_list(&src)).unwrap();
@@ -1059,6 +1329,90 @@ mod tests {
     }
 
     #[test]
+    fn seeded_cf_hdrop_wide_oversize_resync_keeps_following_paths() {
+        // An oversize wide entry is skipped and decoding resyncs at
+        // its NUL terminator. The resync must consume that
+        // terminator: leaving it for the outer loop makes it look
+        // like the double-NUL end of list (empty `cur`), silently
+        // dropping every valid path that follows.
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend_from_slice(&20u32.to_le_bytes()); // pFiles
+        bytes.extend_from_slice(&[0; 12]); // pt.x, pt.y, fNC
+        bytes.extend_from_slice(&1i32.to_le_bytes()); // fWide
+        for _ in 0..=MAX_CLIPBOARD_PATH_LEN {
+            bytes.extend_from_slice(&(b'a' as u16).to_le_bytes());
+        }
+        bytes.extend_from_slice(&[0, 0]); // oversize entry terminator
+        for path in ["C:\\after.txt", "D:\\also-after.txt"] {
+            for u in path.encode_utf16() {
+                bytes.extend_from_slice(&u.to_le_bytes());
+            }
+            bytes.extend_from_slice(&[0, 0]);
+        }
+        bytes.extend_from_slice(&[0, 0]); // end of list
+        let parsed = decode_cf_hdrop(&bytes, ClipboardEffect::Copy).unwrap();
+        assert_eq!(parsed.skipped, 1);
+        assert_eq!(
+            parsed.paths,
+            paths(&["C:\\after.txt", "D:\\also-after.txt"])
+        );
+    }
+
+    #[test]
+    fn seeded_cf_hdrop_ansi_unterminated_tail_is_not_a_path() {
+        // Truncated ANSI payload: the final entry has no NUL
+        // terminator, so it is incomplete damage, not a path. The
+        // wide branch already drops an unterminated tail (`cur`
+        // never flushed); the ANSI branch must do the same instead
+        // of pasting a possibly truncated filename, keeping only
+        // the complete paths that precede the damage.
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend_from_slice(&20u32.to_le_bytes()); // pFiles
+        bytes.extend_from_slice(&[0; 16]); // pt.x, pt.y, fNC, fWide=0
+        bytes.extend_from_slice(b"C:\\complete.txt\0D:\\truncated.txt");
+        let parsed = decode_cf_hdrop(&bytes, ClipboardEffect::Copy).unwrap();
+        assert_eq!(parsed.paths, paths(&["C:\\complete.txt"]));
+        // A lone unterminated entry yields no paths at all.
+        let mut lone: Vec<u8> = Vec::new();
+        lone.extend_from_slice(&20u32.to_le_bytes());
+        lone.extend_from_slice(&[0; 16]);
+        lone.extend_from_slice(b"C:\\truncated.txt");
+        let parsed = decode_cf_hdrop(&lone, ClipboardEffect::Copy).unwrap();
+        assert!(parsed.paths.is_empty());
+    }
+
+    #[test]
+    fn seeded_cf_hdrop_offset_inside_header_is_not_a_path_list() {
+        // pFiles is the offset from the start of DROPFILES to the
+        // path list, so it can never point inside the 20-byte
+        // header itself. Honoring such an offset reinterprets the
+        // header fields (offset, point, flags) as path data and
+        // pastes bogus control-character "paths"; the platform
+        // decoder already refuses this, core must too. A padded
+        // offset past the header stays valid (covered above).
+        for offset in [0u32, 4, 19] {
+            for wide in [true, false] {
+                let mut bytes: Vec<u8> = Vec::new();
+                bytes.extend_from_slice(&offset.to_le_bytes()); // pFiles
+                bytes.extend_from_slice(&[0; 12]); // pt.x, pt.y, fNC
+                bytes.extend_from_slice(&(wide as i32).to_le_bytes()); // fWide
+                if wide {
+                    for u in "C:\\real.txt".encode_utf16() {
+                        bytes.extend_from_slice(&u.to_le_bytes());
+                    }
+                    bytes.extend_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    bytes.extend_from_slice(b"C:\\real.txt\0\0");
+                }
+                assert!(
+                    decode_cf_hdrop(&bytes, ClipboardEffect::Copy).is_none(),
+                    "offset {offset} wide={wide} reinterpreted the header"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn drop_effect_dwords() {
         assert_eq!(
             ClipboardEffect::from_drop_effect_dword(2),
@@ -1084,6 +1438,116 @@ mod tests {
         assert_eq!(parsed.paths, src);
         assert_eq!(parsed.format, ClipboardFormat::MacFilenamesPlist);
         assert!(decode_mac_filenames_plist("not a plist").is_none());
+    }
+
+    #[test]
+    fn seeded_mac_plist_strings_outside_top_array_are_not_paths() {
+        // Only `<string>` entries inside the top array are
+        // filenames. Strings elsewhere in the document (a dict
+        // before the array, trailing markup after `</array>`, or
+        // any string when the array is empty/self-closing) are
+        // not entries and must not be harvested as paths.
+        let text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                    <plist version=\"1.0\">\n\
+                    <dict><key>note</key><string>/before.txt</string></dict>\n\
+                    <array>\n<string>/real.txt</string>\n</array>\n\
+                    <string>/after.txt</string>\n</plist>\n";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(parsed.paths, paths(&["/real.txt"]));
+        let empty = "<plist version=\"1.0\"><array/> \
+                     <string>/evil.txt</string></plist>";
+        let parsed = decode_mac_filenames_plist(empty).unwrap();
+        assert!(parsed.paths.is_empty(), "got {:?}", parsed.paths);
+    }
+
+    #[test]
+    fn seeded_mac_plist_nested_containers_are_not_paths() {
+        // NSFilenamesPboardType is a plist array *of strings*: a
+        // nested <array>/<dict> inside the top array is not a
+        // filename entry, and its <string> children are not
+        // entries either. Harvesting them pastes files the sender
+        // never listed; stopping at the nested `</array>` also
+        // drops every real entry after it. Markup that is not an
+        // element at all (an XML comment) is likewise not an entry.
+        let text = "<plist version=\"1.0\"><array>\n\
+                    <string>/before.txt</string>\n\
+                    <array><string>/nested-array.txt</string></array>\n\
+                    <dict><key>note</key><string>/nested-dict.txt</string></dict>\n\
+                    <!-- <string>/comment.txt</string> -->\n\
+                    <string>/after.txt</string>\n\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(parsed.paths, paths(&["/before.txt", "/after.txt"]));
+    }
+
+    #[test]
+    fn seeded_mac_plist_cdata_is_text_not_markup() {
+        // A CDATA section is character data, not markup: inside a
+        // <string> its content is the literal filename (some plist
+        // writers emit CDATA for names with & or <), and at array
+        // level a CDATA block is not an element, so <string>
+        // markup inside it is not a filename entry. Decoding the
+        // section markers as path text pastes a bogus path;
+        // harvesting the inner markup pastes a file never listed.
+        let text = "<plist version=\"1.0\"><array>\n\
+                    <string><![CDATA[/tmp/Fish & Chips <1>.txt]]></string>\n\
+                    <![CDATA[note > <string>/not-an-entry.txt</string>]]>\n\
+                    <string>/tmp/plain &amp; simple.txt</string>\n\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["/tmp/Fish & Chips <1>.txt", "/tmp/plain & simple.txt"])
+        );
+    }
+
+    #[test]
+    fn seeded_mac_plist_non_element_markup_is_not_entries() {
+        // Comments and processing instructions are not elements
+        // anywhere in the scan (the sibling #1093 left for a later
+        // pass): a fake <array> spelled inside one before the real
+        // top array must not become the entry list, <string>
+        // markup inside a PI at array level is not an entry, and
+        // a PI inside a <string> contributes nothing (its content
+        // must not end the entry early or leak into the path).
+        let text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                    <!-- <array><string>/comment-array.txt</string></array> -->\n\
+                    <?note <array><string>/pi-array.txt</string></array> ?>\n\
+                    <plist version=\"1.0\"><array>\n\
+                    <?note > <string>/pi-entry.txt</string> ?>\n\
+                    <string>/tmp/a<?pi > </string> ?>b.txt</string>\n\
+                    <string>/real.txt</string>\n\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(parsed.paths, paths(&["/tmp/ab.txt", "/real.txt"]));
+    }
+
+    #[test]
+    fn seeded_mac_plist_string_tag_spelling_variants_are_entries() {
+        // XML allows attributes and whitespace in a start tag
+        // (`<string xml:space="preserve">`, `<string >`), whitespace
+        // before an end tag's `>` (`</string >`), and a self-closing
+        // empty element (`<string/>`). Matching only the exact
+        // `<string>`/`</string>` spellings drops those entries
+        // silently, and an unrecognized `</string >` close is worse:
+        // the content scan runs past it and merges the following
+        // entry into one bogus path. A `>` inside a quoted attribute
+        // value is data, not the tag end, and `<stringx>` is a
+        // different element, not an entry.
+        let text = "<plist version=\"1.0\"><array>\n\
+                    <string xml:space=\"preserve\">/attr.txt</string >\n\
+                    <string >/spaced.txt</string>\n\
+                    <string data=\"a>b\">/quoted-gt.txt</string>\n\
+                    <string/>\n\
+                    <stringx>/not-an-entry.txt</stringx>\n\
+                    <string>/after.txt</string>\n\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["/attr.txt", "/spaced.txt", "/quoted-gt.txt", "/after.txt"])
+        );
+        assert_eq!(parsed.skipped, 1); // the empty <string/>
     }
 
     #[test]
