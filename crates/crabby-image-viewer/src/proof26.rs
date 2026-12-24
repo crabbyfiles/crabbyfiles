@@ -349,7 +349,7 @@ mod tests {
         gif.extend(1u16.to_le_bytes());
         gif.push(0);
         gif.push(8); // min code size 8, clear = 256 (9 bits)
-        // Pack 9-bit clear codes LSB-first.
+                     // Pack 9-bit clear codes LSB-first.
         let mut stream = Vec::new();
         let (mut acc, mut bits) = (0u32, 0u32);
         for _ in 0..900_000 {
@@ -378,5 +378,18 @@ mod tests {
             start.elapsed()
         );
         assert!(report.has_errors());
+    }
+
+    #[test]
+    fn blit_into_overcap_framebuffer_no_panic() {
+        // Framebuffer::new past the render cap has empty
+        // storage but reports its claimed dims; blit
+        // indexed pixels[i] and panicked.
+        let mut fb = render::Framebuffer::new(20_000, 20_000);
+        let img = render::Image::new(2, 2, vec![0xFFFF_0000; 4]);
+        let vp = foundation::Rect::new(0.0, 0.0, 100.0, 100.0);
+        let t = crate::ViewTransform::fit(vp, 2, 2, crate::Rotation::Deg0);
+        crate::blit_transformed(&mut fb, &img, vp, &t, 1.0);
+        crate::blit_fit(&mut fb, &img, vp, 1.0, false);
     }
 }
