@@ -236,14 +236,20 @@ pub fn percent_encode(s: &str) -> String {
 }
 
 /// Decode one host spelling the WHATWG way: percent-decode
-/// once (UTF-8), then map ideographic dots (U+3002, U+FF0E,
-/// U+FF61) to `.`. `None` on a malformed escape, non-UTF-8,
-/// or a decoded character that would conjure authority
-/// structure (`/`, `@`, `:`, brackets, space, controls) --
-/// decoding must never change which host the authority
-/// named. A second layer of encoding stays encoded and is
-/// refused later by `host_is_valid`. Bracketed IPv6 hosts
-/// never pass through here (a `%` there is a zone id).
+/// once (UTF-8), then apply the UTS46 compatibility maps
+/// domain-to-ASCII performs before IDNA/IP parsing:
+/// ideographic dots (U+3002, U+FF61; U+FF0E is covered by
+/// the fullwidth range) to `.` and fullwidth ASCII
+/// (U+FF01..=U+FF5E) to ASCII, so a fullwidth spelling is
+/// the same host as the plain form (fullwidth loopback
+/// included), never a distinct origin. `None` on a
+/// malformed escape, non-UTF-8, or a decoded/mapped
+/// character that would conjure authority structure (`/`,
+/// `@`, `:`, brackets, space, controls) -- decoding must
+/// never change which host the authority named. A second
+/// layer of encoding stays encoded and is refused later
+/// by `host_is_valid`. Bracketed IPv6 hosts never pass
+/// through here (a `%` there is a zone id).
 fn decode_host_spelling(host: &str) -> Option<String> {
     let bytes = host.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
@@ -259,7 +265,18 @@ fn decode_host_spelling(host: &str) -> Option<String> {
         }
     }
     let decoded = String::from_utf8(out).ok()?;
-    if decoded.chars().any(|c| {
+    // Map first, then check: a fullwidth slash/@/colon
+    // becomes the forbidden ASCII form and is refused,
+    // exactly like its percent-encoded spelling.
+    let mapped: String = decoded
+        .chars()
+        .map(|c| match c {
+            '\u{3002}' | '\u{ff61}' => '.',
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xff01 + 0x21).unwrap_or(c),
+            c => c,
+        })
+        .collect();
+    if mapped.chars().any(|c| {
         c.is_control()
             || matches!(
                 c,
@@ -268,15 +285,7 @@ fn decode_host_spelling(host: &str) -> Option<String> {
     }) {
         return None;
     }
-    Some(
-        decoded
-            .chars()
-            .map(|c| match c {
-                '\u{3002}' | '\u{ff0e}' | '\u{ff61}' => '.',
-                c => c,
-            })
-            .collect(),
-    )
+    Some(mapped)
 }
 
 /// Loopback in every spelling a user can type: `localhost`
