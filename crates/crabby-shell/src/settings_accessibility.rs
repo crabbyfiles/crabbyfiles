@@ -2474,3 +2474,36 @@ mod proof18_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof27_tests {
+    use super::*;
+
+    #[test]
+    fn proof27_unlogged_allow_is_never_granted() {
+        // Audit on but allowed actions not logged: an Allow
+        // would execute with no audit entry at all.
+        let mut agent = AgentAccessSettings {
+            enabled: true,
+            default_permission: Permission::Allow,
+            ..Default::default()
+        };
+        agent.audit.log_allowed = false;
+        agent.audit.log_setting_changes = false;
+        for action in AgentAction::ALL {
+            assert_ne!(
+                agent.decision(action, 100),
+                Permission::Allow,
+                "{action:?} allowed with log_allowed=false"
+            );
+        }
+        // Even with setting-change logging on, non-setting
+        // actions must not slip through unlogged.
+        agent.audit.log_setting_changes = true;
+        assert_ne!(
+            agent.decision(AgentAction::ToggleMagnifier, 100),
+            Permission::Allow,
+            "non-setting action allowed unlogged"
+        );
+    }
+}

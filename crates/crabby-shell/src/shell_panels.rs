@@ -9646,3 +9646,38 @@ mod proof26_tests {
         assert!(PanelState::parse_checked(PanelKind::Clipboard, masked).is_ok());
     }
 }
+
+#[cfg(test)]
+mod proof27_tests {
+    use super::*;
+
+    fn set(key: &str, value: &str) -> PanelAction {
+        PanelAction::Set {
+            key: key.into(),
+            value: value.into(),
+        }
+    }
+
+    #[test]
+    fn proof27_agent_tighten_only_covers_save_folder_and_opacity_floor() {
+        // Redirecting where screenshots land is loosening, even
+        // though the folder value itself is redacted from the
+        // agent's rows (it would write blind).
+        let mut snip = PanelSurface::in_memory(PanelKind::Snip);
+        let before = snip.state.pref("save_folder").to_string();
+        let out = snip.apply(set("save_folder", "/tmp/redirected"), false);
+        assert!(!out.is_applied(), "agent redirected save_folder: {out:?}");
+        assert_eq!(snip.state.pref("save_folder"), before);
+        // Same value is a no-op, not a refusal.
+        assert!(snip.apply(set("save_folder", &before), false).is_applied());
+
+        // For a floor, lowering is loosening; raising tightens.
+        let mut rules = PanelSurface::in_memory(PanelKind::WindowRules);
+        assert_eq!(rules.state.pref("opacity_floor"), "70");
+        let out = rules.apply(set("opacity_floor", "30"), false);
+        assert!(!out.is_applied(), "agent lowered opacity_floor: {out:?}");
+        assert_eq!(rules.state.pref("opacity_floor"), "70");
+        assert!(rules.apply(set("opacity_floor", "90"), false).is_applied());
+        assert_eq!(rules.state.pref("opacity_floor"), "90");
+    }
+}

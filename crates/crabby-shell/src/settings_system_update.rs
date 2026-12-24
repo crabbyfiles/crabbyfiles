@@ -3774,3 +3774,65 @@ mod proof12_tests {
         assert!(!out.contains("hunter2"), "secret leaked: {out:?}");
     }
 }
+
+#[cfg(test)]
+mod proof27_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, MockRunner};
+
+    #[test]
+    fn proof27_auxiliary_only_check_is_not_everything_up_to_date() {
+        // System manager never answered; only flatpak did (empty).
+        // That is not a successful system check.
+        let mut u = UpdateConfig::default();
+        let runner = MockRunner::new().on(
+            &["flatpak", "remote-ls", "--updates", "--columns=application"],
+            CommandOutput::ok(""),
+        );
+        let outcome = u.check_for_updates_with(5000, &runner, "ID=ubuntu\n");
+        assert_eq!(
+            u.last_successful_check, None,
+            "auxiliary-only check stamped last_successful_check"
+        );
+        assert!(
+            !outcome.summary().contains("everything is up to date"),
+            "auxiliary-only check claimed everything up to date: {}",
+            outcome.summary()
+        );
+        assert!(
+            !matches!(outcome, CheckOutcome::Checked { .. }),
+            "auxiliary-only check reported as full Checked: {outcome:?}"
+        );
+
+        // Same with a failing system manager and a clean snap,
+        // and flatpak updates must not be silently dropped from
+        // the report either.
+        let mut u = UpdateConfig::default();
+        let runner = MockRunner::new()
+            .on(
+                &["apt", "list", "--upgradable"],
+                CommandOutput {
+                    success: false,
+                    stdout: String::new(),
+                    stderr: "apt broke".into(),
+                },
+            )
+            .on(
+                &["flatpak", "remote-ls", "--updates", "--columns=application"],
+                CommandOutput::ok("org.mozilla.firefox\n"),
+            );
+        let outcome = u.check_for_updates_with(6000, &runner, "ID=ubuntu\n");
+        assert_eq!(u.last_successful_check, None);
+        assert!(
+            outcome.summary().contains("org.mozilla.firefox")
+                || outcome.summary().contains("1 update"),
+            "partial check dropped the flatpak update: {}",
+            outcome.summary()
+        );
+        assert!(
+            !outcome.summary().contains("everything is up to date"),
+            "{}",
+            outcome.summary()
+        );
+    }
+}

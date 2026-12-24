@@ -3773,3 +3773,25 @@ mod proof18_tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 }
+
+#[cfg(test)]
+mod proof27_tests {
+    use super::*;
+
+    #[test]
+    fn proof27_power_canonicalisation_refuses_duplicate_agent_flip() {
+        // The backend claims strictness: a duplicated scalar key
+        // must not last-wins flip agent access on (or off) and
+        // still canonicalise clean with skipped=0.
+        for text in [
+            "agent.enabled=false\nagent.enabled=true\n",
+            "agent.enabled=true\nagent.enabled=false\n",
+            "agent.enabled=true\nagent.enabled=true\n",
+            // A garbage boolean is not a clean canonical state.
+            "agent.enabled=maybe\n",
+        ] {
+            let out = canonical_text("power", text);
+            assert!(out.is_err(), "power state accepted: {text:?} -> {out:?}");
+        }
+    }
+}

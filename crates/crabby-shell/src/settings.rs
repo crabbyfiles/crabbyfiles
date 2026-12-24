@@ -7655,3 +7655,61 @@ mod proof19_tests {
         assert_eq!(parse_uptime("-5 0"), 0);
     }
 }
+
+#[cfg(test)]
+mod proof27_tests {
+    use super::*;
+
+    #[test]
+    fn proof27_autostart_disable_without_entry_group_is_not_false_success() {
+        // No [Desktop Entry] group: appending Hidden=true under
+        // some other group (or nowhere) must not pretend the
+        // entry was disabled. The text must come back unchanged
+        // so callers can tell nothing was flipped.
+        for text in [
+            "[Desktop Action new-window]\nExec=browser --new-window\n",
+            "Name=Browser\nExec=browser\nType=Application\n",
+            "",
+        ] {
+            assert_eq!(
+                autostart_set_enabled(text, false),
+                text,
+                "disable without [Desktop Entry] rewrote text: {text:?}"
+            );
+            assert_eq!(
+                autostart_set_enabled(text, true),
+                text,
+                "enable without [Desktop Entry] rewrote text: {text:?}"
+            );
+        }
+        // A real entry still flips, and re-parses disabled.
+        let entry = "[Desktop Entry]\nName=Browser\nExec=browser\nType=Application\n";
+        let disabled = autostart_set_enabled(entry, false);
+        assert_eq!(
+            parse_autostart(&disabled, "browser.desktop").map(|e| e.enabled),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn proof27_mimeapps_set_refuses_injection_shaped_inputs() {
+        let text = "[Default Applications]\ntext/html=old.desktop\n";
+        // Newline in the desktop id must not inject a second
+        // default; newline/equals in the mime key likewise.
+        let injected = mimeapps_set(
+            text,
+            "text/html",
+            Some("evil.desktop\nx-scheme-handler/http=evil"),
+        );
+        assert_eq!(injected, text, "desktop id injection rewrote mimeapps");
+        let injected = mimeapps_set(text, "text/html\nx-scheme-handler/http", Some("evil"));
+        assert_eq!(injected, text, "mime key injection rewrote mimeapps");
+        let injected = mimeapps_set(text, "text/html=evil", Some("evil"));
+        assert_eq!(injected, text, "mime key with '=' rewrote mimeapps");
+        assert_eq!(mimeapps_set(text, "text/html", Some("../evil")), text);
+        assert_eq!(mimeapps_set(text, "", Some("evil")), text);
+        // Legitimate set still works.
+        let ok = mimeapps_set(text, "text/html", Some("chromium"));
+        assert!(ok.contains("text/html=chromium.desktop"), "{ok}");
+    }
+}

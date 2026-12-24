@@ -3889,3 +3889,50 @@ mod proof26_tests {
         assert!(settings.desktop_bounds().is_some());
     }
 }
+
+#[cfg(test)]
+mod proof27_tests {
+    use super::*;
+
+    #[test]
+    fn proof27_config_duplicate_keys_refused_not_last_wins() {
+        // A duplicated lock_on_sleep must not flip the first
+        // value silently; same for per-monitor fields.
+        let dup = DisplaySettings::from_config_str(
+            "lock_on_sleep=true\nlock_on_sleep=false\nmonitor.eDP-1.primary=true\n",
+        );
+        assert!(dup.is_err(), "duplicate lock_on_sleep accepted: {dup:?}");
+        let dup_monitor = DisplaySettings::from_config_str(
+            "monitor.eDP-1.primary=true\nmonitor.eDP-1.primary=false\n",
+        );
+        assert!(
+            dup_monitor.is_err(),
+            "duplicate monitor field accepted: {dup_monitor:?}"
+        );
+    }
+
+    #[test]
+    fn proof27_config_out_of_range_numbers_refused_not_laundered() {
+        // i64 -> i32 wrap: 4294967297 used to become position 1.
+        for text in [
+            "monitor.eDP-1.primary=true\nmonitor.eDP-1.position_x=4294967297\n",
+            "monitor.eDP-1.primary=true\nmonitor.eDP-1.position_y=-4294967297\n",
+            // Negative / absurd sleep timeouts clamped to a
+            // plausible value instead of refusing.
+            "sleep_after_minutes=-5\nmonitor.eDP-1.primary=true\n",
+            "sleep_after_minutes=99999\nmonitor.eDP-1.primary=true\n",
+            // Non-finite / out-of-range gamma accepted.
+            "monitor.eDP-1.primary=true\nmonitor.eDP-1.gamma=NaN\n",
+            "monitor.eDP-1.primary=true\nmonitor.eDP-1.gamma=inf\n",
+            "monitor.eDP-1.primary=true\nmonitor.eDP-1.gamma=99\n",
+            // Brightness past 100 clamped to 255/100-ish.
+            "monitor.eDP-1.primary=true\nmonitor.eDP-1.brightness_percent=999\n",
+            "monitor.eDP-1.primary=true\nmonitor.eDP-1.brightness_percent=-1\n",
+            // Night-light minute past a day clamped to 1439.
+            "night_light.schedule=custom\nnight_light.start_minute=9999\nmonitor.eDP-1.primary=true\n",
+        ] {
+            let parsed = DisplaySettings::from_config_str(text);
+            assert!(parsed.is_err(), "laundered config accepted: {text:?} -> {parsed:?}");
+        }
+    }
+}

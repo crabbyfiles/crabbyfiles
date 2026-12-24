@@ -9170,3 +9170,68 @@ mod proof23_tests {
         assert!(AgentApi::parse_policy_action("set", "user", "agent.access", "disabled").is_ok());
     }
 }
+
+#[cfg(test)]
+mod proof27_tests {
+    use super::*;
+
+    #[test]
+    fn proof27_import_follow_through_names_nothing_after_revocation() {
+        // Sibling bundle verbs all gate on read + bundle access.
+        // Revoking agent access between planning and asking for
+        // the follow-through must name no resync/clear/system
+        // steps, exactly as a blocked plan names none.
+        let perms = AgentPermissions {
+            can_control: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = AgentApi::new(
+            NotificationCenter::default(),
+            ClipboardHistory::new(4),
+            Vec::new(),
+            perms,
+        );
+        api.settings_config
+            .set("privacy.agent_access", foundation::ConfigValue::Bool(true));
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "crabby-agent-proof27-{}-{nanos}",
+            std::process::id()
+        ));
+        api.policy_roots = Some(crate::settings_applet_backends::BackendRoots {
+            state_dir: base.join("applets"),
+            config_home: base.join("config"),
+        });
+        let mut incoming = foundation::Config::new();
+        incoming.set(
+            "ext.fonts.fonts.show_hidden",
+            foundation::ConfigValue::String("on".into()),
+        );
+        let bundle = crate::settings_migration::export_bundle(
+            &incoming,
+            None,
+            &crate::settings_migration::ExportOptions::default(),
+        )
+        .unwrap()
+        .text;
+        let plan = api
+            .plan_settings_import(&bundle, "prefer-incoming", true)
+            .unwrap();
+        let follow = api.plan_settings_import_follow_through(&plan);
+        assert_eq!(follow.applet_resync_modules, vec!["fonts".to_string()]);
+
+        api.settings_config
+            .set("privacy.agent_access", foundation::ConfigValue::Bool(false));
+        let follow = api.plan_settings_import_follow_through(&plan);
+        assert!(
+            follow.applet_resync_modules.is_empty()
+                && follow.applet_clear_modules.is_empty()
+                && follow.system_batch_plan.is_empty(),
+            "follow-through named steps after revocation: {follow:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

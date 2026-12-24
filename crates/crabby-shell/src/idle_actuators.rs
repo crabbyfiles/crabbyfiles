@@ -1565,3 +1565,58 @@ mod proof7b_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof27_tests {
+    use super::*;
+
+    struct Fake {
+        ran: Vec<IdleAction>,
+    }
+    impl ActuatorExecutor for Fake {
+        fn run(&mut self, plan: &ActuatorPlan) -> Result<(), String> {
+            self.ran.push(plan.action);
+            Ok(())
+        }
+    }
+    fn plan(action: IdleAction, argv: &[&str]) -> ActuatorPlan {
+        ActuatorPlan {
+            action,
+            argv: argv.iter().map(|a| a.to_string()).collect(),
+            description: String::new(),
+        }
+    }
+
+    #[test]
+    fn proof27_hand_built_batch_coalescing_enforced_at_execute() {
+        // plan_batch dedupes, hibernate supersedes sleep, and
+        // display-off is moot beside a suspend. A hand-built
+        // batch must get the same rules at execute time, not
+        // run sleep+hibernate (twice each) plus display-off.
+        let batch = BatchPlan {
+            plans: vec![
+                plan(IdleAction::SleepRequest, &["systemctl", "suspend"]),
+                plan(IdleAction::HibernateRequest, &["systemctl", "hibernate"]),
+                plan(IdleAction::SleepRequest, &["systemctl", "suspend"]),
+                plan(IdleAction::HibernateRequest, &["systemctl", "hibernate"]),
+                plan(IdleAction::DisplayOff, &["xset", "dpms", "force", "off"]),
+                plan(IdleAction::Lock, &["loginctl", "lock-session"]),
+                plan(IdleAction::Lock, &["loginctl", "lock-session"]),
+            ],
+            refusals: Vec::new(),
+            coalesced: Vec::new(),
+        };
+        let mut fake = Fake { ran: Vec::new() };
+        let results = execute_batch(&mut fake, &batch);
+        assert_eq!(
+            fake.ran,
+            vec![IdleAction::Lock, IdleAction::HibernateRequest],
+            "hand-built batch ran uncoalesced: {:?}",
+            fake.ran
+        );
+        // One result per plan; dropped plans are reported, not
+        // silently vanished.
+        assert_eq!(results.len(), batch.plans.len());
+        assert_eq!(results.iter().filter(|(_, r)| r.is_ok()).count(), 2);
+    }
+}

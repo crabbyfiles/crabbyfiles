@@ -1850,3 +1850,93 @@ mod proof18_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof27_tests {
+    use super::*;
+
+    #[test]
+    fn proof27_oversize_optimize_inventory_refusals_bounded() {
+        // Past the cap, per-drive processing must stop: a hostile
+        // inventory must not manufacture unbounded refusals (or
+        // quadratic duplicate scans).
+        let drives: Vec<OptimizeDriveInput> = (0..10_000)
+            .map(|_| OptimizeDriveInput {
+                mount: String::new(),
+                filesystem: " ".into(),
+                media: MemberMedia::Ssd,
+                size_bytes: 0,
+                free_bytes: 0,
+            })
+            .collect();
+        let refusals = plan_optimize(&drives).unwrap_err();
+        assert_eq!(
+            refusals.len(),
+            1,
+            "{} refusals for hostile inventory",
+            refusals.len()
+        );
+        assert!(matches!(refusals[0], OptimizeRefusal::TooManyDrives { .. }));
+    }
+
+    #[test]
+    fn proof27_oversize_color_inventory_refusals_bounded() {
+        // Each dimension oversize on its own: only the cap
+        // refusals (plus NoAssignments) may be reported.
+        let displays: Vec<DisplayInput> = (0..10_000)
+            .map(|_| DisplayInput {
+                id: String::new(),
+                name: String::new(),
+            })
+            .collect();
+        let refusals = plan_color_assignments(&ColorPlanRequest {
+            displays,
+            profiles: Vec::new(),
+            assignments: Vec::new(),
+        })
+        .unwrap_err();
+        assert!(
+            refusals.len() <= 4,
+            "{} refusals for hostile displays",
+            refusals.len()
+        );
+
+        let profiles: Vec<IccProfileInput> = (0..10_000)
+            .map(|_| IccProfileInput {
+                id: String::new(),
+                path: "/x.icc".into(),
+                size_bytes: 4096,
+                valid_header: true,
+            })
+            .collect();
+        let refusals = plan_color_assignments(&ColorPlanRequest {
+            displays: Vec::new(),
+            profiles,
+            assignments: Vec::new(),
+        })
+        .unwrap_err();
+        assert!(
+            refusals.len() <= 4,
+            "{} refusals for hostile profiles",
+            refusals.len()
+        );
+
+        let assignments: Vec<ColorAssignmentInput> = (0..10_000)
+            .map(|i| ColorAssignmentInput {
+                display_id: format!("DP-{i}"),
+                profile_id: "srgb".into(),
+            })
+            .collect();
+        let refusals = plan_color_assignments(&ColorPlanRequest {
+            displays: Vec::new(),
+            profiles: Vec::new(),
+            assignments,
+        })
+        .unwrap_err();
+        assert!(
+            refusals.len() <= 4,
+            "{} refusals for hostile assignments",
+            refusals.len()
+        );
+    }
+}

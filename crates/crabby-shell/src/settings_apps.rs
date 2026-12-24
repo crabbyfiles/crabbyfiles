@@ -3414,3 +3414,106 @@ mod proof26_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof27_tests {
+    use super::*;
+
+    fn proof27_apps() -> InstalledApps {
+        let mut apps = InstalledApps::new();
+        let mut browser = InstalledApp::new("org.example.browser", "Example Browser", "browser");
+        browser.size_bytes = 100;
+        apps.add(browser).unwrap();
+        let mut shell = InstalledApp::new("com.crabby.shell", "Crabby Shell", "crabby-shell");
+        shell.system = true;
+        shell.source = InstallSource::System;
+        apps.add(shell).unwrap();
+        apps
+    }
+
+    #[test]
+    fn proof27_apply_uninstall_rechecks_system_status() {
+        // App reclassified as system between confirm and apply:
+        // apply must refuse and mutate nothing.
+        let mut apps = proof27_apps();
+        let mut defaults = DefaultApps::new();
+        let mut startup = StartupApps::new();
+        let mut perms = AppPermissions::new();
+        let mut plan = UninstallPlan::build(
+            &apps,
+            &defaults,
+            &startup,
+            &perms,
+            "org.example.browser",
+            true,
+        )
+        .unwrap();
+        plan.confirm("Example Browser").unwrap();
+        apps.remove("org.example.browser").unwrap();
+        let mut reclassified =
+            InstalledApp::new("org.example.browser", "Example Browser", "browser");
+        reclassified.system = true;
+        reclassified.source = InstallSource::System;
+        apps.add(reclassified).unwrap();
+        let outcome = apply_uninstall(
+            &mut apps,
+            &mut defaults,
+            &mut startup,
+            &mut perms,
+            &mut plan,
+        );
+        assert!(
+            matches!(outcome, Err(AppsError::SystemAppProtected(_))),
+            "system app uninstalled at apply: {outcome:?}"
+        );
+        assert!(apps.get("org.example.browser").is_some());
+        assert_eq!(plan.state, PlanState::Confirmed);
+
+        // Hand-built confirmed plan naming a system app.
+        let mut forged = UninstallPlan {
+            app_id: "com.crabby.shell".into(),
+            app_name: "Crabby Shell".into(),
+            remove_data: true,
+            reclaim_bytes: 0,
+            kept_data_bytes: 0,
+            affected_defaults: Vec::new(),
+            startup_entry_ids: Vec::new(),
+            explicit_permissions: 0,
+            requires_admin: false,
+            warnings: Vec::new(),
+            state: PlanState::Confirmed,
+        };
+        let outcome = apply_uninstall(
+            &mut apps,
+            &mut defaults,
+            &mut startup,
+            &mut perms,
+            &mut forged,
+        );
+        assert!(
+            outcome.is_err(),
+            "forged plan removed system app: {outcome:?}"
+        );
+        assert!(apps.get("com.crabby.shell").is_some());
+    }
+
+    #[test]
+    fn proof27_uninstall_plan_reclaim_bytes_never_overflows() {
+        let mut apps = InstalledApps::new();
+        let mut huge = InstalledApp::new("org.example.huge", "Huge", "huge");
+        huge.size_bytes = u64::MAX;
+        huge.cache_bytes = 1;
+        huge.data_bytes = 1;
+        apps.add(huge).unwrap();
+        let plan = UninstallPlan::build(
+            &apps,
+            &DefaultApps::new(),
+            &StartupApps::new(),
+            &AppPermissions::new(),
+            "org.example.huge",
+            true,
+        )
+        .unwrap();
+        assert_eq!(plan.reclaim_bytes, u64::MAX, "reclaim bytes wrapped");
+    }
+}
