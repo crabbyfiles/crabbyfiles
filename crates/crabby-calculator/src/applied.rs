@@ -65,6 +65,63 @@ fn mean_of(values: &[f64]) -> f64 {
 
 // ---------- special functions ----------
 
+/// Precision for the BigFloat log-space kernels below.
+const BIG_PREC: usize = 192;
+
+/// ln Gamma(z) in BigFloat for z > 0 (represented f64
+/// input): recurrence shift to z >= 32, Stirling series
+/// through z^-11. The f64 lgamma difference cancels
+/// ~z ln z terms in the beta/gamma front factors below
+/// (1.6e-13 relative at gamma_p(100,100), proof27), and
+/// exponentiating an f64 log caps relative accuracy at
+/// the log's spacing; evaluating the whole log front
+/// factor at 192 bits and exponentiating there removes
+/// both. Callers keep arguments moderate (<= 1e6) so the
+/// cancelling ln Gamma values stay far inside the
+/// precision; huge-parameter regimes keep their scaled
+/// Stirling forms.
+fn ln_gamma_big(x: f64) -> Option<crate::leap14::BigFloat> {
+    use crate::leap14::{bigfloat_ln, bigfloat_pi, BigFloat};
+    if !(x > 0.0 && x.is_finite()) {
+        return None;
+    }
+    let bf = |v: f64| BigFloat::from_f64(v, BIG_PREC);
+    let bi = |v: i64| BigFloat::from_i64(v, BIG_PREC);
+    let frac = |n: i64, d: i64| -> Option<BigFloat> { bi(n)?.div(&bi(d)?) };
+    let mut z = bf(x)?;
+    let mut log_product = BigFloat::zero(BIG_PREC)?;
+    while z.sub(&bi(32)?)?.signum() < 0 {
+        log_product = log_product.add(&bigfloat_ln(&z)?)?;
+        z = z.add(&bi(1)?)?;
+    }
+    // ln Gamma(z) = (z - 1/2) ln z - z + (1/2) ln(2 pi)
+    //   + 1/(12z) - 1/(360 z^3) + 1/(1260 z^5)
+    //   - 1/(1680 z^7) + 1/(1188 z^9) - 691/(360360 z^11)
+    let inv = z.reciprocal()?;
+    let inv2 = inv.mul(&inv)?;
+    let corr =
+        inv.mul(&frac(1, 12)?.add(&inv2.mul(&frac(-1, 360)?.add(
+            &inv2.mul(&frac(1, 1260)?.add(&inv2.mul(&frac(-1, 1680)?.add(
+                &inv2.mul(&frac(1, 1188)?.add(&inv2.mul(&frac(-691, 360_360)?)?)?)?,
+            )?)?)?)?,
+        )?)?)?)?;
+    let half = frac(1, 2)?;
+    let ln_two_pi = bigfloat_ln(&bigfloat_pi(BIG_PREC)?.mul(&bi(2)?)?)?;
+    z.sub(&half)?
+        .mul(&bigfloat_ln(&z)?)?
+        .sub(&z)?
+        .add(&half.mul(&ln_two_pi)?)?
+        .add(&corr)?
+        .sub(&log_product)
+}
+
+/// ln B(a, b) in BigFloat (see [`ln_gamma_big`]).
+fn ln_beta_big(a: f64, b: f64) -> Option<crate::leap14::BigFloat> {
+    ln_gamma_big(a)?
+        .add(&ln_gamma_big(b)?)?
+        .sub(&ln_gamma_big(a + b)?)
+}
+
 /// Digamma psi(x) = d/dx ln Gamma(x). Poles at non-positive
 /// integers return `None`; negative non-integers use reflection.
 pub fn digamma(x: f64) -> Option<f64> {
@@ -78,28 +135,43 @@ pub fn digamma(x: f64) -> Option<f64> {
         // cot read ~1 instead of 0.
         let reflected = digamma(1.0 - x)?;
         let frac = x - x.round();
-        let cot = 1.0 / (std::f64::consts::PI * frac).tan();
+        // cot(pi frac) near frac = +-1/2 via
+        // -tan(pi (frac -+ 1/2)): the reciprocal form
+        // read cot(-pi/2) as -6e-17 instead of 0, which
+        // pi amplified into digamma(-0.5) (proof27).
+        let cot = if frac.abs() > 0.25 {
+            -(std::f64::consts::PI * (frac - 0.5 * frac.signum())).tan()
+        } else {
+            1.0 / (std::f64::consts::PI * frac).tan()
+        };
         return fin(reflected - std::f64::consts::PI * cot);
     }
-    let mut acc = 0.0;
-    let mut v = x;
-    // Shift to v >= 20, not 10: the first omitted Bernoulli
-    // term at v = 10 is ~2e-14 absolute, which is 3e-13
-    // relative where psi itself is small (proof26).
-    while v < 20.0 {
-        acc -= 1.0 / v;
-        v += 1.0;
+    // Shift to v >= 20 (proof26: the first omitted
+    // Bernoulli term at v = 10 is ~2e-14 absolute), and
+    // accumulate in BigFloat: in f64 the recurrence sum
+    // (~-2.9 at x = 1.5) cancels the series (~2.97) down
+    // to psi(1.5) = 0.036, leaving 3.7e-16 absolute
+    // error there (proof27).
+    use crate::leap14::{bigfloat_ln, BigFloat};
+    let bf = |v: f64| BigFloat::from_f64(v, BIG_PREC);
+    let bi = |v: i64| BigFloat::from_i64(v, BIG_PREC);
+    let frac = |n: i64, d: i64| -> Option<BigFloat> { bi(n)?.div(&bi(d)?) };
+    let mut acc = BigFloat::zero(BIG_PREC)?;
+    let mut v = bf(x)?;
+    while v.sub(&bi(20)?)?.signum() < 0 {
+        acc = acc.sub(&v.reciprocal()?)?;
+        v = v.add(&bi(1)?)?;
     }
-    let inv = 1.0 / v;
-    let inv2 = inv * inv;
-    let series = v.ln()
-        - 0.5 * inv
-        - inv2
-            * (1.0 / 12.0
-                - inv2
-                    * (1.0 / 120.0
-                        - inv2 * (1.0 / 252.0 - inv2 * (1.0 / 240.0 - inv2 * (1.0 / 132.0)))));
-    fin(acc + series)
+    let inv = v.reciprocal()?;
+    let inv2 = inv.mul(&inv)?;
+    let series = bigfloat_ln(&v)?
+        .sub(&frac(1, 2)?.mul(&inv)?)?
+        .sub(&inv2.mul(&frac(1, 12)?.sub(&inv2.mul(&frac(1, 120)?.sub(
+            &inv2.mul(
+                &frac(1, 252)?.sub(&inv2.mul(&frac(1, 240)?.sub(&inv2.mul(&frac(1, 132)?)?)?)?)?,
+            )?,
+        )?)?)?)?)?;
+    acc.add(&series)?.to_f64()
 }
 
 /// Trigamma psi'(x). Same pole/reflection rules as [`digamma`].
@@ -152,18 +224,22 @@ pub(crate) fn ln_beta(a: f64, b: f64) -> Option<f64> {
     }
     let (small, large) = if a <= b { (a, b) } else { (b, a) };
     // Stirling correction 1/(12z) - 1/(360 z^3)
-    // + 1/(1260 z^5) - 1/(1680 z^7) of ln Gamma(z); at
-    // z >= 32 the omitted term is below 3e-17.
+    // + 1/(1260 z^5) - 1/(1680 z^7) + 1/(1188 z^9)
+    // - 691/(360360 z^11) of ln Gamma(z); at z >= 16
+    // the omitted term is below 2e-18.
     let corr = |z: f64| {
         1.0 / (12.0 * z) - 1.0 / (360.0 * z.powi(3)) + 1.0 / (1260.0 * z.powi(5))
             - 1.0 / (1680.0 * z.powi(7))
+            + 1.0 / (1188.0 * z.powi(9))
+            - 691.0 / (360_360.0 * z.powi(11))
     };
-    if small >= 32.0 {
+    if small >= 16.0 {
         // Both parameters large: Stirling in scaled form
         // so a + b never materialises. The raw lgamma
         // difference cancelled ~a ln a terms and put
-        // beta(500,500) 4.5e-13 relative off (proof26);
-        // engage the expansion at 32, not past 1e6.
+        // beta(500,500) 4.5e-13 relative off (proof26)
+        // and beta(31,31) 4.9e-14 (proof27); engage the
+        // expansion at 16, not past 1e6.
         let m = large;
         let (as_, bs) = (a / m, b / m);
         let s = as_ + bs;
@@ -174,10 +250,12 @@ pub(crate) fn ln_beta(a: f64, b: f64) -> Option<f64> {
                 + corr(a)
                 + corr(b)
                 - (inv_s / 12.0 - inv_s.powi(3) / 360.0 + inv_s.powi(5) / 1260.0
-                    - inv_s.powi(7) / 1680.0),
+                    - inv_s.powi(7) / 1680.0
+                    + inv_s.powi(9) / 1188.0
+                    - 691.0 * inv_s.powi(11) / 360_360.0),
         );
     }
-    if large >= 32.0 {
+    if large >= 16.0 {
         // One parameter small: ln Gamma(large + small)
         // - ln Gamma(large) as a Stirling difference,
         //   small*ln(large)
@@ -202,6 +280,21 @@ pub(crate) fn ln_beta(a: f64, b: f64) -> Option<f64> {
 /// computed in log space so large parameters do not overflow
 /// through the gamma values themselves.
 pub fn beta_function(a: f64, b: f64) -> Option<f64> {
+    // Moderate parameters: exponentiate the BigFloat
+    // ln B directly. The f64 log's spacing alone put
+    // beta(31,31) 4.9e-14 relative off (proof27), and
+    // at beta(500,500) the log is ~-693, whose spacing
+    // is 1.1e-13. Huge parameters keep the scaled
+    // Stirling form in ln_beta.
+    if a > 0.0 && b > 0.0 && a <= 1e6 && b <= 1e6 {
+        if let Some(ln) = ln_beta_big(a, b) {
+            if let Some(ln_f64) = ln.to_f64() {
+                if (-745.0..=709.0).contains(&ln_f64) {
+                    return crate::leap14::bigfloat_exp(&ln)?.to_f64();
+                }
+            }
+        }
+    }
     fin(ln_beta(a, b)?.exp())
 }
 
@@ -409,6 +502,8 @@ pub(crate) fn regularized_incomplete_beta_xy(x: f64, y: f64, a: f64, b: f64) -> 
                     - (1.0 / a + 1.0 / b - 1.0 / s) / 12.0
                     + (1.0 / (a * a * a) + 1.0 / (b * b * b) - 1.0 / (s * s * s)) / 360.0
                     - (1.0 / a.powi(5) + 1.0 / b.powi(5) - 1.0 / s.powi(5)) / 1260.0
+                    + (1.0 / a.powi(7) + 1.0 / b.powi(7) - 1.0 / s.powi(7)) / 1680.0
+                    - (1.0 / a.powi(9) + 1.0 / b.powi(9) - 1.0 / s.powi(9)) / 1188.0
                     - shape.ln(),
             )
         } else if shape == b && b <= 1e3 && a > 1e6 {
@@ -429,25 +524,85 @@ pub(crate) fn regularized_incomplete_beta_xy(x: f64, y: f64, a: f64, b: f64) -> 
             Some(-ln_beta(a, b)? + a * ln_x + b * ln_y - shape.ln())
         }
     };
+    // Moderate shapes with a large parameter: form the
+    // log front factor in BigFloat and exponentiate
+    // there. In f64 the front factor cancels
+    // ~460-magnitude terms at ibeta(0.01,100,2) (7e-14
+    // relative off) and its Stirling correction stopped
+    // at the quintic term (3.5e-14 at a = b = 32,
+    // proof27). Huge shapes keep the scaled Stirling
+    // form above, whose terms are already combined.
+    let ln_front_big = |shape: f64| -> Option<crate::leap14::BigFloat> {
+        use crate::leap14::{bigfloat_ln, BigFloat};
+        let bf = |v: f64| BigFloat::from_f64(v, BIG_PREC);
+        let one = BigFloat::one(BIG_PREC)?;
+        // ln x / ln y from whichever side is accurate,
+        // formed in BigFloat so 1 - y keeps the caller's
+        // tiny complement exactly.
+        let ln_x_big = if y < 0.5 {
+            bigfloat_ln(&one.sub(&bf(y)?)?)?
+        } else {
+            bigfloat_ln(&bf(x)?)?
+        };
+        let ln_y_big = if x < 0.5 {
+            bigfloat_ln(&one.sub(&bf(x)?)?)?
+        } else {
+            bigfloat_ln(&bf(y)?)?
+        };
+        ln_beta_big(a, b)?
+            .neg()
+            .add(&bf(a)?.mul(&ln_x_big)?)?
+            .add(&bf(b)?.mul(&ln_y_big)?)?
+            .sub(&bigfloat_ln(&bf(shape)?)?)
+    };
+    let big_front = a.max(b) >= 32.0 && a <= 1e6 && b <= 1e6;
     // Use the continued fraction on whichever side converges fast.
     let value = if x < (a + 1.0) / (a + b + 2.0) {
         let cf = beta_continued_fraction(a, b, x)?;
         if !(cf > 0.0) {
             return None;
         }
-        (ln_front_minus(a)? + cf.ln()).exp()
+        if big_front {
+            use crate::leap14::{bigfloat_exp, bigfloat_ln, BigFloat};
+            let ln_value =
+                ln_front_big(a)?.add(&bigfloat_ln(&BigFloat::from_f64(cf, BIG_PREC)?)?)?;
+            // bigfloat_exp refuses |ln| > 10000; a CDF log
+            // below -745 underflows to 0 honestly
+            // (binomial_cdf(100001, 0, 0.5)).
+            if ln_value.to_f64().map_or(false, |v| v < -745.0) {
+                0.0
+            } else {
+                bigfloat_exp(&ln_value)?.to_f64()?
+            }
+        } else {
+            (ln_front_minus(a)? + cf.ln()).exp()
+        }
     } else {
         let cf = beta_continued_fraction(b, a, y)?;
         if !(cf > 0.0) {
             return None;
         }
-        let ln_complement = ln_front_minus(b)? + cf.ln();
-        if ln_complement > -1.0 {
-            // Complement near 1: 1 - exp(ln_complement)
-            // cancels the tiny CDF away.
-            -ln_complement.exp_m1()
+        if big_front {
+            use crate::leap14::{bigfloat_exp, bigfloat_ln, BigFloat};
+            let ln_complement =
+                ln_front_big(b)?.add(&bigfloat_ln(&BigFloat::from_f64(cf, BIG_PREC)?)?)?;
+            let ln_f64 = ln_complement.to_f64()?;
+            if ln_f64 > -1.0 {
+                -ln_f64.exp_m1()
+            } else if ln_f64 < -745.0 {
+                1.0
+            } else {
+                1.0 - bigfloat_exp(&ln_complement)?.to_f64()?
+            }
         } else {
-            1.0 - ln_complement.exp()
+            let ln_complement = ln_front_minus(b)? + cf.ln();
+            if ln_complement > -1.0 {
+                // Complement near 1: 1 - exp(ln_complement)
+                // cancels the tiny CDF away.
+                -ln_complement.exp_m1()
+            } else {
+                1.0 - ln_complement.exp()
+            }
         }
     };
     fin(value.clamp(0.0, 1.0))
@@ -491,7 +646,10 @@ fn ln_gamma_front(a: f64, x: f64, plus_one: bool) -> Option<f64> {
         let mut v = -d + a_ln_ratio + 0.5 * a.ln()
             - 0.5 * (2.0 * std::f64::consts::PI).ln()
             - 1.0 / (12.0 * a)
-            + 1.0 / (360.0 * a * a * a);
+            + 1.0 / (360.0 * a * a * a)
+            - 1.0 / (1260.0 * a.powi(5))
+            + 1.0 / (1680.0 * a.powi(7))
+            - 1.0 / (1188.0 * a.powi(9));
         if plus_one {
             v -= a.ln();
         }
@@ -501,6 +659,35 @@ fn ln_gamma_front(a: f64, x: f64, plus_one: bool) -> Option<f64> {
     } else {
         Some(-x + a * x.ln() - lgamma(a).ok()?)
     }
+}
+
+/// `factor * exp(ln front factor)` for the gamma kernel.
+/// For moderate a the log front factor and the
+/// exponentiation run in BigFloat: in f64 the direct
+/// form cancels ~a ln a terms below the a = 256
+/// Stirling switch (P(100,100) was 1.6e-13 relative
+/// off, proof27), and even the combined form's f64 log
+/// spacing caps accuracy once a is large. Outside the
+/// moderate band the f64 Stirling-combined form (whose
+/// terms are already combined) serves.
+fn gamma_front_times(a: f64, x: f64, plus_one: bool, factor: f64) -> Option<f64> {
+    if (32.0..=1e6).contains(&a) && factor > 0.0 {
+        use crate::leap14::{bigfloat_exp, bigfloat_ln, BigFloat};
+        let bf = |v: f64| BigFloat::from_f64(v, BIG_PREC);
+        let shape = if plus_one { a + 1.0 } else { a };
+        let ln_value = bf(a)?
+            .mul(&bigfloat_ln(&bf(x)?)?)?
+            .sub(&bf(x)?)?
+            .sub(&ln_gamma_big(shape)?)?
+            .add(&bigfloat_ln(&bf(factor)?)?)?;
+        // As in the beta front factor: a log below -745
+        // underflows to 0 (bigfloat_exp refuses it).
+        if ln_value.to_f64().map_or(false, |v| v < -745.0) {
+            return Some(0.0);
+        }
+        return bigfloat_exp(&ln_value)?.to_f64();
+    }
+    fin(factor * ln_gamma_front(a, x, plus_one)?.exp())
 }
 
 /// Regularized lower incomplete gamma P(a, x) in [0, 1] — the
@@ -537,10 +724,19 @@ pub fn regularized_gamma_p(a: f64, x: f64) -> Option<f64> {
         // rather than return an unconverged sum.
         let cap = 10_000 + (24.0 * a.sqrt()) as usize;
         let mut converged = false;
+        // Neumaier compensation: the plain sum's rounding
+        // was part of the 1e-13-level error at a = 100.
+        let mut compensation = 0.0;
         for _ in 0..cap {
             ap += 1.0;
             delta *= x / ap;
-            sum += delta;
+            let next = sum + delta;
+            if sum.abs() >= delta.abs() {
+                compensation += (sum - next) + delta;
+            } else {
+                compensation += (delta - next) + sum;
+            }
+            sum = next;
             if delta.abs() < sum.abs() * 1e-16 {
                 converged = true;
                 break;
@@ -549,7 +745,7 @@ pub fn regularized_gamma_p(a: f64, x: f64) -> Option<f64> {
         if !converged {
             return None;
         }
-        let value = sum * ln_gamma_front(a, x, true)?.exp();
+        let value = gamma_front_times(a, x, true, sum + compensation)?;
         fin(value.clamp(0.0, 1.0))
     } else {
         Some(1.0 - regularized_gamma_q_cf(a, x)?)
@@ -590,7 +786,7 @@ fn regularized_gamma_q_cf(a: f64, x: f64) -> Option<f64> {
     if !converged {
         return None;
     }
-    let value = ln_gamma_front(a, x, false)?.exp() * h;
+    let value = gamma_front_times(a, x, false, h)?;
     fin(value.clamp(0.0, 1.0))
 }
 
@@ -907,6 +1103,18 @@ pub fn zeta(s: f64) -> Option<f64> {
     if s == 0.0 {
         return Some(-0.5);
     }
+    if s < 1.0 {
+        // zeta(s) = eta(s) / (1 - 2^(1-s)) with eta by
+        // Borwein's alternating series: the Euler-
+        // Maclaurin form below cancels the direct sum
+        // (~40 at s = 0.1) against the integral term
+        // (~-44) down to -0.6, leaving zeta(0.1) 1.6e-14
+        // relative off (proof27). The denominator goes
+        // through expm1 so s -> 1 keeps its digits.
+        let eta = crate::leap19::dirichlet_eta(s)?;
+        let denom = -((1.0 - s) * std::f64::consts::LN_2).exp_m1();
+        return fin(eta / denom);
+    }
     if s > 100.0 {
         // zeta(s) = 1 + 2^-s + ... is exactly 1 at f64
         // resolution; the Euler-Maclaurin Bernoulli terms
@@ -1055,7 +1263,12 @@ pub fn beta_pdf(x: f64, a: f64, b: f64) -> Option<f64> {
             0.0
         });
     }
-    let ln = if a >= 32.0 && b >= 32.0 {
+    // Engage at 16, not 32: below the old switch the
+    // lgamma difference cancelled (beta_pdf(0.5,31,31)
+    // 4.7e-14 relative off, f_pdf(1,62,62) 5.1e-14,
+    // proof27), and with the septic/nonic terms the
+    // Stirling truncation at 16 is below 2e-16.
+    let ln = if a >= 16.0 && b >= 16.0 {
         // Stirling form with the huge cancelling terms
         // combined analytically (the same expansion the
         // incomplete-beta front factor uses). The direct
@@ -1112,6 +1325,8 @@ pub fn beta_pdf(x: f64, a: f64, b: f64) -> Option<f64> {
             - (1.0 / a + 1.0 / b - 1.0 / (m * ss)) / 12.0
             + (1.0 / (a * a * a) + 1.0 / (b * b * b) - (1.0 / (m * ss)).powi(3)) / 360.0
             - (1.0 / a.powi(5) + 1.0 / b.powi(5) - (1.0 / (m * ss)).powi(5)) / 1260.0
+            + (1.0 / a.powi(7) + 1.0 / b.powi(7) - (1.0 / (m * ss)).powi(7)) / 1680.0
+            - (1.0 / a.powi(9) + 1.0 / b.powi(9) - (1.0 / (m * ss)).powi(9)) / 1188.0
     } else {
         // ln_beta (not the raw lgamma difference) covers a
         // single huge shape, where lgamma(a) overflows.
@@ -1148,7 +1363,7 @@ pub fn gamma_pdf(x: f64, shape: f64, scale: f64) -> Option<f64> {
             0.0
         });
     }
-    if shape >= 32.0 {
+    if shape >= 16.0 {
         // Stirling form: lgamma(1e308) overflowed before the
         // cancelling terms combined (density at the mean is
         // ~1/(sqrt(2 pi shape) scale)). With z = x/(shape
@@ -1198,15 +1413,19 @@ pub fn gamma_pdf(x: f64, shape: f64, scale: f64) -> Option<f64> {
         } else {
             ln_z - d
         };
-        // Stirling correction through 1/(1260 shape^5):
+        // Stirling correction through 1/(1188 shape^9):
         // keeping only -1/(12 shape) left the density
-        // 8.5e-8 relative off at the shape = 32 threshold
-        // (proof26).
+        // 8.5e-8 relative off at the old shape = 32
+        // threshold (proof26), stopping at the quintic
+        // term still left 1.7e-14 there, and below the
+        // switch the lgamma form cancelled (proof27).
         let ln = -scale.ln() - ln_z - 0.5 * ((2.0 * std::f64::consts::PI).ln() + shape.ln())
             + shape * bracket
             - 1.0 / (12.0 * shape)
             + 1.0 / (360.0 * shape.powi(3))
-            - 1.0 / (1260.0 * shape.powi(5));
+            - 1.0 / (1260.0 * shape.powi(5))
+            + 1.0 / (1680.0 * shape.powi(7))
+            - 1.0 / (1188.0 * shape.powi(9));
         return fin(ln.exp());
     }
     let ln = (shape - 1.0) * x.ln() - x / scale - lgamma(shape).ok()? - shape * scale.ln();
@@ -1345,13 +1564,17 @@ pub fn student_t_pdf(t: f64, df: f64) -> Option<f64> {
         };
         // ln Gamma(z+1/2) - ln Gamma(z) - (1/2) ln z =
         // -1/(8z) + 1/(192 z^3) - 1/(640 z^5)
-        // + 17/(14336 z^7) - ...; stopping at z^-3 left
-        // the density 1.5e-9 relative off at df = 32
-        // (proof26).
+        // + 17/(14336 z^7) - 31/(18432 z^9)
+        // + 691/(180224 z^11) - ...; stopping at z^-3
+        // left the density 1.5e-9 relative off at df = 32
+        // (proof26), stopping at z^-7 still left 2.4e-14
+        // (proof27).
         let ln = -0.5 * (2.0 * std::f64::consts::PI).ln() - 1.0 / (8.0 * z)
             + 1.0 / (192.0 * z * z * z)
             - 1.0 / (640.0 * z.powi(5))
             + 17.0 / (14336.0 * z.powi(7))
+            - 31.0 / (18432.0 * z.powi(9))
+            + 691.0 / (180_224.0 * z.powi(11))
             - (z + 0.5) * ln_ratio;
         return fin(ln.exp());
     }
@@ -1406,7 +1629,12 @@ pub fn f_pdf(x: f64, d1: f64, d2: f64) -> Option<f64> {
     } else {
         x.ln()
     };
-    let ln = if a >= 32.0 && b >= 32.0 {
+    // Engage at 16, not 32: below the old switch the
+    // lgamma difference cancelled (beta_pdf(0.5,31,31)
+    // 4.7e-14 relative off, f_pdf(1,62,62) 5.1e-14,
+    // proof27), and with the septic/nonic terms the
+    // Stirling truncation at 16 is below 2e-16.
+    let ln = if a >= 16.0 && b >= 16.0 {
         // Stirling combined: ln f = -(a+b) KL(q || y)
         //   + (1/2) ln(ab/(a+b)) - (1/2) ln(2 pi) - ln x
         //   - Stirling corrections, q = a/(a+b), with
@@ -1474,6 +1702,8 @@ pub fn f_pdf(x: f64, d1: f64, d2: f64) -> Option<f64> {
             - (1.0 / a + 1.0 / b - 1.0 / (m * ss)) / 12.0
             + (1.0 / (a * a * a) + 1.0 / (b * b * b) - (1.0 / (m * ss)).powi(3)) / 360.0
             - (1.0 / a.powi(5) + 1.0 / b.powi(5) - (1.0 / (m * ss)).powi(5)) / 1260.0
+            + (1.0 / a.powi(7) + 1.0 / b.powi(7) - (1.0 / (m * ss)).powi(7)) / 1680.0
+            - (1.0 / a.powi(9) + 1.0 / b.powi(9) - (1.0 / (m * ss)).powi(9)) / 1188.0
     } else {
         // One shape small: -ln B via ln_beta's expansions,
         // a ln y + b ln(1-y) = -a sp(r) - b sp(-r) with

@@ -1275,14 +1275,15 @@ pub const MAX_BINOMIAL_N: u32 = 100_000;
 /// -n KL - (1/2) ln(2 pi n q (1-q)) form:
 /// [1/(12n) - 1/(12k) - 1/(12(n-k))]
 /// - [1/(360 n^3) - 1/(360 k^3) - 1/(360 (n-k)^3)]
-/// + [1/(1260 n^5) - ...]. Keeping only the first
+/// + [1/(1260 n^5) - ...] - [1/(1680 n^7) - ...]
+/// + [1/(1188 n^9) - ...]. Keeping only the first
 /// bracket left the PMFs below 8.5e-8 relative off at
-/// the 32-count cell threshold (proof26).
+/// the 32-count cell threshold (proof26); stopping at
+/// the quintic term still left 1.7e-14 (proof27).
 fn ln_choose_stirling_corr(nf: f64, kf: f64) -> f64 {
     let mf = nf - kf;
-    (1.0 / nf - 1.0 / kf - 1.0 / mf) / 12.0
-        - (1.0 / nf.powi(3) - 1.0 / kf.powi(3) - 1.0 / mf.powi(3)) / 360.0
-        + (1.0 / nf.powi(5) - 1.0 / kf.powi(5) - 1.0 / mf.powi(5)) / 1260.0
+    let term = |power: i32| 1.0 / nf.powi(power) - 1.0 / kf.powi(power) - 1.0 / mf.powi(power);
+    term(1) / 12.0 - term(3) / 360.0 + term(5) / 1260.0 - term(7) / 1680.0 + term(9) / 1188.0
 }
 
 fn ln_binomial_pmf(n: u32, k: u32, p: f64) -> Option<f64> {
@@ -1818,13 +1819,26 @@ pub fn poisson_pmf(lambda: f64, k: u32) -> Option<f64> {
         // whenever k >= 32, not only past the caps.
         // ln pmf = -(lambda-k) + k ln(lambda/k)
         // - (1/2) ln(2 pi k) - 1/(12k) + 1/(360 k^3)
-        // - 1/(1260 k^5).
+        // - 1/(1260 k^5) + 1/(1680 k^7) - 1/(1188 k^9)
+        // (stopping at the quintic term left 1.7e-14
+        // relative at k = 32, proof27).
         let kf = k as f64;
-        let ln_pmf = -(lambda - kf) + kf * (lambda.ln() - kf.ln())
+        // kf * ln(lambda/kf) through ln1p near lambda = kf:
+        // the difference of logs rounds at ~4e-16 absolute
+        // and kf amplifies it (7e-14 relative in
+        // poisson_cdf(200,180) through pmf(180), proof27).
+        let ln_ratio = if (0.5..=2.0).contains(&(lambda / kf)) {
+            ((lambda - kf) / kf).ln_1p()
+        } else {
+            lambda.ln() - kf.ln()
+        };
+        let ln_pmf = -(lambda - kf) + kf * ln_ratio
             - 0.5 * (2.0 * std::f64::consts::PI * kf).ln()
             - 1.0 / (12.0 * kf)
             + 1.0 / (360.0 * kf.powi(3))
-            - 1.0 / (1260.0 * kf.powi(5));
+            - 1.0 / (1260.0 * kf.powi(5))
+            + 1.0 / (1680.0 * kf.powi(7))
+            - 1.0 / (1188.0 * kf.powi(9));
         return Some(ln_pmf.exp().clamp(0.0, 1.0));
     }
     let ln_fact = ln_gamma(k as f64 + 1.0)?;
@@ -1849,11 +1863,18 @@ pub fn poisson_cdf(lambda: f64, k: u32) -> Option<f64> {
     if (k as f64) < lambda {
         let mut term = poisson_pmf(lambda, k)?;
         let mut total = term;
+        let mut compensation = 0.0;
         for i in (1..=k).rev() {
             term *= i as f64 / lambda;
-            total += term;
+            let next = total + term;
+            if total.abs() >= term.abs() {
+                compensation += (total - next) + term;
+            } else {
+                compensation += (term - next) + total;
+            }
+            total = next;
         }
-        Some(total.clamp(0.0, 1.0))
+        Some((total + compensation).clamp(0.0, 1.0))
     } else {
         // pmf(k + 1) by recurrence from pmf(k): k may sit at
         // the PMF cap, where evaluating pmf(k + 1) directly
@@ -1907,19 +1928,38 @@ pub fn student_t_cdf(t: f64, df: f64) -> Option<f64> {
     }
     if df >= 1e6 && t * t <= 0.01 * df {
         // Large-df expansion around the normal:
-        // F(t) = Phi(t) - phi(t) [g1/df + g2/df^2 + g3/df^3]
-        // with g1 = (t^3+t)/4, g2 = (5t^5+16t^3+3t)/96,
-        // g3 = (3t^7+19t^5+17t^3-15t)/384. The beta route
+        // F(t) = Phi(t) - phi(t) [g1/df + g2/df^2 + g3/df^3
+        // + g4/df^4] with g1 = (t^3+t)/4,
+        // g2 = (3t^7-7t^5-5t^3-3t)/96,
+        // g3 = (t^11-11t^9+14t^7+6t^5-3t^3-15t)/384,
+        // g4 = (15t^15-375t^13+2225t^11-2141t^9-939t^7
+        // -213t^5+915t^3+945t)/92160. (The g2/g3 here were
+        // formerly the Cornish-Fisher *quantile*
+        // polynomials, which put the CDF 9e-14 absolute
+        // off at df = 1e6, t = 1 and 3e-6 relative off in
+        // the t = -10 tail, proof27.) The beta route
         // loses this regime: x = 1/(1+t^2/df) rounds near 1
         // and a * ln x (a = df/2) amplifies the rounding to
         // ~1e-5 in the log front factor at df = 1e12, and
         // the old df cap refused it outright.
         let t2 = t * t;
-        let g1 = (t2 * t + t) / 4.0;
-        let g2 = (5.0 * t2 * t2 * t + 16.0 * t2 * t + 3.0 * t) / 96.0;
-        let g3 = (3.0 * t2 * t2 * t2 * t + 19.0 * t2 * t2 * t + 17.0 * t2 * t - 15.0 * t) / 384.0;
-        let value =
-            normal_cdf(t) - normal_pdf(t) * (g1 / df + g2 / (df * df) + g3 / (df * df * df));
+        let g1 = t * (t2 + 1.0) / 4.0;
+        let g2 = t * (t2 - 3.0) * (3.0 * t2 * t2 + 2.0 * t2 + 1.0) / 96.0;
+        let g3 = t
+            * (t2.powi(5) - 11.0 * t2.powi(4) + 14.0 * t2.powi(3) + 6.0 * t2 * t2
+                - 3.0 * t2
+                - 15.0)
+            / 384.0;
+        let g4 = t
+            * (15.0 * t2.powi(7) - 375.0 * t2.powi(6) + 2225.0 * t2.powi(5)
+                - 2141.0 * t2.powi(4)
+                - 939.0 * t2.powi(3)
+                - 213.0 * t2 * t2
+                + 915.0 * t2
+                + 945.0)
+            / 92160.0;
+        let inv = 1.0 / df;
+        let value = normal_cdf(t) - normal_pdf(t) * inv * (g1 + inv * (g2 + inv * (g3 + inv * g4)));
         return Some(value.clamp(0.0, 1.0));
     }
     // x = 1 / (1 + (t/sqrt(df))^2) in log form: t*t

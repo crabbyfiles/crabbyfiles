@@ -267,7 +267,12 @@ fn proof27_pmf_stirling_septic() {
 // zeta = eta/(1 - 2^(1-s)) has no such cancellation.
 #[test]
 fn proof27_zeta_below_one_cancellation() {
-    rel_close(zeta(0.1).unwrap(), -0.603_037_519_856_241_7, 1e-15, "zeta(0.1)");
+    rel_close(
+        zeta(0.1).unwrap(),
+        -0.603_037_519_856_241_7,
+        1e-15,
+        "zeta(0.1)",
+    );
     rel_close(
         zeta(0.01).unwrap(),
         -0.509_290_714_039_839_9,
