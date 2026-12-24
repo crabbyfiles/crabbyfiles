@@ -44,7 +44,7 @@ pub const MAX_CARVE_PIXELS: usize = 16_777_216;
 /// Most seams removed/inserted per axis in one call.
 pub const MAX_CARVE_DELTA: u32 = 1024;
 /// Bound on delta × pixels (energy recomputes per seam).
-pub const MAX_CARVE_WORK: u64 = 4_000_000_000;
+pub const MAX_CARVE_WORK: u64 = 400_000_000;
 /// Energy added to protected pixels: large but finite, so
 /// a fully-protected row still yields a seam.
 pub const PROTECT_ENERGY: f32 = 1.0e7;
@@ -63,13 +63,73 @@ fn usable(canvas: &Canvas) -> bool {
     is_consistent_canvas(canvas) && canvas.pixels.len() <= MAX_CARVE_PIXELS
 }
 
+/// Premultiplied channels: invisible RGB differences are
+/// not energy a seam should avoid.
 fn channels(px: u32) -> [f32; 4] {
+    let a = (px >> 24) as f32;
+    let k = a / 255.0;
     [
-        (px >> 24) as f32,
-        ((px >> 16) & 0xff) as f32,
-        ((px >> 8) & 0xff) as f32,
-        (px & 0xff) as f32,
+        a,
+        ((px >> 16) & 0xff) as f32 * k,
+        ((px >> 8) & 0xff) as f32 * k,
+        (px & 0xff) as f32 * k,
     ]
+}
+
+/// Minimum cost any producer mode could charge this path
+/// on this canvas: row 0 always pays backward energy;
+/// later rows pay the cheaper of backward energy and the
+/// forward horizontal edge (diagonal/protection only add).
+fn seam_min_cost(canvas: &Canvas, seam: &Seam) -> f32 {
+    let (w, h) = (canvas.width as usize, canvas.height as usize);
+    let Some(energy) = energy_map(canvas) else {
+        return f32::INFINITY;
+    };
+    let px = |x: usize, y: usize| canvas.pixels[y * w + x];
+    let mut total = 0f32;
+    for y in 0..h {
+        let x = seam.path[y] as usize;
+        let backward = energy[y * w + x];
+        if y == 0 {
+            total += backward;
+        } else {
+            let xl = x.saturating_sub(1);
+            let xr = (x + 1).min(w - 1);
+            let forward = colour_diff(px(xl, y), px(xr, y));
+            total += backward.min(forward);
+        }
+    }
+    total
+}
+
+fn seam_valid_inner(canvas: &Canvas, seam: &Seam, check_cost: bool) -> bool {
+    // A seam steps at most one column per row; a jumping
+    // path tears the image and is not a seam. The metadata
+    // must also match producer invariants (proof24):
+    // energies are non-negative, mean is cost/length, and
+    // cost cannot exceed per-pixel energy (gradient plus
+    // protection) summed over the path.
+    let len = seam.path.len() as f32;
+    seam.cost.is_finite()
+        && seam.mean_energy.is_finite()
+        && seam.cost >= 0.0
+        && seam.mean_energy >= 0.0
+        && seam.cost <= len * (PROTECT_ENERGY + 4096.0)
+        && (seam.mean_energy - seam.cost / len.max(1.0)).abs()
+            <= 0.001 * (1.0 + seam.cost / len.max(1.0))
+        && seam.path.len() == canvas.height as usize
+        && seam
+            .path
+            .iter()
+            .all(|&x| (x as usize) < canvas.width as usize)
+        && seam.path.windows(2).all(|p| p[0].abs_diff(p[1]) <= 1)
+        // Cost must be attainable on this canvas: a forged
+        // cost-0 seam through a high-energy column was
+        // accepted (proof26). The mask-carve path skips
+        // this: its seam was costed on the image, not the
+        // black/white mask canvas.
+        && (!check_cost
+            || seam.cost >= seam_min_cost(canvas, seam) - 0.001 * (1.0 + seam.cost))
 }
 
 fn colour_diff(a: u32, b: u32) -> f32 {
@@ -232,13 +292,14 @@ pub fn find_horizontal_seam(
 /// entries within width). Width shrinks by 1; a 1-wide
 /// canvas is refused.
 pub fn remove_vertical_seam(canvas: &Canvas, seam: &Seam) -> Option<Canvas> {
-    if !usable(canvas) || canvas.width < 2 || seam.path.len() != canvas.height as usize {
+    remove_vertical_seam_inner(canvas, seam, true)
+}
+
+fn remove_vertical_seam_inner(canvas: &Canvas, seam: &Seam, check_cost: bool) -> Option<Canvas> {
+    if !usable(canvas) || canvas.width < 2 || !seam_valid_inner(canvas, seam, check_cost) {
         return None;
     }
     let (w, h) = (canvas.width as usize, canvas.height as usize);
-    if seam.path.iter().any(|&x| x as usize >= w) {
-        return None;
-    }
     let mut out = Canvas::new(canvas.width - 1, canvas.height, 0);
     for y in 0..h {
         let skip = seam.path[y] as usize;
@@ -255,10 +316,19 @@ pub fn remove_vertical_seam(canvas: &Canvas, seam: &Seam) -> Option<Canvas> {
 }
 
 fn average_px(a: u32, b: u32) -> u32 {
+    // Premultiplied average, un-premultiplied on pack:
+    // transparent white + opaque black is alpha-128
+    // black, not visible grey.
     let (ca, cb) = (channels(a), channels(b));
-    let mut out = 0u32;
-    for i in 0..4 {
-        out |= (((ca[i] + cb[i]) / 2.0).round() as u32) << (24 - 8 * i);
+    let alpha = (ca[0] + cb[0]) / 2.0;
+    if alpha < 0.5 {
+        return 0;
+    }
+    let mut out = (alpha.round() as u32) << 24;
+    for i in 1..4 {
+        let premul = (ca[i] + cb[i]) / 2.0;
+        let v = (premul * 255.0 / alpha).round().clamp(0.0, 255.0) as u32;
+        out |= v << (24 - 8 * i);
     }
     out
 }
@@ -267,16 +337,17 @@ fn average_px(a: u32, b: u32) -> u32 {
 /// neighbour averaged with its right neighbour (left at the
 /// right edge). Width grows by 1.
 pub fn insert_vertical_seam(canvas: &Canvas, seam: &Seam) -> Option<Canvas> {
+    insert_vertical_seam_inner(canvas, seam, true)
+}
+
+fn insert_vertical_seam_inner(canvas: &Canvas, seam: &Seam, check_cost: bool) -> Option<Canvas> {
     if !usable(canvas)
         || canvas.width >= MAX_CANVAS_DIM
-        || seam.path.len() != canvas.height as usize
+        || !seam_valid_inner(canvas, seam, check_cost)
     {
         return None;
     }
     let (w, h) = (canvas.width as usize, canvas.height as usize);
-    if seam.path.iter().any(|&x| x as usize >= w) {
-        return None;
-    }
     let mut out = Canvas::new(canvas.width + 1, canvas.height, 0);
     for y in 0..h {
         let at = seam.path[y] as usize;
@@ -367,7 +438,7 @@ pub fn carve_resize(
                 report.seams_removed += 1;
                 if let Some(m) = &mask {
                     let mcanvas = mask_to_canvas(m, img.width, img.height);
-                    let carved = remove_vertical_seam(&mcanvas, &seam)?;
+                    let carved = remove_vertical_seam_inner(&mcanvas, &seam, false)?;
                     mask = Some(canvas_to_mask(&carved));
                 }
                 img = remove_vertical_seam(&img, &seam)?;
@@ -375,7 +446,7 @@ pub fn carve_resize(
                 report.seams_inserted += 1;
                 if let Some(m) = &mask {
                     let mcanvas = mask_to_canvas(m, img.width, img.height);
-                    let grown = insert_vertical_seam(&mcanvas, &seam)?;
+                    let grown = insert_vertical_seam_inner(&mcanvas, &seam, false)?;
                     mask = Some(canvas_to_mask(&grown));
                 }
                 img = insert_vertical_seam(&img, &seam)?;

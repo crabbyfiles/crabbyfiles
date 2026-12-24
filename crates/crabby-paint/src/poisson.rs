@@ -70,10 +70,15 @@ fn canvas_ok(canvas: &Canvas) -> bool {
 }
 
 fn rgb_f(px: u32) -> [f32; 3] {
+    // Premultiplied colour: alpha-0 stored RGB is
+    // invisible and a semi-transparent pixel contributes
+    // only its visible share, never its straight RGB at
+    // full strength (proof26).
+    let k = (px >> 24) as f32 / 255.0;
     [
-        ((px >> 16) & 0xff) as f32,
-        ((px >> 8) & 0xff) as f32,
-        (px & 0xff) as f32,
+        ((px >> 16) & 0xff) as f32 * k,
+        ((px >> 8) & 0xff) as f32 * k,
+        (px & 0xff) as f32 * k,
     ]
 }
 
@@ -208,6 +213,11 @@ pub fn seamless_clone(
     {
         return None;
     }
+    // All-masked has no Dirichlet boundary: the solve is
+    // unanchored yet reported converged (proof16).
+    if mask.iter().all(|&m| m) || max_iterations == 0 || max_iterations > MAX_POISSON_ITERATIONS {
+        return None;
+    }
     let (w, h) = (destination.width as usize, destination.height as usize);
     let boundary: Vec<[f32; 3]> = destination.pixels.iter().map(|p| rgb_f(*p)).collect();
     let src: Vec<[f32; 3]> = source.pixels.iter().map(|p| rgb_f(*p)).collect();
@@ -273,6 +283,9 @@ pub fn membrane_fill(
     if !canvas_ok(canvas) || mask.len() != canvas.pixels.len() {
         return None;
     }
+    if mask.iter().all(|&m| m) || max_iterations == 0 || max_iterations > MAX_POISSON_ITERATIONS {
+        return None;
+    }
     let (w, h) = (canvas.width as usize, canvas.height as usize);
     let boundary: Vec<[f32; 3]> = canvas.pixels.iter().map(|p| rgb_f(*p)).collect();
     let guidance = vec![[0.0f32; 3]; w * h];
@@ -309,7 +322,11 @@ pub fn alpha_matte(
     trimap: &[Trimap],
     max_iterations: usize,
 ) -> Option<(Vec<f32>, PoissonReport)> {
-    if !canvas_ok(canvas) || trimap.len() != canvas.pixels.len() {
+    if !canvas_ok(canvas)
+        || trimap.len() != canvas.pixels.len()
+        || max_iterations == 0
+        || max_iterations > MAX_POISSON_ITERATIONS
+    {
         return None;
     }
     let (w, h) = (canvas.width as usize, canvas.height as usize);
@@ -417,18 +434,23 @@ pub fn composite_matte(
     background: u32,
     spill: u32,
 ) -> Option<Canvas> {
-    if !canvas_ok(canvas) || alpha.len() != canvas.pixels.len() {
+    // Background/spill are solid colours: a
+    // semi-transparent one cannot composite to the opaque
+    // result this returns (proof26). Alpha-0 canonicalises
+    // to black via rgb_f, as before.
+    let solid = |c: u32| matches!(c >> 24, 0 | 0xff);
+    if !canvas_ok(canvas)
+        || alpha.len() != canvas.pixels.len()
+        || alpha.iter().any(|a| !(0.0..=1.0).contains(a))
+        || !solid(background)
+        || !solid(spill)
+    {
         return None;
     }
     let bg = rgb_f(background);
     let spill_rgb = rgb_f(spill);
     let mut pixels = Vec::with_capacity(canvas.pixels.len());
-    for (px, a) in canvas.pixels.iter().zip(alpha) {
-        let a = if a.is_finite() {
-            a.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+    for (px, &a) in canvas.pixels.iter().zip(alpha) {
         let observed = rgb_f(*px);
         let mut out = [0.0f32; 3];
         for ch in 0..3 {
