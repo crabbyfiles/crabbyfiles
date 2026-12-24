@@ -569,8 +569,9 @@ pub fn encode_mac_filenames_plist(paths: &[PathBuf]) -> String {
 
 /// Decode macOS `NSFilenamesPboardType`. Only `<string>` entries
 /// directly inside the top array are read; entities are unescaped,
-/// CDATA sections decode as literal character data, and comments
-/// / processing instructions are not markup anywhere in the scan.
+/// CDATA sections decode as literal character data, comments
+/// / processing instructions are not markup anywhere in the scan,
+/// and a DOCTYPE internal subset is stepped over whole.
 pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
     if !text.contains("<plist") {
         return None;
@@ -612,7 +613,19 @@ pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
                 break &after_name[tag_end + 1..];
             }
         }
-        // Any other tag (xml declaration is a PI, above; DOCTYPE,
+        // A DOCTYPE may carry a bracketed internal subset with
+        // comments/PIs/entity declarations inside; step over the
+        // whole declaration so markup spelled in the subset (a
+        // fake `<array>` after a `>` inside a subset comment)
+        // cannot become the entry list.
+        if let Some(after_name) = search.strip_prefix("<!DOCTYPE") {
+            if after_name.starts_with([' ', '\t', '\r', '\n']) {
+                let end = plist_doctype_end(search)?;
+                search = &search[end + 1..];
+                continue;
+            }
+        }
+        // Any other tag (xml declaration is a PI, above;
         // <plist>, a dict before the array): step over it.
         let gt = plist_tag_end(search)?;
         search = &search[gt + 1..];
@@ -765,6 +778,48 @@ fn plist_string_content(after: &str) -> Option<(String, &str)> {
         out.push_str(&xml_unescape(&rest[..chunk_end]));
         rest = &rest[chunk_end..];
     }
+}
+
+/// Index of the `>` ending the DOCTYPE declaration `rest`
+/// opens. The declaration may carry a bracketed internal subset
+/// (`<!DOCTYPE plist [ ... ]>`) holding comments, processing
+/// instructions, and markup declarations, each of which may
+/// contain `>` (and markup spelled as data, e.g. a fake
+/// `<array>` in a subset comment). Ending the skip at the first
+/// raw `>` desyncs the top-array search onto that data. Quoted
+/// literals are likewise data. `None` when the declaration
+/// never closes (truncated damage).
+fn plist_doctype_end(rest: &str) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut bracket_depth = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(q) = quote {
+            if bytes[i] == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(after) = rest[i..].strip_prefix("<!--") {
+            i += "<!--".len() + after.find("-->")? + "-->".len();
+            continue;
+        }
+        if let Some(after) = rest[i..].strip_prefix("<?") {
+            i += "<?".len() + after.find("?>")? + "?>".len();
+            continue;
+        }
+        match bytes[i] {
+            b'"' | b'\'' => quote = Some(bytes[i]),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'>' if bracket_depth == 0 => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Index of the `>` ending the tag `rest` opens, ignoring `>`
@@ -1548,6 +1603,27 @@ mod tests {
             paths(&["/attr.txt", "/spaced.txt", "/quoted-gt.txt", "/after.txt"])
         );
         assert_eq!(parsed.skipped, 1); // the empty <string/>
+    }
+
+    #[test]
+    fn seeded_mac_plist_doctype_internal_subset_is_not_the_top_array() {
+        // A DOCTYPE may carry a bracketed internal subset holding
+        // comments, processing instructions, and entity
+        // declarations. Stepping over the declaration at its first
+        // raw `>` ends the skip inside a comment/PI in the subset,
+        // so a fake `<array>` spelled there becomes the entry list
+        // and every real entry after it is dropped.
+        let text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                    <!DOCTYPE plist [\n\
+                    <!-- note > <array><string>/comment-evil.txt</string></array> -->\n\
+                    <?note > <array><string>/pi-evil.txt</string></array> ?>\n\
+                    <!ENTITY greeting \"a>b\">\n\
+                    ]>\n\
+                    <plist version=\"1.0\"><array>\n\
+                    <string>/real.txt</string>\n\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(parsed.paths, paths(&["/real.txt"]));
     }
 
     #[test]
