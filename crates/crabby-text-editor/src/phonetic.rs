@@ -235,6 +235,11 @@ pub fn metaphone_lite(word: &str) -> String {
                 if prev == Some('S') && next == Some('H') {
                     out.push('K');
                     i += 1;
+                } else if prev == Some('S') && matches!(next, Some('I' | 'E' | 'Y')) {
+                    // SCI/SCE/SCY: the C is silent after S
+                    // (science -> SNS). This must precede
+                    // the soft-C rule below, which made it
+                    // unreachable (proof27).
                 } else if next == Some('I') && next2 == Some('A') {
                     out.push('X');
                     i += 1;
@@ -243,8 +248,6 @@ pub fn metaphone_lite(word: &str) -> String {
                     i += 1;
                 } else if matches!(next, Some('I' | 'E' | 'Y')) {
                     out.push('S');
-                } else if prev == Some('S') && matches!(next, Some('I' | 'E' | 'Y')) {
-                    // SCI/SCE/SCY handled by S; stay silent.
                 } else {
                     out.push('K');
                 }

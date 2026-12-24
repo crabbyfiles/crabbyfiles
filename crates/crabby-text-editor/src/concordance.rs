@@ -298,9 +298,17 @@ impl Ngram {
 /// applies to the token stream first, so with it on, bigrams
 /// are of content words — documented, and the reason the
 /// option exists.
+///
+/// Empty when the token stream or the n-gram vocabulary
+/// exceeds its cap (proof27, fail-closed like [`keyness`]):
+/// a partial table ranked as "most frequent" could omit the
+/// true leader entirely, so refuse whole instead.
 pub fn ngrams(text: &str, n: usize, options: &ConcordanceOptions, limit: usize) -> Vec<Ngram> {
     let n = n.clamp(1, MAX_NGRAM);
     let stream = tokenize(text, options.case_fold);
+    if stream.truncated {
+        return Vec::new();
+    }
     let kept: Vec<&Token> = stream
         .tokens
         .iter()
@@ -313,8 +321,14 @@ pub fn ngrams(text: &str, n: usize, options: &ConcordanceOptions, limit: usize) 
                 continue;
             }
             let key: Vec<String> = window.iter().map(|t| t.word.clone()).collect();
-            if counts.len() < MAX_VOCABULARY || counts.contains_key(&key) {
-                *counts.entry(key).or_insert(0) += 1;
+            if let Some(count) = counts.get_mut(&key) {
+                *count += 1;
+            } else if counts.len() < MAX_VOCABULARY {
+                counts.insert(key, 1);
+            } else {
+                // Unseen n-gram past the vocabulary cap: the
+                // ranking from here on would be partial.
+                return Vec::new();
             }
         }
     }

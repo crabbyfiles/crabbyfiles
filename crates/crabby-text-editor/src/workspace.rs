@@ -700,6 +700,14 @@ pub struct RememberedEntry {
 /// the budget, everything unpinned goes and the caller sees
 /// the shortfall in the returned kept totals via
 /// [`eviction_plan`] second value).
+///
+/// Duplicate paths are merged before planning (proof27):
+/// eviction is reported by path, so evicting an unpinned
+/// duplicate would also drop a pinned record for a
+/// path-keyed caller. A merged entry is pinned if any copy
+/// is, and takes the largest `bytes` / latest `last_used`
+/// of its copies (the same file remembered twice, not two
+/// files' worth of bytes).
 pub fn eviction_plan(
     entries: &[RememberedEntry],
     max_entries: usize,
@@ -709,6 +717,22 @@ pub fn eviction_plan(
     // past a cap reported the budget met while the caller
     // still held them (proof14). The slice is already
     // allocated by the caller, so work is input-bounded.
+    let mut merged: Vec<RememberedEntry> = Vec::new();
+    let mut index: HashMap<&str, usize> = HashMap::new();
+    for entry in entries {
+        match index.get(entry.path.as_str()) {
+            Some(&i) => {
+                merged[i].pinned |= entry.pinned;
+                merged[i].bytes = merged[i].bytes.max(entry.bytes);
+                merged[i].last_used = merged[i].last_used.max(entry.last_used);
+            }
+            None => {
+                index.insert(entry.path.as_str(), merged.len());
+                merged.push(entry.clone());
+            }
+        }
+    }
+    let entries = &merged;
     let mut order: Vec<usize> = (0..entries.len()).collect();
     order.sort_by_key(|&i| entries[i].last_used);
     let mut kept_entries = entries.len();
@@ -738,13 +762,24 @@ pub fn eviction_plan(
 /// Group tab indices by parent directory (untitled under
 /// `"(untitled)"`), directories sorted, tab order preserved
 /// within a group.
+///
+/// Every tab index is accounted for (proof27): tabs at or
+/// past [`MAX_DESIRED_TABS`] go in an `"(over-cap)"` bucket
+/// instead of vanishing, and overlong paths in
+/// `"(overlong)"`. A real directory that would collide with
+/// one of those sentinel labels is escaped with a `"./"`
+/// prefix (normalisation strips `.` components, so no real
+/// directory label can already start that way), keeping the
+/// sentinel buckets distinct from real ones.
 pub fn group_tabs(desired: &[DesiredTab]) -> Vec<(String, Vec<usize>)> {
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     // Directory -> group index, so grouping is not a linear
     // scan (with a string compare) per tab.
     let mut index: HashMap<String, usize> = HashMap::new();
-    for (i, tab) in desired.iter().take(MAX_DESIRED_TABS).enumerate() {
-        let dir = if tab.path.is_empty() {
+    for (i, tab) in desired.iter().enumerate() {
+        let dir = if i >= MAX_DESIRED_TABS {
+            "(over-cap)".to_string()
+        } else if tab.path.is_empty() {
             "(untitled)".to_string()
         } else if tab.path.len() > MAX_PATH_BYTES {
             // Same path cap every sibling entry point
@@ -754,10 +789,15 @@ pub fn group_tabs(desired: &[DesiredTab]) -> Vec<(String, Vec<usize>)> {
             "(overlong)".to_string()
         } else {
             let norm = normalize_path(&tab.path);
-            match norm.rfind('/') {
+            let dir = match norm.rfind('/') {
                 Some(pos) if pos > 0 => norm[..pos].to_string(),
                 Some(_) => "/".to_string(),
                 None => ".".to_string(),
+            };
+            if matches!(dir.as_str(), "(untitled)" | "(overlong)" | "(over-cap)") {
+                format!("./{dir}")
+            } else {
+                dir
             }
         };
         match index.get(&dir) {

@@ -205,19 +205,30 @@ impl ParseTree {
     /// node visits (a real parse tree visits each node once)
     /// instead of panicking or looping forever.
     pub fn leaves(&self) -> Vec<String> {
+        // Total leaf bytes are capped at 1 MiB (proof27: a
+        // forged 2M-char symbol was cloned whole); a symbol
+        // is truncated to the remaining budget, on a char
+        // boundary, rather than dropped or cloned past it.
+        const MAX_LEAF_BYTES: usize = 1024 * 1024;
         let budget = self.0.len().saturating_mul(4).max(64);
         let (mut out, mut stack) = (Vec::new(), vec![self.1]);
-        let mut visits = 0usize;
+        let (mut visits, mut remaining) = (0usize, MAX_LEAF_BYTES);
         while let Some(id) = stack.pop() {
             visits += 1;
-            if visits > budget {
+            if visits > budget || remaining == 0 {
                 break;
             }
             let Some(node) = self.0.get(id) else {
                 continue;
             };
-            let leaf = node.2.is_empty() && node.1 && node.0 != EPSILON;
-            out.extend(leaf.then(|| node.0.clone()));
+            if node.2.is_empty() && node.1 && node.0 != EPSILON {
+                let mut end = remaining.min(node.0.len());
+                while end > 0 && !node.0.is_char_boundary(end) {
+                    end -= 1;
+                }
+                out.push(node.0[..end].to_string());
+                remaining -= end;
+            }
             stack.extend(node.2.iter().rev());
         }
         out
@@ -227,16 +238,28 @@ impl ParseTree {
     /// symbols) are truncated at a bounded visit/output
     /// budget rather than panicking or growing without limit.
     pub fn to_sexp(&self) -> String {
+        // Output is capped at 1 MiB: every push truncates to
+        // the remaining budget (proof27: checking the length
+        // only between nodes let one forged 2M-char symbol
+        // through whole, and quoting cloned it first).
+        const MAX_SEXP_BYTES: usize = 1024 * 1024;
+        fn push_capped(out: &mut String, text: &str) {
+            let mut end = (1024 * 1024usize).saturating_sub(out.len()).min(text.len());
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            out.push_str(&text[..end]);
+        }
         let budget = self.0.len().saturating_mul(4).max(64);
         let mut out = String::new();
         let mut stack: Vec<(Option<usize>, &'static str)> = vec![(Some(self.1), "")];
         let mut visits = 0usize;
         while let Some((id, text)) = stack.pop() {
-            if out.len() > 1024 * 1024 {
+            if out.len() >= MAX_SEXP_BYTES {
                 break;
             }
             let Some(id) = id else {
-                out.push_str(text);
+                push_capped(&mut out, text);
                 continue;
             };
             visits += 1;
@@ -247,12 +270,16 @@ impl ParseTree {
                 continue;
             };
             if nd.2.is_empty() {
-                let quoted = format!("'{}'", nd.0);
-                let text = [nd.0.clone(), quoted][usize::from(nd.1 && nd.0 != EPSILON)].clone();
-                out.push_str(&text);
+                if nd.1 && nd.0 != EPSILON {
+                    push_capped(&mut out, "'");
+                    push_capped(&mut out, &nd.0);
+                    push_capped(&mut out, "'");
+                } else {
+                    push_capped(&mut out, &nd.0);
+                }
             } else {
-                out.push('(');
-                out.push_str(&nd.0);
+                push_capped(&mut out, "(");
+                push_capped(&mut out, &nd.0);
                 stack.push((None, ")"));
                 for &c in nd.2.iter().rev() {
                     stack.push((Some(c), ""));

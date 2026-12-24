@@ -106,7 +106,9 @@ pub struct DiagnoseOptions {
     pub angle_brackets: bool,
     /// Skip `//`, `/* */` and `#` comments lexically.
     pub skip_comments: bool,
-    /// Skip single/double/backtick-quoted strings lexically.
+    /// Skip double/backtick-quoted strings and single-
+    /// quoted char literals lexically (lifetimes and
+    /// apostrophes are not string delimiters).
     pub skip_strings: bool,
 }
 
@@ -198,6 +200,48 @@ struct Scan {
     line_depth: Vec<usize>,
 }
 
+/// Does the `'` at byte `offset` open a char literal
+/// (`'a'`, `'\''`, `'\n'`, `'\u{1F600}'`) rather than a
+/// Rust lifetime (`'a`, `'static`) or an apostrophe? A
+/// lifetime quote treated as a string delimiter swallowed
+/// everything up to the next quote (proof27). Multi-char
+/// single-quoted strings are therefore not skipped — the
+/// same trade folding.rs makes for brace languages.
+fn is_char_literal(text: &str, offset: usize) -> bool {
+    let rest = &text[offset + 1..];
+    let mut chars = rest.char_indices();
+    let Some((_, first)) = chars.next() else {
+        return false;
+    };
+    if first == '\\' {
+        let Some((_, second)) = chars.next() else {
+            return false;
+        };
+        let mut end = offset + 1 + 1 + second.len_utf8();
+        if second == 'u' && text[end..].starts_with('{') {
+            // Bounded: a real \u{…} escape is short;
+            // searching to EOF per '\u{' was quadratic in
+            // references.rs, same guard here.
+            let mut window_end = (end + 10).min(text.len());
+            while window_end > end && !text.is_char_boundary(window_end) {
+                window_end -= 1;
+            }
+            match text[end..window_end].find('}') {
+                Some(j) => end += j + 1,
+                None => return false,
+            }
+        } else if second == 'x' {
+            end += 2;
+        }
+        end <= text.len() && text.is_char_boundary(end) && text[end..].starts_with('\'')
+    } else if first == '\'' || first == '\n' {
+        false
+    } else {
+        let end = offset + 1 + first.len_utf8();
+        text[end..].starts_with('\'')
+    }
+}
+
 fn scan(text: &str, opts: &DiagnoseOptions) -> Scan {
     // Exactly MAX_SCAN_BYTES is fully scanned, not truncated.
     let truncated_input = text.len() > MAX_SCAN_BYTES;
@@ -245,8 +289,12 @@ fn scan(text: &str, opts: &DiagnoseOptions) -> Scan {
         }
     };
     while let Some((offset, c)) = chars.next() {
-        // Lexical skipping: strings.
-        if opts.skip_strings && (c == '"' || c == '\'' || c == '`') {
+        // Lexical skipping: strings. A single quote only
+        // opens a char literal; lifetimes/apostrophes are
+        // ordinary characters (proof27).
+        if opts.skip_strings
+            && (c == '"' || c == '`' || (c == '\'' && is_char_literal(text, offset)))
+        {
             line_blank = false;
             let quote = c;
             col += 1;

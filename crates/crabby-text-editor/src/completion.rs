@@ -828,11 +828,20 @@ pub fn signature_help_at(text: &str, caret: usize) -> Option<SignatureHelp> {
         // Advance one whole char.
         i += before[i..].chars().next().map_or(1, |ch| ch.len_utf8());
     }
-    let (open, callee, open_paren, commas) = stack.last()?;
-    if *open != '(' || callee.is_empty() {
-        return None;
-    }
-    let depth = stack.iter().filter(|(o, ..)| *o == '(').count();
+    // The enclosing call is the innermost '(' with a
+    // callee: a grouping paren (or bracket) inside an
+    // argument does not hide it, and commas inside the
+    // grouping were counted on the grouping's own stack
+    // entry, so they do not advance the parameter
+    // (proof27).
+    let (_, callee, open_paren, commas) = stack
+        .iter()
+        .rev()
+        .find(|(open, callee, ..)| *open == '(' && !callee.is_empty())?;
+    let depth = stack
+        .iter()
+        .filter(|(o, callee, ..)| *o == '(' && !callee.is_empty())
+        .count();
     Some(SignatureHelp {
         callee: callee.clone(),
         open_paren: *open_paren,

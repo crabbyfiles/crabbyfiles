@@ -364,7 +364,12 @@ pub fn check_representable(text: &str, encoding: SingleByte) -> Representability
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SingleByteAudit {
+    /// True input length, even past the scan cap.
     pub bytes: usize,
+    /// The counts below cover only the first
+    /// [`MAX_AUDIT_BYTES`] bytes (proof27): an over-cap
+    /// input must not look like an exact clean scan.
+    pub truncated: bool,
     pub ascii_bytes: usize,
     pub high_bytes: usize,
     /// Bytes in the C1 range 0x80..=0x9F: printable in
@@ -377,7 +382,8 @@ pub struct SingleByteAudit {
 
 pub fn audit_single_byte(bytes: &[u8]) -> SingleByteAudit {
     let mut audit = SingleByteAudit {
-        bytes: bytes.len().min(MAX_AUDIT_BYTES),
+        bytes: bytes.len(),
+        truncated: bytes.len() > MAX_AUDIT_BYTES,
         ..Default::default()
     };
     for &b in bytes.iter().take(MAX_AUDIT_BYTES) {

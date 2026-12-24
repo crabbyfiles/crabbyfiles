@@ -246,22 +246,44 @@ pub fn sticky_lines(folds: &[FoldRange], top_line: usize, max_sticky: usize) -> 
     if cap == 0 || top_line == 0 {
         return Vec::new();
     }
-    let mut enclosing: Vec<StickyLine> = folds
+    // Bounded selection (proof27): retain only the innermost
+    // `cap` distinct start lines, kept sorted outermost
+    // first, instead of collecting every enclosing fold and
+    // returning a vec whose capacity reflects all of them.
+    // Duplicate start lines (a brace fold and an indent fold
+    // on the same line) collapse to the shallowest; a line
+    // already evicted/rejected as too outer can never
+    // re-enter, since the retained minimum only rises.
+    let mut enclosing: Vec<StickyLine> = Vec::with_capacity(cap);
+    for fold in folds
         .iter()
         .filter(|f| f.start_line < top_line && f.end_line >= top_line)
-        .map(|f| StickyLine {
-            line: f.start_line,
-            level: f.level,
-            span: f.end_line.saturating_sub(f.start_line).saturating_add(1),
-        })
-        .collect();
-    // Outermost first: by start line, then level. Duplicate
-    // start lines (a brace fold and an indent fold on the same
-    // line) collapse to the shallowest.
-    enclosing.sort_by_key(|s| (s.line, s.level));
-    enclosing.dedup_by_key(|s| s.line);
-    if enclosing.len() > cap {
-        enclosing.drain(..enclosing.len() - cap);
+    {
+        let candidate = StickyLine {
+            line: fold.start_line,
+            level: fold.level,
+            span: fold
+                .end_line
+                .saturating_sub(fold.start_line)
+                .saturating_add(1),
+        };
+        match enclosing.binary_search_by_key(&candidate.line, |s| s.line) {
+            Ok(at) => {
+                if candidate.level < enclosing[at].level {
+                    enclosing[at] = candidate;
+                }
+            }
+            Err(at) => {
+                if enclosing.len() < cap {
+                    enclosing.insert(at, candidate);
+                } else if at > 0 {
+                    // Innermost `cap` win: drop the outermost
+                    // retained line for this deeper one.
+                    enclosing.remove(0);
+                    enclosing.insert(at - 1, candidate);
+                }
+            }
+        }
     }
     enclosing
 }

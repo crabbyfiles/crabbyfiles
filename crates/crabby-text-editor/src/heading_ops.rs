@@ -196,8 +196,27 @@ pub fn plain_title(title: &str) -> String {
                     }
                 }
             }
-            '*' | '_' | '~' => {
+            '*' | '~' => {
                 i += 1; // emphasis markers
+            }
+            '_' => {
+                // An underscore run flanked by alphanumerics
+                // on both sides is intraword (snake_case),
+                // not emphasis: GitHub anchors keep it
+                // (proof27). Runs at a word boundary
+                // (_emphasis_, __bold__) still drop. The
+                // run is consumed whole to stay linear.
+                let start = i;
+                while i < chars.len() && chars[i] == '_' {
+                    i += 1;
+                }
+                let before = start.checked_sub(1).map(|j| chars[j]);
+                let after = chars.get(i).copied();
+                if before.is_some_and(|c| c.is_alphanumeric())
+                    && after.is_some_and(|c| c.is_alphanumeric())
+                {
+                    out.extend(&chars[start..i]);
+                }
             }
             '\\' if i + 1 < chars.len() => {
                 out.push(chars[i + 1]);

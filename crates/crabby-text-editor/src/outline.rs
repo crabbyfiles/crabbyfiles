@@ -891,7 +891,10 @@ fn outline_line(lang: Language, raw: &str) -> Option<(String, SymbolKind, usize)
         return None;
     }
     match lang {
-        Language::Markdown => md_heading(s),
+        // 4+ columns of indent is an indented code block,
+        // not an ATX heading (proof27); up to 3 is allowed.
+        Language::Markdown if indent_cols(raw) <= 3 => md_heading(s),
+        Language::Markdown => None,
         Language::Rust => rust_line(s, depth),
         Language::Python => python_line(s, depth),
         Language::JavaScript | Language::TypeScript => js_line(s, depth),
@@ -1089,9 +1092,13 @@ impl Document {
             // in full just to learn it exceeds the scale cap.
             max_len = max_len.max(raw.chars().take(120).count());
             indent = indent.min(indent_cols(raw));
+            // Any ATX level (1-6 hashes), not just H1, at
+            // most 3 columns of indent (proof27).
+            let hashes = trimmed.chars().take_while(|&c| c == '#').count();
             let line_kind = if lang == Language::Markdown
-                && trimmed.starts_with('#')
-                && trimmed[1..].starts_with([' ', '\t'])
+                && indent_cols(raw) <= 3
+                && (1..=6).contains(&hashes)
+                && trimmed[hashes..].starts_with([' ', '\t'])
             {
                 MinimapKind::Heading
             } else if comment_prefix.is_some_and(|p| trimmed.starts_with(p))

@@ -2900,6 +2900,17 @@ pub fn idna_encode_label(label: &str) -> Result<String, String> {
     }
     let normalized = to_nfc(label);
     if normalized.is_ascii() {
+        // `xn--` is the reserved A-label prefix: passing an
+        // ASCII label that already carries it through would
+        // manufacture an A-label the decoder then rejects
+        // (proof27). Only ASCII input is refused; encoding a
+        // non-ASCII label still produces `xn--…` below.
+        if normalized
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("xn--"))
+        {
+            return Err("label uses reserved 'xn--' prefix".to_string());
+        }
         validate_ldh_label(&normalized)?;
         return Ok(normalized);
     }
