@@ -2336,7 +2336,7 @@ pub(crate) fn xz_shape_warnings(data: &[u8]) -> Vec<String> {
                         == u32::from_le_bytes(data[at - 4..at].try_into().unwrap())
                 {
                     let mut pos = start + 1;
-                    let mut read_vli = |pos: &mut usize| -> Option<u64> {
+                    let read_vli = |pos: &mut usize| -> Option<u64> {
                         let mut value: u64 = 0;
                         let mut shift = 0u32;
                         loop {
