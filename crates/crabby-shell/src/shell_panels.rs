@@ -6211,6 +6211,14 @@ fn apply_set(
                 | "guest_storage_mb"
                 | "session_timeout_minutes"
         ) && canonical.parse::<i64>().unwrap_or(0) > old.parse::<i64>().unwrap_or(0);
+        // Floors tighten by rising, so lowering one loosens:
+        // the mirror image of `growing` above. (save_folder
+        // is in `exposing` below: redirecting where
+        // screenshots land is loosening, its value is redacted
+        // from agent rows so an agent would write blind, and
+        // re-setting the same value stays a no-op.)
+        let lowering_floor = matches!(key, "opacity_floor")
+            && canonical.parse::<i64>().unwrap_or(i64::MAX) < old.parse::<i64>().unwrap_or(0);
         let exposing = (key == "location_mode" && canonical != "none")
             || (key == "city" && !canonical.is_empty())
             || (key == "weather_source" && canonical == "seeded" && old == "none")
@@ -6224,6 +6232,7 @@ fn apply_set(
                 key,
                 "default_printer"
                     | "desktop_folder"
+                    | "save_folder"
                     | "language"
                     | "keyboard"
                     | "current_step"
@@ -6271,7 +6280,7 @@ fn apply_set(
                     | "guest_network"
             ) && canonical != old)
             || (key == "safe_search" && safe_search_rank(&canonical) > safe_search_rank(&old));
-        if enabling || weakening || growing || exposing {
+        if enabling || weakening || growing || lowering_floor || exposing {
             return Err(refuse_loosen(name, &format!("setting {key}")));
         }
     }

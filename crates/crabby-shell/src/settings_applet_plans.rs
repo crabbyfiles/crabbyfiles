@@ -712,6 +712,13 @@ pub fn plan_optimize(drives: &[OptimizeDriveInput]) -> Result<OptimizePlan, Vec<
             have: drives.len(),
             max: MAX_OPTIMIZE_DRIVES,
         });
+        // Bounded refusal (proof27, mirroring the pool
+        // planner's proof18 cap): past the cap, per-drive
+        // validation is quadratic duplicate scanning and
+        // unbounded refusal allocation — exactly what the
+        // cap exists to prevent. The cap refusal alone is
+        // the answer for an oversize inventory.
+        return Err(refusals);
     }
 
     let mut seen_mounts: Vec<String> = Vec::new();
@@ -1021,6 +1028,23 @@ pub fn plan_color_assignments(request: &ColorPlanRequest) -> Result<ColorPlan, V
             have: request.assignments.len(),
             max: MAX_COLOR_ASSIGNMENTS,
         });
+    }
+    if refusals.iter().any(|r| {
+        matches!(
+            r,
+            ColorRefusal::TooManyDisplays { .. }
+                | ColorRefusal::TooManyProfiles { .. }
+                | ColorRefusal::TooManyAssignments { .. }
+        )
+    }) {
+        // Bounded refusal (proof27, mirroring the pool
+        // planner's proof18 cap): any oversize dimension
+        // stops per-item validation, whose duplicate and
+        // lookup scans are quadratic in a hostile inventory
+        // and whose refusals would be unbounded. Only the
+        // cap refusals (plus NoAssignments) are reported;
+        // in-cap requests keep every per-item refusal below.
+        return Err(refusals);
     }
 
     let mut seen_displays: Vec<&str> = Vec::new();

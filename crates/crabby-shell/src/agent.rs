@@ -2384,6 +2384,11 @@ impl AgentApi {
     /// Planning the system batch reads the live settings
     /// snapshot (like `settings.plan_import`); it executes
     /// nothing and writes nothing.
+    ///
+    /// Gated like every sibling bundle verb (read + bundle
+    /// access), re-checked at call time: a plan obtained
+    /// before agent access was revoked names no steps once
+    /// access is gone, exactly as a blocked plan names none.
     pub fn plan_settings_import_follow_through(
         &self,
         plan: &crate::settings_migration::MigrationPlan,
@@ -2392,6 +2397,9 @@ impl AgentApi {
             resync_enabled: self.settings_import_resync,
             ..SettingsImportFollowThroughPlan::default()
         };
+        if self.read_gate("settings bundle").is_err() || self.bundle_gate().is_err() {
+            return out;
+        }
         if !self.settings_import_resync || plan.blocked {
             return out;
         }

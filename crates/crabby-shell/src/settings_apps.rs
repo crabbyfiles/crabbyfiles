@@ -476,7 +476,10 @@ pub struct StorageBreakdown {
 
 impl InstalledApps {
     pub fn total_storage_bytes(&self) -> u64 {
-        self.apps.iter().map(|a| a.total_bytes()).sum()
+        // Saturating like total_bytes/reclaim_bytes (proof27).
+        self.apps
+            .iter()
+            .fold(0u64, |acc, a| acc.saturating_add(a.total_bytes()))
     }
 
     /// Per-app storage, largest first — the "Storage" settings list.
@@ -898,7 +901,9 @@ impl OptionalFeatures {
     }
 
     pub fn installed_size_bytes(&self) -> u64 {
-        self.installed().iter().map(|f| f.size_bytes).sum()
+        self.installed()
+            .iter()
+            .fold(0u64, |acc, f| acc.saturating_add(f.size_bytes))
     }
 
     /// Install order for `id`: dependencies first (transitively),
@@ -994,8 +999,7 @@ impl OptionalFeatures {
     pub fn plan_size_bytes(&self, plan: &[String]) -> u64 {
         plan.iter()
             .filter_map(|id| self.get(id))
-            .map(|f| f.size_bytes)
-            .sum()
+            .fold(0u64, |acc, f| acc.saturating_add(f.size_bytes))
     }
 }
 
@@ -1220,9 +1224,13 @@ impl UninstallPlan {
             app_id: app.id.clone(),
             app_name: app.name.clone(),
             remove_data,
-            reclaim_bytes: app.size_bytes
-                + app.cache_bytes
-                + if remove_data { app.data_bytes } else { 0 },
+            // Saturating (proof27): caller-measured sizes near
+            // u64::MAX must not panic (debug) or wrap to a small
+            // reclaim figure (release).
+            reclaim_bytes: app
+                .size_bytes
+                .saturating_add(app.cache_bytes)
+                .saturating_add(if remove_data { app.data_bytes } else { 0 }),
             kept_data_bytes: if remove_data { 0 } else { app.data_bytes },
             affected_defaults,
             startup_entry_ids,
@@ -1281,6 +1289,17 @@ pub fn apply_uninstall(
         PlanState::Confirmed => {}
         PlanState::AwaitingConfirmation => return Err(AppsError::PlanNotConfirmed),
         PlanState::Cancelled | PlanState::Executed => return Err(AppsError::PlanAlreadyResolved),
+    }
+    // Recheck system status at apply time (proof27), not only at
+    // plan build: the app may have been reclassified since
+    // confirmation, and a hand-built confirmed plan never went
+    // through build at all. Refuse before mutating anything, so
+    // the plan stays Confirmed and every list is untouched.
+    let app = apps
+        .get(&plan.app_id)
+        .ok_or_else(|| AppsError::AppNotFound(plan.app_id.clone()))?;
+    if !app.uninstallable() {
+        return Err(AppsError::SystemAppProtected(plan.app_id.clone()));
     }
     apps.remove(&plan.app_id)?;
     let removed_defaults = defaults.remove_owned_by(&plan.app_id);

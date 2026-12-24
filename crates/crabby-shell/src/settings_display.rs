@@ -22,7 +22,7 @@
 //! `#` comments, unknown keys ignored for forward compatibility) so
 //! it can be embedded in, or sit beside, the shell's settings file.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -1237,13 +1237,56 @@ impl DisplaySettings {
 
     /// Parse the format written by `to_config_string`. Unknown keys
     /// are ignored (forward compatibility); malformed known values
-    /// are errors with line numbers. Result is *not* auto-validated:
-    /// call `validate` so the caller decides how to surface issues.
+    /// are errors with line numbers. Duplicate known keys are
+    /// refused rather than last-wins, and numeric values outside
+    /// the range `validate` accepts are refused rather than
+    /// clamped/wrapped into a plausible value (proof27). Result is
+    /// still *not* auto-validated for cross-field consistency
+    /// (primary/overlap/...): call `validate` for that.
     pub fn from_config_str(text: &str) -> Result<DisplaySettings, DisplayError> {
+        // Known keys, for duplicate detection. Unknown keys stay
+        // ignored (and may repeat) for forward compatibility.
+        const TOP_KEYS: [&str; 8] = [
+            "arrangement",
+            "sleep_after_minutes",
+            "lock_on_sleep",
+            "night_light.enabled",
+            "night_light.temperature_k",
+            "night_light.schedule",
+            "night_light.start_minute",
+            "night_light.end_minute",
+        ];
+        const MONITOR_FIELDS: [&str; 24] = [
+            "enabled",
+            "primary",
+            "resolution",
+            "refresh_millihz",
+            "scale_percent",
+            "orientation",
+            "position_x",
+            "position_y",
+            "brightness_percent",
+            "color_space",
+            "icc_profile",
+            "color_temperature_k",
+            "gamma",
+            "hdr_mode",
+            "hdr_panel_supports",
+            "hdr_peak_nits",
+            "hdr_sdr_brightness_percent",
+            "vrr",
+            "vrr_panel_supports",
+            "fractional_scaling",
+            "color_depth_bits",
+            "rgb_range",
+            "overscan_percent",
+            "prevent_sleep",
+        ];
         let mut settings = DisplaySettings::default();
         // Monitors in first-seen order.
         let mut order: Vec<String> = Vec::new();
         let mut monitors: BTreeMap<String, MonitorSettings> = BTreeMap::new();
+        let mut seen_keys: BTreeSet<String> = BTreeSet::new();
         let mut nl_start: Option<MinuteOfDay> = None;
         let mut nl_end: Option<MinuteOfDay> = None;
         let mut nl_custom = false;
@@ -1264,17 +1307,49 @@ impl DisplaySettings {
             };
             let key = key.trim();
             let value = value.trim();
-            let parse_num = |v: &str| -> Result<i64, DisplayError> {
-                v.parse::<i64>().map_err(|_| err(line, "expected a number"))
+            // Duplicate known keys refuse (proof27): a second
+            // occurrence must not silently override the first.
+            // Monitor keys canonicalise through MonitorId, so ids
+            // that sanitise to the same monitor still collide.
+            let canonical_key = if TOP_KEYS.contains(&key) {
+                Some(key.to_string())
+            } else if let Some(rest) = key.strip_prefix("monitor.") {
+                rest.split_once('.').and_then(|(id, field)| {
+                    MONITOR_FIELDS
+                        .contains(&field)
+                        .then(|| format!("monitor.{}.{}", MonitorId::new(id).0, field))
+                })
+            } else {
+                None
+            };
+            if let Some(canonical_key) = canonical_key {
+                if !seen_keys.insert(canonical_key) {
+                    return Err(err(line, "duplicate key"));
+                }
+            }
+            // Range-checked numbers (proof27): refuse values
+            // outside the range validate() accepts instead of
+            // clamping/wrapping them into plausible ones. Every
+            // caller passes lo..=hi within the target type, so
+            // the `as` casts below cannot wrap.
+            let parse_range = |v: &str, lo: i64, hi: i64| -> Result<i64, DisplayError> {
+                let n = v
+                    .parse::<i64>()
+                    .map_err(|_| err(line, "expected a number"))?;
+                if (lo..=hi).contains(&n) {
+                    Ok(n)
+                } else {
+                    Err(err(line, "number out of range"))
+                }
             };
             match key {
                 "arrangement" => {
                     settings.arrangement = ArrangementMode::from_name(value)
                         .ok_or_else(|| err(line, "unknown arrangement"))?;
                 }
+                // 0 = never; validate() caps at 24h.
                 "sleep_after_minutes" => {
-                    settings.sleep_after_minutes =
-                        parse_num(value)?.clamp(0, i64::from(u16::MAX)) as u16;
+                    settings.sleep_after_minutes = parse_range(value, 0, 24 * 60)? as u16;
                 }
                 "lock_on_sleep" => {
                     settings.lock_on_sleep =
@@ -1285,8 +1360,11 @@ impl DisplaySettings {
                         parse_bool(value).ok_or_else(|| err(line, "expected true/false"))?;
                 }
                 "night_light.temperature_k" => {
-                    settings.night_light.temperature_k =
-                        parse_num(value)?.clamp(0, i64::from(u16::MAX)) as u16;
+                    settings.night_light.temperature_k = parse_range(
+                        value,
+                        i64::from(NightLight::MIN_K),
+                        i64::from(NightLight::MAX_K),
+                    )? as u16;
                 }
                 "night_light.schedule" => match value.to_ascii_lowercase().as_str() {
                     "manual" => settings.night_light.schedule = NightLightSchedule::Manual,
@@ -1294,10 +1372,8 @@ impl DisplaySettings {
                     "custom" => nl_custom = true,
                     _ => return Err(err(line, "unknown night light schedule")),
                 },
-                "night_light.start_minute" => {
-                    nl_start = Some(parse_num(value)?.clamp(0, 1439) as u16)
-                }
-                "night_light.end_minute" => nl_end = Some(parse_num(value)?.clamp(0, 1439) as u16),
+                "night_light.start_minute" => nl_start = Some(parse_range(value, 0, 1439)? as u16),
+                "night_light.end_minute" => nl_end = Some(parse_range(value, 0, 1439)? as u16),
                 _ => {
                     if let Some(rest) = key.strip_prefix("monitor.") {
                         // monitor.<id>.<field>; ids contain no dots
@@ -1305,12 +1381,16 @@ impl DisplaySettings {
                         let Some((id, field)) = rest.split_once('.') else {
                             return Err(err(line, "expected monitor.<id>.<field>"));
                         };
-                        if !monitors.contains_key(id) {
-                            order.push(id.to_string());
+                        // Key by the sanitised id (proof27): raw
+                        // ids that sanitise alike are one monitor,
+                        // not two entries with the same MonitorId.
+                        let id = MonitorId::new(id).0;
+                        if !monitors.contains_key(&id) {
+                            order.push(id.clone());
                             monitors.insert(
-                                id.to_string(),
+                                id.clone(),
                                 MonitorSettings::new(
-                                    MonitorId::new(id),
+                                    MonitorId(id.clone()),
                                     DisplayMode::new(
                                         Resolution::new(1920, 1080),
                                         RefreshRate::from_hz(60),
@@ -1318,7 +1398,7 @@ impl DisplaySettings {
                                 ),
                             );
                         }
-                        let m = monitors.get_mut(id).expect("just inserted");
+                        let m = monitors.get_mut(&id).expect("just inserted");
                         match field {
                             "enabled" => {
                                 m.enabled = parse_bool(value)
@@ -1332,22 +1412,32 @@ impl DisplaySettings {
                                 m.mode.resolution = Resolution::parse(value)
                                     .ok_or_else(|| err(line, "expected WxH resolution"))?
                             }
+                            // RefreshRate::is_valid range.
                             "refresh_millihz" => {
                                 m.mode.refresh.millihz =
-                                    parse_num(value)?.clamp(0, i64::from(u32::MAX)) as u32
+                                    parse_range(value, 10_000, 1_000_000)? as u32
                             }
                             "scale_percent" => {
-                                m.scale.percent =
-                                    parse_num(value)?.clamp(0, i64::from(u16::MAX)) as u16
+                                m.scale.percent = parse_range(
+                                    value,
+                                    i64::from(Scale::MIN_PERCENT),
+                                    i64::from(Scale::MAX_PERCENT),
+                                )? as u16
                             }
                             "orientation" => {
                                 m.orientation = Orientation::from_name(value)
                                     .ok_or_else(|| err(line, "unknown orientation"))?
                             }
-                            "position_x" => m.position_x = parse_num(value)? as i32,
-                            "position_y" => m.position_y = parse_num(value)? as i32,
+                            // validate()'s position bound; the old
+                            // i64->i32 cast wrapped 4294967297 to 1.
+                            "position_x" => {
+                                m.position_x = parse_range(value, -100_000, 100_000)? as i32
+                            }
+                            "position_y" => {
+                                m.position_y = parse_range(value, -100_000, 100_000)? as i32
+                            }
                             "brightness_percent" => {
-                                m.brightness_pct = Some(parse_num(value)?.clamp(0, 255) as u8)
+                                m.brightness_pct = Some(parse_range(value, 0, 100)? as u8)
                             }
                             "color_space" => {
                                 m.color.space = ColorSpace::from_name(value)
@@ -1356,14 +1446,18 @@ impl DisplaySettings {
                             "icc_profile" => m.color.icc_profile = Some(value.to_string()),
                             "color_temperature_k" => {
                                 m.color.temperature_k =
-                                    Some(parse_num(value)?.clamp(0, i64::from(u16::MAX)) as u16)
+                                    Some(parse_range(value, 1000, 12000)? as u16)
                             }
                             "gamma" => {
-                                m.color.gamma = Some(
-                                    value
-                                        .parse::<f32>()
-                                        .map_err(|_| err(line, "expected gamma number"))?,
-                                )
+                                let gamma = value
+                                    .parse::<f32>()
+                                    .map_err(|_| err(line, "expected gamma number"))?;
+                                // validate()'s range; also refuses
+                                // NaN/inf, which f32 parsing accepts.
+                                if !gamma.is_finite() || !(0.5..=3.0).contains(&gamma) {
+                                    return Err(err(line, "gamma out of range"));
+                                }
+                                m.color.gamma = Some(gamma)
                             }
                             "hdr_mode" => {
                                 m.hdr.mode = HdrMode::from_name(value)
@@ -1374,11 +1468,13 @@ impl DisplaySettings {
                                     .ok_or_else(|| err(line, "expected true/false"))?
                             }
                             "hdr_peak_nits" => {
-                                m.hdr.peak_nits =
-                                    parse_num(value)?.clamp(0, i64::from(u32::MAX)) as u32
+                                m.hdr.peak_nits = parse_range(value, 100, 10_000)? as u32
                             }
+                            // Documented 0-100 (validate() does not
+                            // check this field; parse still refuses
+                            // laundering it into range).
                             "hdr_sdr_brightness_percent" => {
-                                m.hdr.sdr_brightness_pct = parse_num(value)?.clamp(0, 255) as u8
+                                m.hdr.sdr_brightness_pct = parse_range(value, 0, 100)? as u8
                             }
                             "vrr" => {
                                 m.advanced.variable_refresh = VrrMode::from_name(value)
@@ -1393,14 +1489,18 @@ impl DisplaySettings {
                                     .ok_or_else(|| err(line, "expected true/false"))?
                             }
                             "color_depth_bits" => {
-                                m.advanced.color_depth_bits = parse_num(value)?.clamp(0, 255) as u8
+                                let bits = parse_range(value, 6, 12)?;
+                                if !matches!(bits, 6 | 8 | 10 | 12) {
+                                    return Err(err(line, "color depth out of range"));
+                                }
+                                m.advanced.color_depth_bits = bits as u8
                             }
                             "rgb_range" => {
                                 m.advanced.rgb_range = RgbRange::from_name(value)
                                     .ok_or_else(|| err(line, "unknown RGB range"))?
                             }
                             "overscan_percent" => {
-                                m.advanced.overscan_pct = parse_num(value)?.clamp(0, 255) as u8
+                                m.advanced.overscan_pct = parse_range(value, 0, 25)? as u8
                             }
                             "prevent_sleep" => {
                                 m.advanced.prevent_sleep = parse_bool(value)
