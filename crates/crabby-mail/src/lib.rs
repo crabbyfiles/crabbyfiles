@@ -760,9 +760,10 @@ pub fn is_valid_email(email: &str) -> bool {
 /// Split an address list on commas that are not inside quotes or
 /// angle brackets, then parse each entry (invalid ones are skipped).
 /// Groups (`Team: a@x, b@y;`) may nest; the label is discarded and
-/// members are flattened. An unterminated `<` drops that entry and
-/// resyncs at the next comma/semicolon, so one broken angle-addr
-/// cannot swallow the rest of the field.
+/// members are flattened. An unterminated `<` or domain literal
+/// (`@[...`) drops that entry and resyncs at the next
+/// comma/semicolon, so one broken entry cannot swallow the rest
+/// of the field.
 pub fn parse_address_list(raw: &str) -> Vec<Address> {
     // Bound the scan itself: a header value is already capped,
     // but this is also called on typed compose input.
@@ -771,9 +772,15 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
     let mut cur = String::new();
     let mut in_quotes = false;
     let mut depth = 0i32;
-    // Inside a domain literal (`@[IPv6:...]`): ':' ';' ','
-    // are data, not group/list syntax.
-    let mut literal_depth = 0i32;
+    // Open '[' brackets, innermost last; `true` marks a domain
+    // literal (`@[IPv6:...]`, '[' directly after '@'), `false`
+    // a display-name tag (`[EXTERNAL] Maya <...>`). Inside
+    // either, ':' is data, not group syntax. A ','/';' inside
+    // a display tag is data too, but one inside a domain
+    // literal can never be literal content this crate accepts
+    // (`mailbox` refuses both there), so it proves the ']'
+    // never came and resyncs like an unterminated '<'.
+    let mut bracket_stack: Vec<bool> = Vec::new();
     let mut comment_depth = 0i32;
     let mut escaped = false;
     // Inside an RFC 5322 group (`Team: a@x, b@y;`): the label
@@ -817,14 +824,17 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
                 escaped = false;
             }
             '[' if !in_quotes => {
-                literal_depth = (literal_depth + 1).min(8);
+                if bracket_stack.len() < 8 {
+                    let domain_literal = cur.trim_end_matches([' ', '\t']).ends_with('@');
+                    bracket_stack.push(domain_literal);
+                }
                 cur.push(ch);
             }
             ']' if !in_quotes => {
-                literal_depth = (literal_depth - 1).max(0);
+                bracket_stack.pop();
                 cur.push(ch);
             }
-            '(' if !in_quotes && literal_depth <= 0 => comment_depth = 1,
+            '(' if !in_quotes && bracket_stack.is_empty() => comment_depth = 1,
             '<' if !in_quotes => {
                 depth = (depth + 1).min(8);
                 cur.push(ch);
@@ -833,7 +843,7 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
                 depth = (depth - 1).max(0);
                 cur.push(ch);
             }
-            ':' if !in_quotes && depth <= 0 && literal_depth <= 0 && group_depth < 32 => {
+            ':' if !in_quotes && depth <= 0 && bracket_stack.is_empty() && group_depth < 32 => {
                 // Group label (possibly quoted, handled above):
                 // discard it; members follow until ';'. Only a
                 // plausible display-name label qualifies: a colon
@@ -853,14 +863,16 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
                     cur.push(ch);
                 }
             }
-            ';' if !in_quotes && literal_depth <= 0 => {
-                if depth > 0 {
-                    // Unterminated '<': an unquoted ';' is never
-                    // angle-addr data, so this entry is broken.
+            ';' if !in_quotes && (bracket_stack.is_empty() || bracket_stack.contains(&true)) => {
+                if depth > 0 || bracket_stack.contains(&true) {
+                    // Unterminated '<' or domain literal: an
+                    // unquoted ';' is never angle-addr or
+                    // literal data, so this entry is broken.
                     // Drop it and resync here instead of letting
                     // it swallow the rest of the field.
                     cur.clear();
                     depth = 0;
+                    bracket_stack.clear();
                 } else if !cur.trim().is_empty() {
                     parts.push(std::mem::take(&mut cur));
                 } else {
@@ -871,16 +883,19 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
                     break;
                 }
             }
-            ',' if !in_quotes && literal_depth <= 0 => {
-                if depth > 0 {
-                    // Unterminated '<' comma-resync, as for ';'
-                    // above: a comma inside a closed angle-addr
-                    // is quoted or literal data (both guarded),
-                    // so an unquoted one means the '<' never
+            ',' if !in_quotes && (bracket_stack.is_empty() || bracket_stack.contains(&true)) => {
+                if depth > 0 || bracket_stack.contains(&true) {
+                    // Unterminated '<' / domain-literal
+                    // comma-resync, as for ';' above: a comma
+                    // inside a closed angle-addr is quoted
+                    // data, and a comma is never domain-literal
+                    // content this crate accepts, so an
+                    // unquoted one means the entry never
                     // closed. Drop the broken entry, keep the
                     // entries after the comma.
                     cur.clear();
                     depth = 0;
+                    bracket_stack.clear();
                 } else {
                     parts.push(std::mem::take(&mut cur));
                 }
@@ -896,7 +911,7 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
     if !in_quotes
         && comment_depth == 0
         && depth <= 0
-        && literal_depth <= 0
+        && bracket_stack.is_empty()
         && !cur.trim().is_empty()
         && parts.len() < MAX_ADDRESSES_PER_FIELD
     {
@@ -11294,7 +11309,10 @@ mod address_list_corpus_912_tests {
                 "a@x.com, b@[IPv6:2001:db8::1, c@z.com",
                 &["a@x.com", "c@z.com"],
             ),
-            ("Maya <maya@[127.0.0.1, sam@example.com", &["sam@example.com"]),
+            (
+                "Maya <maya@[127.0.0.1, sam@example.com",
+                &["sam@example.com"],
+            ),
             ("a@[127.0.0.1; b@y.com", &["b@y.com"]),
             ("Team: a@[127.0.0.1; b@y.com;", &["b@y.com"]),
             // A comma inside a closed literal is still not a
@@ -11310,18 +11328,25 @@ mod address_list_corpus_912_tests {
                 &["a@[IPv6:2001:db8::1]", "b@y.com"],
             ),
             // Display-name bracket tags are not domain
-            // literals: separators inside them stay data.
+            // literals: a plain tag parses as before, and a
+            // separator/paren inside a tag cannot swallow the
+            // neighbours (that entry itself is refused for the
+            // unquoted special in its display name, as before).
             (
                 "[EXTERNAL] Maya <maya@example.com>, sam@example.com",
                 &["maya@example.com", "sam@example.com"],
             ),
             (
                 "[Ops, Team] Maya <maya@example.com>, sam@example.com",
-                &["maya@example.com", "sam@example.com"],
+                &["sam@example.com"],
             ),
             (
                 "[a;b] Maya <maya@example.com>, sam@example.com",
-                &["maya@example.com", "sam@example.com"],
+                &["sam@example.com"],
+            ),
+            (
+                "[a(b] Maya <maya@example.com>, sam@example.com",
+                &["sam@example.com"],
             ),
         ];
         for (raw, expected) in cases {
