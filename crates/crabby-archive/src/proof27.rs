@@ -890,7 +890,7 @@ fn proof27_compatibility_fold_square_units() {
         ("\u{33db}.txt", "sr.txt"),  // square sr
         ("\u{33dc}.txt", "sv.txt"),  // square Sv
         ("\u{33dd}.txt", "wb.txt"),  // square Wb
-        ("\u{2474}.txt", "(1).txt"), // parenthesized digit 1
+        ("\u{2474}.txt", "1.txt"),   // parenthesized digit 1 (plain-digit fold, proof23)
         ("\u{2488}.txt", "1..txt"),  // digit one full stop
         ("\u{24f5}.txt", "1.txt"),   // double circled digit 1
     ] {
@@ -962,7 +962,7 @@ fn proof27_split_volume_circled_digits_new_bases() {
         ("a.chm.002", Some(2)),
         ("a.part1.pk3", Some(1)),
         ("a.zip.\u{24ea}\u{24ea}\u{2460}", Some(1)),
-        ("a.zip.\u{2474}", Some(1)),
+        ("a.part\u{2474}.rar", Some(1)),
     ] {
         let split = detect_split_volume(name);
         assert!(
