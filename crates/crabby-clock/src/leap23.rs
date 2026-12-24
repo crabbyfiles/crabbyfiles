@@ -2158,33 +2158,35 @@ pub fn lineweaver_burk23(points: &[(f64, f64)]) -> Option<(f64, f64)> {
         return None;
     }
     let n = points.len() as f64;
-    // Centered sums on reciprocals shifted by the first
-    // point. The uncentered normal equations cancel
-    // catastrophically when the reciprocals are large and
-    // close (substrate ~1e-12 gives 1/s ~1e12 with
-    // differences ~1e6: n*Sxx - Sx^2 subtracted ~1e25
-    // terms to recover a ~1e13 difference). Shifting by
-    // the first point first keeps the mean itself exact
-    // at the scale of the differences.
-    let (s0, v0) = points[0];
-    if !positive23(s0, 1.0e15) || !positive23(v0, 1.0e15) {
-        return None;
-    }
-    let (x0, y0) = (1.0 / s0, 1.0 / v0);
-    let (mut mean_dx, mut mean_dy) = (0.0, 0.0);
+    // Centered sums on reciprocals scaled into (0, 1] by
+    // the smallest substrate/rate and shifted by the
+    // first point. Unscaled reciprocals of tiny
+    // substrates overflowed the centered squares
+    // (substrate ~1e-200 gives dx ~1e200, dx*dx = inf)
+    // although (vmax, km) are representable (proof 26);
+    // the uncentered normal equations also cancel
+    // catastrophically when reciprocals are large and
+    // close, which the shift avoids. With x = s_min/s
+    // and y = v_min/v, the scaled line y = a + b x maps
+    // back as vmax = v_min/a, km = b*s_min/a.
+    let (mut s_min, mut v_min) = (f64::INFINITY, f64::INFINITY);
     for &(s, v) in points {
         if !positive23(s, 1.0e15) || !positive23(v, 1.0e15) {
             return None;
         }
-        // Accumulate dx/n so a huge reciprocal cannot
-        // overflow the running sum before the division.
-        mean_dx += (1.0 / s - x0) / n;
-        mean_dy += (1.0 / v - y0) / n;
+        s_min = s_min.min(s);
+        v_min = v_min.min(v);
+    }
+    let (x0, y0) = (s_min / points[0].0, v_min / points[0].1);
+    let (mut mean_dx, mut mean_dy) = (0.0, 0.0);
+    for &(s, v) in points {
+        mean_dx += (s_min / s - x0) / n;
+        mean_dy += (v_min / v - y0) / n;
     }
     let (mut sxx, mut sxy) = (0.0, 0.0);
     for &(s, v) in points {
-        let dx = (1.0 / s - x0) - mean_dx;
-        let dy = (1.0 / v - y0) - mean_dy;
+        let dx = (s_min / s - x0) - mean_dx;
+        let dy = (v_min / v - y0) - mean_dy;
         sxx += dx * dx;
         sxy += dx * dy;
     }
@@ -2198,8 +2200,8 @@ pub fn lineweaver_burk23(points: &[(f64, f64)]) -> Option<(f64, f64)> {
     if !slope.is_finite() || !intercept.is_finite() || intercept <= 0.0 || slope < 0.0 {
         return None;
     }
-    let vmax = 1.0 / intercept;
-    let km = slope * vmax;
+    let vmax = scaled_prod_div23(&[v_min], &[intercept]);
+    let km = scaled_prod_div23(&[slope, s_min], &[intercept]);
     if vmax.is_finite() && km.is_finite() {
         Some((vmax, km))
     } else {

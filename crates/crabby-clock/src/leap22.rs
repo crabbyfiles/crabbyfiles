@@ -980,7 +980,9 @@ pub fn newton_time_to_temp22(
     {
         return None;
     }
-    ok22((start_gap / target_gap).ln() / k_per_min)
+    // Log-ratio: the gap ratio itself overflows for a
+    // subnormal target gap although its log is tame.
+    ok22(log_ratio22(start_gap.abs(), target_gap.abs()) / k_per_min)
 }
 
 /// Newton coefficient fitted from one later reading:
@@ -1000,7 +1002,7 @@ pub fn newton_k_from_reading22(t0_c: f64, t_env_c: f64, t1_min: f64, temp1_c: f6
     {
         return None;
     }
-    ok22(-(later_gap / start_gap).ln() / t1_min)
+    ok22(log_ratio22(start_gap.abs(), later_gap.abs()) / t1_min)
 }
 
 /// Half-cooling time (gap to the environment halves):
@@ -1022,7 +1024,12 @@ pub fn lumped_tau_secs22(mass_kg: f64, cp_j_kg_k: f64, h_w_m2_k: f64, area_m2: f
     {
         return None;
     }
-    ok22(mass_kg * cp_j_kg_k / (h_w_m2_k * area_m2))
+    // Scaled: both products can underflow to 0/0
+    // although the time constant is tame (proof 26).
+    ok22(scaled_prod_div22(
+        &[mass_kg, cp_j_kg_k],
+        &[h_w_m2_k, area_m2],
+    ))
 }
 
 /// Biot number `Bi = h L_c / k_solid`; lumped capacitance is
@@ -1034,7 +1041,10 @@ pub fn biot_number22(h_w_m2_k: f64, char_length_m: f64, k_solid_w_m_k: f64) -> O
     {
         return None;
     }
-    ok22(h_w_m2_k * char_length_m / k_solid_w_m_k)
+    ok22(scaled_prod_div22(
+        &[h_w_m2_k, char_length_m],
+        &[k_solid_w_m_k],
+    ))
 }
 
 /// Whether lumped-capacitance analysis is conventionally
@@ -1054,7 +1064,7 @@ pub fn thermal_diffusivity22(k_w_m_k: f64, density_kg_m3: f64, cp_j_kg_k: f64) -
     {
         return None;
     }
-    ok22(k_w_m_k / (density_kg_m3 * cp_j_kg_k))
+    ok22(scaled_prod_div22(&[k_w_m_k], &[density_kg_m3, cp_j_kg_k]))
 }
 
 /// Fourier number `Fo = alpha t / L^2` (dimensionless time
@@ -1066,7 +1076,10 @@ pub fn fourier_number22(alpha_m2_s: f64, t_secs: f64, length_m: f64) -> Option<f
     {
         return None;
     }
-    ok22(alpha_m2_s * t_secs / (length_m * length_m))
+    ok22(scaled_prod_div22(
+        &[alpha_m2_s, t_secs],
+        &[length_m, length_m],
+    ))
 }
 
 /// Time for conduction to reach a given Fourier number:
@@ -1075,7 +1088,10 @@ pub fn conduction_time_secs22(alpha_m2_s: f64, length_m: f64, fourier: f64) -> O
     if !positive22(alpha_m2_s, 1.0) || !positive22(length_m, 1.0e6) || !positive22(fourier, 1.0e9) {
         return None;
     }
-    ok22(fourier * length_m * length_m / alpha_m2_s)
+    ok22(scaled_prod_div22(
+        &[fourier, length_m, length_m],
+        &[alpha_m2_s],
+    ))
 }
 
 /// Thermal penetration (diffusion) length `sqrt(alpha t)`,
@@ -1085,7 +1101,9 @@ pub fn penetration_depth_m22(alpha_m2_s: f64, t_secs: f64) -> Option<f64> {
     if !positive22(alpha_m2_s, 1.0) || !nonnegative22(t_secs, 1.0e12) {
         return None;
     }
-    ok22((alpha_m2_s * t_secs).sqrt())
+    // sqrt(alpha)*sqrt(t): alpha*t underflowed to 0
+    // although its root is representable (proof 26).
+    ok22(alpha_m2_s.sqrt() * t_secs.sqrt())
 }
 
 /// Centre temperature ratio for an infinite-Biot slab
@@ -1103,8 +1121,18 @@ pub fn slab_centre_ratio22(fourier: f64) -> Option<f64> {
 /// Instantaneous Newton cooling/heating rate, C/min:
 /// `-k (T(t) - T_env)`.
 pub fn newton_rate22(t0_c: f64, t_env_c: f64, k_per_min: f64, t_min: f64) -> Option<f64> {
-    let temp = newton_temp22(t0_c, t_env_c, k_per_min, t_min)?;
-    ok22(-k_per_min * (temp - t_env_c))
+    if !temp_c22(t0_c)
+        || !temp_c22(t_env_c)
+        || !positive22(k_per_min, 1.0e7)
+        || !nonnegative22(t_min, 1.0e9)
+    {
+        return None;
+    }
+    // Direct form: recovering the gap from the rounded
+    // temperature read rate 0 once the gap fell below
+    // the environment's ulp, although k*gap was still
+    // significant (proof 26).
+    ok22(-k_per_min * (t0_c - t_env_c) * (-k_per_min * t_min).exp())
 }
 
 /// Time at a temperature for a given log10 reduction, given
@@ -1175,10 +1203,28 @@ pub fn lethality_rate22(temp_c: f64, ref_c: f64, z_c: f64) -> Option<f64> {
 /// Equivalent minutes at the reference temperature for
 /// `minutes` spent at `temp_c`.
 pub fn equivalent_time_at_ref22(minutes: f64, temp_c: f64, ref_c: f64, z_c: f64) -> Option<f64> {
-    if !nonnegative22(minutes, 1.0e12) {
+    if !nonnegative22(minutes, 1.0e12)
+        || !temp_c22(temp_c)
+        || !temp_c22(ref_c)
+        || !positive22(z_c, 1_000.0)
+    {
         return None;
     }
-    ok22(minutes * lethality_rate22(temp_c, ref_c, z_c)?)
+    if minutes == 0.0 {
+        return Some(0.0);
+    }
+    // Log domain when the rate itself under/overflows
+    // although minutes * rate is representable
+    // (proof 26).
+    let exponent = (temp_c - ref_c) / z_c;
+    let rate = 10f64.powf(exponent);
+    if rate > 0.0 && rate.is_finite() {
+        let product = minutes * rate;
+        if product > 0.0 && product.is_finite() {
+            return Some(product);
+        }
+    }
+    ok22(10f64.powf(minutes.log10() + exponent))
 }
 
 /// Lethality integral over a temperature profile given as
@@ -1186,19 +1232,41 @@ pub fn equivalent_time_at_ref22(minutes: f64, temp_c: f64, ref_c: f64, z_c: f64)
 /// times, trapezoid-integrated in lethality-rate space.
 /// Equivalent minutes at `ref_c` with `z`-value `z_c`.
 pub fn lethality_integral22(profile: &[(f64, f64)], ref_c: f64, z_c: f64) -> Option<f64> {
-    if profile.len() < 2 || profile.len() > MAX_ITEMS22 {
+    if profile.len() < 2
+        || profile.len() > MAX_ITEMS22
+        || !temp_c22(ref_c)
+        || !positive22(z_c, 1_000.0)
+    {
         return None;
     }
     let mut total = 0.0;
     for pair in profile.windows(2) {
         let (t0, temp0) = pair[0];
         let (t1, temp1) = pair[1];
-        if !nonnegative22(t0, 1.0e12) || !nonnegative22(t1, 1.0e12) || t1 <= t0 {
+        if !nonnegative22(t0, 1.0e12)
+            || !nonnegative22(t1, 1.0e12)
+            || t1 <= t0
+            || !temp_c22(temp0)
+            || !temp_c22(temp1)
+        {
             return None;
         }
-        let r0 = lethality_rate22(temp0, ref_c, z_c)?;
-        let r1 = lethality_rate22(temp1, ref_c, z_c)?;
-        total += (t1 - t0) * 0.5 * (r0 + r1);
+        // Average the rates halved first: r0 + r1
+        // overflowed for rates near f64::MAX although a
+        // tiny dt keeps the segment integral tame; when
+        // a rate itself under/overflows, the segment is
+        // formed in log10 space instead (proof 26).
+        let e0 = (temp0 - ref_c) / z_c;
+        let e1 = (temp1 - ref_c) / z_c;
+        let (r0, r1) = (10f64.powf(e0), 10f64.powf(e1));
+        let segment = if r0 > 0.0 && r1 > 0.0 && r0.is_finite() && r1.is_finite() {
+            (t1 - t0) * (0.5 * r0 + 0.5 * r1)
+        } else {
+            let top = e0.max(e1);
+            let log_avg = top + ((10f64.powf(e0 - top) + 10f64.powf(e1 - top)) * 0.5).log10();
+            10f64.powf((t1 - t0).log10() + log_avg)
+        };
+        total += segment;
         if !total.is_finite() {
             return None;
         }
@@ -1240,7 +1308,8 @@ pub fn degree_minutes_above22(profile: &[(f64, f64)], threshold_c: f64) -> Optio
         }
         let e0 = (temp0 - threshold_c).max(0.0);
         let e1 = (temp1 - threshold_c).max(0.0);
-        total += (t1 - t0) * 0.5 * (e0 + e1);
+        // dt last: dt * 0.5 flushed a subnormal dt.
+        total += (t1 - t0) * (0.5 * (e0 + e1));
         if !total.is_finite() {
             return None;
         }
@@ -1284,7 +1353,9 @@ pub fn activation_energy_from_rates22(k1: f64, t1_k: f64, k2: f64, t2_k: f64) ->
     {
         return None;
     }
-    ok22(GAS_CONSTANT22 * (k2 / k1).ln() / (1.0 / t1_k - 1.0 / t2_k))
+    // Log-ratio: k2/k1 overflows although its log and
+    // the resulting Ea are tame (proof 26).
+    ok22(GAS_CONSTANT22 * log_ratio22(k2, k1) / (1.0 / t1_k - 1.0 / t2_k))
 }
 
 /// `Q10` (rate multiplier per 10 C) fitted from rates at two
@@ -1298,7 +1369,12 @@ pub fn q10_from_rates22(k1: f64, t1_c: f64, k2: f64, t2_c: f64) -> Option<f64> {
     {
         return None;
     }
-    ok22((k2 / k1).powf(10.0 / (t2_c - t1_c)))
+    if k1 == k2 {
+        return Some(1.0);
+    }
+    // exp of the log ratio: k2/k1 over/underflows
+    // although the Q10 power is tame (proof 26).
+    ok22((log_ratio22(k2, k1) * (10.0 / (t2_c - t1_c))).exp())
 }
 
 /// Shelf life at a new temperature under a `Q10` model:
@@ -1400,7 +1476,7 @@ pub fn heating_time_secs22(energy_j: f64, power_w: f64, efficiency: f64) -> Opti
     {
         return None;
     }
-    ok22(energy_j / (efficiency * power_w))
+    ok22(scaled_prod_div22(&[energy_j], &[efficiency, power_w]))
 }
 
 /// Fourier conduction heat flux `q = k (T_hot - T_cold) / L`,
@@ -1418,7 +1494,10 @@ pub fn conduction_flux_w_m2_22(
     {
         return None;
     }
-    ok22(k_w_m_k * (t_hot_c - t_cold_c) / thickness_m)
+    ok22(scaled_prod_div22(
+        &[k_w_m_k, t_hot_c - t_cold_c],
+        &[thickness_m],
+    ))
 }
 
 /// Thermal resistance per unit area of a layer, m^2 K/W:
@@ -1466,7 +1545,16 @@ pub fn radiative_power_w22(
     }
     let ts = surface_c + 273.15;
     let te = env_c + 273.15;
-    ok22(emissivity * STEFAN_BOLTZMANN22 * area_m2 * (ts.powi(4) - te.powi(4)))
+    // Factored T^4 difference: the direct subtraction
+    // cancels when the temperatures are close (relative
+    // error ~1e-4 at a 1e-10 C gap near 100 C), and the
+    // eps*sigma*A product underflows at tiny scales
+    // although T^4 brings the power back (proof 26).
+    let fourth_diff = (surface_c - env_c) * (ts + te) * (ts * ts + te * te);
+    ok22(scaled_prod_div22(
+        &[emissivity, STEFAN_BOLTZMANN22, area_m2, fourth_diff],
+        &[],
+    ))
 }
 
 // ---------------------------------------------------------------------
@@ -1518,7 +1606,20 @@ pub fn peukert_capacity_ah22(
         return None;
     }
     let rated_current = rated_ah / rated_hours;
-    ok22(rated_ah * (rated_current / current_a).powf(peukert_k - 1.0))
+    let direct = rated_ah * (rated_current / current_a).powf(peukert_k - 1.0);
+    if direct > 0.0 && direct.is_finite() {
+        return Some(direct);
+    }
+    if peukert_k == 1.0 {
+        return ok22(rated_ah);
+    }
+    // Log domain: the rated current or its ratio to the
+    // load under/overflows although the effective
+    // capacity is representable (proof 26).
+    ok22(
+        (rated_ah.ln() + (peukert_k - 1.0) * (rated_ah.ln() - rated_hours.ln() - current_a.ln()))
+            .exp(),
+    )
 }
 
 /// Peukert runtime at constant current, hours.
@@ -1529,7 +1630,18 @@ pub fn peukert_runtime_hours22(
     peukert_k: f64,
 ) -> Option<f64> {
     let effective = peukert_capacity_ah22(rated_ah, rated_hours, current_a, peukert_k)?;
-    ok22(effective / current_a)
+    let direct = effective / current_a;
+    if direct > 0.0 && direct.is_finite() {
+        return Some(direct);
+    }
+    // The capacity itself can round to 0 (or the quotient
+    // overflow) although the runtime is representable;
+    // form it in log space (proof 26).
+    ok22(
+        (rated_ah.ln() + (peukert_k - 1.0) * (rated_ah.ln() - rated_hours.ln() - current_a.ln())
+            - current_a.ln())
+        .exp(),
+    )
 }
 
 /// Peukert exponent fitted from two constant-current
@@ -1571,7 +1683,7 @@ pub fn runtime_from_power22(energy_wh: f64, load_w: f64, efficiency: f64) -> Opt
     {
         return None;
     }
-    ok22(efficiency * energy_wh / load_w)
+    ok22(scaled_prod_div22(&[efficiency, energy_wh], &[load_w]))
 }
 
 /// Constant-current charge time between two states of
@@ -1592,7 +1704,10 @@ pub fn charge_time_cc22(
     {
         return None;
     }
-    ok22(capacity_ah * (soc_to - soc_from) / (efficiency * current_a))
+    ok22(scaled_prod_div22(
+        &[capacity_ah, soc_to - soc_from],
+        &[efficiency, current_a],
+    ))
 }
 
 /// Current during the constant-voltage taper, modelled as
@@ -1624,7 +1739,9 @@ pub fn cv_time_to_current22(i0_a: f64, i_target_a: f64, tau_h: f64) -> Option<f6
     {
         return None;
     }
-    ok22(tau_h * (i0_a / i_target_a).ln())
+    // Log-ratio: i0/i_target overflows although
+    // tau*ln(ratio) is tame (proof 26).
+    ok22(tau_h * log_ratio22(i0_a, i_target_a))
 }
 
 /// Total CC-CV charge time: constant current from
@@ -1694,7 +1811,10 @@ pub fn soc_after_discharge22(
     {
         return None;
     }
-    let soc = soc0 - current_a * hours / capacity_ah;
+    // Scaled drawn fraction: current*hours underflowed
+    // to 0, reporting an empty battery dischargeable
+    // (proof 26).
+    let soc = soc0 - scaled_prod_div22(&[current_a, hours], &[capacity_ah]);
     if fraction22(soc) {
         Some(soc)
     } else {
@@ -1722,7 +1842,10 @@ pub fn coulomb_count_soc22(soc0: f64, capacity_ah: f64, profile: &[(f64, f64)]) 
         if !nonnegative22(dt_secs, 1.0e9) || !finite_in22(current_a, -1.0e9, 1.0e9) {
             return None;
         }
-        soc = (soc + current_a * dt_secs / 3600.0 / capacity_ah).clamp(0.0, 1.0);
+        // Scaled delta: current*dt underflowed to 0 at
+        // tiny scales (proof 26).
+        soc = (soc + scaled_prod_div22(&[current_a, dt_secs], &[3_600.0, capacity_ah]))
+            .clamp(0.0, 1.0);
         if !soc.is_finite() {
             return None;
         }
@@ -1940,7 +2063,10 @@ pub fn charge_time_from_power22(
     {
         return None;
     }
-    ok22(energy_window_wh / (efficiency * charger_w))
+    ok22(scaled_prod_div22(
+        &[energy_window_wh],
+        &[efficiency, charger_w],
+    ))
 }
 
 #[cfg(test)]

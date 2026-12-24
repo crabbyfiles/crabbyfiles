@@ -49,14 +49,17 @@ mod tests {
     }
 
     #[test]
-    fn proof26_lineweaver_subnormal_substrate() {
+    fn proof26_lineweaver_min_positive_substrate() {
         use crate::leap23::lineweaver_burk23;
-        // km = smallest subnormal, vmax = 1.
-        let tiny = f64::from_bits(1);
+        // km = MIN_POSITIVE (the positive-input floor),
+        // vmax = 1: reciprocals are ~4.5e307 and their
+        // centered squares overflowed. (Subnormal inputs
+        // stay refused by the MIN_POSITIVE convention.)
+        let mp = f64::MIN_POSITIVE;
         let (vmax, km) =
-            lineweaver_burk23(&[(tiny, 0.5), (2.0 * tiny, 2.0 / 3.0), (3.0 * tiny, 0.75)]).unwrap();
+            lineweaver_burk23(&[(mp, 0.5), (2.0 * mp, 2.0 / 3.0), (3.0 * mp, 0.75)]).unwrap();
         close_rel(vmax, 1.0, 1.0e-12);
-        assert!(km > 0.0 && km < 4.0 * tiny, "km={km}");
+        close_rel(km, mp, 1.0e-12);
         // Guard: ordinary points and a negative-slope
         // (rate falling as substrate rises) refusal.
         let (vmax, km) = lineweaver_burk23(&[(1.0, 0.5), (2.0, 2.0 / 3.0), (3.0, 0.75)]).unwrap();
@@ -194,7 +197,10 @@ mod tests {
         // form is exact at the same inputs.
         let (surface, env) = (100.0, 100.0 - 1.0e-10);
         let (ts, te) = (surface + 273.15, env + 273.15);
-        let expected = STEFAN_BOLTZMANN22 * (ts - te) * (ts + te) * (ts * ts + te * te);
+        // (surface - env), not (ts - te): the Kelvin
+        // shift rounds at ulp(373) ~ 5.7e-14, a 5.7e-4
+        // relative error on a 1e-10 gap.
+        let expected = STEFAN_BOLTZMANN22 * (surface - env) * (ts + te) * (ts * ts + te * te);
         close_rel(
             radiative_power_w22(1.0, 1.0, surface, env).unwrap(),
             expected,

@@ -1111,11 +1111,11 @@ impl App {
             }
             "city-page-prev" => {
                 self.city_page = self.city_page.saturating_sub(1);
-                self.status = format!("World clock page {}.", self.city_page + 1);
+                self.status = format!("World clock page {}.", self.city_page.saturating_add(1));
             }
             "city-page-next" => {
                 self.city_page = self.city_page.saturating_add(1);
-                self.status = format!("World clock page {}.", self.city_page + 1);
+                self.status = format!("World clock page {}.", self.city_page.saturating_add(1));
             }
             "hour12" => {
                 self.hour12 = !self.hour12;
@@ -1253,10 +1253,12 @@ impl App {
                 self.focus_finished = None;
             }
             "edit-label" => self.focus_label = true,
-            "edit-hour-up" => self.edit_hour = (self.edit_hour + 1) % 24,
-            "edit-hour-down" => self.edit_hour = (self.edit_hour + 23) % 24,
-            "edit-min-up" => self.edit_minute = (self.edit_minute + 5) % 60,
-            "edit-min-down" => self.edit_minute = (self.edit_minute + 55) % 60,
+            // Reduce first: a forged edit_hour/edit_minute
+            // overflowed the stepper addition (proof 26).
+            "edit-hour-up" => self.edit_hour = (self.edit_hour % 24 + 1) % 24,
+            "edit-hour-down" => self.edit_hour = (self.edit_hour % 24 + 23) % 24,
+            "edit-min-up" => self.edit_minute = (self.edit_minute % 60 + 5) % 60,
+            "edit-min-down" => self.edit_minute = (self.edit_minute % 60 + 55) % 60,
             "edit-save" => self.save_edited_alarm(),
             "edit-new" => {
                 self.edit_id = None;
@@ -1359,11 +1361,13 @@ impl App {
                                 self.focus.long_break_minutes,
                                 self.focus.cycles_before_long as i64,
                             );
+                            // Saturating: forged focus
+                            // fields overflowed the step.
                             match parts[0] {
-                                "focus" => f += delta,
-                                "short" => sh += delta,
-                                "long" => lo += delta,
-                                "cycles" => cy += delta,
+                                "focus" => f = f.saturating_add(delta),
+                                "short" => sh = sh.saturating_add(delta),
+                                "long" => lo = lo.saturating_add(delta),
+                                "cycles" => cy = cy.saturating_add(delta),
                                 _ => {}
                             }
                             self.focus.configure_at(
@@ -1414,7 +1418,8 @@ impl App {
                     }
                 } else if let Some(n) = id.strip_prefix("custom-step:") {
                     if let Ok(step) = n.parse::<i64>() {
-                        self.custom_minutes = (self.custom_minutes + step).clamp(1, 24 * 60);
+                        self.custom_minutes =
+                            self.custom_minutes.saturating_add(step).clamp(1, 24 * 60);
                         self.persist();
                     }
                 }
