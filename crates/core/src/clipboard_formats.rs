@@ -1551,6 +1551,27 @@ mod tests {
     }
 
     #[test]
+    fn seeded_mac_plist_doctype_internal_subset_is_not_the_top_array() {
+        // A DOCTYPE may carry a bracketed internal subset holding
+        // comments, processing instructions, and entity
+        // declarations. Stepping over the declaration at its first
+        // raw `>` ends the skip inside a comment/PI in the subset,
+        // so a fake `<array>` spelled there becomes the entry list
+        // and every real entry after it is dropped.
+        let text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                    <!DOCTYPE plist [\n\
+                    <!-- note > <array><string>/comment-evil.txt</string></array> -->\n\
+                    <?note > <array><string>/pi-evil.txt</string></array> ?>\n\
+                    <!ENTITY greeting \"a>b\">\n\
+                    ]>\n\
+                    <plist version=\"1.0\"><array>\n\
+                    <string>/real.txt</string>\n\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(parsed.paths, paths(&["/real.txt"]));
+    }
+
+    #[test]
     fn caps_and_dedupe() {
         let mut text = String::from("copy\n");
         for i in 0..(MAX_CLIPBOARD_PATHS + 5) {
