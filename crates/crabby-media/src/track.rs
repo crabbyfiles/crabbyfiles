@@ -1476,6 +1476,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let mut jpeg_component_counts: Vec<u64> = Vec::new();
         let mut jpeg_tables: Vec<(u16, Vec<u32>)> = Vec::new();
         let mut jpeg_tables_stated = false;
+        let mut new_subfile_value: Option<u32> = None;
         for i in 0..count {
             let entry = at + 2 + 12 * i;
             let tag = u16_at(entry);
@@ -1803,7 +1804,16 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     && (u64::from(r[0].0) < max * u64::from(r[0].1) || (r[1].0 == 0 && r[2].0 == 0))
             };
             let form = match tag {
-                0x00FE => ty == 4 && n == 1 && longs(value)[0] & !7 == 0,
+                0x00FE => {
+                    // NewSubfileType: bit 0 reduced
+                    // resolution, bit 1 a page of a
+                    // multi-page image, bit 2 a
+                    // transparency mask (its
+                    // photometric agreement is checked
+                    // below).
+                    new_subfile_value = (ty == 4 && n == 1).then(|| longs(value)[0]);
+                    ty == 4 && n == 1 && longs(value)[0] & !7 == 0
+                }
                 0x00FF => ty == 3 && n == 1 && (1..=3).contains(&short1(value)),
                 0x0100 | 0x0101 | 0x0116 => {
                     let stated = match (ty, n) {
@@ -3204,6 +3214,15 @@ fn png_exif_exact(data: &[u8]) -> bool {
         // image (6), ReferenceBlackWhite an RGB (2)
         // or YCbCr (6) image, and the gray-response
         // tags a grayscale image (0 or 1).
+        // A NewSubfileType transparency mask (bit 2)
+        // states PhotometricInterpretation 4; this
+        // profile states no photometric 4, so the
+        // mask beside any stated photometric
+        // contradicts it. Alone it states as before,
+        // as the photometric-gated tags do.
+        if new_subfile_value.is_some_and(|v| v & 4 != 0) && photometric.is_some() {
+            return false;
+        }
         if let Some(photo) = photometric {
             if (cmap_count.is_some() && photo != 3 && indexed_value != Some(1))
                 || (ycbcr_tag && photo != 6)
@@ -6501,14 +6520,16 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
         {
             return None;
         }
-        // The mluc, mAB/mBA, and para element types
-        // were introduced in ICC version 4, so a
-        // version 2 profile states no element of those
-        // types, whichever tag carries it.
+        // The mluc, mAB/mBA, para, clro, and clrt
+        // element types were introduced in ICC
+        // version 4, and the psei type in profile
+        // version 4.3, so a version 2 profile states
+        // no element of those types, whichever tag
+        // carries it.
         if profile[8] == 2
             && matches!(
                 &profile[offset..offset + 4],
-                b"mluc" | b"mAB " | b"mBA " | b"para"
+                b"mluc" | b"mAB " | b"mBA " | b"para" | b"clro" | b"clrt" | b"psei"
             )
         {
             return None;
