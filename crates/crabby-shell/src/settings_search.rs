@@ -1348,6 +1348,11 @@ impl SearchSettings {
             Permission::Allow => {
                 if action.is_destructive()
                     || (action.is_mutating() && self.agent.require_confirmation_for_mutations)
+                    // AskEachTime query sharing needs per-query
+                    // consent this API never received (proof26):
+                    // cap at Ask, as plan() already does.
+                    || (action == AgentAction::WebSearch
+                        && self.web.share_query == QuerySharing::AskEachTime)
                 {
                     PermissionDecision {
                         decision: Decision::Ask,
@@ -3534,8 +3539,7 @@ mod proof26_tests {
         s.agent
             .set_permission(AgentAction::WebSearch, Permission::Allow);
         assert_eq!(
-            s.decide_agent_action(AgentAction::WebSearch, None)
-                .decision,
+            s.decide_agent_action(AgentAction::WebSearch, None).decision,
             Decision::Ask,
             "AskEachTime query sharing returned agent Allow with no consent"
         );

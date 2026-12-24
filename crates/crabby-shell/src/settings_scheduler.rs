@@ -950,15 +950,19 @@ fn trigger_from_text(s: &str) -> Option<Trigger> {
 }
 
 fn esc(s: &str) -> String {
+    // Spaces escape too (proof26): the parser trims each line, so
+    // a trailing-space argv/name silently mutated on reload.
     s.replace('%', "%25")
         .replace('\n', "%0A")
         .replace('\r', "%0D")
         .replace('\t', "%09")
         .replace('=', "%3D")
+        .replace(' ', "%20")
 }
 
 fn unesc(s: &str) -> String {
     s.replace("%3D", "=")
+        .replace("%20", " ")
         .replace("%09", "\t")
         .replace("%0D", "\r")
         .replace("%0A", "\n")

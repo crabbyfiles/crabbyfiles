@@ -792,6 +792,13 @@ pub fn validate_email_address(address: &str) -> Result<(), String> {
     if address.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("Email address must not contain spaces".into());
     }
+    // The export format joins accounts with ';' and fields with
+    // '|' (proof26): a delimiter in the address is accepted here
+    // then silently destroyed on reload. None are valid unquoted
+    // local-part characters anyway.
+    if address.chars().any(|c| matches!(c, '|' | ';' | '=' | ',')) {
+        return Err("Email address must not contain | ; = or ,".into());
+    }
     let mut parts = address.split('@');
     let (local, domain) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
     if parts.next().is_some() || local.is_empty() || domain.is_empty() {

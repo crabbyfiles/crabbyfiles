@@ -857,10 +857,13 @@ pub const SESSION_HEADER: &str = "crabby-session-restore\t1";
 pub const MAX_SESSION_TEXT_BYTES: usize = 512 * 1024;
 
 fn esc_field(s: &str) -> String {
+    // Commas escape too (proof26): depends_on joins with ',',
+    // so a comma-bearing id split into two on reload.
     s.replace('%', "%25")
         .replace('\t', "%09")
         .replace('\n', "%0A")
         .replace('\r', "%0D")
+        .replace(',', "%2C")
 }
 
 /// Only the escapes `esc_field` emits are canonical
@@ -877,6 +880,7 @@ fn unesc_field(s: &str) -> Option<String> {
                 Some("09") => '\t',
                 Some("0A") => '\n',
                 Some("0D") => '\r',
+                Some("2C") => ',',
                 _ => return None,
             };
             out.push(decoded);
@@ -1824,8 +1828,7 @@ mod proof26_tests {
         w.depends_on = vec!["a,b".into(), "vpn".into()];
         let mut s = SavedSession::new(1000, true);
         s.windows = vec![w];
-        let reloaded = SavedSession::from_text(&s.to_text())
-            .expect("own export must reload");
+        let reloaded = SavedSession::from_text(&s.to_text()).expect("own export must reload");
         assert_eq!(reloaded, s, "comma in a depends-on id changed identity");
     }
 }

@@ -986,25 +986,32 @@ impl NotificationsSettings {
     ) -> Option<ActiveFocus> {
         if let Some(until) = self.focus.manual_dnd_until_unix {
             if now_unix < until {
-                let profile = self
+                let named = self
                     .focus
                     .manual_profile_id
                     .as_deref()
-                    .and_then(|id| self.focus.profile(id))
-                    .cloned()
-                    .unwrap_or_else(|| {
+                    .and_then(|id| self.focus.profile(id));
+                // A disabled profile never activates (proof26),
+                // on any path — disabling it must disable it.
+                if named.is_none_or(|p| p.enabled) {
+                    let profile = named.cloned().unwrap_or_else(|| {
                         FocusProfile::implicit_dnd(self.global.allow_critical_in_dnd)
                     });
-                return Some(ActiveFocus {
-                    profile,
-                    source: FocusSource::ManualDnd,
-                    ends_unix: Some(until),
-                });
+                    return Some(ActiveFocus {
+                        profile,
+                        source: FocusSource::ManualDnd,
+                        ends_unix: Some(until),
+                    });
+                }
             }
         }
         if let Some(session) = &self.focus.active_session {
             if session.is_active(now_unix) {
-                if let Some(profile) = self.focus.profile(&session.profile_id) {
+                if let Some(profile) = self
+                    .focus
+                    .profile(&session.profile_id)
+                    .filter(|p| p.enabled)
+                {
                     return Some(ActiveFocus {
                         profile: profile.clone(),
                         source: FocusSource::Session,

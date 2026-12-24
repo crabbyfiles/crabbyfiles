@@ -928,6 +928,7 @@ impl DevicesConfig {
     fn parse_inner(text: &str) -> (DevicesConfig, Vec<ConfigIssue>) {
         let mut c = DevicesConfig::default();
         let mut issues = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
@@ -941,6 +942,17 @@ impl DevicesConfig {
                 continue;
             };
             let key = k.trim().strip_prefix("devices.").unwrap_or(k.trim());
+            // First value wins (proof26): an appended duplicate —
+            // under either spelling — must not flip a toggle the
+            // file already declared; strict parse reports it.
+            if seen.iter().any(|s| s == key) {
+                issues.push(ConfigIssue {
+                    key: format!("devices.{key}"),
+                    message: "duplicate key; first value wins".into(),
+                });
+                continue;
+            }
+            seen.push(key.to_string());
             let v = v.trim().trim_matches('"');
             let mut bool_into = |slot: &mut bool| match v {
                 "true" => *slot = true,

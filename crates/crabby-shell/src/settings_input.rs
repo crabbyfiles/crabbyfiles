@@ -1004,13 +1004,22 @@ impl AgentSettings {
         if req.actions_in_last_minute >= self.max_actions_per_minute.max(1) as u32 {
             return deny("agent action rate limit reached");
         }
-        if let Some(app) = &req.app {
-            if self.blocked_apps.iter().any(|a| a == app) {
-                return deny("target app is blocked for agent input");
+        match &req.app {
+            Some(app) => {
+                if self.blocked_apps.iter().any(|a| a == app) {
+                    return deny("target app is blocked for agent input");
+                }
+                if !self.allowed_apps.is_empty() && !self.allowed_apps.iter().any(|a| a == app) {
+                    return deny("target app is not on the agent allow list");
+                }
             }
-            if !self.allowed_apps.is_empty() && !self.allowed_apps.iter().any(|a| a == app) {
-                return deny("target app is not on the agent allow list");
+            // Unknown target + any app list configured: the lists
+            // cannot be checked, so fail closed (proof26) instead
+            // of skipping both checks.
+            None if !self.allowed_apps.is_empty() || !self.blocked_apps.is_empty() => {
+                return deny("target app is unknown; app allow/block lists cannot be checked");
             }
+            None => {}
         }
         if let Some(chord) = &req.chord {
             if chord.is_reserved() {

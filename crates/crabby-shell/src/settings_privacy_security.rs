@@ -1318,6 +1318,9 @@ impl PrivacySecuritySettings {
                     match (scope, area) {
                         (Some(s), Some(a)) if !s.covers(a) => Access::DeniedOutsideScope,
                         (None, _) => Access::AskFirst,
+                        // A scoped grant with no established area
+                        // is not an area-less allow (proof26).
+                        (Some(_), None) => Access::AskFirst,
                         _ => Access::Allowed,
                     }
                 } else {
@@ -1945,6 +1948,7 @@ impl PrivacySecuritySettings {
         match (scope, area) {
             (Some(s), Some(a)) if !s.covers(a) => Access::DeniedOutsideScope,
             (None, _) => Access::AskFirst,
+            (Some(_), None) => Access::AskFirst,
             _ => Access::Allowed,
         }
     }
@@ -4482,7 +4486,11 @@ mod proof26_tests {
         )
         .unwrap();
         assert_eq!(
-            s.check_app("org.example.Files", PermissionKind::Files, Some("documents")),
+            s.check_app(
+                "org.example.Files",
+                PermissionKind::Files,
+                Some("documents")
+            ),
             Access::Allowed
         );
         assert_ne!(

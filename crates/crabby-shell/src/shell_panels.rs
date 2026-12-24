@@ -2514,6 +2514,14 @@ fn validate_item(kind: PanelKind, item: &str) -> Result<String, String> {
                     "{name} entry refused: a sensitive entry must not persist its preview"
                 ));
             }
+            // Recompute sensitivity (proof26): the flag is part of
+            // the record being validated, so claiming
+            // sensitive=false must not persist a secret preview.
+            if parts[6] != "<masked>" && clipboard_sensitive(&unescape_preview(parts[6])) {
+                return Err(format!(
+                    "{name} entry refused: a sensitive entry must not persist its preview"
+                ));
+            }
             Ok(item.to_string())
         }
         PanelKind::Emoji => {

@@ -1261,17 +1261,20 @@ impl Default for AgentSettings {
 
 impl AgentSettings {
     pub fn permission_for(&self, action: AgentAction) -> Permission {
+        // Forged duplicate entries resolve most-restrictive
+        // (proof26): a later twin must never upgrade a Deny.
         self.per_action
             .iter()
-            .find(|(a, _)| *a == action)
+            .filter(|(a, _)| *a == action)
             .map(|(_, p)| *p)
+            .min()
             .unwrap_or(self.default_permission)
     }
     pub fn set_permission(&mut self, action: AgentAction, permission: Permission) {
-        match self.per_action.iter_mut().find(|(a, _)| *a == action) {
-            Some(e) => e.1 = permission,
-            None => self.per_action.push((action, permission)),
-        }
+        // Replace every twin, not just the first, so sanitized()
+        // cannot resurrect a stale duplicate afterwards.
+        self.per_action.retain(|(a, _)| *a != action);
+        self.per_action.push((action, permission));
         self.per_action.sort_by_key(|(a, _)| *a);
     }
     pub fn any_allow(&self) -> bool {
@@ -1828,7 +1831,9 @@ impl MultitaskingSettings {
                 perm = perm.capped(Permission::Ask);
             }
             match per_action.iter_mut().find(|(a, _)| *a == action) {
-                Some(e) => e.1 = perm,
+                // Most-restrictive wins: sanitizing must never
+                // upgrade a duplicated Deny to Allow (proof26).
+                Some(e) => e.1 = e.1.min(perm),
                 None => per_action.push((action, perm)),
             }
         }
@@ -4325,7 +4330,8 @@ mod proof26_tests {
             "sanitized() upgraded a duplicated Deny to Allow"
         );
         assert_eq!(
-            s.agent.decide(AgentAction::LaunchApp, AgentScope::OwnWindows),
+            s.agent
+                .decide(AgentAction::LaunchApp, AgentScope::OwnWindows),
             Decision::Deny
         );
         // Forged in-memory twins resolve most-restrictive too.

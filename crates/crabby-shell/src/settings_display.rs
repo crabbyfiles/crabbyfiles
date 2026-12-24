@@ -717,7 +717,14 @@ impl MonitorSettings {
     /// Size in logical pixels after rotation and scaling.
     pub fn logical_size(&self) -> (u32, u32) {
         let r = self.orientation.apply(self.mode.resolution);
-        let f = self.scale.factor();
+        // A forged scale percent (0, or huge) must not divide by
+        // zero / saturate the size to u32::MAX (proof26);
+        // validate() still rejects the invalid scale itself.
+        let f = f64::from(
+            self.scale
+                .percent
+                .clamp(Scale::MIN_PERCENT, Scale::MAX_PERCENT),
+        ) / 100.0;
         (
             ((f64::from(r.width) / f).round() as u32).max(1),
             ((f64::from(r.height) / f).round() as u32).max(1),
@@ -827,13 +834,23 @@ impl DisplaySettings {
         let mut bounds: Option<(i32, i32, i32, i32)> = None; // min_x,min_y,max_x,max_y
         for m in self.monitors.iter().filter(|m| m.enabled) {
             let (x, y, w, h) = m.logical_rect();
-            let (x2, y2) = (x + w as i32, y + h as i32);
+            let (x2, y2) = (
+                x.saturating_add(w.min(i32::MAX as u32) as i32),
+                y.saturating_add(h.min(i32::MAX as u32) as i32),
+            );
             bounds = Some(match bounds {
                 None => (x, y, x2, y2),
                 Some((a, b, c, d)) => (a.min(x), b.min(y), c.max(x2), d.max(y2)),
             });
         }
-        bounds.map(|(a, b, c, d)| (a, b, (c - a) as u32, (d - b) as u32))
+        bounds.map(|(a, b, c, d)| {
+            (
+                a,
+                b,
+                (i64::from(c) - i64::from(a)).clamp(0, i64::from(u32::MAX)) as u32,
+                (i64::from(d) - i64::from(b)).clamp(0, i64::from(u32::MAX)) as u32,
+            )
+        })
     }
 }
 
@@ -867,6 +884,7 @@ pub enum DisplayError {
     InvalidGamma(MonitorId),
     MissingIccProfile(MonitorId),
     OverlappingDisplays(MonitorId, MonitorId),
+    InvalidPosition(MonitorId),
     MirrorResolutionMismatch,
     InvalidSleepTimeout(u16),
     ParseError { line: usize, message: String },
@@ -907,6 +925,7 @@ impl fmt::Display for DisplayError {
             InvalidGamma(id) => write!(f, "invalid gamma for {id}"),
             MissingIccProfile(id) => write!(f, "custom ICC profile not set for {id}"),
             OverlappingDisplays(a, b) => write!(f, "displays {a} and {b} overlap"),
+            InvalidPosition(id) => write!(f, "display {id} position out of range"),
             MirrorResolutionMismatch => {
                 write!(f, "mirrored displays must share a resolution")
             }
@@ -920,9 +939,21 @@ impl fmt::Display for DisplayError {
 impl std::error::Error for DisplayError {}
 
 fn rects_overlap(a: (i32, i32, u32, u32), b: (i32, i32, u32, u32)) -> bool {
-    let (ax, ay, aw, ah) = a;
-    let (bx, by, bw, bh) = b;
-    ax < bx + bw as i32 && bx < ax + aw as i32 && ay < by + bh as i32 && by < ay + ah as i32
+    // i64 arithmetic: forged positions/sizes must not overflow
+    // (proof26) in debug or wrap into a false "no overlap".
+    let (ax, ay, aw, ah) = (
+        i64::from(a.0),
+        i64::from(a.1),
+        i64::from(a.2),
+        i64::from(a.3),
+    );
+    let (bx, by, bw, bh) = (
+        i64::from(b.0),
+        i64::from(b.1),
+        i64::from(b.2),
+        i64::from(b.3),
+    );
+    ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah
 }
 
 impl DisplaySettings {
@@ -967,6 +998,14 @@ impl DisplaySettings {
             }
         }
         for m in &self.monitors {
+            // Positions are bounded (proof26): no real desktop is
+            // 100k logical pixels across, and unbounded values
+            // overflowed the overlap/bounds geometry.
+            if !(-100_000..=100_000).contains(&m.position_x)
+                || !(-100_000..=100_000).contains(&m.position_y)
+            {
+                return Err(DisplayError::InvalidPosition(m.id.clone()));
+            }
             if !m.mode.resolution.is_valid() {
                 return Err(DisplayError::InvalidResolution(
                     m.id.clone(),

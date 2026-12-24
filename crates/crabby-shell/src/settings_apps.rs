@@ -1453,7 +1453,11 @@ impl AgentPolicy {
     }
 
     pub fn decide(&self, action: AgentAction, user_confirmed: bool) -> AgentDecision {
-        if !self.enabled {
+        // Enforcement, not just validation (proof26): an enabled
+        // agent with audit off can do nothing at all — destructive
+        // actions are never allowed without an audit trail, and
+        // validate() already calls the whole configuration an error.
+        if !self.enabled || !self.audit.enabled {
             return AgentDecision::Denied;
         }
         match self.rule(action) {

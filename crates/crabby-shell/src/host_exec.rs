@@ -960,7 +960,15 @@ fn parse_bundle(bundle: &str) -> Result<Vec<(PanelKind, String)>, String> {
             return Err("layout bundle refused: content outside a module section".into());
         }
     }
-    if current.is_some() || sections.len() != layout_kinds().len() {
+    // Set equality, not just count (proof26): a duplicated
+    // module plus a missing one is the right length and must
+    // still refuse — apply would write one surface twice and
+    // never touch the missing one while reporting success.
+    let kinds: Vec<PanelKind> = sections.iter().map(|(k, _)| *k).collect();
+    if current.is_some()
+        || kinds.len() != layout_kinds().len()
+        || layout_kinds().iter().any(|k| !kinds.contains(k))
+    {
         return Err("layout bundle refused: incomplete bundle".into());
     }
     Ok(sections)
@@ -2938,12 +2946,21 @@ pub fn sandbox_decision(
     ("allowed", "declared+granted+verified")
 }
 
-fn granted_capabilities(state_dir: &Path, ext_id: &str) -> Vec<String> {
+fn granted_capabilities(state_dir: &Path, ext_id: &str, verify_hash: &str) -> Vec<String> {
     let text = std::fs::read_to_string(state_dir.join(GRANT_LEDGER_FILE)).unwrap_or_default();
     let mut granted: Vec<String> = Vec::new();
     for line in text.lines() {
         let parts: Vec<&str> = line.split('|').collect();
-        if parts.len() >= 4 && parts[1] == ext_id {
+        // Only lines record_grant could have written count
+        // (proof26): exact shape, a real timestamp, and the
+        // verify-hash binding for the current verification. A
+        // forged `verify forged` line grants nothing, and a
+        // grant recorded against other code no longer applies.
+        if parts.len() == 5
+            && parts[0].parse::<i64>().is_ok()
+            && parts[1] == ext_id
+            && parts[4] == format!("verify {verify_hash}")
+        {
             match parts[3] {
                 "grant" => {
                     if !granted.iter().any(|c| c == parts[2]) {
@@ -2968,7 +2985,7 @@ pub fn sandbox_proof(state_dir: &Path, now: i64) -> Result<Vec<String>, String> 
     let state_dir = scoped_dir(state_dir)?;
     ensure_dir(&state_dir)?;
     let verify = verify_extension(&state_dir.join("extensions").join("demo"))?;
-    let granted = granted_capabilities(&state_dir, &verify.id);
+    let granted = granted_capabilities(&state_dir, &verify.id, &verify.verify_hash);
     let attempts = [
         "panel",
         "actions",

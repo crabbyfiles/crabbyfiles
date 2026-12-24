@@ -340,16 +340,24 @@ pub fn validate_image_path(
 
 /// Folder variant (slideshow source): same path rules, no extension.
 pub fn validate_folder_path(errors: &mut Vec<ValidationError>, field: &'static str, path: &str) {
+    // An empty folder (or bare "~") is not a slideshow source
+    // (proof26): probing "/.crabby-probe.png" made it validate.
+    let folder = path.trim().trim_end_matches(['/', '\\']);
+    if folder.is_empty() || folder == "~" {
+        err(errors, field, "empty_path", "folder path is empty".into());
+        return;
+    }
     // Reuse the image checks by probing with a dummy image suffix,
-    // then drop the extension error if that is all that fired.
-    let probe = format!(
-        "{}/.crabby-probe.png",
-        path.trim().trim_end_matches(['/', '\\'])
-    );
+    // then drop only the extension error this probe added — never
+    // a pre-existing error from an earlier field (proof26).
+    let probe = format!("{folder}/.crabby-probe.png");
     let before = errors.len();
     validate_image_path(errors, field, &probe, false);
-    errors.retain(|e| e.code != "bad_extension");
-    let _ = before;
+    let kept: Vec<ValidationError> = errors
+        .drain(before..)
+        .filter(|e| e.code != "bad_extension")
+        .collect();
+    errors.extend(kept);
 }
 
 /// Honest existence readout (the only filesystem touch in validation

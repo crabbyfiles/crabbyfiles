@@ -1074,6 +1074,14 @@ impl ApprovalInbox {
             .iter()
             .position(|p| p.id == id)
             .ok_or_else(|| format!("no pending approval request {id}"))?;
+        // A planted future-dated request cannot be decided
+        // before it was supposedly requested (proof26): refuse
+        // and leave it pending, with no audit entry.
+        if now < self.pending[pos].requested_at {
+            return Err(format!(
+                "approval request {id} is dated in the future; not decidable yet"
+            ));
+        }
         let req = self.pending.remove(pos);
         let decision = if now >= req.expires_at {
             ApprovalDecision::Expired
@@ -4184,6 +4192,9 @@ mod proof26_tests {
             "approval decided 9000s before it was requested"
         );
         assert_eq!(inbox.pending_count(), 1, "request must stay pending");
-        assert!(inbox.audit().is_empty(), "no audit entry for a refused decide");
+        assert!(
+            inbox.audit().is_empty(),
+            "no audit entry for a refused decide"
+        );
     }
 }

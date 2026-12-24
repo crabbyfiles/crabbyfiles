@@ -2099,14 +2099,26 @@ impl SoundSettings {
             };
             let key = key.trim().to_string();
             let value = value.trim().to_string();
-            if seen.contains(&key) {
+            // Canonicalise indexed keys before duplicate detection
+            // (proof26): micapp.01.allowed and micapp.1.allowed are
+            // the same entry, not two keys.
+            let seen_key = ["app.", "micapp."]
+                .iter()
+                .find_map(|prefix| {
+                    let rest = key.strip_prefix(prefix)?;
+                    let (idx, field) = rest.split_once('.')?;
+                    let i: usize = idx.parse().ok()?;
+                    Some(format!("{prefix}{i}.{field}"))
+                })
+                .unwrap_or_else(|| key.clone());
+            if seen.contains(&seen_key) {
                 errors.push(SoundError::ParseError {
                     line,
                     message: format!("duplicate key {key}"),
                 });
                 continue;
             }
-            seen.push(key.clone());
+            seen.push(seen_key);
             let mut err = |message: &str| {
                 errors.push(SoundError::ParseError {
                     line,
@@ -2326,7 +2338,20 @@ impl SoundSettings {
         for (_, (app_id, allowed)) in mic_apps {
             match (app_id, allowed) {
                 (Some(id), Some(allowed)) => {
-                    s.mic_privacy.per_app_allowed.insert(id, allowed);
+                    // Duplicate mic app across indices (proof26):
+                    // strict parse refuses; never last-wins a
+                    // deny into an allow.
+                    if let Some(existing) = s.mic_privacy.per_app_allowed.get(&id).copied() {
+                        errors.push(SoundError::ParseError {
+                            line: 0,
+                            message: format!("duplicate micapp entry for {id}"),
+                        });
+                        s.mic_privacy
+                            .per_app_allowed
+                            .insert(id, existing && allowed);
+                    } else {
+                        s.mic_privacy.per_app_allowed.insert(id, allowed);
+                    }
                 }
                 _ => errors.push(SoundError::ParseError {
                     line: 0,

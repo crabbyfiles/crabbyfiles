@@ -3471,12 +3471,24 @@ pub fn apply(
 
     let gate = gating_action(id);
     if actor == Actor::Agent {
-        let decision = match gate {
+        let mut decision = match gate {
             // Permission/audit rows and unknown rows: agents may not
             // edit their own permissions or audit configuration.
             None => Decision::Denied,
             Some(a) => s.agent.authorize(a, confirmed),
         };
+        // Turning offline-only dictation OFF lets audio leave the
+        // machine (proof26): high-risk whatever the row's generic
+        // speech-settings permission says, so it always needs a
+        // fresh confirmation. Turning it back on stays low-risk.
+        if decision == Decision::Allowed
+            && id == "speech.offline_only"
+            && action == Action::Toggle
+            && s.speech.offline_only
+            && !confirmed
+        {
+            decision = Decision::NeedsConfirmation;
+        }
         if decision != Decision::Allowed {
             if s.agent.audit.include_denied {
                 audit.append(
@@ -4916,7 +4928,10 @@ mod proof26_tests {
             Decision::NeedsConfirmation,
             "agent turned off offline-only dictation as low risk"
         );
-        assert!(s.speech.offline_only, "offline_only flipped without confirmation");
+        assert!(
+            s.speech.offline_only,
+            "offline_only flipped without confirmation"
+        );
         // With confirmation the same toggle is allowed (not bricked).
         let out = apply(
             &mut s,

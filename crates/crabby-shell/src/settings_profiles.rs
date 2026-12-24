@@ -484,7 +484,13 @@ impl ProfileStore {
                 }
                 ["value", k, v] => {
                     if let Some((_, _, values)) = &mut current {
-                        values.entry(unesc(k)).or_insert_with(|| unesc(v));
+                        // Canonicalise before first-wins (proof26,
+                        // as import already does): capture trims
+                        // keys, so a padded spelling sorted first
+                        // in the map and flipped the stored value.
+                        values
+                            .entry(unesc(k).trim().to_string())
+                            .or_insert_with(|| unesc(v));
                     }
                 }
                 _ => {}
