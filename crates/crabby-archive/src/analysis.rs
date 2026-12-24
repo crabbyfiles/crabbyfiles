@@ -1296,6 +1296,22 @@ pub(crate) fn compatibility_fold_char(c: char, out: &mut String) -> bool {
         // Vulgar fractions and ordinal indicators render
         // as the plain spelling; keycap/VS16 sequences are
         // the digit they decorate.
+        '\u{2071}' => Some("i"),
+        '\u{2180}' => Some("m"),
+        '\u{2150}' => Some("1/7"),
+        '\u{2151}' => Some("1/9"),
+        '\u{2152}' => Some("1/10"),
+        '\u{2189}' => Some("0/3"),
+        '\u{2114}' => Some("lb"),
+        '\u{2116}' => Some("no"),
+        '\u{211e}' => Some("rx"),
+        '\u{2121}' => Some("tel"),
+        '\u{2125}' => Some("oz"),
+        '\u{2120}' => Some("sm"),
+        '\u{2122}' => Some("tm"),
+        '\u{33d1}' => Some("ln"),
+        '\u{33d6}' => Some("mol"),
+        '\u{33d7}' => Some("ph"),
         '\u{00bc}' => Some("1/4"),
         '\u{00bd}' => Some("1/2"),
         '\u{00be}' => Some("3/4"),
@@ -1481,6 +1497,19 @@ pub(crate) fn compatibility_fold_char(c: char, out: &mut String) -> bool {
             0x1f130
         };
         out.push(char::from_u32('a' as u32 + cp - base).unwrap_or(c));
+        return true;
+    }
+    if (0x2780..=0x2789).contains(&cp) || (0x278a..=0x2793).contains(&cp) {
+        // Dingbat circled / negative-circled sans digits.
+        let base = if cp >= 0x278a { 0x278a } else { 0x2780 };
+        out.push_str(&(cp - base + 1).to_string());
+        return true;
+    }
+    if (0x1f110..=0x1f129).contains(&cp) {
+        // Parenthesized capital letters.
+        out.push('(');
+        out.push(char::from_u32(cp - 0x1f110 + 'a' as u32).unwrap_or(c));
+        out.push(')');
         return true;
     }
     if (0x2474..=0x2487).contains(&cp) {
@@ -2094,6 +2123,24 @@ pub fn looks_like_nested_archive(name: &str) -> bool {
         ".hdd",
         ".ima",
         ".flp",
+        ".apex",
+        ".capex",
+        ".msu",
+        ".tcz",
+        ".pet",
+        ".xzm",
+        ".pyz",
+        ".pex",
+        ".par",
+        ".love",
+        ".jpi",
+        ".tib",
+        ".gho",
+        ".dsk",
+        ".vfd",
+        ".adf",
+        ".d64",
+        ".xbps",
     ];
     if EXTS.iter().any(|e| lower.ends_with(e)) {
         return true;
@@ -2673,7 +2720,18 @@ pub(crate) fn windows_hostile_name(name: &str) -> bool {
                         | "ehthumbs.db"
                         | "ehthumbs_vista.db"
                         | ".ds_store"
+                        | "ntuser.dat"
+                        | "ntuser.dat.log"
+                        | "usrclass.dat"
                 )
+                || (comp
+                    .trim_end_matches(['.', ' '])
+                    .to_ascii_lowercase()
+                    .strip_prefix("found.")
+                    .is_some_and(|digits| {
+                        digits.len() == 3 && digits.bytes().all(|b| b.is_ascii_digit())
+                    })
+                    && index == 0)
                 || matches!(
                     comp.trim_end_matches(['.', ' '])
                         .to_ascii_lowercase()
@@ -2713,6 +2771,11 @@ pub(crate) fn windows_hostile_name(name: &str) -> bool {
                             | "swapfile.sys"
                             | "bootmgr"
                             | "found.000"
+                            | "$windows.~bt"
+                            | "$winreagent"
+                            | "recovery"
+                            | "boot"
+                            | "efi"
                     ))
                 || mixed_homoglyph
                 || comp.len() > 255

@@ -167,6 +167,8 @@ mod proof24;
 #[cfg(test)]
 mod proof25;
 #[cfg(test)]
+mod proof26;
+#[cfg(test)]
 mod proof3;
 #[cfg(test)]
 mod proof4;
@@ -747,6 +749,23 @@ pub(crate) fn cab_shape_warnings(data: &[u8]) -> Vec<String> {
                                         "cabinet previous/next cabinet name is empty".to_string(),
                                     );
                                 }
+                                // A set member name a reader
+                                // follows must stay a plain
+                                // file name in this directory:
+                                // traversal/absolute/drive
+                                // spellings leave the
+                                // destination.
+                                let set_name =
+                                    String::from_utf8_lossy(&data[folder_at..folder_at + n]);
+                                if set_name.contains(['/', '\\'])
+                                    || set_name.contains(':')
+                                    || set_name == ".."
+                                {
+                                    warnings.push(format!(
+                                        "cabinet {} cabinet name {set_name:?} is unsafe (not a plain file name)",
+                                        if flag == 0x0001 { "previous" } else { "next" }
+                                    ));
+                                }
                                 folder_at += n + 1;
                             }
                             None => layout_ok = false,
@@ -1029,6 +1048,12 @@ pub(crate) fn cab_shape_warnings(data: &[u8]) -> Vec<String> {
                 areas.sort_unstable();
                 let mut cursor = areas[0].1;
                 for &(start, end) in &areas[1..] {
+                    if start < cursor {
+                        warnings.push(
+                            "cabinet folder data areas overlap (two folders alias the same bytes)"
+                                .to_string(),
+                        );
+                    }
                     if start > cursor {
                         warnings.push(format!(
                             "{} unreferenced byte(s) between cabinet folder data areas (gap no record names)",
@@ -1661,20 +1686,17 @@ pub(crate) fn gzip_shape_warnings(data: &[u8]) -> Vec<String> {
         }
         if flags & 0x02 != 0 {
             // FHCRC is the low 16 bits of the header CRC32;
-            // a lie in a later member hid behind the walk
-            // simply skipping the two bytes.
-            if members >= 1 {
-                if let Some(stored) = data
-                    .get(at..at + 2)
-                    .map(|b| u16::from_le_bytes([b[0], b[1]]))
-                {
-                    let expected = (crate::strict::crc32(&data[pos..at]) & 0xffff) as u16;
-                    if stored != expected {
-                        warnings.push(
-                            "later gzip member header CRC (FHCRC) does not match the header"
-                                .to_string(),
-                        );
-                    }
+            // a lie in any member (the first included) hid
+            // behind the walk simply skipping the two bytes.
+            if let Some(stored) = data
+                .get(at..at + 2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            {
+                let expected = (crate::strict::crc32(&data[pos..at]) & 0xffff) as u16;
+                if stored != expected {
+                    warnings.push(
+                        "gzip member header CRC (FHCRC) does not match the header".to_string(),
+                    );
                 }
             }
             at += 2;
@@ -1949,6 +1971,24 @@ pub(crate) fn zstd_shape_warnings(data: &[u8]) -> Vec<String> {
                     value |= (*b as u64) << (8 * i);
                 }
                 content_size = Some(if fcs_flag == 1 { value + 256 } else { value });
+                // The FCS field size is the smallest that
+                // holds the value (2-byte field stores
+                // value-256, so it covers 256..=65791; a
+                // sub-256 size in a windowed frame needs
+                // the 4-byte field, but a single-segment
+                // frame could have used one byte); a
+                // wider field is a non-canonical header
+                // encoding readers split on.
+                let canonical = match fcs_flag {
+                    2 => value > 65791 || (value < 256 && !single_segment),
+                    3 => value > u32::MAX as u64,
+                    _ => true,
+                };
+                if !canonical {
+                    warnings.push(format!(
+                        "zstd frame content size field is {fcs_len} byte(s) for a {value}-byte content size (non-canonical FCS encoding)"
+                    ));
+                }
             }
         }
         at += fcs_len;
@@ -2344,6 +2384,9 @@ pub(crate) fn xz_shape_warnings(data: &[u8]) -> Vec<String> {
                 if filter_id == 0x21 && filter_index + 1 < filter_count {
                     warnings.push("xz LZMA2 filter is not last in the filter chain".to_string());
                 }
+                if filter_id == 0x4000_0000_0000_0001 && filter_index + 1 < filter_count {
+                    warnings.push("xz LZMA1 filter is not last in the filter chain".to_string());
+                }
                 // Delta, BCJ family, ARM64, LZMA2, LZMA1.
                 if !matches!(filter_id, 0x01 | 0x04..=0x0a | 0x21 | 0x4000_0000_0000_0001) {
                     warnings.push(format!(
@@ -2376,9 +2419,9 @@ pub(crate) fn xz_shape_warnings(data: &[u8]) -> Vec<String> {
                 // 4-byte start offset, never longer; LZMA1
                 // properties are lc/lp/pb (<= 224) plus a
                 // 4-byte dictionary size.
-                if (0x04..=0x0a).contains(&filter_id) && props_size > 4 {
+                if (0x04..=0x0a).contains(&filter_id) && !matches!(props_size, 0 | 4) {
                     warnings.push(format!(
-                        "xz BCJ filter properties are {props_size} byte(s), past the 4-byte start offset"
+                        "xz BCJ filter properties are {props_size} byte(s), not absent or the 4-byte start offset"
                     ));
                 }
                 if filter_id == 0x4000_0000_0000_0001
@@ -2682,6 +2725,391 @@ pub(crate) fn bzip2_shape_warnings(data: &[u8]) -> Vec<String> {
 /// 7z stream shape: version, start-header CRC, and
 /// trailing bytes past the declared next-header extent
 /// (32 + next-header offset + size).
+/// Walk one 7z StreamsInfo (the bytes after its 0x04 id)
+/// in a plain or encoded header: PackInfo, UnpackInfo,
+/// SubStreamsInfo in that order, each at most once.
+/// Returns the offset just past the StreamsInfo end
+/// marker, or `None` when the structure cannot be walked
+/// (a warning names why). This is what lets FilesInfo
+/// judging reach the normal MainStreamsInfo-then-
+/// FilesInfo layout instead of only FilesInfo-first.
+fn sevenzip_streams_walk(
+    next_header: &[u8],
+    mut at: usize,
+    next_offset: u64,
+    archive_len: u64,
+    warnings: &mut Vec<String>,
+) -> Option<usize> {
+    fn read7z(data: &[u8], at: &mut usize) -> Option<u64> {
+        let first = *data.get(*at)?;
+        *at += 1;
+        let mut mask = 0x80u8;
+        let mut value = 0u64;
+        for i in 0..8 {
+            if first & mask == 0 {
+                value |= ((first & (mask - 1)) as u64) << (8 * i);
+                return Some(value);
+            }
+            let byte = *data.get(*at)?;
+            *at += 1;
+            value |= (byte as u64) << (8 * i);
+            mask >>= 1;
+        }
+        Some(value)
+    }
+    // CRC vector: AllAreDefined byte, optional bit vector
+    // over `count` items, then one CRC32 per defined item.
+    fn skip_crcs(
+        next_header: &[u8],
+        at: &mut usize,
+        count: u64,
+        warnings: &mut Vec<String>,
+    ) -> Option<()> {
+        let all_defined = *next_header.get(*at)?;
+        *at += 1;
+        let defined = match all_defined {
+            1 => count,
+            0 => {
+                let bytes = count.div_ceil(8);
+                let vector = next_header.get(*at..at.checked_add(bytes as usize)?)?;
+                *at += bytes as usize;
+                vector.iter().map(|b| b.count_ones() as u64).sum()
+            }
+            _ => {
+                warnings.push("7z streamsinfo CRC AllAreDefined byte is not 0 or 1".to_string());
+                return None;
+            }
+        };
+        *at = at.checked_add((defined as usize).checked_mul(4)?)?;
+        if *at > next_header.len() {
+            warnings.push("7z streamsinfo CRC vector runs past the header end".to_string());
+            return None;
+        }
+        Some(())
+    }
+    const KNOWN_CODERS: &[&[u8]] = &[
+        &[0x00],
+        &[0x03, 0x01, 0x01],
+        &[0x21],
+        &[0x03],
+        &[0x03, 0x03, 0x01, 0x03],
+        &[0x03, 0x03, 0x01, 0x1b],
+        &[0x03, 0x03, 0x02, 0x05],
+        &[0x03, 0x03, 0x04, 0x01],
+        &[0x03, 0x03, 0x05, 0x01],
+        &[0x03, 0x03, 0x07, 0x01],
+        &[0x03, 0x03, 0x08, 0x01],
+        &[0x03, 0x03, 0x08, 0x05],
+        &[0x03, 0x04, 0x01],
+        &[0x04, 0x01, 0x08],
+        &[0x04, 0x01, 0x09],
+        &[0x04, 0x02, 0x02],
+        &[0x06, 0xf1, 0x07, 0x01],
+        &[0x04, 0xf7, 0x11, 0x01],
+        &[0x04, 0xf7, 0x11, 0x02],
+        &[0x04, 0xf7, 0x11, 0x03],
+    ];
+    let mut pack: Option<(u64, u64, Vec<u64>)> = None;
+    let mut folder_packed: Vec<u64> = Vec::new();
+    let mut folder_unpack_total: u64 = 0;
+    let mut folder_count: u64 = 0;
+    let mut substreams: Vec<u64> = Vec::new();
+    let mut seen_rank = 0u8;
+    for _ in 0..8 {
+        let Some(&id) = next_header.get(at) else {
+            warnings.push("7z streamsinfo is truncated: no end marker".to_string());
+            return None;
+        };
+        at += 1;
+        if id == 0x00 {
+            // Cross-section agreement: PackInfo and the
+            // folders describe the same packed streams,
+            // inside the packed-data region before the
+            // next header.
+            match (&pack, folder_count) {
+                (Some((pack_pos, num_streams, sizes)), folders) if folders > 0 => {
+                    if *num_streams != folder_packed.len() as u64 {
+                        warnings.push(format!(
+                            "7z packinfo packed stream count {num_streams} does not match the {} folder packed stream(s)",
+                            folder_packed.len()
+                        ));
+                    }
+                    if !sizes.is_empty() && *sizes != folder_packed {
+                        warnings.push(
+                            "7z packinfo packed sizes do not match the folder packed sizes"
+                                .to_string(),
+                        );
+                    }
+                    let packed_total: u64 = folder_packed.iter().sum();
+                    if pack_pos.saturating_add(packed_total) > next_offset {
+                        warnings.push(format!(
+                            "7z packed data runs past the next header (packpos {pack_pos} plus {packed_total} packed byte(s), header at {next_offset})"
+                        ));
+                    }
+                }
+                (Some(_), 0) => warnings
+                    .push("7z streamsinfo carries PackInfo but no UnpackInfo folders".to_string()),
+                (None, folders) if folders > 0 => warnings
+                    .push("7z streamsinfo carries UnpackInfo folders but no PackInfo".to_string()),
+                _ => {}
+            }
+            if folder_unpack_total > wrapper_decode_cap(archive_len) {
+                warnings.push(format!(
+                    "7z folder unpack size total {folder_unpack_total} exceeds the decompression ratio budget for {archive_len} archive byte(s)"
+                ));
+            }
+            return Some(at);
+        }
+        let rank = match id {
+            0x06 => 1,
+            0x07 => 2,
+            0x08 => 3,
+            _ => {
+                warnings.push(format!(
+                    "7z streamsinfo carries unknown sub-structure id {id:#04x}"
+                ));
+                return None;
+            }
+        };
+        if rank <= seen_rank {
+            let label = match id {
+                0x06 => "PackInfo",
+                0x07 => "UnpackInfo",
+                _ => "SubStreamsInfo",
+            };
+            warnings.push(format!(
+                "7z streamsinfo carries a duplicate {label} section (or sections out of order)"
+            ));
+        }
+        seen_rank = seen_rank.max(rank);
+        match id {
+            0x06 => {
+                let pack_pos = read7z(next_header, &mut at)?;
+                let num_streams = read7z(next_header, &mut at)?;
+                if num_streams > 1_000_000 {
+                    warnings.push(format!(
+                        "7z packinfo declares {num_streams} packed streams, past the entry cap"
+                    ));
+                    return None;
+                }
+                let mut sizes: Vec<u64> = Vec::new();
+                loop {
+                    let Some(&prop) = next_header.get(at) else {
+                        warnings.push("7z packinfo is truncated: no end marker".to_string());
+                        return None;
+                    };
+                    at += 1;
+                    match prop {
+                        0x00 => break,
+                        0x09 => {
+                            for _ in 0..num_streams {
+                                sizes.push(read7z(next_header, &mut at)?);
+                            }
+                        }
+                        0x0a => skip_crcs(next_header, &mut at, num_streams, warnings)?,
+                        _ => {
+                            warnings.push(format!(
+                                "7z packinfo carries unknown property id {prop:#04x}"
+                            ));
+                            return None;
+                        }
+                    }
+                }
+                pack = Some((pack_pos, num_streams, sizes));
+            }
+            0x07 => {
+                if next_header.get(at) != Some(&0x0b) {
+                    warnings.push("7z unpackinfo does not open with the folder marker".to_string());
+                    return None;
+                }
+                at += 1;
+                let num_folders = read7z(next_header, &mut at)?;
+                if num_folders > 1_000_000 {
+                    warnings.push(format!(
+                        "7z unpackinfo declares {num_folders} folders, past the entry cap"
+                    ));
+                    return None;
+                }
+                folder_count = num_folders;
+                match next_header.get(at) {
+                    Some(&0) => at += 1,
+                    Some(_) => {
+                        warnings.push(
+                            "7z unpackinfo folders are external (folder data outside the header)"
+                                .to_string(),
+                        );
+                        return None;
+                    }
+                    None => return None,
+                }
+                let mut folder_outs: Vec<u64> = Vec::new();
+                for _ in 0..num_folders {
+                    let num_coders = read7z(next_header, &mut at)?;
+                    if num_coders == 0 || num_coders > 64 {
+                        warnings.push(format!(
+                            "7z folder declares {num_coders} coders (not a plausible coder chain)"
+                        ));
+                        return None;
+                    }
+                    let (mut total_in, mut total_out) = (0u64, 0u64);
+                    for _ in 0..num_coders {
+                        let main = *next_header.get(at)?;
+                        at += 1;
+                        let id_size = (main & 0x0f) as usize;
+                        if id_size == 0 || id_size > 8 || main & 0x90 != 0 {
+                            warnings.push(format!(
+                                "7z coder descriptor {main:#04x} sets reserved bits or an implausible id size"
+                            ));
+                            return None;
+                        }
+                        let coder_id = next_header.get(at..at + id_size)?;
+                        at += id_size;
+                        if !KNOWN_CODERS.contains(&coder_id) {
+                            warnings.push(format!(
+                                "7z folder carries unknown coder id {coder_id:02x?}"
+                            ));
+                        }
+                        if main & 0x20 != 0 {
+                            let num_in = read7z(next_header, &mut at)?;
+                            let num_out = read7z(next_header, &mut at)?;
+                            if num_in == 0 || num_out == 0 {
+                                warnings.push(
+                                    "7z complex coder declares a zero stream count".to_string(),
+                                );
+                                return None;
+                            }
+                            total_in += num_in;
+                            total_out += num_out;
+                        } else {
+                            total_in += 1;
+                            total_out += 1;
+                        }
+                        if main & 0x40 != 0 {
+                            let props_size = read7z(next_header, &mut at)?;
+                            if coder_id == [0x21]
+                                && (props_size != 1 || next_header.get(at).is_some_and(|&b| b > 40))
+                            {
+                                warnings.push(
+                                    "7z LZMA2 coder properties carry a reserved dictionary-size value"
+                                        .to_string(),
+                                );
+                            }
+                            at = at.checked_add(props_size as usize)?;
+                            if at > next_header.len() {
+                                warnings.push(
+                                    "7z coder properties run past the header end".to_string(),
+                                );
+                                return None;
+                            }
+                        }
+                    }
+                    if total_out == 0 {
+                        warnings.push("7z folder declares no output streams".to_string());
+                        return None;
+                    }
+                    let bind_pairs = total_out - 1;
+                    let mut bound_in: Vec<u64> = Vec::new();
+                    let mut bound_out: Vec<u64> = Vec::new();
+                    for _ in 0..bind_pairs {
+                        let in_index = read7z(next_header, &mut at)?;
+                        let out_index = read7z(next_header, &mut at)?;
+                        if in_index >= total_in
+                            || out_index >= total_out
+                            || bound_in.contains(&in_index)
+                            || bound_out.contains(&out_index)
+                        {
+                            warnings.push(
+                                "7z folder bind pair names an out-of-range or duplicate stream"
+                                    .to_string(),
+                            );
+                            return None;
+                        }
+                        bound_in.push(in_index);
+                        bound_out.push(out_index);
+                    }
+                    if total_in < bind_pairs {
+                        warnings
+                            .push("7z folder has more bind pairs than input streams".to_string());
+                        return None;
+                    }
+                    for _ in 0..(total_in - bind_pairs) {
+                        folder_packed.push(read7z(next_header, &mut at)?);
+                    }
+                    folder_outs.push(total_out);
+                }
+                if next_header.get(at) != Some(&0x0c) {
+                    warnings.push("7z unpackinfo lacks the coders-unpack-size marker".to_string());
+                    return None;
+                }
+                at += 1;
+                for outs in folder_outs {
+                    let mut folder_unpack = 0u64;
+                    for _ in 0..outs {
+                        folder_unpack = read7z(next_header, &mut at)?;
+                    }
+                    folder_unpack_total = folder_unpack_total.saturating_add(folder_unpack);
+                }
+                if next_header.get(at) == Some(&0x0a) {
+                    at += 1;
+                    skip_crcs(next_header, &mut at, num_folders, warnings)?;
+                }
+                if next_header.get(at) != Some(&0x00) {
+                    warnings.push("7z unpackinfo lacks its end marker".to_string());
+                    return None;
+                }
+                at += 1;
+            }
+            _ => {
+                // SubStreamsInfo properties.
+                if substreams.is_empty() {
+                    substreams = vec![1; folder_count as usize];
+                }
+                loop {
+                    let Some(&prop) = next_header.get(at) else {
+                        warnings.push("7z substreamsinfo is truncated: no end marker".to_string());
+                        return None;
+                    };
+                    at += 1;
+                    match prop {
+                        0x00 => break,
+                        0x0d => {
+                            for slot in substreams.iter_mut() {
+                                *slot = read7z(next_header, &mut at)?;
+                                if *slot == 0 {
+                                    warnings.push(
+                                        "7z substreamsinfo declares zero substreams for a folder"
+                                            .to_string(),
+                                    );
+                                    return None;
+                                }
+                            }
+                        }
+                        0x09 => {
+                            for &count in &substreams {
+                                for _ in 1..count {
+                                    let _size = read7z(next_header, &mut at)?;
+                                }
+                            }
+                        }
+                        0x0a => {
+                            let total: u64 = substreams.iter().sum();
+                            skip_crcs(next_header, &mut at, total, warnings)?;
+                        }
+                        _ => {
+                            warnings.push(format!(
+                                "7z substreamsinfo carries unknown property id {prop:#04x}"
+                            ));
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    warnings.push("7z streamsinfo carries too many sections".to_string());
+    None
+}
+
 pub(crate) fn sevenzip_shape_warnings(data: &[u8]) -> Vec<String> {
     let mut warnings = Vec::new();
     if data.len() < 32 || !data.starts_with(&[0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]) {
@@ -2736,25 +3164,27 @@ pub(crate) fn sevenzip_shape_warnings(data: &[u8]) -> Vec<String> {
                             "7z next header starts with unknown header id {:#04x}",
                             next_header.first().copied().unwrap_or(0)
                         ));
-                    } else if next_header.first() == Some(&0x01) {
+                    } else {
                         // Inner Header: MainStreamsInfo
                         // (0x04), FilesInfo (0x05), or End
                         // (0x00), and the structure ends
                         // with the End marker.
-                        match next_header.get(1) {
-                            None => warnings.push(
-                                "7z inner header is truncated: no streams/files info or end marker"
-                                    .to_string(),
-                            ),
-                            Some(&id) if !matches!(id, 0x00 | 0x04 | 0x05) => {
-                                warnings.push(format!(
-                                    "7z inner header starts with unknown header id {id:#04x} (not streamsinfo/filesinfo/end)"
-                                ));
+                        if next_header.first() == Some(&0x01) {
+                            match next_header.get(1) {
+                                None => warnings.push(
+                                    "7z inner header is truncated: no streams/files info or end marker"
+                                        .to_string(),
+                                ),
+                                Some(&id) if !matches!(id, 0x00 | 0x04 | 0x05) => {
+                                    warnings.push(format!(
+                                        "7z inner header starts with unknown header id {id:#04x} (not streamsinfo/filesinfo/end)"
+                                    ));
+                                }
+                                _ => {}
                             }
-                            _ => {}
-                        }
-                        if next_header.len() > 1 && next_header.last() != Some(&0x00) {
-                            warnings.push("7z inner header lacks its end marker".to_string());
+                            if next_header.len() > 1 && next_header.last() != Some(&0x00) {
+                                warnings.push("7z inner header lacks its end marker".to_string());
+                            }
                         }
                         // Second-level structure ids: a
                         // StreamsInfo must open with PackInfo/
@@ -2779,18 +3209,48 @@ pub(crate) fn sevenzip_shape_warnings(data: &[u8]) -> Vec<String> {
                             }
                             Some(value)
                         }
-                        match next_header.get(1) {
-                            Some(&0x04) => {
-                                if let Some(&sub) = next_header.get(2) {
-                                    if !matches!(sub, 0x00 | 0x06 | 0x07 | 0x08) {
-                                        warnings.push(format!(
-                                            "7z streamsinfo opens with unknown sub-structure id {sub:#04x}"
-                                        ));
+                        // Walk MainStreamsInfo (plain header)
+                        // or the encoded header's StreamsInfo
+                        // so FilesInfo judging reaches the
+                        // normal streams-then-files layout.
+                        let mut files_at: Option<usize> = None;
+                        match (next_header.first(), next_header.get(1)) {
+                            (Some(&0x17), Some(&0x04)) => {
+                                sevenzip_streams_walk(
+                                    next_header,
+                                    2,
+                                    next_offset,
+                                    data.len() as u64,
+                                    &mut warnings,
+                                );
+                            }
+                            (Some(&0x01), Some(&0x04)) => {
+                                if let Some(end) = sevenzip_streams_walk(
+                                    next_header,
+                                    2,
+                                    next_offset,
+                                    data.len() as u64,
+                                    &mut warnings,
+                                ) {
+                                    match next_header.get(end) {
+                                        Some(&0x05) => files_at = Some(end),
+                                        Some(&0x04) => warnings.push(
+                                            "7z header carries a duplicate MainStreamsInfo section"
+                                                .to_string(),
+                                        ),
+                                        Some(&0x00) | None => {}
+                                        Some(&id) => warnings.push(format!(
+                                            "7z header carries unknown section id {id:#04x} after MainStreamsInfo"
+                                        )),
                                     }
                                 }
                             }
-                            Some(&0x05) => {
-                                let mut at = 2usize;
+                            (Some(&0x01), Some(&0x05)) => files_at = Some(1),
+                            _ => {}
+                        }
+                        if let Some(files_start) = files_at {
+                            {
+                                let mut at = files_start + 1;
                                 match read7z(next_header, &mut at) {
                                     Some(files) if files > 1_000_000 => {
                                         warnings.push(format!(
@@ -3010,7 +3470,6 @@ pub(crate) fn sevenzip_shape_warnings(data: &[u8]) -> Vec<String> {
                                     ),
                                 }
                             }
-                            _ => {}
                         }
                     }
                 }
@@ -3169,6 +3628,63 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                                     ));
                                 }
                                 seen_types.push(record_type);
+                                // Record semantics by header
+                                // kind: file/service records
+                                // are encryption/hash/time/
+                                // version/redirection/owner/
+                                // service-data (1..=7), the
+                                // main header carries only
+                                // the locator record (1).
+                                let payload = &data[at..record_end];
+                                let known = match header_type {
+                                    1 => record_type == 1,
+                                    2 | 3 => (1..=7).contains(&record_type),
+                                    _ => true,
+                                };
+                                if !known {
+                                    warnings.push(format!(
+                                        "RAR header carries unknown extra record type {record_type:#x}"
+                                    ));
+                                }
+                                if matches!(header_type, 2 | 3) && record_type == 2 {
+                                    // Hash record: type byte
+                                    // (0 = BLAKE2sp) + 32 hash
+                                    // bytes, nothing else.
+                                    if payload.len() != 33 || payload.first() != Some(&0) {
+                                        warnings.push(
+                                            "RAR file hash record is not a BLAKE2sp type byte plus 32 hash bytes"
+                                                .to_string(),
+                                        );
+                                    }
+                                }
+                                if matches!(header_type, 2 | 3) && record_type == 5 {
+                                    // Redirection record:
+                                    // type (1..=5), flags, name
+                                    // length, target name
+                                    // filling the record.
+                                    let mut f = at;
+                                    let parsed = (|| {
+                                        let redir_type = vint(data, &mut f, &mut noncanonical)?;
+                                        let _redir_flags = vint(data, &mut f, &mut noncanonical)?;
+                                        let name_len = vint(data, &mut f, &mut noncanonical)?;
+                                        Some((redir_type, name_len, f))
+                                    })();
+                                    let valid =
+                                        parsed.is_some_and(|(redir_type, name_len, name_at)| {
+                                            (1..=5).contains(&redir_type)
+                                                && name_len > 0
+                                                && name_at.saturating_add(name_len as usize)
+                                                    == record_end
+                                                && std::str::from_utf8(&data[name_at..record_end])
+                                                    .is_ok()
+                                        });
+                                    if !valid {
+                                        warnings.push(
+                                            "RAR redirection record carries an unassigned type or a malformed target name"
+                                                .to_string(),
+                                        );
+                                    }
+                                }
                             }
                             _ => {
                                 warnings.push(
@@ -3269,6 +3785,22 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                     }
                     if name_at.saturating_add(name_len as usize) > fields_end || name_len > 4096 {
                         warnings.push("RAR file name length runs past the header end".to_string());
+                    }
+                    if header_type == 3 {
+                        // Service headers name a known
+                        // service (comment, authenticity,
+                        // recovery, quick-open); an unknown
+                        // service is data no reader shows.
+                        let service = data.get(
+                            name_at..name_at.saturating_add(name_len as usize).min(fields_end),
+                        );
+                        if !matches!(
+                            service,
+                            Some(b"CMT") | Some(b"AV") | Some(b"RR") | Some(b"QO")
+                        ) {
+                            warnings
+                                .push("RAR service header names an unknown service".to_string());
+                        }
                     }
                     if name_len == 0 {
                         warnings.push("RAR file header name is empty".to_string());
@@ -3600,6 +4132,30 @@ pub(crate) fn deb_shape_warnings(data: &[u8]) -> Vec<String> {
                 ));
             }
         }
+        // dpkg member names carry the trailing slash
+        // (`control.tar.gz/`); a slash-less name is the
+        // GNU ar long-name spelling other readers name
+        // differently, and the size field is unsigned
+        // decimal, left-justified: a sign or leading
+        // zeros parse here but split ar readers.
+        let raw_name = String::from_utf8_lossy(&header[0..16]).into_owned();
+        if !raw_name.trim_end_matches(' ').ends_with('/') {
+            warnings.push(format!(
+                "DEB member name {:?} lacks the trailing slash of a package member name",
+                raw_name.trim()
+            ));
+        }
+        let raw_size = String::from_utf8_lossy(&header[48..58]).into_owned();
+        let size_digits = raw_size.trim_end_matches(' ');
+        if size_digits.is_empty()
+            || !size_digits.bytes().all(|b| b.is_ascii_digit())
+            || (size_digits.len() > 1 && size_digits.starts_with('0'))
+            || !raw_size[size_digits.len()..].bytes().all(|b| b == b' ')
+        {
+            warnings.push(format!(
+                "DEB member header field size {raw_size:?} is not a canonical decimal size field"
+            ));
+        }
         let name = String::from_utf8_lossy(&header[0..16])
             .trim()
             .trim_end_matches('/')
@@ -3858,12 +4414,90 @@ pub(crate) fn rpm_shape_warnings(data: &[u8]) -> Vec<String> {
             // padded to an 8-byte boundary; a package
             // ending there has no metadata or payload.
             let main_at = extent.div_ceil(8) * 8;
+            // The alignment gap between the signature
+            // header and the main header is zero padding;
+            // junk there is hidden bytes no record names.
+            if data
+                .get(extent as usize..(main_at as usize).min(data.len()))
+                .is_some_and(|gap| gap.iter().any(|&b| b != 0))
+            {
+                warnings.push(
+                    "RPM signature header alignment padding is non-zero (hidden bytes)".to_string(),
+                );
+            }
             if main_at >= data.len() as u64 {
                 warnings.push("RPM main header is missing (signature header only)".to_string());
             } else if data.len() - (main_at as usize) < 3
                 || &data[main_at as usize..main_at as usize + 3] != [0x8e, 0xad, 0xe8]
             {
                 warnings.push("RPM main header magic is missing".to_string());
+            } else if data.len() - (main_at as usize) < 16 {
+                warnings.push("RPM main header is truncated".to_string());
+            } else {
+                // Judge the main header like the signature
+                // header: version, reserved, index types/
+                // extents/duplicates, extent past EOF, and
+                // a payload after it.
+                let at = main_at as usize;
+                if data[at + 3] != 1 {
+                    warnings.push(format!("RPM main header version {} is not 1", data[at + 3]));
+                }
+                if data[at + 4..at + 8].iter().any(|&b| b != 0) {
+                    warnings.push("RPM main header reserved bytes are non-zero".to_string());
+                }
+                let main_nindex =
+                    u32::from_be_bytes(data[at + 8..at + 12].try_into().unwrap()) as u64;
+                let main_hsize =
+                    u32::from_be_bytes(data[at + 12..at + 16].try_into().unwrap()) as u64;
+                let main_extent = (at as u64)
+                    .saturating_add(16)
+                    .saturating_add(main_nindex.saturating_mul(16))
+                    .saturating_add(main_hsize);
+                if main_extent > data.len() as u64 {
+                    warnings.push(format!(
+                        "RPM main header runs past end of file ({main_extent} byte(s) declared, {} present)",
+                        data.len()
+                    ));
+                } else {
+                    let mut seen_main_tags: Vec<u32> = Vec::new();
+                    for i in 0..main_nindex.min(4096) {
+                        let entry_at = at + 16 + (i as usize) * 16;
+                        let field = |o: usize| {
+                            u32::from_be_bytes(
+                                data[entry_at + o..entry_at + o + 4].try_into().unwrap(),
+                            )
+                        };
+                        let (tag, ty, offset, count) = (field(0), field(4), field(8), field(12));
+                        if seen_main_tags.contains(&tag) {
+                            warnings.push(format!("RPM duplicate main header index tag {tag}"));
+                        }
+                        seen_main_tags.push(tag);
+                        let unit = match ty {
+                            0 | 1 | 2 | 6 | 7 | 8 | 9 => 1u64,
+                            3 => 2,
+                            4 => 4,
+                            5 => 8,
+                            _ => 0,
+                        };
+                        if unit == 0 {
+                            warnings.push(format!(
+                                "RPM main header index entry tag {tag} has unassigned type {ty}"
+                            ));
+                        } else if count > 0
+                            && (offset as u64).saturating_add((count as u64).saturating_mul(unit))
+                                > main_hsize
+                        {
+                            warnings.push(format!(
+                                "RPM main header index entry tag {tag} runs past the main header store"
+                            ));
+                        }
+                    }
+                    if main_extent >= data.len() as u64 {
+                        warnings.push(
+                            "RPM payload is missing (headers only, no payload follows)".to_string(),
+                        );
+                    }
+                }
             }
         }
     }
@@ -4058,6 +4692,19 @@ pub(crate) fn iso_shape_warnings(data: &[u8]) -> Vec<String> {
                 None
             }
         };
+        let days_in_month = match (digits(0..4), digits(4..6)) {
+            (Some(year), Some(month)) => match month {
+                1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+                4 | 6 | 9 | 11 => 30,
+                2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+                2 => 28,
+                _ => 0,
+            },
+            _ => 0,
+        };
+        // GMT offset byte: signed 15-minute units,
+        // -48..=52.
+        let gmt = data[at + offset + 16];
         let valid = matches!(
             (
                 digits(4..6),
@@ -4073,8 +4720,10 @@ pub(crate) fn iso_shape_warnings(data: &[u8]) -> Vec<String> {
                 Some(0..=59),
                 Some(0..=60)
             )
-        ) && digits(0..4).is_some()
-            && digits(14..16).is_some();
+        ) && digits(6..8).is_some_and(|day| day <= days_in_month)
+            && digits(0..4).is_some()
+            && digits(14..16).is_some()
+            && (gmt <= 52 || gmt >= 208);
         if !valid {
             warnings.push(format!(
                 "ISO primary volume descriptor {label} date is invalid"
@@ -4121,7 +4770,52 @@ pub(crate) fn iso_shape_warnings(data: &[u8]) -> Vec<String> {
             );
         }
     }
+    {
+        let mut supplementary = 0usize;
+        for sector in 17..terminator_at.unwrap_or(scan_end) {
+            let desc = sector * SECTOR;
+            if &data[desc + 1..desc + 6] != b"CD001" {
+                continue;
+            }
+            match data[desc] {
+                2 => {
+                    supplementary += 1;
+                    if supplementary > 1 {
+                        warnings.push(
+                            "ISO duplicate supplementary volume descriptor (readers split on which one counts)"
+                                .to_string(),
+                        );
+                    }
+                }
+                0 => {
+                    // Boot record: the El Torito identifier
+                    // at bytes 7..39 names the boot system.
+                    if &data[desc + 7..desc + 39] != b"EL TORITO SPECIFICATION\0\0\0\0\0\0\0\0\0" {
+                        warnings.push(
+                            "ISO boot record descriptor lacks the El Torito identifier".to_string(),
+                        );
+                    }
+                }
+                _ => {}
+            }
+            if data[desc + 6] != 1 {
+                warnings.push(format!(
+                    "ISO volume descriptor version {} is not 1",
+                    data[desc + 6]
+                ));
+            }
+        }
+    }
     if let Some(sector) = terminator_at {
+        if data[sector * SECTOR + 7..sector * SECTOR + SECTOR]
+            .iter()
+            .any(|&b| b != 0)
+        {
+            warnings.push(
+                "ISO volume descriptor terminator reserved tail is non-zero (hidden bytes)"
+                    .to_string(),
+            );
+        }
         if data[sector * SECTOR + 6] != 1 {
             warnings.push(format!(
                 "ISO volume descriptor terminator version {} is not 1",
@@ -4401,9 +5095,24 @@ pub fn classify_link_target(entry_name: &str, link_kind: Option<&str>, target: &
     }
     // Home/environment/device spellings name a location
     // outside the destination however relative they look.
+    // Fullwidth tilde/dollar/percent are the same
+    // expansion spellings in another alphabet.
+    let target_owned;
+    let target = if target.contains(['\u{ff5e}', '\u{ff04}', '\u{ff05}']) {
+        target_owned = target
+            .replace('\u{ff5e}', "~")
+            .replace('\u{ff04}', "$")
+            .replace('\u{ff05}', "%");
+        target_owned.as_str()
+    } else {
+        target
+    };
     if target == "~"
         || target.starts_with("~/")
         || target.starts_with("~\\")
+        || target.starts_with("~+/")
+        || target.starts_with("~-")
+        || target.starts_with("$(")
         // `~user` home spellings name another account's
         // home however relative they look.
         || (target.starts_with('~')
@@ -4420,6 +5129,18 @@ pub fn classify_link_target(entry_name: &str, link_kind: Option<&str>, target: &
                 .next()
                 .is_some_and(|c| c.is_ascii_alphabetic() || c == '{'))
         || target.contains("://")
+        // URI schemes without slashes (`file:evil`,
+        // `data:...`) name a location outside the
+        // destination, not an internal file.
+        || target
+            .split_once(':')
+            .is_some_and(|(scheme, _)| {
+                matches!(
+                    scheme.to_ascii_lowercase().as_str(),
+                    "file" | "data" | "javascript" | "vbscript" | "blob" | "about" | "chrome"
+                        | "res" | "ms-msdt" | "search-ms"
+                )
+            })
         || (target.starts_with('%')
             && target[1..].contains('%')
             && target
@@ -5488,27 +6209,33 @@ impl PreparedQuery {
                 }
                 // Kind spellings judged whole: a forged
                 // "not-a-symlink" kind is not a symlink.
-                "symlink" => entry.link_kind.as_deref().is_some_and(|k| {
-                    let k: String = k
-                        .chars()
-                        .filter(|c| c.is_ascii_alphanumeric())
-                        .collect::<String>()
-                        .to_ascii_lowercase();
-                    matches!(k.as_str(), "symlink" | "symboliclink" | "softlink")
-                }),
-                "hardlink" => entry.link_kind.as_deref().is_some_and(|k| {
-                    let k: String = k
-                        .chars()
-                        .filter(|c| c.is_ascii_alphanumeric())
-                        .collect::<String>()
-                        .to_ascii_lowercase();
-                    k == "hardlink"
-                }),
+                "symlink" => {
+                    entry.special.is_none()
+                        && entry.link_kind.as_deref().is_some_and(|k| {
+                            let k: String = k
+                                .chars()
+                                .filter(|c| c.is_ascii_alphanumeric())
+                                .collect::<String>()
+                                .to_ascii_lowercase();
+                            matches!(k.as_str(), "symlink" | "symboliclink" | "softlink")
+                        })
+                }
+                "hardlink" => {
+                    entry.special.is_none()
+                        && entry.link_kind.as_deref().is_some_and(|k| {
+                            let k: String = k
+                                .chars()
+                                .filter(|c| c.is_ascii_alphanumeric())
+                                .collect::<String>()
+                                .to_ascii_lowercase();
+                            k == "hardlink"
+                        })
+                }
                 "encrypted" => {
                     !entry.is_dir && !entry.is_refused_kind() && entry.encryption != Encryption::No
                 }
                 "empty" => !entry.is_dir && !entry.is_refused_kind() && entry.size == 0,
-                _ => entry.special.is_some(),
+                _ => !entry.is_dir && entry.special.is_some(),
             },
             QueryToken::Size(op, threshold, remainder) => {
                 // A file filter like type:file/ext:: refused
@@ -9012,6 +9739,31 @@ pub fn converted_name(display_name: &str, spec: CreateSpec) -> String {
             ".rpm",
             ".cab",
             ".cpio",
+            ".jar",
+            ".war",
+            ".ear",
+            ".apk",
+            ".epub",
+            ".dmg",
+            ".msi",
+            ".wim",
+            ".esd",
+            ".whl",
+            ".nupkg",
+            ".crate",
+            ".gem",
+            ".xar",
+            ".ova",
+            ".ipa",
+            ".vsix",
+            ".crx",
+            ".xpi",
+            ".appimage",
+            ".flatpak",
+            ".snap",
+            ".pkg",
+            ".apex",
+            ".msu",
         ] {
             if lower.ends_with(ext) && stem.len() > ext.len() {
                 next = Some(&stem[..stem.len() - ext.len()]);
@@ -9023,9 +9775,12 @@ pub fn converted_name(display_name: &str, spec: CreateSpec) -> String {
             if let Some((head, tail)) = stem.rsplit_once('.') {
                 if !head.is_empty()
                     && ((tail.len() >= 2 && tail.bytes().all(|b| b.is_ascii_digit()))
-                        || tail.strip_prefix("part").is_some_and(|n| {
-                            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
-                        }))
+                        || tail
+                            .to_ascii_lowercase()
+                            .strip_prefix("part")
+                            .is_some_and(|n| {
+                                !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+                            }))
                 {
                     next = Some(head);
                     stripped_archive = true;
@@ -9060,7 +9815,9 @@ pub fn converted_name(display_name: &str, spec: CreateSpec) -> String {
     // not a name, and `-evil` reads as a flag to the next
     // tool that receives the converted path.
     let stem = stem
-        .trim_start_matches(['.', ' ', '-', '+', '~', '#', '@'])
+        .trim_start_matches([
+            '.', ' ', '-', '+', '~', '#', '@', '$', '%', '=', '!', '&', ';',
+        ])
         .trim_end_matches(['.', ' ']);
     let stem = if stem.is_empty() { "archive" } else { stem };
     // A reserved first segment before an interior dot
