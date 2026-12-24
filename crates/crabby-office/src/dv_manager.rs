@@ -404,6 +404,18 @@ impl DvManagerBook {
     /// Record one rule, or `reorder:<id>:<priority>`,
     /// `prompt:<id>:<yes|no>`, `alert:<id>:<style>`.
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
+        // Transactional: run on a candidate clone and swap
+        // in only on success, so a record/reorder/prompt/
+        // alert refused by book-level validation leaves the
+        // book unchanged instead of sticking the pushed
+        // rule or the updated priority/prompt/alert.
+        let mut candidate = self.clone();
+        let lines = candidate.apply_record_candidate(spec)?;
+        *self = candidate;
+        Ok(lines)
+    }
+
+    fn apply_record_candidate(&mut self, spec: &str) -> Result<Vec<String>, String> {
         let spec = spec.trim();
         for (prefix, what) in [
             ("reorder:", "priority"),
