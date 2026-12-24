@@ -789,6 +789,50 @@ mod tests {
     }
 
     #[test]
+    fn chief1711_lone_cr_line_endings_round_trip() {
+        // str::lines() splits on \n and \r\n only, so an
+        // export whose line endings an editor converted to
+        // lone CR (classic Mac / some Windows tools) arrived
+        // as ONE line: the wrapper value swallowed the rest
+        // of the file, counted corrupt, and every setting
+        // was lost while the file looked intact.
+        let mut settings = ConfigEditorSettings {
+            show_protected: false,
+            ..Default::default()
+        };
+        settings
+            .tree
+            .set("ui.theme", ConfigValue::Str("dark ".into()))
+            .unwrap();
+        settings
+            .tree
+            .set("ui.glass", ConfigValue::Bool(true))
+            .unwrap();
+        let cr_text = settings.to_text().replace('\n', "\r");
+        let (back, skipped) = ConfigEditorSettings::from_text_counted(&cr_text).unwrap();
+        assert_eq!(skipped, 0, "CR-only own export counted corrupt");
+        assert_eq!(back, settings, "CR-only endings lost settings");
+        // Mixed endings in one file, trailing space before a
+        // CR still part of the str: value, comment uncounted.
+        let (tree, skipped) = ConfigTree::import(
+            "# note\rui.theme=str:dark \r\nui.glass=bool:true\nui.size=num:5\r",
+        )
+        .unwrap();
+        assert_eq!(skipped, 0, "mixed endings counted corrupt");
+        assert_eq!(tree.get("ui.theme"), Some(&ConfigValue::Str("dark ".into())));
+        assert_eq!(tree.get("ui.glass"), Some(&ConfigValue::Bool(true)));
+        assert_eq!(tree.get("ui.size"), Some(&ConfigValue::Number(5)));
+        // An escaped %0D is value data, not a line ending:
+        // it still decodes to a control char validate_value
+        // refuses, counted, and fabricates no following key.
+        let (tree, skipped) =
+            ConfigTree::import("ui.note=str:a%0Dui.glass=bool:true").unwrap();
+        assert_eq!(tree.get("ui.note"), None);
+        assert_eq!(tree.get("ui.glass"), None, "escaped CR fabricated a key");
+        assert_eq!(skipped, 1);
+    }
+
+    #[test]
     fn proof8_remove_protected_subtree_empty_still_refused() {
         let mut tree = ConfigTree::default();
         assert!(matches!(
