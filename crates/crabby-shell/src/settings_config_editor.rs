@@ -401,6 +401,14 @@ impl ConfigTree {
         if text.len() > MAX_TEXT_BYTES {
             return Err(ConfigError::TextTooLong(text.len()));
         }
+        // One UTF-8 BOM at byte 0 is file framing (Windows
+        // editors prepend it on save), not part of the first
+        // key: it is not whitespace, so without this the
+        // first setting alone was lost on re-import. A
+        // second BOM, or one later in the text, stays a
+        // corrupt counted line. Bound above still applies
+        // to the text as received.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut tree = ConfigTree::default();
         let mut skipped = 0usize;
         for line in text.lines() {
@@ -490,6 +498,10 @@ impl ConfigEditorSettings {
                 MAX_TEXT_BYTES + 4096
             ));
         }
+        // Same byte-0 BOM framing as ConfigTree::import:
+        // the wrapper line is first in our own export, so
+        // it is the line a BOM would otherwise eat.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut s = ConfigEditorSettings::default();
         let mut skipped = 0usize;
         // Duplicate wrapper lines: first valid wins, later
