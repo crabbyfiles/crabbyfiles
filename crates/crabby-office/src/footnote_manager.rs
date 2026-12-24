@@ -238,6 +238,16 @@ impl FootnoteManagerBook {
     }
     /// Record one entry, or a named step (see module docs).
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
+        // Transactional: run on a candidate clone and swap
+        // in only on success, so a record/step refused by
+        // book-level validation leaves the book unchanged
+        // instead of sticking the pushed/updated entry.
+        let mut candidate = self.clone();
+        let lines = candidate.apply_record_candidate(spec)?;
+        *self = candidate;
+        Ok(lines)
+    }
+    fn apply_record_candidate(&mut self, spec: &str) -> Result<Vec<String>, String> {
         let spec = spec.trim();
         if let Some(rest) = spec.strip_prefix("reanchor:") {
             let parts: Vec<&str> = rest.split(':').collect();
@@ -559,6 +569,52 @@ mod tests {
             "already resolved"
         );
         assert!(!book.findings().join("\n").contains("duplicate-marker:"));
+    }
+    #[test]
+    fn refused_footnote_record_on_padded_document_leaves_book_unchanged() {
+        let mut book = FootnoteManagerBook::demo();
+        book.document = " Annual Report ".into();
+        let before = book.clone();
+        assert!(book
+            .apply_record("fn9|footnote|3|9|Late note|active")
+            .is_err());
+        assert_eq!(book, before, "refused record must not stick");
+    }
+    #[test]
+    fn refused_footnote_record_on_duplicate_book_leaves_book_unchanged() {
+        let mut book = FootnoteManagerBook::demo();
+        book.entries.push(book.entries[0].clone());
+        let before = book.clone();
+        assert!(book
+            .apply_record("fn9|footnote|3|9|Late note|active")
+            .is_err());
+        assert_eq!(book, before, "refused record must not stick");
+    }
+    #[test]
+    fn refused_footnote_record_on_invalid_existing_entry_leaves_book_unchanged() {
+        let mut book = FootnoteManagerBook::demo();
+        book.entries[0].marker = " ".into();
+        let before = book.clone();
+        assert!(book
+            .apply_record("fn9|footnote|3|9|Late note|active")
+            .is_err());
+        assert_eq!(book, before, "refused record must not stick");
+    }
+    #[test]
+    fn refused_footnote_resolve_step_on_padded_document_leaves_book_unchanged() {
+        let mut book = FootnoteManagerBook::demo();
+        book.document = " Annual Report ".into();
+        let before = book.clone();
+        assert!(book.apply_record("resolve:fn1").is_err());
+        assert_eq!(book, before, "refused resolve step must not stick");
+    }
+    #[test]
+    fn refused_footnote_reanchor_step_on_padded_document_leaves_book_unchanged() {
+        let mut book = FootnoteManagerBook::demo();
+        book.document = " Annual Report ".into();
+        let before = book.clone();
+        assert!(book.apply_record("reanchor:en1:14").is_err());
+        assert_eq!(book, before, "refused reanchor step must not stick");
     }
     #[test]
     fn encode_decode_corrupt_and_persistence_0600() {
