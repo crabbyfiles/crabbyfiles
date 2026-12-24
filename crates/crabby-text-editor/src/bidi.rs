@@ -384,6 +384,10 @@ pub fn resolve_levels(
     }];
     let mut overflow = 0usize; // overflow embeddings/isolates (X6a-ish)
     let mut overflow_isolate = 0usize;
+    // Cumulative overflow count for the report: matching
+    // PDFs/PDIs decrement the live counters, which erased
+    // the fact overflow ever happened (proof26).
+    let mut overflow_total = 0usize;
     for i in 0..chars.len() {
         let top = *stack.last().unwrap_or(&StackEntry {
             level: base_level,
@@ -406,7 +410,10 @@ pub fn resolve_levels(
                             isolate: false,
                         });
                     }
-                    _ => overflow = overflow.saturating_add(1),
+                    _ => {
+                        overflow = overflow.saturating_add(1);
+                        overflow_total = overflow_total.saturating_add(1);
+                    }
                 }
             }
             BidiClass::LRI | BidiClass::RLI | BidiClass::FSI => {
@@ -427,7 +434,10 @@ pub fn resolve_levels(
                             isolate: true,
                         });
                     }
-                    _ => overflow_isolate = overflow_isolate.saturating_add(1),
+                    _ => {
+                        overflow_isolate = overflow_isolate.saturating_add(1);
+                        overflow_total = overflow_total.saturating_add(1);
+                    }
                 }
             }
             BidiClass::PDI => {
@@ -469,7 +479,7 @@ pub fn resolve_levels(
             }
         }
     }
-    report.overflow_embeddings = overflow + overflow_isolate;
+    report.overflow_embeddings = overflow_total;
 
     // Weak resolution W1-W7 (single pass approximations in rule
     // order, over the whole paragraph; level runs are not split
@@ -616,14 +626,16 @@ pub fn resolve_levels(
         if class.is_formatting() || *class == BidiClass::B {
             continue;
         }
+        // Implicit resolution must not exceed MAX_LEVEL
+        // (proof26: explicit 125 + implicit 1 = 126).
         if *level % 2 == 0 {
             match class {
-                BidiClass::R => *level = level.saturating_add(1),
-                BidiClass::EN | BidiClass::AN => *level = level.saturating_add(2),
+                BidiClass::R => *level = level.saturating_add(1).min(MAX_LEVEL),
+                BidiClass::EN | BidiClass::AN => *level = level.saturating_add(2).min(MAX_LEVEL),
                 _ => {}
             }
         } else if matches!(class, BidiClass::L | BidiClass::EN | BidiClass::AN) {
-            *level = level.saturating_add(1);
+            *level = level.saturating_add(1).min(MAX_LEVEL);
         }
     }
     // L1 subset: trailing whitespace / segment separators reset

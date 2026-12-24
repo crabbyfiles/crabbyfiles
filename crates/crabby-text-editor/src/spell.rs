@@ -279,6 +279,17 @@ fn checkable(token: &str) -> bool {
 /// misspellings are each reported (the view underlines
 /// occurrences), up to the caps.
 pub fn check_text(text: &str, dict: &Dictionary) -> SpellReport {
+    check_text_filtered(text, dict, &|_| false)
+}
+
+/// `check_text` with an ignore predicate applied during
+/// the scan: ignored findings must not fill the findings
+/// cap and starve later real misspellings (proof26).
+fn check_text_filtered(
+    text: &str,
+    dict: &Dictionary,
+    ignored: &dyn Fn(&str) -> bool,
+) -> SpellReport {
     let mut report = SpellReport::default();
     let scan = if text.len() > MAX_SCAN_BYTES {
         report.truncated = true;
@@ -367,7 +378,7 @@ pub fn check_text(text: &str, dict: &Dictionary) -> SpellReport {
                 continue;
             }
             report.words_checked += 1;
-            if !dict.contains(token) {
+            if !dict.contains(token) && !ignored(token) {
                 if report.misspellings.len() >= MAX_MISSPELLINGS {
                     report.truncated = true;
                     return report;
@@ -816,9 +827,7 @@ impl UserDictionary {
     /// were examined, just not flagged.
     pub fn check(&self, text: &str, base: &Dictionary) -> SpellReport {
         let dict = self.effective_dictionary(base);
-        let mut report = check_text(text, &dict);
-        report.misspellings.retain(|m| !self.is_ignored(&m.word));
-        report
+        check_text_filtered(text, &dict, &|w| self.is_ignored(w))
     }
 
     /// Parse the wordlist format (see module note). Junk

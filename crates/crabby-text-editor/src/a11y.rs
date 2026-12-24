@@ -327,6 +327,37 @@ pub fn verbalize(text: &str, options: &AnnounceOptions) -> String {
             push_word(&mut out, &spoken, &mut pending_space);
             continue;
         }
+        // Sign / leading-dot fraction at a word boundary:
+        // "-5" spoke as "five" and ".5" as "five" (proof26).
+        if (ch == '-' || ch == '.')
+            && chars.peek().is_some_and(|c| c.is_ascii_digit())
+            && (out.is_empty() || pending_space || out.ends_with([' ', ',']))
+        {
+            if ch == '-' {
+                push_word(&mut out, "minus", &mut pending_space);
+                pending_space = true;
+            } else {
+                let mut frac = String::new();
+                while let Some(&d) = chars.peek() {
+                    if d.is_ascii_digit() {
+                        frac.push(d);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                let spoken = format!(
+                    "zero point {}",
+                    speak_number_token(&format!("0.{frac}"))
+                        .split("point ")
+                        .nth(1)
+                        .unwrap_or("")
+                );
+                push_word(&mut out, spoken.trim(), &mut pending_space);
+                pending_space = true;
+            }
+            continue;
+        }
         if let Some(name) = emoji_name(ch) {
             push_word(&mut out, name, &mut pending_space);
             continue;
@@ -630,9 +661,16 @@ fn reading_order_flagged(text: &str, options: &AnnounceOptions) -> (Vec<ReadingB
 
         // List item (-, *, +, or 1. / 1)).
         let list_body = list_item_body(trimmed);
-        if let Some(body) = list_body {
+        if let Some((body, checked)) = list_body {
             flush_paragraph!();
-            let spoken = format!("list item: {}", verbalize(&speak_inline(body), options));
+            // Checkbox state is announced, not dropped
+            // (proof26: checked/unchecked spoke identically).
+            let label = match checked {
+                Some(true) => "checked list item",
+                Some(false) => "unchecked list item",
+                None => "list item",
+            };
+            let spoken = format!("{label}: {}", verbalize(&speak_inline(body), options));
             push(&mut blocks, BlockKind::ListItem, line_no, line_no, spoken);
             i += 1;
             continue;
@@ -679,20 +717,20 @@ fn reading_order_flagged(text: &str, options: &AnnounceOptions) -> (Vec<ReadingB
     (blocks, dropped.get())
 }
 
-fn list_item_body(trimmed: &str) -> Option<&str> {
+fn list_item_body(trimmed: &str) -> Option<(&str, Option<bool>)> {
     for marker in ["- ", "* ", "+ "] {
         if let Some(body) = trimmed.strip_prefix(marker) {
             // Task-list checkbox is state worth announcing.
             if let Some(rest) = body.strip_prefix("[ ] ") {
-                return Some(rest);
+                return Some((rest, Some(false)));
             }
             if let Some(rest) = body
                 .strip_prefix("[x] ")
                 .or_else(|| body.strip_prefix("[X] "))
             {
-                return Some(rest);
+                return Some((rest, Some(true)));
             }
-            return Some(body);
+            return Some((body, None));
         }
     }
     // Ordered: digits then '.' or ')' then space.
@@ -700,7 +738,7 @@ fn list_item_body(trimmed: &str) -> Option<&str> {
     if digits > 0 && digits <= 9 {
         let rest = &trimmed[digits..];
         if let Some(body) = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")) {
-            return Some(body);
+            return Some((body, None));
         }
     }
     None

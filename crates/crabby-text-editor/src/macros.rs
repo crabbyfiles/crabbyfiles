@@ -278,6 +278,12 @@ impl MacroRecorder {
     /// macro that silently replays half an edit is worse
     /// than none.
     pub fn record(&mut self, event: MacroEvent) -> Result<bool, String> {
+        if self.recording.is_none() {
+            return Ok(false);
+        }
+        // Validate before coalescing: zero-count events
+        // bypassed validation when coalesced (proof26).
+        validate_event(&event)?;
         let Some(macro_) = self.recording.as_mut() else {
             return Ok(false);
         };
@@ -544,6 +550,9 @@ impl MacroLibrary {
                     current = Some(Macro::new(arg));
                 }
                 "end" => {
+                    if !arg.trim().is_empty() {
+                        return Err(err("trailing junk after `end`"));
+                    }
                     let macro_ = current.take().ok_or_else(|| err("`end` without `macro`"))?;
                     library.insert(macro_).map_err(|e| err(&e))?;
                 }

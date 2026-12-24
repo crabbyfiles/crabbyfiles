@@ -2084,7 +2084,11 @@ fn yaml_scalar_text(value: &JsonValue) -> Option<String> {
     }
 }
 fn yaml_quote_if_needed(s: &str) -> String {
+    // "..." / "---" are document markers: unquoted at root
+    // they parse back as Null / a new document (proof26).
     let needs = s.is_empty()
+        || s == "..."
+        || s == "---"
         || s.trim() != s
         || matches!(
             yaml_plain_scalar(s),
@@ -2406,6 +2410,11 @@ impl<'a> XmlParser<'a> {
     fn parse_pi(&mut self) -> Res<XmlNode> {
         self.pos += 2;
         let target = self.parse_name()?;
+        // "xml" (any case) is reserved for the declaration,
+        // which parse_xml handles only at offset 0 (proof26).
+        if target.eq_ignore_ascii_case("xml") {
+            return Err(self.err("reserved processing-instruction target 'xml'"));
+        }
         self.skip_ws();
         let end = self
             .rest()
@@ -2434,7 +2443,7 @@ impl<'a> XmlParser<'a> {
         self.charge()?;
         Ok(XmlNode::CData(body))
     }
-    fn parse_doctype(&mut self) -> Res<()> {
+    fn parse_doctype(&mut self) -> Res<String> {
         // At "<!DOCTYPE". Skip it, but refuse entity
         // declarations anywhere inside (XXE / expansion).
         let start = self.pos;
@@ -2453,8 +2462,29 @@ impl<'a> XmlParser<'a> {
                             "DOCTYPE entity declarations are refused",
                         ));
                     }
+                    // <!DOCTYPE S Name ...> : extract the
+                    // name so parse_xml can check it against
+                    // the root and refuse repeats (proof26).
+                    let inner = decl.strip_prefix("<!DOCTYPE").unwrap_or("").trim_start();
+                    if inner.len() == decl.len() - "<!DOCTYPE".len() {
+                        return Err(Leap18Error::at(start, "DOCTYPE needs whitespace"));
+                    }
+                    let name: String = inner
+                        .chars()
+                        .take_while(|c| {
+                            c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')
+                        })
+                        .collect();
+                    if name.is_empty()
+                        || !name
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == ':')
+                    {
+                        return Err(Leap18Error::at(start, "DOCTYPE needs a name"));
+                    }
                     self.pos = i + 1;
-                    return Ok(());
+                    return Ok(name);
                 }
                 _ => {}
             }
@@ -2597,7 +2627,19 @@ pub fn parse_xml(text: &str) -> Res<XmlElement> {
         pos: 0,
         nodes: 0,
     };
+    // XML declaration: only at offset 0, strictly formed
+    // (proof26: version=banana / misplaced declarations
+    // were discarded unvalidated).
+    if p.rest().starts_with("<?xml")
+        && p.rest()[5..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_whitespace() || c == '?')
+    {
+        parse_xml_declaration(&mut p)?;
+    }
     let mut root: Option<XmlElement> = None;
+    let mut doctype_name: Option<String> = None;
     loop {
         // Character data outside the root must be whitespace.
         if !p.rest().starts_with('<') {
@@ -2619,7 +2661,10 @@ pub fn parse_xml(text: &str) -> Res<XmlElement> {
             if root.is_some() {
                 return Err(p.err("DOCTYPE after the root element"));
             }
-            p.parse_doctype()?;
+            if doctype_name.is_some() {
+                return Err(p.err("duplicate DOCTYPE"));
+            }
+            doctype_name = Some(p.parse_doctype()?);
         } else if p.rest().starts_with("<!") || p.rest().starts_with("</") {
             return Err(p.err("unexpected markup outside the root element"));
         } else {
@@ -2632,7 +2677,90 @@ pub fn parse_xml(text: &str) -> Res<XmlElement> {
             break;
         }
     }
-    root.ok_or_else(|| err("no root element"))
+    let root = root.ok_or_else(|| err("no root element"))?;
+    if let Some(name) = doctype_name {
+        if name != root.name {
+            return Err(err("DOCTYPE name does not match the root element"));
+        }
+    }
+    Ok(root)
+}
+
+/// Strict `<?xml version="1.0" [encoding=".."]
+/// [standalone="yes|no"]?>` at offset 0.
+fn parse_xml_declaration(p: &mut XmlParser) -> Res<()> {
+    let end = p
+        .rest()
+        .find("?>")
+        .ok_or_else(|| p.err("unterminated XML declaration"))?;
+    let decl = &p.rest()[5..end];
+    let mut rest = decl;
+    let mut seen: Vec<&str> = Vec::new();
+    loop {
+        let trimmed = rest.trim_start();
+        if trimmed.is_empty() {
+            break;
+        }
+        if trimmed.len() == rest.len() {
+            return Err(p.err("XML declaration needs whitespace"));
+        }
+        rest = trimmed;
+        let name_len = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .map(|c| c.len_utf8())
+            .sum::<usize>();
+        let name = &rest[..name_len];
+        if !matches!(name, "version" | "encoding" | "standalone") || seen.contains(&name) {
+            return Err(p.err("bad XML declaration attribute"));
+        }
+        // Order: version, then encoding, then standalone.
+        let order = |n: &str| match n {
+            "version" => 0,
+            "encoding" => 1,
+            _ => 2,
+        };
+        if seen.last().is_some_and(|last| order(last) >= order(name)) {
+            return Err(p.err("XML declaration attributes out of order"));
+        }
+        seen.push(name);
+        rest = rest[name_len..].trim_start();
+        let Some(after_eq) = rest.strip_prefix('=') else {
+            return Err(p.err("XML declaration attribute needs '='"));
+        };
+        rest = after_eq.trim_start();
+        let quote = rest.chars().next().unwrap_or('\0');
+        if quote != '"' && quote != '\'' {
+            return Err(p.err("XML declaration value must be quoted"));
+        }
+        let Some(close) = rest[1..].find(quote) else {
+            return Err(p.err("unterminated XML declaration value"));
+        };
+        let value = &rest[1..1 + close];
+        let value_ok = match name {
+            "version" => matches!(value, "1.0" | "1.1"),
+            "encoding" => {
+                !value.is_empty()
+                    && value
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic())
+                    && value
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            }
+            _ => matches!(value, "yes" | "no"),
+        };
+        if !value_ok {
+            return Err(p.err("bad XML declaration value"));
+        }
+        rest = &rest[1 + close + 1..];
+    }
+    if seen.first() != Some(&"version") {
+        return Err(p.err("XML declaration needs version"));
+    }
+    p.pos += end + 2;
+    Ok(())
 }
 
 /// Serialize an XML tree. With `pretty`, element-only content
@@ -4361,8 +4489,20 @@ pub fn expand_rrule(start: CivilDateTime, rule: &RRule, limit: usize) -> Res<Vec
                     break;
                 }
                 let year = year as i32;
+                // YEARLY with BYMONTHDAY/BYDAY but no
+                // BYMONTH expands in every month (RFC 5545),
+                // not only DTSTART's (proof26). Ordinal BYDAY
+                // without BYMONTH is per-year in RFC; this
+                // engine's ordinal is per-month, so that
+                // combination keeps DTSTART's month rather
+                // than fabricating twelve.
                 let months: Vec<u32> = if rule.bymonth.is_empty() {
-                    vec![start.date.month]
+                    let ordinal_byday = rule.byday.iter().any(|(o, _)| o.is_some());
+                    if (!rule.bymonthday.is_empty() || !rule.byday.is_empty()) && !ordinal_byday {
+                        (1..=12).collect()
+                    } else {
+                        vec![start.date.month]
+                    }
                 } else {
                     let mut m = rule.bymonth.clone();
                     m.sort_unstable();

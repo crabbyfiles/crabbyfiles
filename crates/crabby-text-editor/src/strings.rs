@@ -53,7 +53,18 @@ pub fn parse_supported_locale(tag: &str) -> Option<&'static str> {
         return None;
     }
     for suffix in [encoding, modifier].into_iter().flatten() {
+        // Punctuation-only suffixes ("fr.-", "fr@_") are
+        // malformed, not encodings/modifiers (proof26):
+        // require alphanumeric at both ends.
         if suffix.is_empty()
+            || !suffix
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+            || !suffix
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
             || !suffix
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')

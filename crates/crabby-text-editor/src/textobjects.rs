@@ -452,6 +452,27 @@ fn bracket_object(
     // Scan left for the innermost unmatched opener before (or
     // at) the caret, then right for its closer. A caret on
     // the opener itself counts as inside.
+    // Caret directly on an opener: that pair is the object,
+    // even when enclosed by an outer pair (proof26).
+    if text[caret.min(text.len())..].starts_with(open) {
+        let open_at = caret.min(text.len());
+        let mut depth = 0usize;
+        for (i, c) in text[open_at..].char_indices() {
+            if c == open {
+                depth += 1;
+            } else if c == close {
+                depth -= 1;
+                if depth == 0 {
+                    let close_at = open_at + i;
+                    return Some(match scope {
+                        Scope::Inner => (open_at + open.len_utf8(), close_at),
+                        Scope::Around => (open_at, close_at + close.len_utf8()),
+                    });
+                }
+            }
+        }
+        return None;
+    }
     let mut depth = 0usize;
     let mut open_at: Option<usize> = None;
     for (i, c) in text[..caret.min(text.len())].char_indices().rev() {

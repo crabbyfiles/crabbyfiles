@@ -421,6 +421,16 @@ impl PieceTable {
             }
         }
         self.pieces = out;
+        // Reclaim buffers no piece references (proof26:
+        // delete-all + compact retained the whole original).
+        if !self.pieces.iter().any(|p| p.source == Source::Original) {
+            self.original.clear();
+            self.original.shrink_to_fit();
+        }
+        if !self.pieces.iter().any(|p| p.source == Source::Add) {
+            self.add.clear();
+            self.add.shrink_to_fit();
+        }
     }
 
     /// Fragmentation guard run before mutations: merge what can

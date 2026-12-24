@@ -241,8 +241,16 @@ impl ColumnSelection {
                 break;
             }
             if i >= rect.top {
-                let start = offset + byte_at_visual_col(line, rect.left, self.tab_width, false);
-                let end = offset + byte_at_visual_col(line, rect.right, self.tab_width, true);
+                // A CR before the LF is line ending, not
+                // content: ranges must not include or cross
+                // it (proof26: insert landed between CR/LF).
+                let content = if offset + line.len() < text.len() {
+                    line.strip_suffix('\r').unwrap_or(line)
+                } else {
+                    line
+                };
+                let start = offset + byte_at_visual_col(content, rect.left, self.tab_width, false);
+                let end = offset + byte_at_visual_col(content, rect.right, self.tab_width, true);
                 out.push((i, start, end.max(start)));
             }
             offset += line.len() + 1;
@@ -352,14 +360,24 @@ impl ColumnSelection {
                 out.push('\n');
             }
             if i >= rect.top && i <= rect.bottom && i - rect.top < MAX_BLOCK_LINES {
-                let at = byte_at_visual_col(line, rect.left, self.tab_width, false);
-                let have = visual_col(line, at, self.tab_width);
-                out.push_str(&line[..at]);
+                // Keep CRLF intact: insert before the CR.
+                let (content, cr) = if i + 1 < line_total {
+                    match line.strip_suffix('\r') {
+                        Some(c) => (c, "\r"),
+                        None => (line, ""),
+                    }
+                } else {
+                    (line, "")
+                };
+                let at = byte_at_visual_col(content, rect.left, self.tab_width, false);
+                let have = visual_col(content, at, self.tab_width);
+                out.push_str(&content[..at]);
                 if have < rect.left {
                     out.extend(std::iter::repeat_n(' ', rect.left - have));
                 }
                 out.push_str(insert);
-                out.push_str(&line[at..]);
+                out.push_str(&content[at..]);
+                out.push_str(cr);
             } else {
                 out.push_str(line);
             }
@@ -372,7 +390,12 @@ impl ColumnSelection {
     /// delete, extra rows are dropped, so the document's line
     /// count never changes. This is paste-over-block.
     pub fn replace(&self, text: &str, replacement: &str) -> Result<String, String> {
-        self.check_height(text)?;
+        let rect = self.check_height(text)?;
+        // Absurd columns were silently relocated to EOL
+        // (proof26); insert_each_line already refuses them.
+        if rect.left > MAX_BLOCK_BYTES || rect.right > MAX_BLOCK_BYTES {
+            return Err("column block column too large".into());
+        }
         if replacement.len() > MAX_BLOCK_BYTES {
             return Err(format!(
                 "column replacement too large (max {MAX_BLOCK_BYTES} bytes)"

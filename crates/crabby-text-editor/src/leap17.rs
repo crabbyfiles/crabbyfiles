@@ -2347,6 +2347,13 @@ impl GlobMatcher {
                     if end >= self.path.len() {
                         return Ok(false);
                     }
+                    // Dot rule (proof26): ** must not consume
+                    // a leading-dot segment.
+                    let at_seg_start =
+                        (end == pi && seg_start) || (end > pi && self.path[end - 1] == '/');
+                    if self.options.dot && at_seg_start && self.path[end] == '.' {
+                        return Ok(false);
+                    }
                     end += 1;
                     self.charge()?;
                 }
@@ -2358,6 +2365,12 @@ impl GlobMatcher {
                 }
                 let mut end = pi;
                 while end < self.path.len() {
+                    // Dot rule (proof26) for **/ segments.
+                    let at_seg_start =
+                        (end == pi && seg_start) || (end > pi && self.path[end - 1] == '/');
+                    if self.options.dot && at_seg_start && self.path[end] == '.' {
+                        break;
+                    }
                     let is_slash = self.path[end] == '/';
                     end += 1;
                     self.charge()?;
@@ -2382,6 +2395,10 @@ impl GlobMatcher {
                     if end >= self.path.len() {
                         return Ok(false);
                     }
+                    let at_seg_start = end == pi + 1 || self.path[end - 1] == '/';
+                    if self.options.dot && at_seg_start && self.path[end] == '.' {
+                        return Ok(false);
+                    }
                     end += 1;
                     self.charge()?;
                 }
@@ -2399,6 +2416,10 @@ impl GlobMatcher {
                 }
                 let mut end = pi + 1;
                 while end < self.path.len() {
+                    let at_seg_start = end == pi + 1 || self.path[end - 1] == '/';
+                    if self.options.dot && at_seg_start && self.path[end] == '.' {
+                        break;
+                    }
                     let is_slash = self.path[end] == '/';
                     end += 1;
                     self.charge()?;
@@ -3076,13 +3097,20 @@ fn valid_ipv6(inner: &str) -> bool {
     if halves.len() > 2 {
         return false;
     }
-    let count_groups = |part: &str| -> Option<usize> {
+    let count_groups = |part: &str, is_final_part: bool| -> Option<usize> {
         if part.is_empty() {
             return Some(0);
         }
+        let pieces: Vec<&str> = part.split(':').collect();
         let mut groups = 0;
-        for piece in part.split(':') {
+        for (idx, piece) in pieces.iter().enumerate() {
             if piece.contains('.') {
+                // Embedded IPv4 only as the final 32 bits
+                // (proof26: comment said last-only, code
+                // counted it anywhere).
+                if !is_final_part || idx + 1 != pieces.len() {
+                    return None;
+                }
                 // Embedded IPv4 counts as two groups, last only.
                 let octets: Vec<&str> = piece.split('.').collect();
                 if octets.len() != 4
@@ -3110,12 +3138,15 @@ fn valid_ipv6(inner: &str) -> bool {
         Some(groups)
     };
     if halves.len() == 2 {
-        match (count_groups(halves[0]), count_groups(halves[1])) {
+        match (
+            count_groups(halves[0], false),
+            count_groups(halves[1], true),
+        ) {
             (Some(a), Some(b)) => a + b < 8,
             _ => false,
         }
     } else {
-        count_groups(inner) == Some(8)
+        count_groups(inner, true) == Some(8)
     }
 }
 
@@ -4089,6 +4120,37 @@ pub fn parse_dotenv(text: &str) -> EnvDocument {
                     &mut doc.truncated,
                     format!("line {line_no}: unterminated quoted value"),
                 );
+            }
+        }
+        // Quoted value: only whitespace / a comment may
+        // follow the closing quote. Trailing junk kept the
+        // quotes or was absorbed silently (proof26).
+        if raw_value.len() >= 2 && (raw_value.starts_with('\'') || raw_value.starts_with('"')) {
+            let quote = raw_value.as_bytes()[0];
+            let bytes = raw_value.as_bytes();
+            let mut close: Option<usize> = None;
+            let mut k = 1usize;
+            while k < bytes.len() {
+                if quote == b'"' && bytes[k] == b'\\' {
+                    k += 2;
+                    continue;
+                }
+                if bytes[k] == quote {
+                    close = Some(k);
+                    break;
+                }
+                k += 1;
+            }
+            if let Some(close) = close {
+                let rest = raw_value[close + 1..].trim();
+                if !rest.is_empty() && !rest.starts_with('#') {
+                    push_capped_diag(
+                        &mut doc.diagnostics,
+                        &mut doc.truncated,
+                        format!("line {line_no}: trailing junk after quoted value"),
+                    );
+                }
+                raw_value.truncate(close + 1);
             }
         }
         let value =

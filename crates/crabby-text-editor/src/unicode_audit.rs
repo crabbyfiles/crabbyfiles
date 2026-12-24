@@ -457,8 +457,7 @@ pub fn audit_unicode(text: &str) -> UnicodeAudit {
         let word = &text[start.0..end];
         let mut scripts: Vec<Script> = Vec::new();
         let mut has_ascii_letter = false;
-        let mut first_confusable: Option<(usize, char)> = None;
-        for (rel, c) in word.char_indices() {
+        for c in word.chars() {
             if c.is_ascii_alphabetic() {
                 has_ascii_letter = true;
             }
@@ -467,25 +466,31 @@ pub fn audit_unicode(text: &str) -> UnicodeAudit {
                     scripts.push(script);
                 }
             }
-            if first_confusable.is_none() && !c.is_ascii() && confusable_skeleton_char(c).is_some()
-            {
-                first_confusable = Some((start.0 + rel, c));
-            }
         }
-        if let Some((offset, ch)) = first_confusable {
-            if has_ascii_letter {
-                push(
-                    audit,
-                    Finding {
-                        offset,
-                        line: start.1,
-                        col: start.2 + word[..offset - start.0].chars().count(),
-                        ch,
-                        kind: FindingKind::ConfusableInWord,
-                        severity: Severity::High,
-                        message: "lookalike character inside an ASCII word (homoglyph)",
-                    },
-                );
+        if has_ascii_letter {
+            // Every confusable counts (proof26: two Cyrillic
+            // lookalikes in one word counted once, despite
+            // exact-counts doctrine). Findings storage is
+            // capped by push; counts are not.
+            let mut any = false;
+            for (rel, c) in word.char_indices() {
+                if !c.is_ascii() && confusable_skeleton_char(c).is_some() {
+                    any = true;
+                    push(
+                        audit,
+                        Finding {
+                            offset: start.0 + rel,
+                            line: start.1,
+                            col: start.2 + word[..rel].chars().count(),
+                            ch: c,
+                            kind: FindingKind::ConfusableInWord,
+                            severity: Severity::High,
+                            message: "lookalike character inside an ASCII word (homoglyph)",
+                        },
+                    );
+                }
+            }
+            if any {
                 return;
             }
         }

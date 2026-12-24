@@ -820,8 +820,20 @@ impl SearchIndex {
             if !ok {
                 continue;
             }
-            // Score each distinct positive term once.
+            // Score each distinct positive term once, merging
+            // fields: title:rust body:rust must score both
+            // fields, not whichever came first (proof26).
             let mut terms: BTreeMap<&str, QueryField> = BTreeMap::new();
+            fn add_term<'a>(
+                terms: &mut BTreeMap<&'a str, QueryField>,
+                term: &'a str,
+                field: QueryField,
+            ) {
+                let entry = terms.entry(term).or_insert(field);
+                if *entry != field {
+                    *entry = QueryField::Any;
+                }
+            }
             for clause in &query.clauses {
                 match clause {
                     QueryClause::Term {
@@ -830,7 +842,7 @@ impl SearchIndex {
                         excluded,
                         ..
                     } if !excluded => {
-                        terms.entry(term.as_str()).or_insert(*field);
+                        add_term(&mut terms, term.as_str(), *field);
                     }
                     QueryClause::Phrase {
                         terms: phrase,
@@ -838,7 +850,7 @@ impl SearchIndex {
                         excluded,
                     } if !excluded => {
                         for term in phrase {
-                            terms.entry(term.as_str()).or_insert(*field);
+                            add_term(&mut terms, term.as_str(), *field);
                         }
                     }
                     _ => {}

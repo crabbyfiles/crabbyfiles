@@ -92,10 +92,7 @@ mod tests {
         let r = scan_annotations("// TODO: overdue:2026-01-01", &AnnotationOptions::default());
         assert_eq!(r.annotations.len(), 1);
         assert_eq!(r.annotations[0].due, None);
-        let r2 = scan_annotations(
-            "// TODO: due:2026-01-01junk",
-            &AnnotationOptions::default(),
-        );
+        let r2 = scan_annotations("// TODO: due:2026-01-01junk", &AnnotationOptions::default());
         assert_eq!(r2.annotations[0].due, None);
         assert!(!r2.diagnostics.is_empty(), "junk due needs diagnostic");
         // Guard: a clean due date still parses.
@@ -123,7 +120,11 @@ mod tests {
         let blocks = reading_order("- [ ] ship\n- [x] ship", &AnnounceOptions::default());
         assert_eq!(blocks.len(), 2);
         assert_ne!(blocks[0].spoken, blocks[1].spoken);
-        assert!(blocks[0].spoken.contains("unchecked"), "{}", blocks[0].spoken);
+        assert!(
+            blocks[0].spoken.contains("unchecked"),
+            "{}",
+            blocks[0].spoken
+        );
         assert!(blocks[1].spoken.contains("checked"), "{}", blocks[1].spoken);
         assert!(!blocks[1].spoken.contains("unchecked"));
     }
@@ -204,7 +205,7 @@ mod tests {
         );
         assert_eq!(
             text_object("((x))", 1, TextObjectKind::Paren, Scope::Around),
-            Some((1, 5))
+            Some((1, 4))
         );
     }
 
@@ -337,8 +338,10 @@ mod tests {
         };
         let rule = parse_rrule("FREQ=YEARLY;BYMONTHDAY=1").unwrap();
         let out = expand_rrule(start, &rule, 4).unwrap();
-        let dates: Vec<(i32, u32, u32)> =
-            out.iter().map(|d| (d.date.year, d.date.month, d.date.day)).collect();
+        let dates: Vec<(i32, u32, u32)> = out
+            .iter()
+            .map(|d| (d.date.year, d.date.month, d.date.day))
+            .collect();
         assert_eq!(
             dates,
             vec![(2026, 1, 15), (2026, 2, 1), (2026, 3, 1), (2026, 4, 1)]

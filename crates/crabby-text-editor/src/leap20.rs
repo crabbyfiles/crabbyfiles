@@ -954,12 +954,15 @@ impl MsgValue {
             )),
             8 => {
                 let v = u64::from_be_bytes(data[..8].try_into().ok()?);
-                Some(((v & ((1u64 << 34) - 1)) as i64, (v >> 34) as u32))
+                let nanos = (v >> 34) as u32;
+                // Nanos >= 1e9 are not a timestamp, however
+                // they arrived (proof26).
+                (nanos < 1_000_000_000).then_some(((v & ((1u64 << 34) - 1)) as i64, nanos))
             }
             12 => {
                 let nanos = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
                 let secs = i64::from_be_bytes(data[4..12].try_into().ok()?);
-                Some((secs, nanos))
+                (nanos < 1_000_000_000).then_some((secs, nanos))
             }
             _ => None,
         }
@@ -1079,8 +1082,8 @@ fn msgpack_read(cur: &mut Cursor, depth: usize, strict_keys: bool) -> Res<MsgVal
         Kind::Ext => {
             let ty = cur.byte()? as i8;
             let data = cur.take(n)?.to_vec();
-            if ty == -1 && !matches!(n, 4 | 8 | 12) {
-                return Err(Leap20Error::at(at, "msgpack: bad timestamp length"));
+            if ty == -1 && MsgValue::Ext(-1, data.clone()).as_timestamp().is_none() {
+                return Err(Leap20Error::at(at, "msgpack: bad timestamp"));
             }
             Ok(MsgValue::Ext(ty, data))
         }
@@ -1231,6 +1234,11 @@ fn msgpack_write(v: &MsgValue, out: &mut Vec<u8>, depth: usize, nodes: &mut usiz
             }
         }
         MsgValue::Ext(ty, data) => {
+            // Encode must not emit ext -1 shapes its own
+            // decoder refuses (proof26).
+            if *ty == -1 && MsgValue::Ext(-1, data.clone()).as_timestamp().is_none() {
+                return Err(err("msgpack: bad timestamp"));
+            }
             match data.len() {
                 1 => out.push(0xD4),
                 2 => out.push(0xD5),

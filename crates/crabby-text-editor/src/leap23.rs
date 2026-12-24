@@ -910,7 +910,14 @@ impl BpeModel {
             return err("bpe merge count exceeds vocabulary cap");
         }
         let mut token_bytes: Vec<Vec<u8>> = (0..256u32).map(|i| vec![i as u8]).collect();
+        // Duplicate merge pairs create a token the encoder
+        // can never emit (rank map keeps the later) while
+        // decode accepts both (proof26).
+        let mut seen_pairs = std::collections::HashSet::new();
         for (i, &(a, b)) in merges.iter().enumerate() {
+            if !seen_pairs.insert((a, b)) {
+                return err(format!("bpe duplicate merge pair ({a}, {b})"));
+            }
             if a >= 256 + i as u32 || b >= 256 + i as u32 {
                 return err(format!("bpe merge {i} references a not-yet-defined token"));
             }
