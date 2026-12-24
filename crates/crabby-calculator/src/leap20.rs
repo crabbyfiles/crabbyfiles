@@ -154,19 +154,28 @@ fn symmetric_jacobi_eigen(a_in: &[Vec<f64>]) -> Option<(Vec<f64>, Vec<Vec<f64>>)
     for i in 0..n {
         v[i][i] = 1.0;
     }
+    let mut prev_off = f64::INFINITY;
     for _sweep in 0..100 {
         let off: f64 = (0..n)
             .flat_map(|i| ((i + 1)..n).map(move |j| (i, j)))
             .map(|(i, j)| a[i][j] * a[i][j])
             .sum::<f64>()
             .sqrt();
-        if off <= 1e-14 * (1.0 + scale) {
+        // Stop near the rounding floor, not at 1e-14: the
+        // old tolerance left Gauss-Legendre(100) weights
+        // summing to 2 + 4.1e-14 (proof26). Jacobi
+        // converges quadratically, so the extra sweeps are
+        // few; if the off-norm stalls at the floor (no
+        // longer dropping by 10% per sweep) accept it
+        // rather than refusing after 100 sweeps.
+        if off <= 2e-15 * (1.0 + scale) || (off <= 1e-14 * (1.0 + scale) && off >= 0.9 * prev_off) {
             let vals: Vec<f64> = (0..n).map(|i| a[i][i]).collect();
             if !fin_slice(&vals) {
                 return None;
             }
             return Some((vals, v));
         }
+        prev_off = off;
         for p in 0..n {
             for q in (p + 1)..n {
                 let apq = a[p][q];
@@ -518,10 +527,86 @@ fn golub_welsch(a: &[f64], b: &[f64], mu0: f64) -> Option<(Vec<f64>, Vec<f64>)> 
         return None;
     }
     pairs.sort_by(|p, q| p.0.partial_cmp(&q.0).unwrap_or(std::cmp::Ordering::Equal));
+    // Newton polish of each node on the orthonormal
+    // recurrence p_n(x) = 0, with weights from the
+    // Christoffel sum w = 1 / sum_{k<n} p_k(x)^2. The
+    // Jacobi eigensolver's accumulated rotations left
+    // Gauss-Legendre(100) weights summing to 2 + 4.1e-14
+    // and its second moment 4.7e-14 off (proof26); the
+    // recurrence evaluation is O(n) per node and the
+    // Christoffel sum is a sum of squares, so both node
+    // and weight land at f64 precision. A node whose
+    // polish does not stay finite and tiny (extreme
+    // recurrence parameters) keeps its eigensolver pair.
+    let polished: Vec<(f64, f64)> = pairs
+        .iter()
+        .map(|&(x0, w0)| polish_gauss_node(a, b, mu0, x0).unwrap_or((x0, w0)))
+        .collect();
     Some((
-        pairs.iter().map(|p| p.0).collect(),
-        pairs.iter().map(|p| p.1).collect(),
+        polished.iter().map(|p| p.0).collect(),
+        polished.iter().map(|p| p.1).collect(),
     ))
+}
+
+/// One Newton-polished Golub-Welsch node/weight pair, or
+/// `None` to keep the eigensolver pair.
+fn polish_gauss_node(a: &[f64], b: &[f64], mu0: f64, x0: f64) -> Option<(f64, f64)> {
+    let n = a.len();
+    // Orthonormal recurrence and its derivative at x:
+    // b[k-1] p_k = (x - a[k-1]) p_{k-1} - b[k-2] p_{k-2].
+    let eval = |x: f64| -> Option<(f64, f64, f64)> {
+        let mut p_prev = 0.0f64; // p_{-1}
+        let mut dp_prev = 0.0f64;
+        let mut p_cur = 1.0 / mu0.sqrt(); // p_0
+        let mut dp_cur = 0.0f64;
+        let mut christoffel = p_cur * p_cur;
+        for k in 1..n {
+            let off = b[k - 1];
+            if off == 0.0 {
+                return None;
+            }
+            let back = if k >= 2 { b[k - 2] } else { 0.0 };
+            let p_next = ((x - a[k - 1]) * p_cur - back * p_prev) / off;
+            let dp_next = (p_cur + (x - a[k - 1]) * dp_cur - back * dp_prev) / off;
+            p_prev = p_cur;
+            dp_prev = dp_cur;
+            p_cur = p_next;
+            dp_cur = dp_next;
+            if !p_cur.is_finite() || !dp_cur.is_finite() {
+                return None;
+            }
+            christoffel += p_cur * p_cur;
+        }
+        // Node condition in numerator form (the p_n
+        // recurrence would need the next off-diagonal,
+        // which the Jacobi matrix does not carry):
+        // f(x) = (x - a[n-1]) p_{n-1} - b[n-2] p_{n-2}.
+        let back = if n >= 2 { b[n - 2] } else { 0.0 };
+        let f = (x - a[n - 1]) * p_cur - back * p_prev;
+        let df = p_cur + (x - a[n - 1]) * dp_cur - back * dp_prev;
+        Some((f, df, christoffel))
+    };
+    let mut x = x0;
+    for _ in 0..3 {
+        let (pn, dpn, _) = eval(x)?;
+        if dpn == 0.0 {
+            return None;
+        }
+        let step = pn / dpn;
+        if !step.is_finite() || step.abs() > 1e-6 * (1.0 + x.abs()) {
+            return None;
+        }
+        x -= step;
+        if step == 0.0 {
+            break;
+        }
+    }
+    let (_, _, christoffel) = eval(x)?;
+    if !(christoffel > 0.0) || !christoffel.is_finite() {
+        return None;
+    }
+    let w = 1.0 / christoffel;
+    (x.is_finite() && w.is_finite() && w > 0.0).then_some((x, w))
 }
 
 /// Gauss–Legendre rule of order `n` on `[-1, 1]`: exact for
