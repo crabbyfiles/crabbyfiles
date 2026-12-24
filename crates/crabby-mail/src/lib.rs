@@ -4601,7 +4601,11 @@ fn strip_mime_comments(raw: &str) -> String {
                         out.push(' ');
                     }
                 }
-                _ => {}
+                // Quoted-pair: the escaped char is data, not
+                // syntax, so `\\` does not leave the closing
+                // paren escaped (same rule as the address
+                // scanners; issue #912).
+                _ => escaped = false,
             }
             if ch != '\\' {
                 escaped = false;
@@ -4948,8 +4952,10 @@ pub struct ParsedMessage {
 /// part of its name.
 fn normalize_transfer_encoding(encoding: Option<&str>) -> String {
     let raw = strip_mime_comments(encoding.unwrap_or("7bit"));
+    // A stripped leading comment leaves CFWS spaces behind;
+    // the encoding is the first non-empty token.
     raw.split([';', ' ', '\t'])
-        .next()
+        .find(|token| !token.is_empty())
         .unwrap_or("")
         .trim_matches('"')
         .to_ascii_lowercase()
@@ -11233,5 +11239,39 @@ mod address_list_corpus_912_tests {
             ["maya@example.com", "sam@example.com"]
         );
         assert_eq!(emails(r"(a\\(b) evil@example.com"), Vec::<String>::new());
+    }
+
+    /// Issue #912 follow-up: `strip_mime_comments` (Content-Type /
+    /// Content-Disposition params and transfer-encoding) must
+    /// apply the same RFC 5322 quoted-pair rule as the address
+    /// scanners fixed for #912. An escaped backslash inside a
+    /// comment is data, so `(a\\)` closes and the params after
+    /// it survive, while `(a\\(b)` nests and the params after
+    /// it stay inside an unterminated comment and are dropped.
+    /// An escaped paren `(a\))` still does not close early.
+    #[test]
+    fn issue912_mime_comment_escaped_backslash() {
+        assert_eq!(
+            strip_mime_comments(r"text/plain (a\\) ; charset=utf-8"),
+            "text/plain   ; charset=utf-8"
+        );
+        let (main, params) = parse_content_type(r"text/plain (a\\) ; charset=utf-8");
+        assert_eq!(main, "text/plain");
+        assert_eq!(params, [("charset".to_string(), "utf-8".to_string())]);
+        assert_eq!(normalize_transfer_encoding(Some(r"(a\\) base64")), "base64");
+
+        assert_eq!(
+            strip_mime_comments(r"text/plain (a\\(b); charset=evil"),
+            "text/plain "
+        );
+        let (main, params) = parse_content_type(r"text/plain (a\\(b); charset=evil");
+        assert_eq!(main, "text/plain");
+        assert!(params.is_empty(), "params inside comment: {params:?}");
+        assert_eq!(normalize_transfer_encoding(Some(r"(a\\(b) base64")), "");
+
+        // Escaped paren remains data; the real close follows.
+        let (main, params) = parse_content_type(r"text/plain (a\)) ; charset=utf-8");
+        assert_eq!(main, "text/plain");
+        assert_eq!(params, [("charset".to_string(), "utf-8".to_string())]);
     }
 }
