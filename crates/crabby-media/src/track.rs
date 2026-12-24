@@ -40748,4 +40748,212 @@ mod proof223b_tests {
             "PNG eXIf Thresholding bilevel cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof297_heif_icc_cicp_element_form() {
+        // The cicp element type (proof296) states
+        // four one-byte coding-independent code
+        // points after its reserved bytes: colour
+        // primaries, transfer characteristics, matrix
+        // coefficients, and the video full-range flag,
+        // which states 0 (narrow) or 1 (full) and
+        // nothing else. The element is twelve bytes
+        // whole, whichever tag carries it, and the
+        // cicp tag states that element, as the meta
+        // tag states dict. The assigned primaries/
+        // transfer/matrix values stay unpinned.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let with = |sig: &'static [u8; 4], element: Vec<u8>| {
+            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
+            tags.push((sig, element));
+            p234_icc(&tags)
+        };
+        let cicp = |values: &[u8]| {
+            let mut e = b"cicp".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(values);
+            e
+        };
+        for (sig, element, label) in [
+            (
+                b"cicp" as &'static [u8; 4],
+                cicp(&[9, 13, 0, 1]),
+                "pin: cicp tag, full range",
+            ),
+            (b"cicp", cicp(&[1, 13, 0, 0]), "pin: cicp tag, narrow range"),
+            (
+                b"priv",
+                cicp(&[9, 16, 9, 0]),
+                "pin: private cicp element",
+            ),
+        ] {
+            add(&with(sig, element), true, label);
+        }
+        let text = {
+            let mut e = b"text".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(b"cicp\0");
+            e
+        };
+        for (sig, element, label) in [
+            (b"cicp" as &'static [u8; 4], text, "cicp tag, text element"),
+            (b"cicp", cicp(&[9, 13, 0, 2]), "cicp full-range flag 2"),
+            (
+                b"cicp",
+                cicp(&[9, 13, 0, 255]),
+                "cicp full-range flag maximal",
+            ),
+            (b"cicp", cicp(&[9, 13, 0, 1, 0, 0, 0, 0]), "cicp element long"),
+            (b"cicp", cicp(&[]), "cicp element empty"),
+            (b"cicp", cicp(&[9, 13]), "cicp element short"),
+            (b"priv", cicp(&[9, 13, 0, 2]), "private cicp flag 2"),
+            (
+                b"priv",
+                cicp(&[9, 13, 0, 1, 0, 0, 0, 0]),
+                "private cicp element long",
+            ),
+        ] {
+            add(&with(sig, element), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "HEIF ICC cicp element form cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof297_png_exif_ink_tags_separated_photometric() {
+        // InkSet, NumberOfInks, InkNames, and
+        // DotRange state the inks of a separated
+        // image, PhotometricInterpretation 5. This
+        // profile states no photometric 5 (its stated
+        // values are 0/1/2/3/6), so an ink tag beside
+        // any stated photometric contradicts it, as
+        // the transparency mask did (proof294). The
+        // ink tags alone, agreeing among themselves
+        // (proof292), and TargetPrinter beside a
+        // photometric state as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let sh = |value: u16| {
+            let mut field = [0u8; 4];
+            field[..2].copy_from_slice(&value.to_le_bytes());
+            field
+        };
+        // Entries in tag order: Photometric-
+        // Interpretation, then the ink/printer tag.
+        // InkNames and TargetPrinter values lie after
+        // the IFD (8 + 2 + 24 + 4 = 38).
+        let case = |photometric: Option<u16>, tag: u16| {
+            let mut entries = Vec::new();
+            if let Some(value) = photometric {
+                entries.push(entry(0x0106, 3, 1, sh(value)));
+            }
+            let mut tail: Vec<u8> = Vec::new();
+            match tag {
+                0x014C => entries.push(entry(tag, 3, 1, sh(1))),
+                0x014D => entries.push(entry(tag, 3, 1, sh(4))),
+                0x014E => {
+                    tail = b"cyan\0magenta\0yellow\0black\0".to_vec();
+                    let at: u32 = if photometric.is_some() { 38 } else { 26 };
+                    entries.push(entry(tag, 2, tail.len() as u32, at.to_le_bytes()));
+                }
+                0x0150 => entries.push(entry(tag, 3, 2, [0, 0, 255, 0])),
+                _ => {
+                    tail = b"printer\0".to_vec();
+                    let at: u32 = if photometric.is_some() { 38 } else { 26 };
+                    entries.push(entry(tag, 2, tail.len() as u32, at.to_le_bytes()));
+                }
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for e in &entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&tail);
+            rgb(d)
+        };
+        for (photometric, tag, label) in [
+            (None, 0x014C, "pin: InkSet alone"),
+            (None, 0x014D, "pin: NumberOfInks alone"),
+            (None, 0x014E, "pin: InkNames alone"),
+            (None, 0x0150, "pin: DotRange alone"),
+            (Some(2), 0x0151, "pin: TargetPrinter beside RGB"),
+            (Some(0), 0x0151, "pin: TargetPrinter beside gray"),
+        ] {
+            add(&case(photometric, tag), true, label);
+        }
+        for (photometric, tag, label) in [
+            (Some(2), 0x014C, "InkSet beside RGB"),
+            (Some(0), 0x014C, "InkSet beside gray"),
+            (Some(6), 0x014D, "NumberOfInks beside YCbCr"),
+            (Some(3), 0x014D, "NumberOfInks beside palette"),
+            (Some(2), 0x014E, "InkNames beside RGB"),
+            (Some(1), 0x0150, "DotRange beside gray"),
+            (Some(2), 0x0150, "DotRange beside RGB"),
+        ] {
+            add(&case(photometric, tag), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf ink tag photometric cases wrong: {bad:?}"
+        );
+    }
 }
