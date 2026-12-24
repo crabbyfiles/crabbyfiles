@@ -605,17 +605,11 @@ pub fn delta_e_cam16(a: Xyz, b: Xyz, viewing: &Cam16Viewing) -> Option<f64> {
 /// `leap18`, then viewed under `viewing` — pass a D65-white
 /// viewing unless deliberately modelling a mismatch.
 pub fn cam16_from_argb(argb: u32, viewing: &Cam16Viewing) -> Option<Cam16> {
-    // Premultiply by alpha, as cam16_canvas_report
-    // does: alpha-1 stored RGB is (nearly) invisible
-    // and must not report opaque appearance correlates
-    // (proof round 15).
-    let a = (argb >> 24) as f64 / 255.0;
-    let argb = if a >= 1.0 {
-        argb
-    } else {
-        let ch = |shift: u32| (((argb >> shift) & 0xff) as f64 * a).round() as u32;
-        (argb & 0xff00_0000) | (ch(16) << 16) | (ch(8) << 8) | ch(0)
-    };
+    // argb_to_xyz premultiplies by alpha (proof28):
+    // alpha-1 stored RGB is (nearly) invisible and must
+    // not report opaque appearance correlates (proof
+    // round 15; the manual premultiply here would now
+    // double-darken).
     cam16_forward(argb_to_xyz(argb), viewing)
 }
 
@@ -637,8 +631,15 @@ pub fn appearance_adapt_argb(argb: u32, from: &Cam16Viewing, to: &Cam16Viewing) 
     // Adaptation preserves the stored colour's
     // appearance and the alpha separately, so it reads
     // the unpremultiplied RGB (cam16_from_argb reports
-    // the visible, premultiplied colour instead).
-    let cam = cam16_forward(argb_to_xyz(argb), from)?;
+    // the visible, premultiplied colour instead):
+    // opaque-ify before the premultiplying conversion,
+    // alpha-0 canonicalises to black.
+    let straight = if argb >> 24 == 0 {
+        0
+    } else {
+        argb | 0xff00_0000
+    };
+    let cam = cam16_forward(argb_to_xyz(straight), from)?;
     let alpha = (argb >> 24) as u8;
     cam16_to_argb(cam.j, cam.c, cam.h, alpha, to)
 }
@@ -682,18 +683,9 @@ pub fn cam16_canvas_report(canvas: &Canvas, viewing: &Cam16Viewing) -> Option<Ca
     let mut chromatic = 0usize;
     let mut quadrants = [0usize; 4];
     for &px in &canvas.pixels {
-        // Premultiply by alpha: alpha-0 stored RGB is
-        // invisible and must not report as chromatic
-        // (proof round 7).
-        let a = (px >> 24) as f64 / 255.0;
-        let px = if a == 0.0 {
-            0
-        } else if a < 1.0 {
-            let ch = |shift: u32| (((px >> shift) & 0xff) as f64 * a).round() as u32;
-            (px & 0xff00_0000) | (ch(16) << 16) | (ch(8) << 8) | ch(0)
-        } else {
-            px
-        };
+        // argb_to_xyz premultiplies by alpha (proof28):
+        // alpha-0/semi stored RGB must not report as
+        // opaque chromatic (proof round 7).
         let cam = forward_derived(argb_to_xyz(px), &der)?;
         sum_j += cam.j;
         sum_c += cam.c;
@@ -744,7 +736,9 @@ pub fn adapt_canvas_appearance(
     let der_from = derive(from)?;
     let mut out = Vec::with_capacity(pixels);
     for &px in &canvas.pixels {
-        let cam = forward_derived(argb_to_xyz(px), &der_from)?;
+        // Straight colour, as appearance_adapt_argb.
+        let straight = if px >> 24 == 0 { 0 } else { px | 0xff00_0000 };
+        let cam = forward_derived(argb_to_xyz(straight), &der_from)?;
         out.push(cam16_to_argb(cam.j, cam.c, cam.h, (px >> 24) as u8, to)?);
     }
     Canvas::from_pixels(canvas.width, canvas.height, out)

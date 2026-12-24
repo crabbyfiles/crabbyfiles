@@ -172,6 +172,10 @@ fn channels(color: u32) -> (u32, [f32; 3]) {
 }
 
 fn pack(alpha: u32, rgb: [f32; 3]) -> u32 {
+    // Alpha 0 is canonical transparent, never stored RGB.
+    if alpha & 0xff == 0 {
+        return 0;
+    }
     let chan = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
     (alpha << 24) | (chan(rgb[0]) << 16) | (chan(rgb[1]) << 8) | chan(rgb[2])
 }

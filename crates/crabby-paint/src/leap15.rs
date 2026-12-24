@@ -120,16 +120,17 @@ impl Rng {
 }
 
 fn rgb(px: u32) -> [f32; 3] {
-    // Fully transparent pixels are canonical transparent
-    // black: stored RGB is invisible and must not drive
-    // analysis (proof round 5).
-    if px >> 24 == 0 {
-        return [0.0; 3];
-    }
+    // Premultiplied (proof28, extending proof round 5's
+    // alpha-0 = black): semi-transparent colour counts
+    // only in proportion to its alpha in every field,
+    // guide, mosaic and report built from this. `pack`
+    // unpremultiplies, so alpha-preserving reconstruction
+    // keeps identity exact.
+    let a = (px >> 24) as f32 / 255.0;
     [
-        ((px >> 16) & 0xff) as f32 / 255.0,
-        ((px >> 8) & 0xff) as f32 / 255.0,
-        (px & 0xff) as f32 / 255.0,
+        ((px >> 16) & 0xff) as f32 / 255.0 * a,
+        ((px >> 8) & 0xff) as f32 / 255.0 * a,
+        (px & 0xff) as f32 / 255.0 * a,
     ]
 }
 
@@ -140,9 +141,14 @@ fn alpha(px: u32) -> u32 {
 fn pack(a: u32, c: [f32; 3]) -> u32 {
     // Alpha 0 is canonical transparent: stored RGB under
     // it is invisible and must not be emitted (proof16).
+    // `c` is premultiplied (see `rgb`); unpremultiply by
+    // the preserved alpha so identity stays identity
+    // instead of darkening semi pixels (proof28).
     if a & 0xff == 0 {
         return 0;
     }
+    let inv = 255.0 / (a & 0xff) as f32;
+    let c = [c[0] * inv, c[1] * inv, c[2] * inv];
     let q = |v: f32| -> u32 {
         if v.is_finite() {
             (v.clamp(0.0, 1.0) * 255.0).round() as u32
@@ -837,7 +843,9 @@ pub fn stipple_density(canvas: &Canvas, gamma: f32) -> Option<Vec<f32>> {
                 // carry no ink density, alpha-1 black almost
                 // none (proof16).
                 let a = alpha(px) as f32 / 255.0;
-                let darkness = a * (1.0 - luma(px));
+                // Darkness composited over white; luma is
+                // premultiplied, so this is a*(1-straight).
+                let darkness = a - luma(px);
                 darkness.clamp(0.0, 1.0).powf(gamma)
             })
             .collect(),
@@ -1168,7 +1176,10 @@ pub fn retinex_msr(
                 let ratio = (3.0 * fields[c][i] as f64 + 1e-4) / (sum + 3e-4);
                 v *= 1.0 + 0.6 * ratio.ln();
             }
-            out[c][i] = (offset + gain * v) as f32;
+            // Display value, premultiplied by the pixel
+            // alpha so `pack`'s unpremultiply restores it
+            // instead of blowing semi pixels to white.
+            out[c][i] = ((offset + gain * v) * (alpha(canvas.pixels[i]) as f64 / 255.0)) as f32;
         }
     }
     canvas_from_fields(canvas, &out)
@@ -1282,7 +1293,14 @@ pub fn gabor_kernel(
     // sigma from bandwidth (Kruizinga & Petkov relation).
     let ratio = ((2f32.powf(bandwidth) + 1.0) / (2f32.powf(bandwidth) - 1.0)).max(1.0);
     let sigma = wavelength / std::f32::consts::PI * (std::f32::consts::LN_2 / 2.0).sqrt() * ratio;
-    let radius = ((3.0 * sigma).ceil() as usize).clamp(1, (MAX_GABOR_KERNEL as usize - 1) / 2);
+    // Refuse support past the kernel cap instead of
+    // truncating it into a different kernel (proof28,
+    // cf. proof27 PSF constructors).
+    let radius = (3.0 * sigma).ceil() as usize;
+    if radius > (MAX_GABOR_KERNEL as usize - 1) / 2 {
+        return None;
+    }
+    let radius = radius.max(1);
     let side = radius * 2 + 1;
     let (sin_t, cos_t) = orientation.sin_cos();
     let mut even = vec![0f32; side * side];

@@ -182,8 +182,12 @@ fn pack(a: u32, c: [f32; 3]) -> u32 {
 }
 
 fn luma(px: u32) -> f32 {
+    // Premultiplied: semi-transparent colour counts only
+    // in proportion to its alpha, not at full straight-RGB
+    // strength (proof28; alpha 0 was already black).
     let [r, g, b] = rgb(px);
-    0.2126 * r + 0.7152 * g + 0.0722 * b
+    let a = alpha(px) as f32 / 255.0;
+    (0.2126 * r + 0.7152 * g + 0.0722 * b) * a
 }
 
 /// Validate a canvas for a Leap-14 operation: consistent and
@@ -623,8 +627,11 @@ pub enum Shrinkage {
 
 /// Apply a threshold to one coefficient.
 pub fn shrink(coeff: f64, threshold: f64, rule: Shrinkage) -> f64 {
+    // NaN sentinel (proof28): returning 0 reported a
+    // hostile coefficient/threshold as a legitimately
+    // shrunk-to-zero result.
     if !coeff.is_finite() || !threshold.is_finite() || threshold < 0.0 {
-        return 0.0;
+        return f64::NAN;
     }
     match rule {
         Shrinkage::Hard => {
@@ -688,8 +695,10 @@ pub fn wavelet_noise_sigma(decomp: &WaveletDecomposition) -> Option<f64> {
 
 /// VisuShrink universal threshold `sigma * sqrt(2 ln N)`.
 pub fn universal_threshold(sigma: f64, n: usize) -> f64 {
-    if !sigma.is_finite() || sigma < 0.0 || n < 2 {
-        return 0.0;
+    // NaN sentinel for hostile sigma / empty sample
+    // (proof28); N = 1 honestly thresholds at 0.
+    if !sigma.is_finite() || sigma < 0.0 || n == 0 {
+        return f64::NAN;
     }
     sigma * (2.0 * (n as f64).ln()).sqrt()
 }
@@ -1041,25 +1050,45 @@ pub fn idct_2d_8x8(block: &[f64; 64]) -> [f64; 64] {
 /// Quantise DCT coefficients (in 0..=255 sample units, DC
 /// level-shifted by the caller) with a quantisation table,
 /// rounding half away from zero as JPEG encoders do.
+/// Largest magnitude a quantised DCT coefficient may
+/// take; beyond it the input was not a real block.
+pub const MAX_QUANTIZED_COEFF: i32 = 2048;
+
 pub fn quantize_block(coeffs: &[f64; 64], table: &[u16; 64]) -> [i32; 64] {
+    // Loud sentinel (proof28): non-finite coefficients, a
+    // zero step, or a coefficient past the quantised
+    // range used to be silently zeroed/defaulted/clamped
+    // into a plausible block.
+    if table.iter().any(|&t| t == 0) {
+        return [i32::MIN; 64];
+    }
     let mut out = [0i32; 64];
     for i in 0..64 {
-        let step = (table[i]).max(1) as f64;
-        let v = if coeffs[i].is_finite() {
-            coeffs[i] / step
-        } else {
-            0.0
-        };
-        out[i] = v.round().clamp(-2048.0, 2048.0) as i32;
+        if !coeffs[i].is_finite() {
+            return [i32::MIN; 64];
+        }
+        let v = (coeffs[i] / table[i] as f64).round();
+        if v.abs() > MAX_QUANTIZED_COEFF as f64 {
+            return [i32::MIN; 64];
+        }
+        out[i] = v as i32;
     }
     out
 }
 
 /// Dequantise: multiply back by the table steps.
 pub fn dequantize_block(quantized: &[i32; 64], table: &[u16; 64]) -> [f64; 64] {
+    // NaN sentinel for forged steps/coefficients (proof28).
+    if table.iter().any(|&t| t == 0)
+        || quantized
+            .iter()
+            .any(|&q| q.unsigned_abs() > MAX_QUANTIZED_COEFF as u32)
+    {
+        return [f64::NAN; 64];
+    }
     let mut out = [0.0f64; 64];
     for i in 0..64 {
-        out[i] = quantized[i] as f64 * (table[i]).max(1) as f64;
+        out[i] = quantized[i] as f64 * table[i] as f64;
     }
     out
 }
@@ -1084,6 +1113,11 @@ pub fn last_nonzero_scan(quantized: &[i32; 64]) -> Option<usize> {
 /// quantised coefficient values, plus one end-of-block symbol
 /// per block. A planning estimate, not a Huffman table.
 pub fn entropy_estimate_bits(values: &[i32], blocks: usize) -> f64 {
+    // Values with no blocks is inconsistent input, not a
+    // zero-block estimate (proof28).
+    if blocks == 0 && !values.is_empty() {
+        return f64::NAN;
+    }
     if values.is_empty() {
         return blocks as f64; // EOB only
     }
@@ -4009,7 +4043,7 @@ mod tests {
         assert!((shrink(2.5, 1.0, Shrinkage::Soft) - 1.5).abs() < 1e-12);
         assert!((shrink(-2.5, 1.0, Shrinkage::Soft) + 1.5).abs() < 1e-12);
         assert_eq!(shrink(2.5, 1.0, Shrinkage::Hard), 2.5);
-        assert_eq!(shrink(f64::NAN, 1.0, Shrinkage::Soft), 0.0);
+        assert!(shrink(f64::NAN, 1.0, Shrinkage::Soft).is_nan());
         assert_eq!(universal_threshold(0.0, 1000), 0.0);
         assert!(universal_threshold(0.1, 1024) > 0.3);
     }

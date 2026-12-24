@@ -447,7 +447,8 @@ mod tests {
         assert_eq!(shrink(2.5, 1.0, Shrinkage::Soft), 1.5);
         assert!(universal_threshold(-0.1, 1024).is_nan());
         assert!(universal_threshold(f64::NAN, 1024).is_nan());
-        assert!(universal_threshold(0.1, 1).is_nan());
+        assert!(universal_threshold(0.1, 0).is_nan());
+        assert_eq!(universal_threshold(0.1, 1), 0.0);
         assert_eq!(universal_threshold(0.0, 1000), 0.0);
     }
 
@@ -539,8 +540,19 @@ mod tests {
         let measure = focus_measure(&faint, FocusMeasure::Tenengrad, 0).unwrap();
         let max = measure.iter().fold(0f32, |m, v| m.max(*v));
         assert!(max < 0.01, "alpha-1 focus measure {max}");
-        let opaque = checker(16, 16, 0xffff_ffff, 0xff00_0000);
-        let (_out, depth) = focus_stack(&[faint, opaque], FocusMeasure::Tenengrad).unwrap();
+        // Stripes (a checkerboard cancels under Sobel):
+        // opaque stripes must win every pixel over the
+        // alpha-1 checkerboard.
+        let stripes = {
+            let mut px = Vec::new();
+            for _y in 0..16 {
+                for x in 0..16 {
+                    px.push(if x % 4 < 2 { 0xffff_ffff } else { 0xff00_0000 });
+                }
+            }
+            Canvas::from_pixels(16, 16, px).unwrap()
+        };
+        let (_out, depth) = focus_stack(&[faint, stripes], FocusMeasure::Tenengrad).unwrap();
         assert!(
             depth.iter().all(|&d| d == 1),
             "focus stack chose alpha-1 frame"
