@@ -627,6 +627,50 @@ mod tests {
     }
 
     #[test]
+    fn chief1541_trailing_whitespace_round_trips_exactly() {
+        // Trailing whitespace is part of a str:/list: value:
+        // validate_value accepts it and esc() emits it
+        // literally, so import must not trim it away and
+        // report skipped == 0 for a silently changed value.
+        let mut tree = ConfigTree::default();
+        tree.set("ui.theme", ConfigValue::Str("dark ".into()))
+            .unwrap();
+        tree.set("ui.blank", ConfigValue::Str(" ".into())).unwrap();
+        tree.set(
+            "ui.recent",
+            ConfigValue::List(vec!["a".into(), "b ".into()]),
+        )
+        .unwrap();
+        tree.set("ui.nbsp", ConfigValue::Str("x\u{a0}".into()))
+            .unwrap();
+        let (back, skipped) = ConfigTree::import(&tree.export()).unwrap();
+        assert_eq!(skipped, 0, "own export counted corrupt");
+        assert_eq!(back, tree, "trailing whitespace changed on import");
+        // Hand-edited text: str:/list: stay exact to end of
+        // line, while num:/bool: tolerate trailing space and
+        // leading-space comments stay uncounted.
+        let (hand, skipped) = ConfigTree::import(
+            "   # leading-space comment\n\
+             ui.theme=str:dark \n\
+             ui.recent=list:a|b \n\
+             ui.glass=bool:true \n\
+             ui.size=num:5 ",
+        )
+        .unwrap();
+        assert_eq!(skipped, 0, "hand-edited lines counted skipped");
+        assert_eq!(
+            hand.get("ui.theme"),
+            Some(&ConfigValue::Str("dark ".into()))
+        );
+        assert_eq!(
+            hand.get("ui.recent"),
+            Some(&ConfigValue::List(vec!["a".into(), "b ".into()]))
+        );
+        assert_eq!(hand.get("ui.glass"), Some(&ConfigValue::Bool(true)));
+        assert_eq!(hand.get("ui.size"), Some(&ConfigValue::Number(5)));
+    }
+
+    #[test]
     fn proof8_remove_protected_subtree_empty_still_refused() {
         let mut tree = ConfigTree::default();
         assert!(matches!(
