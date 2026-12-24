@@ -416,6 +416,16 @@ fn sensitive_name(name: &str) -> bool {
         "web data",
         ".git-credentials",
         "tarsnap.key",
+        "service-account.json",
+        "service_account.json",
+        "client_secret.json",
+        "client_secrets.json",
+        "google-credentials.json",
+        ".irb_history",
+        ".sqlite_history",
+        ".lesshst",
+        ".wget-hsts",
+        ".linode-cli",
     ];
     let folded_lower = folded.to_ascii_lowercase();
     // Hyphen spellings of the underscore credential names,
@@ -550,6 +560,10 @@ fn sensitive_component(rel: &Path) -> Option<String> {
             || (parent == "kopia" && leaf == "repository.config")
             || (parent == "stripe" && leaf == "config.toml")
             || (parent == "psreadline" && leaf == "consolehost_history.txt")
+            || (parent == "configstore" && leaf == "firebase-tools.json")
+            || (parent == "bitwarden" && leaf == "data.json")
+            || (parent == "legacy_credentials" && leaf.ends_with(".json"))
+            || (parent == "azure" && leaf == "accesstokens.json")
         {
             return Some(pair[1].to_string());
         }

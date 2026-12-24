@@ -627,7 +627,7 @@ fn iso28(sectors: usize, mutate: &dyn Fn(&mut Vec<u8>, usize)) -> Vec<u8> {
     data[at + 84..at + 88].copy_from_slice(&(sectors as u32).to_be_bytes());
     data[at + 120..at + 122].copy_from_slice(&1u16.to_le_bytes());
     data[at + 122..at + 124].copy_from_slice(&1u16.to_be_bytes());
-    data[at + 124..at + 126].copy_from_slice(&1u16.to_be_bytes());
+    data[at + 124..at + 126].copy_from_slice(&1u16.to_le_bytes());
     data[at + 126..at + 128].copy_from_slice(&1u16.to_be_bytes());
     data[at + 128..at + 130].copy_from_slice(&2048u16.to_le_bytes());
     data[at + 130..at + 132].copy_from_slice(&2048u16.to_be_bytes());
