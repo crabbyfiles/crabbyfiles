@@ -162,6 +162,76 @@ fn exp_neg_parts22b(y: f64) -> (f64, i32) {
     ((q - exponent).exp2(), exponent as i32)
 }
 
+/// `log10(a / b)` / `log2(a / b)` for positive capped
+/// `a`/`b` without forming the ratio: it can overflow
+/// although its log is tame, and near `a == b` the
+/// `ln_1p` form keeps the small difference (proof 27).
+fn log10_ratio22b(a: f64, b: f64) -> f64 {
+    if a >= 0.5 * b && a <= 2.0 * b {
+        ((a - b) / b).ln_1p() / std::f64::consts::LN_10
+    } else {
+        a.log10() - b.log10()
+    }
+}
+
+fn log2_ratio22b(a: f64, b: f64) -> f64 {
+    if a >= 0.5 * b && a <= 2.0 * b {
+        ((a - b) / b).ln_1p() / std::f64::consts::LN_2
+    } else {
+        a.log2() - b.log2()
+    }
+}
+
+/// `exp(y)` decomposed as `(mantissa, exponent)` with
+/// value `mantissa * 2^exponent`, for finite `y` whose
+/// exponential itself may over/underflow (proof 27).
+fn exp_parts22b(y: f64) -> (f64, i32) {
+    let q = y / std::f64::consts::LN_2;
+    let exponent = q.floor();
+    ((q - exponent).exp2(), exponent as i32)
+}
+
+/// Sum of nonnegative products `a_i * b_i` as
+/// `(mantissa, exponent)` with value
+/// `mantissa * 2^exponent`: each product can underflow
+/// (or the sum overflow) although the scaled sum is
+/// tame (proof 27).
+fn scaled_sum_prod_parts22b(pairs: &[(f64, f64)]) -> (f64, i32) {
+    fn decompose(value: f64) -> (f64, i32) {
+        let mut value = value;
+        let mut adjust = 0i32;
+        if value < f64::MIN_POSITIVE {
+            value *= 1.844_674_407_370_955_2e19; // 2^64, exact
+            adjust = -64;
+        }
+        let bits = value.to_bits();
+        let exponent = ((bits >> 52) & 0x7ff) as i32 - 1023 + adjust;
+        let mantissa = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | (1023u64 << 52));
+        (mantissa, exponent)
+    }
+    let mut terms: Vec<(f64, i32)> = Vec::new();
+    let mut max_e = i32::MIN;
+    for &(a, b) in pairs {
+        if a == 0.0 || b == 0.0 {
+            continue;
+        }
+        let (ma, ea) = decompose(a);
+        let (mb, eb) = decompose(b);
+        let (mut m, mut e) = (ma * mb, ea + eb);
+        if m >= 2.0 {
+            m /= 2.0;
+            e += 1;
+        }
+        max_e = max_e.max(e);
+        terms.push((m, e));
+    }
+    if terms.is_empty() {
+        return (0.0, 0);
+    }
+    let sum: f64 = terms.iter().map(|&(m, e)| m * 2f64.powi(e - max_e)).sum();
+    (sum, max_e)
+}
+
 // ---------------------------------------------------------------------
 // Acoustic timing and room acoustics.
 // ---------------------------------------------------------------------
@@ -239,7 +309,13 @@ pub fn delay_ms_for_distance22(distance_m: f64, temp_c: f64) -> Option<f64> {
     if !nonnegative22b(distance_m, 1.0e7) {
         return None;
     }
-    ok22b(distance_m / speed_of_sound_air22(temp_c)? * 1_000.0)
+    // Scaled: distance/speed flushed a subnormal
+    // distance through the subnormal grid before the
+    // *1000 (proof 27, adjacent form).
+    ok22b(scaled_prod_div22b(
+        &[distance_m, 1_000.0],
+        &[speed_of_sound_air22(temp_c)?],
+    ))
 }
 
 /// Sample count (exact, fractional) for a delay at a sample
@@ -248,7 +324,9 @@ pub fn samples_for_delay22(delay_ms: f64, sample_rate_hz: f64) -> Option<f64> {
     if !nonnegative22b(delay_ms, 1.0e7) || !positive22b(sample_rate_hz, 1.0e9) {
         return None;
     }
-    ok22b(delay_ms / 1_000.0 * sample_rate_hz)
+    // Scaled: delay/1000 flushed a subnormal delay
+    // through the subnormal grid (proof 27).
+    ok22b(scaled_prod_div22b(&[delay_ms, sample_rate_hz], &[1_000.0]))
 }
 
 /// Delay of an integer sample count, milliseconds.
@@ -288,7 +366,9 @@ pub fn spl_at_distance22(spl_ref_db: f64, ref_distance_m: f64, distance_m: f64) 
     {
         return None;
     }
-    ok22b(spl_ref_db - 20.0 * (distance_m / ref_distance_m).log10())
+    // Log-ratio: distance/ref overflows although its
+    // log10 is tame (proof 27).
+    ok22b(spl_ref_db - 20.0 * log10_ratio22b(distance_m, ref_distance_m))
 }
 
 /// SPL from an RMS pressure: `20 log10(p / 20 uPa)` dB.
@@ -367,7 +447,12 @@ pub fn sabine_rt60_with_speed22(volume_m3: f64, absorption_m2: f64, speed_m_s: f
     {
         return None;
     }
-    ok22b(24.0 * 10f64.ln() * volume_m3 / (speed_m_s * absorption_m2))
+    // Scaled: speed*absorption underflowed to 0
+    // although the RT60 is representable (proof 27).
+    ok22b(scaled_prod_div22b(
+        &[24.0 * 10f64.ln(), volume_m3],
+        &[speed_m_s, absorption_m2],
+    ))
 }
 
 /// Sabine RT60 at the conventional 343 m/s (the familiar
@@ -387,8 +472,12 @@ pub fn eyring_rt60_22(volume_m3: f64, surface_m2: f64, mean_alpha: f64) -> Optio
     {
         return None;
     }
-    let denominator = -surface_m2 * (-mean_alpha).ln_1p();
-    ok22b(24.0 * 10f64.ln() * volume_m3 / (343.0 * denominator))
+    // Scaled: -S ln(1-alpha) underflowed to 0 although
+    // the RT60 is representable (proof 27).
+    ok22b(scaled_prod_div22b(
+        &[24.0 * 10f64.ln(), volume_m3],
+        &[343.0, surface_m2, -(-mean_alpha).ln_1p()],
+    ))
 }
 
 /// Millington-Sette RT60 from per-surface `(area_m2, alpha)`
@@ -399,20 +488,25 @@ pub fn millington_sette_rt60_22(volume_m3: f64, surfaces: &[(f64, f64)]) -> Opti
     if !positive22b(volume_m3, 1.0e12) || surfaces.is_empty() || surfaces.len() > MAX_ITEMS22B {
         return None;
     }
-    let mut denominator = 0.0;
+    // Scaled sum: each -S_i ln(1-alpha_i) can underflow
+    // (and the plain sum overflow) although the RT60
+    // is representable (proof 27).
+    let mut pairs: Vec<(f64, f64)> = Vec::with_capacity(surfaces.len());
     for &(area, alpha) in surfaces {
         if !positive22b(area, 1.0e12) || !finite_in22b(alpha, 0.0, 1.0 - f64::EPSILON) {
             return None;
         }
-        denominator += -area * (-alpha).ln_1p();
-        if !denominator.is_finite() {
-            return None;
-        }
+        pairs.push((area, -(-alpha).ln_1p()));
     }
-    if denominator <= 0.0 {
+    let (denom_m, denom_e) = scaled_sum_prod_parts22b(&pairs);
+    if denom_m <= 0.0 {
         return None;
     }
-    ok22b(24.0 * 10f64.ln() * volume_m3 / (343.0 * denominator))
+    ok22b(scaled_prod_div_exp22b(
+        &[24.0 * 10f64.ln(), volume_m3],
+        &[343.0, denom_m],
+        -denom_e,
+    ))
 }
 
 /// Absorption (sabins) needed for a target Sabine RT60.
@@ -439,7 +533,10 @@ pub fn critical_distance_m22(directivity_q: f64, room_constant_m2: f64) -> Optio
     if !positive22b(directivity_q, 1.0e6) || !positive22b(room_constant_m2, 1.0e12) {
         return None;
     }
-    ok22b((directivity_q * room_constant_m2 / (16.0 * std::f64::consts::PI)).sqrt())
+    // sqrt each factor: Q*R underflowed to 0 at
+    // MIN_POSITIVE scales although the root is a
+    // representable subnormal (proof 27).
+    ok22b(directivity_q.sqrt() * room_constant_m2.sqrt() / (16.0 * std::f64::consts::PI).sqrt())
 }
 
 /// Schroeder frequency separating modal from statistical
@@ -448,7 +545,9 @@ pub fn schroeder_freq22(rt60_secs: f64, volume_m3: f64) -> Option<f64> {
     if !positive22b(rt60_secs, 1.0e7) || !positive22b(volume_m3, 1.0e12) {
         return None;
     }
-    ok22b(2_000.0 * (rt60_secs / volume_m3).sqrt())
+    // sqrt each side: RT60/V overflowed before the
+    // root although the frequency is tame (proof 27).
+    ok22b(2_000.0 * rt60_secs.sqrt() / volume_m3.sqrt())
 }
 
 /// Mean free path between reflections in a room: `4 V / S`.
@@ -462,7 +561,13 @@ pub fn mean_free_path_m22(volume_m3: f64, surface_m2: f64) -> Option<f64> {
 /// Average reflection rate (reflections per second) from
 /// the mean free path: `c S / (4 V)` at 343 m/s.
 pub fn reflections_per_sec22(volume_m3: f64, surface_m2: f64) -> Option<f64> {
-    ok22b(343.0 / mean_free_path_m22(volume_m3, surface_m2)?)
+    // Direct scaled form c*S/(4V): the mean free path
+    // 4V/S overflowed, reading a false 0 rate
+    // (proof 27). Caps match mean_free_path_m22.
+    if !positive22b(volume_m3, 1.0e12) || !positive22b(surface_m2, 1.0e12) {
+        return None;
+    }
+    ok22b(scaled_prod_div22b(&[343.0, surface_m2], &[4.0, volume_m3]))
 }
 
 /// Rectangular-room mode frequency for indices
@@ -488,8 +593,28 @@ pub fn room_mode_freq22(
     {
         return None;
     }
-    let term = (nx as f64 / lx_m).powi(2) + (ny as f64 / ly_m).powi(2) + (nz as f64 / lz_m).powi(2);
-    ok22b(speed_m_s / 2.0 * term.sqrt())
+    // Log-scaled components: n/L overflows (and its
+    // square doubly so) although a tiny sound speed
+    // brings the mode back into range. Factor the
+    // largest component out in log space (proof 27).
+    let components = [(nx, lx_m), (ny, ly_m), (nz, lz_m)];
+    let log_components: Vec<f64> = components
+        .iter()
+        .filter(|&&(n, _)| n > 0)
+        .map(|&(n, length)| (n as f64).ln() - length.ln())
+        .collect();
+    let top = log_components.iter().copied().fold(f64::MIN, f64::max);
+    let norm = log_components
+        .iter()
+        .map(|&lc| (2.0 * (lc - top)).exp())
+        .sum::<f64>()
+        .sqrt();
+    let (top_m, top_e) = exp_parts22b(top);
+    ok22b(scaled_prod_div_exp22b(
+        &[speed_m_s, norm, top_m],
+        &[2.0],
+        top_e,
+    ))
 }
 
 /// First `count` axial-mode frequencies along one room
@@ -570,7 +695,9 @@ pub fn string_freq22(length_m: f64, tension_n: f64, linear_density_kg_m: f64) ->
     {
         return None;
     }
-    ok22b((tension_n / linear_density_kg_m).sqrt() / (2.0 * length_m))
+    // sqrt each side: T/mu overflowed before the root
+    // although the frequency is tame (proof 27).
+    ok22b(tension_n.sqrt() / linear_density_kg_m.sqrt() / (2.0 * length_m))
 }
 
 /// String tension needed for a target fundamental:
@@ -606,7 +733,13 @@ pub fn doppler_sound22(
     {
         return None;
     }
-    ok22b(freq_hz * (speed_m_s + observer_speed_m_s) / (speed_m_s - source_speed_m_s))
+    // Scaled: f*(c+v_obs) underflowed to 0 although
+    // the shifted frequency is representable
+    // (proof 27).
+    ok22b(scaled_prod_div22b(
+        &[freq_hz, speed_m_s + observer_speed_m_s],
+        &[speed_m_s - source_speed_m_s],
+    ))
 }
 
 /// Beat frequency between two tones: `|f1 - f2|`.
@@ -623,7 +756,9 @@ pub fn cents_between22(f1_hz: f64, f2_hz: f64) -> Option<f64> {
     if !positive22b(f1_hz, 1.0e12) || !positive22b(f2_hz, 1.0e12) {
         return None;
     }
-    ok22b(1_200.0 * (f2_hz / f1_hz).log2())
+    // Log-ratio: f2/f1 overflows although its log2 is
+    // tame (proof 27).
+    ok22b(1_200.0 * log2_ratio22b(f2_hz, f1_hz))
 }
 
 /// Frequency ratio for an interval in cents.
@@ -648,7 +783,7 @@ pub fn midi_from_freq22(freq_hz: f64, a4_hz: f64) -> Option<f64> {
     if !positive22b(freq_hz, 1.0e12) || !positive22b(a4_hz, 1.0e6) {
         return None;
     }
-    ok22b(69.0 + 12.0 * (freq_hz / a4_hz).log2())
+    ok22b(69.0 + 12.0 * log2_ratio22b(freq_hz, a4_hz))
 }
 
 /// A-weighting correction in dB at a frequency, the standard
@@ -1010,7 +1145,12 @@ pub fn fmcw_range_m22(beat_hz: f64, bandwidth_hz: f64, chirp_secs: f64) -> Optio
     {
         return None;
     }
-    ok22b(beat_hz * SPEED_OF_LIGHT22 * chirp_secs / (2.0 * bandwidth_hz))
+    // Scaled: beat*c*chirp underflowed to 0 although
+    // the range is representable (proof 27).
+    ok22b(scaled_prod_div22b(
+        &[beat_hz, SPEED_OF_LIGHT22, chirp_secs],
+        &[2.0, bandwidth_hz],
+    ))
 }
 
 /// Speed of sound in seawater by the Mackenzie (1981)
@@ -1479,7 +1619,13 @@ pub fn delay_margin_secs22(phase_margin_deg: f64, crossover_rad_s: f64) -> Optio
     if !finite_in22b(phase_margin_deg, -360.0, 360.0) || !positive22b(crossover_rad_s, 1.0e15) {
         return None;
     }
-    ok22b(phase_margin_deg.to_radians() / crossover_rad_s)
+    // Scaled: to_radians flushed a subnormal phase
+    // through the subnormal grid before the division
+    // brought it back (proof 27).
+    ok22b(scaled_prod_div22b(
+        &[phase_margin_deg, std::f64::consts::PI],
+        &[180.0, crossover_rad_s],
+    ))
 }
 
 /// Phase lag a pure delay adds at a frequency, degrees:
@@ -1488,7 +1634,9 @@ pub fn phase_lag_delay_deg22(delay_secs: f64, freq_hz: f64) -> Option<f64> {
     if !nonnegative22b(delay_secs, 1.0e9) || !nonnegative22b(freq_hz, 1.0e15) {
         return None;
     }
-    ok22b(360.0 * freq_hz * delay_secs)
+    // Scaled: 360*freq landed subnormal although the
+    // delay brings the lag back (proof 27).
+    ok22b(scaled_prod_div22b(&[360.0, freq_hz, delay_secs], &[]))
 }
 
 /// Gain margin in dB from the loop gain magnitude at the
@@ -1597,8 +1745,19 @@ pub fn fopdt_step22(process_gain: f64, dead_secs: f64, tau_secs: f64, t_secs: f6
     if t_secs <= dead_secs {
         return Some(0.0);
     }
-    // exp_m1 form: 1 - exp(-x) cancels to 0 for tiny x.
-    ok22b(process_gain * (-(-(t_secs - dead_secs) / tau_secs).exp_m1()))
+    // exp_m1 form: 1 - exp(-x) cancels to 0 for tiny
+    // x; below x ~ 1e-4 the ratio (t-dead)/tau itself
+    // can underflow, so form K*(t-dead)/tau scaled
+    // with the series correction (proof 27).
+    let diff = t_secs - dead_secs;
+    let ratio = diff / tau_secs;
+    if ratio < 1.0e-4 {
+        return ok22b(
+            scaled_prod_div22b(&[process_gain, diff], &[tau_secs])
+                * (1.0 - ratio / 2.0 + ratio * ratio / 6.0),
+        );
+    }
+    ok22b(process_gain * (-(-ratio).exp_m1()))
 }
 
 /// Equivalent delay of a zero-order hold: half the sample
@@ -1681,7 +1840,12 @@ pub fn integrator_windup_time22(error: f64, ki_per_sec: f64, output_limit: f64) 
     {
         return None;
     }
-    ok22b(output_limit / (ki_per_sec * error.abs()))
+    // Scaled: ki*|error| underflowed to 0 although
+    // the windup time is representable (proof 27).
+    ok22b(scaled_prod_div22b(
+        &[output_limit],
+        &[ki_per_sec, error.abs()],
+    ))
 }
 
 /// Maximum phase lead of a lead compensator with ratio

@@ -377,7 +377,6 @@ pub fn steady_state_peak_trough22(
         return None;
     }
     let x = ke_per_h * tau_h;
-    let decay = (-x).exp();
     // Peak = average * x / (1 - exp(-x)); ke*tau
     // underflowing to 0 made the direct form divide by
     // -expm1(0) = 0 although the peak is finite.
@@ -390,7 +389,11 @@ pub fn steady_state_peak_trough22(
     } else {
         scaled_prod_div22(&[average, x], &[-(-x).exp_m1()])
     };
-    let trough = peak * decay;
+    // Trough via the decomposed decay: exp(-ke tau)
+    // underflows for ke tau past ~745 although a huge
+    // peak brings the trough back into range (proof 27).
+    let (decay_m, decay_e) = exp_neg_parts22(x);
+    let trough = scaled_prod_div_exp22(&[peak, decay_m], &[], decay_e);
     if peak.is_finite() && trough.is_finite() && average.is_finite() {
         Some(PeakTrough22 {
             peak,
@@ -850,8 +853,14 @@ pub fn cockcroft_gault22(
     {
         return None;
     }
-    let base = (140.0 - age_years) * weight_kg / (72.0 * scr_mg_dl);
-    ok22(if female { base * 0.85 } else { base })
+    // Female factor inside the scaled quotient: the
+    // unscaled base overflowed although 0.85*base is
+    // representable (proof 27).
+    let factor = if female { 0.85 } else { 1.0 };
+    ok22(scaled_prod_div22(
+        &[140.0 - age_years, weight_kg, factor],
+        &[72.0, scr_mg_dl],
+    ))
 }
 
 /// Body-surface area by the Mosteller formula, m^2:
@@ -860,7 +869,10 @@ pub fn bsa_mosteller22(height_cm: f64, weight_kg: f64) -> Option<f64> {
     if !positive22(height_cm, 300.0) || !positive22(weight_kg, 1_000.0) {
         return None;
     }
-    ok22((height_cm * weight_kg / 3600.0).sqrt())
+    // sqrt each factor: height*weight underflowed to 0
+    // at MIN_POSITIVE scales although the root is
+    // MIN_POSITIVE/60 (proof 27).
+    ok22(height_cm.sqrt() * weight_kg.sqrt() / 60.0)
 }
 
 /// Devine ideal body weight, kg: 50 kg (male) or 45.5 kg
@@ -924,7 +936,10 @@ pub fn delayed_trough22(trough: f64, ke_per_h: f64, delay_h: f64) -> Option<f64>
     {
         return None;
     }
-    ok22(trough * (-ke_per_h * delay_h).exp())
+    // Decomposed decay: exp(-ke delay) underflows
+    // although a large trough brings it back (proof 27).
+    let (decay_m, decay_e) = exp_neg_parts22(ke_per_h * delay_h);
+    ok22(scaled_prod_div_exp22(&[trough, decay_m], &[], decay_e))
 }
 
 // ---------------------------------------------------------------------
@@ -949,7 +964,11 @@ pub fn newton_temp22(t0_c: f64, t_env_c: f64, k_per_min: f64, t_min: f64) -> Opt
     {
         return None;
     }
-    ok22(t_env_c + (t0_c - t_env_c) * (-k_per_min * t_min).exp())
+    // Decomposed decay: the gap term can be a
+    // representable subnormal although exp(-k t)
+    // itself underflows to 0 (proof 27).
+    let (decay_m, decay_e) = exp_neg_parts22(k_per_min * t_min);
+    ok22(t_env_c + scaled_prod_div_exp22(&[t0_c - t_env_c, decay_m], &[], decay_e))
 }
 
 /// Time for Newton cooling/heating to reach `target_c`.
@@ -1132,7 +1151,12 @@ pub fn newton_rate22(t0_c: f64, t_env_c: f64, k_per_min: f64, t_min: f64) -> Opt
     // temperature read rate 0 once the gap fell below
     // the environment's ulp, although k*gap was still
     // significant (proof 26).
-    ok22(-k_per_min * (t0_c - t_env_c) * (-k_per_min * t_min).exp())
+    let (decay_m, decay_e) = exp_neg_parts22(k_per_min * t_min);
+    ok22(-scaled_prod_div_exp22(
+        &[k_per_min, t0_c - t_env_c, decay_m],
+        &[],
+        decay_e,
+    ))
 }
 
 /// Time at a temperature for a given log10 reduction, given
@@ -1464,7 +1488,10 @@ pub fn sensible_heat_j22(mass_kg: f64, cp_j_kg_k: f64, delta_t_k: f64) -> Option
     {
         return None;
     }
-    ok22(mass_kg * cp_j_kg_k * delta_t_k)
+    // Scaled: mass*cp landed subnormal (losing most
+    // of its precision) although delta_t brings the
+    // heat back to normal range (proof 27).
+    ok22(scaled_prod_div22(&[mass_kg, cp_j_kg_k, delta_t_k], &[]))
 }
 
 /// Heating time at constant power with an efficiency:
@@ -1716,7 +1743,10 @@ pub fn cv_taper_current22(i0_a: f64, tau_h: f64, t_h: f64) -> Option<f64> {
     if !positive22(i0_a, 1.0e9) || !positive22(tau_h, 1.0e7) || !nonnegative22(t_h, 1.0e9) {
         return None;
     }
-    ok22(i0_a * (-t_h / tau_h).exp())
+    // Decomposed decay: exp(-t/tau) underflows
+    // although a large i0 brings it back (proof 27).
+    let (decay_m, decay_e) = exp_neg_parts22(t_h / tau_h);
+    ok22(scaled_prod_div_exp22(&[i0_a, decay_m], &[], decay_e))
 }
 
 /// Charge delivered by a CV taper up to `t_h`, amp-hours:
@@ -1894,7 +1924,12 @@ pub fn internal_heating_w22(current_a: f64, resistance_ohm: f64) -> Option<f64> 
     if !finite_in22(current_a, -1.0e9, 1.0e9) || !nonnegative22(resistance_ohm, 1.0e9) {
         return None;
     }
-    ok22(current_a * current_a * resistance_ohm)
+    // Scaled: I^2 landed subnormal although R brings
+    // the heating back to normal range (proof 27).
+    ok22(scaled_prod_div22(
+        &[current_a, current_a, resistance_ohm],
+        &[],
+    ))
 }
 
 /// Round-trip (charge-to-discharge) energy efficiency.
@@ -1919,7 +1954,11 @@ pub fn capacity_after_cycles22(initial_ah: f64, fade_per_cycle: f64, cycles: u32
     {
         return None;
     }
-    ok22(initial_ah * (f64::from(cycles) * (-fade_per_cycle).ln_1p()).exp())
+    // Decomposed decay: the fade factor underflows
+    // although a large initial capacity brings the
+    // result back into range (proof 27).
+    let (decay_m, decay_e) = exp_neg_parts22(-(f64::from(cycles) * (-fade_per_cycle).ln_1p()));
+    ok22(scaled_prod_div_exp22(&[initial_ah, decay_m], &[], decay_e))
 }
 
 /// Cycles until capacity fades to `target_fraction` of its
