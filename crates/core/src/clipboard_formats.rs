@@ -568,7 +568,8 @@ pub fn encode_mac_filenames_plist(paths: &[PathBuf]) -> String {
 }
 
 /// Decode macOS `NSFilenamesPboardType`. Only `<string>` entries
-/// directly inside the top array are read; entities are unescaped.
+/// directly inside the top array are read; entities are unescaped
+/// and CDATA sections decode as literal character data.
 pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
     if !text.contains("<plist") {
         return None;
@@ -615,13 +616,21 @@ pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
             }
             continue;
         }
+        // A CDATA section is character data, not an element:
+        // `<string>` markup inside one is not a filename entry.
+        if let Some(after) = rest.strip_prefix("<![CDATA[") {
+            match after.find("]]>") {
+                Some(end) => rest = &after[end + "]]>".len()..],
+                None => break,
+            }
+            continue;
+        }
         if depth == 1 {
             if let Some(after) = rest.strip_prefix("<string>") {
-                let Some(end) = after.find("</string>") else {
+                let Some((s, tail)) = plist_string_content(after) else {
                     break;
                 };
-                let s = xml_unescape(&after[..end]);
-                rest = &after[end + "</string>".len()..];
+                rest = tail;
                 if s.is_empty() || s.contains('\0') || s.len() > MAX_CLIPBOARD_PATH_LEN {
                     out.skipped += 1;
                 } else {
@@ -647,6 +656,49 @@ pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
         rest = &rest[gt + 1..];
     }
     Some(out)
+}
+
+/// Character content of a plist `<string>` element, up to its
+/// `</string>` close, plus the markup after the close. CDATA
+/// sections contribute their content literally (no entity
+/// decoding, and a `</string>` spelled inside one does not end
+/// the entry — some plist writers emit CDATA for filenames
+/// containing `&` or `<`); comments contribute nothing; other
+/// text is entity-unescaped. `None` on truncated damage (no
+/// close, unterminated CDATA/comment).
+fn plist_string_content(after: &str) -> Option<(String, &str)> {
+    let mut out = String::new();
+    let mut rest = after;
+    loop {
+        if let Some(tail) = rest.strip_prefix("</string>") {
+            return Some((out, tail));
+        }
+        if let Some(cdata) = rest.strip_prefix("<![CDATA[") {
+            let end = cdata.find("]]>")?;
+            out.push_str(&cdata[..end]);
+            rest = &cdata[end + "]]>".len()..];
+            continue;
+        }
+        if let Some(comment) = rest.strip_prefix("<!--") {
+            let end = comment.find("-->")?;
+            rest = &comment[end + "-->".len()..];
+            continue;
+        }
+        // Plain text up to the next markup opener. A stray `<`
+        // that opens none of the above is kept literal, as
+        // before; it cannot hide the real close because the
+        // close is checked first at every position.
+        let chunk_end = if rest.starts_with('<') {
+            1
+        } else {
+            rest.find('<').unwrap_or(rest.len())
+        };
+        if chunk_end == 0 {
+            return None; // empty rest: no close before EOF
+        }
+        out.push_str(&xml_unescape(&rest[..chunk_end]));
+        rest = &rest[chunk_end..];
+    }
 }
 
 fn xml_escape(s: &str) -> String {
