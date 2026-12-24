@@ -3089,6 +3089,21 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 return false;
             }
         }
+        // TransferFunction states one entry per
+        // possible sample value, or three such tables:
+        // 2^BitsPerSample or 3 * 2^BitsPerSample
+        // entries; differing sample depths state no
+        // single exponent, as with ColorMap and
+        // GrayResponseCurve.
+        if let (Some(transfer), Some(bps)) = (transfer_count, &bps_values) {
+            if !bps.is_empty()
+                && bps.iter().all(|v| *v == bps[0])
+                && 1u64.checked_shl(u32::from(bps[0])) != Some(transfer)
+                && 3u64.checked_shl(u32::from(bps[0])) != Some(transfer)
+            {
+                return false;
+            }
+        }
         // SamplesPerPixel states at least the
         // photometric colour components (gray/palette
         // one, RGB/YCbCr three); ExtraSamples counts
