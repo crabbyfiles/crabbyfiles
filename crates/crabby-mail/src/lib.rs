@@ -782,6 +782,14 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
     // (`mailbox` refuses both there), so it proves the ']'
     // never came and resyncs like an unterminated '<'.
     let mut bracket_stack: Vec<bool> = Vec::new();
+    // A complete angle-addr has closed in the current entry.
+    // A ','/';' inside a display tag is tag data only until
+    // then: after `>` the next separator ends the entry even
+    // if an earlier '[' never closed, so an unterminated tag
+    // cannot swallow the rest of the field. Reset at every
+    // separator/group label so the next entry's tag commas
+    // are data again.
+    let mut angle_closed = false;
     let mut comment_depth = 0i32;
     let mut escaped = false;
     // Inside an RFC 5322 group (`Team: a@x, b@y;`): the label
@@ -861,7 +869,12 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
                 cur.push(ch);
             }
             '>' if !in_quotes => {
-                depth = (depth - 1).max(0);
+                if depth > 0 {
+                    depth -= 1;
+                    if depth == 0 {
+                        angle_closed = true;
+                    }
+                }
                 cur.push(ch);
             }
             ':' if !in_quotes && depth <= 0 && bracket_stack.is_empty() && group_depth < 32 => {
@@ -879,12 +892,15 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
                     && (quoted || !label.chars().any(|c| "@<>[]();,\"\\".contains(c)));
                 if plausible {
                     cur.clear();
+                    angle_closed = false;
                     group_depth += 1;
                 } else {
                     cur.push(ch);
                 }
             }
-            ';' if !in_quotes && (bracket_stack.is_empty() || bracket_stack.contains(&true)) => {
+            ';' if !in_quotes
+                && (bracket_stack.is_empty() || bracket_stack.contains(&true) || angle_closed) =>
+            {
                 if depth > 0 || bracket_stack.contains(&true) {
                     // Unterminated '<' or domain literal: an
                     // unquoted ';' is never angle-addr or
@@ -895,16 +911,25 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
                     depth = 0;
                     bracket_stack.clear();
                 } else if !cur.trim().is_empty() {
+                    // Also the unterminated-tag resync: a
+                    // complete angle-addr closed, so this ';'
+                    // ends the entry and any tag bracket left
+                    // open is dropped with it.
                     parts.push(std::mem::take(&mut cur));
+                    bracket_stack.clear();
                 } else {
                     cur.clear();
+                    bracket_stack.clear();
                 }
+                angle_closed = false;
                 group_depth = (group_depth - 1).max(0);
                 if parts.len() >= MAX_ADDRESSES_PER_FIELD {
                     break;
                 }
             }
-            ',' if !in_quotes && (bracket_stack.is_empty() || bracket_stack.contains(&true)) => {
+            ',' if !in_quotes
+                && (bracket_stack.is_empty() || bracket_stack.contains(&true) || angle_closed) =>
+            {
                 if depth > 0 || bracket_stack.contains(&true) {
                     // Unterminated '<' / domain-literal
                     // comma-resync, as for ';' above: a comma
@@ -918,8 +943,12 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
                     depth = 0;
                     bracket_stack.clear();
                 } else {
+                    // Also the unterminated-tag resync, as
+                    // for ';' above.
                     parts.push(std::mem::take(&mut cur));
+                    bracket_stack.clear();
                 }
+                angle_closed = false;
                 if parts.len() >= MAX_ADDRESSES_PER_FIELD {
                     break;
                 }
@@ -11505,6 +11534,83 @@ mod address_list_corpus_912_tests {
             (
                 "\"Chen, Maya\" <maya@example.com>, sam@example.com",
                 &["maya@example.com", "sam@example.com"],
+            ),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(emails(raw), *expected, "input {raw:?}");
+        }
+    }
+
+    /// Issue #912 follow-up: an unterminated display-name tag
+    /// must not swallow the rest of the field. A ','/';'
+    /// inside a tag is tag data only while the tag is still
+    /// the entry being read (`[Ops, Team] Maya <...>`); once
+    /// a complete angle-addr has closed, the next separator
+    /// ends that entry however the tag was left, exactly as
+    /// an unterminated '<' or domain literal resyncs at a
+    /// separator. The broken entry keeps whatever reading it
+    /// already had (a lenient tag name parses, a comma in
+    /// the name or trailing tag junk is refused); its
+    /// neighbours must survive either way.
+    #[test]
+    fn issue912_unterminated_display_tag_resyncs_after_angle_addr() {
+        let cases: &[(&str, &[&str])] = &[
+            // Missing ']' before a complete angle-addr: the
+            // separator after '>' still separates.
+            (
+                "[EXTERNAL Maya <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "[EXTERNAL Maya <maya@example.com>; sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "x@w.com, [EXTERNAL Maya <maya@example.com>, sam@example.com",
+                &["x@w.com", "maya@example.com", "sam@example.com"],
+            ),
+            (
+                "Team: [tag Maya <maya@example.com>, sam@example.com;",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            // Broken entry refused as before, neighbour kept:
+            // comma inside the would-be display name, and
+            // trailing unterminated tag after the angle-addr.
+            (
+                "[Ops, Team <maya@example.com>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "Maya <maya@example.com> [tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // A separator inside a tag that closes before
+            // the angle-addr is still tag data, including in
+            // an entry after a completed angle-addr entry.
+            (
+                "[Ops, Team] Maya <maya@example.com>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "Maya <maya@example.com>, [Ops, Team] Bob <bob@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            // Closed tags and quoted brackets are unchanged.
+            (
+                "[EXTERNAL] Maya <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "\"[Ops, Team] Maya\" <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            // No separator after the broken entry: the
+            // unterminated tail is still not trusted, and
+            // completed neighbours are kept.
+            ("[EXTERNAL Maya <maya@example.com>", &[]),
+            (
+                "sam@example.com, [EXTERNAL Maya <maya@example.com>",
+                &["sam@example.com"],
             ),
         ];
         for (raw, expected) in cases {
