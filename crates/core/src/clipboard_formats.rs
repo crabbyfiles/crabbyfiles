@@ -568,8 +568,9 @@ pub fn encode_mac_filenames_plist(paths: &[PathBuf]) -> String {
 }
 
 /// Decode macOS `NSFilenamesPboardType`. Only `<string>` entries
-/// directly inside the top array are read; entities are unescaped
-/// and CDATA sections decode as literal character data.
+/// directly inside the top array are read; entities are unescaped,
+/// CDATA sections decode as literal character data, and comments
+/// / processing instructions are not markup anywhere in the scan.
 pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
     if !text.contains("<plist") {
         return None;
@@ -580,21 +581,41 @@ pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
     // and must not be harvested as paths. A self-closing
     // `<array/>` has no entries. A missing close is truncated
     // damage; complete entries before it still count, as with
-    // the other decoders.
+    // the other decoders. The search walks markup tokens rather
+    // than substring-matching `<array`, so a fake array spelled
+    // inside a comment, processing instruction, or CDATA section
+    // before the real one does not become the entry list.
     let mut search = text;
     let array_content = loop {
-        let start = search.find("<array")?;
-        let after_name = &search[start + "<array".len()..];
-        // `<arrayx>` is a different element, not the top array.
-        if !after_name.starts_with(['>', '/', ' ', '\t', '\r', '\n']) {
-            search = after_name;
+        let lt = search.find('<')?;
+        search = &search[lt..];
+        match plist_non_element_tail(search) {
+            None => return None, // unterminated comment/PI: truncated
+            Some(Some(tail)) => {
+                search = tail;
+                continue;
+            }
+            Some(None) => {}
+        }
+        if let Some(after) = search.strip_prefix("<![CDATA[") {
+            let end = after.find("]]>")?;
+            search = &after[end + "]]>".len()..];
             continue;
         }
-        let tag_end = after_name.find('>')?;
-        if after_name[..tag_end].trim_end().ends_with('/') {
-            break "";
+        if let Some(after_name) = search.strip_prefix("<array") {
+            // `<arrayx>` is a different element, not the top array.
+            if after_name.starts_with(['>', '/', ' ', '\t', '\r', '\n']) {
+                let tag_end = after_name.find('>')?;
+                if after_name[..tag_end].trim_end().ends_with('/') {
+                    break "";
+                }
+                break &after_name[tag_end + 1..];
+            }
         }
-        break &after_name[tag_end + 1..];
+        // Any other tag (xml declaration is a PI, above; DOCTYPE,
+        // <plist>, a dict before the array): step over it.
+        let gt = search.find('>')?;
+        search = &search[gt + 1..];
     };
     let mut out = FileClipboard::new(ClipboardFormat::MacFilenamesPlist);
     // Walk tags tracking container depth (1 = directly inside
@@ -602,19 +623,21 @@ pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
     // entry and its <string> children are not entries either;
     // scanning flat would harvest them and then stop at the
     // nested close, dropping every real entry after it. XML
-    // comments are not elements at all. Depth returning to 0 is
-    // the top array's close: stop, whatever markup follows.
+    // comments and processing instructions are not elements at
+    // all. Depth returning to 0 is the top array's close: stop,
+    // whatever markup follows.
     let mut rest = array_content;
     let mut depth = 1usize;
     while depth > 0 {
         let Some(lt) = rest.find('<') else { break };
         rest = &rest[lt..];
-        if let Some(after) = rest.strip_prefix("<!--") {
-            match after.find("-->") {
-                Some(end) => rest = &after[end + "-->".len()..],
-                None => break,
+        match plist_non_element_tail(rest) {
+            None => break, // unterminated comment/PI: truncated
+            Some(Some(tail)) => {
+                rest = tail;
+                continue;
             }
-            continue;
+            Some(None) => {}
         }
         // A CDATA section is character data, not an element:
         // `<string>` markup inside one is not a filename entry.
@@ -658,14 +681,34 @@ pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
     Some(out)
 }
 
+/// If `rest` opens an XML comment or processing instruction,
+/// the markup after its close: neither is an element, so
+/// `<array>`/`<string>` spelled inside one is not an entry
+/// list or an entry, wherever it appears. `Some(None)` when
+/// `rest` opens neither; `None` on an unterminated comment/PI
+/// (truncated damage — nothing after it can be trusted to be
+/// outside it).
+fn plist_non_element_tail(rest: &str) -> Option<Option<&str>> {
+    if let Some(after) = rest.strip_prefix("<!--") {
+        let end = after.find("-->")?;
+        return Some(Some(&after[end + "-->".len()..]));
+    }
+    if let Some(after) = rest.strip_prefix("<?") {
+        let end = after.find("?>")?;
+        return Some(Some(&after[end + "?>".len()..]));
+    }
+    Some(None)
+}
+
 /// Character content of a plist `<string>` element, up to its
 /// `</string>` close, plus the markup after the close. CDATA
 /// sections contribute their content literally (no entity
 /// decoding, and a `</string>` spelled inside one does not end
 /// the entry — some plist writers emit CDATA for filenames
-/// containing `&` or `<`); comments contribute nothing; other
-/// text is entity-unescaped. `None` on truncated damage (no
-/// close, unterminated CDATA/comment).
+/// containing `&` or `<`); comments and processing
+/// instructions contribute nothing; other text is
+/// entity-unescaped. `None` on truncated damage (no close,
+/// unterminated CDATA/comment/PI).
 fn plist_string_content(after: &str) -> Option<(String, &str)> {
     let mut out = String::new();
     let mut rest = after;
@@ -679,10 +722,13 @@ fn plist_string_content(after: &str) -> Option<(String, &str)> {
             rest = &cdata[end + "]]>".len()..];
             continue;
         }
-        if let Some(comment) = rest.strip_prefix("<!--") {
-            let end = comment.find("-->")?;
-            rest = &comment[end + "-->".len()..];
-            continue;
+        match plist_non_element_tail(rest) {
+            None => return None, // unterminated comment/PI
+            Some(Some(tail)) => {
+                rest = tail;
+                continue;
+            }
+            Some(None) => {}
         }
         // Plain text up to the next markup opener. A stray `<`
         // that opens none of the above is kept literal, as
@@ -1409,6 +1455,27 @@ mod tests {
             parsed.paths,
             paths(&["/tmp/Fish & Chips <1>.txt", "/tmp/plain & simple.txt"])
         );
+    }
+
+    #[test]
+    fn seeded_mac_plist_non_element_markup_is_not_entries() {
+        // Comments and processing instructions are not elements
+        // anywhere in the scan (the sibling #1093 left for a later
+        // pass): a fake <array> spelled inside one before the real
+        // top array must not become the entry list, <string>
+        // markup inside a PI at array level is not an entry, and
+        // a PI inside a <string> contributes nothing (its content
+        // must not end the entry early or leak into the path).
+        let text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                    <!-- <array><string>/comment-array.txt</string></array> -->\n\
+                    <?note <array><string>/pi-array.txt</string></array> ?>\n\
+                    <plist version=\"1.0\"><array>\n\
+                    <?note > <string>/pi-entry.txt</string> ?>\n\
+                    <string>/tmp/a<?pi > </string> ?>b.txt</string>\n\
+                    <string>/real.txt</string>\n\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(parsed.paths, paths(&["/tmp/ab.txt", "/real.txt"]));
     }
 
     #[test]
