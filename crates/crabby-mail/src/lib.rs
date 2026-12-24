@@ -11511,4 +11511,81 @@ mod address_list_corpus_912_tests {
             assert_eq!(emails(raw), *expected, "input {raw:?}");
         }
     }
+
+    /// Issue #912 follow-up: an unterminated display-name tag
+    /// must not swallow the rest of the field. A ','/';'
+    /// inside a tag is tag data only while the tag is still
+    /// the entry being read (`[Ops, Team] Maya <...>`); once
+    /// a complete angle-addr has closed, the next separator
+    /// ends that entry however the tag was left, exactly as
+    /// an unterminated '<' or domain literal resyncs at a
+    /// separator. The broken entry keeps whatever reading it
+    /// already had (a lenient tag name parses, a comma in
+    /// the name or trailing tag junk is refused); its
+    /// neighbours must survive either way.
+    #[test]
+    fn issue912_unterminated_display_tag_resyncs_after_angle_addr() {
+        let cases: &[(&str, &[&str])] = &[
+            // Missing ']' before a complete angle-addr: the
+            // separator after '>' still separates.
+            (
+                "[EXTERNAL Maya <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "[EXTERNAL Maya <maya@example.com>; sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "x@w.com, [EXTERNAL Maya <maya@example.com>, sam@example.com",
+                &["x@w.com", "maya@example.com", "sam@example.com"],
+            ),
+            (
+                "Team: [tag Maya <maya@example.com>, sam@example.com;",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            // Broken entry refused as before, neighbour kept:
+            // comma inside the would-be display name, and
+            // trailing unterminated tag after the angle-addr.
+            (
+                "[Ops, Team <maya@example.com>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "Maya <maya@example.com> [tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // A separator inside a tag that closes before
+            // the angle-addr is still tag data, including in
+            // an entry after a completed angle-addr entry.
+            (
+                "[Ops, Team] Maya <maya@example.com>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "Maya <maya@example.com>, [Ops, Team] Bob <bob@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            // Closed tags and quoted brackets are unchanged.
+            (
+                "[EXTERNAL] Maya <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "\"[Ops, Team] Maya\" <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            // No separator after the broken entry: the
+            // unterminated tail is still not trusted, and
+            // completed neighbours are kept.
+            ("[EXTERNAL Maya <maya@example.com>", &[]),
+            (
+                "sam@example.com, [EXTERNAL Maya <maya@example.com>",
+                &["sam@example.com"],
+            ),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(emails(raw), *expected, "input {raw:?}");
+        }
+    }
 }
