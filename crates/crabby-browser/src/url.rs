@@ -2465,4 +2465,100 @@ mod tests {
             assert!(parse_absolute(bad).is_none(), "{bad}");
         }
     }
+
+    #[test]
+    fn enclosed_and_script_host_spellings_canonicalize() {
+        // Next UTS46 class after fullwidth: circled/squared
+        // letters and digits and super/subscript forms map
+        // to plain ASCII in domain-to-ASCII, so they are
+        // the same host as the ASCII spelling, never a
+        // distinct origin -- and circled/script loopback
+        // is loopback, not a public domain. (Verified
+        // against Node's WHATWG URL parser.)
+        for (raw, host) in [
+            // Circled small / capital letters.
+            (
+                "https://\u{24d4}\u{24e7}\u{24d0}\u{24dc}\u{24df}\u{24db}\u{24d4}.com/a",
+                "example.com",
+            ),
+            (
+                "https://\u{24ba}\u{24cd}\u{24b6}\u{24c2}\u{24c5}\u{24c1}\u{24ba}.com/a",
+                "example.com",
+            ),
+            // Squared capital letters (U+1F130..=U+1F149).
+            (
+                "https://\u{1f134}\u{1f141}\u{1f130}\u{1f13c}\u{1f13f}\u{1f13b}\u{1f134}.com/a",
+                "example.com",
+            ),
+            // Circled 10/20 expand to two ASCII digits.
+            ("https://\u{2469}.example.com/a", "10.example.com"),
+            ("https://\u{2473}.example.com/a", "20.example.com"),
+            // Subscript / superscript letters in the
+            // super/subscript block.
+            ("https://\u{2091}xample.com/a", "example.com"),
+            (
+                "https://\u{2095}\u{2092}\u{209b}\u{209c}.example.com/a",
+                "host.example.com",
+            ),
+            (
+                "https://\u{2071}\u{207f}.example.com/a",
+                "in.example.com",
+            ),
+            // Percent-encoded UTF-8 circled decodes, then maps.
+            ("https://%e2%93%94xample.com/a", "example.com"),
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, host, "{raw}");
+            assert!(!u.is_local(), "{raw}");
+        }
+        // Circled, superscript and subscript loopback /
+        // localhost canonicalize and classify local in
+        // every entry point.
+        for raw in [
+            "http://\u{2460}\u{2461}\u{2466}.\u{24ea}.\u{24ea}.\u{2460}/app",
+            "http://\u{b9}\u{b2}\u{2077}.\u{2070}.\u{2070}.\u{b9}/app",
+            "http://\u{2081}\u{2082}\u{2087}.\u{2080}.\u{2080}.\u{2081}/app",
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, "127.0.0.1", "{raw}");
+            assert!(u.is_local(), "{raw}");
+        }
+        let circled_localhost =
+            "\u{24db}\u{24de}\u{24d2}\u{24d0}\u{24db}\u{24d7}\u{24de}\u{24e2}\u{24e3}";
+        let local = parse_absolute(&format!("http://{circled_localhost}/app")).unwrap();
+        assert_eq!(local.host, "localhost");
+        assert!(local.is_local());
+        assert!(is_local_host(circled_localhost));
+        assert!(is_local_host(
+            "\u{2460}\u{2461}\u{2466}.\u{24ea}.\u{24ea}.\u{2460}"
+        ));
+        assert_eq!(
+            web(&format!("{circled_localhost}:8080/app")).display(),
+            "http://localhost:8080/app"
+        );
+        // A circled localhost file host is the empty host.
+        assert_eq!(
+            parse_absolute(&format!("file://{circled_localhost}/share"))
+                .unwrap()
+                .host,
+            ""
+        );
+        // Mapping happens before the ends-in-a-number
+        // rule, so an enclosed/script numeric or hex TLD
+        // cannot smuggle past it.
+        for bad in [
+            "https://example.\u{2460}\u{2461}\u{2462}/a",
+            "https://example.\u{b9}\u{b2}\u{b3}/a",
+            "https://example.\u{24ea}x\u{2466}f/a",
+            "https://example.\u{2469}/a",
+            // Parenthesized letters map to "(a)" in UTS46,
+            // not plain ASCII, and superscript plus to
+            // "+": both stay refused by the label rules,
+            // never stored as a distinct host.
+            "https://\u{249c}.example.com/a",
+            "https://\u{207a}x.example.com/a",
+        ] {
+            assert!(parse_absolute(bad).is_none(), "{bad}");
+        }
+    }
 }
