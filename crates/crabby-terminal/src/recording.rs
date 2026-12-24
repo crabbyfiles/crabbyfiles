@@ -798,6 +798,11 @@ pub fn compress_idle(events: &[CastEvent], max_idle_ms: u64) -> Vec<CastEvent> {
     // Bounded: a forged event slice was cloned whole.
     let events = &events[..events.len().min(MAX_EVENTS)];
     let mut out = Vec::with_capacity(events.len());
+    // Cumulative cloned-byte budget (proof27): the count
+    // cap alone let forged events clone unbounded data.
+    // Past the budget the tail is dropped (the signature
+    // has no truncation signal; chief-call).
+    let mut cloned_bytes = 0usize;
     let mut shift: u64 = 0;
     let mut prev_original: Option<u64> = None;
     let mut prev_out: u64 = 0;
@@ -812,6 +817,10 @@ pub fn compress_idle(events: &[CastEvent], max_idle_ms: u64) -> Vec<CastEvent> {
         // Non-monotonic input must not produce a timeline
         // that runs backwards (proof 18).
         let time_ms = e.time_ms.saturating_sub(shift).max(prev_out);
+        if cloned_bytes.saturating_add(e.data.len()) > MAX_RECORDING_BYTES {
+            break;
+        }
+        cloned_bytes += e.data.len();
         prev_out = time_ms;
         out.push(CastEvent {
             time_ms,

@@ -75,7 +75,7 @@ pub enum Urgency {
 }
 
 /// One desktop-notification request, already sanitised.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Notification {
     pub title: String,
     pub body: String,
@@ -239,12 +239,12 @@ fn make_notification(
 /// notification completes when a chunk with `d=1` (or no `d`)
 /// arrives. Assemblies are capped in count and size; an
 /// abandoned assembly is evicted oldest-first.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct NotificationAssembler {
     pending: VecDeque<PartialNotification>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct PartialNotification {
     id: String,
     title: String,
@@ -1207,6 +1207,36 @@ pub fn parse_pointer_shape(payload: &str) -> Option<String> {
         return None;
     }
     Some(rest.to_ascii_lowercase())
+}
+
+// Debug carries lengths/counts only: notification text is
+// program output, possibly private (proof27).
+impl std::fmt::Debug for Notification {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Notification")
+            .field("title_len", &self.title.len())
+            .field("body_len", &self.body.len())
+            .field("source", &self.source)
+            .field("urgency", &self.urgency)
+            .field("has_id", &self.id.is_some())
+            .finish()
+    }
+}
+impl std::fmt::Debug for PartialNotification {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PartialNotification")
+            .field("title_chars", &self.title_chars)
+            .field("body_chars", &self.body_chars)
+            .field("urgency", &self.urgency)
+            .finish_non_exhaustive()
+    }
+}
+impl std::fmt::Debug for NotificationAssembler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NotificationAssembler")
+            .field("pending", &self.pending.len())
+            .finish()
+    }
 }
 
 #[cfg(test)]

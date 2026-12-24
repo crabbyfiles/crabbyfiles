@@ -110,6 +110,10 @@ pub enum FindingKind {
     HistoryTamper,
     /// Fork-bomb shape `:(){ :|:& };:` and close variants.
     ForkBomb,
+    /// Interpreter/shell code-string flag (`python3 -c`,
+    /// `perl -e`, `bash -c`): the quoted payload executes
+    /// on paste (proof27).
+    InterpreterCodeString,
     /// The text is long enough that a human plausibly did not
     /// read all of it before pasting.
     VeryLong,
@@ -136,13 +140,14 @@ impl FindingKind {
             FindingKind::DownloadThenExec => "downloads then executes a file",
             FindingKind::HistoryTamper => "tampers with shell history",
             FindingKind::ForkBomb => "fork bomb",
+            FindingKind::InterpreterCodeString => "interpreter code string",
             FindingKind::VeryLong => "very long paste",
         }
     }
 }
 
 /// The guard's verdict on one clipboard payload.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PasteReport {
     pub risk: PasteRisk,
     pub findings: Vec<PasteFinding>,
@@ -618,6 +623,12 @@ fn basename(word: &str) -> &str {
 /// `sh.exe` and versioned interpreters (`python3.12`) are the
 /// same commands as their bare names.
 fn normalize_cmd(name: &str) -> String {
+    // `$SHELL`, `${SHELL}` and `$'sh'` in command position
+    // are the shell (proof27).
+    let name = name
+        .trim_start_matches('$')
+        .trim_start_matches('{')
+        .trim_end_matches('}');
     let base = name
         .strip_suffix(".exe")
         .or_else(|| name.strip_suffix(".com"))
@@ -660,6 +671,8 @@ const SHELLS: &[&str] = &[
     "tclsh",
     "deno",
     "bun",
+    // `$SHELL` normalised (proof27).
+    "shell",
 ];
 
 /// Fetchers whose output/file is untrusted remote content.
@@ -1052,6 +1065,20 @@ pub fn analyze_paste(text: &str, bracketed: bool) -> PasteReport {
                 Some(idx),
             );
         }
+        // Interpreter/shell code-string flags execute the
+        // quoted payload on paste (proof27).
+        if cmds.iter().any(|c| SHELLS.contains(&c.as_str()))
+            && toks.iter().any(|t| {
+                matches!(t.as_str(), "-c" | "-e" | "--eval" | "-r")
+                    || t.starts_with("-c") && t.len() > 2 && !t.starts_with("--")
+            })
+        {
+            push(
+                PasteRisk::Danger,
+                FindingKind::InterpreterCodeString,
+                Some(idx),
+            );
+        }
         // Download-or-decode piped into a shell: a pipe whose
         // right-hand command is a shell/interpreter, with a
         // fetcher or decoder anywhere before it.
@@ -1149,9 +1176,17 @@ pub fn analyze_paste(text: &str, bracketed: bool) -> PasteReport {
                         || t.strip_prefix("--output=") == Some(path.as_str())
                         || t.strip_prefix("--output-document=") == Some(path.as_str())
                 };
+                // `wget <url> && sh tool`: the download is
+                // named only inside the URL and execution is
+                // a shell argument (proof27).
+                let shell_runs = |path: &String| {
+                    cmds.iter().skip(1).any(|c| SHELLS.contains(&c.as_str()))
+                        && toks.iter().any(|t| t == path || t == basename(path))
+                };
                 let same_line = downloaded.iter().any(|path| {
                     toks.iter().filter(|t| names_path(t, path)).count() >= 2
                         || toks.iter().any(|t| *t == format!("./{}", basename(path)))
+                        || shell_runs(path)
                 });
                 if same_line {
                     push(PasteRisk::Danger, FindingKind::DownloadThenExec, Some(idx));
@@ -1276,6 +1311,21 @@ fn preview_line(line: &str) -> String {
         }
     }
     out
+}
+
+// Debug carries counts only: the preview is clipboard
+// text (proof27).
+impl std::fmt::Debug for PasteReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasteReport")
+            .field("risk", &self.risk)
+            .field("findings", &self.findings.len())
+            .field("lines", &self.lines)
+            .field("submitting_lines", &self.submitting_lines)
+            .field("truncated", &self.truncated)
+            .field("preview_len", &self.preview.len())
+            .finish()
+    }
 }
 
 #[cfg(test)]

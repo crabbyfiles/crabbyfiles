@@ -1169,6 +1169,7 @@ impl TabSession {
             Key::Tab => FunctionalKey::Tab.codepoint(),
             Key::Backspace => FunctionalKey::Backspace.codepoint(),
             Key::Escape => FunctionalKey::Escape.codepoint(),
+            Key::F(n @ 1..=24) => FunctionalKey::F(n).codepoint(),
             _ => return false,
         };
         let mut report = KeyReport::new(codepoint, key_mods);
@@ -1562,6 +1563,12 @@ fn encode_key(key: Key, mods: Modifiers, modes: &InputModes) -> Option<Vec<u8>> 
         Key::F(3) => b"\x1bOR".to_vec(),
         Key::F(4) => b"\x1bOS".to_vec(),
         Key::F(n @ 5..=12) => csi_tilde([15, 17, 18, 19, 20, 21, 23, 24][(n - 5) as usize]),
+        // F13-F24 xterm tilde codes (proof27: these keys
+        // are in the chord/platform domain but encoded to
+        // nothing). Insert has no platform::Key variant.
+        Key::F(n @ 13..=24) => {
+            csi_tilde([25, 26, 28, 29, 31, 32, 33, 34, 42, 43, 44, 45][(n - 13) as usize])
+        }
         Key::Char(c) if mods.ctrl => {
             let lower = c.to_ascii_lowercase();
             let byte = match lower {

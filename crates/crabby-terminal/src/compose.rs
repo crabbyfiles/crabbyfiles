@@ -337,7 +337,7 @@ fn is_compose_prefix(seq: &[char]) -> bool {
     matches!(seq, ['(']) // (c) (r) (p) are the 3-char forms
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum State {
     Idle,
     Dead(DeadKey),
@@ -345,7 +345,7 @@ enum State {
 }
 
 /// Result of feeding one input event.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ComposeOutcome {
     /// Text to send to the PTY (may be several chars when a
     /// failed composition falls back to literal text).
@@ -363,7 +363,7 @@ pub enum ComposeOutcome {
     Cancelled,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Composer {
     state: State,
 }
@@ -557,6 +557,42 @@ impl Composer {
     /// loss, tab switch).
     pub fn reset(&mut self) {
         self.state = State::Idle;
+    }
+}
+
+// Debug carries lengths only: composed text is what the
+// user is typing (proof27).
+impl std::fmt::Debug for ComposeOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ComposeOutcome::Emit(text) => f.debug_struct("Emit").field("len", &text.len()).finish(),
+            ComposeOutcome::EmitPending { emit, hint } => f
+                .debug_struct("EmitPending")
+                .field("emit_len", &emit.len())
+                .field("hint_len", &hint.len())
+                .finish(),
+            ComposeOutcome::Pending(hint) => f
+                .debug_struct("Pending")
+                .field("hint_len", &hint.len())
+                .finish(),
+            ComposeOutcome::Cancelled => f.write_str("Cancelled"),
+        }
+    }
+}
+impl std::fmt::Debug for State {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            State::Idle => f.write_str("Idle"),
+            State::Dead(key) => f.debug_tuple("Dead").field(key).finish(),
+            State::Compose(seq) => f.debug_struct("Compose").field("len", &seq.len()).finish(),
+        }
+    }
+}
+impl std::fmt::Debug for Composer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Composer")
+            .field("state", &self.state)
+            .finish()
     }
 }
 

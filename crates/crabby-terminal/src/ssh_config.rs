@@ -60,7 +60,7 @@ pub const MAX_VALUE_CHARS: usize = 2048;
 
 /// One `keyword value` line. Keyword is lower-cased; the
 /// value is unquoted if it was double-quoted.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SshOption {
     pub keyword: String,
     pub value: String,
@@ -68,7 +68,7 @@ pub struct SshOption {
 }
 
 /// What opens a block.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum BlockKind {
     /// Options before the first `Host`/`Match` (apply always,
     /// and — first-value-wins — therefore override later
@@ -81,27 +81,27 @@ pub enum BlockKind {
     Match(Vec<String>),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Block {
     pub kind: BlockKind,
     pub options: Vec<SshOption>,
     pub line: usize,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct SshConfig {
     pub blocks: Vec<Block>,
     /// `Include` arguments, recorded but never followed.
     pub includes: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ParseIssue {
     pub line: usize,
     pub message: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ParseReport {
     pub config: SshConfig,
     pub errors: Vec<ParseIssue>,
@@ -544,7 +544,7 @@ pub fn literal_hosts(config: &SshConfig) -> Vec<String> {
 
 /// Context a resolution runs against. All caller-supplied;
 /// nothing is probed from the host.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ResolveContext {
     pub local_user: String,
     pub local_host: String,
@@ -552,7 +552,7 @@ pub struct ResolveContext {
 }
 
 /// One parsed port forward.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Forward {
     pub kind: ForwardKind,
     /// Bind address; empty means ssh's default (localhost,
@@ -1130,7 +1130,7 @@ pub enum Severity {
     High,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Risk {
     pub severity: Severity,
     pub code: &'static str,
@@ -1308,7 +1308,7 @@ pub fn audit(eff: &EffectiveHost) -> Vec<Risk> {
 }
 
 /// One hop in a `ProxyJump` chain.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct JumpHop {
     pub alias: String,
     pub user: String,
@@ -1431,7 +1431,28 @@ pub fn plan_connection(
     let mut hop_risks: Vec<Risk> = Vec::new();
     let mut chain: Vec<String> = vec![alias.to_string()];
     let mut blocked = None;
-    if target.proxy_command.is_some() {
+    // Include / Match exec are evaluated by real ssh but
+    // not by this planner: a plan that ignores them can
+    // dial/command something unlisted (proof27).
+    if !config.includes.is_empty() {
+        blocked = Some(
+            "config uses Include, which the planner does not follow; the effective config may differ"
+                .to_string(),
+        );
+    }
+    if blocked.is_none()
+        && config.blocks.iter().any(|b| {
+            matches!(&b.kind, BlockKind::Match(tokens) if tokens.iter().any(|t| {
+                let t = t.to_ascii_lowercase();
+                t == "exec" || t.starts_with("exec=") || t == "tagged" || t == "command"
+            }))
+        })
+    {
+        blocked = Some(
+            "config uses Match exec/tagged/command, which the planner cannot evaluate".to_string(),
+        );
+    }
+    if blocked.is_none() && target.proxy_command.is_some() {
         blocked = Some(
             "ProxyCommand is configured; the planner will not put a local command in the argv"
                 .to_string(),
@@ -1626,6 +1647,102 @@ pub fn summary(plan: &ConnectionPlan) -> String {
             ""
         }
     )
+}
+
+// Debug carries counts/lengths only: option values carry
+// ProxyCommand text and identity paths (proof27).
+impl std::fmt::Debug for SshOption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshOption")
+            .field("keyword_len", &self.keyword.len())
+            .field("value_len", &self.value.len())
+            .field("line", &self.line)
+            .finish()
+    }
+}
+impl std::fmt::Debug for BlockKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BlockKind::Global => f.write_str("Global"),
+            BlockKind::Host(patterns) => f
+                .debug_struct("Host")
+                .field("patterns", &patterns.len())
+                .finish(),
+            BlockKind::Match(tokens) => f
+                .debug_struct("Match")
+                .field("tokens", &tokens.len())
+                .finish(),
+        }
+    }
+}
+impl std::fmt::Debug for Block {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Block")
+            .field("kind", &self.kind)
+            .field("options", &self.options.len())
+            .field("line", &self.line)
+            .finish()
+    }
+}
+impl std::fmt::Debug for SshConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshConfig")
+            .field("blocks", &self.blocks.len())
+            .field("includes", &self.includes.len())
+            .finish()
+    }
+}
+impl std::fmt::Debug for ParseIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParseIssue")
+            .field("line", &self.line)
+            .field("message_len", &self.message.len())
+            .finish()
+    }
+}
+impl std::fmt::Debug for ParseReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParseReport")
+            .field("config", &self.config)
+            .field("errors", &self.errors.len())
+            .field("warnings", &self.warnings.len())
+            .finish()
+    }
+}
+impl std::fmt::Debug for ResolveContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolveContext")
+            .field("local_user_len", &self.local_user.len())
+            .field("local_host_len", &self.local_host.len())
+            .field("home_dir_len", &self.home_dir.len())
+            .finish()
+    }
+}
+impl std::fmt::Debug for Forward {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Forward")
+            .field("kind", &self.kind)
+            .field("listen_port", &self.listen_port)
+            .field("dest_port", &self.dest_port)
+            .finish_non_exhaustive()
+    }
+}
+impl std::fmt::Debug for Risk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Risk")
+            .field("severity", &self.severity)
+            .field("code", &self.code)
+            .field("message_len", &self.message.len())
+            .finish()
+    }
+}
+impl std::fmt::Debug for JumpHop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JumpHop")
+            .field("alias_len", &self.alias.len())
+            .field("port", &self.port)
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(test)]

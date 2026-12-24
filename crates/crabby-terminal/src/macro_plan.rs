@@ -305,6 +305,14 @@ fn unquote(raw: &str) -> Result<String, MacroError> {
                     ))
                 }
             },
+            // An unescaped interior quote means a second
+            // bare token rode along (`text "hi" "there"`
+            // typed the quotes verbatim, proof27).
+            '"' => {
+                return Err(err(
+                    "unescaped quote in macro text; use \\\" for a quote character",
+                ));
+            }
             c if c.is_control() => {
                 return Err(err("raw control character in macro text; use an escape"));
             }

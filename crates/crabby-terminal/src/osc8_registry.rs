@@ -99,7 +99,7 @@ pub fn classify_scheme(uri: &str) -> SchemeClass {
 /// (colon-separated in the wire format; values may not contain
 /// `:` or `;` — a value that does is truncated at the separator
 /// by construction of the split).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Osc8Params {
     pub id: Option<String>,
     pub custom: Vec<(String, String)>,
@@ -456,6 +456,25 @@ impl Osc8Registry {
                 a.start_row -= first_kept_row;
             }
         }
+        // proof27: on a real eviction (first_kept_row > 0),
+        // explicit mappings whose group has no live span and
+        // is not active are pruned: retaining them kept
+        // their URIs interned forever, and with
+        // MAX_EXPLICIT_GROUPS == MAX_URIS a zero-width flood
+        // rejected every new URI after all spans evicted.
+        // evict_before(0) keeps mappings (proof21).
+        if first_kept_row > 0 {
+            let live: std::collections::HashSet<u64> = self
+                .spans
+                .iter()
+                .map(|s| s.group)
+                .chain(self.active.iter().map(|a| a.group))
+                .collect();
+            self.explicit_groups.retain(|_, g| live.contains(g));
+            let kept: std::collections::HashSet<(String, u32)> =
+                self.explicit_groups.keys().cloned().collect();
+            self.explicit_order.retain(|k| kept.contains(k));
+        }
         // proof21: explicit-group mappings are capped
         // (MAX_EXPLICIT_GROUPS, oldest-first on open) and a
         // zero-width link has no span: pruning mappings with
@@ -597,6 +616,17 @@ pub fn summary(reg: &Osc8Registry) -> String {
         reg.blocked_count(),
         reg.is_active()
     )
+}
+
+// Debug carries counts/lengths only (proof27).
+impl std::fmt::Debug for Osc8Params {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Osc8Params")
+            .field("id_len", &self.id.as_ref().map(|s| s.len()))
+            .field("custom", &self.custom.len())
+            .field("dropped", &self.dropped)
+            .finish()
+    }
 }
 
 #[cfg(test)]

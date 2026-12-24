@@ -56,7 +56,7 @@ impl Os {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedProfile {
     pub kind: ProfileKind,
     pub program: String,
@@ -306,6 +306,18 @@ pub fn command_line_wide(program: &str, args: &[String]) -> Vec<u16> {
         return vec![0];
     }
     line.encode_utf16().chain([0]).collect()
+}
+
+// Debug carries lengths/counts only: argv can carry
+// secret-bearing arguments (proof27).
+impl std::fmt::Debug for ResolvedProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedProfile")
+            .field("kind", &self.kind)
+            .field("program_len", &self.program.len())
+            .field("args", &self.args.len())
+            .finish()
+    }
 }
 
 #[cfg(test)]
