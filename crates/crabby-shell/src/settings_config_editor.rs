@@ -923,6 +923,66 @@ mod tests {
     }
 
     #[test]
+    fn chief1811_space_after_kind_colon_scalar_round_trip() {
+        // Import already tolerates every neighbouring
+        // whitespace framing: leading line whitespace,
+        // whitespace around `=`, and trailing space on
+        // num:/bool: (payloads with no whitespace-bearing
+        // form). The one gap left is between the kind colon
+        // and a scalar payload — `num: 5` / `bool:\ttrue`
+        // counted corrupt and the setting was lost, while
+        // the same space after `str:`/`list:` is data and
+        // must stay exact.
+        let (tree, skipped) = ConfigTree::import(
+            "ui.size=num: 5\n\
+             ui.offset=num:\t-3\n\
+             ui.glass=bool: true\n\
+             ui.muted=bool:\tfalse \n\
+             ui.theme=str: dark\n\
+             ui.recent=list: a|b",
+        )
+        .unwrap();
+        assert_eq!(skipped, 0, "spaced scalar lines counted corrupt");
+        assert_eq!(tree.get("ui.size"), Some(&ConfigValue::Number(5)));
+        assert_eq!(tree.get("ui.offset"), Some(&ConfigValue::Number(-3)));
+        assert_eq!(tree.get("ui.glass"), Some(&ConfigValue::Bool(true)));
+        assert_eq!(tree.get("ui.muted"), Some(&ConfigValue::Bool(false)));
+        assert_eq!(
+            tree.get("ui.theme"),
+            Some(&ConfigValue::Str(" dark".into())),
+            "str: data space eaten as framing"
+        );
+        assert_eq!(
+            tree.get("ui.recent"),
+            Some(&ConfigValue::List(vec![" a".into(), "b".into()])),
+            "list: data space eaten as framing"
+        );
+        // Framing tolerance must not become a bypass:
+        // whitespace inside the payload, an empty payload,
+        // trailing junk, a spaced duplicate, and a spaced
+        // protected key all still count skipped, first wins.
+        let (tree, skipped) = ConfigTree::import(
+            "ui.size=num: 5\n\
+             ui.size=num: 9\n\
+             ui.a=num:5 5\n\
+             ui.b=bool:tr ue\n\
+             ui.c=num: \n\
+             ui.d=bool:\t\n\
+             ui.e=num: 5x\n\
+             system.version=num: 1",
+        )
+        .unwrap();
+        assert_eq!(
+            tree.get("ui.size"),
+            Some(&ConfigValue::Number(5)),
+            "spaced duplicate overrode the first value"
+        );
+        assert_eq!(tree.get("system.version"), None);
+        assert_eq!(tree.entries.len(), 1);
+        assert_eq!(skipped, 7);
+    }
+
+    #[test]
     fn proof8_remove_protected_subtree_empty_still_refused() {
         let mut tree = ConfigTree::default();
         assert!(matches!(
