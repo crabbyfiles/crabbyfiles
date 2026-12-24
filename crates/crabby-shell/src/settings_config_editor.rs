@@ -74,7 +74,22 @@ impl ConfigValue {
             ConfigValue::Number(n) => format!("num:{n}"),
             ConfigValue::Bool(b) => format!("bool:{b}"),
             ConfigValue::List(items) => {
-                let joined: Vec<String> = items.iter().map(|i| esc(i)).collect();
+                // An empty item encodes as %00: esc() never
+                // emits it (a literal "%00" item escapes to
+                // "%2500", and NUL itself is a control char
+                // validate_value refuses), and without a marker
+                // a one-item list holding "" would export as
+                // bare `list:` — the empty list's text.
+                let joined: Vec<String> = items
+                    .iter()
+                    .map(|i| {
+                        if i.is_empty() {
+                            "%00".to_string()
+                        } else {
+                            esc(i)
+                        }
+                    })
+                    .collect();
                 format!("list:{}", joined.join("|"))
             }
         }
@@ -96,7 +111,13 @@ impl ConfigValue {
                 if rest.is_empty() {
                     return Some(ConfigValue::List(Vec::new()));
                 }
-                let items: Vec<String> = rest.split('|').map(unesc).collect();
+                // %00 is the empty-item marker to_text emits;
+                // legacy empty items around separators (and
+                // bare `list:` above) keep their meaning.
+                let items: Vec<String> = rest
+                    .split('|')
+                    .map(|i| if i == "%00" { String::new() } else { unesc(i) })
+                    .collect();
                 if items.len() > MAX_LIST_ITEMS {
                     return None;
                 }
