@@ -2376,4 +2376,84 @@ mod tests {
             assert_eq!(u.host, host, "{raw}");
         }
     }
+
+    #[test]
+    fn fullwidth_host_spellings_canonicalize() {
+        // WHATWG domain-to-ASCII (UTS46) maps fullwidth
+        // ASCII (U+FF01..=U+FF5E) to ASCII before IDNA/IP
+        // parsing, like the ideographic dots already
+        // handled. A fullwidth spelling is therefore the
+        // same host as the plain form, never a distinct
+        // origin -- and fullwidth loopback is loopback,
+        // not a public domain exempt from local handling.
+        for (raw, host) in [
+            (
+                "https://\u{ff45}\u{ff58}\u{ff41}\u{ff4d}\u{ff50}\u{ff4c}\u{ff45}.com/a",
+                "example.com",
+            ),
+            (
+                "https://\u{ff25}\u{ff38}\u{ff21}\u{ff2d}\u{ff30}\u{ff2c}\u{ff25}.com/a",
+                "example.com",
+            ),
+            ("https://example\u{ff0d}test.com/a", "example-test.com"),
+            (
+                "https://\u{ff58}\u{ff4e}\u{ff0d}\u{ff0d}bcher-kva.de/a",
+                "xn--bcher-kva.de",
+            ),
+            // Percent-encoded UTF-8 fullwidth decodes, then maps.
+            ("https://%ef%bd%85xample.com/a", "example.com"),
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, host, "{raw}");
+            assert!(!u.is_local(), "{raw}");
+        }
+        // Fullwidth loopback / localhost canonicalize and
+        // classify local in every entry point.
+        let v4 = parse_absolute(
+            "http://\u{ff11}\u{ff12}\u{ff17}\u{ff0e}\u{ff10}\u{ff0e}\u{ff10}\u{ff0e}\u{ff11}/app",
+        )
+        .unwrap();
+        assert_eq!(v4.host, "127.0.0.1");
+        assert!(v4.is_local());
+        let local = parse_absolute(
+            "http://\u{ff4c}\u{ff4f}\u{ff43}\u{ff41}\u{ff4c}\u{ff48}\u{ff4f}\u{ff53}\u{ff54}/app",
+        )
+        .unwrap();
+        assert_eq!(local.host, "localhost");
+        assert!(local.is_local());
+        assert!(is_local_host(
+            "\u{ff4c}\u{ff4f}\u{ff43}\u{ff41}\u{ff4c}\u{ff48}\u{ff4f}\u{ff53}\u{ff54}"
+        ));
+        assert_eq!(
+            web(
+                "\u{ff4c}\u{ff4f}\u{ff43}\u{ff41}\u{ff4c}\u{ff48}\u{ff4f}\u{ff53}\u{ff54}:8080/app"
+            )
+            .display(),
+            "http://localhost:8080/app"
+        );
+        // A fullwidth localhost file host is the empty host.
+        assert_eq!(
+            parse_absolute(
+                "file://\u{ff4c}\u{ff4f}\u{ff43}\u{ff41}\u{ff4c}\u{ff48}\u{ff4f}\u{ff53}\u{ff54}/share"
+            )
+            .unwrap()
+            .host,
+            ""
+        );
+        // Mapping happens before the ends-in-a-number rule,
+        // so a fullwidth numeric/hex TLD cannot smuggle
+        // past it (the previous cycle's rule).
+        for bad in [
+            "https://example.\u{ff11}\u{ff12}\u{ff13}/a",
+            "https://example.\u{ff10}\u{ff58}\u{ff17}\u{ff46}/a",
+            // Fullwidth authority structure maps to the
+            // forbidden ASCII form and is refused, never
+            // reinterpreted as a separator.
+            "https://example\u{ff0f}evil.com/a",
+            "https://example\u{ff20}evil.com/a",
+            "https://example\u{ff1a}8080/a",
+        ] {
+            assert!(parse_absolute(bad).is_none(), "{bad}");
+        }
+    }
 }
