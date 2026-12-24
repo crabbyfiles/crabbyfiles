@@ -236,14 +236,20 @@ pub fn percent_encode(s: &str) -> String {
 }
 
 /// Decode one host spelling the WHATWG way: percent-decode
-/// once (UTF-8), then map ideographic dots (U+3002, U+FF0E,
-/// U+FF61) to `.`. `None` on a malformed escape, non-UTF-8,
-/// or a decoded character that would conjure authority
-/// structure (`/`, `@`, `:`, brackets, space, controls) --
-/// decoding must never change which host the authority
-/// named. A second layer of encoding stays encoded and is
-/// refused later by `host_is_valid`. Bracketed IPv6 hosts
-/// never pass through here (a `%` there is a zone id).
+/// once (UTF-8), then apply the UTS46 compatibility maps
+/// domain-to-ASCII performs before IDNA/IP parsing:
+/// ideographic dots (U+3002, U+FF61; U+FF0E is covered by
+/// the fullwidth range) to `.` and fullwidth ASCII
+/// (U+FF01..=U+FF5E) to ASCII, so a fullwidth spelling is
+/// the same host as the plain form (fullwidth loopback
+/// included), never a distinct origin. `None` on a
+/// malformed escape, non-UTF-8, or a decoded/mapped
+/// character that would conjure authority structure (`/`,
+/// `@`, `:`, brackets, space, controls) -- decoding must
+/// never change which host the authority named. A second
+/// layer of encoding stays encoded and is refused later
+/// by `host_is_valid`. Bracketed IPv6 hosts never pass
+/// through here (a `%` there is a zone id).
 fn decode_host_spelling(host: &str) -> Option<String> {
     let bytes = host.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
@@ -259,7 +265,18 @@ fn decode_host_spelling(host: &str) -> Option<String> {
         }
     }
     let decoded = String::from_utf8(out).ok()?;
-    if decoded.chars().any(|c| {
+    // Map first, then check: a fullwidth slash/@/colon
+    // becomes the forbidden ASCII form and is refused,
+    // exactly like its percent-encoded spelling.
+    let mapped: String = decoded
+        .chars()
+        .map(|c| match c {
+            '\u{3002}' | '\u{ff61}' => '.',
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xff01 + 0x21).unwrap_or(c),
+            c => c,
+        })
+        .collect();
+    if mapped.chars().any(|c| {
         c.is_control()
             || matches!(
                 c,
@@ -268,15 +285,7 @@ fn decode_host_spelling(host: &str) -> Option<String> {
     }) {
         return None;
     }
-    Some(
-        decoded
-            .chars()
-            .map(|c| match c {
-                '\u{3002}' | '\u{ff0e}' | '\u{ff61}' => '.',
-                c => c,
-            })
-            .collect(),
-    )
+    Some(mapped)
 }
 
 /// Loopback in every spelling a user can type: `localhost`
@@ -2374,6 +2383,86 @@ mod tests {
         ] {
             let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
             assert_eq!(u.host, host, "{raw}");
+        }
+    }
+
+    #[test]
+    fn fullwidth_host_spellings_canonicalize() {
+        // WHATWG domain-to-ASCII (UTS46) maps fullwidth
+        // ASCII (U+FF01..=U+FF5E) to ASCII before IDNA/IP
+        // parsing, like the ideographic dots already
+        // handled. A fullwidth spelling is therefore the
+        // same host as the plain form, never a distinct
+        // origin -- and fullwidth loopback is loopback,
+        // not a public domain exempt from local handling.
+        for (raw, host) in [
+            (
+                "https://\u{ff45}\u{ff58}\u{ff41}\u{ff4d}\u{ff50}\u{ff4c}\u{ff45}.com/a",
+                "example.com",
+            ),
+            (
+                "https://\u{ff25}\u{ff38}\u{ff21}\u{ff2d}\u{ff30}\u{ff2c}\u{ff25}.com/a",
+                "example.com",
+            ),
+            ("https://example\u{ff0d}test.com/a", "example-test.com"),
+            (
+                "https://\u{ff58}\u{ff4e}\u{ff0d}\u{ff0d}bcher-kva.de/a",
+                "xn--bcher-kva.de",
+            ),
+            // Percent-encoded UTF-8 fullwidth decodes, then maps.
+            ("https://%ef%bd%85xample.com/a", "example.com"),
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, host, "{raw}");
+            assert!(!u.is_local(), "{raw}");
+        }
+        // Fullwidth loopback / localhost canonicalize and
+        // classify local in every entry point.
+        let v4 = parse_absolute(
+            "http://\u{ff11}\u{ff12}\u{ff17}\u{ff0e}\u{ff10}\u{ff0e}\u{ff10}\u{ff0e}\u{ff11}/app",
+        )
+        .unwrap();
+        assert_eq!(v4.host, "127.0.0.1");
+        assert!(v4.is_local());
+        let local = parse_absolute(
+            "http://\u{ff4c}\u{ff4f}\u{ff43}\u{ff41}\u{ff4c}\u{ff48}\u{ff4f}\u{ff53}\u{ff54}/app",
+        )
+        .unwrap();
+        assert_eq!(local.host, "localhost");
+        assert!(local.is_local());
+        assert!(is_local_host(
+            "\u{ff4c}\u{ff4f}\u{ff43}\u{ff41}\u{ff4c}\u{ff48}\u{ff4f}\u{ff53}\u{ff54}"
+        ));
+        assert_eq!(
+            web(
+                "\u{ff4c}\u{ff4f}\u{ff43}\u{ff41}\u{ff4c}\u{ff48}\u{ff4f}\u{ff53}\u{ff54}:8080/app"
+            )
+            .display(),
+            "http://localhost:8080/app"
+        );
+        // A fullwidth localhost file host is the empty host.
+        assert_eq!(
+            parse_absolute(
+                "file://\u{ff4c}\u{ff4f}\u{ff43}\u{ff41}\u{ff4c}\u{ff48}\u{ff4f}\u{ff53}\u{ff54}/share"
+            )
+            .unwrap()
+            .host,
+            ""
+        );
+        // Mapping happens before the ends-in-a-number rule,
+        // so a fullwidth numeric/hex TLD cannot smuggle
+        // past it (the previous cycle's rule).
+        for bad in [
+            "https://example.\u{ff11}\u{ff12}\u{ff13}/a",
+            "https://example.\u{ff10}\u{ff58}\u{ff17}\u{ff46}/a",
+            // Fullwidth authority structure maps to the
+            // forbidden ASCII form and is refused, never
+            // reinterpreted as a separator.
+            "https://example\u{ff0f}evil.com/a",
+            "https://example\u{ff20}evil.com/a",
+            "https://example\u{ff1a}8080/a",
+        ] {
+            assert!(parse_absolute(bad).is_none(), "{bad}");
         }
     }
 }
