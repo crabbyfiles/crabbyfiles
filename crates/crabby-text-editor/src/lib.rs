@@ -95,6 +95,8 @@ mod proof23;
 mod proof24;
 #[cfg(test)]
 mod proof25;
+#[cfg(test)]
+mod proof26;
 pub mod prose;
 pub mod quickfix;
 pub mod references;
