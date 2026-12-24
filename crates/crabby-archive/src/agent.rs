@@ -399,6 +399,8 @@ fn sensitive_name(name: &str) -> bool {
         "dockerconfigjson",
         ".gnupg",
         "gnupg",
+        ".password-store",
+        "login.keychain-db",
     ];
     let folded_lower = folded.to_ascii_lowercase();
     // Hyphen spellings of the underscore credential names,
@@ -418,6 +420,11 @@ fn sensitive_name(name: &str) -> bool {
         || folded_lower.ends_with(".agekey")
         || folded_lower.ends_with(".kubeconfig")
         || folded_lower.ends_with(".tfstate")
+        || folded_lower.ends_with(".ovpn")
+        || folded_lower.ends_with(".p8")
+        || folded_lower.ends_with(".keystore")
+        || folded_lower.ends_with(".jks")
+        || folded_lower.ends_with(".keychain-db")
         || folded_lower.ends_with(".har")
         || folded_lower.ends_with(".kdb")
         || folded_lower.ends_with(".keyring")
@@ -517,6 +524,10 @@ fn sensitive_component(rel: &Path) -> Option<String> {
             || (parent == "glab-cli" && leaf == "config.yml")
             || (parent == "gcloud" && leaf == "credentials.db")
             || (parent == "azure" && leaf == "azureprofile.json")
+            || (parent == "doctl" && leaf == "config.yaml")
+            || (parent == "oci" && leaf == "config")
+            || (parent == "terraform.d" && leaf == "credentials.tfrc.json")
+            || (parent == "netlify" && leaf == "config.json")
         {
             return Some(pair[1].to_string());
         }

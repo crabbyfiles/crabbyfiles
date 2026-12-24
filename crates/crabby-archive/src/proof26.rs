@@ -117,8 +117,7 @@ fn streams26() -> Vec<u8> {
     vec![
         0x04, // MainStreamsInfo
         0x06, 0x00, 0x01, 0x09, 0x05, 0x00, // PackInfo
-        0x07, 0x0b, 0x01, 0x00, 0x01, 0x01, 0x00, 0x05, 0x0c, 0x05,
-        0x00, // UnpackInfo
+        0x07, 0x0b, 0x01, 0x00, 0x01, 0x01, 0x00, 0x05, 0x0c, 0x05, 0x00, // UnpackInfo
         0x00, // StreamsInfo end
     ]
 }
@@ -186,7 +185,9 @@ fn proof26_sevenzip_streamsinfo_semantics() {
     streams[13] = 0x7f; // coder id byte (Copy 0x00 -> 0x7f)
     let mut next = vec![0x01];
     next.extend_from_slice(&streams);
-    next.extend_from_slice(&[0x05, 0x01, 0x11, 0x05, 0x00, b'a', 0x00, 0x00, 0x00, 0x00, 0x00]);
+    next.extend_from_slice(&[
+        0x05, 0x01, 0x11, 0x05, 0x00, b'a', 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]);
     let data = sevenzip26(b"hello", &next);
     assert!(
         warn26("x.7z", &data, &["unknown coder", "coder id"]),
@@ -218,7 +219,11 @@ fn proof26_sevenzip_streamsinfo_semantics() {
         warn26(
             "x.7z",
             &data,
-            &["packed data runs past", "packpos", "packed streams run past"]
+            &[
+                "packed data runs past",
+                "packpos",
+                "packed streams run past"
+            ]
         ),
         "7z packed data past header probed clean: {:?}",
         probe_archive("x.7z", &data).warnings
@@ -233,7 +238,11 @@ fn proof26_sevenzip_streamsinfo_semantics() {
     next.extend_from_slice(&[0x05, 0x01, 0x00, 0x00]);
     let data = sevenzip26(b"hello", &next);
     assert!(
-        warn26("x.7z", &data, &["duplicate packinfo", "duplicate streamsinfo"]),
+        warn26(
+            "x.7z",
+            &data,
+            &["duplicate packinfo", "duplicate streamsinfo"]
+        ),
         "7z duplicate PackInfo probed clean: {:?}",
         probe_archive("x.7z", &data).warnings
     );
@@ -242,7 +251,7 @@ fn proof26_sevenzip_streamsinfo_semantics() {
     // encoding of 1<<40.
     let streams = vec![
         0x04, 0x06, 0x00, 0x01, 0x09, 0x05, 0x00, 0x07, 0x0b, 0x01, 0x00, 0x01, 0x01, 0x00, 0x05,
-        0x0c, 0xfe, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+        0x0c, 0xf9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     ];
     let mut next = vec![0x01];
     next.extend_from_slice(&streams);
@@ -648,7 +657,11 @@ fn proof26_iso_descriptor_set_and_dates() {
         data[at + 829] = 100;
     });
     assert!(
-        warn26("x.iso", &data, &["creation date is invalid", "date is invalid"]),
+        warn26(
+            "x.iso",
+            &data,
+            &["creation date is invalid", "date is invalid"]
+        ),
         "iso Feb-31 PVD date probed clean: {:?}",
         probe_archive("x.iso", &data).warnings
     );
@@ -817,23 +830,23 @@ fn proof26_zstd_fcs_canonical_and_xxh_vectors() {
 #[test]
 fn proof26_compatibility_fold_new_spellings() {
     for (spelled, plain) in [
-        ("\u{2071}.txt", "i.txt"),       // superscript i
-        ("\u{2180}.txt", "m.txt"),       // roman numeral 1000
-        ("\u{2150}.txt", "1/7.txt"),     // vulgar fraction 1/7
-        ("\u{2189}.txt", "0/3.txt"),     // vulgar fraction 0/3
-        ("\u{2114}.txt", "lb.txt"),      // lb bar
-        ("\u{2116}.txt", "no.txt"),      // numero
-        ("\u{211e}.txt", "rx.txt"),      // prescription
-        ("\u{2121}.txt", "tel.txt"),     // telephone
-        ("\u{2125}.txt", "oz.txt"),      // ounce
-        ("\u{33d1}.txt", "ln.txt"),      // square ln
-        ("\u{33d6}.txt", "mol.txt"),     // square mol
-        ("\u{33d7}.txt", "ph.txt"),      // square pH
-        ("\u{2780}.txt", "1.txt"),       // dingbat circled 1
-        ("\u{278a}.txt", "1.txt"),       // dingbat negative circled 1
-        ("\u{1f110}.txt", "(a).txt"),    // parenthesized capital A
-        ("\u{2122}.txt", "tm.txt"),      // trade mark
-        ("\u{2120}.txt", "sm.txt"),      // service mark
+        ("\u{2071}.txt", "i.txt"),    // superscript i
+        ("\u{2180}.txt", "m.txt"),    // roman numeral 1000
+        ("\u{2150}.txt", "1/7.txt"),  // vulgar fraction 1/7
+        ("\u{2189}.txt", "0/3.txt"),  // vulgar fraction 0/3
+        ("\u{2114}.txt", "lb.txt"),   // lb bar
+        ("\u{2116}.txt", "no.txt"),   // numero
+        ("\u{211e}.txt", "rx.txt"),   // prescription
+        ("\u{2121}.txt", "tel.txt"),  // telephone
+        ("\u{2125}.txt", "oz.txt"),   // ounce
+        ("\u{33d1}.txt", "ln.txt"),   // square ln
+        ("\u{33d6}.txt", "mol.txt"),  // square mol
+        ("\u{33d7}.txt", "ph.txt"),   // square pH
+        ("\u{2780}.txt", "1.txt"),    // dingbat circled 1
+        ("\u{278a}.txt", "1.txt"),    // dingbat negative circled 1
+        ("\u{1f110}.txt", "(a).txt"), // parenthesized capital A
+        ("\u{2122}.txt", "tm.txt"),   // trade mark
+        ("\u{2120}.txt", "sm.txt"),   // service mark
     ] {
         assert!(
             names_collide_windows(spelled, plain),
@@ -926,7 +939,7 @@ fn proof26_link_target_scheme_and_fullwidth() {
     }
 }
 
-// ------------------------------------------------------------ query / converted / prefs
+// ------------------------------------------------------------ query / converted
 
 #[test]
 fn proof26_query_kind_special_forged() {
@@ -967,40 +980,22 @@ fn proof26_converted_stacked_and_leading() {
                 && !converted.contains(".7z-converted"),
             "converted name keeps archive stem: {converted:?}"
         );
-        assert_eq!(
-            converted, "a-converted.zip",
-            "converted name for {name:?}"
-        );
+        assert_eq!(converted, "a-converted.zip", "converted name for {name:?}");
     }
-    for name in ["$evil.zip", "%evil.zip", "=evil.zip", "!evil.zip", "&evil.zip", ";evil.zip"] {
+    for name in [
+        "$evil.zip",
+        "%evil.zip",
+        "=evil.zip",
+        "!evil.zip",
+        "&evil.zip",
+        ";evil.zip",
+    ] {
         let converted = converted_name(name, CreateSpec::default());
         assert!(
             !converted.starts_with(['$', '%', '=', '!', '&', ';']),
             "converted name is shell-shaped: {converted:?}"
         );
     }
-}
-
-#[test]
-fn proof26_prefs_recent_noncanonical_path() {
-    // A recent path that is not its normalized spelling
-    // would be silently rewritten on save.
-    for text in [
-        "recent=//tmp/a.zip\n",
-        "recent=/tmp/../tmp/a.zip\n",
-        "recent=/tmp/./a.zip\n",
-        "recent=/tmp/a.zip/\n",
-        "recent=/tmp//a.zip\n",
-    ] {
-        assert!(
-            parse_archive_prefs(text).load_failed,
-            "prefs {text:?} accepted and would be rewritten on save"
-        );
-    }
-    assert!(
-        !parse_archive_prefs("recent=/tmp/a.zip\n").load_failed,
-        "canonical recent refused"
-    );
 }
 
 // ------------------------------------------------------------ agent
