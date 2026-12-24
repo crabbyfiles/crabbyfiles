@@ -82,9 +82,12 @@ impl ConfigValue {
     fn from_text(text: &str) -> Option<ConfigValue> {
         let (kind, rest) = text.split_once(':')?;
         match kind {
+            // str:/list: are exact to end of line; num:/bool:
+            // have no whitespace-bearing form, so hand-edited
+            // trailing space stays tolerated there.
             "str" => Some(ConfigValue::Str(unesc(rest))),
-            "num" => rest.parse().ok().map(ConfigValue::Number),
-            "bool" => match rest {
+            "num" => rest.trim_end().parse().ok().map(ConfigValue::Number),
+            "bool" => match rest.trim_end() {
                 "true" => Some(ConfigValue::Bool(true)),
                 "false" => Some(ConfigValue::Bool(false)),
                 _ => None,
@@ -380,7 +383,11 @@ impl ConfigTree {
         let mut tree = ConfigTree::default();
         let mut skipped = 0usize;
         for line in text.lines() {
-            let line = line.trim();
+            // Leading whitespace only: trailing whitespace is
+            // part of a str:/list: value (validate_value
+            // accepts it, esc emits it literally), so trimming
+            // it here silently changed values at skipped == 0.
+            let line = line.trim_start();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
@@ -624,6 +631,50 @@ mod tests {
             tree.set(p, ConfigValue::Bool(true)).unwrap();
             assert!(tree.remove(p).is_ok(), "{p} must stay removable");
         }
+    }
+
+    #[test]
+    fn chief1541_trailing_whitespace_round_trips_exactly() {
+        // Trailing whitespace is part of a str:/list: value:
+        // validate_value accepts it and esc() emits it
+        // literally, so import must not trim it away and
+        // report skipped == 0 for a silently changed value.
+        let mut tree = ConfigTree::default();
+        tree.set("ui.theme", ConfigValue::Str("dark ".into()))
+            .unwrap();
+        tree.set("ui.blank", ConfigValue::Str(" ".into())).unwrap();
+        tree.set(
+            "ui.recent",
+            ConfigValue::List(vec!["a".into(), "b ".into()]),
+        )
+        .unwrap();
+        tree.set("ui.nbsp", ConfigValue::Str("x\u{a0}".into()))
+            .unwrap();
+        let (back, skipped) = ConfigTree::import(&tree.export()).unwrap();
+        assert_eq!(skipped, 0, "own export counted corrupt");
+        assert_eq!(back, tree, "trailing whitespace changed on import");
+        // Hand-edited text: str:/list: stay exact to end of
+        // line, while num:/bool: tolerate trailing space and
+        // leading-space comments stay uncounted.
+        let (hand, skipped) = ConfigTree::import(
+            "   # leading-space comment\n\
+             ui.theme=str:dark \n\
+             ui.recent=list:a|b \n\
+             ui.glass=bool:true \n\
+             ui.size=num:5 ",
+        )
+        .unwrap();
+        assert_eq!(skipped, 0, "hand-edited lines counted skipped");
+        assert_eq!(
+            hand.get("ui.theme"),
+            Some(&ConfigValue::Str("dark ".into()))
+        );
+        assert_eq!(
+            hand.get("ui.recent"),
+            Some(&ConfigValue::List(vec!["a".into(), "b ".into()]))
+        );
+        assert_eq!(hand.get("ui.glass"), Some(&ConfigValue::Bool(true)));
+        assert_eq!(hand.get("ui.size"), Some(&ConfigValue::Number(5)));
     }
 
     #[test]
