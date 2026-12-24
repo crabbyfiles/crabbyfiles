@@ -16,6 +16,15 @@ version (currently 0.2.0, pre-release; packaging prep on
   Crabby-written `tar.bz2`, raw `.bz2`, and `7z` (Copy/LZMA) archives
   ([#825](https://github.com/crabbyfiles/crabbyfiles/issues/825)).
 
+### Terminal: OSC 8 hostile-URI corpus (2026-12-23)
+
+- Added a deterministic OSC 8 URI/parameter corpus in
+  `crates/crabby-terminal/src/osc8_registry.rs` covering allowed schemes,
+  blocked/unknown/malformed schemes, embedded control/whitespace/hidden-format
+  smuggling, empty-URI closes, URI length boundaries, duplicate/reused and
+  hostile `id=` parameters, and truncated `parse_osc8` prefixes
+  ([#914](https://github.com/crabbyfiles/crabbyfiles/issues/914)).
+
 ### Backup: exclude-pattern glob verification (2026-12-23)
 
 - Added 48 expected pattern/path outcomes and 1,536 seeded comparisons
