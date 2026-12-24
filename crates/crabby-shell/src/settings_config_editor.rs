@@ -99,10 +99,13 @@ impl ConfigValue {
         match kind {
             // str:/list: are exact to end of line; num:/bool:
             // have no whitespace-bearing form, so hand-edited
-            // trailing space stays tolerated there.
+            // space around the scalar payload (`num: 5`,
+            // `bool:\ttrue`) is framing and stays tolerated
+            // there. Whitespace inside the payload still
+            // fails the parse/match below.
             "str" => Some(ConfigValue::Str(unesc(rest))),
-            "num" => rest.trim_end().parse().ok().map(ConfigValue::Number),
-            "bool" => match rest.trim_end() {
+            "num" => rest.trim().parse().ok().map(ConfigValue::Number),
+            "bool" => match rest.trim() {
                 "true" => Some(ConfigValue::Bool(true)),
                 "false" => Some(ConfigValue::Bool(false)),
                 _ => None,
