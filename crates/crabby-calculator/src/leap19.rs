@@ -1294,7 +1294,7 @@ fn airy_negative(x: f64, ai: bool) -> Option<(Option<f64>, Option<f64>)> {
 }
 
 /// Fresnel integral C(x) = ∫₀ˣ cos(π t²/2) dt: composite
-/// 5-point Gauss–Legendre panels to |x| = 50, then the
+/// 5-point Gauss–Legendre panels to |x| = 15, then the
 /// asymptotic tail series (proof21: the old |x| <= 20 cap
 /// refused ordinary values; the tail phase πx²/2 is reduced
 /// in BigFloat, since the f64 phase spacing at x = 1e6 is
@@ -1340,7 +1340,12 @@ fn fresnel(x: f64, cosine: bool) -> Option<f64> {
         };
         return Some(sign * v);
     }
-    if a > 50.0 {
+    if a > 15.0 {
+        // Tail series from 15, not 50: with the corrected
+        // g coefficients its first omitted term there is
+        // below 1e-18, while the panel quadrature at
+        // a = 50 still carried ~3e-15 absolute error
+        // (proof27).
         return fresnel_tail(a, cosine).map(|v| sign * v);
     }
     // Phase derivative is pi*t; panels of width ~1/(8a) keep the
@@ -1363,17 +1368,40 @@ fn fresnel(x: f64, cosine: bool) -> Option<f64> {
         0.236_926_885_056_189_1,
     ];
     let h = a / panels as f64;
+    // Neumaier-compensated panel sum, and the phase
+    // pi t^2 / 2 reduced modulo 2 pi in double-double:
+    // at t = 50 the f64 phase is ~3927 rad, so pi's
+    // rounding alone shifts it ~4e-13 rad, and the
+    // plain sum over 60k panels accumulated 1.4e-14
+    // absolute error in C(50)/S(50) (proof27).
+    // phase/(2 pi) = t^2/4 exactly; t^2 is formed as a
+    // two-product so its fractional part (the only part
+    // that matters) keeps full precision.
     let mut total = 0.0;
+    let mut compensation = 0.0;
     for p in 0..panels {
         let mid = (p as f64 + 0.5) * h;
         let mut panel = 0.0;
         for i in 0..5 {
             let t = mid + 0.5 * h * NODES[i];
-            let phase = std::f64::consts::FRAC_PI_2 * t * t;
-            panel += WEIGHTS[i] * if cosine { phase.cos() } else { phase.sin() };
+            let t2 = t * t;
+            let t2_err = t.mul_add(t, -t2);
+            let q = t2 * 0.25;
+            let frac = (q - q.floor()) + t2_err * 0.25;
+            // theta = 2 pi * frac with pi in hi/lo parts.
+            let theta = frac * 6.283_185_307_179_586 + frac * 2.449_293_598_294_706_4e-16;
+            panel += WEIGHTS[i] * if cosine { theta.cos() } else { theta.sin() };
         }
-        total += panel * 0.5 * h;
+        let term = panel * 0.5 * h;
+        let next = total + term;
+        if total.abs() >= term.abs() {
+            compensation += (total - next) + term;
+        } else {
+            compensation += (term - next) + total;
+        }
+        total = next;
     }
+    let total = total + compensation;
     let result = sign * total;
     if result.is_finite() {
         Some(result)
@@ -1382,12 +1410,15 @@ fn fresnel(x: f64, cosine: bool) -> Option<f64> {
     }
 }
 
-/// Fresnel tail for `a > 50`: with theta = pi a^2 / 2,
+/// Fresnel tail for `a > 15`: with theta = pi a^2 / 2,
 /// C = 1/2 + f sin(theta) - g cos(theta),
 /// S = 1/2 - f cos(theta) - g sin(theta), where
-/// f ~ 1/(pi a) - 3/(pi^3 a^5) + 105/(pi^5 a^9) and
-/// g ~ 1/(pi^2 a^3) - 15/(pi^4 a^7) + 10395/(pi^6 a^11)
-/// (first omitted term ~2e-18 at a = 50). Past a ~ 1e17 the
+/// f ~ 1/(pi a) - 3/(pi^3 a^5) + 105/(pi^5 a^9)
+/// - 10395/(pi^7 a^13) and
+/// g ~ 1/(pi^2 a^3) - 15/(pi^4 a^7) + 945/(pi^6 a^11)
+/// - 135135/(pi^8 a^15) (the g third coefficient was
+/// formerly 10395, the f-series value, which is
+/// 1.1e-12 absolute at a = 15; proof27). Past a ~ 1e17 the
 /// whole tail is below half an ulp of 1/2 and the answer is
 /// exactly 1/2 whatever the phase; below that the phase is
 /// reduced modulo 2pi in BigFloat (theta/(2pi) = a^2/4
@@ -1417,9 +1448,11 @@ fn fresnel_tail(a: f64, cosine: bool) -> Option<f64> {
     let inv_a = 1.0 / a;
     let inv_a2 = inv_a * inv_a;
     let f = inv_a / pi
-        * (1.0 - 3.0 * inv_a2 * inv_a2 / (pi * pi) + 105.0 * inv_a2.powi(4) / pi.powi(4));
+        * (1.0 - 3.0 * inv_a2 * inv_a2 / (pi * pi) + 105.0 * inv_a2.powi(4) / pi.powi(4)
+            - 10_395.0 * inv_a2.powi(6) / pi.powi(6));
     let g = inv_a * inv_a2 / (pi * pi)
-        * (1.0 - 15.0 * inv_a2 * inv_a2 / (pi * pi) + 10_395.0 * inv_a2.powi(4) / pi.powi(4));
+        * (1.0 - 15.0 * inv_a2 * inv_a2 / (pi * pi) + 945.0 * inv_a2.powi(4) / pi.powi(4)
+            - 135_135.0 * inv_a2.powi(6) / pi.powi(6));
     let v = if cosine {
         0.5 + f * sin_t - g * cos_t
     } else {
@@ -1865,34 +1898,42 @@ pub fn dirichlet_eta(s: f64) -> Option<f64> {
     }
     // Borwein: d_k = Σ_{i=0}^k C(n, i) ... with n = 48 the
     // truncation error is far below f64 epsilon for s in (0, 1].
+    // Weights are exact integers (d_n = 2^48) and the sum
+    // runs in BigFloat: zeta(s<1) now routes through eta,
+    // and the f64 alternating sum (powf rounding per term,
+    // binom recurrence rounding) left eta(0.01) ~7e-16
+    // absolute off (proof27).
     const N: usize = 48;
-    // d_k = sum_{i=0}^k binom(N, i); compute binom iteratively.
-    let mut binom = 1.0f64; // C(N, 0)
+    const PREC: usize = 192;
+    use crate::leap14::{bigfloat_exp, bigfloat_ln, BigFloat};
+    let mut binom: u128 = 1; // C(N, 0)
     let mut d = Vec::with_capacity(N + 1);
-    let mut running = 0.0;
+    let mut running: u128 = 0;
     for k in 0..=N {
         if k > 0 {
-            binom *= (N - k + 1) as f64 / k as f64;
+            binom = binom * (N - k + 1) as u128 / k as u128;
         }
         running += binom;
         d.push(running);
     }
     let d_n = d[N];
-    let mut total = 0.0;
+    let s_bf = BigFloat::from_f64(s, PREC)?;
+    let mut total = BigFloat::zero(PREC)?;
     for k in 0..N {
-        let term = (d[k] - d_n) / ((k + 1) as f64).powf(s);
-        if k % 2 == 0 {
-            total += term;
+        let weight = BigFloat::from_i128(d[k] as i128 - d_n as i128, PREC)?;
+        let pow =
+            bigfloat_exp(&s_bf.mul(&bigfloat_ln(&BigFloat::from_i64(k as i64 + 1, PREC)?)?)?)?;
+        let term = weight.div(&pow)?;
+        total = if k % 2 == 0 {
+            total.add(&term)?
         } else {
-            total -= term;
-        }
+            total.sub(&term)?
+        };
     }
-    let result = -total / d_n;
-    if result.is_finite() {
-        Some(result)
-    } else {
-        None
-    }
+    total
+        .neg()
+        .div(&BigFloat::from_i128(d_n as i128, PREC)?)?
+        .to_f64()
 }
 
 /// Spherical Bessel function of the first kind j_n(x),
@@ -3412,10 +3453,14 @@ pub fn expint_e1(x: f64) -> Option<f64> {
     }
 }
 
-/// Adaptive Simpson integral of `f` on `[0, x]` (x <= 40),
-/// absolute tolerance ~1e-14. Used for Si/Ci between the
-/// series and asymptotic regimes.
-fn adaptive_simpson_0(f: &dyn Fn(f64) -> f64, x: f64) -> f64 {
+/// Adaptive Simpson integral of `f` on `[lo, x]` (x <= 40).
+/// Used for Si/Ci between the series and asymptotic
+/// regimes, anchored at the series value at 4 so the
+/// integrand and the accumulated sum stay O(1)-small
+/// instead of cancelling gamma + ln x against an
+/// integral of (cos t - 1)/t (Ci(30) was 9.6e-16
+/// absolute off that way, proof27).
+fn adaptive_simpson_range(f: &dyn Fn(f64) -> f64, lo: f64, x: f64) -> f64 {
     fn simpson(f: &dyn Fn(f64) -> f64, lo: f64, hi: f64) -> f64 {
         (hi - lo) / 6.0 * (f(lo) + 4.0 * f(0.5 * (lo + hi)) + f(hi))
     }
@@ -3433,17 +3478,25 @@ fn adaptive_simpson_0(f: &dyn Fn(f64) -> f64, x: f64) -> f64 {
     // Split at period boundaries so each piece is a single
     // hump; adaptivity then only resolves the 1/t envelope.
     let mut total = 0.0;
-    let mut lo = 0.0;
+    let mut compensation = 0.0;
+    let mut lo = lo;
     while lo < x {
         let hi = (lo + std::f64::consts::PI).min(x);
-        total += adapt(f, lo, hi, simpson(f, lo, hi), 1e-15, 24);
+        let term = adapt(f, lo, hi, simpson(f, lo, hi), 1e-16, 24);
+        let next = total + term;
+        if total.abs() >= term.abs() {
+            compensation += (total - next) + term;
+        } else {
+            compensation += (term - next) + total;
+        }
+        total = next;
         lo = hi;
     }
-    total
+    total + compensation
 }
 
 /// Sine integral Si(x) = ∫₀ˣ sin(t)/t dt, by series for
-/// `|x| <= 8`, quadrature to 40, asymptotic auxiliary
+/// `|x| <= 4`, quadrature to 40, asymptotic auxiliary
 /// functions beyond. No magnitude cap (proof22: Si(1e308)
 /// is exactly pi/2; libm reduces the phase, which is x
 /// itself, accurately at represented inputs).
@@ -3453,31 +3506,65 @@ pub fn sine_integral(x: f64) -> Option<f64> {
     }
     let sign = x.signum();
     let a = x.abs();
-    let result = if a <= 8.0 {
+    let result = if a <= 4.0 {
         // Si(x) = Σ (-1)^k x^(2k+1) / ((2k+1)(2k+1)!)
-        let mut sum = 0.0;
-        let mut term = a; // x^(2k+1)/(2k+1)! for k = 0
+        // (switch at 4, not 8: the series terms peak ~30
+        // at x = 8 and cancel to ~1.6, proof27).
+        // Series in BigFloat: it is also the quadrature
+        // anchor at a = 4, where f64 term rounding left
+        // Ci(8) 8e-16 absolute off through its anchor
+        // (proof27).
+        use crate::leap14::BigFloat;
+        const PREC: usize = 192;
+        let a_bf = match BigFloat::from_f64(a, PREC) {
+            Some(v) => v,
+            None => return None,
+        };
+        let a2 = match a_bf.mul(&a_bf) {
+            Some(v) => v,
+            None => return None,
+        };
+        let mut sum = match BigFloat::zero(PREC) {
+            Some(v) => v,
+            None => return None,
+        };
+        let mut term = a_bf; // x^(2k+1)/(2k+1)! for k = 0
         for k in 0..200usize {
-            let add = term / (2 * k + 1) as f64;
-            if k % 2 == 0 {
-                sum += add;
+            let add = match BigFloat::from_i64(2 * k as i64 + 1, PREC).and_then(|d| term.div(&d)) {
+                Some(v) => v,
+                None => return None,
+            };
+            sum = match if k % 2 == 0 {
+                sum.add(&add)
             } else {
-                sum -= add;
-            }
-            if add.abs() < 1e-18 && k > 4 {
+                sum.sub(&add)
+            } {
+                Some(v) => v,
+                None => return None,
+            };
+            if add.to_f64().map_or(false, |v| v.abs() < 1e-25) && k > 4 {
                 break;
             }
-            term *= a * a / ((2 * k + 2) * (2 * k + 3)) as f64;
+            term = match BigFloat::from_i64(((2 * k + 2) * (2 * k + 3)) as i64, PREC)
+                .and_then(|d| a2.div(&d))
+                .and_then(|r| term.mul(&r))
+            {
+                Some(v) => v,
+                None => return None,
+            };
         }
-        sum
+        match sum.to_f64() {
+            Some(v) => v,
+            None => return None,
+        }
     } else if a < 40.0 {
         // The asymptotic series' smallest term at a = 8 is
         // ~3e-4, so switching there jumped by ~1e-4 relative;
         // at a = 30 it was still ~5e-13 off (proof22). It
         // reaches f64 accuracy near a = 40 (smallest term
-        // ~e^-a). In between, integrate sin(t)/t directly
-        // (proof20, same pattern as Dawson above).
-        adaptive_simpson_0(&|t: f64| if t == 0.0 { 1.0 } else { t.sin() / t }, a)
+        // ~e^-a). In between, integrate sin(t)/t from the
+        // series anchor at 4 (proof20/27).
+        sine_integral(4.0).unwrap_or(0.0) + adaptive_simpson_range(&|t: f64| t.sin() / t, 4.0, a)
     } else {
         // Si(x) = π/2 - f(x)cos x - g(x)sin x with asymptotic
         // f ~ Σ (-1)^k (2k)!/x^(2k+1), g ~ Σ (-1)^k (2k+1)!/x^(2k+2),
@@ -3530,40 +3617,69 @@ pub fn cosine_integral(x: f64) -> Option<f64> {
         return None;
     }
     const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
-    let result = if x <= 8.0 {
+    let result = if x <= 4.0 {
         // Ci(x) = γ + ln x + Σ (-1)^k x^(2k) / (2k (2k)!)
-        let mut sum = 0.0;
-        let mut term = 1.0; // x^(2k)/(2k)! updated in loop
+        // (switch at 4, not 8: at x = 8 the series terms
+        // peak ~30 and cancel to Ci(8) = 0.12, leaving it
+        // 2.4e-14 relative off, proof27).
+        // Series in BigFloat (see sine_integral): gamma
+        // + ln x cancels the series sum at the anchor.
+        use crate::leap14::{bigfloat_ln, BigFloat};
+        const PREC: usize = 192;
+        let x_bf = match BigFloat::from_f64(x, PREC) {
+            Some(v) => v,
+            None => return None,
+        };
+        let x2 = match x_bf.mul(&x_bf) {
+            Some(v) => v,
+            None => return None,
+        };
+        let mut sum = match BigFloat::zero(PREC) {
+            Some(v) => v,
+            None => return None,
+        };
+        let mut term = match BigFloat::one(PREC) {
+            Some(v) => v,
+            None => return None,
+        };
         for k in 1..200usize {
-            term *= x * x / ((2 * k - 1) * (2 * k)) as f64;
-            let add = term / (2 * k) as f64;
-            if k % 2 == 1 {
-                sum -= add;
+            term = match BigFloat::from_i64(((2 * k - 1) * (2 * k)) as i64, PREC)
+                .and_then(|d| x2.div(&d))
+                .and_then(|r| term.mul(&r))
+            {
+                Some(v) => v,
+                None => return None,
+            };
+            let add = match BigFloat::from_i64(2 * k as i64, PREC).and_then(|d| term.div(&d)) {
+                Some(v) => v,
+                None => return None,
+            };
+            sum = match if k % 2 == 1 {
+                sum.sub(&add)
             } else {
-                sum += add;
-            }
-            if add.abs() < 1e-18 && k > 4 {
+                sum.add(&add)
+            } {
+                Some(v) => v,
+                None => return None,
+            };
+            if add.to_f64().map_or(false, |v| v.abs() < 1e-25) && k > 4 {
                 break;
             }
         }
-        EULER_GAMMA + x.ln() + sum
+        let total = match BigFloat::from_f64(EULER_GAMMA, PREC)
+            .and_then(|g| bigfloat_ln(&x_bf).and_then(|ln_x| g.add(&ln_x)))
+            .and_then(|v| v.add(&sum))
+            .and_then(|v| v.to_f64())
+        {
+            Some(v) => v,
+            None => return None,
+        };
+        total
     } else if x < 40.0 {
-        // As in Si: integrate (cos t - 1)/t in the gap
-        // between series and asymptotic accuracy (proof20).
-        EULER_GAMMA
-            + x.ln()
-            + adaptive_simpson_0(
-                &|t: f64| {
-                    if t == 0.0 {
-                        0.0
-                    } else {
-                        // (cos t - 1)/t = -2 sin^2(t/2)/t, no
-                        // cancellation near t = 0.
-                        -2.0 * (0.5 * t).sin().powi(2) / t
-                    }
-                },
-                x,
-            )
+        // As in Si: integrate cos(t)/t from the series
+        // anchor at 4 in the gap between series and
+        // asymptotic accuracy (proof20/27).
+        cosine_integral(4.0).unwrap_or(0.0) + adaptive_simpson_range(&|t: f64| t.cos() / t, 4.0, x)
     } else {
         // Ci(x) = f(x) sin x - g(x) cos x, f/g as in Si.
         let mut f = 0.0;
