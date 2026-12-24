@@ -1271,6 +1271,20 @@ pub const MAX_BINOMIAL_N: u32 = 100_000;
 /// difference both cancel ~n-magnitude terms at the mode
 /// for large n. Small k or n-k goes through ln_beta, whose
 /// small-parameter expansion stays accurate there.
+/// Stirling correction of ln C(n, k) beyond the
+/// -n KL - (1/2) ln(2 pi n q (1-q)) form:
+/// [1/(12n) - 1/(12k) - 1/(12(n-k))]
+/// - [1/(360 n^3) - 1/(360 k^3) - 1/(360 (n-k)^3)]
+/// + [1/(1260 n^5) - ...]. Keeping only the first
+/// bracket left the PMFs below 8.5e-8 relative off at
+/// the 32-count cell threshold (proof26).
+fn ln_choose_stirling_corr(nf: f64, kf: f64) -> f64 {
+    let mf = nf - kf;
+    (1.0 / nf - 1.0 / kf - 1.0 / mf) / 12.0
+        - (1.0 / nf.powi(3) - 1.0 / kf.powi(3) - 1.0 / mf.powi(3)) / 360.0
+        + (1.0 / nf.powi(5) - 1.0 / kf.powi(5) - 1.0 / mf.powi(5)) / 1260.0
+}
+
 fn ln_binomial_pmf(n: u32, k: u32, p: f64) -> Option<f64> {
     let (nf, kf) = (n as f64, k as f64);
     if k == 0 {
@@ -1289,7 +1303,7 @@ fn ln_binomial_pmf(n: u32, k: u32, p: f64) -> Option<f64> {
     let q = kf / nf;
     // KL(q || p) with ln1p ratios so q ~ p stays accurate.
     let kl = q * ((q - p) / p).ln_1p() + (1.0 - q) * ((p - q) / (1.0 - p)).ln_1p();
-    let corr = 1.0 / (12.0 * nf) - 1.0 / (12.0 * kf) - 1.0 / (12.0 * (nf - kf));
+    let corr = ln_choose_stirling_corr(nf, kf);
     Some(-nf * kl - 0.5 * (2.0 * std::f64::consts::PI * nf * q * (1.0 - q)).ln() + corr)
 }
 
@@ -1301,7 +1315,11 @@ pub fn binomial_pmf(n: u32, k: u32, p: f64) -> Option<f64> {
     if k > n || !(0.0..=1.0).contains(&p) {
         return None;
     }
-    if n > MAX_BINOMIAL_N && p > 0.0 && p < 1.0 {
+    if p > 0.0 && p < 1.0 && (n > MAX_BINOMIAL_N || k.min(n - k) >= 32) {
+        // KL/Stirling form: the log-coefficient sum below
+        // cancels ~n-magnitude terms at the mode and was
+        // 1.5e-9 relative off at n = 100000 (proof26), so
+        // it now serves only small cells.
         return Some(ln_binomial_pmf(n, k, p)?.exp().clamp(0.0, 1.0));
     }
     if p == 0.0 {
@@ -1689,9 +1707,14 @@ pub fn normal_pdf(z: f64) -> f64 {
     (-0.5 * z * z).exp() / (2.0 * std::f64::consts::PI).sqrt()
 }
 
-/// Inverse standard normal CDF (Acklam's rational
-/// approximation, |error| < 1.15e-9 in z). `None` outside
-/// the open interval (0, 1).
+/// Inverse standard normal CDF: Acklam's rational
+/// approximation (|error| < 1.15e-9 in z) refined by
+/// Halley steps against the erfc-based [`normal_cdf`],
+/// which brings z to f64 precision across the range
+/// where the tail probability itself is representable
+/// (proof26: the unrefined value was ~1e-9 off and
+/// safety-stock / newsvendor quantiles inherited it).
+/// `None` outside the open interval (0, 1).
 pub fn normal_inverse_cdf(p: f64) -> Option<f64> {
     if !(p > 0.0 && p < 1.0) {
         return None;
@@ -1726,7 +1749,7 @@ pub fn normal_inverse_cdf(p: f64) -> Option<f64> {
         3.754_408_661_907_416,
     ];
     let p_low = 0.02425;
-    let z = if p < p_low {
+    let z0 = if p < p_low {
         let q = (-2.0 * p.ln()).sqrt();
         (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
             / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
@@ -1740,6 +1763,35 @@ pub fn normal_inverse_cdf(p: f64) -> Option<f64> {
         -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
             / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
     };
+    if !z0.is_finite() {
+        return None;
+    }
+    // Halley refinement on the small tail q = min(p, 1-p)
+    // (1 - p is exact for p > 1/2 by Sterbenz): solve
+    // Q(a) = q for a = |z|, Q the survival function,
+    // whose erfc form keeps full relative accuracy.
+    // Guards keep the Acklam value where the tail or pdf
+    // underflows (p below ~1e-300), where no f64 tail
+    // probability exists to refine against.
+    let q = if p < 0.5 { p } else { 1.0 - p };
+    let mut a = z0.abs();
+    for _ in 0..3 {
+        let tail = normal_cdf(-a);
+        let pdf = normal_pdf(a);
+        if !(tail > 0.0 && pdf > 0.0) {
+            break;
+        }
+        let step = (tail - q) / pdf;
+        if !step.is_finite() || step.abs() > 1.0 {
+            break;
+        }
+        let denom = 1.0 - 0.5 * a * step;
+        if denom == 0.0 {
+            break;
+        }
+        a += step / denom;
+    }
+    let z = if p < 0.5 { -a } else { a };
     z.is_finite().then_some(z)
 }
 
@@ -1758,20 +1810,21 @@ pub fn poisson_pmf(lambda: f64, k: u32) -> Option<f64> {
     if lambda == 0.0 {
         return Some(if k == 0 { 1.0 } else { 0.0 });
     }
-    if lambda > MAX_POISSON_LAMBDA || k > MAX_BINOMIAL_N {
+    if k >= 32 {
         // KL/Stirling form: -lambda + k ln lambda -
         // lgamma(k+1) cancels ~k ln k terms at the mode
-        // for large k. ln pmf = -(lambda-k) + k ln(lambda/k)
-        // - (1/2) ln(2 pi k) - 1/(12k) + 1/(360 k^3).
+        // for large k (2.2e-10 relative off at
+        // lambda = k = 100000, proof26), so use it
+        // whenever k >= 32, not only past the caps.
+        // ln pmf = -(lambda-k) + k ln(lambda/k)
+        // - (1/2) ln(2 pi k) - 1/(12k) + 1/(360 k^3)
+        // - 1/(1260 k^5).
         let kf = k as f64;
-        let ln_pmf = if k < 32 {
-            -lambda + kf * lambda.ln() - ln_gamma(kf + 1.0)?
-        } else {
-            -(lambda - kf) + kf * (lambda.ln() - kf.ln())
-                - 0.5 * (2.0 * std::f64::consts::PI * kf).ln()
-                - 1.0 / (12.0 * kf)
-                + 1.0 / (360.0 * kf * kf * kf)
-        };
+        let ln_pmf = -(lambda - kf) + kf * (lambda.ln() - kf.ln())
+            - 0.5 * (2.0 * std::f64::consts::PI * kf).ln()
+            - 1.0 / (12.0 * kf)
+            + 1.0 / (360.0 * kf.powi(3))
+            - 1.0 / (1260.0 * kf.powi(5));
         return Some(ln_pmf.exp().clamp(0.0, 1.0));
     }
     let ln_fact = ln_gamma(k as f64 + 1.0)?;
@@ -2200,7 +2253,11 @@ pub fn negative_binomial_pmf(k: u32, r: u32, p: f64) -> Option<f64> {
         return Some(if k == 0 { 1.0 } else { 0.0 });
     }
     let (kf, rf) = (k as f64, r as f64);
-    let ln_pmf = if r > MAX_DISTRIBUTION_N || k > MAX_DISTRIBUTION_N {
+    // KL/ln_beta forms at every size: the lgamma-difference
+    // route below the caps cancelled ~k ln k terms at the
+    // mode (1.1e-11 relative off at k = r = 50000,
+    // proof26).
+    let ln_pmf = {
         if k.min(r) < 32 {
             // C(k+r-1, k) = 1 / ((k+r) B(r, k+1)).
             -crate::applied::ln_beta(rf, kf + 1.0)? - (kf + rf).ln()
@@ -2214,12 +2271,9 @@ pub fn negative_binomial_pmf(k: u32, r: u32, p: f64) -> Option<f64> {
             let q = kf / nf;
             let prob = 1.0 - p;
             let kl = q * ((q - prob) / prob).ln_1p() + (1.0 - q) * ((prob - q) / p).ln_1p();
-            let corr = 1.0 / (12.0 * nf) - 1.0 / (12.0 * kf) - 1.0 / (12.0 * (nf - kf));
+            let corr = ln_choose_stirling_corr(nf, kf);
             -nf * kl - 0.5 * (2.0 * std::f64::consts::PI * nf * q * (1.0 - q)).ln() + corr + p.ln()
         }
-    } else {
-        let ln_coeff = ln_gamma(kf + rf)? - ln_gamma(rf)? - ln_gamma(kf + 1.0)?;
-        ln_coeff + rf * p.ln() + kf * (-p).ln_1p()
     };
     Some(ln_pmf.exp().clamp(0.0, 1.0))
 }
@@ -2240,13 +2294,6 @@ pub fn negative_binomial_cdf(k: u32, r: u32, p: f64) -> Option<f64> {
     regularized_beta_xy(p, 1.0 - p, r as f64, k as f64 + 1.0)
 }
 
-fn ln_choose(n: u32, k: u32) -> Option<f64> {
-    if k > n {
-        return None;
-    }
-    Some(ln_gamma((n + 1) as f64)? - ln_gamma((k + 1) as f64)? - ln_gamma((n - k + 1) as f64)?)
-}
-
 /// Hypergeometric PMF: drawing `draws` items without
 /// replacement from a population of `population` containing
 /// `successes` marked items, probability of exactly `k`
@@ -2261,13 +2308,15 @@ pub fn hypergeometric_pmf(k: u32, population: u32, successes: u32, draws: u32) -
     if k < lo || k > hi {
         return Some(0.0);
     }
-    if population > MAX_DISTRIBUTION_N {
+    {
         // KL/Stirling form over the 2x2 table (cells k,
         // successes-k, draws-k, population-successes-draws+k
-        // against independence expectations): the three
-        // ln_choose lgamma differences cancel ~population
-        // terms at the mode. Small cells go through ln_beta
-        // ln_choose, whose expansion stays accurate there.
+        // against independence expectations) at every
+        // population: the three ln_choose lgamma
+        // differences cancel ~population terms at the mode
+        // (3e-11 relative off below the old cap, proof26).
+        // Small cells go through ln_beta ln_choose, whose
+        // expansion stays accurate there.
         let (nf, sf, df, kf) = (population as f64, successes as f64, draws as f64, k as f64);
         let cells = [kf, sf - kf, df - kf, nf - sf - df + kf];
         if cells.iter().all(|c| *c >= 32.0) {
@@ -2284,9 +2333,8 @@ pub fn hypergeometric_pmf(k: u32, population: u32, successes: u32, draws: u32) -
                 .sum();
             // Stirling prefactors of the three ln_choose.
             let pref = |n: f64, kk: f64| {
-                -0.5 * (2.0 * std::f64::consts::PI * kk * (n - kk) / n).ln() + 1.0 / (12.0 * n)
-                    - 1.0 / (12.0 * kk)
-                    - 1.0 / (12.0 * (n - kk))
+                -0.5 * (2.0 * std::f64::consts::PI * kk * (n - kk) / n).ln()
+                    + ln_choose_stirling_corr(n, kk)
             };
             let ln = -kl + pref(sf, kf) + pref(nf - sf, df - kf) - pref(nf, df);
             return Some(ln.exp().clamp(0.0, 1.0));
@@ -2299,11 +2347,8 @@ pub fn hypergeometric_pmf(k: u32, population: u32, successes: u32, draws: u32) -
         };
         let ln = ln_choose_beta(successes, k)? + ln_choose_beta(population - successes, draws - k)?
             - ln_choose_beta(population, draws)?;
-        return Some(ln.exp().clamp(0.0, 1.0));
+        Some(ln.exp().clamp(0.0, 1.0))
     }
-    let ln = ln_choose(successes, k)? + ln_choose(population - successes, draws - k)?
-        - ln_choose(population, draws)?;
-    Some(ln.exp().clamp(0.0, 1.0))
 }
 
 /// Hypergeometric CDF: at most `k` marked items, summed from

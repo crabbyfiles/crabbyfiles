@@ -2852,7 +2852,7 @@ pub fn parametric_var_es(mean: f64, volatility: f64, confidence: f64) -> Option<
     {
         return None;
     }
-    let z = normal_quantile_approx(1.0 - confidence)?;
+    let z = crate::analysis::normal_inverse_cdf(1.0 - confidence)?;
     let var = -(mean + volatility * z);
     let phi = (-0.5 * z * z).exp() / (2.0 * std::f64::consts::PI).sqrt();
     let es = -mean + volatility * phi / (1.0 - confidence);
@@ -2881,7 +2881,7 @@ pub fn cornish_fisher_var_es(
     {
         return None;
     }
-    let z = normal_quantile_approx(1.0 - confidence)?;
+    let z = crate::analysis::normal_inverse_cdf(1.0 - confidence)?;
     let z_cf = z + (z * z - 1.0) * skewness / 6.0 + (z * z * z - 3.0 * z) * excess_kurtosis / 24.0
         - (2.0 * z * z * z - 5.0 * z) * skewness * skewness / 36.0;
     if !z_cf.is_finite() {
@@ -3027,7 +3027,7 @@ pub fn portfolio_var_es(
         return None;
     }
     let (var, es) = parametric_var_es(port_mean, vol, confidence)?;
-    let z = normal_quantile_approx(1.0 - confidence)?;
+    let z = crate::analysis::normal_inverse_cdf(1.0 - confidence)?;
     // Component VaR_i = -w_i·μ_i - z · w_i·(Σw)_i / σ_p,
     // with the marginal-volatility term in scaled units.
     let components: Vec<f64> = (0..n)

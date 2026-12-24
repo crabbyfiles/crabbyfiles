@@ -95,14 +95,54 @@ fn proof26_digamma_trigamma_series_truncation() {
 // relative off).
 #[test]
 fn proof26_bessel_j_cancellation_and_crossover() {
-    rel_close(bessel_j0(15.0).unwrap(), -0.014_224_472_826_780_773, 1e-13, "J0(15)");
-    rel_close(bessel_j1(15.0).unwrap(), 0.205_104_038_613_522_76, 1e-13, "J1(15)");
-    rel_close(bessel_j0(18.0).unwrap(), -0.013_355_805_721_984_111, 1e-13, "J0(18)");
-    rel_close(bessel_j1(20.0).unwrap(), 0.066_833_124_175_850_05, 1e-13, "J1(20)");
-    rel_close(bessel_j0(21.0).unwrap(), 0.036_579_071_000_862_74, 1e-13, "J0(21)");
-    rel_close(bessel_j1(21.0).unwrap(), 0.171_120_272_763_900_1, 1e-13, "J1(21)");
-    rel_close(bessel_j0(30.0).unwrap(), -0.086_367_983_581_040_21, 1e-13, "J0(30)");
-    rel_close(bessel_j1(30.0).unwrap(), -0.118_751_062_616_622_94, 1e-13, "J1(30)");
+    rel_close(
+        bessel_j0(15.0).unwrap(),
+        -0.014_224_472_826_780_773,
+        1e-13,
+        "J0(15)",
+    );
+    rel_close(
+        bessel_j1(15.0).unwrap(),
+        0.205_104_038_613_522_76,
+        1e-13,
+        "J1(15)",
+    );
+    rel_close(
+        bessel_j0(18.0).unwrap(),
+        -0.013_355_805_721_984_111,
+        1e-13,
+        "J0(18)",
+    );
+    rel_close(
+        bessel_j1(20.0).unwrap(),
+        0.066_833_124_175_850_05,
+        1e-13,
+        "J1(20)",
+    );
+    rel_close(
+        bessel_j0(21.0).unwrap(),
+        0.036_579_071_000_862_74,
+        1e-13,
+        "J0(21)",
+    );
+    rel_close(
+        bessel_j1(21.0).unwrap(),
+        0.171_120_272_763_900_1,
+        1e-13,
+        "J1(21)",
+    );
+    rel_close(
+        bessel_j0(30.0).unwrap(),
+        -0.086_367_983_581_040_21,
+        1e-13,
+        "J0(30)",
+    );
+    rel_close(
+        bessel_j1(30.0).unwrap(),
+        -0.118_751_062_616_622_94,
+        1e-13,
+        "J1(30)",
+    );
 }
 
 // gamma_pdf's Stirling form (shape >= 32) kept only the
@@ -282,9 +322,15 @@ fn proof26_poisson_pmf_mode_cancellation() {
 #[test]
 fn proof26_bivariate_normal_cdf_exact_kernel() {
     let third = bivariate_normal_cdf(0.0, 0.0, 0.5).unwrap();
-    assert!((third - 1.0 / 3.0).abs() < 1e-12, "bvncdf(0,0,0.5)={third:e}");
+    assert!(
+        (third - 1.0 / 3.0).abs() < 1e-12,
+        "bvncdf(0,0,0.5)={third:e}"
+    );
     let sixth = bivariate_normal_cdf(0.0, 0.0, -0.5).unwrap();
-    assert!((sixth - 1.0 / 6.0).abs() < 1e-12, "bvncdf(0,0,-0.5)={sixth:e}");
+    assert!(
+        (sixth - 1.0 / 6.0).abs() < 1e-12,
+        "bvncdf(0,0,-0.5)={sixth:e}"
+    );
     rel_close(
         bivariate_normal_cdf(1.0, 1.0, 0.0).unwrap(),
         0.707_860_981_737_141,
@@ -331,7 +377,22 @@ fn proof26_gauss_rule_moments() {
 // accurate the Lanczos sum was.
 #[test]
 fn proof26_gamma_large_argument() {
-    rel_close(eval("gamma(170)"), 4.269_068_009_004_705_3e304, 1e-14, "gamma(170)");
-    rel_close(eval("gamma(150)"), 3.808_922_637_630_569_7e260, 1e-14, "gamma(150)");
-    rel_close(eval("gamma(20.5)"), 5.406_242_982_335_075e17, 1e-14, "gamma(20.5)");
+    rel_close(
+        eval("gamma(170)"),
+        4.269_068_009_004_705_3e304,
+        1e-14,
+        "gamma(170)",
+    );
+    rel_close(
+        eval("gamma(150)"),
+        3.808_922_637_630_569_7e260,
+        1e-14,
+        "gamma(150)",
+    );
+    rel_close(
+        eval("gamma(20.5)"),
+        5.406_242_982_335_075e17,
+        1e-14,
+        "gamma(20.5)",
+    );
 }

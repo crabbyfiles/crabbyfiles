@@ -2716,7 +2716,12 @@ pub fn clip_polygon_convex(subject: &[Point], clip: &[Point]) -> Option<Vec<Poin
 // Copulas and extreme-value distributions
 // =====================================================================
 
-use crate::leap14::{normal_cdf_approx, normal_quantile_approx};
+// Exact erfc-based normal CDF/quantile, not the Leap-14
+// documented approximations: the Gaussian copula CDF,
+// pdf and conditional CDF are deterministic values and
+// inherited ~1e-9..1e-7 errors from the approximations
+// (proof26).
+use crate::analysis::{normal_cdf, normal_inverse_cdf};
 
 /// A bivariate copula: the dependence structure of a pair
 /// `(U, V)` with uniform margins, separated from the margins
@@ -2837,8 +2842,8 @@ impl Copula {
             Copula::Comonotonic => u.min(v),
             Copula::Countermonotonic => (u + v - 1.0).max(0.0),
             Copula::Gaussian { rho } => {
-                let h = normal_quantile_approx(u)?;
-                let k = normal_quantile_approx(v)?;
+                let h = normal_inverse_cdf(u)?;
+                let k = normal_inverse_cdf(v)?;
                 bivariate_normal_cdf(h, k, rho)?
             }
             Copula::Clayton { theta } => {
@@ -2912,8 +2917,8 @@ impl Copula {
             Copula::Independence => 1.0,
             Copula::Comonotonic | Copula::Countermonotonic => return None,
             Copula::Gaussian { rho } => {
-                let x = normal_quantile_approx(u)?;
-                let y = normal_quantile_approx(v)?;
+                let x = normal_inverse_cdf(u)?;
+                let y = normal_inverse_cdf(v)?;
                 // (1-rho)(1+rho) and (x-y)^2 + 2(1-rho)xy:
                 // 1 - rho^2 and x^2 - 2 rho xy + y^2 both
                 // cancelled at rho = 1 - 1e-13, x = y.
@@ -3000,9 +3005,9 @@ impl Copula {
                 }
             }
             Copula::Gaussian { rho } => {
-                let x = normal_quantile_approx(u)?;
-                let y = normal_quantile_approx(v)?;
-                normal_cdf_approx((y - rho * x) / ((1.0 - rho) * (1.0 + rho)).sqrt())?
+                let x = normal_inverse_cdf(u)?;
+                let y = normal_inverse_cdf(v)?;
+                normal_cdf((y - rho * x) / ((1.0 - rho) * (1.0 + rho)).sqrt())
             }
             Copula::Clayton { theta } => {
                 let ln_s = clayton_ln_s(theta, u, v);
@@ -3208,8 +3213,8 @@ impl Copula {
                     let x = z1;
                     let y = rho * z1 + (1.0 - rho * rho).sqrt() * z2;
                     (
-                        normal_cdf_approx(x)?.clamp(1e-12, 1.0 - 1e-12),
-                        normal_cdf_approx(y)?.clamp(1e-12, 1.0 - 1e-12),
+                        normal_cdf(x).clamp(1e-12, 1.0 - 1e-12),
+                        normal_cdf(y).clamp(1e-12, 1.0 - 1e-12),
                     )
                 }
                 Copula::Clayton { theta } => {
@@ -3314,10 +3319,13 @@ fn adaptive_simpson<F: Fn(f64) -> f64>(
 
 /// Bivariate standard normal CDF `P(X <= h, Y <= k)` with
 /// correlation `rho`, by conditioning:
-/// `int phi(x) Phi((k - rho x)/sqrt(1-rho^2)) dx`.
-/// Accuracy is bounded by the Leap-14 normal CDF
-/// approximation (~1e-7), which is documented rather than
-/// hidden.
+/// `int phi(x) Phi((k - rho x)/sqrt(1-rho^2)) dx`, with
+/// the erfc-based exact [`crate::analysis::normal_cdf`]
+/// as the kernel. (It previously integrated the Leap-14
+/// Abramowitz-Stegun approximation, |error| < 1.5e-7,
+/// under a 1e-11 Simpson tolerance: P(X<=0, Y<=0) at
+/// rho = 1/2 read 0.33333333498 instead of exactly 1/3,
+/// proof26.)
 pub fn bivariate_normal_cdf(h: f64, k: f64, rho: f64) -> Option<f64> {
     if !h.is_finite() || !k.is_finite() || !rho.is_finite() || rho.abs() >= 1.0 {
         return None;
@@ -3333,10 +3341,10 @@ pub fn bivariate_normal_cdf(h: f64, k: f64, rho: f64) -> Option<f64> {
         // inf, and unwrap_or(0.0) turned a saturated 1 into
         // 0. Beyond +-40 the CDF is 0/1 to f64 precision.
         let z = ((k - rho * x) / s).clamp(-40.0, 40.0);
-        phi * normal_cdf_approx(z).unwrap_or(if z > 0.0 { 1.0 } else { 0.0 })
+        phi * normal_cdf(z)
     };
     let hi = h.min(10.0);
-    let val = adaptive_simpson(&integrand, -10.0, hi, 1e-11, 24)?;
+    let val = adaptive_simpson(&integrand, -10.0, hi, 1e-13, 24)?;
     if !val.is_finite() || val < -1e-9 || val > 1.0 + 1e-9 {
         return None;
     }

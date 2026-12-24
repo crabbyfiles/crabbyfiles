@@ -2700,14 +2700,94 @@ pub fn lgamma(x: f64) -> Result<f64, CalcError> {
     }
 }
 
-/// Gamma function via the Lanczos approximation (g = 7,
-/// 9 coefficients; reflection for x < 0.5). Poles at
-/// non-positive integers are a domain error.
+/// Gamma(x) for x > 0 in BigFloat arithmetic: recurrence
+/// shift to z >= 32, Stirling series for ln Gamma(z)
+/// through z^-9, exp, divide the recurrence product back
+/// out. Exponentiating the f64 lgamma instead capped the
+/// relative accuracy at the f64 spacing of the log value
+/// (~1.1e-13 at x = 170, proof26). `None` when the
+/// BigFloat route refuses (ln Gamma past the exp cap),
+/// leaving classification to the log-space path.
+fn gamma_bigfloat(x: f64) -> Option<crate::leap14::BigFloat> {
+    use crate::leap14::{bigfloat_exp, bigfloat_ln, bigfloat_pi, BigFloat};
+    const PREC: usize = 192;
+    let bf = |v: f64| BigFloat::from_f64(v, PREC);
+    let bi = |v: i64| BigFloat::from_i64(v, PREC);
+    let shift = if x < 32.0 {
+        (32.0 - x).ceil() as i64
+    } else {
+        0
+    };
+    let z = bf(x)?.add(&bi(shift)?)?;
+    // ln Gamma(z) = (z - 1/2) ln z - z + (1/2) ln(2 pi)
+    //   + 1/(12z) - 1/(360 z^3) + 1/(1260 z^5)
+    //   - 1/(1680 z^7) + 1/(1188 z^9) - ...
+    let inv = z.reciprocal()?;
+    let inv2 = inv.mul(&inv)?;
+    let corr =
+        inv.mul(
+            &bi(1)?.div(&bi(12)?)?.add(
+                &inv2.mul(&bi(-1)?.div(&bi(360)?)?.add(
+                    &inv2.mul(&bi(1)?.div(&bi(1260)?)?.add(
+                        &inv2.mul(&bi(-1)?.div(&bi(1680)?)?.add(&inv2.div(&bi(1188)?)?)?)?,
+                    )?)?,
+                )?)?,
+            )?,
+        )?;
+    let half = bi(1)?.div(&bi(2)?)?;
+    let ln_two_pi = bigfloat_ln(&bigfloat_pi(PREC)?.mul(&bi(2)?)?)?;
+    let ln_gamma = z
+        .sub(&half)?
+        .mul(&bigfloat_ln(&z)?)?
+        .sub(&z)?
+        .add(&half.mul(&ln_two_pi)?)?
+        .add(&corr)?;
+    let mut value = bigfloat_exp(&ln_gamma)?;
+    for i in 0..shift {
+        value = value.div(&bf(x)?.add(&bi(i)?)?)?;
+    }
+    Some(value)
+}
+
+/// Gamma function: BigFloat Stirling evaluation (see
+/// [`gamma_bigfloat`]) with reflection for x < 0, falling
+/// back to the Lanczos log-space magnitude where the
+/// BigFloat route refuses. Poles at non-positive
+/// integers are a domain error.
 pub fn gamma(x: f64) -> Result<f64, CalcError> {
     if x <= 0.0 && x.fract() == 0.0 {
         return Err(CalcError::Domain(
             "gamma has poles at non-positive integers".into(),
         ));
+    }
+    if x.is_finite() && x > 0.0 {
+        if let Some(v) = gamma_bigfloat(x).and_then(|g| g.to_f64()) {
+            return Ok(v);
+        }
+        // BigFloat value exists but does not fit f64, or
+        // the route refused: fall through to the
+        // log-space classification below.
+    }
+    if x.is_finite() && x < 0.0 {
+        // Reflection Gamma(x) = pi / (sin(pi x) Gamma(1-x)).
+        // Reduce x mod 1 exactly before the sine: forming
+        // pi*x at x ~ -170 rounded the argument by ~1e-14
+        // rad, which is the whole sine near a pole.
+        let rounded = x.round();
+        let frac = x - rounded;
+        let sin_pi_x = (std::f64::consts::PI * frac).sin()
+            * if (rounded as i64) % 2 == 0 { 1.0 } else { -1.0 };
+        if sin_pi_x != 0.0 {
+            use crate::leap14::{bigfloat_pi, BigFloat};
+            let reflected = (|| {
+                let g = gamma_bigfloat(1.0 - x)?;
+                let denom = BigFloat::from_f64(sin_pi_x, 192)?.mul(&g)?;
+                bigfloat_pi(192)?.div(&denom)?.to_f64()
+            })();
+            if let Some(v) = reflected {
+                return Ok(v);
+            }
+        }
     }
     // Magnitude in log space (reflection for x < 0.5), so
     // finite boundary values (gamma(171.5), gamma(-170.5))

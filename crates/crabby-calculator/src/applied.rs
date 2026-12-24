@@ -83,7 +83,10 @@ pub fn digamma(x: f64) -> Option<f64> {
     }
     let mut acc = 0.0;
     let mut v = x;
-    while v < 10.0 {
+    // Shift to v >= 20, not 10: the first omitted Bernoulli
+    // term at v = 10 is ~2e-14 absolute, which is 3e-13
+    // relative where psi itself is small (proof26).
+    while v < 20.0 {
         acc -= 1.0 / v;
         v += 1.0;
     }
@@ -117,7 +120,9 @@ pub fn trigamma(x: f64) -> Option<f64> {
     }
     let mut acc = 0.0;
     let mut v = x;
-    while v < 10.0 {
+    // Shift to v >= 20, not 10: the first omitted Bernoulli
+    // term at v = 10 is ~2.5e-14 absolute (proof26).
+    while v < 20.0 {
         acc += 1.0 / (v * v);
         v += 1.0;
     }
@@ -146,43 +151,51 @@ pub(crate) fn ln_beta(a: f64, b: f64) -> Option<f64> {
         return None;
     }
     let (small, large) = if a <= b { (a, b) } else { (b, a) };
-    // Engage the expansions before cancellation, not just
-    // before overflow: lgamma(1e18 + 1) == lgamma(1e18) in
-    // f64, so B(1e18, 1) read 1 instead of 1e-18.
-    if large <= 1e6 {
-        return Some(lgamma(a).ok()? + lgamma(b).ok()? - lgamma(a + b).ok()?);
+    // Stirling correction 1/(12z) - 1/(360 z^3)
+    // + 1/(1260 z^5) - 1/(1680 z^7) of ln Gamma(z); at
+    // z >= 32 the omitted term is below 3e-17.
+    let corr = |z: f64| {
+        1.0 / (12.0 * z) - 1.0 / (360.0 * z.powi(3)) + 1.0 / (1260.0 * z.powi(5))
+            - 1.0 / (1680.0 * z.powi(7))
+    };
+    if small >= 32.0 {
+        // Both parameters large: Stirling in scaled form
+        // so a + b never materialises. The raw lgamma
+        // difference cancelled ~a ln a terms and put
+        // beta(500,500) 4.5e-13 relative off (proof26);
+        // engage the expansion at 32, not past 1e6.
+        let m = large;
+        let (as_, bs) = (a / m, b / m);
+        let s = as_ + bs;
+        let inv_s = (1.0 / m) / s;
+        return Some(
+            (a - 0.5) * (as_ / s).ln() + (b - 0.5) * (bs / s).ln() - 0.5 * (m.ln() + s.ln())
+                + 0.5 * (2.0 * std::f64::consts::PI).ln()
+                + corr(a)
+                + corr(b)
+                - (inv_s / 12.0 - inv_s.powi(3) / 360.0 + inv_s.powi(5) / 1260.0
+                    - inv_s.powi(7) / 1680.0),
+        );
     }
-    if small <= 1e3 {
-        // ln Gamma(large + small) - ln Gamma(large)
-        //   = small*ln(large) + small(small-1)/(2*large)
-        //     - small(small-1)(2*small-1)/(12*large^2) + ...
-        // (Stirling expansion; the correction terms vanish
-        // when large >> small, the only way to reach here
-        // with a small parameter.)
+    if large >= 32.0 {
+        // One parameter small: ln Gamma(large + small)
+        // - ln Gamma(large) as a Stirling difference,
+        //   small*ln(large)
+        //   + (large + small - 1/2) ln1p(small/large)
+        //   - small + corr(large + small) - corr(large),
+        // so no lgamma of a large argument is formed
+        // (lgamma(1e18 + 1) == lgamma(1e18) in f64, so
+        // B(1e18, 1) read 1 instead of 1e-18, and at
+        // large ~ 2e5 the lgamma spacing alone cost
+        // ~5e-10 in ln B).
         let s = small;
         let l = large;
         return Some(
-            lgamma(s).ok()? - s * l.ln() - s * (s - 1.0) / (2.0 * l)
-                + s * (s - 1.0) * (2.0 * s - 1.0) / (12.0 * l * l),
+            lgamma(s).ok()?
+                - (s * l.ln() + (l + s - 0.5) * (s / l).ln_1p() - s + corr(l + s) - corr(l)),
         );
     }
-    // Both parameters huge: Stirling in scaled form so a + b
-    // never materialises.
-    let m = large;
-    let (as_, bs) = (a / m, b / m);
-    let s = as_ + bs;
-    let tail = if a + b > 0.0 && (a + b).is_finite() {
-        1.0 / (12.0 * (a + b))
-    } else {
-        0.0
-    };
-    Some(
-        (a - 0.5) * (as_ / s).ln() + (b - 0.5) * (bs / s).ln() - 0.5 * (m * s).ln()
-            + 0.5 * (2.0 * std::f64::consts::PI).ln()
-            + 1.0 / (12.0 * a)
-            + 1.0 / (12.0 * b)
-            - tail,
-    )
+    Some(lgamma(a).ok()? + lgamma(b).ok()? - lgamma(a + b).ok()?)
 }
 
 /// Beta function B(a, b) = Gamma(a)Gamma(b)/Gamma(a+b), a,b > 0,
@@ -395,6 +408,7 @@ pub(crate) fn regularized_incomplete_beta_xy(x: f64, y: f64, a: f64, b: f64) -> 
                     + 0.5 * (a.ln() + b.ln() - s.ln() - (2.0 * std::f64::consts::PI).ln())
                     - (1.0 / a + 1.0 / b - 1.0 / s) / 12.0
                     + (1.0 / (a * a * a) + 1.0 / (b * b * b) - 1.0 / (s * s * s)) / 360.0
+                    - (1.0 / a.powi(5) + 1.0 / b.powi(5) - 1.0 / s.powi(5)) / 1260.0
                     - shape.ln(),
             )
         } else if shape == b && b <= 1e3 && a > 1e6 {
@@ -745,21 +759,63 @@ fn bessel_j_series(nu: u32, x: f64) -> f64 {
     sum
 }
 
+/// (J0(x), J1(x)) by Miller backward recurrence with the
+/// normalisation J0 + 2 (J2 + J4 + ...) = 1. The power
+/// series cancels catastrophically in this range (terms
+/// peak ~1e7 at x = 20, leaving J1(20) 8.9e-9 relative
+/// off) and the Hankel expansion is not yet converged
+/// just past x = 20 (J0(21) 1.3e-10 off), so neither
+/// neighbour route is accurate across (4, 60] (proof26).
+fn bessel_j01_miller(x: f64) -> (f64, f64) {
+    // Start far enough above x that the seed error is
+    // damped below f64 resolution by the time the
+    // recurrence reaches order 0.
+    let start = x.ceil() as usize + 60;
+    let (mut j_next, mut j_cur) = (0.0f64, 1.0f64); // J_{k+1}, J_k
+    let (mut j0, mut j1, mut even_sum) = (0.0f64, 0.0f64, 0.0f64);
+    for k in (0..=start).rev() {
+        if k == 0 {
+            j0 = j_cur;
+        } else if k == 1 {
+            j1 = j_cur;
+        } else if k % 2 == 0 {
+            even_sum += j_cur;
+        }
+        if k == 0 {
+            break;
+        }
+        let j_prev = (2.0 * k as f64 / x) * j_cur - j_next;
+        j_next = j_cur;
+        j_cur = j_prev;
+        if j_cur.abs() > 1e250 {
+            j_cur *= 1e-250;
+            j_next *= 1e-250;
+            j0 *= 1e-250;
+            j1 *= 1e-250;
+            even_sum *= 1e-250;
+        }
+    }
+    let norm = j0 + 2.0 * even_sum;
+    (j0 / norm, j1 / norm)
+}
+
 fn bessel_j_asymptotic(nu: u32, x: f64) -> f64 {
-    // Hankel expansion for x > 20 (series cancellation would
-    // otherwise eat the result): J_nu ~ sqrt(2/(pi x)) *
+    // Hankel expansion for x > 60: J_nu ~ sqrt(2/(pi x)) *
     // [P cos(theta) - Q sin(theta)], theta = x - nu*pi/2 - pi/4.
     let mu = 4.0 * (nu as f64).powi(2);
     let mut p = 1.0;
     let mut q = 0.0;
     let mut term = 1.0;
-    for k in 1..=8u32 {
+    for k in 1..=30u32 {
         // term_k = prod (mu - (2j-1)^2) / (k! (8x)^k)
         term *= (mu - ((2 * k - 1) as f64).powi(2)) / (k as f64 * 8.0 * x);
         if k % 2 == 1 {
             q += if (k / 2) % 2 == 0 { term } else { -term };
         } else {
             p += if (k / 2) % 2 == 1 { -term } else { term };
+        }
+        if term.abs() < 1e-18 {
+            break;
         }
     }
     // theta = x - nu*pi/2 - pi/4, reduced accurately: libm
@@ -782,8 +838,10 @@ pub fn bessel_j0(x: f64) -> Option<f64> {
         return None;
     }
     let ax = x.abs();
-    fin(if ax <= 20.0 {
+    fin(if ax <= 4.0 {
         bessel_j_series(0, ax)
+    } else if ax <= 60.0 {
+        bessel_j01_miller(ax).0
     } else {
         bessel_j_asymptotic(0, ax)
     })
@@ -795,8 +853,10 @@ pub fn bessel_j1(x: f64) -> Option<f64> {
         return None;
     }
     let ax = x.abs();
-    let v = if ax <= 20.0 {
+    let v = if ax <= 4.0 {
         bessel_j_series(1, ax)
+    } else if ax <= 60.0 {
+        bessel_j01_miller(ax).1
     } else {
         bessel_j_asymptotic(1, ax)
     };
@@ -930,8 +990,22 @@ pub fn harmonic_number(n: u64, p: f64) -> Option<f64> {
     if n > 10_000_000 || !p.is_finite() {
         return None;
     }
-    let sum: f64 = (1..=n).map(|k| (k as f64).powf(-p)).sum();
-    fin(sum)
+    // Neumaier compensation: the plain sequential sum
+    // accumulated 7.4e-13 absolute rounding at n = 1e6,
+    // p = 1 (proof26). All terms are positive, so an
+    // infinite sum is a true overflow.
+    let (mut sum, mut compensation) = (0.0f64, 0.0f64);
+    for k in 1..=n {
+        let term = (k as f64).powf(-p);
+        let next = sum + term;
+        if sum.abs() >= term.abs() {
+            compensation += (sum - next) + term;
+        } else {
+            compensation += (term - next) + sum;
+        }
+        sum = next;
+    }
+    fin(sum + compensation)
 }
 
 // ---------- more distributions ----------
@@ -1037,6 +1111,7 @@ pub fn beta_pdf(x: f64, a: f64, b: f64) -> Option<f64> {
             - (1.0 - x).ln()
             - (1.0 / a + 1.0 / b - 1.0 / (m * ss)) / 12.0
             + (1.0 / (a * a * a) + 1.0 / (b * b * b) - (1.0 / (m * ss)).powi(3)) / 360.0
+            - (1.0 / a.powi(5) + 1.0 / b.powi(5) - (1.0 / (m * ss)).powi(5)) / 1260.0
     } else {
         // ln_beta (not the raw lgamma difference) covers a
         // single huge shape, where lgamma(a) overflows.
@@ -1123,9 +1198,15 @@ pub fn gamma_pdf(x: f64, shape: f64, scale: f64) -> Option<f64> {
         } else {
             ln_z - d
         };
+        // Stirling correction through 1/(1260 shape^5):
+        // keeping only -1/(12 shape) left the density
+        // 8.5e-8 relative off at the shape = 32 threshold
+        // (proof26).
         let ln = -scale.ln() - ln_z - 0.5 * ((2.0 * std::f64::consts::PI).ln() + shape.ln())
             + shape * bracket
-            - 1.0 / (12.0 * shape);
+            - 1.0 / (12.0 * shape)
+            + 1.0 / (360.0 * shape.powi(3))
+            - 1.0 / (1260.0 * shape.powi(5));
         return fin(ln.exp());
     }
     let ln = (shape - 1.0) * x.ln() - x / scale - lgamma(shape).ok()? - shape * scale.ln();
@@ -1262,8 +1343,15 @@ pub fn student_t_pdf(t: f64, df: f64) -> Option<f64> {
                 e.exp().ln_1p()
             }
         };
+        // ln Gamma(z+1/2) - ln Gamma(z) - (1/2) ln z =
+        // -1/(8z) + 1/(192 z^3) - 1/(640 z^5)
+        // + 17/(14336 z^7) - ...; stopping at z^-3 left
+        // the density 1.5e-9 relative off at df = 32
+        // (proof26).
         let ln = -0.5 * (2.0 * std::f64::consts::PI).ln() - 1.0 / (8.0 * z)
             + 1.0 / (192.0 * z * z * z)
+            - 1.0 / (640.0 * z.powi(5))
+            + 17.0 / (14336.0 * z.powi(7))
             - (z + 0.5) * ln_ratio;
         return fin(ln.exp());
     }
@@ -1385,6 +1473,7 @@ pub fn f_pdf(x: f64, d1: f64, d2: f64) -> Option<f64> {
             - ln_x
             - (1.0 / a + 1.0 / b - 1.0 / (m * ss)) / 12.0
             + (1.0 / (a * a * a) + 1.0 / (b * b * b) - (1.0 / (m * ss)).powi(3)) / 360.0
+            - (1.0 / a.powi(5) + 1.0 / b.powi(5) - (1.0 / (m * ss)).powi(5)) / 1260.0
     } else {
         // One shape small: -ln B via ln_beta's expansions,
         // a ln y + b ln(1-y) = -a sp(r) - b sp(-r) with

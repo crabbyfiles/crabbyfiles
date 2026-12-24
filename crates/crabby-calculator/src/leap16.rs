@@ -66,7 +66,7 @@
 //!
 //! [`Complex`]: crate::numeric::Complex
 
-use crate::leap14::normal_quantile_approx;
+use crate::analysis::normal_inverse_cdf;
 use crate::leap8::Xoshiro256;
 use crate::numeric::Complex;
 
@@ -3437,9 +3437,8 @@ pub fn qmc_integrate_replicated<F: Fn(&[f64]) -> f64>(
 }
 
 /// Estimate `E[f(Z)]` for `Z ~ N(0, I_dim)` by pushing QMC
-/// unit points through the inverse normal CDF (Leap-14's
-/// approximation). Points are kept off the exact 0/1 boundary
-/// by construction of the sequences; any that land there are
+/// unit points through the exact inverse normal CDF.
+/// Points are kept off the exact 0/1 boundary by construction of the sequences; any that land there are
 /// refused rather than clamped silently.
 pub fn qmc_gaussian_expectation<F: Fn(&[f64]) -> f64>(
     f: F,
@@ -3455,7 +3454,7 @@ pub fn qmc_gaussian_expectation<F: Fn(&[f64]) -> f64>(
             // Halton/Hammersley/LHS points lie in [0,1); the
             // Hammersley first coordinate can be exactly 0.
             let u = u.clamp(1e-12, 1.0 - 1e-12);
-            z.push(normal_quantile_approx(u)?);
+            z.push(normal_inverse_cdf(u)?);
         }
         let value = f(&z);
         if !finite(value) {
