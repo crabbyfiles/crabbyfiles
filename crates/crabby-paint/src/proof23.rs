@@ -98,7 +98,9 @@ mod tests {
             );
         }
         assert_eq!(gaussian_kernel_1d(0.1).len(), 3);
-        assert_eq!(gaussian_kernel_1d(8.0).len(), 15);
+        // Honest ceil(3 sigma) support (proof27 overturned
+        // the radius-7 truncation this pin recorded).
+        assert_eq!(gaussian_kernel_1d(8.0).len(), 49);
         assert_eq!(gaussian_kernel_1d(1.0).len(), 7);
     }
 
@@ -249,7 +251,9 @@ mod tests {
             );
         }
         assert!(Psf::gaussian(0.1).is_some());
-        assert!(Psf::gaussian(16.0).is_some());
+        // Support-truncating sigma refuses (proof27).
+        assert!(Psf::gaussian(16.0).is_none());
+        assert!(Psf::gaussian(10.0).is_some());
         for length in [MAX_PSF_SIDE as f32 + 0.01, 1_000.0] {
             assert!(
                 Psf::motion(length, 0.0).is_none(),
@@ -259,7 +263,8 @@ mod tests {
         for angle in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert!(Psf::motion(9.0, angle).is_none(), "motion angle {angle}");
         }
-        assert!(Psf::motion(MAX_PSF_SIDE as f32, 720.0).is_some());
+        assert!(Psf::motion(MAX_PSF_SIDE as f32, 720.0).is_none());
+        assert!(Psf::motion((MAX_PSF_SIDE - 1) as f32, 720.0).is_some());
         for radius in [(MAX_PSF_SIDE / 2) as f32 + 0.01, 100.0] {
             assert!(Psf::disk(radius).is_none(), "disk radius {radius} clamped");
         }
@@ -269,7 +274,8 @@ mod tests {
             assert!(Psf::airy(scale).is_none(), "airy scale {scale} clamped");
         }
         assert!(Psf::airy(0.2).is_some());
-        assert!(Psf::airy(8.0).is_some());
+        assert!(Psf::airy(8.0).is_none());
+        assert!(Psf::airy(3.8).is_some());
     }
 
     #[test]

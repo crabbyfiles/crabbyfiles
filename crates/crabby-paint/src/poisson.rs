@@ -352,8 +352,12 @@ pub fn alpha_matte(
         return None; // nothing to propagate between
     }
     let iterations_cap = max_iterations.clamp(1, MAX_POISSON_ITERATIONS);
+    // No unknowns: nothing to solve, so no iterations
+    // run; the report previously claimed the full cap
+    // ran and converged on a caller-asserted step edge
+    // (proof27).
     let work_cap_iters = if unknown.is_empty() {
-        iterations_cap
+        0
     } else {
         ((MAX_POISSON_WORK / unknown.len() as u64) as usize).clamp(1, iterations_cap)
     };

@@ -190,12 +190,47 @@ pub fn parse_icc(bytes: &[u8]) -> Result<IccSummary, String> {
     if !printable_sig(80) && bytes.get(80..84) != Some(&[0, 0, 0, 0]) {
         return Err("ICC creator signature is not printable ASCII".into());
     }
+    // CMM signature, same rule as creator (proof27);
+    // all-zero is the honest absent.
+    if !printable_sig(4) && bytes.get(4..8) != Some(&[0, 0, 0, 0]) {
+        return Err("ICC CMM signature is not printable ASCII".into());
+    }
+    // Creation date (six BE u16 at 24..36): all-zero is
+    // "unknown"; anything else must be a real calendar
+    // date/time, not e.g. 2023-02-29 (proof27).
+    {
+        let fields: Vec<u16> = (0..6)
+            .map(|i| u16::from_be_bytes([bytes[24 + i * 2], bytes[25 + i * 2]]))
+            .collect();
+        if fields.iter().any(|&v| v != 0) {
+            let (year, month, day, hour, minute, second) = (
+                fields[0], fields[1], fields[2], fields[3], fields[4], fields[5],
+            );
+            let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+            let days = match month {
+                1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+                4 | 6 | 9 | 11 => 30,
+                2 if leap => 29,
+                2 => 28,
+                _ => 0,
+            };
+            if year == 0 || day == 0 || day > days || hour > 23 || minute > 59 || second > 60 {
+                return Err("ICC creation date is not a calendar date".into());
+            }
+        }
+    }
     // Header semantics (proof24): a nonsense version,
     // unknown class/space/PCS signatures, or a nonzero
     // reserved tail is not a profile a transform could
     // use, however printable its bytes are.
     let version_major = bytes[8];
-    if !matches!(version_major, 2 | 4 | 5) || bytes[10] != 0 || bytes[11] != 0 {
+    // Byte 9 is two BCD digits (minor, bugfix); only
+    // real ICC versions certify: 2.1, 4.0..=4.4, 5.0
+    // (proof27: 4.15 / 5.9 / bugfix 0xF passed before).
+    let (minor, bugfix) = (bytes[9] >> 4, bytes[9] & 0x0f);
+    let known_version =
+        bugfix <= 9 && matches!((version_major, minor), (2, 1) | (4, 0..=4) | (5, 0));
+    if !known_version || bytes[10] != 0 || bytes[11] != 0 {
         return Err("ICC version is not a known ICC version".into());
     }
     const DEVICE_CLASSES: [&[u8; 4]; 7] = [
@@ -211,6 +246,12 @@ pub fn parse_icc(bytes: &[u8]) -> Result<IccSummary, String> {
         || !matches!(&bytes[20..24], b"XYZ " | b"Lab ")
     {
         return Err("ICC device class/colour space/PCS signature is unknown".into());
+    }
+    // A monitor profile is RGB or GRAY; a CMYK "monitor"
+    // is not a display profile however printable its
+    // signatures are (proof27).
+    if &bytes[12..16] == b"mntr" && !matches!(&bytes[16..20], b"RGB " | b"GRAY") {
+        return Err("ICC monitor profile colour space is not RGB/GRAY".into());
     }
     if bytes[100..128].iter().any(|&b| b != 0) {
         return Err("ICC reserved header bytes are not zero".into());
@@ -255,7 +296,10 @@ pub fn parse_icc(bytes: &[u8]) -> Result<IccSummary, String> {
             // Tag data lives after the tag table; pointing
             // into the header/table (or nowhere, size 0 with
             // a wild offset) is corrupt, not a shared tag.
-            if size == 0 || (offset as usize) < table_end {
+            // Every tag element carries an 8-byte type
+            // signature + reserved word; a smaller element
+            // defines nothing (proof27).
+            if size < 8 || (offset as usize) < table_end {
                 return Err(format!("ICC tag {sig:?} points into the header/table"));
             }
             if offset % 4 != 0 {
@@ -720,6 +764,12 @@ pub fn parse_exif_tiff(bytes: &[u8]) -> Result<ExifSummary, String> {
         return Err("EXIF IFD0 offset points into the TIFF header".into());
     }
     let count = u16_at(ifd0).ok_or("IFD0 offset out of range")? as usize;
+    if count == 0 {
+        // An empty IFD certifies an all-absent summary,
+        // like the zero-tag ICC / empty eXIf refusals
+        // (proof27).
+        return Err("EXIF IFD0 has no entries".into());
+    }
     if count > MAX_EXIF_ENTRIES {
         return Err(format!("EXIF entry count {count} over cap"));
     }
@@ -734,10 +784,22 @@ pub fn parse_exif_tiff(bytes: &[u8]) -> Result<ExifSummary, String> {
     // when nonzero, point inside the block (a cycle back
     // to IFD0 is a classic hostile TIFF).
     let next_ifd = u32_at(entries_end).ok_or("EXIF IFD missing next-offset word")? as usize;
-    if next_ifd != 0
-        && (next_ifd < 8 || next_ifd >= bytes.len() || (ifd0..entries_end + 4).contains(&next_ifd))
-    {
-        return Err("EXIF next-IFD offset out of range".into());
+    if next_ifd != 0 {
+        if next_ifd < 8 || next_ifd >= bytes.len() || (ifd0..entries_end + 4).contains(&next_ifd) {
+            return Err("EXIF next-IFD offset out of range".into());
+        }
+        // Framing only (IFD0 is what we read): the target
+        // must at least hold a complete IFD — count,
+        // entries and next word (proof27).
+        let next_count = u16_at(next_ifd).ok_or("EXIF next-IFD is truncated")? as usize;
+        let next_end = next_ifd
+            .checked_add(2)
+            .and_then(|v| v.checked_add(next_count.checked_mul(12)?))
+            .and_then(|v| v.checked_add(4))
+            .ok_or("EXIF next-IFD overflow")?;
+        if next_count > MAX_EXIF_ENTRIES || next_end > bytes.len() {
+            return Err("EXIF next-IFD does not frame a complete IFD".into());
+        }
     }
 
     // Value bytes for an entry: inline when they fit in the
@@ -759,7 +821,14 @@ pub fn parse_exif_tiff(bytes: &[u8]) -> Result<ExifSummary, String> {
             bytes.get(entry_at + 8..entry_at + 8 + total)
         } else {
             let offset = u32_at(entry_at + 8)? as usize;
-            bytes.get(offset..offset.checked_add(total)?)
+            // External values live outside the header and
+            // IFD0; aliasing either decodes framing bytes
+            // as a value (proof27).
+            let end = offset.checked_add(total)?;
+            if offset < 8 || (offset < entries_end + 4 && end > ifd0) {
+                return None;
+            }
+            bytes.get(offset..end)
         }
     };
     let ascii = |entry_at: usize| -> Option<String> {
@@ -810,12 +879,19 @@ pub fn parse_exif_tiff(bytes: &[u8]) -> Result<ExifSummary, String> {
     };
     let mut seen_known: Vec<u16> = Vec::new();
     let mut seen_tags: Vec<u16> = Vec::new();
+    let mut previous_tag: Option<u16> = None;
     for i in 0..count {
         let at = ifd0 + 2 + i * 12;
         let tag = match u16_at(at) {
             Some(t) => t,
             None => continue,
         };
+        // TIFF requires IFD entries in ascending tag
+        // order; readers binary-search by it (proof27).
+        if previous_tag.is_some_and(|prev| tag <= prev) {
+            return Err("EXIF IFD entries are not in ascending tag order".into());
+        }
+        previous_tag = Some(tag);
         // Every entry, known or not, must name a real type
         // whose value fits the block; unknown entries were
         // never examined, so type 99 / count u32::MAX
@@ -896,20 +972,22 @@ pub fn parse_exif_tiff(bytes: &[u8]) -> Result<ExifSummary, String> {
             0x010F => summary.make = ascii(at),
             0x0110 => summary.model = ascii(at),
             0x0112 => {
-                summary.orientation = value_bytes(at).and_then(|raw| {
-                    if raw.len() >= 2 {
-                        let v = if little {
-                            u16::from_le_bytes([raw[0], raw[1]])
-                        } else {
-                            u16::from_be_bytes([raw[0], raw[1]])
-                        };
-                        // Orientation is 1..=8; anything else
-                        // is not a rotation we can report.
-                        (1..=8).contains(&v).then_some(v)
+                // Orientation is 1..=8; anything else is
+                // corrupt, not absent (proof27).
+                let raw = value_bytes(at).ok_or("EXIF value runs past the block")?;
+                let v = if raw.len() >= 2 {
+                    if little {
+                        u16::from_le_bytes([raw[0], raw[1]])
                     } else {
-                        None
+                        u16::from_be_bytes([raw[0], raw[1]])
                     }
-                })
+                } else {
+                    0
+                };
+                if !(1..=8).contains(&v) {
+                    return Err(format!("EXIF orientation {v} is outside 1..=8"));
+                }
+                summary.orientation = Some(v);
             }
             0x011A => summary.x_resolution = rational(at),
             0x011B => summary.y_resolution = rational(at),

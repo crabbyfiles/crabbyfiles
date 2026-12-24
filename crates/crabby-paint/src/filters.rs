@@ -20,10 +20,11 @@
 //! - **Unsharp mask** ([`unsharp_mask`]) with radius /
 //!   amount / threshold, and **high-pass** ([`high_pass`]).
 //!
-//! Honest limits: filters act on straight (non-premultiplied)
-//! RGB and preserve the centre alpha, so a hard alpha edge
-//! can bleed colour from transparent pixels — composite
-//! first for production work; bilateral/Kuwahara are
+//! Honest limits: filters act on premultiplied RGB and
+//! preserve the centre alpha (proof27: semi-transparent
+//! colour no longer bleeds at full straight-RGB strength,
+//! the cliff against the alpha-0 special case);
+//! bilateral/Kuwahara are
 //! O(pixels × window²) with radius capped accordingly;
 //! diffusion stability requires the step clamp applied here
 //! (γ ≤ 0.25 for the 4-neighbour scheme).
@@ -66,15 +67,14 @@ fn usable(canvas: &Canvas) -> bool {
 }
 
 fn rgb(px: u32) -> [f32; 3] {
-    // Fully transparent pixels have no colour: their
-    // stored RGB must not bleed into filtered neighbours.
-    if px >> 24 == 0 {
-        return [0.0; 3];
-    }
+    // Premultiplied: stored RGB under alpha 0 is
+    // invisible, and alpha-1 white must not bleed into
+    // filtered neighbours at full strength (proof27).
+    let a = (px >> 24) as f32 / 255.0;
     [
-        ((px >> 16) & 0xff) as f32,
-        ((px >> 8) & 0xff) as f32,
-        (px & 0xff) as f32,
+        ((px >> 16) & 0xff) as f32 * a,
+        ((px >> 8) & 0xff) as f32 * a,
+        (px & 0xff) as f32 * a,
     ]
 }
 
@@ -82,7 +82,10 @@ fn pack(alpha: u32, c: [f32; 3]) -> u32 {
     if alpha == 0 {
         return 0; // canonical transparent
     }
-    let q = |v: f32| v.round().clamp(0.0, 255.0) as u32;
+    // `c` is premultiplied; unpremultiply by the centre
+    // alpha being preserved.
+    let a = alpha as f32 / 255.0;
+    let q = |v: f32| (v / a).round().clamp(0.0, 255.0) as u32;
     (alpha << 24) | (q(c[0]) << 16) | (q(c[1]) << 8) | q(c[2])
 }
 
@@ -117,7 +120,8 @@ fn sample(canvas: &Canvas, x: i32, y: i32, edge: EdgeMode) -> u32 {
 }
 
 /// Convolve with a row-major `kw × kh` kernel (both odd,
-/// ≤ [`MAX_KERNEL_SIDE`], all finite). `divisor` 0 or
+/// each side ≤ 49 so separable Gaussian support fits,
+/// area ≤ [`MAX_KERNEL_SIDE`]², all finite). `divisor` 0 or
 /// non-finite means "sum of kernel, or 1 if that is ~0".
 /// `bias` is added after division (emboss-style).
 pub fn convolve(
@@ -134,8 +138,9 @@ pub fn convolve(
         || kh == 0
         || kw % 2 == 0
         || kh % 2 == 0
-        || kw > MAX_KERNEL_SIDE
-        || kh > MAX_KERNEL_SIDE
+        || kw > 49
+        || kh > 49
+        || kw * kh > MAX_KERNEL_SIDE * MAX_KERNEL_SIDE
         || kernel.len() != kw * kh
         || kernel.iter().any(|v| !v.is_finite())
     {
@@ -198,6 +203,9 @@ pub fn convolve(
                 }
             }
             let centre = canvas.pixels[(y * w + x) as usize];
+            // Bias is a straight-RGB offset; in
+            // premultiplied space it scales with alpha.
+            let bias = bias * (centre >> 24) as f32 / 255.0;
             out.pixels[(y * w + x) as usize] = pack(
                 centre >> 24,
                 [
@@ -212,8 +220,9 @@ pub fn convolve(
 }
 
 /// Separable convolution: horizontal 1D kernel then
-/// vertical (each odd length ≤ [`MAX_KERNEL_SIDE`],
-/// normalised by their own sums when a sum is non-zero).
+/// vertical (each odd length ≤ 49, the honest support of
+/// [`gaussian_kernel_1d`] at sigma 8; normalised by their
+/// own sums when a sum is non-zero).
 pub fn convolve_separable(
     canvas: &Canvas,
     kernel_x: &[f32],
@@ -221,11 +230,7 @@ pub fn convolve_separable(
     edge: EdgeMode,
 ) -> Option<Canvas> {
     let norm = |k: &[f32]| -> Option<Vec<f32>> {
-        if k.is_empty()
-            || k.len() % 2 == 0
-            || k.len() > MAX_KERNEL_SIDE
-            || k.iter().any(|v| !v.is_finite())
-        {
+        if k.is_empty() || k.len() % 2 == 0 || k.len() > 49 || k.iter().any(|v| !v.is_finite()) {
             return None;
         }
         let scale = k.iter().fold(0f32, |m, v| m.max(v.abs()));
@@ -258,13 +263,15 @@ pub fn box_kernel(radius: u32) -> (Vec<f32>, usize) {
 }
 
 /// 1D Gaussian kernel for `sigma` in `0.1..=8.0` (radius =
-/// ceil(3σ)); out-of-range sigma refuses as the empty
-/// kernel. Pair with [`convolve_separable`].
+/// ceil(3σ), so sigma 8 is 49 taps); out-of-range sigma
+/// refuses as the empty kernel. The radius was clamped
+/// to 7, silently returning an effective sigma ~4 kernel
+/// for sigma 8 (proof27). Pair with [`convolve_separable`].
 pub fn gaussian_kernel_1d(sigma: f32) -> Vec<f32> {
     if !(0.1..=8.0).contains(&sigma) {
         return Vec::new();
     }
-    let r = ((sigma * 3.0).ceil() as i32).clamp(1, 7);
+    let r = ((sigma * 3.0).ceil() as i32).max(1);
     (-r..=r)
         .map(|i| (-(i as f32).powi(2) / (2.0 * sigma * sigma)).exp())
         .collect()
@@ -531,12 +538,15 @@ pub fn high_pass(canvas: &Canvas, radius: u32) -> Option<Canvas> {
     let mut out = canvas.clone();
     for (px, &b) in out.pixels.iter_mut().zip(blurred.pixels.iter()) {
         let (c, bc) = (rgb(*px), rgb(b));
+        // The 128 detail offset is straight RGB; scale
+        // it into premultiplied space (proof27).
+        let offset = 128.0 * (*px >> 24) as f32 / 255.0;
         *px = pack(
             *px >> 24,
             [
-                128.0 + c[0] - bc[0],
-                128.0 + c[1] - bc[1],
-                128.0 + c[2] - bc[2],
+                offset + c[0] - bc[0],
+                offset + c[1] - bc[1],
+                offset + c[2] - bc[2],
             ],
         );
     }

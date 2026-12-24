@@ -1051,13 +1051,18 @@ fn srgb_to_linear(c: f32) -> f32 {
     }
 }
 
-/// ARGB (alpha ignored) to CIE Lab under D65.
+/// ARGB to CIE Lab under D65, premultiplied by alpha
+/// over black: alpha-0 is black Lab, semi-transparent
+/// colours read at their composited strength, never as
+/// the opaque colour (proof27; alpha was ignored, so
+/// invisible white measured as white).
 pub fn argb_to_lab(color: u32) -> Lab {
-    let [_, r, g, b] = channels(color);
+    let [a, r, g, b] = channels(color);
+    let a = a as f32 / 255.0;
     let (r, g, b) = (
-        srgb_to_linear(r as f32 / 255.0),
-        srgb_to_linear(g as f32 / 255.0),
-        srgb_to_linear(b as f32 / 255.0),
+        srgb_to_linear(r as f32 / 255.0 * a),
+        srgb_to_linear(g as f32 / 255.0 * a),
+        srgb_to_linear(b as f32 / 255.0 * a),
     );
     // sRGB D65 matrix to XYZ, normalised by the white point.
     let x = (0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.95047;
@@ -1169,13 +1174,16 @@ pub fn delta_e_2000(a: Lab, b: Lab) -> f32 {
         .sqrt() as f32
 }
 
-/// WCAG relative luminance (0 = black, 1 = white), alpha
-/// ignored.
+/// WCAG relative luminance (0 = black, 1 = white),
+/// premultiplied by alpha over black: an invisible
+/// colour has luminance 0 and cannot pass a contrast
+/// check at full strength (proof27).
 pub fn relative_luminance(color: u32) -> f32 {
-    let [_, r, g, b] = channels(color);
-    0.2126 * srgb_to_linear(r as f32 / 255.0)
-        + 0.7152 * srgb_to_linear(g as f32 / 255.0)
-        + 0.0722 * srgb_to_linear(b as f32 / 255.0)
+    let [a, r, g, b] = channels(color);
+    let a = a as f32 / 255.0;
+    0.2126 * srgb_to_linear(r as f32 / 255.0 * a)
+        + 0.7152 * srgb_to_linear(g as f32 / 255.0 * a)
+        + 0.0722 * srgb_to_linear(b as f32 / 255.0 * a)
 }
 
 /// WCAG contrast ratio between two colours, 1.0..=21.0,
@@ -1218,7 +1226,10 @@ pub fn analyze_palette(colors: &[u32]) -> Option<PaletteReport> {
     // Alpha-0 stored RGB is not a colour (proof round
     // 12): canonicalise to black, as access/palette do,
     // instead of analysing hidden RGB as a real entry.
-    let colors: Vec<u32> = colors.iter().map(|&c| canonical(c) | 0xff00_0000).collect();
+    // Semi-transparent entries keep their alpha so Lab
+    // premultiplies them; forcing opaque analysed a
+    // half-transparent swatch at full strength (proof27).
+    let colors: Vec<u32> = colors.iter().map(|&c| canonical(c)).collect();
     let colors = &colors[..];
     let labs: Vec<Lab> = colors.iter().map(|&c| argb_to_lab(c)).collect();
     let (mut min_de, mut max_de, mut sum_de, mut pairs, mut near_dup) =
@@ -1243,8 +1254,10 @@ pub fn analyze_palette(colors: &[u32]) -> Option<PaletteReport> {
     }
     let (mut hue_x, mut hue_y, mut hue_n, mut sat_sum) = (0f64, 0f64, 0usize, 0f64);
     for &c in colors {
-        let [_, r, g, b] = channels(c);
-        let (h, s, _l) = rgb_to_hsl(r, g, b);
+        let [a, r, g, b] = channels(c);
+        // Hue/saturation of the premultiplied colour.
+        let scale = |v: u32| (v * a + 127) / 255;
+        let (h, s, _l) = rgb_to_hsl(scale(r), scale(g), scale(b));
         sat_sum += s as f64;
         if s > 0.05 {
             hue_x += (h as f64).to_radians().cos();
@@ -1286,7 +1299,11 @@ pub fn nearest_palette_color(color: u32, palette: &[u32]) -> Option<(u32, f32)> 
     palette
         .iter()
         .map(|&c| {
-            let c = canonical(c) | 0xff00_0000;
+            // Keep semi alpha: Lab premultiplies, and the
+            // returned colour is the caller's entry, not
+            // an opaque substitute (proof27). Alpha-0
+            // reads as opaque black (proof12).
+            let c = if c >> 24 == 0 { 0xff00_0000 } else { c };
             (c, delta_e_2000(target, argb_to_lab(c)))
         })
         .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))

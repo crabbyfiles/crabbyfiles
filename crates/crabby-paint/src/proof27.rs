@@ -37,7 +37,9 @@ mod tests {
     use crate::poisson::{alpha_matte, Trimap};
     use crate::pro_tools::layout_text_on_path;
     use crate::restore::Psf;
-    use crate::superpixels::{merge_similar, slic, superpixel_mean_canvas, SuperpixelCenter, SuperpixelMap};
+    use crate::superpixels::{
+        merge_similar, slic, superpixel_mean_canvas, SuperpixelCenter, SuperpixelMap,
+    };
 
     fn flat(w: u32, h: u32, px: u32) -> Canvas {
         Canvas::from_pixels(w, h, vec![px; (w * h) as usize]).unwrap()
@@ -60,7 +62,10 @@ mod tests {
         let px = hazy.pixels[0];
         assert_eq!(px >> 24, 0x80);
         assert!(red(px) >= 253, "hazy red {px:#010x}");
-        assert!((158..=164).contains(&((px >> 8) & 0xff)), "hazy green {px:#010x}");
+        assert!(
+            (158..=164).contains(&((px >> 8) & 0xff)),
+            "hazy green {px:#010x}"
+        );
     }
 
     #[test]
@@ -102,7 +107,10 @@ mod tests {
     #[test]
     fn proof27_argb_to_lab_premultiplies_alpha() {
         let invisible = argb_to_lab(0x00ff_ffff);
-        assert!(invisible.l.abs() < 0.01, "invisible white Lab {invisible:?}");
+        assert!(
+            invisible.l.abs() < 0.01,
+            "invisible white Lab {invisible:?}"
+        );
         let semi = argb_to_lab(0x80ff_0000);
         let premultiplied = argb_to_lab(0xff80_0000);
         assert!(
@@ -160,11 +168,20 @@ mod tests {
     fn proof27_psf_constructors_refuse_truncated_support() {
         // Radius must fit MAX_PSF_SIDE/2 = 31: gaussian
         // 3 sigma, airy 8 scale, motion length/2.
-        assert!(Psf::gaussian(16.0).is_none(), "sigma 16 truncated to radius 31");
+        assert!(
+            Psf::gaussian(16.0).is_none(),
+            "sigma 16 truncated to radius 31"
+        );
         assert!(Psf::gaussian(10.0).is_some());
-        assert!(Psf::airy(8.0).is_none(), "airy scale 8 loses its first ring");
+        assert!(
+            Psf::airy(8.0).is_none(),
+            "airy scale 8 loses its first ring"
+        );
         assert!(Psf::airy(3.8).is_some());
-        assert!(Psf::motion(63.0, 0.0).is_none(), "motion endpoints splat outside");
+        assert!(
+            Psf::motion(63.0, 0.0).is_none(),
+            "motion endpoints splat outside"
+        );
         assert!(Psf::motion(62.0, 0.0).is_some());
     }
 
@@ -183,8 +200,14 @@ mod tests {
             (border[0] - 1.0).abs() < 0.01,
             "border gradient halved by clamp: {border:?}"
         );
-        assert!(field.gradient([-10.0, 0.0, 0.0]).is_none(), "false flat outside");
-        assert!(field.gradient([3.0, 0.0, 0.0]).is_none(), "outside past max x=2");
+        assert!(
+            field.gradient([-10.0, 0.0, 0.0]).is_none(),
+            "false flat outside"
+        );
+        assert!(
+            field.gradient([3.0, 0.0, 0.0]).is_none(),
+            "outside past max x=2"
+        );
         assert!(field.gradient([2.0, 1.0, 1.0]).is_some());
     }
 
@@ -194,7 +217,11 @@ mod tests {
     fn proof27_morphology_dilate_alpha1_does_not_whiten() {
         let c = Canvas::from_pixels(2, 1, vec![0x01ff_ffff, 0xff00_0000]).unwrap();
         let out = dilate(&c, StructuringElement::Cross, 1, 1).unwrap();
-        assert!(red(out.pixels[1]) <= 1, "alpha-1 white dilated to {:#010x}", out.pixels[1]);
+        assert!(
+            red(out.pixels[1]) <= 1,
+            "alpha-1 white dilated to {:#010x}",
+            out.pixels[1]
+        );
         // Iterated: each pass must not launder the previous
         // neighbour to opaque and spread white canvas-wide.
         let mut px = vec![0xff00_0000; 17];
@@ -224,11 +251,25 @@ mod tests {
         // Shift-left kernel copies the left neighbour.
         let kernel = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let out = convolve(&c, &kernel, 3, 3, 1.0, 0.0, EdgeMode::Clamp).unwrap();
-        assert!(red(out.pixels[1]) <= 1, "convolve copied alpha-1 white at full strength");
+        assert!(
+            red(out.pixels[1]) <= 1,
+            "convolve copied alpha-1 white at full strength"
+        );
         let one = flat(1, 1, 0xff00_0000);
-        let edge = convolve(&one, &kernel, 3, 3, 1.0, 0.0, EdgeMode::Constant(0x01ff_ffff))
-            .unwrap();
-        assert!(red(edge.pixels[0]) <= 1, "constant edge alpha-1 white at full strength");
+        let edge = convolve(
+            &one,
+            &kernel,
+            3,
+            3,
+            1.0,
+            0.0,
+            EdgeMode::Constant(0x01ff_ffff),
+        )
+        .unwrap();
+        assert!(
+            red(edge.pixels[0]) <= 1,
+            "constant edge alpha-1 white at full strength"
+        );
         // Identity on a semi pixel stays itself.
         let semi = flat(1, 1, 0x80ff_0000);
         let id = [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
@@ -240,16 +281,28 @@ mod tests {
     fn proof27_convolve_separable_alpha1_not_laundered() {
         let c = Canvas::from_pixels(3, 1, vec![0x01ff_ffff, 0xff00_0000, 0xff00_0000]).unwrap();
         let out = convolve_separable(&c, &[1.0, 1.0, 1.0], &[1.0], EdgeMode::Clamp).unwrap();
-        assert!(red(out.pixels[1]) <= 2, "separable grey {:#010x} from alpha-1", out.pixels[1]);
+        assert!(
+            red(out.pixels[1]) <= 2,
+            "separable grey {:#010x} from alpha-1",
+            out.pixels[1]
+        );
     }
 
     #[test]
     fn proof27_bilateral_and_diffusion_alpha1_no_bleed() {
         let c = Canvas::from_pixels(2, 1, vec![0x01ff_ffff, 0xff00_0000]).unwrap();
         let b = bilateral(&c, 1, 64.0, 512.0).unwrap();
-        assert!(red(b.pixels[1]) <= 2, "bilateral bleed {:#010x}", b.pixels[1]);
+        assert!(
+            red(b.pixels[1]) <= 2,
+            "bilateral bleed {:#010x}",
+            b.pixels[1]
+        );
         let d = anisotropic_diffusion(&c, 1, 255.0, 0.25).unwrap();
-        assert!(red(d.pixels[1]) <= 2, "diffusion bleed {:#010x}", d.pixels[1]);
+        assert!(
+            red(d.pixels[1]) <= 2,
+            "diffusion bleed {:#010x}",
+            d.pixels[1]
+        );
     }
 
     #[test]
@@ -279,7 +332,10 @@ mod tests {
             map.centers.iter().map(|ct| ct.color).collect::<Vec<_>>()
         );
         let mosaic = superpixel_mean_canvas(&map).unwrap();
-        assert!(mosaic.pixels.iter().all(|&p| p == 0), "opaque mosaic from nothing");
+        assert!(
+            mosaic.pixels.iter().all(|&p| p == 0),
+            "opaque mosaic from nothing"
+        );
     }
 
     #[test]
@@ -302,12 +358,25 @@ mod tests {
             height: 1,
             labels: vec![0, 1],
             centers: vec![
-                SuperpixelCenter { x: 0.0, y: 0.0, color: 0, count: 1 },
-                SuperpixelCenter { x: 1.0, y: 0.0, color: 0xffff_ffff, count: 1 },
+                SuperpixelCenter {
+                    x: 0.0,
+                    y: 0.0,
+                    color: 0,
+                    count: 1,
+                },
+                SuperpixelCenter {
+                    x: 1.0,
+                    y: 0.0,
+                    color: 0xffff_ffff,
+                    count: 1,
+                },
             ],
         };
         let unmerged = merge_similar(&map, 0.0);
-        assert_eq!(unmerged.centers[0].color, 0, "identity merge made opaque black");
+        assert_eq!(
+            unmerged.centers[0].color, 0,
+            "identity merge made opaque black"
+        );
         let merged = merge_similar(&map, 442.0);
         assert_eq!(merged.centers.len(), 1);
         let colour = merged.centers[0].color;
@@ -324,7 +393,8 @@ mod tests {
         // returning an indistinguishable map is false-ready.
         let c = flat(2048, 1024, 0xff80_8080);
         assert!(slic(&c, 1, 10.0, 50).is_none(), "iterations silently cut");
-        assert!(slic(&c, 1, 10.0, 32).is_some(), "in-budget run refused");
+        let small = flat(512, 512, 0xff80_8080);
+        assert!(slic(&small, 1, 10.0, 50).is_some(), "in-budget run refused");
     }
 
     // --- text on path ---
@@ -333,7 +403,8 @@ mod tests {
     fn proof27_layout_text_degenerate_path() {
         // Zero-length first segment must not fabricate a
         // 0-degree heading for a vertical path.
-        let placed = layout_text_on_path(&[(0.0, 0.0), (0.0, 0.0), (0.0, 10.0)], &[10.0], -5.0, 0.0);
+        let placed =
+            layout_text_on_path(&[(0.0, 0.0), (0.0, 0.0), (0.0, 10.0)], &[10.0], -5.0, 0.0);
         assert_eq!(placed.len(), 1);
         assert!(placed[0].visible);
         assert!(
@@ -355,7 +426,10 @@ mod tests {
         assert!(layout_text_on_path(&path, &[10.0, 10.0], 0.0, -15.0).is_empty());
         assert!(layout_text_on_path(&path, &[100.0, 100.0], 0.0, -100.0).is_empty());
         // Tight but positive advance is legitimate kerning.
-        assert_eq!(layout_text_on_path(&path, &[10.0, 10.0], 0.0, -5.0).len(), 2);
+        assert_eq!(
+            layout_text_on_path(&path, &[10.0, 10.0], 0.0, -5.0).len(),
+            2
+        );
     }
 
     // --- alpha matte report ---
@@ -367,7 +441,10 @@ mod tests {
             alpha_matte(&c, &[Trimap::Foreground, Trimap::Background], 4000).unwrap();
         assert_eq!(alpha, vec![1.0, 0.0]);
         assert_eq!(report.solved_pixels, 0);
-        assert_eq!(report.iterations, 0, "report claims iterations that never ran");
+        assert_eq!(
+            report.iterations, 0,
+            "report claims iterations that never ran"
+        );
     }
 
     // --- LUT sentinel / size / blend ---
@@ -386,7 +463,10 @@ mod tests {
             sentinel.compose(&Lut3d::identity(2), 2),
             Lut3d::identity(2).compose(&sentinel, 2),
         ] {
-            assert!(!composed.report().is_identity, "sentinel laundered to identity");
+            assert!(
+                !composed.report().is_identity,
+                "sentinel laundered to identity"
+            );
             assert_eq!(composed.title(), None);
             let s = composed.sample([0.5, 0.5, 0.5], LutMethod::Trilinear);
             assert!(s.iter().all(|v| v.is_nan()), "sentinel composed to {s:?}");
@@ -402,9 +482,17 @@ mod tests {
                 "compose size {size} clamped into a plausible LUT"
             );
             let s = composed.sample([0.5, 0.5, 0.5], LutMethod::Trilinear);
-            assert!(s.iter().all(|v| v.is_nan()), "compose size {size} sampled {s:?}");
+            assert!(
+                s.iter().all(|v| v.is_nan()),
+                "compose size {size} sampled {s:?}"
+            );
         }
-        assert!(Lut3d::identity(2).compose(&Lut3d::identity(2), 4).report().is_identity);
+        assert!(
+            Lut3d::identity(2)
+                .compose(&Lut3d::identity(2), 4)
+                .report()
+                .is_identity
+        );
     }
 
     #[test]
@@ -471,15 +559,15 @@ mod tests {
     #[test]
     fn proof27_icc_version_must_be_a_known_version() {
         for (version, ok) in [
-            (0x0210_0000u32, true),  // 2.1
-            (0x0400_0000, true),     // 4.0
-            (0x0440_0000, true),     // 4.4
-            (0x0500_0000, true),     // 5.0
-            (0x04f0_0000, false),    // 4.15: minor nibble not a digit
-            (0x043f_0000, false),    // bugfix nibble 0xF
-            (0x0590_0000, false),    // 5.9 does not exist
-            (0x0450_0000, false),    // 4.5 does not exist
-            (0x0200_0000, false),    // 2.0 does not exist
+            (0x0210_0000u32, true), // 2.1
+            (0x0400_0000, true),    // 4.0
+            (0x0440_0000, true),    // 4.4
+            (0x0500_0000, true),    // 5.0
+            (0x04f0_0000, false),   // 4.15: minor nibble not a digit
+            (0x043f_0000, false),   // bugfix nibble 0xF
+            (0x0590_0000, false),   // 5.9 does not exist
+            (0x0450_0000, false),   // 4.5 does not exist
+            (0x0200_0000, false),   // 2.0 does not exist
         ] {
             let mut b = icc();
             b[8..12].copy_from_slice(&version.to_be_bytes());
@@ -559,23 +647,36 @@ mod tests {
     fn proof27_exif_external_value_must_not_alias_header_or_ifd() {
         // Unknown tag value pointing into the TIFF header.
         let header_alias = exif(&[(0x9999, 1, 16, 0u32.to_le_bytes())], &[7u8; 16], 0);
-        assert!(parse_exif_tiff(&header_alias).is_err(), "value aliases header");
+        assert!(
+            parse_exif_tiff(&header_alias).is_err(),
+            "value aliases header"
+        );
         // XResolution value pointing into its own IFD entry.
         let ifd_alias = exif(&[(0x011a, 5, 1, 10u32.to_le_bytes())], &[0u8; 8], 0);
         assert!(parse_exif_tiff(&ifd_alias).is_err(), "value aliases IFD");
         // The same values placed after the IFD parse fine.
-        let ok = exif(&[(0x011a, 5, 1, extra_offset(1))], &[72, 0, 0, 0, 1, 0, 0, 0], 0);
+        let ok = exif(
+            &[(0x011a, 5, 1, extra_offset(1))],
+            &[72, 0, 0, 0, 1, 0, 0, 0],
+            0,
+        );
         assert_eq!(parse_exif_tiff(&ok).unwrap().x_resolution, Some(72.0));
     }
 
     #[test]
     fn proof27_exif_empty_ifd_and_truncated_next_ifd_refuse() {
-        assert!(parse_exif_tiff(&exif(&[], &[], 0)).is_err(), "empty IFD certified");
+        assert!(
+            parse_exif_tiff(&exif(&[], &[], 0)).is_err(),
+            "empty IFD certified"
+        );
         // Next-IFD target with a single byte cannot frame
         // even its count word.
         let one = [(0x0112u16, 3u16, 1u32, [6u8, 0, 0, 0])];
         let truncated_next = exif(&one, &[0u8; 1], (8 + 2 + 12 + 4) as u32);
-        assert!(parse_exif_tiff(&truncated_next).is_err(), "truncated IFD1 certified");
+        assert!(
+            parse_exif_tiff(&truncated_next).is_err(),
+            "truncated IFD1 certified"
+        );
         // A complete empty IFD1 (count 0 + next 0) frames.
         let framed_next = exif(&one, &[0u8; 6], (8 + 2 + 12 + 4) as u32);
         assert!(parse_exif_tiff(&framed_next).is_ok(), "framed IFD1 refused");
@@ -585,7 +686,10 @@ mod tests {
     fn proof27_exif_orientation_out_of_range_refuses() {
         for bad in [0u8, 9, 255] {
             let bytes = exif(&[(0x0112, 3, 1, [bad, 0, 0, 0])], &[], 0);
-            assert!(parse_exif_tiff(&bytes).is_err(), "orientation {bad} read as absent");
+            assert!(
+                parse_exif_tiff(&bytes).is_err(),
+                "orientation {bad} read as absent"
+            );
         }
         let ok = exif(&[(0x0112, 3, 1, [8, 0, 0, 0])], &[], 0);
         assert_eq!(parse_exif_tiff(&ok).unwrap().orientation, Some(8));
@@ -602,11 +706,17 @@ mod tests {
         // the distinct 1025th colour.
         let mut colors = vec![0xff00_0000; 1025];
         colors[1024] = 0xffff_0000;
-        let forged = Palette { name: "x".into(), colors };
+        let forged = Palette {
+            name: "x".into(),
+            colors,
+        };
         assert_eq!(forged.to_gpl(), "", "oversize export truncated silently");
         // A normal palette still exports and round-trips.
         let p = Palette::new("p", vec![0xffff_0000]);
-        assert_eq!(Palette::from_gpl(&p.to_gpl()).unwrap().colors, vec![0xffff_0000]);
+        assert_eq!(
+            Palette::from_gpl(&p.to_gpl()).unwrap().colors,
+            vec![0xffff_0000]
+        );
     }
 
     #[test]
@@ -617,6 +727,9 @@ mod tests {
             "construction truncated to {} colours silently",
             p.colors.len()
         );
-        assert_eq!(Palette::new("x", vec![0xff00_0000; 1024]).colors.len(), 1024);
+        assert_eq!(
+            Palette::new("x", vec![0xff00_0000; 1024]).colors.len(),
+            1024
+        );
     }
 }

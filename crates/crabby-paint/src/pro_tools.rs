@@ -590,11 +590,20 @@ impl ArcTable {
             return None;
         }
         let target = d;
-        // First segment whose cumulative end reaches target.
-        let seg = self
+        // First non-degenerate segment whose cumulative
+        // end reaches target: a zero-length segment has
+        // no heading, and atan2(0, 0) fabricated 0 degrees
+        // for a vertical path (proof27).
+        let mut seg = self
             .cumulative
             .partition_point(|&c| c < target)
             .clamp(1, self.pts.len() - 1);
+        while seg < self.pts.len() - 1 && self.cumulative[seg] - self.cumulative[seg - 1] <= 0.0 {
+            seg += 1;
+        }
+        while seg > 1 && self.cumulative[seg] - self.cumulative[seg - 1] <= 0.0 {
+            seg -= 1;
+        }
         let (a, b) = (self.pts[seg - 1], self.pts[seg]);
         let seg_len = self.cumulative[seg] - self.cumulative[seg - 1];
         let t = if seg_len > 0.0 {
@@ -770,6 +779,12 @@ pub fn layout_text_on_path(
         || glyph_widths.iter().any(|w| !(0.0..=10_000.0).contains(w))
         || !(-1_000_000.0..=1_000_000.0).contains(&start_offset)
         || !(-100.0..=10_000.0).contains(&tracking)
+        // Non-positive advance reverses or stacks glyph
+        // order while reporting them visible (proof27);
+        // tight-but-positive tracking stays legal.
+        || glyph_widths[..glyph_widths.len().saturating_sub(1)]
+            .iter()
+            .any(|w| w + tracking <= 0.0)
     {
         return Vec::new();
     }
@@ -777,6 +792,12 @@ pub fn layout_text_on_path(
         return Vec::new();
     };
     let total = table.total;
+    if total <= 0.0 {
+        // No path to lay out on: refuse whole like
+        // point_at_distance, instead of invisible glyphs
+        // fabricated at the origin (proof27).
+        return Vec::new();
+    }
     let mut cursor = start_offset;
     let mut out = Vec::new();
     for (index, &w) in glyph_widths.iter().enumerate() {
