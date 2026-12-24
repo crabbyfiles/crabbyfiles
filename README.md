@@ -9,7 +9,7 @@ Windows, Linux, and Mac.** Switch operating systems, keep your muscle memory.
 
 [crabbyfiles.com](https://crabbyfiles.com) ·
 [All apps](https://crabbyfiles.com/apps) ·
-[Download](https://crabbyfiles.com/download) ·
+[Download](#download) ·
 [User guide](docs/USER_GUIDE.md) ·
 [Performance](docs/PERFORMANCE.md) ·
 [Privacy](docs/PRIVACY.md) ·
@@ -37,8 +37,8 @@ for **Windows x64 and Linux x86_64**, plus an **unsigned macOS beta**
 SHA-256 first, then on macOS right-click the app → Open on first launch).
 The macOS beta is not Developer ID signed or notarized and has not yet
 been run on a real Mac by us; CI GUI smoke on an Apple Silicon runner
-passes. Download the
-suite or any single app at [crabbyfiles.com/download](https://crabbyfiles.com/download).
+passes. See the [direct download links](#download) for the suite and
+individual apps.
 The agent API catalog carries **1,295 typed actions**; there are
 **51 crates** (50 workspace + quarantined `tls-rustls`) and
 **3,117 screenshots** in [`screenshots/`](screenshots/README.md), organized
@@ -444,44 +444,63 @@ site and product cannot drift silently.
 
 ## Download
 
-**[Download v0.2.0 at crabbyfiles.com/download](https://crabbyfiles.com/download)**
-— the full suite or any of the 19 apps individually, each button linking
-directly to that app's zip. The same assets are on
-[GitHub Releases](https://github.com/crabbyfiles/crabbyfiles/releases/tag/v0.2.0).
-Builds are architecture-specific — no universal or 32-bit build:
+The v0.2.0 pre-release is **unsigned** and available as portable zips.
+Choose the full suite or an individual app, then unzip it. The macOS
+beta is available for Apple Silicon and Intel; it is not notarized or
+verified on a real Mac. There is no Windows installer or 32-bit build.
 
-- Suite: [`crabby-suite-0.2.0-windows-x64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-0.2.0-windows-x64.zip)
-  · [`crabby-suite-0.2.0-linux-x86_64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-0.2.0-linux-x86_64.zip)
-  · [`crabby-suite-macos-arm64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-macos-arm64.zip)
-  · [`crabby-suite-macos-x86_64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-macos-x86_64.zip)
-  (macOS beta, Apple Silicon arm64 / Intel x86_64)
-- Each app: `crabby-<slug>-0.2.0-windows-x64.zip` /
-  `crabby-<slug>-0.2.0-linux-x86_64.zip` /
-  `crabby-<slug>-0.2.0-macos-arm64.zip` /
-  `crabby-<slug>-0.2.0-macos-x86_64.zip` (e.g. `crabby-files-…`,
-  `crabby-browser-…`) — direct links on each
-  [app page](https://crabbyfiles.com/apps)
-- [`SHA256SUMS.txt`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/SHA256SUMS.txt)
-  (Windows/Linux) ·
-  [`SHA256SUMS-macos-arm64.txt`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/SHA256SUMS-macos-arm64.txt)
-  · [`SHA256SUMS-macos-x86_64.txt`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/SHA256SUMS-macos-x86_64.txt)
-  (macOS) — one SHA-256 line per published asset
+| Platform | Crabby Files | Full suite |
+|---|---|---|
+| Windows x64 | [`crabby-files-0.2.0-windows-x64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-files-0.2.0-windows-x64.zip) | [`crabby-suite-0.2.0-windows-x64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-0.2.0-windows-x64.zip) |
+| Linux x86_64 | [`crabby-files-0.2.0-linux-x86_64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-files-0.2.0-linux-x86_64.zip) | [`crabby-suite-0.2.0-linux-x86_64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-0.2.0-linux-x86_64.zip) |
+| macOS Apple Silicon | [`crabbyfiles-macos-arm64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabbyfiles-macos-arm64.zip) | [`crabby-suite-macos-arm64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-macos-arm64.zip) |
+| macOS Intel | [`crabbyfiles-macos-x86_64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabbyfiles-macos-x86_64.zip) | [`crabby-suite-macos-x86_64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-macos-x86_64.zip) |
 
-Verify the download against its checksum-file line before running
-it: `Get-FileHash .\<asset> -Algorithm SHA256` in PowerShell on
-Windows, `sha256sum <asset>` on Linux, or `shasum -a 256 <asset>` on
-macOS. A mismatch means re-download from the releases page, never
-run it. Checksums prove the file is the one published; they are not
-code signing.
+<details>
+<summary>Direct downloads for each of the 19 apps</summary>
 
-No signed release yet — v0.2.0 is an unsigned pre-release, so SmartScreen
-will warn on Windows and Gatekeeper on macOS; verify the checksum, then
-choose “More info” → “Run anyway” on Windows, or right-click the app →
-Open on macOS (unsigned beta, not notarized; full steps in
-[`packaging/macos/INSTALL-MACOS.md`](packaging/macos/INSTALL-MACOS.md),
-also inside each macOS zip). Portable zips only for now (unzip and run; standalone
-installers and signing come after this pre-release), or build from source
-below. Website: [crabbyfiles.com](https://crabbyfiles.com).
+| App | Windows x64 | Linux x86_64 | macOS Apple Silicon | macOS Intel |
+|---|---|---|---|---|
+| Archive | [Windows x64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-archive-0.2.0-windows-x64.zip) | [Linux x86_64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-archive-0.2.0-linux-x86_64.zip) | [macOS Apple Silicon](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-archive-0.2.0-macos-arm64.zip) | [macOS Intel](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-archive-0.2.0-macos-x86_64.zip) |
+| Backup | [Windows x64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-backup-0.2.0-windows-x64.zip) | [Linux x86_64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-backup-0.2.0-linux-x86_64.zip) | [macOS Apple Silicon](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-backup-0.2.0-macos-arm64.zip) | [macOS Intel](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-backup-0.2.0-macos-x86_64.zip) |
+| Browser | [Windows x64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-browser-0.2.0-windows-x64.zip) | [Linux x86_64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-browser-0.2.0-linux-x86_64.zip) | [macOS Apple Silicon](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-browser-0.2.0-macos-arm64.zip) | [macOS Intel](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-browser-0.2.0-macos-x86_64.zip) |
+| Calculator | [Windows x64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-calculator-0.2.0-windows-x64.zip) | [Linux x86_64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-calculator-0.2.0-linux-x86_64.zip) | [macOS Apple Silicon](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-calculator-0.2.0-macos-arm64.zip) | [macOS Intel](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-calculator-0.2.0-macos-x86_64.zip) |
+| Calendar | [Windows x64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-calendar-0.2.0-windows-x64.zip) | [Linux x86_64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-calendar-0.2.0-linux-x86_64.zip) | [macOS Apple Silicon](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-calendar-0.2.0-macos-arm64.zip) | [macOS Intel](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-calendar-0.2.0-macos-x86_64.zip) |
+| Clipboard | [Windows x64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-clipboard-0.2.0-windows-x64.zip) | [Linux x86_64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-clipboard-0.2.0-linux-x86_64.zip) | [macOS Apple Silicon](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-clipboard-0.2.0-macos-arm64.zip) | [macOS Intel](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-clipboard-0.2.0-macos-x86_64.zip) |
+| Clock | [Windows x64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-clock-0.2.0-windows-x64.zip) | [Linux x86_64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-clock-0.2.0-linux-x86_64.zip) | [macOS Apple Silicon](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-clock-0.2.0-macos-arm64.zip) | [macOS Intel](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-clock-0.2.0-macos-x86_64.zip) |
+| Editor | [Windows x64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-editor-0.2.0-windows-x64.zip) | [Linux x86_64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-editor-0.2.0-linux-x86_64.zip) | [macOS Apple Silicon](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-editor-0.2.0-macos-arm64.zip) | [macOS Intel](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-editor-0.2.0-macos-x86_64.zip) |
+| Files | [Windows x64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-files-0.2.0-windows-x64.zip) | [Linux x86_64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-files-0.2.0-linux-x86_64.zip) | [macOS Apple Silicon](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-files-0.2.0-macos-arm64.zip) | [macOS Intel](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-files-0.2.0-macos-x86_64.zip) |
+| Mail | [Windows x64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-mail-0.2.0-windows-x64.zip) | [Linux x86_64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-mail-0.2.0-linux-x86_64.zip) | [macOS Apple Silicon](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-mail-0.2.0-macos-arm64.zip) | [macOS Intel](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-mail-0.2.0-macos-x86_64.zip) |
+| Media | [Windows x64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-media-0.2.0-windows-x64.zip) | [Linux x86_64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-media-0.2.0-linux-x86_64.zip) | [macOS Apple Silicon](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-media-0.2.0-macos-arm64.zip) | [macOS Intel](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-media-0.2.0-macos-x86_64.zip) |
+| Notes | [Windows x64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-notes-0.2.0-windows-x64.zip) | [Linux x86_64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-notes-0.2.0-linux-x86_64.zip) | [macOS Apple Silicon](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-notes-0.2.0-macos-arm64.zip) | [macOS Intel](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-notes-0.2.0-macos-x86_64.zip) |
+| Office | [Windows x64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-office-0.2.0-windows-x64.zip) | [Linux x86_64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-office-0.2.0-linux-x86_64.zip) | [macOS Apple Silicon](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-office-0.2.0-macos-arm64.zip) | [macOS Intel](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-office-0.2.0-macos-x86_64.zip) |
+| Paint | [Windows x64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-paint-0.2.0-windows-x64.zip) | [Linux x86_64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-paint-0.2.0-linux-x86_64.zip) | [macOS Apple Silicon](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-paint-0.2.0-macos-arm64.zip) | [macOS Intel](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-paint-0.2.0-macos-x86_64.zip) |
+| PDF | [Windows x64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-pdf-0.2.0-windows-x64.zip) | [Linux x86_64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-pdf-0.2.0-linux-x86_64.zip) | [macOS Apple Silicon](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-pdf-0.2.0-macos-arm64.zip) | [macOS Intel](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-pdf-0.2.0-macos-x86_64.zip) |
+| Store | [Windows x64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-store-0.2.0-windows-x64.zip) | [Linux x86_64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-store-0.2.0-linux-x86_64.zip) | [macOS Apple Silicon](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-store-0.2.0-macos-arm64.zip) | [macOS Intel](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-store-0.2.0-macos-x86_64.zip) |
+| Tasks | [Windows x64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-tasks-0.2.0-windows-x64.zip) | [Linux x86_64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-tasks-0.2.0-linux-x86_64.zip) | [macOS Apple Silicon](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-tasks-0.2.0-macos-arm64.zip) | [macOS Intel](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-tasks-0.2.0-macos-x86_64.zip) |
+| Terminal | [Windows x64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-terminal-0.2.0-windows-x64.zip) | [Linux x86_64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-terminal-0.2.0-linux-x86_64.zip) | [macOS Apple Silicon](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-terminal-0.2.0-macos-arm64.zip) | [macOS Intel](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-terminal-0.2.0-macos-x86_64.zip) |
+| Viewer | [Windows x64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-viewer-0.2.0-windows-x64.zip) | [Linux x86_64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-viewer-0.2.0-linux-x86_64.zip) | [macOS Apple Silicon](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-viewer-0.2.0-macos-arm64.zip) | [macOS Intel](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-viewer-0.2.0-macos-x86_64.zip) |
+
+</details>
+
+Verify the zip against the checksum file for your platform before running:
+
+- Windows and Linux: [`SHA256SUMS.txt`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/SHA256SUMS.txt)
+- macOS Apple Silicon: [`SHA256SUMS-macos-arm64.txt`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/SHA256SUMS-macos-arm64.txt)
+- macOS Intel: [`SHA256SUMS-macos-x86_64.txt`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/SHA256SUMS-macos-x86_64.txt)
+
+Use `Get-FileHash .\<asset> -Algorithm SHA256` in PowerShell,
+`sha256sum <asset>` on Linux, or `shasum -a 256 <asset>` on macOS.
+If the hash does not match, do not run the file. Download the same
+asset again. A matching checksum does not replace code signing;
+Windows SmartScreen and macOS Gatekeeper may still warn.
+
+On macOS, move the app to Applications and right-click → Open for the
+first launch. See [the macOS install guide](packaging/macos/INSTALL-MACOS.md)
+for full steps; it is also inside the macOS zip.
+
+See the [v0.2.0 release notes](https://github.com/crabbyfiles/crabbyfiles/releases/tag/v0.2.0)
+for known limits, or [build from source](#build-from-source).
 
 ## Build from source
 
