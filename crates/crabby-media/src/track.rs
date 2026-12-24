@@ -40401,4 +40401,316 @@ mod proof223b_tests {
             "PNG eXIf cell/Thresholding cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof296_heif_icc_v2_dict_cicp_types() {
+        // Beside the v4 element types proof293-295
+        // state, the dict (metadata) and cicp element
+        // types were added in profile version 4.4, so
+        // a version 2 profile states neither, whichever
+        // tag carries the element; version 4 states
+        // them as before (the minor-version axis within
+        // version 4 stays unpinned, as proof294 left
+        // it). The rcs2 type is a version 2 type and
+        // states in a version 2 profile as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let desc = |text: &[u8]| {
+            let mut e = b"desc".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&((text.len() + 1) as u32).to_be_bytes());
+            e.extend_from_slice(text);
+            e.push(0);
+            e
+        };
+        let v2_base: Vec<(&[u8; 4], Vec<u8>)> = vec![
+            (b"desc", desc(b"test")),
+            (b"cprt", desc(b"test")),
+            (b"wtpt", p234_d50()),
+        ];
+        let with = |sig: &'static [u8; 4], element: Vec<u8>| {
+            let mut tags = p236_joined(&[v2_base.clone(), p236_matrix()]);
+            tags.push((sig, element));
+            p234_icc(&tags)
+        };
+        let v2 = |profile: &[u8]| {
+            let mut p = profile.to_vec();
+            p[8] = 2;
+            p[9] = 0x10;
+            p
+        };
+        // One 16-byte dict record: name/value strings
+        // at 32 and 36, as meta states it (proof260).
+        let dict = {
+            let mut e = b"dict".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&1u32.to_be_bytes());
+            e.extend_from_slice(&16u32.to_be_bytes());
+            e.extend_from_slice(&32u32.to_be_bytes());
+            e.extend_from_slice(&4u32.to_be_bytes());
+            e.extend_from_slice(&36u32.to_be_bytes());
+            e.extend_from_slice(&4u32.to_be_bytes());
+            e.extend_from_slice(b"namevalu");
+            e
+        };
+        let cicp = {
+            let mut e = b"cicp".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&[9, 13, 0, 1]);
+            e
+        };
+        let rcs2 = {
+            let mut e = b"rcs2".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&3u16.to_be_bytes());
+            e.extend_from_slice(&1u16.to_be_bytes());
+            e.extend_from_slice(&[0; 8]);
+            e
+        };
+        add(
+            &v2(&p234_icc(&p236_joined(&[v2_base.clone(), p236_matrix()]))),
+            true,
+            "pin: v2 matrix base",
+        );
+        for (sig, element, pin_label, label) in [
+            (
+                b"meta" as &'static [u8; 4],
+                dict.clone(),
+                "pin: v4 meta dict",
+                "v2 meta dict",
+            ),
+            (b"priv", dict, "pin: v4 private dict", "v2 private dict"),
+            (
+                b"cicp",
+                cicp.clone(),
+                "pin: v4 cicp element",
+                "v2 cicp element",
+            ),
+            (b"priv", cicp, "pin: v4 private cicp", "v2 private cicp"),
+        ] {
+            let profile = with(sig, element);
+            add(&profile, true, pin_label);
+            add(&v2(&profile), false, label);
+        }
+        let rcs2_profile = with(b"resp", rcs2);
+        add(&rcs2_profile, true, "pin: v4 resp rcs2");
+        add(&v2(&rcs2_profile), true, "pin: v2 resp rcs2");
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "HEIF ICC v2 dict/cicp type cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof296_png_exif_thresholding_bilevel_agreement() {
+        // Thresholding 2 (ordered dither/halftone) and
+        // 3 (randomized) state how shades of gray were
+        // converted to a bilevel image, and the cell
+        // dimensions state that conversion's matrix
+        // (proof295): a bilevel image is one bit per
+        // sample in a grayscale (0/1) photometric, so
+        // beside a stated non-grayscale photometric, or
+        // stated sample depths all above one bit, the
+        // conversion states an image the other tags
+        // deny. Thresholding 1 states no conversion
+        // (it is also the default), so it states beside
+        // any depth/photometric as before, as do the
+        // conversion tags alone and beside one-bit
+        // grayscale; differing depths (an extra sample
+        // beside the bilevel one) stay unpinned.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let sh = |value: u16| {
+            let mut field = [0u8; 4];
+            field[..2].copy_from_slice(&value.to_le_bytes());
+            field
+        };
+        // Entries in tag order: BitsPerSample,
+        // PhotometricInterpretation, Thresholding,
+        // CellWidth/CellLength.
+        let case = |bps: Option<&[u16]>,
+                    photometric: Option<u16>,
+                    thresholding: Option<u16>,
+                    cell: bool| {
+            let mut entries = Vec::new();
+            if let Some(depths) = bps {
+                let mut field = [0u8; 4];
+                for (i, depth) in depths.iter().enumerate() {
+                    field[2 * i..2 * i + 2].copy_from_slice(&depth.to_le_bytes());
+                }
+                entries.push(entry(0x0102, 3, depths.len() as u32, field));
+            }
+            if let Some(value) = photometric {
+                entries.push(entry(0x0106, 3, 1, sh(value)));
+            }
+            if let Some(value) = thresholding {
+                entries.push(entry(0x0107, 3, 1, sh(value)));
+            }
+            if cell {
+                entries.push(entry(0x0108, 3, 1, sh(8)));
+                entries.push(entry(0x0109, 3, 1, sh(8)));
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for e in &entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            rgb(d)
+        };
+        for (bps, photometric, thresholding, cell, label) in [
+            (
+                Some(&[1][..]),
+                Some(0),
+                Some(2),
+                false,
+                "pin: Thresholding ordered, one-bit gray",
+            ),
+            (
+                Some(&[1][..]),
+                Some(1),
+                Some(3),
+                false,
+                "pin: Thresholding randomized, one-bit gray",
+            ),
+            (
+                Some(&[1][..]),
+                Some(0),
+                Some(2),
+                true,
+                "pin: cell matrix, one-bit gray",
+            ),
+            (
+                None,
+                None,
+                Some(2),
+                false,
+                "pin: Thresholding ordered alone",
+            ),
+            (None, None, None, true, "pin: cell dimensions alone"),
+            (
+                Some(&[8][..]),
+                Some(2),
+                Some(1),
+                false,
+                "pin: Thresholding none, eight-bit RGB",
+            ),
+            (
+                Some(&[1, 8][..]),
+                Some(0),
+                Some(2),
+                false,
+                "pin: Thresholding ordered, differing depths",
+            ),
+        ] {
+            add(&case(bps, photometric, thresholding, cell), true, label);
+        }
+        for (bps, photometric, thresholding, cell, label) in [
+            (
+                Some(&[8][..]),
+                Some(0),
+                Some(2),
+                false,
+                "Thresholding ordered, eight-bit gray",
+            ),
+            (
+                Some(&[8][..]),
+                Some(1),
+                Some(3),
+                false,
+                "Thresholding randomized, eight-bit gray",
+            ),
+            (
+                Some(&[8, 8][..]),
+                None,
+                Some(2),
+                false,
+                "Thresholding ordered, eight-bit depths",
+            ),
+            (None, Some(2), Some(2), false, "Thresholding ordered, RGB"),
+            (
+                None,
+                Some(6),
+                Some(3),
+                false,
+                "Thresholding randomized, YCbCr",
+            ),
+            (
+                None,
+                Some(3),
+                Some(2),
+                false,
+                "Thresholding ordered, palette",
+            ),
+            (
+                Some(&[8][..]),
+                Some(0),
+                None,
+                true,
+                "cell matrix, eight-bit gray",
+            ),
+            (None, Some(2), None, true, "cell matrix, RGB"),
+        ] {
+            add(&case(bps, photometric, thresholding, cell), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf Thresholding bilevel cases wrong: {bad:?}"
+        );
+    }
 }
