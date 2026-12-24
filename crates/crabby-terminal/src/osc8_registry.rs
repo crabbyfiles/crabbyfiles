@@ -212,6 +212,9 @@ pub struct Osc8Registry {
     /// queue itself cannot grow unboundedly either).
     explicit_groups: HashMap<(String, u32), u64>,
     explicit_order: VecDeque<(String, u32)>,
+    /// Live span count per group (proof28): explicit
+    /// eviction must prefer dead mappings over live ones.
+    group_spans: HashMap<u64, usize>,
     pub opens: u64,
     pub closes: u64,
     pub stray_closes: u64,
@@ -284,13 +287,30 @@ impl Osc8Registry {
                         self.next_group = self.next_group.saturating_add(1);
                         let g = self.next_group;
                         self.explicit_groups.insert(key.clone(), g);
-                        self.explicit_order.push_back(key);
+                        self.explicit_order.push_back(key.clone());
                         // Evict oldest mappings past the cap.
                         // Stale queue entries (pruned by
                         // evict_before) remove as no-ops and
                         // the loop keeps draining.
                         while self.explicit_groups.len() > MAX_EXPLICIT_GROUPS {
-                            match self.explicit_order.pop_front() {
+                            // Prefer the oldest dead mapping
+                            // (proof28): plain FIFO let a
+                            // zero-width flood evict a live
+                            // group while retaining dead ones.
+                            // If every mapping is live, fall
+                            // back to oldest-first.
+                            let dead = self.explicit_order.iter().position(|k| {
+                                k != &key
+                                    && self.explicit_groups.get(k).is_some_and(|g| {
+                                        self.group_spans.get(g).copied().unwrap_or(0) == 0
+                                            && self.active.as_ref().map(|a| a.group) != Some(*g)
+                                    })
+                            });
+                            let victim = match dead {
+                                Some(i) => self.explicit_order.remove(i),
+                                None => self.explicit_order.pop_front(),
+                            };
+                            match victim {
                                 Some(old) => {
                                     self.explicit_groups.remove(&old);
                                 }
@@ -322,6 +342,11 @@ impl Osc8Registry {
         }
     }
 
+    fn push_span(&mut self, span: LinkSpan) {
+        *self.group_spans.entry(span.group).or_insert(0) += 1;
+        self.spans.push(span);
+    }
+
     fn finish_active(&mut self, row: usize, col: usize) {
         if let Some(a) = self.active.take() {
             // Backwards close (close row before the start row,
@@ -341,7 +366,7 @@ impl Osc8Registry {
             // largest seen, callers clamp to row width).
             if a.start_row == row {
                 if col > a.start_col && self.spans.len() < MAX_SPANS {
-                    self.spans.push(LinkSpan {
+                    self.push_span(LinkSpan {
                         row,
                         col_start: a.start_col,
                         col_end: col,
@@ -352,7 +377,7 @@ impl Osc8Registry {
                 }
             } else {
                 if self.spans.len() < MAX_SPANS {
-                    self.spans.push(LinkSpan {
+                    self.push_span(LinkSpan {
                         row: a.start_row,
                         col_start: a.start_col,
                         col_end: usize::MAX / 2,
@@ -368,7 +393,7 @@ impl Osc8Registry {
                 let mut r = a.start_row.saturating_add(1);
                 let row_cap = row.min(a.start_row.saturating_add(512));
                 while r < row_cap && self.spans.len() < MAX_SPANS {
-                    self.spans.push(LinkSpan {
+                    self.push_span(LinkSpan {
                         row: r,
                         col_start: 0,
                         col_end: usize::MAX / 2,
@@ -379,7 +404,7 @@ impl Osc8Registry {
                     r += 1;
                 }
                 if col > 0 && self.spans.len() < MAX_SPANS {
-                    self.spans.push(LinkSpan {
+                    self.push_span(LinkSpan {
                         row,
                         col_start: 0,
                         col_end: col,
@@ -413,7 +438,7 @@ impl Osc8Registry {
                 explicit_id: a.explicit_id,
             };
             if self.spans.len() < MAX_SPANS && span.col_end > span.col_start {
-                self.spans.push(span);
+                self.push_span(span);
             }
         }
         if let Some(a) = &mut self.active {
@@ -438,6 +463,10 @@ impl Osc8Registry {
     pub fn evict_before(&mut self, first_kept_row: usize) {
         let before = self.spans.len();
         self.spans.retain(|s| s.row >= first_kept_row);
+        self.group_spans.clear();
+        for span in &self.spans {
+            *self.group_spans.entry(span.group).or_insert(0) += 1;
+        }
         self.evicted_spans = self
             .evicted_spans
             .saturating_add((before - self.spans.len()) as u64);

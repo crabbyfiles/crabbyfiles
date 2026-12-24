@@ -360,7 +360,13 @@ impl CandidateList {
     /// the fields are public, so a forged list (page_size 0
     /// or huge) must not divide by zero or overflow paging.
     fn eff_page_size(&self) -> usize {
-        self.page_size.clamp(1, 26)
+        // Forged Digits lists past 10 showed unlabelled
+        // slots (proof28); clamp per label style.
+        let max = match self.labels {
+            LabelStyle::Digits => 10,
+            LabelStyle::Letters => 26,
+        };
+        self.page_size.clamp(1, max)
     }
 
     fn eff_selected(&self) -> usize {

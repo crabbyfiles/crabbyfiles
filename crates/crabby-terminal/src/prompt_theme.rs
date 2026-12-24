@@ -1150,6 +1150,17 @@ pub fn decode_ps1(
             break;
         }
         if c != '\\' {
+            // Raw controls/spoof in the literal PS1
+            // (proof28) passed through while context
+            // fields were sanitised; strip and note.
+            // \n/\t literals stay; documented \e/\a
+            // escapes below are unaffected.
+            if (c.is_control() && !matches!(c, '\n' | '\t')) || crate::proof3::is_spoof_format(c) {
+                if notes.len() < MAX_NOTES && !notes.iter().any(|n| n.contains("raw control")) {
+                    notes.push("raw control characters stripped from PS1".to_string());
+                }
+                continue;
+            }
             out.push(c);
             continue;
         }
@@ -1182,7 +1193,9 @@ pub fn decode_ps1(
                     notes.push("unknown PS1 escape left literal".to_string());
                 }
                 out.push('\\');
-                out.push(other);
+                if !(other.is_control() || crate::proof3::is_spoof_format(other)) {
+                    out.push(other);
+                }
             }
             None => out.push('\\'),
         }

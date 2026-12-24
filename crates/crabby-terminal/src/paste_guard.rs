@@ -114,6 +114,9 @@ pub enum FindingKind {
     /// `perl -e`, `bash -c`): the quoted payload executes
     /// on paste (proof27).
     InterpreterCodeString,
+    /// Reverse-shell shape: `/dev/tcp|udp/` redirection
+    /// or `nc`/`ncat`/`socat` with an exec flag (proof28).
+    ReverseShell,
     /// The text is long enough that a human plausibly did not
     /// read all of it before pasting.
     VeryLong,
@@ -141,6 +144,7 @@ impl FindingKind {
             FindingKind::HistoryTamper => "tampers with shell history",
             FindingKind::ForkBomb => "fork bomb",
             FindingKind::InterpreterCodeString => "interpreter code string",
+            FindingKind::ReverseShell => "reverse shell",
             FindingKind::VeryLong => "very long paste",
         }
     }
@@ -629,6 +633,14 @@ fn normalize_cmd(name: &str) -> String {
         .trim_start_matches('$')
         .trim_start_matches('{')
         .trim_end_matches('}');
+    // Parameter-expansion default (proof28):
+    // `${SHELL:-sh}` / `${FOO:-sh}` run the default when
+    // unset, and SHELL itself is the shell either way.
+    let name = match name.split_once(":-").or_else(|| name.split_once(":=")) {
+        Some(("shell", _)) => "shell",
+        Some((_, default)) => default.trim_end_matches('}'),
+        None => name,
+    };
     let base = name
         .strip_suffix(".exe")
         .or_else(|| name.strip_suffix(".com"))
@@ -1071,6 +1083,17 @@ pub fn analyze_paste(text: &str, bracketed: bool) -> PasteReport {
             && toks.iter().any(|t| {
                 matches!(t.as_str(), "-c" | "-e" | "--eval" | "-r")
                     || t.starts_with("-c") && t.len() > 2 && !t.starts_with("--")
+                    || t.starts_with("--eval=")
+                    // Attached interpreter forms (proof28):
+                    // ruby -e'…', perl -e…, php -r…
+                    || (cmds.iter().any(|c| {
+                        matches!(
+                            c.as_str(),
+                            "ruby" | "perl" | "php" | "node" | "python" | "lua"
+                        )
+                    }) && (t.starts_with("-e") || t.starts_with("-r"))
+                        && t.len() > 2
+                        && !t.starts_with("--"))
             })
         {
             push(
@@ -1078,6 +1101,21 @@ pub fn analyze_paste(text: &str, bracketed: bool) -> PasteReport {
                 FindingKind::InterpreterCodeString,
                 Some(idx),
             );
+        }
+        // Reverse shells (proof28): /dev/tcp|udp
+        // redirection, or nc-family exec flags.
+        if lower.contains("/dev/tcp/")
+            || lower.contains("/dev/udp/")
+            || (cmds
+                .iter()
+                .any(|c| matches!(c.as_str(), "nc" | "ncat" | "netcat" | "socat"))
+                && toks.iter().any(|t| {
+                    matches!(t.as_str(), "-e" | "-c" | "--exec")
+                        || t.starts_with("exec:")
+                        || t.starts_with("system:")
+                }))
+        {
+            push(PasteRisk::Danger, FindingKind::ReverseShell, Some(idx));
         }
         // Download-or-decode piped into a shell: a pipe whose
         // right-hand command is a shell/interpreter, with a

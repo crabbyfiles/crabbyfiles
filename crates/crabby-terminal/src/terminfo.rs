@@ -574,6 +574,11 @@ fn resolve_into(
 /// then `dumb` only when the input already was dumb-ish (we never
 /// *recommend* dumb for a real terminal).
 pub fn fallback_chain(term: &str) -> Vec<String> {
+    // Length pre-check before trim/lowercase (proof28);
+    // sane TERM values are at most 64 chars.
+    if term.len() > 256 {
+        return vec!["xterm-256color".into(), "xterm".into(), "vt100".into()];
+    }
     let term = term.trim().to_ascii_lowercase();
     if term.is_empty() || !crate::capabilities::is_sane_term(&term) {
         return vec!["xterm-256color".into(), "xterm".into(), "vt100".into()];

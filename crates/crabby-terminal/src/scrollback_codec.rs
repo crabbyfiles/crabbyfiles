@@ -374,7 +374,19 @@ impl ArchiveStats {
 /// A compressed scrollback archive with line random access.
 /// Holds the encoded form (what would sit in memory / on disk);
 /// [`Archive::to_bytes`] / [`Archive::from_bytes`] round-trip it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+// Debug carries counts/lengths only (proof28).
+impl std::fmt::Debug for Archive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Archive")
+            .field("blocks", &self.blocks.len())
+            .field("data_bytes", &self.data.len())
+            .field("truncated_lines", &self.truncated_lines)
+            .field("dropped_lines", &self.dropped_lines)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct Archive {
     blocks: Vec<BlockInfo>,
     /// Encoded block payloads, concatenated.

@@ -362,6 +362,12 @@ impl LinkPlan {
 /// Risks recomputable from parsed components alone, for
 /// forged-plan revalidation (proof 20).
 fn derived_risks(parsed: &ParsedUri) -> Vec<Risk> {
+    // Pre-bound (proof28): forged over-cap fields were
+    // lowercased/decoded/scanned whole before the
+    // parsed_ok bounds refused the plan anyway.
+    if parsed.path.len() > 8192 || parsed.host.len() > 253 || parsed.scheme.len() > 32 {
+        return vec![Risk::Malformed];
+    }
     let mut risks = Vec::new();
     let scheme = parsed.scheme.as_str();
     if scheme == "http" {
@@ -417,10 +423,19 @@ fn derived_risks(parsed: &ParsedUri) -> Vec<Risk> {
             }
         };
         if EXECUTABLE_EXTS.contains(&ext)
+            || sensitive_path(&normalised)
             || (!host.is_empty() && host != "localhost")
             || unc_path
             || normalised.contains('\0')
         {
+            risks.push(Risk::FileExecutableOrNetwork);
+        }
+    }
+    if matches!(scheme, "http" | "https") {
+        // Executable download (proof28): the extension
+        // check applied only to file: targets.
+        let normalised = percent_decode_once(&parsed.path.to_ascii_lowercase()).replace("\\", "/");
+        if EXECUTABLE_EXTS.contains(&path_ext(&normalised)) {
             risks.push(Risk::FileExecutableOrNetwork);
         }
     }
@@ -910,7 +925,35 @@ const EXECUTABLE_EXTS: &[&str] = &[
     "run",
     "bin",
     "elf",
+    // macOS Terminal settings run their command on open;
+    // macro template/add-in forms (proof28).
+    "terminal",
+    "dotm",
+    "xltm",
+    "potm",
+    "xlam",
+    "ppam",
+    "sldm",
 ];
+
+/// Credential-bearing local path (proof28): opening one
+/// from a terminal click deserves confirmation.
+fn sensitive_path(normalised: &str) -> bool {
+    normalised.split('/').any(|seg| {
+        matches!(seg, ".ssh" | ".gnupg" | ".aws" | ".kube")
+            || matches!(
+                seg,
+                "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa" | ".env" | "credentials"
+            )
+    })
+}
+
+fn path_ext(normalised: &str) -> &str {
+    let last = normalised.rsplit('/').next().unwrap_or("");
+    let last = last.trim_end_matches(['.', ' ', '\t']);
+    let stem = last.split(':').next().unwrap_or(last);
+    stem.rsplit('.').next().unwrap_or("")
+}
 
 /// Bounded percent-decoding: `%XX` hex pairs decode,
 /// malformed `%` stays literal. Input is already capped
@@ -941,16 +984,32 @@ fn percent_decode_once(text: &str) -> String {
 }
 
 fn token_like(query_or_frag: &str) -> bool {
-    let lower = query_or_frag.to_ascii_lowercase();
+    // The caller passes from the first ?/# (proof28):
+    // including it made the first parameter's name never
+    // match, so ?code=… planned Open.
+    let lower = query_or_frag
+        .trim_start_matches(['?', '#'])
+        .to_ascii_lowercase();
     // OAuth callback / API parameters are credentials too
     // (proof26): code=, key=, jwt=, sessionid=/sid=.
-    let names = ["code", "key", "jwt", "sessionid", "sid", "otp", "api-key"];
-    if lower.split(['&', ';']).any(|pair| {
+    let names = [
+        "code",
+        "key",
+        "jwt",
+        "sessionid",
+        "sid",
+        "otp",
+        "api-key",
+        "bearer",
+    ];
+    if lower.split(['&', ';', '#', '?']).any(|pair| {
         pair.split_once('=').is_some_and(|(name, value)| {
             !value.is_empty()
-                && names
-                    .iter()
-                    .any(|n| name == *n || name.ends_with(&format!("_{n}")))
+                && names.iter().any(|n| {
+                    name == *n
+                        || name.ends_with(&format!("_{n}"))
+                        || name.ends_with(&format!("-{n}"))
+                })
         })
     }) {
         return true;
@@ -983,6 +1042,22 @@ pub fn visible_text_host(text: &str) -> Option<String> {
     if t.is_empty() || t.contains(char::is_whitespace) || has_smuggled(&t) {
         return None;
     }
+    // Wrapping/trailing punctuation (proof28): prose
+    // forms like `(bank.example)` named no host, so the
+    // mismatch check was skipped and the plan opened.
+    let mut t = t.as_str();
+    loop {
+        let stripped = t
+            .strip_prefix(['(', '[', '{', '<', '"', '\''])
+            .unwrap_or(t)
+            .strip_suffix([')', ']', '}', '>', '"', '\'', ',', ';', '!'])
+            .unwrap_or_else(|| t.strip_prefix(['(', '[', '{', '<', '"', '\'']).unwrap_or(t));
+        if stripped == t {
+            break;
+        }
+        t = stripped;
+    }
+    let t = t.to_string();
     if let Some(parsed) = parse_uri(&t) {
         if !parsed.host.is_empty() {
             return Some(parsed.host);
@@ -1006,7 +1081,7 @@ pub fn visible_text_host(text: &str) -> Option<String> {
         _ => t.as_str(),
     };
     let host_part = authority.split('/').next().unwrap_or("");
-    let host_part = host_part.split('?').next().unwrap_or("");
+    let host_part = host_part.split(['?', '#']).next().unwrap_or("");
     let host = host_part
         .rsplit_once('@')
         .map(|(_, h)| h)
@@ -1133,8 +1208,18 @@ pub fn plan_link_open(uri: &str, visible: &str) -> LinkPlan {
         // A decoded NUL truncates the path for C-string
         // openers: `setup.exe%00.txt` opens the .exe
         // (proof 18).
-        if EXECUTABLE_EXTS.contains(&ext) || unc_authority || unc_path || normalised.contains('\0')
+        if EXECUTABLE_EXTS.contains(&ext)
+            || sensitive_path(&normalised)
+            || unc_authority
+            || unc_path
+            || normalised.contains('\0')
         {
+            push(Risk::FileExecutableOrNetwork, &mut risks);
+        }
+    }
+    if matches!(scheme, "http" | "https") {
+        let normalised = percent_decode_once(&parsed.path.to_ascii_lowercase()).replace("\\", "/");
+        if EXECUTABLE_EXTS.contains(&path_ext(&normalised)) {
             push(Risk::FileExecutableOrNetwork, &mut risks);
         }
     }

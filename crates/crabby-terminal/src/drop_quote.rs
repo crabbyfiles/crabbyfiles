@@ -188,8 +188,10 @@ impl std::fmt::Debug for DropPlan {
 impl DropPlan {
     pub fn warnings(&self) -> Vec<DropWarning> {
         let mut out: Vec<DropWarning> = Vec::new();
-        for item in &self.items {
-            for w in &item.warnings {
+        // Examined cap (proof28): a forged plan scanned
+        // unbounded; legit plans hold at most the cap.
+        for item in self.items.iter().take(MAX_DROP_ITEMS) {
+            for w in item.warnings.iter().take(16) {
                 if !out.contains(w) {
                     out.push(*w);
                 }

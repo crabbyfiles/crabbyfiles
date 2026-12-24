@@ -179,7 +179,19 @@ pub fn estimate_index_bytes(lines: usize, avg_chars: usize) -> u64 {
 
 /// The index. Line ids are absolute and monotonic from 0;
 /// `drop_oldest` advances a watermark.
-#[derive(Clone, Debug, Default)]
+// Debug carries counts/lengths only (proof28).
+impl std::fmt::Debug for ScrollbackIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScrollbackIndex")
+            .field("trigrams", &self.trigrams.len())
+            .field("tokens", &self.tokens.len())
+            .field("postings", &self.postings)
+            .field("next_id", &self.next_id)
+            .finish()
+    }
+}
+
+#[derive(Clone, Default)]
 pub struct ScrollbackIndex {
     trigrams: HashMap<(char, char, char), Vec<u64>>,
     tokens: HashMap<String, Vec<u64>>,
@@ -403,14 +415,19 @@ impl ScrollbackIndex {
             return QueryPlan::Candidates(Vec::new());
         }
         let tris = trigrams_of(&folded);
-        // Rarest trigram first: intersect starting from the
-        // shortest live posting list.
-        let mut lists: Vec<BTreeSet<u64>> = Vec::new();
+        // Posting slices are ascending (proof28): live
+        // ranges via partition_point, rarest/common check
+        // before any materialisation, then intersect by
+        // walking the rarest slice and binary-searching
+        // the rest. Previously every trigram's postings
+        // were collected into BTreeSets first.
+        let mut lists: Vec<&[u64]> = Vec::new();
         for tri in &tris {
             match self.trigrams.get(tri) {
                 None => return QueryPlan::Candidates(Vec::new()),
                 Some(ids) => {
-                    let live: BTreeSet<u64> = self.live(ids).collect();
+                    let start = ids.partition_point(|id| *id < self.oldest_live);
+                    let live = &ids[start..];
                     if live.is_empty() {
                         return QueryPlan::Candidates(Vec::new());
                     }
@@ -418,10 +435,13 @@ impl ScrollbackIndex {
                 }
             }
         }
+        if lists.is_empty() {
+            return QueryPlan::ScanAll {
+                reason: "query-too-short",
+            };
+        }
         lists.sort_by_key(|s| s.len());
-        // If even the rarest trigram is on a large fraction of
-        // lines, narrowing buys nothing.
-        let rarest = lists.first().map(|s| s.len()).unwrap_or(0);
+        let rarest = lists[0].len();
         if rarest.saturating_mul(1000) > self.live_indexed().saturating_mul(COMMON_PER_MILLE)
             && rarest > MAX_CANDIDATES
         {
@@ -429,19 +449,31 @@ impl ScrollbackIndex {
                 reason: "trigrams-too-common",
             };
         }
-        let mut result = lists.into_iter();
-        let mut acc = match result.next() {
-            Some(first) => first,
-            None => {
-                return QueryPlan::ScanAll {
-                    reason: "query-too-short",
-                }
-            }
-        };
-        for other in result {
-            acc.retain(|id| other.contains(id));
+        // Hybrid intersection: merge-walk comparable
+        // lists, binary-search much larger ones.
+        let mut acc: Vec<u64> = lists[0].to_vec();
+        acc.dedup();
+        for other in &lists[1..] {
             if acc.is_empty() {
                 break;
+            }
+            if other.len() > acc.len().saturating_mul(32) {
+                acc.retain(|id| other.binary_search(id).is_ok());
+            } else {
+                let mut merged: Vec<u64> = Vec::with_capacity(acc.len().min(other.len()));
+                let (mut i, mut j) = (0usize, 0usize);
+                while i < acc.len() && j < other.len() {
+                    match acc[i].cmp(&other[j]) {
+                        std::cmp::Ordering::Less => i += 1,
+                        std::cmp::Ordering::Greater => j += 1,
+                        std::cmp::Ordering::Equal => {
+                            merged.push(acc[i]);
+                            i += 1;
+                            j += 1;
+                        }
+                    }
+                }
+                acc = merged;
             }
         }
         if acc.len() > MAX_CANDIDATES {
@@ -449,7 +481,7 @@ impl ScrollbackIndex {
                 reason: "too-many-candidates",
             };
         }
-        QueryPlan::Candidates(acc.into_iter().collect())
+        QueryPlan::Candidates(acc)
     }
 
     /// Whole-token lookup (find bar `W`, jump-to-error). Returns

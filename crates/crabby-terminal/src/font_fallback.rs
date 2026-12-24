@@ -194,7 +194,19 @@ pub fn classify_cluster(cluster: &str) -> ClusterShape {
 }
 
 /// One font face in a fallback chain, as a coverage model.
-#[derive(Clone, Debug, PartialEq, Eq)]
+// Debug carries counts/lengths only (proof28).
+impl std::fmt::Debug for FontFace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FontFace")
+            .field("name_len", &self.name.len())
+            .field("coverage", &self.coverage.len())
+            .field("colour_emoji", &self.colour_emoji)
+            .field("double_width", &self.double_width)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct FontFace {
     pub name: String,
     /// Inclusive codepoint ranges, sorted, non-overlapping

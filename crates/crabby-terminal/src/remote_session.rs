@@ -178,10 +178,7 @@ impl RemoteTarget {
         }
     }
     pub fn is_loopback(&self) -> bool {
-        matches!(
-            self.host.as_str(),
-            "localhost" | "127.0.0.1" | "[::1]" | "::1"
-        )
+        crate::shell_integration::is_loopback_host(&self.host)
     }
 }
 

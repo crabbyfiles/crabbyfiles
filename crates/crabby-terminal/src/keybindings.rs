@@ -285,6 +285,10 @@ impl Chord {
     /// modifier parses too — whether it may be *bound* is
     /// [`validate_binding`]'s question, not the parser's.
     pub fn parse(text: &str) -> Result<Chord, String> {
+        // Byte cap before trim/count scan (proof28).
+        if text.len() > 8192 {
+            return Err(format!("chord longer than {MAX_CHORD_CHARS} characters"));
+        }
         let text = text.trim();
         if text.is_empty() {
             return Err("empty chord".into());
@@ -729,7 +733,11 @@ pub fn validate_binding(binding: Binding) -> Result<(), String> {
 /// with conflicts is the caller's bug, reported by
 /// [`conflicts`] at load time).
 pub fn lookup(bindings: &[Binding], chord: Chord) -> Option<Action> {
-    bindings.iter().find(|b| b.chord == chord).map(|b| b.action)
+    bindings
+        .iter()
+        .take(8192)
+        .find(|b| b.chord == chord)
+        .map(|b| b.action)
 }
 
 /// Result of parsing user override text: the bindings that
@@ -876,19 +884,27 @@ pub fn apply_overrides(
     overrides: &[Binding],
     unbound: &[Action],
 ) -> Vec<Binding> {
-    let replaced: std::collections::HashSet<Action> = overrides.iter().map(|b| b.action).collect();
-    let unbound_set: std::collections::HashSet<Action> = unbound.iter().copied().collect();
+    // Examined caps like conflicts() (proof28): a forged
+    // table was hash-collected and cloned whole.
+    const EXAMINED: usize = 8192;
+    let replaced: std::collections::HashSet<Action> =
+        overrides.iter().take(EXAMINED).map(|b| b.action).collect();
+    let unbound_set: std::collections::HashSet<Action> =
+        unbound.iter().take(EXAMINED).copied().collect();
     let mut out: Vec<Binding> = base
         .iter()
+        .take(EXAMINED)
         .copied()
         .filter(|b| !replaced.contains(&b.action) && !unbound_set.contains(&b.action))
         .collect();
     out.extend(
         overrides
             .iter()
+            .take(EXAMINED)
             .copied()
             .filter(|b| !unbound_set.contains(&b.action)),
     );
+    out.truncate(EXAMINED);
     out
 }
 

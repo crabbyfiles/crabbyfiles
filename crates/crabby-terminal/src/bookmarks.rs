@@ -79,7 +79,16 @@ pub fn sanitize_label(label: &str) -> String {
 
 /// A tab's bookmarks, kept sorted by line with at most one
 /// bookmark per line.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+// Debug carries counts/lengths only (proof28).
+impl std::fmt::Debug for BookmarkSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BookmarkSet")
+            .field("marks", &self.marks.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct BookmarkSet {
     marks: Vec<Bookmark>,
 }

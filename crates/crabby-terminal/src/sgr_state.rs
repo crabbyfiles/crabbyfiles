@@ -125,10 +125,16 @@ pub struct Attrs {
     pub italic: bool,
     pub underline: Underline,
     pub blink: bool,
+    /// SGR 6 rapid blink, distinct from slow `blink` (5);
+    /// mutually exclusive in parsed states (proof28).
+    pub rapid_blink: bool,
     pub reverse: bool,
     pub hidden: bool,
     pub strike: bool,
     pub framed: bool,
+    /// SGR 52 encircled, distinct from `framed` (51);
+    /// mutually exclusive in parsed states (proof28).
+    pub encircled: bool,
     pub overline: bool,
     pub fg: Color,
     pub bg: Color,
@@ -146,10 +152,12 @@ impl Attrs {
             self.dim,
             self.italic,
             self.blink,
+            self.rapid_blink,
             self.reverse,
             self.hidden,
             self.strike,
             self.framed,
+            self.encircled,
             self.overline,
         ]
         .iter()
@@ -174,11 +182,31 @@ impl Attrs {
             }
             SgrOp::Italic(v) => self.italic = v,
             SgrOp::Underline(u) => self.underline = u,
-            SgrOp::Blink(v) => self.blink = v,
+            // 5/6 are one rendition slot, 25 clears both.
+            SgrOp::Blink(v) => {
+                self.blink = v;
+                self.rapid_blink = false;
+            }
+            SgrOp::RapidBlink(v) => {
+                self.rapid_blink = v;
+                if v {
+                    self.blink = false;
+                }
+            }
             SgrOp::Reverse(v) => self.reverse = v,
             SgrOp::Hidden(v) => self.hidden = v,
             SgrOp::Strike(v) => self.strike = v,
-            SgrOp::Framed(v) => self.framed = v,
+            // 51/52 are one rendition slot, 54 clears both.
+            SgrOp::Framed(v) => {
+                self.framed = v;
+                self.encircled = false;
+            }
+            SgrOp::Encircled(v) => {
+                self.encircled = v;
+                if v {
+                    self.framed = false;
+                }
+            }
             SgrOp::Overline(v) => self.overline = v,
             SgrOp::Fg(c) => self.fg = c,
             SgrOp::Bg(c) => self.bg = c,
@@ -216,10 +244,12 @@ pub enum SgrOp {
     Italic(bool),
     Underline(Underline),
     Blink(bool),
+    RapidBlink(bool),
     Reverse(bool),
     Hidden(bool),
     Strike(bool),
     Framed(bool),
+    Encircled(bool),
     Overline(bool),
     Fg(Color),
     Bg(Color),
@@ -451,7 +481,8 @@ pub fn parse_params(params: &str) -> Result<Vec<SgrOp>, SgrError> {
                 };
                 SgrOp::Underline(style)
             }
-            5 | 6 => SgrOp::Blink(true),
+            5 => SgrOp::Blink(true),
+            6 => SgrOp::RapidBlink(true),
             7 => SgrOp::Reverse(true),
             8 => SgrOp::Hidden(true),
             9 => SgrOp::Strike(true),
@@ -479,7 +510,8 @@ pub fn parse_params(params: &str) -> Result<Vec<SgrOp>, SgrError> {
                 continue;
             }
             49 => SgrOp::Bg(Color::Default),
-            51 | 52 => SgrOp::Framed(true),
+            51 => SgrOp::Framed(true),
+            52 => SgrOp::Encircled(true),
             53 => SgrOp::Overline(true),
             54 => SgrOp::Framed(false),
             55 => SgrOp::Overline(false),
@@ -571,7 +603,9 @@ pub fn encode_full(attrs: Attrs, depth: ColorDepth) -> String {
         Underline::Single => parts.push("4".into()),
         u => parts.push(format!("4:{}", u.subparam())),
     }
-    if a.blink {
+    if a.rapid_blink {
+        parts.push("6".into());
+    } else if a.blink {
         parts.push("5".into());
     }
     if a.reverse {
@@ -583,7 +617,9 @@ pub fn encode_full(attrs: Attrs, depth: ColorDepth) -> String {
     if a.strike {
         parts.push("9".into());
     }
-    if a.framed {
+    if a.encircled {
+        parts.push("52".into());
+    } else if a.framed {
         parts.push("51".into());
     }
     if a.overline {
@@ -633,8 +669,17 @@ fn encode_diff(from: Attrs, to: Attrs) -> String {
             u => parts.push(format!("4:{}", u.subparam())),
         }
     }
-    if from.blink != to.blink {
-        parts.push(if to.blink { "5" } else { "25" }.into());
+    if (from.blink, from.rapid_blink) != (to.blink, to.rapid_blink) {
+        parts.push(
+            if to.rapid_blink {
+                "6"
+            } else if to.blink {
+                "5"
+            } else {
+                "25"
+            }
+            .into(),
+        );
     }
     if from.reverse != to.reverse {
         parts.push(if to.reverse { "7" } else { "27" }.into());
@@ -645,8 +690,17 @@ fn encode_diff(from: Attrs, to: Attrs) -> String {
     if from.strike != to.strike {
         parts.push(if to.strike { "9" } else { "29" }.into());
     }
-    if from.framed != to.framed {
-        parts.push(if to.framed { "51" } else { "54" }.into());
+    if (from.framed, from.encircled) != (to.framed, to.encircled) {
+        parts.push(
+            if to.encircled {
+                "52"
+            } else if to.framed {
+                "51"
+            } else {
+                "54"
+            }
+            .into(),
+        );
     }
     if from.overline != to.overline {
         parts.push(if to.overline { "53" } else { "55" }.into());
@@ -736,10 +790,12 @@ pub struct AttrPatch {
     pub italic: Option<bool>,
     pub underline: Option<Underline>,
     pub blink: Option<bool>,
+    pub rapid_blink: Option<bool>,
     pub reverse: Option<bool>,
     pub hidden: Option<bool>,
     pub strike: Option<bool>,
     pub framed: Option<bool>,
+    pub encircled: Option<bool>,
     pub overline: Option<bool>,
     pub fg: Option<Color>,
     pub bg: Option<Color>,
@@ -754,10 +810,12 @@ impl AttrPatch {
             italic: self.italic.unwrap_or(base.italic),
             underline: self.underline.unwrap_or(base.underline),
             blink: self.blink.unwrap_or(base.blink),
+            rapid_blink: self.rapid_blink.unwrap_or(base.rapid_blink),
             reverse: self.reverse.unwrap_or(base.reverse),
             hidden: self.hidden.unwrap_or(base.hidden),
             strike: self.strike.unwrap_or(base.strike),
             framed: self.framed.unwrap_or(base.framed),
+            encircled: self.encircled.unwrap_or(base.encircled),
             overline: self.overline.unwrap_or(base.overline),
             fg: self.fg.unwrap_or(base.fg),
             bg: self.bg.unwrap_or(base.bg),
@@ -774,10 +832,12 @@ impl AttrPatch {
             italic: next.italic.or(self.italic),
             underline: next.underline.or(self.underline),
             blink: next.blink.or(self.blink),
+            rapid_blink: next.rapid_blink.or(self.rapid_blink),
             reverse: next.reverse.or(self.reverse),
             hidden: next.hidden.or(self.hidden),
             strike: next.strike.or(self.strike),
             framed: next.framed.or(self.framed),
+            encircled: next.encircled.or(self.encircled),
             overline: next.overline.or(self.overline),
             fg: next.fg.or(self.fg),
             bg: next.bg.or(self.bg),
@@ -801,10 +861,12 @@ impl AttrPatch {
             italic: diff(from.italic, to.italic),
             underline: diff(from.underline, to.underline),
             blink: diff(from.blink, to.blink),
+            rapid_blink: diff(from.rapid_blink, to.rapid_blink),
             reverse: diff(from.reverse, to.reverse),
             hidden: diff(from.hidden, to.hidden),
             strike: diff(from.strike, to.strike),
             framed: diff(from.framed, to.framed),
+            encircled: diff(from.encircled, to.encircled),
             overline: diff(from.overline, to.overline),
             fg: diff(from.fg, to.fg),
             bg: diff(from.bg, to.bg),

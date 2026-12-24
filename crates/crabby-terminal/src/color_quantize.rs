@@ -71,6 +71,9 @@ impl ColorDepth {
 
     /// Parse a depth name (settings/agent surface).
     pub fn parse(text: &str) -> Option<ColorDepth> {
+        if text.len() > 256 {
+            return None;
+        }
         Some(match text.trim().to_ascii_lowercase().as_str() {
             "mono" | "none" | "0" => ColorDepth::Mono,
             "ansi16" | "16" | "ansi" => ColorDepth::Ansi16,

@@ -1193,16 +1193,21 @@ pub fn audit(eff: &EffectiveHost) -> Vec<Risk> {
             );
         }
     }
-    if let Some(x11) = eff.extras.get("forwardx11trusted") {
-        if truthy(x11) {
+    // Trusted only modifies an enabled forwarding
+    // (proof28): its mere presence masked the plain
+    // forwarding risk, and alone it is inert.
+    if eff.extras.get("forwardx11").is_some_and(|v| truthy(v)) {
+        if eff
+            .extras
+            .get("forwardx11trusted")
+            .is_some_and(|v| truthy(v))
+        {
             push(
                 Severity::Warning,
                 "x11-trusted",
                 "ForwardX11Trusted yes: remote programs get full X11 access".into(),
             );
-        }
-    } else if let Some(x11) = eff.extras.get("forwardx11") {
-        if truthy(x11) {
+        } else {
             push(
                 Severity::Info,
                 "x11-forwarding",

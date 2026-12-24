@@ -168,6 +168,11 @@ const SECRET_KEYWORDS: &[&str] = &[
     "signingkey",
     "encryptionkey",
     "accesskey",
+    // Aligned with env_model (proof28).
+    "authkey",
+    "sessionkey",
+    "webhook",
+    "mnemonic",
 ];
 
 fn is_secret_name(name: &str) -> bool {
@@ -207,6 +212,11 @@ fn is_secret_name(name: &str) -> bool {
                 | "pass"
                 | "sig"
                 | "key"
+                | "salt"
+                | "otp"
+                | "verifier"
+                | "seed"
+                | "hmac"
         )
     })
 }
@@ -236,6 +246,7 @@ pub fn redact(input: &str) -> RedactionReport {
     detect_jwt(chars, &mut candidates);
     detect_authorization(chars, &mut candidates);
     detect_url_passwords(chars, &mut candidates);
+    detect_oauth_code(chars, &mut candidates);
     detect_assignments_and_flags(chars, &mut candidates);
     let spans = resolve_overlaps(candidates);
 
@@ -421,6 +432,10 @@ fn detect_prefixed_tokens(chars: &[char], out: &mut Vec<Candidate>) {
         ("dop_v1_", SecretKind::PrefixedToken, 24),
         ("shpat_", SecretKind::PrefixedToken, 24),
         ("AIza", SecretKind::PrefixedToken, 30),
+        // Slack app/refresh + Google OAuth (proof28).
+        ("xapp-", SecretKind::SlackToken, 20),
+        ("xoxe-", SecretKind::SlackToken, 20),
+        ("ya29.", SecretKind::PrefixedToken, 24),
     ];
     let mut i = 0;
     while i < chars.len() {
@@ -631,6 +646,29 @@ fn detect_url_passwords(chars: &[char], out: &mut Vec<Candidate>) {
 /// `SECRET_NAME=value`, `secret_name: value` (JSON/YAML-ish),
 /// `--password value`, `--token=value`, `-p<value>` is *not*
 /// claimed (too ambiguous: `-p` is port/path in half the tools).
+/// OAuth `code=` in URL query/fragment context only
+/// (proof28): bare `code=` is an exit/status code and
+/// stays, `?code=`/`&code=`/`#code=` is a credential.
+fn detect_oauth_code(chars: &[char], out: &mut Vec<Candidate>) {
+    let mut i = 0;
+    while i < chars.len() {
+        if matches!(chars[i], '?' | '&' | '#') && starts_with_ci_at(chars, i + 1, "code=") {
+            let start = i + 6;
+            let end = take_token(chars, start);
+            if end - start >= MIN_SECRET_CHARS {
+                out.push(Candidate {
+                    start,
+                    end,
+                    kind: SecretKind::KeywordValue,
+                });
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
 fn detect_assignments_and_flags(chars: &[char], out: &mut Vec<Candidate>) {
     let mut i = 0;
     while i < chars.len() {

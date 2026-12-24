@@ -331,7 +331,10 @@ pub fn unescape_output(payload: &str) -> (Vec<u8>, bool) {
         if out.len() < MAX_OUTPUT_BYTES {
             out.push(byte);
         } else {
+            // Stop at the cap (proof28): the remainder
+            // was scanned whole for no result change.
             truncated = true;
+            break;
         }
     }
     (out, truncated)
@@ -1044,7 +1047,7 @@ impl PlannedCommand {
 /// which is why [`plan_command`] refuses flag-shaped free
 /// arguments outright rather than relying on this.
 pub fn quote_arg(arg: &str) -> Result<String, String> {
-    if arg.chars().count() > 4096 {
+    if arg.chars().take(4097).count() > 4096 {
         return Err("argument too long".into());
     }
     if arg.chars().any(|c| c.is_control()) {

@@ -20,6 +20,11 @@ impl ProfileKind {
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
+        // Length pre-check (proof28): whole-input
+        // lowercase before refusing a megabyte name.
+        if s.len() > 256 {
+            return None;
+        }
         match s.trim().to_ascii_lowercase().as_str() {
             "powershell" | "pwsh" | "ps" | "powershell.exe" | "pwsh.exe" => {
                 Some(ProfileKind::PowerShell)

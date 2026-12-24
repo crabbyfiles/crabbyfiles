@@ -1512,7 +1512,14 @@ pub fn detect_format(path_hint: &str, content: &str) -> Option<ProfileFormat> {
     } else {
         content
     };
-    let lower = path_hint.to_ascii_lowercase();
+    // Examine only a capped suffix (proof28): the
+    // basename/extension decide, a megabyte hint was
+    // lowercased whole.
+    let hint_start = path_hint.len().saturating_sub(1024);
+    let hint_start = (hint_start..=path_hint.len())
+        .find(|i| path_hint.is_char_boundary(*i))
+        .unwrap_or(path_hint.len());
+    let lower = path_hint[hint_start..].to_ascii_lowercase();
     let name = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
     if name.contains("alacritty") || lower.ends_with(".toml") {
         return Some(ProfileFormat::Alacritty);

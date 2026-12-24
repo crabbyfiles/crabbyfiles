@@ -832,7 +832,19 @@ pub fn compress_idle(events: &[CastEvent], max_idle_ms: u64) -> Vec<CastEvent> {
 }
 
 /// A parsed asciicast.
-#[derive(Clone, Debug, PartialEq)]
+// Debug carries counts/lengths only (proof28).
+impl std::fmt::Debug for ParsedCast {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParsedCast")
+            .field("header", &self.header)
+            .field("events", &self.events.len())
+            .field("skipped_events", &self.skipped_events)
+            .field("truncated", &self.truncated)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct ParsedCast {
     pub header: CastHeader,
     pub events: Vec<CastEvent>,

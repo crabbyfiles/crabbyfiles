@@ -964,7 +964,7 @@ impl ModeTracker {
                     }
                     self.state = TrackState::Ground;
                 }
-                b'(' | b')' | b'*' | b'+' | b'#' => {
+                b'(' | b')' | b'*' | b'+' | b'#' | b'-' | b'.' | b'/' => {
                     self.state = TrackState::Charset;
                 }
                 // ESC ESC is a dead escape in the grid (the

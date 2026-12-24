@@ -80,6 +80,9 @@ impl HistoryFormat {
         }
     }
     pub fn parse(text: &str) -> Option<Self> {
+        if text.len() > 256 {
+            return None;
+        }
         match text.trim().to_ascii_lowercase().as_str() {
             "bash" => Some(HistoryFormat::Bash),
             "zsh" | "zsh-plain" => Some(HistoryFormat::ZshPlain),
@@ -696,18 +699,23 @@ pub fn merge(reports: &[HistoryReport]) -> Vec<HistoryEntry> {
     merged
         .into_iter()
         .map(|(_, entry)| {
-            let mut entry = entry.clone();
-            entry.started_at = valid_ts(&entry);
-            // Survivor fields capped like the parser caps
-            // them: a forged mega-command/path list was
-            // cloned whole (proof16 supplement).
-            if entry.command.chars().take(MAX_COMMAND_CHARS + 1).count() > MAX_COMMAND_CHARS {
-                entry.command = entry.command.chars().take(MAX_COMMAND_CHARS).collect();
-                entry.truncated = true;
+            // Survivor built field-wise at parser caps
+            // (proof28): cloning first copied a forged
+            // mega-command/path whole before truncating.
+            let over =
+                entry.command.chars().take(MAX_COMMAND_CHARS + 1).count() > MAX_COMMAND_CHARS;
+            HistoryEntry {
+                command: entry.command.chars().take(MAX_COMMAND_CHARS).collect(),
+                started_at: valid_ts(entry),
+                elapsed_secs: entry.elapsed_secs.filter(|e| *e <= MAX_ELAPSED_SECS),
+                paths: entry
+                    .paths
+                    .iter()
+                    .take(16)
+                    .map(|p| p.chars().take(MAX_LINE_BYTES).collect())
+                    .collect(),
+                truncated: entry.truncated || over,
             }
-            entry.paths.truncate(16);
-            entry.elapsed_secs = entry.elapsed_secs.filter(|e| *e <= MAX_ELAPSED_SECS);
-            entry
         })
         .collect()
 }
@@ -775,12 +783,19 @@ fn representable(entry: &HistoryEntry, target: HistoryFormat) -> bool {
                     .all(|line| line.chars().rev().take_while(|c| *c == '\\').count() % 2 == 0)
         }
         HistoryFormat::Fish => {
+            // Escaped length binds (proof28): a backslash
+            // path escaped past the line cap reparsed as
+            // malformed while export claimed no loss; a
+            // 17th path was silently truncated.
+            let escaped_len =
+                |s: &str| s.len() + s.bytes().filter(|b| matches!(b, b'\\' | b'\n')).count();
             !command.starts_with(char::is_whitespace)
+                && escaped_len(command) + 7 <= MAX_LINE_BYTES
+                && entry.paths.len() <= 16
                 && entry
                     .paths
                     .iter()
-                    .take(16)
-                    .all(|p| !p.is_empty() && p.trim() == p)
+                    .all(|p| !p.is_empty() && p.trim() == p && escaped_len(p) + 6 <= MAX_LINE_BYTES)
         }
     }
 }
@@ -871,7 +886,9 @@ fn render_entry(entry: &HistoryEntry, target: HistoryFormat) -> String {
                     // The byte cap binds inside one
                     // entry's path list too, checked
                     // before escaping the path.
-                    if rendered.len().saturating_add(path.len()) > MAX_HISTORY_BYTES {
+                    let escaped_len =
+                        path.len() + path.bytes().filter(|b| matches!(b, b'\\' | b'\n')).count();
+                    if rendered.len().saturating_add(escaped_len) > MAX_HISTORY_BYTES {
                         break;
                     }
                     // Escape newlines too: a path
@@ -932,12 +949,14 @@ pub fn summary(report: &HistoryReport) -> String {
         "history file: {} format, {} entr(ies), {} with timestamps, \
          {} secret-bearing, {} malformed, {} lossy, {} dropped-oldest{}",
         report.format.map(|f| f.name()).unwrap_or("unknown"),
-        report.entries.len(),
+        // Forged counts clamped to parser-attainable
+        // maxima (proof28), like the subset recounts.
+        entries.len(),
         with_timestamps,
         secret_bearing,
-        report.malformed,
-        report.lossy_entries,
-        report.dropped_oldest,
+        report.malformed.min(MAX_HISTORY_BYTES),
+        report.lossy_entries.min(MAX_HISTORY_BYTES),
+        report.dropped_oldest.min(MAX_HISTORY_BYTES),
         if report.truncated_input {
             ", input truncated"
         } else {

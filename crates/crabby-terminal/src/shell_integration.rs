@@ -553,6 +553,33 @@ fn percent_decode(s: &str) -> Option<String> {
 /// case-insensitively, allowing short/FQDN and `.local`
 /// forms of the same name — never a lookalike FQDN that
 /// merely shares the first label.
+/// Loopback in any canonical spelling (proof28):
+/// 127.0.0.0/8, expanded/mapped IPv6, `*.localhost`.
+/// Parse-based, so `127.0.0.1.evil.example` stays remote.
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim().trim_end_matches('.');
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if bare.eq_ignore_ascii_case("localhost")
+        || bare
+            .to_ascii_lowercase()
+            .strip_suffix(".localhost")
+            .is_some_and(|p| !p.is_empty())
+    {
+        return true;
+    }
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(ip) => {
+            ip.is_loopback()
+                || matches!(ip, std::net::IpAddr::V6(v6)
+                    if v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()))
+        }
+        Err(_) => false,
+    }
+}
+
 pub fn host_is_local(host: Option<&str>, local_hostname: Option<&str>) -> bool {
     let Some(host) = host.map(|h| h.trim().trim_end_matches('.')) else {
         return true;
@@ -562,11 +589,7 @@ pub fn host_is_local(host: Option<&str>, local_hostname: Option<&str>) -> bool {
         // never produces one; a forged cwd_host can).
         return false;
     }
-    if host.eq_ignore_ascii_case("localhost")
-        || host == "::1"
-        || host == "[::1]"
-        || host == "127.0.0.1"
-    {
+    if is_loopback_host(host) {
         return true;
     }
     let Some(local) = local_hostname.map(|h| h.trim().trim_end_matches('.')) else {

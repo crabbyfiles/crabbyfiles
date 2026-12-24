@@ -134,7 +134,18 @@ pub fn program_of(command: &str) -> Option<String> {
 }
 
 /// Per-program rollup.
-#[derive(Clone, Debug, PartialEq, Eq)]
+// Debug carries counts/lengths only (proof28).
+impl std::fmt::Debug for ProgramStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProgramStats")
+            .field("program_len", &self.program.len())
+            .field("count", &self.count)
+            .field("failures", &self.failures)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct ProgramStats {
     pub program: String,
     pub count: usize,
@@ -142,7 +153,19 @@ pub struct ProgramStats {
     pub total_duration_ms: u64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+// Debug carries counts only (proof28).
+impl std::fmt::Debug for HistoryStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HistoryStats")
+            .field("total", &self.total)
+            .field("top_programs", &self.top_programs.len())
+            .field("slowest", &self.slowest.len())
+            .field("truncated_input", &self.truncated_input)
+            .finish()
+    }
+}
+
+#[derive(Clone, Default, PartialEq)]
 pub struct HistoryStats {
     /// Records considered (after the cap).
     pub total: usize,
