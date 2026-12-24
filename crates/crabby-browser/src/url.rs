@@ -239,10 +239,18 @@ pub fn percent_encode(s: &str) -> String {
 /// once (UTF-8), then apply the UTS46 compatibility maps
 /// domain-to-ASCII performs before IDNA/IP parsing:
 /// ideographic dots (U+3002, U+FF61; U+FF0E is covered by
-/// the fullwidth range) to `.` and fullwidth ASCII
-/// (U+FF01..=U+FF5E) to ASCII, so a fullwidth spelling is
-/// the same host as the plain form (fullwidth loopback
-/// included), never a distinct origin. `None` on a
+/// the fullwidth range) to `.`, fullwidth ASCII
+/// (U+FF01..=U+FF5E) to ASCII, and the enclosed/script
+/// forms that map to plain ASCII alphanumerics (circled
+/// digits U+2460..=U+2473 and U+24EA, circled letters
+/// U+24B6..=U+24E9, squared capitals U+1F130..=U+1F149,
+/// superscript/subscript digits and the ASCII letters of
+/// that block), so such a spelling is the same host as
+/// the plain form (enclosed/script loopback included),
+/// never a distinct origin. Forms UTS46 maps to
+/// non-alphanumeric ASCII (parenthesized letters to
+/// `(a)`, superscript plus to `+`) are not mapped here
+/// and stay refused by the label rules. `None` on a
 /// malformed escape, non-UTF-8, or a decoded/mapped
 /// character that would conjure authority structure (`/`,
 /// `@`, `:`, brackets, space, controls) -- decoding must
@@ -267,15 +275,62 @@ fn decode_host_spelling(host: &str) -> Option<String> {
     let decoded = String::from_utf8(out).ok()?;
     // Map first, then check: a fullwidth slash/@/colon
     // becomes the forbidden ASCII form and is refused,
-    // exactly like its percent-encoded spelling.
-    let mapped: String = decoded
-        .chars()
-        .map(|c| match c {
-            '\u{3002}' | '\u{ff61}' => '.',
-            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xff01 + 0x21).unwrap_or(c),
-            c => c,
-        })
-        .collect();
+    // exactly like its percent-encoded spelling. Circled
+    // 10..=20 expand to two ASCII digits, so this builds
+    // a string rather than mapping char to char.
+    let mut mapped = String::with_capacity(decoded.len());
+    for c in decoded.chars() {
+        match c {
+            '\u{3002}' | '\u{ff61}' => mapped.push('.'),
+            '\u{ff01}'..='\u{ff5e}' => {
+                mapped.push(char::from_u32(c as u32 - 0xff01 + 0x21).unwrap_or(c))
+            }
+            // Circled digits 1..=20, then circled zero.
+            '\u{2460}'..='\u{2473}' => {
+                mapped.push_str(&(c as u32 - 0x2460 + 1).to_string());
+            }
+            '\u{24ea}' => mapped.push('0'),
+            // Circled capitals, circled smalls, squared capitals.
+            '\u{24b6}'..='\u{24cf}' => {
+                mapped.push(char::from_u32(c as u32 - 0x24b6 + 'A' as u32).unwrap_or(c))
+            }
+            '\u{24d0}'..='\u{24e9}' => {
+                mapped.push(char::from_u32(c as u32 - 0x24d0 + 'a' as u32).unwrap_or(c))
+            }
+            '\u{1f130}'..='\u{1f149}' => {
+                mapped.push(char::from_u32(c as u32 - 0x1f130 + 'A' as u32).unwrap_or(c))
+            }
+            // Superscript digits (1/2/3 live in Latin-1).
+            '\u{2070}' => mapped.push('0'),
+            '\u{b9}' => mapped.push('1'),
+            '\u{b2}' => mapped.push('2'),
+            '\u{b3}' => mapped.push('3'),
+            '\u{2074}'..='\u{2079}' => {
+                mapped.push(char::from_u32(c as u32 - 0x2074 + '4' as u32).unwrap_or(c))
+            }
+            // Subscript digits.
+            '\u{2080}'..='\u{2089}' => {
+                mapped.push(char::from_u32(c as u32 - 0x2080 + '0' as u32).unwrap_or(c))
+            }
+            // Superscript/subscript letters that are ASCII
+            // (U+2094 schwa is not, and stays unmapped).
+            '\u{2071}' => mapped.push('i'),
+            '\u{207f}' => mapped.push('n'),
+            '\u{2090}' => mapped.push('a'),
+            '\u{2091}' => mapped.push('e'),
+            '\u{2092}' => mapped.push('o'),
+            '\u{2093}' => mapped.push('x'),
+            '\u{2095}' => mapped.push('h'),
+            '\u{2096}' => mapped.push('k'),
+            '\u{2097}' => mapped.push('l'),
+            '\u{2098}' => mapped.push('m'),
+            '\u{2099}' => mapped.push('n'),
+            '\u{209a}' => mapped.push('p'),
+            '\u{209b}' => mapped.push('s'),
+            '\u{209c}' => mapped.push('t'),
+            c => mapped.push(c),
+        }
+    }
     if mapped.chars().any(|c| {
         c.is_control()
             || matches!(
@@ -2461,6 +2516,99 @@ mod tests {
             "https://example\u{ff0f}evil.com/a",
             "https://example\u{ff20}evil.com/a",
             "https://example\u{ff1a}8080/a",
+        ] {
+            assert!(parse_absolute(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn enclosed_and_script_host_spellings_canonicalize() {
+        // Next UTS46 class after fullwidth: circled/squared
+        // letters and digits and super/subscript forms map
+        // to plain ASCII in domain-to-ASCII, so they are
+        // the same host as the ASCII spelling, never a
+        // distinct origin -- and circled/script loopback
+        // is loopback, not a public domain. (Verified
+        // against Node's WHATWG URL parser.)
+        for (raw, host) in [
+            // Circled small / capital letters.
+            (
+                "https://\u{24d4}\u{24e7}\u{24d0}\u{24dc}\u{24df}\u{24db}\u{24d4}.com/a",
+                "example.com",
+            ),
+            (
+                "https://\u{24ba}\u{24cd}\u{24b6}\u{24c2}\u{24c5}\u{24c1}\u{24ba}.com/a",
+                "example.com",
+            ),
+            // Squared capital letters (U+1F130..=U+1F149).
+            (
+                "https://\u{1f134}\u{1f147}\u{1f130}\u{1f13c}\u{1f13f}\u{1f13b}\u{1f134}.com/a",
+                "example.com",
+            ),
+            // Circled 10/20 expand to two ASCII digits.
+            ("https://\u{2469}.example.com/a", "10.example.com"),
+            ("https://\u{2473}.example.com/a", "20.example.com"),
+            // Subscript / superscript letters in the
+            // super/subscript block.
+            ("https://\u{2091}xample.com/a", "example.com"),
+            (
+                "https://\u{2095}\u{2092}\u{209b}\u{209c}.example.com/a",
+                "host.example.com",
+            ),
+            ("https://\u{2071}\u{207f}.example.com/a", "in.example.com"),
+            // Percent-encoded UTF-8 circled decodes, then maps.
+            ("https://%e2%93%94xample.com/a", "example.com"),
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, host, "{raw}");
+            assert!(!u.is_local(), "{raw}");
+        }
+        // Circled, superscript and subscript loopback /
+        // localhost canonicalize and classify local in
+        // every entry point.
+        for raw in [
+            "http://\u{2460}\u{2461}\u{2466}.\u{24ea}.\u{24ea}.\u{2460}/app",
+            "http://\u{b9}\u{b2}\u{2077}.\u{2070}.\u{2070}.\u{b9}/app",
+            "http://\u{2081}\u{2082}\u{2087}.\u{2080}.\u{2080}.\u{2081}/app",
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, "127.0.0.1", "{raw}");
+            assert!(u.is_local(), "{raw}");
+        }
+        let circled_localhost =
+            "\u{24db}\u{24de}\u{24d2}\u{24d0}\u{24db}\u{24d7}\u{24de}\u{24e2}\u{24e3}";
+        let local = parse_absolute(&format!("http://{circled_localhost}/app")).unwrap();
+        assert_eq!(local.host, "localhost");
+        assert!(local.is_local());
+        assert!(is_local_host(circled_localhost));
+        assert!(is_local_host(
+            "\u{2460}\u{2461}\u{2466}.\u{24ea}.\u{24ea}.\u{2460}"
+        ));
+        assert_eq!(
+            web(&format!("{circled_localhost}:8080/app")).display(),
+            "http://localhost:8080/app"
+        );
+        // A circled localhost file host is the empty host.
+        assert_eq!(
+            parse_absolute(&format!("file://{circled_localhost}/share"))
+                .unwrap()
+                .host,
+            ""
+        );
+        // Mapping happens before the ends-in-a-number
+        // rule, so an enclosed/script numeric or hex TLD
+        // cannot smuggle past it.
+        for bad in [
+            "https://example.\u{2460}\u{2461}\u{2462}/a",
+            "https://example.\u{b9}\u{b2}\u{b3}/a",
+            "https://example.\u{24ea}x\u{2466}f/a",
+            "https://example.\u{2469}/a",
+            // Parenthesized letters map to "(a)" in UTS46,
+            // not plain ASCII, and superscript plus to
+            // "+": both stay refused by the label rules,
+            // never stored as a distinct host.
+            "https://\u{249c}.example.com/a",
+            "https://\u{207a}x.example.com/a",
         ] {
             assert!(parse_absolute(bad).is_none(), "{bad}");
         }
