@@ -91,6 +91,104 @@ fn ok22(value: f64) -> Option<f64> {
     }
 }
 
+/// Product of `numerators` over product of `denominators`,
+/// computed on mantissas with a summed binary exponent so
+/// intermediates neither underflow to a false 0 nor
+/// overflow to a false inf/None when the true quotient is
+/// representable (proof 25). `exp_offset` adds a further
+/// power of two (for exp(-y) factors decomposed by the
+/// caller). A zero numerator yields 0; a zero denominator
+/// yields infinity, matching plain division.
+fn scaled_prod_div22(numerators: &[f64], denominators: &[f64]) -> f64 {
+    scaled_prod_div_exp22(numerators, denominators, 0)
+}
+
+#[allow(dead_code)]
+fn scaled_prod_div_exp22(numerators: &[f64], denominators: &[f64], exp_offset: i32) -> f64 {
+    fn decompose(value: f64) -> (f64, i32) {
+        // (mantissa in [1, 2), exponent) for finite nonzero.
+        let mut value = value;
+        let mut adjust = 0i32;
+        if value.abs() < f64::MIN_POSITIVE {
+            value *= 1.844_674_407_370_955_2e19; // 2^64, exact
+            adjust = -64;
+        }
+        let bits = value.abs().to_bits();
+        let exponent = ((bits >> 52) & 0x7ff) as i32 - 1023 + adjust;
+        let mantissa = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | (1023u64 << 52));
+        (mantissa, exponent)
+    }
+    let mut sign = 1.0f64;
+    let mut mantissa = 1.0f64;
+    let mut exponent = exp_offset;
+    for &value in numerators {
+        if value == 0.0 {
+            return 0.0;
+        }
+        if !value.is_finite() {
+            return value;
+        }
+        sign *= value.signum();
+        let (m, e) = decompose(value);
+        mantissa *= m;
+        exponent += e;
+        if mantissa >= 2.0 {
+            mantissa /= 2.0;
+            exponent += 1;
+        }
+    }
+    for &value in denominators {
+        if value == 0.0 {
+            return sign * f64::INFINITY;
+        }
+        if !value.is_finite() {
+            return 0.0;
+        }
+        sign *= value.signum();
+        let (m, e) = decompose(value);
+        mantissa /= m;
+        exponent -= e;
+        if mantissa < 1.0 {
+            mantissa *= 2.0;
+            exponent -= 1;
+        }
+    }
+    // Split the power of two so subnormal results round
+    // correctly instead of flushing through powi's 0.
+    sign * mantissa * 2f64.powi(exponent / 2) * 2f64.powi(exponent - exponent / 2)
+}
+
+/// `exp(-y)` decomposed as `(mantissa, exponent)` with
+/// value `mantissa * 2^exponent`, for `y >= 0`: the plain
+/// exponential underflows to 0 past y ~ 745 although a
+/// large prefactor can bring the product back into range.
+#[allow(dead_code)]
+fn exp_neg_parts22(y: f64) -> (f64, i32) {
+    if y == 0.0 {
+        return (1.0, 0);
+    }
+    if !(y < 1.0e6) {
+        // Decay beyond any prefactor's range: exactly 0
+        // after scaling, never NaN from an infinite y.
+        return (1.0, -2_000_000);
+    }
+    let q = -y / std::f64::consts::LN_2;
+    let exponent = q.floor();
+    ((q - exponent).exp2(), exponent as i32)
+}
+
+/// `ln(a / b)` for positive capped `a`/`b` without forming
+/// the ratio: it can overflow while the log ratio is a tame
+/// few hundred, and near `a == b` the `ln_1p` form keeps
+/// the small difference `ln(a) - ln(b)` would cancel.
+fn log_ratio22(a: f64, b: f64) -> f64 {
+    if a >= 0.5 * b && a <= 2.0 * b {
+        ((a - b) / b).ln_1p()
+    } else {
+        a.ln() - b.ln()
+    }
+}
+
 // ---------------------------------------------------------------------
 // Pharmacokinetic timing. Concentrations are mg/L when doses
 // are mg and volumes are litres; times are hours unless the
@@ -147,7 +245,8 @@ pub fn iv_bolus_conc22(dose_mg: f64, vd_l: f64, ke_per_h: f64, t_h: f64) -> Opti
     {
         return None;
     }
-    ok22(dose_mg / vd_l * (-ke_per_h * t_h).exp())
+    let (decay_m, decay_e) = exp_neg_parts22(ke_per_h * t_h);
+    ok22(scaled_prod_div_exp22(&[dose_mg, decay_m], &[vd_l], decay_e))
 }
 
 /// Total area under the curve for an IV dose: `AUC = dose / CL`.
@@ -167,7 +266,10 @@ pub fn iv_bolus_auc_to_time22(dose_mg: f64, vd_l: f64, ke_per_h: f64, t_h: f64) 
     {
         return None;
     }
-    ok22(dose_mg / (vd_l * ke_per_h) * (1.0 - (-ke_per_h * t_h).exp()))
+    ok22(scaled_prod_div22(
+        &[dose_mg, -(-ke_per_h * t_h).exp_m1()],
+        &[vd_l, ke_per_h],
+    ))
 }
 
 /// Time for an exponentially decaying concentration to fall
@@ -180,7 +282,7 @@ pub fn time_to_conc_decay22(c0: f64, c_target: f64, ke_per_h: f64) -> Option<f64
     if c_target > c0 {
         return None;
     }
-    ok22((c0 / c_target).ln() / ke_per_h)
+    ok22(log_ratio22(c0, c_target) / ke_per_h)
 }
 
 /// Washout time until only `fraction_remaining` (in `(0, 1]`)
@@ -200,7 +302,7 @@ pub fn accumulation_ratio22(ke_per_h: f64, tau_h: f64) -> Option<f64> {
     if !positive22(ke_per_h, 1.0e7) || !positive22(tau_h, 1.0e7) {
         return None;
     }
-    ok22(1.0 / (1.0 - (-ke_per_h * tau_h).exp()))
+    ok22(1.0 / (-(-ke_per_h * tau_h).exp_m1()))
 }
 
 /// Concentration `t_h` after the most recent of `doses`
@@ -225,9 +327,24 @@ pub fn conc_after_doses22(
     {
         return None;
     }
-    let per_interval = (-ke_per_h * tau_h).exp();
-    let series = (1.0 - per_interval.powi(doses as i32)) / (1.0 - per_interval);
-    ok22(dose_mg / vd_l * (-ke_per_h * t_h).exp() * series)
+    // Geometric series in expm1 form: for ke*tau below
+    // ~1e-16 the decay factor rounds to 1 and the series
+    // was 0/0 (proof round 7).
+    let x = ke_per_h * tau_h;
+    // x underflowing to exactly 0 still made the expm1
+    // series 0/0; decay per interval is then negligible
+    // and the series is exactly the dose count.
+    let series = if x == 0.0 {
+        doses as f64
+    } else {
+        (-(-x * doses as f64).exp_m1()) / (-(-x).exp_m1())
+    };
+    let (decay_m, decay_e) = exp_neg_parts22(ke_per_h * t_h);
+    ok22(scaled_prod_div_exp22(
+        &[dose_mg, series, decay_m],
+        &[vd_l],
+        decay_e,
+    ))
 }
 
 /// Steady-state peak, trough, and time-averaged concentration
@@ -259,10 +376,21 @@ pub fn steady_state_peak_trough22(
     {
         return None;
     }
-    let decay = (-ke_per_h * tau_h).exp();
-    let peak = bioavailability * dose_mg / vd_l / (1.0 - decay);
+    let x = ke_per_h * tau_h;
+    let decay = (-x).exp();
+    // Peak = average * x / (1 - exp(-x)); ke*tau
+    // underflowing to 0 made the direct form divide by
+    // -expm1(0) = 0 although the peak is finite.
+    // Scaled product/quotient: F*dose underflowed to 0
+    // (and vd*ke*tau likewise) although the average is
+    // representable (proof 25).
+    let average = scaled_prod_div22(&[bioavailability, dose_mg], &[vd_l, ke_per_h, tau_h]);
+    let peak = if x == 0.0 {
+        average
+    } else {
+        scaled_prod_div22(&[average, x], &[-(-x).exp_m1()])
+    };
     let trough = peak * decay;
-    let average = bioavailability * dose_mg / (vd_l * ke_per_h * tau_h);
     if peak.is_finite() && trough.is_finite() && average.is_finite() {
         Some(PeakTrough22 {
             peak,
@@ -308,7 +436,10 @@ pub fn dose_for_target_peak22(
     {
         return None;
     }
-    ok22(target_peak * vd_l * (1.0 - (-ke_per_h * tau_h).exp()) / bioavailability)
+    ok22(scaled_prod_div22(
+        &[target_peak, vd_l, -(-ke_per_h * tau_h).exp_m1()],
+        &[bioavailability],
+    ))
 }
 
 /// Average steady-state concentration: `F * dose / (CL * tau)`.
@@ -325,7 +456,10 @@ pub fn average_css22(
     {
         return None;
     }
-    ok22(bioavailability * dose_mg / (clearance_l_h * tau_h))
+    ok22(scaled_prod_div22(
+        &[bioavailability, dose_mg],
+        &[clearance_l_h, tau_h],
+    ))
 }
 
 /// AUC over one dosing interval at steady state: `F * dose / CL`.
@@ -336,7 +470,10 @@ pub fn auc_tau_steady22(dose_mg: f64, bioavailability: f64, clearance_l_h: f64) 
     {
         return None;
     }
-    ok22(bioavailability * dose_mg / clearance_l_h)
+    ok22(scaled_prod_div22(
+        &[bioavailability, dose_mg],
+        &[clearance_l_h],
+    ))
 }
 
 /// Loading dose to reach `target_conc` immediately:
@@ -348,7 +485,7 @@ pub fn loading_dose22(target_conc: f64, vd_l: f64, bioavailability: f64) -> Opti
     {
         return None;
     }
-    ok22(target_conc * vd_l / bioavailability)
+    ok22(scaled_prod_div22(&[target_conc, vd_l], &[bioavailability]))
 }
 
 /// Maintenance dose rate (mg/h) to hold `target_css`:
@@ -364,7 +501,10 @@ pub fn maintenance_dose_rate22(
     {
         return None;
     }
-    ok22(target_css * clearance_l_h / bioavailability)
+    ok22(scaled_prod_div22(
+        &[target_css, clearance_l_h],
+        &[bioavailability],
+    ))
 }
 
 /// Steady-state concentration during a constant IV infusion:
@@ -386,7 +526,10 @@ pub fn infusion_conc22(rate_mg_h: f64, clearance_l_h: f64, ke_per_h: f64, t_h: f
     {
         return None;
     }
-    ok22(rate_mg_h / clearance_l_h * (1.0 - (-ke_per_h * t_h).exp()))
+    ok22(scaled_prod_div22(
+        &[rate_mg_h, -(-ke_per_h * t_h).exp_m1()],
+        &[clearance_l_h],
+    ))
 }
 
 /// Concentration after an infusion that ran for `infusion_h`
@@ -398,11 +541,23 @@ pub fn infusion_stop_conc22(
     infusion_h: f64,
     t_after_h: f64,
 ) -> Option<f64> {
-    let at_stop = infusion_conc22(rate_mg_h, clearance_l_h, ke_per_h, infusion_h)?;
-    if !nonnegative22(t_after_h, 1.0e7) {
+    if !positive22(rate_mg_h, 1.0e12)
+        || !positive22(clearance_l_h, 1.0e9)
+        || !positive22(ke_per_h, 1.0e7)
+        || !nonnegative22(infusion_h, 1.0e7)
+        || !nonnegative22(t_after_h, 1.0e7)
+    {
         return None;
     }
-    ok22(at_stop * (-ke_per_h * t_after_h).exp())
+    // Formed directly, not via the at-stop concentration:
+    // that can overflow (or its decay underflow) although
+    // the measured concentration is representable.
+    let (decay_m, decay_e) = exp_neg_parts22(ke_per_h * t_after_h);
+    ok22(scaled_prod_div_exp22(
+        &[rate_mg_h, -(-ke_per_h * infusion_h).exp_m1(), decay_m],
+        &[clearance_l_h],
+        decay_e,
+    ))
 }
 
 /// Fraction of steady state reached after `t_h` of constant
@@ -412,7 +567,7 @@ pub fn fraction_steady_state_at22(ke_per_h: f64, t_h: f64) -> Option<f64> {
     if !positive22(ke_per_h, 1.0e7) || !nonnegative22(t_h, 1.0e7) {
         return None;
     }
-    ok22(1.0 - (-ke_per_h * t_h).exp())
+    ok22(-(-ke_per_h * t_h).exp_m1())
 }
 
 /// Time to reach `fraction` of steady state. 90% takes about
@@ -421,7 +576,8 @@ pub fn time_to_fraction_steady_state22(ke_per_h: f64, fraction: f64) -> Option<f
     if !positive22(ke_per_h, 1.0e7) || !finite_in22(fraction, 0.0, 1.0 - f64::EPSILON) {
         return None;
     }
-    ok22(-(1.0 - fraction).ln() / ke_per_h)
+    // -ln(1 - f) via ln1p: 1 - f rounds to 1 at tiny f.
+    ok22(-(-fraction).ln_1p() / ke_per_h)
 }
 
 /// Oral (first-order absorption) concentration, the Bateman
@@ -436,23 +592,61 @@ pub fn oral_conc22(
     ke_per_h: f64,
     t_h: f64,
 ) -> Option<f64> {
+    if !nonnegative22(t_h, 1.0e7) {
+        return None;
+    }
+    oral_conc_inner22(dose_mg, bioavailability, vd_l, ka_per_h, ke_per_h, t_h)
+}
+
+/// Bateman concentration without the caller-input time cap
+/// (the cap guards caller-supplied `t_h`, not a model
+/// instant like Tmax, which can legitimately exceed it).
+fn oral_conc_inner22(
+    dose_mg: f64,
+    bioavailability: f64,
+    vd_l: f64,
+    ka_per_h: f64,
+    ke_per_h: f64,
+    t_h: f64,
+) -> Option<f64> {
     if !positive22(dose_mg, 1.0e9)
         || !finite_in22(bioavailability, f64::MIN_POSITIVE, 1.0)
         || !positive22(vd_l, 1.0e7)
         || !positive22(ka_per_h, 1.0e7)
         || !positive22(ke_per_h, 1.0e7)
-        || !nonnegative22(t_h, 1.0e7)
+        || !nonnegative22(t_h, f64::MAX)
     {
         return None;
     }
-    let scale = bioavailability * dose_mg / vd_l;
+    // Scaled product/quotient with the decay decomposed:
+    // F*dose underflowed (and exp(-k t) likewise) although
+    // the concentration is representable (proof 25).
     if (ka_per_h - ke_per_h).abs() <= 1.0e-12 * ka_per_h.max(ke_per_h) {
-        return ok22(scale * ka_per_h * t_h * (-ka_per_h * t_h).exp());
+        let (decay_m, decay_e) = exp_neg_parts22(ka_per_h * t_h);
+        return ok22(scaled_prod_div_exp22(
+            &[bioavailability, dose_mg, ka_per_h, t_h, decay_m],
+            &[vd_l],
+            decay_e,
+        ));
     }
-    ok22(
-        scale * ka_per_h / (ka_per_h - ke_per_h)
-            * ((-ke_per_h * t_h).exp() - (-ka_per_h * t_h).exp()),
-    )
+    // Stable Bateman form factored on the slower rate:
+    // exp(-min(ka,ke) t) * (1 - exp(-|ka-ke| t)) with the
+    // expm1 factor, so near-equal rates do not
+    // catastrophically cancel and no exponential of a
+    // positive argument is formed for ka < ke.
+    let d = (ka_per_h - ke_per_h).abs();
+    let (decay_m, decay_e) = exp_neg_parts22(ka_per_h.min(ke_per_h) * t_h);
+    ok22(scaled_prod_div_exp22(
+        &[
+            bioavailability,
+            dose_mg,
+            ka_per_h,
+            -(-d * t_h).exp_m1(),
+            decay_m,
+        ],
+        &[vd_l, d],
+        decay_e,
+    ))
 }
 
 /// Time of peak concentration after an oral dose:
@@ -464,7 +658,7 @@ pub fn oral_tmax22(ka_per_h: f64, ke_per_h: f64) -> Option<f64> {
     if (ka_per_h - ke_per_h).abs() <= 1.0e-12 * ka_per_h.max(ke_per_h) {
         return ok22(1.0 / ka_per_h);
     }
-    ok22((ka_per_h / ke_per_h).ln() / (ka_per_h - ke_per_h))
+    ok22(log_ratio22(ka_per_h, ke_per_h) / (ka_per_h - ke_per_h))
 }
 
 /// Peak concentration after an oral dose (Bateman at `Tmax`).
@@ -476,7 +670,7 @@ pub fn oral_cmax22(
     ke_per_h: f64,
 ) -> Option<f64> {
     let tmax = oral_tmax22(ka_per_h, ke_per_h)?;
-    oral_conc22(dose_mg, bioavailability, vd_l, ka_per_h, ke_per_h, tmax)
+    oral_conc_inner22(dose_mg, bioavailability, vd_l, ka_per_h, ke_per_h, tmax)
 }
 
 /// Whether absorption is rate-limiting ("flip-flop"
@@ -501,7 +695,15 @@ pub fn ke_from_two_concs22(c1: f64, t1_h: f64, c2: f64, t2_h: f64) -> Option<f64
     {
         return None;
     }
-    ok22((c1 / c2).ln() / (t2_h - t1_h))
+    // ln(c1/c2) without forming the ratio first: near-equal
+    // concentrations round the ratio to 1 (or a whole ulp
+    // away), and distant ones overflow it.
+    let log_ratio = if c1 <= 2.0 * c2 {
+        ((c1 - c2) / c2).ln_1p()
+    } else {
+        c1.ln() - c2.ln()
+    };
+    ok22(log_ratio / (t2_h - t1_h))
 }
 
 /// Half-life estimated from two decay-phase concentrations.
@@ -526,7 +728,9 @@ pub fn bioavailability_from_auc22(
     {
         return None;
     }
-    let f = (auc_oral / dose_oral_mg) / (auc_iv / dose_iv_mg);
+    // Log domain: each dose-normalised AUC can overflow
+    // although their ratio is tame (inf/inf was NaN).
+    let f = (auc_oral.ln() - dose_oral_mg.ln() - auc_iv.ln() + dose_iv_mg.ln()).exp();
     if finite_in22(f, 0.0, 10.0) {
         Some(f)
     } else {
@@ -561,7 +765,9 @@ pub fn two_compartment_conc22(
     {
         return None;
     }
-    ok22(a * (-alpha_per_h * t_h).exp() + b * (-beta_per_h * t_h).exp())
+    let (a_m, a_e) = exp_neg_parts22(alpha_per_h * t_h);
+    let (b_m, b_e) = exp_neg_parts22(beta_per_h * t_h);
+    ok22(scaled_prod_div_exp22(&[a, a_m], &[], a_e) + scaled_prod_div_exp22(&[b, b_m], &[], b_e))
 }
 
 /// Two-compartment AUC: `A / alpha + B / beta`.
@@ -580,9 +786,34 @@ pub fn two_compartment_auc22(a: f64, alpha_per_h: f64, b: f64, beta_per_h: f64) 
 /// Mean residence time for a two-compartment IV bolus:
 /// `MRT = AUMC / AUC` with `AUMC = A/alpha^2 + B/beta^2`.
 pub fn two_compartment_mrt22(a: f64, alpha_per_h: f64, b: f64, beta_per_h: f64) -> Option<f64> {
-    let auc = two_compartment_auc22(a, alpha_per_h, b, beta_per_h)?;
-    let aumc = a / (alpha_per_h * alpha_per_h) + b / (beta_per_h * beta_per_h);
-    ok22(aumc / auc)
+    // MRT is the AUC-weighted mean of 1/alpha and 1/beta
+    // with weights A/alpha and B/beta. Forming AUMC
+    // directly overflowed/underflowed (alpha^2 underflows
+    // for tiny alpha) although the mean is representable
+    // (proof 25); the weight ratio is a scaled quotient.
+    if !nonnegative22(a, 1.0e12)
+        || !nonnegative22(b, 1.0e12)
+        || !positive22(alpha_per_h, 1.0e7)
+        || !positive22(beta_per_h, 1.0e7)
+        || (a == 0.0 && b == 0.0)
+    {
+        return None;
+    }
+    if a == 0.0 {
+        return ok22(1.0 / beta_per_h);
+    }
+    if b == 0.0 {
+        return ok22(1.0 / alpha_per_h);
+    }
+    // r = (B/beta) / (A/alpha); r overflowing/underflowing
+    // means one weight dominates beyond f64 resolution.
+    let r = scaled_prod_div22(&[b, alpha_per_h], &[a, beta_per_h]);
+    let (w_alpha, w_beta) = if r.is_infinite() {
+        (0.0, 1.0)
+    } else {
+        (1.0 / (1.0 + r), r / (1.0 + r))
+    };
+    ok22(w_alpha / alpha_per_h + w_beta / beta_per_h)
 }
 
 /// Terminal half-life of a two-compartment curve (the slower
@@ -901,7 +1132,16 @@ pub fn survivors22(initial_count: f64, log_reduction: f64) -> Option<f64> {
     if !nonnegative22(initial_count, 1.0e18) || !nonnegative22(log_reduction, 1.0e6) {
         return None;
     }
-    ok22(initial_count * 10f64.powf(-log_reduction))
+    // Log domain when 10^-LR underflows before the
+    // compensating multiply (proof round 12).
+    let factor = 10f64.powf(-log_reduction);
+    if factor > 0.0 {
+        return ok22(initial_count * factor);
+    }
+    if initial_count == 0.0 {
+        return Some(0.0);
+    }
+    ok22((initial_count.ln() - log_reduction * std::f64::consts::LN_10).exp())
 }
 
 /// `D`-value at a new temperature from the reference `D`
@@ -914,7 +1154,12 @@ pub fn d_at_temp22(d_ref_min: f64, t_ref_c: f64, t_c: f64, z_c: f64) -> Option<f
     {
         return None;
     }
-    ok22(d_ref_min * 10f64.powf((t_ref_c - t_c) / z_c))
+    let exponent = (t_ref_c - t_c) / z_c;
+    let factor = 10f64.powf(exponent);
+    if factor > 0.0 && factor.is_finite() {
+        return ok22(d_ref_min * factor);
+    }
+    ok22((d_ref_min.ln() + exponent * std::f64::consts::LN_10).exp())
 }
 
 /// Lethality rate relative to a reference temperature:
@@ -1011,7 +1256,9 @@ pub fn arrhenius_k22(pre_exponential: f64, ea_j_mol: f64, temp_k: f64) -> Option
     {
         return None;
     }
-    ok22(pre_exponential * (-ea_j_mol / (GAS_CONSTANT22 * temp_k)).exp())
+    // Log domain: exp(-Ea/RT) underflows against a huge
+    // pre-exponential although the rate is representable.
+    ok22((pre_exponential.ln() - ea_j_mol / (GAS_CONSTANT22 * temp_k)).exp())
 }
 
 /// Ratio of Arrhenius rates at two temperatures:
@@ -1069,7 +1316,14 @@ pub fn shelf_life_at_temp_q10_22(
     {
         return None;
     }
-    ok22(life_ref_days / q10.powf((t_c - t_ref_c) / 10.0))
+    // Log domain when the q10 power under/overflows
+    // before the division (proof round 12).
+    let exponent = (t_c - t_ref_c) / 10.0;
+    let denominator = q10.powf(exponent);
+    if denominator > 0.0 && denominator.is_finite() {
+        return ok22(life_ref_days / denominator);
+    }
+    ok22((life_ref_days.ln() - exponent * q10.ln()).exp())
 }
 
 /// Accelerated-ageing factor: how many use-temperature days
@@ -1090,21 +1344,40 @@ pub fn mean_kinetic_temp_c22(temps_c: &[f64], ea_j_mol: f64) -> Option<f64> {
     if temps_c.is_empty() || temps_c.len() > MAX_ITEMS22 || !positive22(ea_j_mol, 1.0e7) {
         return None;
     }
-    let mut sum = 0.0;
+    // Log-sum-exp: exp(-Ea/(R T)) underflows to 0 for
+    // large Ea even for a single ordinary reading, and the
+    // old code then refused a temperature it was handed
+    // verbatim (proof round 7).
+    let exponent = |temp_c: f64| -ea_j_mol / (GAS_CONSTANT22 * (temp_c + 273.15));
+    let mut max_e = f64::NEG_INFINITY;
+    let mut min_e = f64::INFINITY;
     for &temp_c in temps_c {
         if !finite_in22(temp_c, -272.0, 1_000.0) {
             return None;
         }
-        sum += (-ea_j_mol / (GAS_CONSTANT22 * (temp_c + 273.15))).exp();
-        if !sum.is_finite() {
-            return None;
-        }
+        max_e = max_e.max(exponent(temp_c));
+        min_e = min_e.min(exponent(temp_c));
     }
-    let mean = sum / temps_c.len() as f64;
-    if mean <= 0.0 {
-        return None;
-    }
-    ok22(-ea_j_mol / GAS_CONSTANT22 / mean.ln() - 273.15)
+    // Tiny Ea: every exponent is ~0, exp(e - max_e) rounds
+    // to exactly 1 and the LSE form collapses to the
+    // hottest reading instead of the harmonic-mean limit.
+    // The expm1/ln_1p form is accurate in that regime.
+    let ln_mean = if min_e > -0.5 {
+        (temps_c
+            .iter()
+            .map(|&temp_c| exponent(temp_c).exp_m1())
+            .sum::<f64>()
+            / temps_c.len() as f64)
+            .ln_1p()
+    } else {
+        let scaled_mean = temps_c
+            .iter()
+            .map(|&temp_c| (exponent(temp_c) - max_e).exp())
+            .sum::<f64>()
+            / temps_c.len() as f64;
+        max_e + scaled_mean.ln()
+    };
+    ok22(-ea_j_mol / GAS_CONSTANT22 / ln_mean - 273.15)
 }
 
 /// Sensible-heat energy `Q = m c_p delta_T`, joules.
@@ -1273,7 +1546,7 @@ pub fn peukert_exponent_from_tests22(i1_a: f64, t1_h: f64, i2_a: f64, t2_h: f64)
     {
         return None;
     }
-    let k = (t2_h / t1_h).ln() / (i1_a / i2_a).ln();
+    let k = log_ratio22(t2_h, t1_h) / log_ratio22(i1_a, i2_a);
     if finite_in22(k, 1.0, 3.0) {
         Some(k)
     } else {
@@ -1337,7 +1610,7 @@ pub fn cv_charge_added_ah22(i0_a: f64, tau_h: f64, t_h: f64) -> Option<f64> {
     if !positive22(i0_a, 1.0e9) || !positive22(tau_h, 1.0e7) || !nonnegative22(t_h, 1.0e9) {
         return None;
     }
-    ok22(i0_a * tau_h * (1.0 - (-t_h / tau_h).exp()))
+    ok22(i0_a * tau_h * (-(-t_h / tau_h).exp_m1()))
 }
 
 /// Time for a CV taper current to fall to `i_target_a`
@@ -1378,7 +1651,9 @@ pub fn soc_exponential_charge22(soc0: f64, tau_h: f64, t_h: f64) -> Option<f64> 
     if !fraction22(soc0) || !positive22(tau_h, 1.0e7) || !nonnegative22(t_h, 1.0e9) {
         return None;
     }
-    ok22(1.0 - (1.0 - soc0) * (-t_h / tau_h).exp())
+    // soc0 + (1-soc0)(1 - exp(-t/tau)) via expm1: the
+    // direct form reads exactly soc0 at tiny t/tau.
+    ok22(soc0 + (1.0 - soc0) * (-(-t_h / tau_h).exp_m1()))
 }
 
 /// Time to reach `soc_target` under exponential charging:
@@ -1392,7 +1667,15 @@ pub fn time_to_soc_exponential22(soc0: f64, soc_target: f64, tau_h: f64) -> Opti
     {
         return None;
     }
-    ok22(tau_h * ((1.0 - soc0) / (1.0 - soc_target)).ln())
+    // ln((1-soc0)/(1-target)) in ln1p form when close.
+    let a = 1.0 - soc0;
+    let b = 1.0 - soc_target;
+    let log_ratio = if a <= 2.0 * b {
+        ((soc_target - soc0) / b).ln_1p()
+    } else {
+        a.ln() - b.ln()
+    };
+    ok22(tau_h * log_ratio)
 }
 
 /// SOC after constant-current discharge. Refuses (rather
@@ -1431,17 +1714,20 @@ pub fn coulomb_count_soc22(soc0: f64, capacity_ah: f64, profile: &[(f64, f64)]) 
     {
         return None;
     }
-    let mut amp_hours = 0.0;
+    // Saturate after each sample, as a real gauge does:
+    // summing net amp-hours first let an overcharge then
+    // discharge read as full instead of empty (proof 18).
+    let mut soc = soc0;
     for &(dt_secs, current_a) in profile {
         if !nonnegative22(dt_secs, 1.0e9) || !finite_in22(current_a, -1.0e9, 1.0e9) {
             return None;
         }
-        amp_hours += current_a * dt_secs / 3600.0;
-        if !amp_hours.is_finite() {
+        soc = (soc + current_a * dt_secs / 3600.0 / capacity_ah).clamp(0.0, 1.0);
+        if !soc.is_finite() {
             return None;
         }
     }
-    ok22((soc0 + amp_hours / capacity_ah).clamp(0.0, 1.0))
+    ok22(soc)
 }
 
 /// SOC after self-discharge at a fractional rate per month:
@@ -1453,7 +1739,9 @@ pub fn self_discharge_soc22(soc0: f64, rate_per_month: f64, months: f64) -> Opti
     {
         return None;
     }
-    ok22(soc0 * (1.0 - rate_per_month).powf(months))
+    // exp(months * ln1p(-r)): 1 - r rounds to 1 at tiny
+    // rates and the discharge vanished (proof round 12).
+    ok22(soc0 * (months * (-rate_per_month).ln_1p()).exp())
 }
 
 /// Months for self-discharge alone to halve the stored
@@ -1462,7 +1750,7 @@ pub fn self_discharge_half_life_months22(rate_per_month: f64) -> Option<f64> {
     if !finite_in22(rate_per_month, f64::MIN_POSITIVE, 1.0 - f64::EPSILON) {
         return None;
     }
-    ok22(0.5f64.ln() / (1.0 - rate_per_month).ln())
+    ok22(0.5f64.ln() / (-rate_per_month).ln_1p())
 }
 
 /// Terminal voltage under load: `V = OCV - I R` (discharge
@@ -1508,7 +1796,7 @@ pub fn capacity_after_cycles22(initial_ah: f64, fade_per_cycle: f64, cycles: u32
     {
         return None;
     }
-    ok22(initial_ah * (1.0 - fade_per_cycle).powi(cycles as i32))
+    ok22(initial_ah * (f64::from(cycles) * (-fade_per_cycle).ln_1p()).exp())
 }
 
 /// Cycles until capacity fades to `target_fraction` of its
@@ -1519,7 +1807,13 @@ pub fn cycles_to_capacity_fraction22(fade_per_cycle: f64, target_fraction: f64) 
     {
         return None;
     }
-    ok22(target_fraction.ln() / (1.0 - fade_per_cycle).ln())
+    // ln_1p forms: (1 - 1e-17).ln() is exactly 0.
+    let ln_target = if target_fraction > 0.5 {
+        (target_fraction - 1.0).ln_1p()
+    } else {
+        target_fraction.ln()
+    };
+    ok22(ln_target / (-fade_per_cycle).ln_1p())
 }
 
 /// Depth of discharge for a drawn charge.
