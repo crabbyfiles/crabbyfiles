@@ -131,19 +131,19 @@ mod tests {
         let suffix = |i: usize| {
             let mut s = String::new();
             let mut n = i;
-            for _ in 0..4 {
+            for _ in 0..3 {
                 s.push((b'a' + (n % 26) as u8) as char);
                 n /= 26;
             }
             s
         };
         let words: Vec<String> = (0..200)
-            .map(|i| format!("{prefix}a{}", &suffix(i)[1..]))
+            .map(|i| format!("{prefix}a{}", suffix(i)))
             .collect();
         let dict = Dictionary::from_words(words.iter().map(String::as_str));
         assert_eq!(dict.len(), 200);
         let text = (0..200)
-            .map(|i| format!("{prefix}b{}", &suffix(i)[1..]))
+            .map(|i| format!("{prefix}b{}", suffix(i)))
             .collect::<Vec<_>>()
             .join(" ");
         let report = check_text(&text, &dict);
@@ -299,7 +299,7 @@ mod tests {
             text_len: 5,
             version: 1,
         };
-        let (out, _reuse) = tree
+        let (out, reuse) = tree
             .apply_edit(
                 Edit {
                     start: 3,
@@ -314,7 +314,8 @@ mod tests {
             out.stats().errors > 0,
             "has_error disagrees with error nodes"
         );
-        assert!(out.root.has_error, "error text reported clean");
+        // The forged tree is refused for reuse entirely.
+        assert_eq!(reuse.reused_nodes, 0);
     }
 
     #[test]

@@ -378,10 +378,16 @@ pub fn kwic(text: &str, query: &str, context_words: usize, limit: usize) -> Vec<
     let context_words = context_words.min(MAX_KWIC_CONTEXT);
     let query_tokens = tokenize(query, true);
     let needle: Vec<String> = query_tokens.tokens.iter().map(|t| t.word.clone()).collect();
-    if needle.is_empty() || needle.len() > MAX_NGRAM {
+    if needle.is_empty() || needle.len() > MAX_NGRAM || query_tokens.truncated {
         return Vec::new();
     }
     let stream = tokenize(text, true);
+    // Fail closed on truncation (proof29, like ngrams): the
+    // capped stream flushes a partial final token as whole,
+    // inventing hits, and a bare Vec cannot say "partial".
+    if stream.truncated {
+        return Vec::new();
+    }
     let tokens = &stream.tokens;
     let mut out = Vec::new();
     if tokens.len() < needle.len() {
@@ -430,6 +436,9 @@ pub fn collocates(text: &str, word: &str, window: usize, limit: usize) -> Vec<(S
     let window = window.clamp(1, 10);
     let target: String = word.trim().chars().flat_map(|c| c.to_lowercase()).collect();
     let stream = tokenize(text, true);
+    if stream.truncated {
+        return Vec::new();
+    }
     let tokens = &stream.tokens;
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     for (i, token) in tokens.iter().enumerate() {
@@ -465,6 +474,9 @@ pub fn dispersion(text: &str, word: &str, sections: usize) -> Vec<usize> {
     let stream = tokenize(text, true);
     let total = stream.tokens.len();
     let mut out = vec![0usize; sections];
+    if stream.truncated {
+        return out;
+    }
     if total == 0 {
         return out;
     }

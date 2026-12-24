@@ -340,7 +340,13 @@ impl SessionState {
                 let encoded: Vec<String> = tab
                     .selections
                     .iter()
-                    .map(|(anchor, head)| format!("{anchor}:{head}"))
+                    .map(|(anchor, head)| {
+                        format!(
+                            "{}:{}",
+                            anchor.min(&MAX_SESSION_BYTES),
+                            head.min(&MAX_SESSION_BYTES)
+                        )
+                    })
                     .collect();
                 out.push_str(&format!(
                     "cursors\t{i}\t{}\t{}\n",
@@ -378,7 +384,10 @@ impl SessionState {
         }
         let mut seen_files: HashSet<&PathBuf> = HashSet::new();
         let mut file_count = 0usize;
-        for (path, folds) in &self.file_folds {
+        // Bounded scan (proof29, like encode_folds): a flood
+        // of invalid/duplicate entries must not make
+        // serialize walk the whole forged list.
+        for (path, folds) in self.file_folds.iter().take(MAX_FILE_FOLDS * 64) {
             if file_count >= MAX_FILE_FOLDS || fold_budget == 0 {
                 break;
             }
@@ -403,7 +412,7 @@ impl SessionState {
             }
         }
         let mut seen_recent: HashSet<&PathBuf> = HashSet::new();
-        for path in &self.recent {
+        for path in self.recent.iter().take(MAX_RECENT * 64) {
             if seen_recent.len() >= MAX_RECENT {
                 break;
             }
@@ -1098,7 +1107,7 @@ fn encode_folds(folds: &[(usize, u64)], budget: usize) -> (String, usize) {
     (
         sorted
             .iter()
-            .map(|(line, fp)| format!("{line}:{fp:x}"))
+            .map(|(line, fp)| format!("{}:{fp:x}", line.min(&MAX_SESSION_BYTES)))
             .collect::<Vec<_>>()
             .join(","),
         used,

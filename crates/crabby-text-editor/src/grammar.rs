@@ -172,21 +172,55 @@ struct Word {
 /// Byte ranges to skip: fenced code blocks and inline code
 /// spans. Returned sorted and non-overlapping.
 fn code_ranges(text: &str) -> Vec<(usize, usize)> {
+    // Fence state: (char, run length) of the opener. Only
+    // the same char with a run at least as long and no info
+    // string closes it; 4+ spaces of indent is indented
+    // code, not a fence (proof29: any ```/~~~ toggled, so
+    // code was flagged and prose swallowed).
+    fn fence_marker(line: &str) -> Option<(char, usize, bool)> {
+        let t = line.trim_start_matches(' ');
+        if line.len() - t.len() > 3 {
+            return None;
+        }
+        let first = t.chars().next()?;
+        if first != '`' && first != '~' {
+            return None;
+        }
+        let run = t.chars().take_while(|&c| c == first).count();
+        if run < 3 {
+            return None;
+        }
+        let rest = &t[run..];
+        if first == '`' && rest.contains('`') {
+            return None;
+        }
+        Some((first, run, rest.trim().is_empty()))
+    }
     let mut ranges = Vec::new();
-    let mut in_fence = false;
+    let mut in_fence: Option<(char, usize)> = None;
     let mut fence_start = 0usize;
     let mut offset = 0usize;
     for line in text.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            if in_fence {
-                ranges.push((fence_start, offset + line.len()));
-                in_fence = false;
-            } else {
-                in_fence = true;
+        let marker = fence_marker(line);
+        let is_fence_line = match (in_fence, marker) {
+            (None, Some((c, run, _))) => {
+                in_fence = Some((c, run));
                 fence_start = offset;
+                true
             }
-        } else if !in_fence {
+            (Some((open, open_run)), Some((c, run, blank_rest)))
+                if c == open && run >= open_run && blank_rest =>
+            {
+                ranges.push((fence_start, offset + line.len()));
+                in_fence = None;
+                true
+            }
+            _ => false,
+        };
+        if is_fence_line {
+            // Opening/closing marker line: covered by the
+            // fence range (or the unclosed-fence tail below).
+        } else if in_fence.is_none() {
             // Inline code: pairs of backticks on one line.
             let bytes = line.as_bytes();
             let mut i = 0usize;
@@ -203,7 +237,7 @@ fn code_ranges(text: &str) -> Vec<(usize, usize)> {
         }
         offset += line.len();
     }
-    if in_fence {
+    if in_fence.is_some() {
         ranges.push((fence_start, text.len()));
     }
     ranges

@@ -351,6 +351,17 @@ impl Node {
                 cursor = c.end;
                 stack.push((c, depth + 1));
             }
+            // has_error must cover Error descendants
+            // (proof29: a forged Error node claiming
+            // has_error=false was reused and the result
+            // reported clean). The converse is legitimate:
+            // an unclosed group sets has_error with no
+            // Error child.
+            if !node.has_error
+                && (node.kind == NodeKind::Error || node.children.iter().any(|c| c.has_error))
+            {
+                return Err("has_error does not cover error descendants".to_string());
+            }
             if !node.children.is_empty() && cursor != node.end {
                 return Err(format!(
                     "children end at {cursor}, node ends at {}",

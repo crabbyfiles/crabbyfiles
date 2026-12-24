@@ -339,10 +339,12 @@ pub fn histogram_diff(old_text: &str, new_text: &str) -> HistogramDiff {
         let old_tail = old_text.strip_suffix('\n').unwrap_or(old_text);
         let new_tail = new_text.strip_suffix('\n').unwrap_or(new_text);
         for (a, b) in old_tail.rsplit('\n').zip(new_tail.rsplit('\n')) {
-            // Suffix segments are all LF-terminated except a
-            // lone final segment when there is no newline.
-            let a_term = old_nl > suffix;
-            let b_term = new_nl > suffix;
+            // Suffix segments are all LF-terminated except
+            // the final segment of a text with no trailing
+            // newline, whose CR is content (proof29: any
+            // earlier newline made it look terminated).
+            let a_term = suffix > 0 || old_text.ends_with('\n');
+            let b_term = suffix > 0 || new_text.ends_with('\n');
             if suffix >= max_suffix || line(a, a_term) != line(b, b_term) {
                 break;
             }

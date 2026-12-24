@@ -184,6 +184,10 @@ fn diag(
 
 struct DiagSink<'a> {
     text: &'a str,
+    /// Byte offset of `text` within the checked input (a
+    /// stripped BOM): diagnostics report offsets into the
+    /// original text (proof29).
+    base: usize,
     out: Vec<Diagnostic>,
     truncated: bool,
     /// Any error seen, retained or dropped past the cap
@@ -201,6 +205,7 @@ impl<'a> DiagSink<'a> {
     fn new(text: &'a str) -> Self {
         DiagSink {
             text,
+            base: 0,
             out: Vec::new(),
             truncated: false,
             saw_error: false,
@@ -243,9 +248,10 @@ impl<'a> DiagSink<'a> {
             kind,
             severity,
             message: msg.into(),
-            offset,
+            offset: offset + self.base,
             line,
-            col,
+            // The stripped BOM is one char on line 0.
+            col: col + usize::from(self.base > 0 && line == 0),
         });
     }
     fn error(&mut self, kind: DiagKind, offset: usize, msg: impl Into<String>) {
@@ -1214,8 +1220,10 @@ pub fn validate_json(text: &str) -> StructuredReport {
     // A leading BOM is stripped consistently with
     // sniff_structured (proof24: sniff classified BOM JSON
     // and this checker then rejected the same text).
+    let bom = text.starts_with('\u{feff}');
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut sink = DiagSink::new(text);
+    sink.base = if bom { 3 } else { 0 };
     let mut stats = StructuredStats::default();
     if text.len() > MAX_STRUCTURED_BYTES {
         sink.error(
@@ -1252,8 +1260,12 @@ pub fn validate_json(text: &str) -> StructuredReport {
                 );
             }
         }
-        Err(d) => {
+        Err(mut d) => {
             sink.saw_error = true;
+            d.offset += sink.base;
+            if d.line == 0 && sink.base > 0 {
+                d.col += 1;
+            }
             sink.out.push(d);
         }
     }
@@ -1348,7 +1360,10 @@ fn xml_name_char(c: char) -> bool {
 /// even though only numeric references were checked
 /// (proof14).
 fn xml_char_ok(c: char) -> bool {
-    matches!(c, '\t' | '\n' | '\r') || ((c as u32) >= 0x20 && !matches!(c as u32, 0xFFFE | 0xFFFF))
+    // U+FEFF is legal only as the leading BOM, which
+    // check_xml strips before scanning (proof29).
+    matches!(c, '\t' | '\n' | '\r')
+        || ((c as u32) >= 0x20 && !matches!(c as u32, 0xFEFF | 0xFFFE | 0xFFFF))
 }
 
 fn check_xml_chars(sink: &mut DiagSink, chunk: &str, base: usize) {
@@ -1367,8 +1382,10 @@ fn check_xml_chars(sink: &mut DiagSink, chunk: &str, base: usize) {
 pub fn check_xml(text: &str) -> StructuredReport {
     // Leading BOM stripped as in sniff_structured, so an
     // XML declaration after a BOM is at offset 0 (proof24).
+    let bom = text.starts_with('\u{feff}');
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut sink = DiagSink::new(text);
+    sink.base = if bom { 3 } else { 0 };
     let mut stats = StructuredStats::default();
     if text.len() > MAX_STRUCTURED_BYTES {
         sink.error(
@@ -1389,6 +1406,9 @@ pub fn check_xml(text: &str) -> StructuredReport {
     let mut stack: Vec<(String, usize)> = Vec::new();
     let mut roots = 0usize;
     let mut saw_doctype = false;
+    // General entities declared in the DOCTYPE internal
+    // subset (proof29: referencing one was "unknown").
+    let mut declared_entities: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     while pos < bytes.len() {
         if bytes[pos] == b'<' {
@@ -1397,7 +1417,7 @@ pub fn check_xml(text: &str) -> StructuredReport {
                     Some(end) => {
                         let body = &text[pos + 4..pos + 4 + end];
                         check_xml_chars(&mut sink, body, pos + 4);
-                        if body.contains("--") {
+                        if body.contains("--") || body.ends_with('-') {
                             sink.error(DiagKind::Syntax, pos, "'--' inside XML comment");
                         }
                         pos += 4 + end + 3;
@@ -1438,9 +1458,7 @@ pub fn check_xml(text: &str) -> StructuredReport {
                                 pos,
                                 "processing instruction without a target",
                             );
-                        } else if lower.starts_with("xml")
-                            && !(lower == "xml" && target == "xml" && pos == 0)
-                        {
+                        } else if lower == "xml" && !(target == "xml" && pos == 0) {
                             sink.error(
                                 DiagKind::Syntax,
                                 pos,
@@ -1596,6 +1614,30 @@ pub fn check_xml(text: &str) -> StructuredReport {
                 if name_ok && !doctype_shape_ok(&text[pos + 9..i]) {
                     sink.error(DiagKind::Syntax, pos, "malformed DOCTYPE declaration");
                 }
+                // Collect `<!ENTITY name ...>` declarations
+                // from the internal subset. Parameter
+                // entities (`<!ENTITY % name`) are not
+                // usable in content and are skipped.
+                {
+                    let decl = &text[pos..=i];
+                    let mut search = 0usize;
+                    while let Some(rel) = decl[search..].find("<!ENTITY") {
+                        let at = search + rel + "<!ENTITY".len();
+                        let rest = decl[at..].trim_start();
+                        if !rest.starts_with('%')
+                            && decl[at..]
+                                .chars()
+                                .next()
+                                .is_some_and(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+                        {
+                            let (name, _) = read_xml_name(rest, 0);
+                            if !name.is_empty() && declared_entities.len() < 65_536 {
+                                declared_entities.insert(name.to_string());
+                            }
+                        }
+                        search = at;
+                    }
+                }
                 check_xml_chars(&mut sink, &text[pos..=i], pos);
                 pos = i + 1;
             } else if text[pos..].starts_with("<!") {
@@ -1747,7 +1789,7 @@ pub fn check_xml(text: &str) -> StructuredReport {
                             sink.error(DiagKind::Syntax, pos, "'<' in attribute value");
                         }
                         if bytes[pos] == b'&' {
-                            check_entity(text, pos, &mut sink);
+                            check_entity(text, pos, &declared_entities, &mut sink);
                         }
                         pos += 1;
                     }
@@ -1779,7 +1821,7 @@ pub fn check_xml(text: &str) -> StructuredReport {
             let start = pos;
             while pos < bytes.len() && bytes[pos] != b'<' {
                 if bytes[pos] == b'&' {
-                    check_entity(text, pos, &mut sink);
+                    check_entity(text, pos, &declared_entities, &mut sink);
                 }
                 if text[pos..].starts_with("]]>") {
                     sink.error(DiagKind::Syntax, pos, "']]>' in character data");
@@ -1901,12 +1943,18 @@ fn read_xml_name(text: &str, pos: usize) -> (String, usize) {
     (text[pos..end].to_string(), end)
 }
 
-fn check_entity(text: &str, amp: usize, sink: &mut DiagSink) {
+fn check_entity(
+    text: &str,
+    amp: usize,
+    declared: &std::collections::HashSet<String>,
+    sink: &mut DiagSink,
+) {
     let rest = &text[amp + 1..];
     // Bounded window: scanning to EOF for ';' per '&' was
-    // quadratic on an entity flood, and anything past 12
-    // chars is already an error either way.
-    let window = &rest.as_bytes()[..rest.len().min(13)];
+    // quadratic on an entity flood. 64 chars admits long
+    // leading-zero character references and declared
+    // entity names (proof29) while staying O(1) per '&'.
+    let window = &rest.as_bytes()[..rest.len().min(64)];
     let Some(semi) = window.iter().position(|b| *b == b';') else {
         sink.error(
             DiagKind::Syntax,
@@ -1920,16 +1968,29 @@ fn check_entity(text: &str, amp: usize, sink: &mut DiagSink) {
     // &#0;, surrogates, and values past U+10FFFF are errors,
     // not clean entities.
     let valid_char = |n: u32| matches!(n, 0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF);
+    // Saturating parse: arbitrarily many leading zeros are
+    // legal, and overflow must not wrap into range.
+    let parse_capped = |digits: &str, radix: u32| -> Option<u32> {
+        let mut n: u32 = 0;
+        for c in digits.chars() {
+            n = n
+                .saturating_mul(radix)
+                .saturating_add(c.to_digit(radix)?)
+                .min(0x11_0000);
+        }
+        Some(n)
+    };
     let ok = matches!(body, "amp" | "lt" | "gt" | "quot" | "apos")
+        || declared.contains(body)
         || body
             .strip_prefix("#x")
             .filter(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit()))
-            .and_then(|h| u32::from_str_radix(h, 16).ok())
+            .and_then(|h| parse_capped(h, 16))
             .is_some_and(valid_char)
         || body
             .strip_prefix('#')
             .filter(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()))
-            .and_then(|d| d.parse::<u32>().ok())
+            .and_then(|d| parse_capped(d, 10))
             .is_some_and(valid_char);
     if !ok {
         sink.error(

@@ -413,8 +413,10 @@ pub fn looks_like_email(s: &str) -> bool {
         return false;
     };
     if local.is_empty()
+        || local.len() > 64
         || local.starts_with('.')
         || local.ends_with('.')
+        || local.contains("..")
         || !local
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '%'))
@@ -425,6 +427,7 @@ pub fn looks_like_email(s: &str) -> bool {
     labels.len() >= 2
         && labels.iter().all(|l| {
             !l.is_empty()
+                && l.len() <= 63
                 && !l.starts_with('-')
                 && !l.ends_with('-')
                 && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
