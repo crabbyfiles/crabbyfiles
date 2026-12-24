@@ -571,7 +571,8 @@ pub fn encode_mac_filenames_plist(paths: &[PathBuf]) -> String {
 /// directly inside the top array are read; entities are unescaped,
 /// CDATA sections decode as literal character data, comments
 /// / processing instructions are not markup anywhere in the scan,
-/// and a DOCTYPE internal subset is stepped over whole.
+/// a DOCTYPE internal subset is stepped over whole, and markup
+/// nested inside any other element is not an entry or entry list.
 pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
     if !text.contains("<plist") {
         return None;
@@ -585,8 +586,14 @@ pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
     // the other decoders. The search walks markup tokens rather
     // than substring-matching `<array`, so a fake array spelled
     // inside a comment, processing instruction, or CDATA section
-    // before the real one does not become the entry list.
+    // before the real one does not become the entry list. It
+    // also tracks the open-element stack: only an `<array>` at
+    // plist level (no open element, or directly inside
+    // `<plist>`) is the top array, so an array nested in a dict
+    // value or spelled inside a `<string>` before the real one
+    // is stepped over with its subtree instead of shadowing it.
     let mut search = text;
+    let mut open: Vec<&str> = Vec::new();
     let array_content = loop {
         let lt = search.find('<')?;
         search = &search[lt..];
@@ -605,7 +612,9 @@ pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
         }
         if let Some(after_name) = search.strip_prefix("<array") {
             // `<arrayx>` is a different element, not the top array.
-            if after_name.starts_with(['>', '/', ' ', '\t', '\r', '\n']) {
+            if after_name.starts_with(['>', '/', ' ', '\t', '\r', '\n'])
+                && (open.is_empty() || open == ["plist"])
+            {
                 let tag_end = plist_tag_end(after_name)?;
                 if after_name[..tag_end].trim_end().ends_with('/') {
                     break "";
@@ -626,22 +635,38 @@ pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
             }
         }
         // Any other tag (xml declaration is a PI, above;
-        // <plist>, a dict before the array): step over it.
+        // <plist>, a dict before the array): step over it,
+        // keeping the open-element stack current. A close tag
+        // pops through its matching open element (resyncing
+        // past any unclosed elements inside it); a stray close
+        // with no matching open is ignored.
         let gt = plist_tag_end(search)?;
+        let (closing, name) = plist_tag_name(search);
+        if closing {
+            if let Some(pos) = open.iter().rposition(|&n| n == name) {
+                open.truncate(pos);
+            }
+        } else if !name.is_empty() && !search[..gt].trim_end().ends_with('/') {
+            open.push(name);
+        }
         search = &search[gt + 1..];
     };
     let mut out = FileClipboard::new(ClipboardFormat::MacFilenamesPlist);
-    // Walk tags tracking container depth (1 = directly inside
-    // the top array). A nested <array>/<dict> is not a filename
-    // entry and its <string> children are not entries either;
-    // scanning flat would harvest them and then stop at the
-    // nested close, dropping every real entry after it. XML
-    // comments and processing instructions are not elements at
-    // all. Depth returning to 0 is the top array's close: stop,
-    // whatever markup follows.
+    // Walk tags tracking the open-element stack (just the top
+    // array = directly inside it). A nested element of any
+    // kind — <array>/<dict>, but equally <key> or an unknown
+    // wrapper — is not a filename entry and its <string>
+    // children are not entries either; scanning flat (or
+    // counting only container elements) would harvest them.
+    // XML comments and processing instructions are not
+    // elements at all. A close tag pops through its matching
+    // open element, so the top array's close empties the
+    // stack: stop, whatever markup follows. A stray close
+    // with no matching open is ignored rather than ending
+    // the scan and dropping the entries after it.
     let mut rest = array_content;
-    let mut depth = 1usize;
-    while depth > 0 {
+    let mut open: Vec<&str> = vec!["array"];
+    while !open.is_empty() {
         let Some(lt) = rest.find('<') else { break };
         rest = &rest[lt..];
         match plist_non_element_tail(rest) {
@@ -661,7 +686,7 @@ pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
             }
             continue;
         }
-        if depth == 1 {
+        if open.len() == 1 {
             // `<string>` entries may carry attributes or
             // whitespace (`<string xml:space="preserve">`,
             // `<string >`) and may be self-closing (`<string/>`,
@@ -689,23 +714,33 @@ pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
                 }
             }
         }
-        let closing = rest.starts_with("</");
-        let name_start = if closing { 2 } else { 1 };
-        let name_end = rest[name_start..]
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
-            .map(|i| i + name_start)
-            .unwrap_or(rest.len());
-        let name = &rest[name_start..name_end];
         let Some(gt) = plist_tag_end(rest) else { break };
-        let self_closing = !closing && rest[..gt].trim_end().ends_with('/');
-        match (closing, name, self_closing) {
-            (false, "array" | "dict", false) => depth += 1,
-            (true, "array" | "dict", _) => depth -= 1,
-            _ => {}
+        let (closing, name) = plist_tag_name(rest);
+        if closing {
+            if let Some(pos) = open.iter().rposition(|&n| n == name) {
+                open.truncate(pos);
+            }
+        } else if !name.is_empty() && !rest[..gt].trim_end().ends_with('/') {
+            open.push(name);
         }
         rest = &rest[gt + 1..];
     }
     Some(out)
+}
+
+/// Whether the tag `rest` opens is a close tag, and its element
+/// name (empty for markup that names no element, e.g. a stray
+/// `<!...>` declaration). Names keep the XML name characters
+/// plist writers use, including namespace colons, so an open
+/// and its close extract the same name for stack matching.
+fn plist_tag_name(rest: &str) -> (bool, &str) {
+    let closing = rest.starts_with("</");
+    let name_start = if closing { 2 } else { 1 };
+    let name_end = rest[name_start..]
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':')))
+        .map(|i| i + name_start)
+        .unwrap_or(rest.len());
+    (closing, &rest[name_start..name_end])
 }
 
 /// If `rest` opens an XML comment or processing instruction,
