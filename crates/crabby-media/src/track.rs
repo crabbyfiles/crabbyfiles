@@ -40179,4 +40179,209 @@ mod proof223b_tests {
             "PNG eXIf NewSubfileType mask cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof295_heif_icc_v2_named_color2_type() {
+        // Beside the v4 element types proof293/294
+        // state (mluc, mAB/mBA, para, clro, clrt,
+        // psei), the namedColor2 (ncl2) element type
+        // is likewise the version 4 form of the
+        // named-colour list: the version 2 form is
+        // namedColor (ncol), stating PCS coordinates
+        // only. A version 2 profile states no ncl2
+        // element, whichever tag carries it; version
+        // 4 states either form, and version 2 states
+        // ncol as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let desc = |text: &[u8]| {
+            let mut e = b"desc".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&((text.len() + 1) as u32).to_be_bytes());
+            e.extend_from_slice(text);
+            e.push(0);
+            e
+        };
+        let v2_base: Vec<(&[u8; 4], Vec<u8>)> = vec![
+            (b"desc", desc(b"test")),
+            (b"cprt", desc(b"test")),
+            (b"wtpt", p234_d50()),
+        ];
+        let with = |sig: &'static [u8; 4], element: Vec<u8>| {
+            let mut tags = p236_joined(&[v2_base.clone(), p236_matrix()]);
+            tags.push((sig, element));
+            p234_icc(&tags)
+        };
+        let v2 = |profile: &[u8]| {
+            let mut p = profile.to_vec();
+            p[8] = 2;
+            p[9] = 0x10;
+            p
+        };
+        let ncol = {
+            let mut e = b"ncol".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&0u32.to_be_bytes());
+            e.extend_from_slice(&1u32.to_be_bytes());
+            e.resize(80, 0);
+            e.extend_from_slice(b"red");
+            e.resize(80 + 32 + 6, 0);
+            e
+        };
+        add(
+            &v2(&p234_icc(&p236_joined(&[v2_base.clone(), p236_matrix()]))),
+            true,
+            "pin: v2 matrix base",
+        );
+        for (sig, element, pin_label, label) in [
+            (
+                b"ncl2" as &'static [u8; 4],
+                p236_ncl2(),
+                "pin: v4 ncl2",
+                "v2 ncl2",
+            ),
+            (
+                b"priv",
+                p236_ncl2(),
+                "pin: v4 private ncl2",
+                "v2 private ncl2",
+            ),
+        ] {
+            let profile = with(sig, element);
+            add(&profile, true, pin_label);
+            add(&v2(&profile), false, label);
+        }
+        let ncol_profile = with(b"ncol", ncol);
+        add(&ncol_profile, true, "pin: v4 ncol");
+        add(&v2(&ncol_profile), true, "pin: v2 ncol");
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "HEIF ICC v2 namedColor2 type cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof295_png_exif_cell_thresholding_none() {
+        // Thresholding states how a bilevel image was
+        // made from shades of gray: 1 no dithering or
+        // halftoning, 2 ordered dither/halftone, 3
+        // randomized. CellWidth/CellLength state the
+        // dimensions of the dithering/halftoning
+        // matrix used to create the file, so beside
+        // Thresholding 1 they state a matrix for a
+        // conversion stated not to have happened.
+        // Whether the cell dimensions require a
+        // stated Thresholding 2 stays unpinned
+        // (proof270): alone, beside 2, and beside 3
+        // they state as before, as Thresholding
+        // alone does.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let sh = |value: u16| {
+            let mut field = [0u8; 4];
+            field[..2].copy_from_slice(&value.to_le_bytes());
+            field
+        };
+        let case = |thresholding: Option<u16>, cell: Option<(u16, u16)>| {
+            let mut entries = Vec::new();
+            if let Some(value) = thresholding {
+                entries.push(entry(0x0107, 3, 1, sh(value)));
+            }
+            if let Some((width, length)) = cell {
+                entries.push(entry(0x0108, 3, 1, sh(width)));
+                entries.push(entry(0x0109, 3, 1, sh(length)));
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for e in &entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            rgb(d)
+        };
+        for (thresholding, cell, label) in [
+            (Some(1), None, "pin: Thresholding none alone"),
+            (Some(2), None, "pin: Thresholding ordered alone"),
+            (Some(3), None, "pin: Thresholding randomized alone"),
+            (None, Some((8, 8)), "pin: cell dimensions alone"),
+            (
+                Some(2),
+                Some((8, 8)),
+                "pin: cell dimensions with Thresholding ordered",
+            ),
+            (
+                Some(3),
+                Some((8, 8)),
+                "pin: cell dimensions with Thresholding randomized",
+            ),
+        ] {
+            add(&case(thresholding, cell), true, label);
+        }
+        for (cell, label) in [
+            ((8, 8), "cell 8x8 with Thresholding none"),
+            ((1, 1), "cell 1x1 with Thresholding none"),
+            ((u16::MAX, 2), "cell maximal with Thresholding none"),
+        ] {
+            add(&case(Some(1), Some(cell)), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf cell/Thresholding cases wrong: {bad:?}"
+        );
+    }
 }
