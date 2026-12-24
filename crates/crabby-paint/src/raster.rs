@@ -940,9 +940,12 @@ pub fn spans_area(spans: &[Span]) -> i64 {
     if spans.len() > MAX_RASTER_POINTS
         || spans.iter().any(|s| {
             s.x1 < s.x0
-                || s.y.abs() > MAX_RASTER_COORD
-                || s.x0.abs() > MAX_RASTER_COORD
-                || s.x1.abs() > MAX_RASTER_COORD
+                // unsigned_abs: i32::MIN.abs() panics in
+                // debug and wraps past the check in release
+                // (proof26).
+                || s.y.unsigned_abs() > MAX_RASTER_COORD as u32
+                || s.x0.unsigned_abs() > MAX_RASTER_COORD as u32
+                || s.x1.unsigned_abs() > MAX_RASTER_COORD as u32
         })
     {
         return i64::MAX;

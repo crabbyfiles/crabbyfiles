@@ -219,7 +219,9 @@ fn looks_like_tga(bytes: &[u8]) -> bool {
     // TGA (proof round 14): the header must also be one
     // the decoder accepts, or sniffing and decoding
     // disagree about the same bytes.
-    let has_footer = is_tga_footer(&bytes[bytes.len().saturating_sub(26)..]) && bytes.len() >= 26;
+    let has_footer = bytes.len() >= 26
+        && is_tga_footer(&bytes[bytes.len() - 26..])
+        && tga_footer_offsets_ok(&bytes[bytes.len() - 26..], bytes.len());
     let id_len = bytes[0] as usize;
     let cmap_type = bytes[1];
     let image_type = bytes[2];
@@ -306,7 +308,8 @@ fn looks_like_tga(bytes: &[u8]) -> bool {
             produced += n;
         }
         let trailing = &bytes[i..];
-        return trailing.is_empty() || is_tga_footer(trailing);
+        return trailing.is_empty()
+            || (is_tga_footer(trailing) && tga_footer_offsets_ok(trailing, bytes.len()));
     }
     false
 }
@@ -562,6 +565,22 @@ fn is_tga_footer(trailing: &[u8]) -> bool {
     trailing.len() == 26 && &trailing[8..] == b"TRUEVISION-XFILE.\0"
 }
 
+/// Footer offsets (extension area, developer directory)
+/// must be zero or land inside the file before the footer
+/// itself; 0xffffffff offsets certified a structure that
+/// is not there (proof26). `file_len` is the whole file.
+fn tga_footer_offsets_ok(footer: &[u8], file_len: usize) -> bool {
+    if footer.len() != 26 || file_len < 26 {
+        return false;
+    }
+    let footer_start = file_len - 26;
+    [0usize, 4].iter().all(|&at| {
+        let off = u32::from_le_bytes([footer[at], footer[at + 1], footer[at + 2], footer[at + 3]])
+            as usize;
+        off == 0 || (off >= 18 && off < footer_start)
+    })
+}
+
 /// Decode TGA types 2/3 (uncompressed) and 10/11 (RLE),
 /// 24/32bpp true-colour and 8bpp greyscale, honouring all
 /// four origin corners. Colour-mapped (1/9) and 16bpp
@@ -637,7 +656,9 @@ pub fn decode_tga(bytes: &[u8]) -> Result<Canvas, String> {
         // A TGA 2.0 footer (26 bytes) may follow; anything
         // else trailing is refused.
         let trailing = &data[want..];
-        if !trailing.is_empty() && !is_tga_footer(trailing) {
+        if !trailing.is_empty()
+            && !(is_tga_footer(trailing) && tga_footer_offsets_ok(trailing, bytes.len()))
+        {
             return Err(format!(
                 "TGA has {} unexpected trailing bytes",
                 trailing.len()
@@ -676,7 +697,9 @@ pub fn decode_tga(bytes: &[u8]) -> Result<Canvas, String> {
             }
         }
         let trailing = &data[i..];
-        if !trailing.is_empty() && !is_tga_footer(trailing) {
+        if !trailing.is_empty()
+            && !(is_tga_footer(trailing) && tga_footer_offsets_ok(trailing, bytes.len()))
+        {
             return Err(format!(
                 "TGA RLE stream has {} trailing bytes",
                 trailing.len()
@@ -1184,9 +1207,16 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                 if seen_idat {
                     return Err("PNG tRNS chunk after IDAT".into());
                 }
+                // Sample values are bounded by the bit depth:
+                // a tRNS grey of 0xffff at depth 1 names a
+                // sample that cannot exist (proof26).
+                let max_sample = (1u32 << meta.bit_depth) - 1;
+                let samples_ok = data
+                    .chunks_exact(2)
+                    .all(|c| u16::from_be_bytes([c[0], c[1]]) as u32 <= max_sample);
                 let ok = match meta.color_type {
-                    0 => len == 2,
-                    2 => len == 6,
+                    0 => len == 2 && samples_ok,
+                    2 => len == 6 && samples_ok,
                     3 => seen_plte && len >= 1 && len <= plte_entries,
                     _ => false,
                 };
@@ -1198,9 +1228,13 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                 // Length is fixed by colour type; palette
                 // images name a PLTE entry (proof round 14:
                 // a wrong-length bKGD was silently ignored).
+                let max_sample = (1u32 << meta.bit_depth) - 1;
+                let samples_ok = data
+                    .chunks_exact(2)
+                    .all(|c| u16::from_be_bytes([c[0], c[1]]) as u32 <= max_sample);
                 let ok = match meta.color_type {
-                    0 | 4 => len == 2,
-                    2 | 6 => len == 6,
+                    0 | 4 => len == 2 && samples_ok,
+                    2 | 6 => len == 6 && samples_ok,
                     3 => seen_plte && len == 1 && (data[0] as usize) < plte_entries,
                     _ => false,
                 };
@@ -1329,7 +1363,8 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                     2 => 28,
                     _ => 0,
                 };
-                if !(1..=12).contains(&data[2])
+                if year == 0
+                    || !(1..=12).contains(&data[2])
                     || data[3] == 0
                     || data[3] > days_in_month
                     || data[4] > 23
@@ -1368,7 +1403,14 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                 meta.icc_profile_name = Some(sanitize_text(&data[..nul]));
                 meta.icc_compressed_bytes = Some(data.len() - (nul + 2));
             }
-            b"eXIf" => meta.exif_bytes = Some(len),
+            b"eXIf" => {
+                // An empty eXIf certifies EXIF presence with
+                // no EXIF in it (proof26).
+                if len == 0 {
+                    return Err("PNG eXIf chunk is empty".into());
+                }
+                meta.exif_bytes = Some(len);
+            }
             b"tEXt" | b"zTXt" => {
                 let nul = data
                     .iter()
@@ -1412,14 +1454,20 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                     .position(|&b| b == 0)
                     .map(|p| lang_end + 1 + p)
                     .ok_or("PNG iTXt translated keyword is not NUL-terminated")?;
+                // The translated keyword is UTF-8 whether or
+                // not the text is compressed, and compressed
+                // text needs a payload, like zTXt/iCCP
+                // (proof26).
+                std::str::from_utf8(&rest[lang_end + 1..translated_end])
+                    .map_err(|_| "PNG iTXt translated keyword is not UTF-8".to_string())?;
                 let value = if rest[0] == 0 {
                     let raw = std::str::from_utf8(&rest[translated_end + 1..])
                         .map_err(|_| "PNG iTXt text is not valid UTF-8".to_string())?;
-                    // The translated keyword is UTF-8 too.
-                    std::str::from_utf8(&rest[lang_end + 1..translated_end])
-                        .map_err(|_| "PNG iTXt translated keyword is not UTF-8".to_string())?;
                     sanitize_utf8_text(raw)
                 } else {
+                    if translated_end + 1 >= rest.len() {
+                        return Err("PNG iTXt compressed payload is empty".into());
+                    }
                     String::new()
                 };
                 push_text(&mut meta, sanitize_text(&data[..nul]), value);

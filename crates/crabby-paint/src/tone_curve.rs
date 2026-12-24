@@ -324,6 +324,16 @@ impl Default for ChannelCurves {
 impl ChannelCurves {
     /// Compose into per-channel byte LUTs (master first).
     pub fn bake_luts(&self) -> [[u8; 256]; 3] {
+        // A refused constituent bakes the zero sentinel,
+        // like ToneCurve::bake_lut, not a usable-looking
+        // composition through the refusal (proof26).
+        if self.master.is_refused()
+            || self.red.is_refused()
+            || self.green.is_refused()
+            || self.blue.is_refused()
+        {
+            return [[0u8; 256]; 3];
+        }
         let master = self.master.bake_lut();
         let compose = |curve: &ToneCurve| {
             let channel = curve.bake_lut();
@@ -392,7 +402,10 @@ pub fn apply_channel_luts(canvas: &mut Canvas, luts: &[[u8; 256]; 3]) -> Option<
 fn channel_histograms(canvas: &Canvas) -> [[u64; 256]; 3] {
     let mut hist = [[0u64; 256]; 3];
     for px in &canvas.pixels {
-        if px >> 24 == 0 {
+        // Statistics gate at half alpha, as palette
+        // extraction does: alpha-1 stored RGB is not a
+        // measured colour (proof26).
+        if px >> 24 < 128 {
             continue;
         }
         let [r, g, b] = channels(*px);
@@ -482,7 +495,7 @@ pub fn estimate_white_balance(canvas: &Canvas, method: WhiteBalanceMethod) -> Op
             let mut sums = [0f64; 3];
             let mut count = 0u64;
             for px in &canvas.pixels {
-                if px >> 24 == 0 {
+                if px >> 24 < 128 {
                     continue;
                 }
                 let c = channels(*px);
@@ -530,7 +543,7 @@ pub fn estimate_white_balance(canvas: &Canvas, method: WhiteBalanceMethod) -> Op
             let mut sums = [0f64; 3];
             let mut count = 0u64;
             for px in &canvas.pixels {
-                if px >> 24 == 0 {
+                if px >> 24 < 128 {
                     continue;
                 }
                 let c = channels(*px);
@@ -604,7 +617,7 @@ pub fn transfer_color(canvas: &mut Canvas, reference: &Canvas, strength: f32) ->
         let mut sums = [0f64; 3];
         let mut count = 0u64;
         for px in &c.pixels {
-            if px >> 24 == 0 {
+            if px >> 24 < 128 {
                 continue;
             }
             let ch = channels(*px);
@@ -623,7 +636,7 @@ pub fn transfer_color(canvas: &mut Canvas, reference: &Canvas, strength: f32) ->
         ];
         let mut var = [0f64; 3];
         for px in &c.pixels {
-            if px >> 24 == 0 {
+            if px >> 24 < 128 {
                 continue;
             }
             let ch = channels(*px);

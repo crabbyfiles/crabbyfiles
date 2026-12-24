@@ -641,12 +641,14 @@ pub fn delta_e_94(reference: Lab, sample: Lab, graphic_arts: bool) -> Option<f32
 
 /// CMC(l:c) colour difference, the textile/print acceptability
 /// metric. `lightness_weight` is `l` (2.0 for acceptability,
-/// 1.0 for perceptibility) with `c = 1`. Asymmetric.
+/// 1.0 for perceptibility) with `c = 1`, in `0.1..=10`;
+/// outside that range refused, never clamped (proof26).
+/// Asymmetric.
 pub fn delta_e_cmc(reference: Lab, sample: Lab, lightness_weight: f32) -> Option<f32> {
-    if !valid_lab(reference) || !valid_lab(sample) || !lightness_weight.is_finite() {
+    if !valid_lab(reference) || !valid_lab(sample) || !(0.1..=10.0).contains(&lightness_weight) {
         return None;
     }
-    let lw = (lightness_weight as f64).clamp(0.1, 10.0);
+    let lw = lightness_weight as f64;
     let (l1, a1, b1) = (reference.l as f64, reference.a as f64, reference.b as f64);
     let (l2, a2, b2) = (sample.l as f64, sample.a as f64, sample.b as f64);
     let c1 = (a1 * a1 + b1 * b1).sqrt();
@@ -701,8 +703,13 @@ pub fn cct_to_argb(kelvin: f32) -> Option<u32> {
 /// Estimate correlated colour temperature of a colour via its
 /// CIE xy chromaticity and McCamy's approximation. Meaningful
 /// only for near-Planckian colours; still returns a number for
-/// others (clamped to 1000..=40000), `None` for black.
+/// others (clamped to 1000..=40000), `None` for black and
+/// for non-opaque colours: a semi-transparent colour has no
+/// chromaticity of its own (proof26, cf. proof25 access).
 pub fn argb_to_cct(color: u32) -> Option<f32> {
+    if color >> 24 != 0xff {
+        return None;
+    }
     let xyz = argb_to_xyz(color);
     let sum = xyz.x + xyz.y + xyz.z;
     if sum <= 1.0e-6 {
@@ -1048,10 +1055,11 @@ pub fn blockiness_report(canvas: &Canvas) -> Option<BlockinessReport> {
 /// the remainder strip is black.
 pub fn error_level_canvas(canvas: &Canvas, quality: u32, amplify: f32) -> Option<(Canvas, f32)> {
     let (w, h) = valid_canvas(canvas)?;
-    if !(1..=100).contains(&quality) || !amplify.is_finite() {
+    // Amplify in 1..=256; outside refused, never clamped
+    // into a different analysis (proof26).
+    if !(1..=100).contains(&quality) || !(1.0..=256.0).contains(&amplify) {
         return None;
     }
-    let amplify = amplify.clamp(1.0, 256.0);
     let (round_trip, _) = crate::leap14::dct_round_trip(canvas, quality)?;
     if round_trip.width != canvas.width || round_trip.height != canvas.height {
         return None;
@@ -2654,7 +2662,7 @@ pub fn render_mesh(
         || width > MAX_RENDER_DIM
         || height > MAX_RENDER_DIM
         || !options.light_dir.is_sane()
-        || !options.ambient.is_finite()
+        || !(0.0..=1.0).contains(&options.ambient)
         || !work_ok(&[mesh.faces.len(), width as usize, height as usize])
     {
         return None;
@@ -2664,7 +2672,7 @@ pub fn render_mesh(
         .light_dir
         .normalized()
         .unwrap_or(Vec3::new(0.0, 1.0, 0.0));
-    let ambient = options.ambient.clamp(0.0, 1.0);
+    let ambient = options.ambient;
     let (w, h) = (width as usize, height as usize);
     let mut pixels = vec![options.background; w * h];
     let mut zbuf = vec![f32::INFINITY; w * h];

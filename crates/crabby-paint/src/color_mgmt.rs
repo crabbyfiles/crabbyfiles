@@ -315,11 +315,14 @@ fn naive_srgb(c: f32, m: f32, y: f32, k: f32, alpha: u32) -> u32 {
 /// A fully transparent pixel lays down no ink: its stored
 /// RGB is invisible and must not report an ink load.
 pub fn naive_total_ink(color: u32) -> f32 {
-    if color >> 24 == 0 {
+    // Ink scales with alpha: an alpha-1 black lays down
+    // almost nothing, not a full K plate (proof26).
+    let alpha = (color >> 24) as f32 / 255.0;
+    if alpha == 0.0 {
         return 0.0;
     }
     let (c, m, y, k) = naive_cmyk(color);
-    c + m + y + k
+    (c + m + y + k) * alpha
 }
 
 fn valid_ink_limit(ink_limit: f32) -> bool {
@@ -713,6 +716,9 @@ pub fn parse_exif_tiff(bytes: &[u8]) -> Result<ExifSummary, String> {
         return Err("bad TIFF magic (expected 42)".into());
     }
     let ifd0 = u32_at(4).ok_or("truncated TIFF header")? as usize;
+    if ifd0 < 8 {
+        return Err("EXIF IFD0 offset points into the TIFF header".into());
+    }
     let count = u16_at(ifd0).ok_or("IFD0 offset out of range")? as usize;
     if count > MAX_EXIF_ENTRIES {
         return Err(format!("EXIF entry count {count} over cap"));
@@ -728,7 +734,9 @@ pub fn parse_exif_tiff(bytes: &[u8]) -> Result<ExifSummary, String> {
     // when nonzero, point inside the block (a cycle back
     // to IFD0 is a classic hostile TIFF).
     let next_ifd = u32_at(entries_end).ok_or("EXIF IFD missing next-offset word")? as usize;
-    if next_ifd != 0 && (next_ifd >= bytes.len() || next_ifd == ifd0) {
+    if next_ifd != 0
+        && (next_ifd < 8 || next_ifd >= bytes.len() || (ifd0..entries_end + 4).contains(&next_ifd))
+    {
         return Err("EXIF next-IFD offset out of range".into());
     }
 
@@ -801,12 +809,25 @@ pub fn parse_exif_tiff(bytes: &[u8]) -> Result<ExifSummary, String> {
         ..ExifSummary::default()
     };
     let mut seen_known: Vec<u16> = Vec::new();
+    let mut seen_tags: Vec<u16> = Vec::new();
     for i in 0..count {
         let at = ifd0 + 2 + i * 12;
         let tag = match u16_at(at) {
             Some(t) => t,
             None => continue,
         };
+        // Every entry, known or not, must name a real type
+        // whose value fits the block; unknown entries were
+        // never examined, so type 99 / count u32::MAX
+        // certified as a parsed entry (proof26). Duplicate
+        // tags refuse for unknown tags too.
+        if seen_tags.contains(&tag) {
+            return Err(format!("duplicate EXIF tag {tag:#06x}"));
+        }
+        seen_tags.push(tag);
+        if value_bytes(at).is_none() {
+            return Err(format!("EXIF tag {tag:#06x} value runs past the block"));
+        }
         // Known tags have fixed types; a Make stored as
         // SHORTs or an Orientation as ASCII is corrupt, and
         // a duplicate known tag must not silently overwrite

@@ -195,6 +195,12 @@ pub fn symmetry_points(
         return Vec::new();
     }
     let raw = symmetry_points_raw(mode, axis_x, axis_y, x, y);
+    // Finite inputs can still overflow the mirror
+    // arithmetic (axis -3e38, point +3e38): non-finite
+    // copies are refused whole, never reported (proof26).
+    if raw.iter().any(|p| !finite2(p.0, p.1)) {
+        return Vec::new();
+    }
     let mut out: Vec<(f32, f32)> = Vec::with_capacity(raw.len());
     for p in raw {
         if !out
@@ -228,10 +234,18 @@ pub fn stamp_symmetric(
         return 0;
     }
     let pts = symmetry_points(mode, axis_x, axis_y, x, y);
+    // Count only stamps that can paint a pixel: a fully
+    // off-canvas copy laid nothing (proof26).
+    let mut laid = 0usize;
     for (px, py) in &pts {
-        canvas.stamp(*px, *py, radius, color, hardness);
+        let nearest_x = px.clamp(0.5, canvas.width as f32 - 0.5);
+        let nearest_y = py.clamp(0.5, canvas.height as f32 - 0.5);
+        if (nearest_x - px).hypot(nearest_y - py) <= radius {
+            canvas.stamp(*px, *py, radius, color, hardness);
+            laid += 1;
+        }
     }
-    pts.len()
+    laid
 }
 
 /// Stroke a polyline with every symmetric copy drawn. Each
@@ -286,6 +300,15 @@ pub fn stroke_symmetric(
         if pts.len() == 1 && copies.saturating_mul(stamp_area) > MAX_SMUDGE_WORK {
             return 0;
         }
+    }
+    // Copies of finite points can overflow the mirror
+    // arithmetic; refuse whole and unmutated (proof26).
+    if pts.iter().any(|&(x, y)| {
+        symmetry_points_raw(mode, axis_x, axis_y, x, y)
+            .iter()
+            .any(|p| !finite2(p.0, p.1))
+    }) {
+        return 0;
     }
     if pts.len() == 1 {
         return stamp_symmetric(

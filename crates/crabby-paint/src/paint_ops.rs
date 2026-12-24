@@ -673,8 +673,12 @@ pub fn gradient_fill_ex(
     };
     let (rw, rh) = (region.width as f32, region.height as f32);
     let (cx, cy) = (region.x as f32 + rw / 2.0, region.y as f32 + rh / 2.0);
+    // Reduce the angle in f64 first: f32 radians at huge
+    // finite angles (exact multiples of 360 included)
+    // point in an unrelated direction (proof26).
+    let reduced = |angle_deg: f32| (angle_deg as f64).rem_euclid(360.0) as f32;
     let (sin, cos) = match kind {
-        GradientKind::Linear { angle_deg } => angle_deg.to_radians().sin_cos(),
+        GradientKind::Linear { angle_deg } => reduced(angle_deg).to_radians().sin_cos(),
         _ => (0.0, 1.0),
     };
     // Projection extent of the region corners on the gradient axis.
@@ -701,7 +705,7 @@ pub fn gradient_fill_ex(
                     // Clockwise from the start angle (screen
                     // coordinates: y grows downwards).
                     let a = (py - cy).atan2(px - cx).to_degrees();
-                    (a - angle_deg).rem_euclid(360.0) / 360.0
+                    (a - reduced(angle_deg)).rem_euclid(360.0) / 360.0
                 }
             };
             let mut t = repeat.map(raw_t * cycles);

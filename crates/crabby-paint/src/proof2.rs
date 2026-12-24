@@ -342,10 +342,12 @@ mod tests {
         assert!(energy_map(&check).unwrap().iter().all(|&e| e == 0.0));
         // Inserted average of transparent white + opaque black.
         let c = canvas(2, 1, vec![CLEAR_WHITE, 0xff00_0000]);
+        // Honest cost (proof26): row-0 backward energy is
+        // the alpha step, 255; cost 0 was a forged seam.
         let seam = Seam {
             path: vec![0],
-            cost: 0.0,
-            mean_energy: 0.0,
+            cost: 255.0,
+            mean_energy: 255.0,
         };
         let out = insert_vertical_seam(&c, &seam).unwrap();
         assert_eq!(out.pixels[1] & 0x00ff_ffff, 0);

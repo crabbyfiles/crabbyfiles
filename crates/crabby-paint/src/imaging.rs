@@ -777,6 +777,10 @@ fn report_from_mask(canvas: &Canvas, seed_color: u32, mask: &[bool]) -> WandRepo
         },
         mean_color: if matched == 0 || sums[0] <= 0.0 {
             0
+        } else if (sums[0] / matched as f64).round() < 1.0 {
+            // Mean alpha rounds to 0: canonical transparent,
+            // no straight-RGB residue (proof26).
+            0
         } else {
             let mean_a = sums[0] / matched as f64;
             let mut px = (mean_a.round().clamp(0.0, 255.0) as u32) << 24;
@@ -827,9 +831,12 @@ pub fn flood_fill_with(
     let mask = wand_mask(canvas, x, y, tolerance, metric, contiguous)?;
     let seed = canvas.get(x, y)?;
     let mut report = report_from_mask(canvas, seed, &mask);
-    if color != seed {
+    // Alpha-0 fill colour canonicalises; its stored RGB
+    // must not be written as residue (proof26).
+    let color = canonical(color);
+    if color != canonical(seed) {
         for (i, &m) in mask.iter().enumerate() {
-            if m {
+            if m && canvas.pixels[i] != color {
                 canvas.pixels[i] = color;
                 report.changed += 1;
             }
@@ -1579,6 +1586,13 @@ pub fn draw_jittered_stroke(
         let x1 = (s.x as f64 + r as f64).ceil().min(cw);
         let y0 = (s.y as f64 - r as f64).floor().max(0.0);
         let y1 = (s.y as f64 + r as f64).ceil().min(ch);
+        // A stamp whose disc reaches no pixel centre laid
+        // nothing; do not count it (proof26).
+        let nearest_x = (s.x as f64).clamp(0.5, cw - 0.5);
+        let nearest_y = (s.y as f64).clamp(0.5, ch - 0.5);
+        if (nearest_x - s.x as f64).hypot(nearest_y - s.y as f64) > r as f64 {
+            continue;
+        }
         work = work.saturating_add(((x1 - x0).max(0.0) * (y1 - y0).max(0.0)) as u64);
         if work > crate::paint_ops::MAX_STROKE_WORK {
             return 0;

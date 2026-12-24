@@ -254,11 +254,25 @@ pub fn kmeans_palette(
             break;
         }
     }
-    let mut counts = vec![0usize; k];
-    let mut inertia_sum = 0f64;
+    // Final reassignment against the returned centres:
+    // counts/inertia tallied from the pre-final-update
+    // assignment described a palette that was not the one
+    // returned (proof26).
     for (i, &p) in data.iter().enumerate() {
-        counts[assignments[i]] += 1;
-        inertia_sum += dist2(p, centres[assignments[i]]) as f64;
+        let mut best = 0usize;
+        let mut best_d = f32::INFINITY;
+        for (ci, &c) in centres.iter().enumerate() {
+            let d = dist2(p, c);
+            if d < best_d {
+                best_d = d;
+                best = ci;
+            }
+        }
+        assignments[i] = best;
+    }
+    let mut counts = vec![0usize; k];
+    for &a in &assignments {
+        counts[a] += 1;
     }
     let mut entries: Vec<(u32, usize)> = centres
         .iter()
@@ -277,13 +291,47 @@ pub fn kmeans_palette(
         }
     }
     let mut entries = merged;
+    // Counts/inertia must describe the returned (rounded,
+    // merged) palette, not the float centres: reassign
+    // every sample to its nearest palette colour and
+    // tally that (proof26). Entries no sample chooses
+    // after rounding are dropped.
+    let palette_rgb: Vec<[f32; 3]> = entries
+        .iter()
+        .map(|&(c, _)| {
+            [
+                ((c >> 16) & 0xff) as f32,
+                ((c >> 8) & 0xff) as f32,
+                (c & 0xff) as f32,
+            ]
+        })
+        .collect();
+    let mut palette_counts = vec![0usize; entries.len()];
+    let mut palette_inertia = 0f64;
+    for &p in &data {
+        let mut best = 0usize;
+        let mut best_d = f32::INFINITY;
+        for (ci, &c) in palette_rgb.iter().enumerate() {
+            let d = dist2(p, c);
+            if d < best_d {
+                best_d = d;
+                best = ci;
+            }
+        }
+        palette_counts[best] += 1;
+        palette_inertia += best_d as f64;
+    }
+    for (entry, &n) in entries.iter_mut().zip(&palette_counts) {
+        entry.1 = n;
+    }
+    entries.retain(|&(_, n)| n > 0);
     entries.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     Some(KMeansResult {
         palette: entries.iter().map(|e| e.0).collect(),
         counts: entries.iter().map(|e| e.1).collect(),
         iterations,
         converged,
-        inertia: (inertia_sum / data.len() as f64) as f32,
+        inertia: (palette_inertia / data.len() as f64) as f32,
         samples: data.len(),
     })
 }

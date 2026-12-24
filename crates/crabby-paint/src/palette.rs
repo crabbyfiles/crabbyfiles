@@ -26,7 +26,7 @@
 //! left-to-right Floyd–Steinberg (no serpentine scan).
 
 use crate::canonical::{is_canonical_unsigned, is_invisible_name_char};
-use crate::canvas::{clamp_or, Canvas, MAX_CANVAS_DIM};
+use crate::canvas::{Canvas, MAX_CANVAS_DIM};
 
 /// Most colours a palette may hold (`.gpl` files in the wild
 /// stay well under this; the cap stops a hostile file from
@@ -46,6 +46,11 @@ const MAX_EXTRACT_SAMPLES: usize = 262_144;
 /// 1024-colour palette on a 16M-pixel canvas is 16B
 /// distance evaluations.
 pub const MAX_QUANTIZE_WORK: u64 = 536_870_912;
+/// Most pixels one quantize pass processes (the sibling
+/// tone/LUT/quantize cap): the dither error plane is
+/// 12 bytes/pixel, so the work budget alone allowed an
+/// ~805MB allocation on an 8192x8192 canvas (proof26).
+pub const MAX_QUANTIZE_PIXELS: usize = 16_777_216;
 
 /// A palette swatch is opaque RGB. A fully transparent
 /// input has no colour to keep (its stored RGB is not a
@@ -378,12 +383,13 @@ pub fn format_hex_color_argb(color: u32) -> String {
 /// 0..1. The complement of the existing HSV conversion:
 /// HSL lightness is the mid-point of the channel range,
 /// which is what colour-picker sliders usually expose.
+/// Channels past 255 read as the NaN triple, like
+/// `rgb_to_hsv`, never clamped (proof26).
 pub fn rgb_to_hsl(r: u32, g: u32, b: u32) -> (f32, f32, f32) {
-    let (r, g, b) = (
-        r.min(255) as f32 / 255.0,
-        g.min(255) as f32 / 255.0,
-        b.min(255) as f32 / 255.0,
-    );
+    if r > 255 || g > 255 || b > 255 {
+        return (f32::NAN, f32::NAN, f32::NAN);
+    }
+    let (r, g, b) = (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
     let max = r.max(g).max(b);
     let min = r.min(g).min(b);
     let d = max - min;
@@ -406,13 +412,15 @@ pub fn rgb_to_hsl(r: u32, g: u32, b: u32) -> (f32, f32, f32) {
     (hue, sat.clamp(0.0, 1.0), lightness)
 }
 
-/// HSL (hue degrees, saturation/lightness 0..1) to opaque
-/// ARGB. Non-finite inputs sanitise like `hsv_to_argb`.
+/// HSL (hue degrees, wrapped; saturation/lightness 0..1)
+/// to opaque ARGB. Out-of-range saturation/lightness or a
+/// non-finite hue reads transparent black, like
+/// `hsv_to_argb` (proof26).
 pub fn hsl_to_argb(hue: f32, sat: f32, lightness: f32) -> u32 {
-    let hue = if hue.is_finite() { hue } else { 0.0 };
+    if !hue.is_finite() || !(0.0..=1.0).contains(&sat) || !(0.0..=1.0).contains(&lightness) {
+        return 0;
+    }
     let h = hue.rem_euclid(360.0) / 60.0;
-    let sat = clamp_or(sat, 0.0, 1.0, 0.0);
-    let lightness = clamp_or(lightness, 0.0, 1.0, 0.0);
     let c = (1.0 - (2.0 * lightness - 1.0).abs()) * sat;
     let x = c * (1.0 - (h % 2.0 - 1.0).abs());
     let m = lightness - c / 2.0;
@@ -527,7 +535,9 @@ impl Canvas {
             return 0;
         }
         let (w, h) = (self.width as i32, self.height as i32);
-        if self.pixels.len() as u64 != w as u64 * h as u64 {
+        if self.pixels.len() as u64 != w as u64 * h as u64
+            || self.pixels.len() > MAX_QUANTIZE_PIXELS
+        {
             return 0;
         }
         // Work budget (proof round 8): pixels x colours
