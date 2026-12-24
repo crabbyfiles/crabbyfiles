@@ -1319,7 +1319,10 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// JPEGProc
 /// states 1 or 14, InkSet states 1 or 2 (1, CMYK,
 /// stating four inks against a stated ink/name/
-/// DotRange count),
+/// DotRange count; the ink tags state a separated
+/// image, photometric 5, so never beside a stated
+/// photometric, which this profile states only as
+/// 0/1/2/3/6),
 /// NumberOfInks states a positive count, InkNames
 /// states one NUL-terminated name per ink (agreeing
 /// with a stated NumberOfInks), DotRange
@@ -1484,6 +1487,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let mut jpeg_tables: Vec<(u16, Vec<u32>)> = Vec::new();
         let mut jpeg_tables_stated = false;
         let mut new_subfile_value: Option<u32> = None;
+        let mut ink_tag = false;
         for i in 0..count {
             let entry = at + 2 + 12 * i;
             let tag = u16_at(entry);
@@ -2171,12 +2175,14 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 // DotRange pair count agrees with four
                 // (checked below).
                 0x014C => {
+                    ink_tag = true;
                     ink_set_value = (ty == 3 && n == 1).then(|| short1(value));
                     ty == 3 && n == 1 && matches!(short1(value), 1 | 2)
                 }
                 // NumberOfInks: how many inks the image
                 // uses, a positive count.
                 0x014D => {
+                    ink_tag = true;
                     number_of_inks = (ty == 3 && n == 1).then(|| u64::from(short1(value)));
                     ty == 3 && n == 1 && short1(value) > 0
                 }
@@ -2187,6 +2193,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 // agreement with a stated NumberOfInks
                 // is checked below.
                 0x014E => {
+                    ink_tag = true;
                     let names: Vec<&[u8]> = if value.last() == Some(&0) {
                         value[..value.len() - 1].split(|b| *b == 0).collect()
                     } else {
@@ -2208,6 +2215,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 // count agreement with a stated
                 // NumberOfInks is checked below).
                 0x0150 => {
+                    ink_tag = true;
                     dot_range_count = Some(n);
                     if ty == 3 {
                         component_values.extend(shorts(value));
@@ -3260,6 +3268,17 @@ fn png_exif_exact(data: &[u8]) -> bool {
         // contradicts it. Alone it states as before,
         // as the photometric-gated tags do.
         if new_subfile_value.is_some_and(|v| v & 4 != 0) && photometric.is_some() {
+            return false;
+        }
+        // The ink tags (InkSet, NumberOfInks,
+        // InkNames, DotRange) state the inks of a
+        // separated image, PhotometricInterpretation
+        // 5; this profile states no photometric 5,
+        // so an ink tag beside any stated
+        // photometric contradicts it, as the mask
+        // does. Alone they state as before, as does
+        // TargetPrinter beside a photometric.
+        if ink_tag && photometric.is_some() {
             return false;
         }
         if let Some(photo) = photometric {
@@ -5411,6 +5430,14 @@ fn icc_tag_element_exact(
         };
         total == element.len() as u64
     };
+    // cicpType, wherever stated: the cicp tag, or
+    // a private tag. Four one-byte code points
+    // (colour primaries, transfer characteristics,
+    // matrix coefficients, video full-range flag)
+    // after the reserved bytes; the flag states 0
+    // (narrow) or 1 (full). The assigned code-point
+    // values stay unpinned.
+    let cicp_exact = || -> bool { kind == b"cicp" && element.len() == 12 && element[11] <= 1 };
     // profileSequenceIdentifierType (psei),
     // wherever stated: psid, or a private tag.
     let psei_exact = || -> bool {
@@ -6193,6 +6220,7 @@ fn icc_tag_element_exact(
         }
         b"crdi" => kind == b"text" && text_exact(element),
         b"meta" => dict_exact(),
+        b"cicp" => cicp_exact(),
         b"ps2i" => {
             // PostScript rendering intent: a sig
             // element stating one of the four
@@ -6238,8 +6266,9 @@ fn icc_tag_element_exact(
         // screens, rcs2 its header, meas/view their
         // measurement/viewing forms, chrm/clro/vcgt
         // theirs with the profile's channel count
-        // (as scrn states), and clrt its colorant
-        // table.
+        // (as scrn states), clrt its colorant
+        // table, and cicp its four code points
+        // (the full-range flag 0 or 1).
         // Only an undefined element type is opaque
         // beyond its trailing-space-padded signature.
         _ => match kind {
@@ -6321,6 +6350,7 @@ fn icc_tag_element_exact(
             }
             b"para" => para_size(element) == Some(element.len()),
             b"dict" => dict_exact(),
+            b"cicp" => cicp_exact(),
             b"psei" => psei_exact(),
             b"mft1" | b"mft2" => mft_exact(None),
             b"mAB " | b"mBA " => lut_exact(None),
@@ -40799,11 +40829,7 @@ mod proof223b_tests {
                 "pin: cicp tag, full range",
             ),
             (b"cicp", cicp(&[1, 13, 0, 0]), "pin: cicp tag, narrow range"),
-            (
-                b"priv",
-                cicp(&[9, 16, 9, 0]),
-                "pin: private cicp element",
-            ),
+            (b"priv", cicp(&[9, 16, 9, 0]), "pin: private cicp element"),
         ] {
             add(&with(sig, element), true, label);
         }
@@ -40821,7 +40847,11 @@ mod proof223b_tests {
                 cicp(&[9, 13, 0, 255]),
                 "cicp full-range flag maximal",
             ),
-            (b"cicp", cicp(&[9, 13, 0, 1, 0, 0, 0, 0]), "cicp element long"),
+            (
+                b"cicp",
+                cicp(&[9, 13, 0, 1, 0, 0, 0, 0]),
+                "cicp element long",
+            ),
             (b"cicp", cicp(&[]), "cicp element empty"),
             (b"cicp", cicp(&[9, 13]), "cicp element short"),
             (b"priv", cicp(&[9, 13, 0, 2]), "private cicp flag 2"),
