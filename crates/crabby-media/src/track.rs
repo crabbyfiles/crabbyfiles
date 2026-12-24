@@ -39332,4 +39332,330 @@ mod proof223b_tests {
             "PNG eXIf TransferFunction depth count cases wrong: {bad:?}"
         );
     }
+    #[test]
+    fn proof292_png_exif_ink_set_cmyk_ink_count() {
+        // InkSet 1 states the CMYK ink set (proof272):
+        // cyan, magenta, yellow, and key, four inks.
+        // A stated NumberOfInks therefore states four
+        // beside it, InkNames states four names (one
+        // per ink, proof275), and DotRange states one
+        // pair or one pair per ink, so two or eight
+        // values (proof274). InkSet 2 (not CMYK)
+        // states no ink count, and any one tag alone
+        // states as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        // Entries in tag order, external values past
+        // the IFD.
+        let main = |entries: &[(u16, u16, Vec<u8>)]| {
+            let mut at = 8 + 2 + 12 * entries.len() + 4;
+            let mut built = Vec::new();
+            let mut extra = Vec::new();
+            for (tag, ty, bytes) in entries {
+                let unit = match ty {
+                    3 => 2,
+                    5 => 8,
+                    _ => 1,
+                };
+                let count = (bytes.len() / unit) as u32;
+                if bytes.len() <= 4 {
+                    let mut field = [0u8; 4];
+                    field[..bytes.len()].copy_from_slice(bytes);
+                    built.push(entry(*tag, *ty, count, field));
+                } else {
+                    built.push(entry(*tag, *ty, count, (at as u32).to_le_bytes()));
+                    extra.extend_from_slice(bytes);
+                    at += bytes.len();
+                    if at % 2 != 0 {
+                        extra.push(0);
+                        at += 1;
+                    }
+                }
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(built.len() as u16).to_le_bytes());
+            for e in &built {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&extra);
+            rgb(d)
+        };
+        let shorts = |values: &[u16]| {
+            values
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>()
+        };
+        let ink_set = |v: u16| (0x014Cu16, 3u16, shorts(&[v]));
+        let inks = |v: u16| (0x014Du16, 3u16, shorts(&[v]));
+        let names = |list: &[&str]| {
+            let mut bytes = Vec::new();
+            for name in list {
+                bytes.extend_from_slice(name.as_bytes());
+                bytes.push(0);
+            }
+            (0x014Eu16, 2u16, bytes)
+        };
+        let dot = |pairs: usize| {
+            let mut values = Vec::new();
+            for _ in 0..pairs {
+                values.extend_from_slice(&[0u16, 255]);
+            }
+            (0x0150u16, 3u16, shorts(&values))
+        };
+        for (png, label) in [
+            (main(&[ink_set(1)]), "pin: InkSet CMYK alone"),
+            (main(&[ink_set(1), inks(4)]), "pin: InkSet CMYK, four inks"),
+            (
+                main(&[ink_set(2), inks(3)]),
+                "pin: InkSet not CMYK, three inks",
+            ),
+            (
+                main(&[ink_set(2), inks(4)]),
+                "pin: InkSet not CMYK, four inks",
+            ),
+            (
+                main(&[ink_set(1), names(&["Cyan", "Magenta", "Yellow", "Black"])]),
+                "pin: InkSet CMYK, four ink names",
+            ),
+            (
+                main(&[ink_set(1), dot(1)]),
+                "pin: InkSet CMYK, DotRange one pair",
+            ),
+            (
+                main(&[ink_set(1), dot(4)]),
+                "pin: InkSet CMYK, DotRange pair per ink",
+            ),
+            (
+                main(&[ink_set(2), dot(2)]),
+                "pin: InkSet not CMYK, DotRange two pairs",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (main(&[ink_set(1), inks(3)]), "InkSet CMYK, three inks"),
+            (main(&[ink_set(1), inks(5)]), "InkSet CMYK, five inks"),
+            (main(&[ink_set(1), inks(1)]), "InkSet CMYK, one ink"),
+            (
+                main(&[ink_set(1), names(&["Cyan", "Magenta", "Yellow"])]),
+                "InkSet CMYK, three ink names",
+            ),
+            (
+                main(&[
+                    ink_set(1),
+                    names(&["Cyan", "Magenta", "Yellow", "Black", "Spot"]),
+                ]),
+                "InkSet CMYK, five ink names",
+            ),
+            (
+                main(&[ink_set(1), dot(2)]),
+                "InkSet CMYK, DotRange two pairs",
+            ),
+            (
+                main(&[ink_set(1), dot(3)]),
+                "InkSet CMYK, DotRange three pairs",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf InkSet CMYK ink count cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof292_png_exif_reference_black_white_depth_fit() {
+        // ReferenceBlackWhite states the black and
+        // white reference component values for each
+        // of the three channels (proof243/258, the
+        // 0/255 full-range pin): each value is a
+        // component value, so beside a stated uniform
+        // BitsPerSample it fits that depth, as
+        // DotRange/TransferRange/HalftoneHints values
+        // do (proof290). Differing sample depths
+        // state no single depth, and with no
+        // BitsPerSample the values state as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let main = |entries: &[(u16, u16, Vec<u8>)]| {
+            let mut at = 8 + 2 + 12 * entries.len() + 4;
+            let mut built = Vec::new();
+            let mut extra = Vec::new();
+            for (tag, ty, bytes) in entries {
+                let unit = match ty {
+                    3 => 2,
+                    5 => 8,
+                    _ => 1,
+                };
+                let count = (bytes.len() / unit) as u32;
+                if bytes.len() <= 4 {
+                    let mut field = [0u8; 4];
+                    field[..bytes.len()].copy_from_slice(bytes);
+                    built.push(entry(*tag, *ty, count, field));
+                } else {
+                    built.push(entry(*tag, *ty, count, (at as u32).to_le_bytes()));
+                    extra.extend_from_slice(bytes);
+                    at += bytes.len();
+                    if at % 2 != 0 {
+                        extra.push(0);
+                        at += 1;
+                    }
+                }
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(built.len() as u16).to_le_bytes());
+            for e in &built {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&extra);
+            rgb(d)
+        };
+        let shorts = |values: &[u16]| {
+            values
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>()
+        };
+        let case = |bps: Option<&[u16]>, pairs: [(u32, u32); 3]| {
+            let mut entries: Vec<(u16, u16, Vec<u8>)> = Vec::new();
+            if let Some(bps) = bps {
+                entries.push((0x0102, 3, shorts(bps)));
+            }
+            let mut rats = Vec::new();
+            for (black, white) in pairs {
+                for v in [black, white] {
+                    rats.extend_from_slice(&v.to_le_bytes());
+                    rats.extend_from_slice(&1u32.to_le_bytes());
+                }
+            }
+            entries.push((0x0214, 5, rats));
+            main(&entries)
+        };
+        for (png, label) in [
+            (
+                case(Some(&[8, 8, 8]), [(0, 255), (0, 255), (0, 255)]),
+                "pin: ReferenceBlackWhite fits 8-bit depth",
+            ),
+            (
+                case(Some(&[16]), [(0, 65535), (0, 65535), (0, 65535)]),
+                "pin: ReferenceBlackWhite fits 16-bit depth",
+            ),
+            (
+                case(None, [(0, 65535), (0, 65535), (0, 65535)]),
+                "pin: ReferenceBlackWhite no depth stated",
+            ),
+            (
+                case(Some(&[8, 16]), [(0, 4095), (0, 4095), (0, 4095)]),
+                "pin: ReferenceBlackWhite differing depths unpinned",
+            ),
+            (
+                case(Some(&[8, 8, 8]), [(16, 235), (128, 240), (128, 240)]),
+                "pin: ReferenceBlackWhite studio range at 8 bits",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (
+                case(Some(&[8]), [(0, 256), (0, 255), (0, 255)]),
+                "ReferenceBlackWhite white past 8-bit depth",
+            ),
+            (
+                case(Some(&[8]), [(256, 511), (0, 255), (0, 255)]),
+                "ReferenceBlackWhite black past 8-bit depth",
+            ),
+            (
+                case(Some(&[4]), [(0, 16), (0, 15), (0, 15)]),
+                "ReferenceBlackWhite white past 4-bit depth",
+            ),
+            (
+                case(Some(&[8, 8, 8]), [(0, 255), (0, 255), (0, 1000)]),
+                "ReferenceBlackWhite third white past 8-bit depth",
+            ),
+            (
+                case(Some(&[1]), [(0, 2), (0, 1), (0, 1)]),
+                "ReferenceBlackWhite white past 1-bit depth",
+            ),
+            (
+                case(Some(&[12]), [(0, 4096), (0, 4095), (0, 4095)]),
+                "ReferenceBlackWhite white past 12-bit depth",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf ReferenceBlackWhite depth cases wrong: {bad:?}"
+        );
+    }
 }
