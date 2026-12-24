@@ -401,6 +401,14 @@ impl ConfigTree {
         if text.len() > MAX_TEXT_BYTES {
             return Err(ConfigError::TextTooLong(text.len()));
         }
+        // One UTF-8 BOM at byte 0 is file framing (Windows
+        // editors prepend it on save), not part of the first
+        // key: it is not whitespace, so without this the
+        // first setting alone was lost on re-import. A
+        // second BOM, or one later in the text, stays a
+        // corrupt counted line. Bound above still applies
+        // to the text as received.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut tree = ConfigTree::default();
         let mut skipped = 0usize;
         for line in text.lines() {
@@ -490,6 +498,10 @@ impl ConfigEditorSettings {
                 MAX_TEXT_BYTES + 4096
             ));
         }
+        // Same byte-0 BOM framing as ConfigTree::import:
+        // the wrapper line is first in our own export, so
+        // it is the line a BOM would otherwise eat.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut s = ConfigEditorSettings::default();
         let mut skipped = 0usize;
         // Duplicate wrapper lines: first valid wins, later
@@ -735,6 +747,45 @@ mod tests {
             hand.get("ui.marker"),
             Some(&ConfigValue::List(vec!["%00".into()]))
         );
+    }
+
+    #[test]
+    fn chief1641_utf8_bom_first_line_round_trips() {
+        // A UTF-8 BOM (Windows editors prepend one on save)
+        // is not whitespace, so it glued itself to the first
+        // key: re-importing our own export lost exactly the
+        // first setting — the wrapper pref flipped back to
+        // its default — while later lines imported fine.
+        // settings_display already tolerates a BOM on line 1.
+        let mut settings = ConfigEditorSettings {
+            show_protected: false,
+            ..Default::default()
+        };
+        settings
+            .tree
+            .set("ui.theme", ConfigValue::Str("dark".into()))
+            .unwrap();
+        let bom_text = format!("\u{feff}{}", settings.to_text());
+        let (back, skipped) = ConfigEditorSettings::from_text_counted(&bom_text).unwrap();
+        assert_eq!(skipped, 0, "BOM-prefixed own export counted corrupt");
+        assert_eq!(back, settings, "BOM lost the wrapper pref");
+        // Same for a bare tree export: first key must survive.
+        let (tree, skipped) =
+            ConfigTree::import(&format!("\u{feff}{}", settings.tree.export())).unwrap();
+        assert_eq!(skipped, 0, "BOM-prefixed tree export counted corrupt");
+        assert_eq!(tree, settings.tree, "BOM lost the first tree key");
+        // Only one BOM at byte 0 is file framing: a second
+        // BOM, or one after leading spaces, is still a
+        // corrupt line and stays counted, never silently
+        // fabricating the key behind it.
+        let (tree, skipped) =
+            ConfigTree::import("\u{feff}\u{feff}ui.theme=str:dark\nui.glass=bool:true").unwrap();
+        assert_eq!(tree.get("ui.theme"), None, "double BOM fabricated a key");
+        assert_eq!(skipped, 1);
+        assert_eq!(tree.get("ui.glass"), Some(&ConfigValue::Bool(true)));
+        let (tree, skipped) = ConfigTree::import(" \u{feff}ui.theme=str:dark").unwrap();
+        assert_eq!(tree.get("ui.theme"), None, "mid-line BOM fabricated a key");
+        assert_eq!(skipped, 1);
     }
 
     #[test]
