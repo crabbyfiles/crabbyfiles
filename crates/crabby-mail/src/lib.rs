@@ -11274,4 +11274,58 @@ mod address_list_corpus_912_tests {
         assert_eq!(main, "text/plain");
         assert_eq!(params, [("charset".to_string(), "utf-8".to_string())]);
     }
+
+    /// Issue #912 follow-up: an unterminated domain literal
+    /// must resync at the next list separator, exactly like an
+    /// unterminated '<'. A comma/semicolon can never occur in
+    /// a domain literal this crate accepts (`mailbox` refuses
+    /// both in literal content), so one inside `@[...` proves
+    /// the ']' never came: drop that entry, keep its
+    /// neighbours, instead of swallowing the rest of the
+    /// field. Brackets that are not a domain literal (a
+    /// display-name tag like `[EXTERNAL]`) keep their current
+    /// lenient reading.
+    #[test]
+    fn issue912_unterminated_domain_literal_resync() {
+        let cases: &[(&str, &[&str])] = &[
+            // Unterminated literal: drop it, keep what follows.
+            ("a@[127.0.0.1, b@y.com", &["b@y.com"]),
+            (
+                "a@x.com, b@[IPv6:2001:db8::1, c@z.com",
+                &["a@x.com", "c@z.com"],
+            ),
+            ("Maya <maya@[127.0.0.1, sam@example.com", &["sam@example.com"]),
+            ("a@[127.0.0.1; b@y.com", &["b@y.com"]),
+            ("Team: a@[127.0.0.1; b@y.com;", &["b@y.com"]),
+            // A comma inside a closed literal is still not a
+            // mailbox this crate accepts; neighbours survive.
+            ("a@[foo,bar], b@y.com", &["b@y.com"]),
+            // No separator after the broken entry: dropped
+            // whole, completed neighbours kept.
+            ("a@x.com, b@[127.0.0.1", &["a@x.com"]),
+            // Closed literals are unchanged.
+            ("a@[127.0.0.1], b@y.com", &["a@[127.0.0.1]", "b@y.com"]),
+            (
+                "a@[IPv6:2001:db8::1], b@y.com",
+                &["a@[IPv6:2001:db8::1]", "b@y.com"],
+            ),
+            // Display-name bracket tags are not domain
+            // literals: separators inside them stay data.
+            (
+                "[EXTERNAL] Maya <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "[Ops, Team] Maya <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "[a;b] Maya <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(emails(raw), *expected, "input {raw:?}");
+        }
+    }
 }
