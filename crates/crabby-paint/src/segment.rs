@@ -165,8 +165,9 @@ pub enum AdaptiveMethod {
 }
 
 /// Adaptive threshold: white where `luma > local_mean -
-/// offset`. `offset` may be negative (stricter). Radius is
-/// clamped to [`MAX_ADAPTIVE_RADIUS`]; windows shrink at
+/// offset`. `offset` may be negative (stricter). Radius
+/// must be in 1..=[`MAX_ADAPTIVE_RADIUS`] and offset in
+/// -255..=255 (out-of-range refuses); windows shrink at
 /// borders rather than padding.
 pub fn adaptive_threshold(
     canvas: &Canvas,
@@ -174,15 +175,20 @@ pub fn adaptive_threshold(
     offset: f32,
     method: AdaptiveMethod,
 ) -> Option<Canvas> {
-    if !usable(canvas) {
+    if !usable(canvas) || radius == 0 || radius > MAX_ADAPTIVE_RADIUS {
         return None;
     }
-    let radius = radius.clamp(1, MAX_ADAPTIVE_RADIUS) as i32;
-    let offset = if offset.is_finite() {
-        offset.clamp(-255.0, 255.0)
-    } else {
-        0.0
-    };
+    let radius = radius as i32;
+    // Gaussian path is O(pixels x radius) per axis; the
+    // Mean path is O(pixels) via the summed-area table.
+    if method == AdaptiveMethod::Gaussian
+        && canvas.pixels.len() as u64 * (2 * radius as u64 + 1) * 2 > 400_000_000
+    {
+        return None;
+    }
+    if !(-255.0..=255.0).contains(&offset) {
+        return None;
+    }
     let (w, h) = (canvas.width as usize, canvas.height as usize);
     let lumas: Vec<f32> = canvas.pixels.iter().map(|&p| luma(p)).collect();
     let means: Vec<f32> = match method {
@@ -378,7 +384,28 @@ pub fn connected_components(
         *label = remap[root as usize];
     }
     let count = (next_id - 1) as usize;
-    // Accumulate stats.
+    // Areas first (one u32 per component), then full stats
+    // only for the largest MAX_REPORTED_COMPONENTS. A
+    // checkerboard has ~pixels/2 components; building a
+    // full accumulator + stats row for each was ~1.7 GB
+    // before the truncate that threw almost all away.
+    let mut areas = vec![0u32; count];
+    for &id in &labels {
+        if id != 0 {
+            areas[(id - 1) as usize] += 1;
+        }
+    }
+    let mut ranked: Vec<u32> = (1..=count as u32).collect();
+    ranked.sort_by(|&a, &b| {
+        areas[(b - 1) as usize]
+            .cmp(&areas[(a - 1) as usize])
+            .then(a.cmp(&b))
+    });
+    ranked.truncate(MAX_REPORTED_COMPONENTS);
+    let mut wanted = vec![false; count];
+    for &id in &ranked {
+        wanted[(id - 1) as usize] = true;
+    }
     struct Acc {
         area: u32,
         bbox: (u32, u32, u32, u32),
@@ -388,25 +415,23 @@ pub fn connected_components(
         luma_sum: f64,
         border: bool,
     }
-    let mut accs: Vec<Acc> = (0..count)
-        .map(|_| Acc {
-            area: 0,
-            bbox: (u32::MAX, u32::MAX, 0, 0),
-            sx: 0.0,
-            sy: 0.0,
-            perimeter: 0,
-            luma_sum: 0.0,
-            border: false,
-        })
-        .collect();
+    let mut accs: std::collections::HashMap<u32, Acc> = std::collections::HashMap::new();
     for y in 0..h {
         for x in 0..w {
             let i = y * w + x;
             let id = labels[i];
-            if id == 0 {
+            if id == 0 || !wanted[(id - 1) as usize] {
                 continue;
             }
-            let a = &mut accs[(id - 1) as usize];
+            let a = accs.entry(id).or_insert(Acc {
+                area: 0,
+                bbox: (u32::MAX, u32::MAX, 0, 0),
+                sx: 0.0,
+                sy: 0.0,
+                perimeter: 0,
+                luma_sum: 0.0,
+                border: false,
+            });
             a.area += 1;
             a.bbox.0 = a.bbox.0.min(x as u32);
             a.bbox.1 = a.bbox.1.min(y as u32);
@@ -435,24 +460,23 @@ pub fn connected_components(
             }
         }
     }
-    let mut components: Vec<ComponentStats> = accs
+    let components: Vec<ComponentStats> = ranked
         .into_iter()
-        .enumerate()
-        .map(|(i, a)| ComponentStats {
-            id: i as u32 + 1,
-            area: a.area,
-            bbox: a.bbox,
-            centroid: (
-                (a.sx / a.area.max(1) as f64) as f32,
-                (a.sy / a.area.max(1) as f64) as f32,
-            ),
-            perimeter: a.perimeter,
-            mean_luma: (a.luma_sum / a.area.max(1) as f64) as f32,
-            touches_border: a.border,
+        .filter_map(|id| {
+            accs.remove(&id).map(|a| ComponentStats {
+                id,
+                area: a.area,
+                bbox: a.bbox,
+                centroid: (
+                    (a.sx / a.area.max(1) as f64) as f32,
+                    (a.sy / a.area.max(1) as f64) as f32,
+                ),
+                perimeter: a.perimeter,
+                mean_luma: (a.luma_sum / a.area.max(1) as f64) as f32,
+                touches_border: a.border,
+            })
         })
         .collect();
-    components.sort_by(|a, b| b.area.cmp(&a.area).then(a.id.cmp(&b.id)));
-    components.truncate(MAX_REPORTED_COMPONENTS);
     Some(ComponentMap {
         width: canvas.width,
         height: canvas.height,
@@ -464,11 +488,102 @@ pub fn connected_components(
 
 /// Deterministic colourised view of a label map (golden-ratio
 /// hue walk; background black).
-pub fn colorize_labels(map: &ComponentMap) -> Option<Canvas> {
+/// A component map whose metadata agrees with its labels
+/// (proof25): ids are exactly `1..=count`, and every
+/// reported component's area/bbox/centroid/perimeter/
+/// border flag is the one the labels produce (mean_luma
+/// cannot be re-derived without the source, so it is only
+/// range-checked).
+fn component_map_honest(map: &ComponentMap) -> bool {
     if map.labels.len() as u64 != map.width as u64 * map.height as u64
         || map.width == 0
         || map.height == 0
+        || map.width > crate::canvas::MAX_CANVAS_DIM
+        || map.height > crate::canvas::MAX_CANVAS_DIM
+        || map.labels.len() > MAX_SEGMENT_PIXELS
+        || map.count > map.labels.len()
+        || map.components.len() > map.count.min(MAX_REPORTED_COMPONENTS)
     {
+        return false;
+    }
+    let (w, h) = (map.width as usize, map.height as usize);
+    // Per-id (area, minx, miny, maxx, maxy, sumx, sumy,
+    // perimeter, touches_border), index 0 unused.
+    let mut stats = vec![
+        (
+            0usize,
+            usize::MAX,
+            usize::MAX,
+            0usize,
+            0usize,
+            0u64,
+            0u64,
+            0usize,
+            false
+        );
+        map.count + 1
+    ];
+    for y in 0..h {
+        for x in 0..w {
+            let id = map.labels[y * w + x] as usize;
+            if id > map.count {
+                return false;
+            }
+            if id == 0 {
+                continue;
+            }
+            let s = &mut stats[id];
+            s.0 += 1;
+            s.1 = s.1.min(x);
+            s.2 = s.2.min(y);
+            s.3 = s.3.max(x);
+            s.4 = s.4.max(y);
+            s.5 += x as u64;
+            s.6 += y as u64;
+            if x == 0 || y == 0 || x + 1 == w || y + 1 == h {
+                s.8 = true;
+            }
+            for (nx, ny) in [
+                (x.wrapping_sub(1), y),
+                (x + 1, y),
+                (x, y.wrapping_sub(1)),
+                (x, y + 1),
+            ] {
+                if nx >= w || ny >= h || map.labels[ny * w + nx] as usize != id {
+                    s.7 += 1;
+                }
+            }
+        }
+    }
+    if stats[1..].iter().any(|s| s.0 == 0) {
+        return false; // count claims a component no label has
+    }
+    let mut seen = vec![false; map.count + 1];
+    for c in &map.components {
+        let id = c.id as usize;
+        if id == 0 || id > map.count || seen[id] {
+            return false;
+        }
+        seen[id] = true;
+        let s = stats[id];
+        let centroid = (s.5 as f32 / s.0 as f32, s.6 as f32 / s.0 as f32);
+        if c.area as usize != s.0
+            || c.bbox != (s.1 as u32, s.2 as u32, s.3 as u32, s.4 as u32)
+            || (c.centroid.0 - centroid.0).abs() > 0.01
+            || (c.centroid.1 - centroid.1).abs() > 0.01
+            || c.perimeter as usize != s.7
+            || c.touches_border != s.8
+            || !c.mean_luma.is_finite()
+            || !(0.0..=255.0).contains(&c.mean_luma)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn colorize_labels(map: &ComponentMap) -> Option<Canvas> {
+    if !component_map_honest(map) {
         return None;
     }
     let mut out = Canvas::new(map.width, map.height, 0xff00_0000);
@@ -568,22 +683,27 @@ pub fn trace_boundary(
 
 /// Convex hull (Andrew's monotone chain), counter-clockwise
 /// in mathematical orientation (y-up), no duplicate last
-/// point. Collinear interior points are dropped. Input is
-/// capped at [`MAX_BOUNDARY_POINTS`].
+/// point. Collinear interior points are dropped. Over-cap
+/// input or non-finite points refuse (empty vec): a hull of
+/// a stride-sampled subset is not the hull of the input
+/// (proof16).
 pub fn convex_hull(points: &[(f32, f32)]) -> Vec<(f32, f32)> {
-    let mut pts: Vec<(f32, f32)> = points
-        .iter()
-        .copied()
-        .filter(|p| p.0.is_finite() && p.1.is_finite())
-        .take(MAX_BOUNDARY_POINTS)
-        .collect();
+    if points.len() > MAX_BOUNDARY_POINTS
+        || points.iter().any(|p| !p.0.is_finite() || !p.1.is_finite())
+    {
+        return Vec::new();
+    }
+    let mut pts: Vec<(f32, f32)> = points.to_vec();
     pts.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
     pts.dedup();
     if pts.len() <= 1 {
         return pts;
     }
+    // f64 cross: f32 products of large coordinates
+    // overflow to inf-inf=NaN and keep interior points.
     let cross = |o: (f32, f32), a: (f32, f32), b: (f32, f32)| {
-        (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0)
+        (a.0 as f64 - o.0 as f64) * (b.1 as f64 - o.1 as f64)
+            - (a.1 as f64 - o.1 as f64) * (b.0 as f64 - o.0 as f64)
     };
     let mut lower: Vec<(f32, f32)> = Vec::new();
     for &p in &pts {
@@ -607,7 +727,7 @@ pub fn convex_hull(points: &[(f32, f32)]) -> Vec<(f32, f32)> {
 
 /// Polygon area (absolute shoelace).
 pub fn polygon_area(points: &[(f32, f32)]) -> f32 {
-    if points.len() < 3 {
+    if points.len() < 3 || points.iter().any(|p| !p.0.is_finite() || !p.1.is_finite()) {
         return 0.0;
     }
     let mut sum = 0f64;
@@ -616,7 +736,15 @@ pub fn polygon_area(points: &[(f32, f32)]) -> f32 {
         let (x2, y2) = points[(i + 1) % points.len()];
         sum += x1 as f64 * y2 as f64 - x2 as f64 * y1 as f64;
     }
-    (sum.abs() / 2.0) as f32
+    let area = sum.abs() / 2.0;
+    // Past f32 range refuse (0, the invalid-input
+    // convention, as polygon_area22), not a saturated
+    // finite-looking f32::MAX (proof16).
+    if area.is_finite() && area <= f32::MAX as f64 {
+        area as f32
+    } else {
+        0.0
+    }
 }
 
 /// Solidity of the whole foreground: foreground area /
@@ -639,17 +767,57 @@ pub fn foreground_solidity(canvas: &Canvas, threshold: u8, dark_foreground: bool
             };
             if on {
                 area += 1;
-                if pts.len() < MAX_BOUNDARY_POINTS {
-                    pts.push((x as f32, y as f32));
-                }
             }
         }
     }
     if area == 0 {
         return None;
     }
-    let hull_area = polygon_area(&convex_hull(&pts));
-    Some((area as f32 / (hull_area + 1.0)).clamp(0.0, 1.0))
+    // Hull vertices of a pixel set are row extremes, so
+    // collect per-row min/max x: exact hull at any size,
+    // unlike the first-N-points prefix (which reported
+    // solidity 1.0 for a large L-shape).
+    for y in 0..canvas.height {
+        let (mut lo, mut hi) = (None, None);
+        for x in 0..canvas.width {
+            let l = luma(canvas.pixels[(y * canvas.width + x) as usize]);
+            let on = if dark_foreground {
+                l <= threshold as f32
+            } else {
+                l > threshold as f32
+            };
+            if on {
+                if lo.is_none() {
+                    lo = Some(x);
+                }
+                hi = Some(x);
+            }
+        }
+        if let (Some(lo), Some(hi)) = (lo, hi) {
+            pts.push((lo as f32, y as f32));
+            if hi != lo {
+                pts.push((hi as f32, y as f32));
+            }
+        }
+    }
+    // Hull of pixel corners, not centres: two isolated
+    // pixels have a degenerate centre hull (area 0) and
+    // reported solidity 1.0, a perfectly convex blob
+    // (proof16). Corner hull area of a solid block is its
+    // pixel count; of a sparse diagonal, ~the bounding
+    // square.
+    let mut corners: Vec<(f32, f32)> = Vec::with_capacity(pts.len() * 2);
+    for &(x, y) in &pts {
+        corners.push((x, y));
+        corners.push((x + 1.0, y));
+        corners.push((x, y + 1.0));
+        corners.push((x + 1.0, y + 1.0));
+    }
+    let hull_area = polygon_area(&convex_hull(&corners));
+    if hull_area <= 0.0 {
+        return None;
+    }
+    Some((area as f32 / hull_area).clamp(0.0, 1.0))
 }
 
 /// Exact Euclidean distance transform: for each foreground
@@ -943,7 +1111,7 @@ mod tests {
         assert!(connected_components(&bad, 1, false, Connectivity::Four).is_none());
         assert!(distance_transform(&bad, 1, false).is_none());
         let c = Canvas::new(4, 4, 0xffff_ffff);
-        assert!(adaptive_threshold(&c, u32::MAX, f32::NAN, AdaptiveMethod::Mean).is_some());
+        assert!(adaptive_threshold(&c, u32::MAX, f32::NAN, AdaptiveMethod::Mean).is_none());
         // All foreground: distance capped, not inf/nan.
         let (_, max_d) = distance_transform(&c, 128, false).unwrap();
         assert!(max_d.is_finite());
