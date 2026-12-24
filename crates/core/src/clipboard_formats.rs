@@ -568,18 +568,18 @@ pub fn encode_mac_filenames_plist(paths: &[PathBuf]) -> String {
 }
 
 /// Decode macOS `NSFilenamesPboardType`. Only `<string>` entries
-/// inside the top array are read; entities are unescaped.
+/// directly inside the top array are read; entities are unescaped.
 pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
     if !text.contains("<plist") {
         return None;
     }
-    // Scope the scan to the top array's content: `<string>`
-    // elements elsewhere in the document (a dict before the
-    // array, trailing markup after `</array>`) are not filename
-    // entries and must not be harvested as paths. A self-closing
-    // `<array/>` has no entries. A missing `</array>` is
-    // truncated damage; complete entries before it still count,
-    // as with the other decoders.
+    // Scope the scan to the top array: `<string>` elements
+    // elsewhere in the document (a dict before the array,
+    // trailing markup after its close) are not filename entries
+    // and must not be harvested as paths. A self-closing
+    // `<array/>` has no entries. A missing close is truncated
+    // damage; complete entries before it still count, as with
+    // the other decoders.
     let mut search = text;
     let array_content = loop {
         let start = search.find("<array")?;
@@ -593,27 +593,58 @@ pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
         if after_name[..tag_end].trim_end().ends_with('/') {
             break "";
         }
-        let content = &after_name[tag_end + 1..];
-        break match content.find("</array>") {
-            Some(end) => &content[..end],
-            None => content,
-        };
+        break &after_name[tag_end + 1..];
     };
     let mut out = FileClipboard::new(ClipboardFormat::MacFilenamesPlist);
+    // Walk tags tracking container depth (1 = directly inside
+    // the top array). A nested <array>/<dict> is not a filename
+    // entry and its <string> children are not entries either;
+    // scanning flat would harvest them and then stop at the
+    // nested close, dropping every real entry after it. XML
+    // comments are not elements at all. Depth returning to 0 is
+    // the top array's close: stop, whatever markup follows.
     let mut rest = array_content;
-    while let Some(start) = rest.find("<string>") {
-        rest = &rest[start + "<string>".len()..];
-        let Some(end) = rest.find("</string>") else {
-            break;
-        };
-        let raw = &rest[..end];
-        rest = &rest[end + "</string>".len()..];
-        let s = xml_unescape(raw);
-        if s.is_empty() || s.contains('\0') || s.len() > MAX_CLIPBOARD_PATH_LEN {
-            out.skipped += 1;
-        } else {
-            out.push(PathBuf::from(s));
+    let mut depth = 1usize;
+    while depth > 0 {
+        let Some(lt) = rest.find('<') else { break };
+        rest = &rest[lt..];
+        if let Some(after) = rest.strip_prefix("<!--") {
+            match after.find("-->") {
+                Some(end) => rest = &after[end + "-->".len()..],
+                None => break,
+            }
+            continue;
         }
+        if depth == 1 {
+            if let Some(after) = rest.strip_prefix("<string>") {
+                let Some(end) = after.find("</string>") else {
+                    break;
+                };
+                let s = xml_unescape(&after[..end]);
+                rest = &after[end + "</string>".len()..];
+                if s.is_empty() || s.contains('\0') || s.len() > MAX_CLIPBOARD_PATH_LEN {
+                    out.skipped += 1;
+                } else {
+                    out.push(PathBuf::from(s));
+                }
+                continue;
+            }
+        }
+        let closing = rest.starts_with("</");
+        let name_start = if closing { 2 } else { 1 };
+        let name_end = rest[name_start..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .map(|i| i + name_start)
+            .unwrap_or(rest.len());
+        let name = &rest[name_start..name_end];
+        let Some(gt) = rest.find('>') else { break };
+        let self_closing = !closing && rest[..gt].trim_end().ends_with('/');
+        match (closing, name, self_closing) {
+            (false, "array" | "dict", false) => depth += 1,
+            (true, "array" | "dict", _) => depth -= 1,
+            _ => {}
+        }
+        rest = &rest[gt + 1..];
     }
     Some(out)
 }
