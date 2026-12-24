@@ -308,6 +308,16 @@ impl CustomShowsBook {
     }
     /// Record one entry, or a step: `state:<name>:<state>`, `add-slide:<name>:<n>` or `drop-slide:<name>:<n>`.
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
+        // Transactional: run on a candidate clone and swap
+        // in only on success, so a record/step refused by
+        // book-level validation leaves the book unchanged
+        // instead of sticking the pushed/updated entry.
+        let mut candidate = self.clone();
+        let lines = candidate.apply_record_candidate(spec)?;
+        *self = candidate;
+        Ok(lines)
+    }
+    fn apply_record_candidate(&mut self, spec: &str) -> Result<Vec<String>, String> {
         let spec = spec.trim();
         for (prefix, what) in [
             ("state:", "state"),
@@ -632,6 +642,76 @@ mod tests {
         assert!(CustomShowsBook::parse_spec("D", "8", "A|-|no|manual|ready").is_err());
         assert!(CustomShowsBook::parse_spec("D", "8", "A|1|yes|manual|draft").is_err());
         assert!(CustomShowsBook::parse_spec("D", "0", "").is_err());
+    }
+
+    #[test]
+    fn refused_record_on_padded_deck_leaves_book_unchanged() {
+        let mut book = CustomShowsBook {
+            deck: " Q1 Review ".into(),
+            slide_count: 8,
+            entries: Vec::new(),
+        };
+        let before = book.clone();
+        assert!(book
+            .apply_record("Exec summary|1.2|no|manual|ready")
+            .is_err());
+        assert_eq!(book, before);
+    }
+    #[test]
+    fn refused_record_on_duplicate_book_leaves_book_unchanged() {
+        let show = |slides: &str| CustomShow {
+            name: "Exec summary".into(),
+            slides: slides.into(),
+            looping: false,
+            advance: "manual".into(),
+            state: "ready".into(),
+        };
+        let mut book = CustomShowsBook {
+            deck: "Q1 Review".into(),
+            slide_count: 8,
+            entries: vec![show("1.2"), show("3.4")],
+        };
+        let before = book.clone();
+        assert!(book
+            .apply_record("Appendix tour|7.8|no|manual|ready")
+            .is_err());
+        assert_eq!(book, before);
+    }
+    #[test]
+    fn refused_record_on_invalid_existing_entry_leaves_book_unchanged() {
+        let mut book = CustomShowsBook {
+            deck: "Q1 Review".into(),
+            slide_count: 8,
+            entries: vec![CustomShow {
+                name: "Exec summary".into(),
+                slides: "1.2".into(),
+                looping: false,
+                advance: "bogus".into(),
+                state: "ready".into(),
+            }],
+        };
+        let before = book.clone();
+        assert!(book
+            .apply_record("Appendix tour|7.8|no|manual|ready")
+            .is_err());
+        assert_eq!(book, before);
+    }
+    #[test]
+    fn refused_record_step_on_padded_deck_leaves_book_unchanged() {
+        let mut book = CustomShowsBook {
+            deck: " Q1 Review ".into(),
+            slide_count: 8,
+            entries: vec![CustomShow {
+                name: "Appendix tour".into(),
+                slides: "7.8".into(),
+                looping: false,
+                advance: "manual".into(),
+                state: "draft".into(),
+            }],
+        };
+        let before = book.clone();
+        assert!(book.apply_record("state:Appendix tour:ready").is_err());
+        assert_eq!(book, before);
     }
 
     #[test]
