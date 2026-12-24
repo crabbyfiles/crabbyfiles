@@ -11353,4 +11353,74 @@ mod address_list_corpus_912_tests {
             assert_eq!(emails(raw), *expected, "input {raw:?}");
         }
     }
+
+    /// Issue #912 follow-up: a comment in an address list is
+    /// CFWS, i.e. a token separator, exactly as
+    /// `strip_address_comments` (single address) and
+    /// `strip_mime_comments` already treat it: each replaces a
+    /// closed comment with one space so tokens never join
+    /// across it. The list scanner dropped the comment with
+    /// nothing in its place, fabricating a mailbox no other
+    /// reader agrees on (`maya@exam(comment)ple.com` became
+    /// `maya@example.com`, which `Address::parse` refuses).
+    /// Comments between whole tokens keep parsing as before.
+    #[test]
+    fn issue912_list_comment_never_joins_tokens() {
+        let cases: &[(&str, &[&str])] = &[
+            // Tokens joined across a comment: not a mailbox
+            // this crate accepts; neighbours survive.
+            (
+                "maya@exam(comment)ple.com, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@(comment)example.com, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya(comment)@example.com, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "Maya <maya@exam(comment)ple.com>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // Comments between whole tokens are unchanged.
+            (
+                "(comment) maya@example.com, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "maya@example.com (Maya), sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "maya@example.com(comment), sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "Maya (the boss) <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            // A comment before a domain literal still leaves
+            // the literal recognised (and resyncable).
+            (
+                "maya@(comment)[127.0.0.1], sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@[127.0.0.1] (literal), sam@example.com",
+                &["maya@[127.0.0.1]", "sam@example.com"],
+            ),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(emails(raw), *expected, "input {raw:?}");
+        }
+        // Parity with the single-address path.
+        assert!(Address::parse("maya@exam(comment)ple.com").is_none());
+        // A display name is not joined across a comment either.
+        let list = parse_address_list("Maya(comment)Chen <maya@example.com>");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name.as_deref(), Some("Maya Chen"));
+    }
 }
