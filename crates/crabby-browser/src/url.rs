@@ -597,9 +597,11 @@ fn default_port(scheme: &str) -> Option<u16> {
     }
 }
 
-/// Parse an absolute `scheme://authority/path?query#frag` URL.
-/// Returns None for anything malformed or with an empty host
-/// (except `file://`, whose host may be empty).
+/// Parse an absolute `scheme://authority/path?query#frag` URL
+/// (special schemes other than file also accept any number
+/// of authority slashes, including none). Returns None for
+/// anything malformed or with an empty host (except
+/// `file://`, whose host may be empty).
 pub fn parse_absolute(raw: &str) -> Option<ParsedUrl> {
     let cleaned = preprocess_url_input(raw);
     let raw = cleaned.as_str();
@@ -625,7 +627,7 @@ pub fn parse_absolute(raw: &str) -> Option<ParsedUrl> {
             raw
         }
     };
-    let (scheme, rest) = raw.split_once("://")?;
+    let (scheme, rest) = raw.split_once(':')?;
     let scheme = scheme.to_ascii_lowercase();
     if scheme.is_empty()
         || !scheme
@@ -638,6 +640,20 @@ pub fn parse_absolute(raw: &str) -> Option<ParsedUrl> {
     {
         return None;
     }
+    // Special schemes other than file skip any number of
+    // slashes before the authority (WHATWG special
+    // authority ignore-slashes; backslashes already became
+    // slashes above), so `https:example.com`,
+    // `https:/example.com` and `https:///example.com` are
+    // the same URL as `https://example.com`, matching
+    // urlpattern. File keeps its own `file://` shape and
+    // non-special schemes still require `://`; an empty
+    // authority after the skipped slashes fails below.
+    let rest = if matches!(scheme.as_str(), "http" | "https" | "ws" | "wss" | "ftp") {
+        rest.trim_start_matches('/')
+    } else {
+        rest.strip_prefix("//")?
+    };
     let (before_frag, fragment) = match rest.split_once('#') {
         Some((a, f)) => (a, Some(encode_url_component(f))),
         None => (rest, None),
@@ -2078,5 +2094,58 @@ mod tests {
         // Bracketed IPv6 classification is untouched.
         assert!(is_local_host("[::ffff:7f00:1]"));
         assert!(is_local_host("::ffff:127.0.0.1"));
+    }
+
+    #[test]
+    fn special_scheme_authority_slashes_are_ignored() {
+        // WHATWG special-authority-ignore-slashes: for a
+        // special scheme other than file, any number of `/`
+        // or `\` after the scheme colon is skipped before
+        // the authority (urlpattern already parses this
+        // way). Every spelling below is the same URL as the
+        // canonical `scheme://example.com/a`, not a refusal
+        // that downstream host/origin checks would miss.
+        for scheme in ["http", "https", "ws", "wss", "ftp"] {
+            let canonical = parse_absolute(&format!("{scheme}://example.com/a")).unwrap();
+            for raw in [
+                format!("{scheme}:example.com/a"),
+                format!("{scheme}:/example.com/a"),
+                format!("{scheme}:///example.com/a"),
+                format!("{scheme}:////example.com/a"),
+                format!("{scheme}:\\\\\\example.com/a"),
+                format!("{scheme}:/\\/example.com/a"),
+            ] {
+                assert_eq!(
+                    parse_absolute(&raw).unwrap_or_else(|| panic!("{raw}")),
+                    canonical,
+                    "{raw}"
+                );
+            }
+        }
+        // Credentials, port, query and fragment still split
+        // after the skipped slashes; userinfo is discarded.
+        let u = parse_absolute("https:/user@example.com:8443/a?x=1#frag").unwrap();
+        assert_eq!(u.display(), "https://example.com:8443/a?x=1#frag");
+        // Loopback spelled this way is still loopback.
+        assert!(parse_absolute("http:///127.0.0.1/app").unwrap().is_local());
+        assert_eq!(
+            parse_absolute("http:localhost:8080/app").unwrap().display(),
+            "http://localhost:8080/app"
+        );
+        // Skipping slashes never conjures a host: an empty
+        // authority is still a failure, and non-special
+        // schemes gain no authority from a bare colon.
+        for bad in [
+            "https:",
+            "https:/",
+            "https:///",
+            "https:?q",
+            "https:#frag",
+            "https://?q",
+            "custom:example.com/a",
+            "custom:/example.com/a",
+        ] {
+            assert!(parse_absolute(bad).is_none(), "{bad}");
+        }
     }
 }

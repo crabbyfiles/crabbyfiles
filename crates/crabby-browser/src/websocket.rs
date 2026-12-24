@@ -137,9 +137,15 @@ pub fn validate_url(raw: &str, document_url: Option<&str>) -> Result<ParsedUrl> 
     let mut parsed = parse_absolute(trimmed)
         .ok_or_else(|| WsError::InvalidUrl(format!("invalid WebSocket URL: {raw}")))?;
     // Credentials check on the raw authority: parse_absolute
-    // strips userinfo, so look before it can hide them.
-    if let Some((_, rest)) = trimmed.split_once("://") {
-        let authority = rest.split(['/', '?']).next().unwrap_or("");
+    // strips userinfo, so look before it can hide them. The
+    // authority follows any number of slashes/backslashes
+    // after the scheme colon, not just `://`.
+    if let Some((_, rest)) = trimmed.split_once(':') {
+        let authority = rest
+            .trim_start_matches(['/', '\\'])
+            .split(['/', '\\', '?'])
+            .next()
+            .unwrap_or("");
         if authority.contains('@') {
             return Err(WsError::InvalidUrl(
                 "WebSocket URL must not contain credentials".into(),
@@ -1595,12 +1601,19 @@ mod tests {
                 .port,
             Some(8080)
         );
+        // WHATWG authority slashes are ignored for special
+        // schemes: this host is `no-host`, not empty.
+        assert_eq!(validate_url("ws:///no-host", None).unwrap().host, "no-host");
         for bad in [
             "ftp://example.com/",
             "ws://example.com/chat#frag",
             "ws://example.com/chat#",
             "ws://user:pass@example.com/",
-            "ws:///no-host",
+            // Credentials hide behind any slash count, not
+            // just `://`.
+            "ws:user:pass@example.com/",
+            "ws:/user:pass@example.com/",
+            "ws:///",
             "not a url",
             "example.com/chat",
         ] {
