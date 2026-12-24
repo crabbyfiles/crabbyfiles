@@ -1007,7 +1007,13 @@ pub fn analyze_paste(text: &str, bracketed: bool) -> PasteReport {
                 .map(|w| normalize_cmd(&basename(w).to_ascii_lowercase()))
                 .collect();
             if cmds.iter().any(|c| {
-                SHELLS.contains(&c.as_str()) || matches!(c.as_str(), "eval" | "source" | ".")
+                SHELLS.contains(&c.as_str())
+                    || matches!(
+                        c.as_str(),
+                        // su -c / ssh host run the quoted inner
+                        // command (proof26).
+                        "eval" | "source" | "." | "su" | "ssh" | "runuser" | "pkexec"
+                    )
             }) {
                 for inner in quoted_substrings(line) {
                     if nested.len() < 256 {
@@ -1036,7 +1042,10 @@ pub fn analyze_paste(text: &str, bracketed: bool) -> PasteReport {
             .collect();
         let toks = tokens(line);
 
-        if cmds.iter().any(|c| c == "sudo" || c == "doas") {
+        if cmds
+            .iter()
+            .any(|c| matches!(c.as_str(), "sudo" | "doas" | "su" | "pkexec" | "runuser"))
+        {
             push(
                 PasteRisk::Notice,
                 FindingKind::PrivilegeEscalation,

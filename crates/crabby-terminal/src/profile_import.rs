@@ -138,9 +138,32 @@ pub fn split_command_line(cmd: &str) -> Vec<String> {
                 in_single = true;
                 has_token = true;
             }
-            '\\' if chars.peek() == Some(&'"') => {
-                cur.push('"');
-                chars.next();
+            '\\' => {
+                // Windows quoting: a backslash run before a
+                // quote halves; an odd run makes the quote
+                // literal, an even run lets it delimit
+                // (`"C:\tools\\"` is one token, proof26).
+                // Backslashes elsewhere are literal path text.
+                let mut run = 1usize;
+                while chars.peek() == Some(&'\\') {
+                    chars.next();
+                    run += 1;
+                }
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    for _ in 0..run / 2 {
+                        cur.push('\\');
+                    }
+                    if run % 2 == 1 {
+                        cur.push('"');
+                    } else {
+                        in_quotes = !in_quotes;
+                    }
+                } else {
+                    for _ in 0..run {
+                        cur.push('\\');
+                    }
+                }
                 has_token = true;
             }
             '"' => {

@@ -677,12 +677,16 @@ impl ShellIntegration {
     /// creation path. Returns false when tracking is disabled
     /// (`max_blocks == 0`).
     fn push_block(&mut self, block: CommandBlock) -> bool {
+        // Hard cap regardless of the pub field: a forged
+        // max_blocks = usize::MAX retained unbounded blocks
+        // from hostile OSC marks (proof26).
+        let cap = self.max_blocks.min(1024);
         if self.max_blocks == 0 {
             return false;
         }
         self.blocks.push(block);
-        if self.blocks.len() > self.max_blocks {
-            let excess = self.blocks.len() - self.max_blocks;
+        if self.blocks.len() > cap {
+            let excess = self.blocks.len() - cap;
             self.blocks.drain(..excess);
         }
         true

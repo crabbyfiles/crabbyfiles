@@ -602,9 +602,16 @@ pub fn apply_da1(caps: &mut Capabilities, da: &DeviceAttributes) {
     // as vt_geometry::Conformance accepts) is not a
     // response any terminal in the domain sent; it
     // confirms nothing, features included (proof25).
-    if da
-        .conformance
-        .is_some_and(|level| !(61..=65).contains(&level))
+    // A forged record parse_da1 could never emit (no
+    // conformance, duplicate or over-cap features) confirms
+    // nothing either (proof26).
+    if !matches!(da.conformance, Some(61..=65))
+        || da.features.len() > 64
+        || da
+            .features
+            .iter()
+            .enumerate()
+            .any(|(i, f)| da.features[..i].contains(f))
     {
         return;
     }
@@ -713,7 +720,13 @@ pub fn apply_decrqm(caps: &mut Capabilities, mode: u32, status: ModeStatus) {
 /// seen as `DCS > | name version ST`. Returns sanitised
 /// `(name, version)`; either may be empty-string-free `None`.
 pub fn parse_xtversion(input: &[u8]) -> Option<(String, Option<String>)> {
-    let text = String::from_utf8_lossy(input);
+    // Bounded and strict (proof26): no lossy repair of a
+    // flood or invalid UTF-8, and no merging two sequences
+    // across an embedded terminator.
+    if input.len() > 512 {
+        return None;
+    }
+    let text = std::str::from_utf8(input).ok()?;
     // The DCS introducer and ST terminator are part of the
     // response: bare text is not an XTVERSION reply, however
     // name-shaped it looks (proof round 10).
@@ -723,6 +736,9 @@ pub fn parse_xtversion(input: &[u8]) -> Option<(String, Option<String>)> {
     let body = body
         .strip_suffix("\x1b\\")
         .or_else(|| body.strip_suffix('\u{9c}'))?;
+    if body.contains('\x1b') || body.contains('\u{9c}') {
+        return None;
+    }
     let body = sanitize_terminal_text(body);
     if body.is_empty() {
         return None;

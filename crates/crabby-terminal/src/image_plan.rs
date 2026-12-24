@@ -457,6 +457,11 @@ impl ITerm2Assembler {
             });
         if self.header.is_some() || !header_ok {
             self.poisoned = true;
+        } else {
+            // A fresh valid assembly after an aborted one
+            // starts clean; poison must not brick every
+            // later multipart image (proof26).
+            self.poisoned = false;
         }
         if self.header.is_none() {
             self.header = Some(header);

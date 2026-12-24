@@ -60,10 +60,12 @@ pub fn sanitize_tab_title(title: &str, fallback: &str) -> String {
             chars += 1;
         }
         if truncated {
-            // Ellipsis replaces the last kept char so the cap
-            // (ellipsis included) still holds. chars >= 1 here:
-            // truncation only triggers once the cap is reached.
-            out.pop();
+            // Ellipsis replaces the last kept cluster so the
+            // cap (ellipsis included) still holds without
+            // splitting a flag/ZWJ sequence (proof26).
+            let cut =
+                crate::width::truncate_chars_cluster_safe(&out, MAX_TAB_TITLE_CHARS - 1).len();
+            out.truncate(cut);
             out.push('…');
         }
         out

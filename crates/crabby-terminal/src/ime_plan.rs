@@ -842,10 +842,13 @@ impl ImeSession {
                     KeyDecision::Convert
                 }
             }
-            ImeKey::Up => KeyDecision::PreviousCandidate,
-            ImeKey::Down => KeyDecision::NextCandidate,
-            ImeKey::PageUp => KeyDecision::PreviousPage,
-            ImeKey::PageDown => KeyDecision::NextPage,
+            // Candidate navigation without a candidate list
+            // names a list that does not exist (proof26).
+            ImeKey::Up if self.candidates.is_some() => KeyDecision::PreviousCandidate,
+            ImeKey::Down if self.candidates.is_some() => KeyDecision::NextCandidate,
+            ImeKey::PageUp if self.candidates.is_some() => KeyDecision::PreviousPage,
+            ImeKey::PageDown if self.candidates.is_some() => KeyDecision::NextPage,
+            ImeKey::Up | ImeKey::Down | ImeKey::PageUp | ImeKey::PageDown => KeyDecision::Swallow,
             ImeKey::Label(c) => match &self.candidates {
                 Some(list) => match list.index_for_label(c) {
                     Some(idx) => KeyDecision::SelectCandidate(idx),
@@ -870,8 +873,12 @@ impl ImeSession {
         rows: usize,
     ) -> Option<RenderPlan> {
         let preedit = self.preedit.as_ref()?;
-        let cols = cols.max(1);
-        let rows = rows.max(1);
+        // A zero-size grid has no honest plan; clamping to a
+        // fictitious 1x1 placed candidates over the preedit
+        // (proof26).
+        if cols == 0 || rows == 0 {
+            return None;
+        }
         let anchor_col = anchor_col.min(cols - 1);
         let anchor_row = anchor_row.min(rows - 1);
         let preedit_cells = preedit.cell_width();

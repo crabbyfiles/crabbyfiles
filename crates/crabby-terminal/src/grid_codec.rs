@@ -71,12 +71,25 @@ impl Cell {
 }
 
 /// A bounded terminal grid snapshot.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Grid {
     pub cols: usize,
     pub rows: usize,
     pub cells: Vec<Cell>,
     pub cursor: (usize, usize),
+}
+
+// Dimensions/counts only: cells are screen content
+// (proof26).
+impl std::fmt::Debug for Grid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Grid")
+            .field("cols", &self.cols)
+            .field("rows", &self.rows)
+            .field("cells", &self.cells.len())
+            .field("cursor", &self.cursor)
+            .finish()
+    }
 }
 
 impl Grid {

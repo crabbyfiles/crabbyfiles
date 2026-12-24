@@ -71,7 +71,7 @@ impl Selection {
 }
 
 /// What a program asked for.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Osc52Kind {
     /// `Pd` was `?`: read the selection back to the program.
     Query,
@@ -81,10 +81,34 @@ pub enum Osc52Kind {
     Set(Vec<u8>),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Osc52Request {
     pub selections: Vec<Selection>,
     pub kind: Osc52Kind,
+}
+
+// Debug is lengths/kinds only: the payload is clipboard
+// content (proof26).
+impl std::fmt::Debug for Osc52Kind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Osc52Kind::Query => f.write_str("Query"),
+            Osc52Kind::Clear => f.write_str("Clear"),
+            Osc52Kind::Set(bytes) => f
+                .debug_tuple("Set")
+                .field(&format_args!("{} byte(s)", bytes.len()))
+                .finish(),
+        }
+    }
+}
+
+impl std::fmt::Debug for Osc52Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Osc52Request")
+            .field("selections", &self.selections)
+            .field("kind", &self.kind)
+            .finish()
+    }
 }
 
 /// Parse an OSC payload (after `ESC ]`, terminator stripped).
@@ -317,13 +341,30 @@ impl Osc52Reason {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Osc52Decision {
     /// Apply it. For `Set`, carries the validated text.
     Allow(Option<String>),
     /// Ask the user; carries validated text for `Set`.
     NeedsConfirmation(Osc52Reason, Option<String>),
     Deny(Osc52Reason),
+}
+
+impl std::fmt::Debug for Osc52Decision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Osc52Decision::Allow(text) => f
+                .debug_tuple("Allow")
+                .field(&text.as_ref().map(|t| t.len()))
+                .finish(),
+            Osc52Decision::NeedsConfirmation(reason, text) => f
+                .debug_tuple("NeedsConfirmation")
+                .field(reason)
+                .field(&text.as_ref().map(|t| t.len()))
+                .finish(),
+            Osc52Decision::Deny(reason) => f.debug_tuple("Deny").field(reason).finish(),
+        }
+    }
 }
 
 /// Evaluate a parsed request against policy. `focused` says

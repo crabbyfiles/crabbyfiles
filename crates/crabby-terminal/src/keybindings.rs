@@ -589,6 +589,11 @@ pub enum Conflict {
     /// was not checked, so the table must not read clean
     /// (proof22, chief-call: new variant).
     TooManyBindings { count: usize, examined: usize },
+    /// A binding outside the parser's domain (JumpTab(0),
+    /// F0, control/uppercase char key): it can never fire,
+    /// so conflicts() must not report the table clean
+    /// (proof26, chief-call: new variant).
+    Invalid { action: Action, chord: Chord },
 }
 
 impl Conflict {
@@ -615,6 +620,11 @@ impl Conflict {
             Conflict::TooManyBindings { count, examined } => {
                 format!("{count} bindings exceed the {examined} examined for conflicts")
             }
+            Conflict::Invalid { action, chord } => format!(
+                "{} = {} is outside the binding domain and can never fire",
+                action.name(),
+                chord.label()
+            ),
         }
     }
 }
@@ -641,6 +651,12 @@ pub fn conflicts(bindings: &[Binding]) -> Vec<Conflict> {
     for b in bindings {
         if out.len() >= 1024 {
             break;
+        }
+        if validate_binding(*b).is_err() && !b.chord.is_shell_reserved() {
+            out.push(Conflict::Invalid {
+                action: b.action,
+                chord: b.chord,
+            });
         }
         if b.chord.is_shell_reserved() {
             out.push(Conflict::ShellReserved {

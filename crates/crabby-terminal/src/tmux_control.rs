@@ -343,8 +343,15 @@ pub fn unescape_output(payload: &str) -> (Vec<u8>, bool) {
 /// than silently dropping the tail of a paste/command
 /// (proof 19; `plan_command` caps well below this).
 pub fn escape_hex(data: &[u8]) -> String {
+    try_escape_hex(data).unwrap_or_default()
+}
+
+/// Fallible form (proof26, chief-call: new pub API): past
+/// [`MAX_OUTPUT_BYTES`] this refuses explicitly instead of
+/// returning the empty string empty input also produces.
+pub fn try_escape_hex(data: &[u8]) -> Option<String> {
     if data.len() > MAX_OUTPUT_BYTES {
-        return String::new();
+        return None;
     }
     let mut out = String::with_capacity(data.len().saturating_mul(3));
     for (i, b) in data.iter().enumerate() {
@@ -353,7 +360,7 @@ pub fn escape_hex(data: &[u8]) -> String {
         }
         out.push_str(&format!("{b:02x}"));
     }
-    out
+    Some(out)
 }
 
 /// Canonical unsigned decimal: digits only, no sign, no
@@ -1133,7 +1140,7 @@ pub fn plan_command(
                 return Err("literal text too long".into());
             }
             line.push(' ');
-            line.push_str(&escape_hex(text.as_bytes()));
+            line.push_str(&try_escape_hex(text.as_bytes()).ok_or("literal text too long")?);
         }
         PlannedCommand::RefreshClient => {
             // args: [width, height] → -C width,height

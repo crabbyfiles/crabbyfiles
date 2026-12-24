@@ -420,6 +420,10 @@ pub fn plan(op: WindowOp, geometry: &WindowGeometry, policy: &WindowPolicy) -> P
                 || geometry.cell_width_px > 4096
                 || geometry.cell_height_px == 0
                 || geometry.cell_height_px > 4096
+                || geometry.screen_width_px == 0
+                || geometry.screen_height_px == 0
+                || geometry.screen_cols == 0
+                || geometry.screen_rows == 0
                 || geometry.screen_width_px > 1_000_000
                 || geometry.screen_height_px > 1_000_000
                 || geometry.screen_cols > 10_000

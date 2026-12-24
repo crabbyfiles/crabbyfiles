@@ -1429,15 +1429,29 @@ impl AgentApi {
         self.planner_gate("check_tmux_control", now)?;
         let mut state = crate::tmux_control::ControlState::new();
         let mut malformed = 0usize;
-        for line in lines.lines().take(10_000) {
+        let mut total = 0usize;
+        for line in lines.lines() {
+            total += 1;
+            if total > 10_000 {
+                continue;
+            }
             if state.feed_line(line).is_err() {
                 malformed += 1;
             }
         }
+        // The tail past the cap was not checked; say so
+        // instead of reporting the whole input clean
+        // (proof26).
+        let truncation = if total > 10_000 {
+            format!("; input truncated at 10000 of {total} line(s)")
+        } else {
+            String::new()
+        };
         let text = format!(
-            "{}; {} malformed line(s)",
+            "{}; {} malformed line(s){}",
             crate::tmux_control::summary(&state),
-            malformed
+            malformed,
+            truncation
         );
         self.log(now, "check_tmux_control", text.clone(), true, "read-only");
         Ok(text)
@@ -2471,6 +2485,11 @@ const REFUSED_PROGRAMS: &[&str] = &[
     "aria2c",
     "nmap",
     "ansible",
+    // Loaders/container runners of the same class (proof26).
+    "xcrun",
+    "sandbox-exec",
+    "nerdctl",
+    "buildah",
     "terraform",
     "kubectl",
     "helm",
@@ -2946,6 +2965,11 @@ fn validate_argv(program: &str, args: &[String]) -> Result<(), String> {
         || base.starts_with("mkfs")
         || base.starts_with("git-")
         || base.starts_with("docker-")
+        // Hyphenated subcommand forms of a refused tool are
+        // the same tool (ansible-playbook, proof26).
+        || base
+            .split_once('-')
+            .is_some_and(|(head, _)| head.len() >= 3 && REFUSED_PROGRAMS.contains(&head))
         || ["-gcc", "-g++", "-cc", "-clang", "-clang++"]
             .iter()
             .any(|suffix| base.ends_with(suffix) || stem.ends_with(suffix))

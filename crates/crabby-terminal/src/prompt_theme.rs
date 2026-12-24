@@ -1299,8 +1299,18 @@ pub fn encode_ps1(ansi: &str) -> String {
                 }
                 match end {
                     Some(end) => {
+                        // Only SGR and OSC 8 hyperlinks ride a
+                        // prompt: OSC 52/title/mode sequences
+                        // are active on display, not styling
+                        // (proof26).
                         let seq: String = chars[i..end].iter().collect();
-                        if out.len() + seq.len() + 4 <= MAX_OUTPUT_BYTES {
+                        let keep = (seq.starts_with("\x1b[")
+                            && seq.ends_with('m')
+                            && seq[2..seq.len() - 1]
+                                .chars()
+                                .all(|c| c.is_ascii_digit() || matches!(c, ';' | ':')))
+                            || seq.starts_with("\x1b]8;");
+                        if keep && out.len() + seq.len() + 4 <= MAX_OUTPUT_BYTES {
                             out.push_str("\\[");
                             out.push_str(&seq);
                             out.push_str("\\]");

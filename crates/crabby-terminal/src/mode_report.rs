@@ -175,9 +175,13 @@ pub const REGISTRY: &[ModeInfo] = &[
     dec(1002, "mouse reporting (button-event)", false, Mutable),
     dec(1003, "mouse reporting (any-event)", false, Mutable),
     dec(1004, "focus reporting", false, Mutable),
-    dec(1005, "UTF-8 mouse encoding", false, PermanentlyReset),
+    // Mutable: InputModes implements 1005/1015 encoding
+    // and tracks 1007; PermanentlyReset/unregistered was a
+    // false DECRPM answer (proof26, as DEC 69 in proof25).
+    dec(1005, "UTF-8 mouse encoding", false, Mutable),
     dec(1006, "SGR mouse encoding", false, Mutable),
-    dec(1015, "URXVT mouse encoding", false, PermanentlyReset),
+    dec(1007, "alternate scroll", false, Mutable),
+    dec(1015, "URXVT mouse encoding", false, Mutable),
     dec(1016, "SGR-pixel mouse encoding", false, Mutable),
     dec(
         1046,

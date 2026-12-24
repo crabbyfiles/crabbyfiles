@@ -220,13 +220,13 @@ impl Announcer {
                     self.queue.remove(idx);
                     self.dropped += 1;
                 }
-                None if politeness == Politeness::Polite => {
+                None => {
+                    // Assertive items are kept: an incoming
+                    // item of either politeness is dropped
+                    // rather than evicting a queued assertive
+                    // (proof26).
                     self.dropped += 1;
                     return false;
-                }
-                None => {
-                    self.queue.pop_front();
-                    self.dropped += 1;
                 }
             }
         }
