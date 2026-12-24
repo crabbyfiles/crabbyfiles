@@ -498,6 +498,46 @@ mod tests {
     }
 
     #[test]
+    fn refused_handout_record_on_padded_deck_leaves_book_unchanged() {
+        let mut book = HandoutsBook::demo();
+        book.deck = " Q1 Review ".into();
+        let before = book.clone();
+        assert!(book.apply_record("Appendix|30").is_err());
+        assert_eq!(book, before, "refused record must not stick");
+    }
+    #[test]
+    fn refused_handout_record_on_bad_per_page_leaves_book_unchanged() {
+        let mut book = HandoutsBook::demo();
+        book.per_page = 5;
+        let before = book.clone();
+        assert!(book.apply_record("Appendix|30").is_err());
+        assert_eq!(book, before, "refused record must not stick");
+    }
+    #[test]
+    fn refused_handout_record_on_excess_notes_lines_leaves_book_unchanged() {
+        let mut book = HandoutsBook::demo();
+        book.notes_lines = MAX_NOTES_LINES + 1;
+        let before = book.clone();
+        assert!(book.apply_record("Appendix|30").is_err());
+        assert_eq!(book, before, "refused record must not stick");
+    }
+    #[test]
+    fn refused_handout_record_on_secret_header_leaves_book_unchanged() {
+        let mut book = HandoutsBook::demo();
+        book.header = "password=x".into();
+        let before = book.clone();
+        assert!(book.apply_record("Appendix|30").is_err());
+        assert_eq!(book, before, "refused record must not stick");
+    }
+    #[test]
+    fn refused_handout_record_on_invalid_existing_slide_leaves_book_unchanged() {
+        let mut book = HandoutsBook::demo();
+        book.slides[0].title = " Welcome ".into();
+        let before = book.clone();
+        assert!(book.apply_record("Appendix|30").is_err());
+        assert_eq!(book, before, "refused record must not stick");
+    }
+    #[test]
     fn encode_decode_corrupt_and_persistence_0600() {
         let book = HandoutsBook::demo();
         assert_eq!(HandoutsBook::decode(&book.encode()).unwrap(), book);
