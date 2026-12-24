@@ -2303,4 +2303,57 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn host_ending_in_number_must_be_ipv4() {
+        // WHATWG ends-in-a-number: a host whose last label
+        // is a number (decimal, or a 0x hex form) is parsed
+        // as IPv4 or the URL fails -- it is never a domain
+        // with a numeric TLD. urlpattern's canonicalize_host
+        // already refuses these; parse_absolute must not
+        // mint an origin a WHATWG consumer rejects (or a
+        // resolver reinterprets as an address).
+        for bad in [
+            "https://example.123/a",
+            "https://example.123./a",
+            "https://example.1.2/a",
+            "https://example.0x7f/a",
+            "https://example.0X7F/a",
+            "https://example.0x/a",
+            "https://example.08/a",
+            "http://foo.999/",
+            "file://example.123/share",
+            // Percent/ideographic spellings decode first,
+            // so they cannot smuggle a numeric TLD past.
+            "https://example%2e123/a",
+            "https://example\u{3002}123/a",
+        ] {
+            assert!(parse_absolute(bad).is_none(), "{bad}");
+        }
+        assert!(matches!(
+            parse_address("https://example.123/a", SearchEngine::DuckDuckGo),
+            Address::Invalid { .. }
+        ));
+        // Empty hex digits are the IPv4 number 0 (WHATWG
+        // IPv4 number parser; urlpattern's parse_ipv4 does
+        // the same), so these canonicalize, not refuse.
+        assert_eq!(parse_absolute("http://0x/").unwrap().host, "0.0.0.0");
+        assert!(parse_absolute("http://0x/").unwrap().is_local());
+        assert_eq!(parse_absolute("http://127.0x/").unwrap().host, "127.0.0.0");
+        // Positive controls: a numeric label that is not
+        // last, or a last label that is not a number, is
+        // still an ordinary domain; real IPv4/atons forms
+        // still canonicalize.
+        for (raw, host) in [
+            ("https://123.example.com/a", "123.example.com"),
+            ("https://example.1a/a", "example.1a"),
+            ("https://example.0x1g/a", "example.0x1g"),
+            ("https://0xzz/a", "0xzz"),
+            ("http://127.1/a", "127.0.0.1"),
+            ("http://0x7f000001/a", "127.0.0.1"),
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, host, "{raw}");
+        }
+    }
 }
