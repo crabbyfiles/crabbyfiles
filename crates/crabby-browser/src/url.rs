@@ -2148,4 +2148,111 @@ mod tests {
             assert!(parse_absolute(bad).is_none(), "{bad}");
         }
     }
+
+    #[test]
+    fn file_scheme_forms_canonicalize_to_empty_host() {
+        // WHATWG file state machine (the gap left by the
+        // special-authority slash work): `file:` has no
+        // required `//`. A single slash, no slash, and a
+        // bare relative segment are all the same local path
+        // as the `file:///` spelling, so host/origin
+        // consumers must not miss the file a WHATWG parser
+        // sees -- or see a different one.
+        let canonical = parse_absolute("file:///tmp/page.html").unwrap();
+        for raw in [
+            "file:/tmp/page.html",
+            "file:tmp/page.html",
+            "file:./tmp/page.html",
+            "file:../tmp/page.html",
+            "file:\\tmp\\page.html",
+            "FILE:/tmp/page.html",
+        ] {
+            assert_eq!(
+                parse_absolute(raw).unwrap_or_else(|| panic!("{raw}")),
+                canonical,
+                "{raw}"
+            );
+        }
+        assert_eq!(canonical.host, "");
+        assert_eq!(canonical.display(), "file:///tmp/page.html");
+        // Empty file URL is the root path, query/fragment kept.
+        assert_eq!(parse_absolute("file:").unwrap().display(), "file:///");
+        assert_eq!(
+            parse_absolute("file:?q=1#frag").unwrap().display(),
+            "file:///?q=1#frag"
+        );
+        // A localhost file host is the empty host (every
+        // spelling of it), never a distinct origin; other
+        // hosts, including subdomains of localhost, stay.
+        for raw in [
+            "file://localhost/tmp/page.html",
+            "file://LOCALHOST/tmp/page.html",
+            "file://%6cocalhost/tmp/page.html",
+            "file://localhost\u{3002}/tmp/page.html",
+        ] {
+            assert_eq!(
+                parse_absolute(raw).unwrap_or_else(|| panic!("{raw}")),
+                canonical,
+                "{raw}"
+            );
+        }
+        let remote = parse_absolute("file://sub.localhost/share").unwrap();
+        assert_eq!(remote.host, "sub.localhost");
+        assert_eq!(
+            parse_absolute("file://127.1/share").unwrap().host,
+            "127.0.0.1"
+        );
+        // Bracketed IPv6 file hosts parse and canonicalize
+        // like any other scheme's; a port or userinfo in a
+        // file authority is refused, never dropped.
+        let v6 = parse_absolute("file://[0:0:0:0:0:ffff:7f00:0001]/share").unwrap();
+        assert_eq!(v6.host, "::ffff:127.0.0.1");
+        assert_eq!(v6.display(), "file://[::ffff:127.0.0.1]/share");
+        assert!(v6.is_local());
+        // Windows drive letters: `|` is the legacy spelling
+        // of the drive colon in every position.
+        let drive = parse_absolute("file:///C:/Users/page.html").unwrap();
+        for raw in [
+            "file:C:/Users/page.html",
+            "file:/C:/Users/page.html",
+            "file:C|/Users/page.html",
+            "file:/C|/Users/page.html",
+            "file:///C|/Users/page.html",
+            "file://C|/Users/page.html",
+            "file://C:/Users/page.html",
+        ] {
+            assert_eq!(
+                parse_absolute(raw).unwrap_or_else(|| panic!("{raw}")),
+                drive,
+                "{raw}"
+            );
+        }
+        assert_eq!(drive.host, "");
+        assert_eq!(drive.path, "/C:/Users/page.html");
+        // Refused, not reinterpreted: file ports/userinfo,
+        // a percent-encoded drive letter, and a non-letter
+        // drive authority.
+        for bad in [
+            "file://host:123/x",
+            "file://localhost:123/x",
+            "file://user@host/x",
+            "file://[::1]:123/x",
+            "file://%43:/x",
+            "file://1:/x",
+        ] {
+            assert!(parse_absolute(bad).is_none(), "{bad}");
+        }
+        // Address-bar policy unchanged (same split as the
+        // special-scheme slash work): typed `file:` forms
+        // without `://` stay invalid in the omnibox.
+        for typed in ["file:", "file:/tmp/page.html", "file:tmp/page.html"] {
+            assert!(
+                matches!(
+                    parse_address(typed, SearchEngine::DuckDuckGo),
+                    Address::Invalid { .. }
+                ),
+                "{typed}"
+            );
+        }
+    }
 }
