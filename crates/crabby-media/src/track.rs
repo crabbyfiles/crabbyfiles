@@ -39702,4 +39702,218 @@ mod proof223b_tests {
             "PNG eXIf ReferenceBlackWhite depth cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof293_heif_icc_v2_element_types() {
+        // The header version states the specification
+        // the elements are written in: the
+        // multiLocalizedUnicode (mluc), lutAtoB/lutBToA
+        // (mAB/mBA), and parametricCurve (para) element
+        // types were introduced in ICC version 4, so a
+        // version 2 profile states its descriptions in
+        // the desc form, its transforms in lut8/lut16,
+        // and its tone curves in curv. A v2 header over
+        // a v4 element states a profile no v2 reader
+        // can read as stated, whichever tag carries the
+        // element. Version 4 states either form (the
+        // desc/curv forms remain defined there).
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let desc = |text: &[u8]| {
+            let mut e = b"desc".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&((text.len() + 1) as u32).to_be_bytes());
+            e.extend_from_slice(text);
+            e.push(0);
+            e
+        };
+        let para = {
+            let mut e = b"para".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&0u16.to_be_bytes());
+            e.extend_from_slice(&0u16.to_be_bytes());
+            e.extend_from_slice(&0x0002_0000u32.to_be_bytes());
+            e
+        };
+        // The v2-stated base: desc-form descriptions
+        // beside the matrix model.
+        let v2_base: Vec<(&[u8; 4], Vec<u8>)> = vec![
+            (b"desc", desc(b"test")),
+            (b"cprt", desc(b"test")),
+            (b"wtpt", p234_d50()),
+        ];
+        let with =
+            |base: &[(&'static [u8; 4], Vec<u8>)], sig: &'static [u8; 4], element: Vec<u8>| {
+                let mut tags = p236_joined(&[base.to_vec(), p236_matrix()]);
+                tags.retain(|(s, _)| *s != sig);
+                tags.push((sig, element));
+                p234_icc(&tags)
+            };
+        let v2 = |profile: &[u8]| {
+            let mut p = profile.to_vec();
+            p[8] = 2;
+            p[9] = 0x10;
+            p
+        };
+        let v4_mluc = with(&p236_base(), b"desc", p234_mluc());
+        add(&v4_mluc, true, "pin: v4 mluc desc");
+        add(&v2(&v4_mluc), false, "v2 mluc desc");
+        let v2_desc = with(&v2_base, b"desc", desc(b"test"));
+        add(&v2(&v2_desc), true, "pin: v2 desc desc");
+        add(&v2_desc, true, "pin: v4 desc desc");
+        add(
+            &v2(&with(&v2_base, b"cprt", p234_mluc())),
+            false,
+            "v2 mluc cprt",
+        );
+        add(
+            &v2(&with(&v2_base, b"priv", p234_mluc())),
+            false,
+            "v2 private mluc element",
+        );
+        add(
+            &with(&v2_base, b"rTRC", para.clone()),
+            true,
+            "pin: v4 para rTRC",
+        );
+        add(&v2(&with(&v2_base, b"rTRC", para)), false, "v2 para rTRC");
+        let mab = p235_lut(b"mAB ", 3, 3, &[(0, p235_curves(3))]);
+        add(
+            &with(&v2_base, b"A2B0", mab.clone()),
+            true,
+            "pin: v4 mAB A2B0",
+        );
+        add(&v2(&with(&v2_base, b"A2B0", mab)), false, "v2 mAB A2B0");
+        let mba = p235_lut(b"mBA ", 3, 3, &[(0, p235_curves(3))]);
+        add(
+            &with(&v2_base, b"B2A0", mba.clone()),
+            true,
+            "pin: v4 mBA B2A0",
+        );
+        add(&v2(&with(&v2_base, b"B2A0", mba)), false, "v2 mBA B2A0");
+        add(
+            &v2(&with(&v2_base, b"A2B0", p236_mft2(3, 3))),
+            true,
+            "pin: v2 mft2 A2B0",
+        );
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "HEIF ICC v2 element type cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof293_png_exif_components_configuration() {
+        // ComponentsConfiguration states the meaning
+        // of each component in order: 0 does not exist,
+        // 1/2/3 are Y/Cb/Cr, and 4/5/6 are R/G/B, the
+        // defaults stating 1 2 3 0 or 4 5 6 0. The
+        // components are one colour model's sequence
+        // (other sequences of it are the tag's stated
+        // purpose), so YCbCr and RGB meanings do not
+        // mix in one configuration, and a component
+        // that does not exist ends the sequence: no
+        // stated component follows a zero, and the
+        // first component exists.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        // The Exif IFD pointer IFD0 ends at 26.
+        let case = |value: [u8; 4]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&ifd(&[entry(0x8769, 4, 1, 26u32.to_le_bytes())], 0));
+            d.extend_from_slice(&ifd(&[entry(0x9101, 7, 4, value)], 0));
+            rgb(d)
+        };
+        for (value, label) in [
+            ([1, 2, 3, 0], "pin: ComponentsConfiguration Y Cb Cr"),
+            ([4, 5, 6, 0], "pin: ComponentsConfiguration R G B"),
+            ([1, 0, 0, 0], "pin: ComponentsConfiguration Y only"),
+            (
+                [3, 2, 1, 0],
+                "pin: ComponentsConfiguration Cr Cb Y sequence",
+            ),
+            ([6, 5, 4, 0], "pin: ComponentsConfiguration B G R sequence"),
+        ] {
+            add(&case(value), true, label);
+        }
+        for (value, label) in [
+            ([1, 4, 0, 0], "ComponentsConfiguration Y and R"),
+            ([4, 2, 0, 0], "ComponentsConfiguration R and Cb"),
+            ([1, 2, 3, 4], "ComponentsConfiguration Y Cb Cr R"),
+            ([4, 5, 6, 1], "ComponentsConfiguration R G B Y"),
+            ([0, 0, 0, 0], "ComponentsConfiguration no component"),
+            ([0, 1, 2, 3], "ComponentsConfiguration first absent"),
+            ([4, 5, 0, 6], "ComponentsConfiguration gap before B"),
+            ([1, 0, 3, 0], "ComponentsConfiguration gap before Cr"),
+        ] {
+            add(&case(value), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf ComponentsConfiguration cases wrong: {bad:?}"
+        );
+    }
 }
