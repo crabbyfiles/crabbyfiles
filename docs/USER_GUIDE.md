@@ -7,12 +7,10 @@ engine, with audited pure-Rust cryptography — no C, no frameworks.
 On Linux it needs libX11, a running X11 session (or XWayland), and a
 system font (DejaVu/Noto).
 
-> Status: pre-release 0.2.0 in development; latest published
-> release is 0.1.3. Builds are unsigned. The Linux build is the
-> reference; Windows runs on real hardware (views, preview, menus,
-> GPU compositing verified; large-profile indexer RAM retest
-> pending) and macOS runs in CI (real-Mac checks pending). See
-> `docs/ARCHITECTURE.md` for an honest status table.
+> Status: unsigned pre-release 0.2.0 is available for Windows x64 and
+> Linux x86_64, plus an unsigned macOS beta for Apple Silicon and Intel.
+> See [Install](#install) for direct downloads and
+> [Architecture](ARCHITECTURE.md) for platform verification status.
 
 ## Getting around
 
@@ -84,6 +82,13 @@ system font (DejaVu/Noto).
 - **Rename** — F2 for one file; **Batch Rename** (right-click) for patterns
   like `{name}`, `{n:04}`, `{date}` with a live preview.
 - **Delete** — Del sends to the Trash/Recycle Bin, never straight to gone.
+  On Linux each file goes to its own volume's trash (the home
+  trash for files on the home volume, the volume's
+  `.Trash-<uid>` on other volumes), the same place GNOME/KDE
+  would put it, so it shows in the Trash browser and in other
+  file managers. Cleanup and duplicate-cleanup deletions route
+  the same way. Setting `CRABBY_TRASH_DIR` pins deletes to one
+  flat folder instead.
 - **Trash browser** — command palette → *Open Trash* lists what
   is in the Trash (original location, deletion date, size),
   newest first. Enter/R restores (beside the occupant when the
@@ -104,7 +109,12 @@ system font (DejaVu/Noto).
   to browse it as a virtual folder: folders show aggregated sizes,
   Enter/double-click opens a folder or extracts a file to temp and
   opens it (nested archives open in place), Backspace goes up, Esc
-  closes, F5 re-reads the archive. Right-click inside for *Extract
+  closes, F5 re-reads the archive. Ctrl+F searches the whole
+  archive by name/path (space-separated terms must all match;
+  results show full in-archive paths, Enter lands on the first
+  result, Esc returns to the folder you were in). Right-click
+  inside for *Search in Archive*, *Go to Containing Folder*,
+  *Extract
   Selected Here* (Ctrl+E), *Extract Selected to \<name\>/*, and
   *Extract All* variants (Ctrl+Shift+E). In a normal folder,
   right-click an archive for *Open Archive*, *Extract Here*, and
@@ -239,6 +249,9 @@ system font (DejaVu/Noto).
   extras (mirror)*, review the plan counts, then *Execute sync*.
   Deletes are permanent (not Trash) and need a second confirm click;
   both-ways conflicts are listed and skipped, never auto-resolved.
+  Names that are not valid UTF-8 (legacy-encoded volumes) are compared
+  and synced byte-exactly; they display percent-escaped (for example
+  `bad-%FF.txt`) so distinct byte names never merge.
 - **Auto-organize** — right-click a folder → *Auto-Organize Folder…*:
   toggle rule presets (Images → `Pictures/{year}`, Documents, Audio,
   Video, Archives, Installers, Code, Screenshots, old files, or
@@ -297,8 +310,9 @@ noted.
 | Alt+letter | Access keys focus controls (see `docs/ACCESSIBILITY.md`) |
 
 Contextual shortcuts: while browsing inside an archive,
-Ctrl+E extracts the selection, Ctrl+Shift+E extracts everything,
-and Esc closes the archive. While connected to a network share,
+Ctrl+F searches the whole archive, Ctrl+E extracts the
+selection, Ctrl+Shift+E extracts everything, Esc leaves
+search results first and otherwise closes the archive. While connected to a network share,
 Esc disconnects. In Quick Look, ←/→/↑/↓ move between items and
 Space/Enter/Esc close it.
 
@@ -405,37 +419,38 @@ folder beside the executable instead — handy for a USB stick.
 
 ## Install
 
-Downloads are published on
-[GitHub Releases](https://github.com/crabbyfiles/crabbyfiles/releases).
-The planned v0.2.0 assets (not yet published; latest published
-release is 0.1.3) are architecture-specific:
-`crabbyfiles-0.2.0-windows-x64.zip` (Windows x64),
-`crabbyfiles-linux-x86_64.zip` (Linux x86_64),
-`crabbyfiles-macos-arm64.zip` (macOS arm64 / Apple Silicon only),
-`crabbyfiles-0.2.0-setup.exe` (Windows x64 installer, only if the
-full-installer run succeeds), plus `SHA256SUMS.txt`. Verify the
-download before running it: its SHA-256 must match its line in
-`SHA256SUMS.txt` on the same release (`sha256sum <asset>` on Linux,
-`shasum -a 256 <asset>` on macOS,
-`Get-FileHash .\<asset> -Algorithm SHA256` in PowerShell). Builds
-are unsigned, so SmartScreen/Gatekeeper will warn; checksums prove
-the file is the one published, they are not code signing. A
-mismatch means re-download from the releases page, never run it.
-Or build/install from a checkout:
+Choose the standalone file manager or the full suite for your platform:
 
-- **Linux (x86_64 release zip; building needs a stable Rust
-  toolchain plus the libX11 development files, and running needs an
-  X11/XWayland session and a system font):**
-  `cargo build --release && packaging/linux/install.sh`
-  (installs to `~/.local`; `--uninstall` removes it;
-  `--context-menus` also adds Nautilus/Dolphin/Nemo entries).
-- **Windows (x64):** Inno Setup installer
-  (`packaging/windows/crabbyfiles.iss`; the v0.2.0 release asset
-  `crabbyfiles-0.2.0-setup.exe` ships only if the full-installer run
-  succeeds), per-user and unsigned (SmartScreen will warn); silent
-  install:
-  `crabbyfiles-0.2.0-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`.
-  Details: `packaging/windows/installer-notes.md`.
-- **macOS (arm64):** unsigned `.app` via `packaging/macos/make-app.sh`
-  (Gatekeeper will warn; real-Mac verification pending) — see
-  `packaging/macos/INSTALL-MACOS.md`.
+| Platform | Crabby Files | Full suite |
+|---|---|---|
+| Windows x64 | [`crabby-files-0.2.0-windows-x64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-files-0.2.0-windows-x64.zip) | [`crabby-suite-0.2.0-windows-x64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-0.2.0-windows-x64.zip) |
+| Linux x86_64 | [`crabby-files-0.2.0-linux-x86_64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-files-0.2.0-linux-x86_64.zip) | [`crabby-suite-0.2.0-linux-x86_64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-0.2.0-linux-x86_64.zip) |
+| macOS Apple Silicon | [`crabbyfiles-macos-arm64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabbyfiles-macos-arm64.zip) | [`crabby-suite-macos-arm64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-macos-arm64.zip) |
+| macOS Intel | [`crabbyfiles-macos-x86_64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabbyfiles-macos-x86_64.zip) | [`crabby-suite-macos-x86_64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-macos-x86_64.zip) |
+
+For other standalone apps, see the [README download table](../README.md#download).
+There is no published Windows installer for this version. Verify the
+zip before extracting and running it against [`SHA256SUMS.txt`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/SHA256SUMS.txt)
+(Windows/Linux), [`SHA256SUMS-macos-arm64.txt`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/SHA256SUMS-macos-arm64.txt) (macOS Apple Silicon), or
+[`SHA256SUMS-macos-x86_64.txt`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/SHA256SUMS-macos-x86_64.txt) (macOS Intel). Use
+`sha256sum <asset>` on Linux, `Get-FileHash .\<asset> -Algorithm SHA256`
+in PowerShell, or `shasum -a 256 <asset>` on macOS. If the hash does not
+match, download the same asset again instead of running it. A matching
+checksum does not replace code signing.
+
+On macOS, the beta is unsigned, not notarized, and not verified on a
+real Mac. Move the app to Applications and right-click → Open on first
+launch. See the [macOS install guide](../packaging/macos/INSTALL-MACOS.md).
+
+To build and install from a checkout instead:
+
+- **Linux:** Build with stable Rust and the libX11 development files.
+  Run `cargo build --release && packaging/linux/install.sh` to install
+  to `~/.local`. X11/XWayland and a system font are required at runtime.
+  Use `--uninstall` to remove it or `--context-menus` to add
+  Nautilus/Dolphin/Nemo entries.
+- **Windows:** Build the unsigned Inno Setup installer locally using
+  [the Windows installer notes](../packaging/windows/installer-notes.md).
+- **macOS:** Build the unsigned `.app` with
+  `packaging/macos/make-app.sh`. Gatekeeper may warn; real-Mac
+  verification is pending. See the [macOS build and install guide](../packaging/macos/INSTALL-MACOS.md).
