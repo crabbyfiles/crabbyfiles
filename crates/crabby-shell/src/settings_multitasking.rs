@@ -40,15 +40,20 @@ impl Rect {
         }
     }
     pub fn right(self) -> i32 {
-        self.x + self.w
+        self.x.saturating_add(self.w)
     }
     pub fn bottom(self) -> i32 {
-        self.y + self.h
+        self.y.saturating_add(self.h)
     }
     /// Shrink by `px` on every side (never below zero size).
     pub fn inset(self, px: i32) -> Rect {
         let px = px.max(0);
-        Rect::new(self.x + px, self.y + px, self.w - 2 * px, self.h - 2 * px)
+        Rect::new(
+            self.x.saturating_add(px),
+            self.y.saturating_add(px),
+            self.w.saturating_sub(px.saturating_mul(2)),
+            self.h.saturating_sub(px.saturating_mul(2)),
+        )
     }
     pub fn overlaps(self, other: Rect) -> bool {
         self.x < other.right()
@@ -158,13 +163,24 @@ pub fn layout_is_valid(layout: &SnapLayout) -> bool {
             return false;
         }
         for o in &layout.zones[i + 1..] {
-            let overlap = z.x < o.x + o.w && o.x < z.x + z.w && z.y < o.y + o.h && o.y < z.y + z.h;
+            let overlap = u32::from(z.x) < u32::from(o.x) + u32::from(o.w)
+                && u32::from(o.x) < u32::from(z.x) + u32::from(z.w)
+                && u32::from(z.y) < u32::from(o.y) + u32::from(o.h)
+                && u32::from(o.y) < u32::from(z.y) + u32::from(z.h);
             if overlap {
                 return false;
             }
         }
     }
     true
+}
+
+/// `origin + size * num / den` in i64, clamped to i32: a forged
+/// work area (x near i32::MAX, w = i32::MAX) must saturate, never
+/// panic on multiply/add overflow.
+fn scaled_edge(origin: i32, size: i32, num: i64, den: i64) -> i32 {
+    let v = i64::from(origin) + i64::from(size.max(0)) * num / den;
+    v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
 /// Pixel rects for a layout inside `work_area`, with `gap_px` between
@@ -178,11 +194,21 @@ pub fn snap_rects(layout_id: &str, work_area: Rect, gap_px: i32) -> Vec<Rect> {
         .zones
         .iter()
         .map(|z| {
-            let x = work_area.x + work_area.w * z.x as i32 / 1000;
-            let y = work_area.y + work_area.h * z.y as i32 / 1000;
-            let r = work_area.x + work_area.w * (z.x + z.w) as i32 / 1000;
-            let b = work_area.y + work_area.h * (z.y + z.h) as i32 / 1000;
-            Rect::new(x, y, r - x, b - y).inset(half)
+            let x = scaled_edge(work_area.x, work_area.w, i64::from(z.x), 1000);
+            let y = scaled_edge(work_area.y, work_area.h, i64::from(z.y), 1000);
+            let r = scaled_edge(
+                work_area.x,
+                work_area.w,
+                i64::from(z.x) + i64::from(z.w),
+                1000,
+            );
+            let b = scaled_edge(
+                work_area.y,
+                work_area.h,
+                i64::from(z.y) + i64::from(z.h),
+                1000,
+            );
+            Rect::new(x, y, r.saturating_sub(x), b.saturating_sub(y)).inset(half)
         })
         .collect()
 }
@@ -658,9 +684,9 @@ impl Default for TilingSettings {
 fn split_columns(area: Rect, n: usize) -> Vec<Rect> {
     (0..n)
         .map(|i| {
-            let x = area.x + area.w * i as i32 / n as i32;
-            let r = area.x + area.w * (i + 1) as i32 / n as i32;
-            Rect::new(x, area.y, r - x, area.h)
+            let x = scaled_edge(area.x, area.w, i as i64, n as i64);
+            let r = scaled_edge(area.x, area.w, (i + 1) as i64, n as i64);
+            Rect::new(x, area.y, r.saturating_sub(x), area.h)
         })
         .collect()
 }
@@ -668,9 +694,9 @@ fn split_columns(area: Rect, n: usize) -> Vec<Rect> {
 fn split_rows(area: Rect, n: usize) -> Vec<Rect> {
     (0..n)
         .map(|i| {
-            let y = area.y + area.h * i as i32 / n as i32;
-            let b = area.y + area.h * (i + 1) as i32 / n as i32;
-            Rect::new(area.x, y, area.w, b - y)
+            let y = scaled_edge(area.y, area.h, i as i64, n as i64);
+            let b = scaled_edge(area.y, area.h, (i + 1) as i64, n as i64);
+            Rect::new(area.x, y, area.w, b.saturating_sub(y))
         })
         .collect()
 }
@@ -691,7 +717,7 @@ fn bsp(area: Rect, n: usize, depth: usize, out: &mut Vec<Rect>) {
         let w = area.w / 2;
         bsp(Rect::new(area.x, area.y, w, area.h), first, depth + 1, out);
         bsp(
-            Rect::new(area.x + w, area.y, area.w - w, area.h),
+            Rect::new(area.x.saturating_add(w), area.y, area.w - w, area.h),
             n - first,
             depth + 1,
             out,
@@ -700,7 +726,7 @@ fn bsp(area: Rect, n: usize, depth: usize, out: &mut Vec<Rect>) {
         let h = area.h / 2;
         bsp(Rect::new(area.x, area.y, area.w, h), first, depth + 1, out);
         bsp(
-            Rect::new(area.x, area.y + h, area.w, area.h - h),
+            Rect::new(area.x, area.y.saturating_add(h), area.w, area.h - h),
             n - first,
             depth + 1,
             out,
@@ -744,10 +770,11 @@ pub fn tiling_rects(s: &TilingSettings, work_area: Rect, n: usize) -> Vec<Rect> 
             if masters == n {
                 split_columns(area, n)
             } else {
-                let mw = area.w * s.master_ratio_pct.clamp(20, 80) as i32 / 100;
+                let mw = (i64::from(area.w.max(0)) * i64::from(s.master_ratio_pct.clamp(20, 80))
+                    / 100) as i32;
                 let mut v = split_rows(Rect::new(area.x, area.y, mw, area.h), masters);
                 v.extend(split_rows(
-                    Rect::new(area.x + mw, area.y, area.w - mw, area.h),
+                    Rect::new(area.x.saturating_add(mw), area.y, area.w - mw, area.h),
                     n - masters,
                 ));
                 v
@@ -1234,17 +1261,20 @@ impl Default for AgentSettings {
 
 impl AgentSettings {
     pub fn permission_for(&self, action: AgentAction) -> Permission {
+        // Forged duplicate entries resolve most-restrictive
+        // (proof26): a later twin must never upgrade a Deny.
         self.per_action
             .iter()
-            .find(|(a, _)| *a == action)
+            .filter(|(a, _)| *a == action)
             .map(|(_, p)| *p)
+            .min()
             .unwrap_or(self.default_permission)
     }
     pub fn set_permission(&mut self, action: AgentAction, permission: Permission) {
-        match self.per_action.iter_mut().find(|(a, _)| *a == action) {
-            Some(e) => e.1 = permission,
-            None => self.per_action.push((action, permission)),
-        }
+        // Replace every twin, not just the first, so sanitized()
+        // cannot resurrect a stale duplicate afterwards.
+        self.per_action.retain(|(a, _)| *a != action);
+        self.per_action.push((action, permission));
         self.per_action.sort_by_key(|(a, _)| *a);
     }
     pub fn any_allow(&self) -> bool {
@@ -1801,7 +1831,9 @@ impl MultitaskingSettings {
                 perm = perm.capped(Permission::Ask);
             }
             match per_action.iter_mut().find(|(a, _)| *a == action) {
-                Some(e) => e.1 = perm,
+                // Most-restrictive wins: sanitizing must never
+                // upgrade a duplicated Deny to Allow (proof26).
+                Some(e) => e.1 = e.1.min(perm),
                 None => per_action.push((action, perm)),
             }
         }
@@ -4269,5 +4301,49 @@ mod executor_tests {
 
         let out = apply_multitasking_with(&MockRunner::new(), OsKind::Other, &s);
         assert_eq!(out.status, HostStatus::Refused);
+    }
+}
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_snap_rects_forged_work_area_does_not_overflow() {
+        let rects = snap_rects("halves", Rect::new(i32::MAX - 10, 0, i32::MAX, 100), 0);
+        assert_eq!(rects.len(), 2);
+        assert!(rects.iter().all(|r| r.w >= 0 && r.h >= 0));
+    }
+}
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_duplicate_per_action_never_upgrades_deny() {
+        let s = MultitaskingSettings::parse(
+            "agent.enabled=true\nagent.per_action=launch-app:deny,launch-app:allow\n",
+        );
+        assert_eq!(
+            s.agent.permission_for(AgentAction::LaunchApp),
+            Permission::Deny,
+            "sanitized() upgraded a duplicated Deny to Allow"
+        );
+        assert_eq!(
+            s.agent
+                .decide(AgentAction::LaunchApp, AgentScope::OwnWindows),
+            Decision::Deny
+        );
+        // Forged in-memory twins resolve most-restrictive too.
+        let mut agent = AgentSettings::default();
+        agent.enabled = true;
+        agent.per_action = vec![
+            (AgentAction::LaunchApp, Permission::Allow),
+            (AgentAction::LaunchApp, Permission::Deny),
+        ];
+        assert_eq!(
+            agent.permission_for(AgentAction::LaunchApp),
+            Permission::Deny
+        );
     }
 }

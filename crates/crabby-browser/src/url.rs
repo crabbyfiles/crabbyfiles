@@ -1,14 +1,13 @@
 //! Address-bar parsing and URL normalization.
 //!
-//! Pure string logic (no network, no IDNA/punycode yet — non-ASCII
-//! hosts are kept as typed, lowercased; that is a labeled gap for
-//! the future engine). The rules mirror what people expect from a
-//! Windows-familiar browser address bar:
+//! Pure string logic. Unicode hostnames are lowercased and kept
+//! as Unicode, and existing ASCII A-labels are accepted as typed.
+//! IDNA conversion remains an engine gap. Address-bar rules:
 //!
 //! * `crabby://history` and friends are internal pages.
-//! * `example.com`, `sub.example.co.uk/path`, `localhost:8080`,
-//!   `127.0.0.1:3000` are URLs (https, except localhost/IPs: http).
-//! * Anything with spaces, or a single word, is a search.
+//! * Bare domains and non-loopback IPv4 default to HTTPS.
+//!   Loopback names and addresses, and bare IPv6 literals, default to HTTP.
+//! * Unqualified words and phrases without explicit address syntax are searches.
 //! * `javascript:` typed into the bar is refused, not run.
 //! * `data:text/html,...` / `data:text/plain,...` typed by the user
 //!   are allowed (the engine renders them); page links to `data:`
@@ -236,24 +235,103 @@ pub fn percent_encode(s: &str) -> String {
     out
 }
 
+/// Decode one host spelling the WHATWG way: percent-decode
+/// once (UTF-8), then apply the UTS46 compatibility maps
+/// domain-to-ASCII performs before IDNA/IP parsing:
+/// ideographic dots (U+3002, U+FF61; U+FF0E is covered by
+/// the fullwidth range) to `.` and fullwidth ASCII
+/// (U+FF01..=U+FF5E) to ASCII, so a fullwidth spelling is
+/// the same host as the plain form (fullwidth loopback
+/// included), never a distinct origin. `None` on a
+/// malformed escape, non-UTF-8, or a decoded/mapped
+/// character that would conjure authority structure (`/`,
+/// `@`, `:`, brackets, space, controls) -- decoding must
+/// never change which host the authority named. A second
+/// layer of encoding stays encoded and is refused later
+/// by `host_is_valid`. Bracketed IPv6 hosts never pass
+/// through here (a `%` there is a zone id).
+fn decode_host_spelling(host: &str) -> Option<String> {
+    let bytes = host.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = host.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    // Map first, then check: a fullwidth slash/@/colon
+    // becomes the forbidden ASCII form and is refused,
+    // exactly like its percent-encoded spelling.
+    let mapped: String = decoded
+        .chars()
+        .map(|c| match c {
+            '\u{3002}' | '\u{ff61}' => '.',
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xff01 + 0x21).unwrap_or(c),
+            c => c,
+        })
+        .collect();
+    if mapped.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                ' ' | '#' | '/' | ':' | '<' | '>' | '?' | '@' | '[' | '\\' | ']' | '^' | '|'
+            )
+    }) {
+        return None;
+    }
+    Some(mapped)
+}
+
 /// Loopback in every spelling a user can type: `localhost`
-/// and subdomains, the whole 127.0.0.0/8 block, `0.0.0.0`, and
-/// IPv6 `::1` expanded or compressed. Used for the http (not
+/// and subdomains, the whole 127.0.0.0/8 block, `0.0.0.0`,
+/// IPv6 `::1` expanded or compressed, and the IPv4-mapped
+/// forms (`::ffff:127.0.0.1`, `::ffff:7f00:1`). Used for the http (not
 /// https) bare-host default and the HTTPS-only exemption, so
 /// it must not miss a loopback spelling (that would upgrade a
 /// local dev server to https and break it) nor claim a public
 /// host is local (that would exempt it from HTTPS-only).
 pub fn is_local_host(host: &str) -> bool {
-    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let host = host.trim();
+    // IPv6 literals (bracketed or bare) keep their colons;
+    // every other spelling is percent/ideographic-decoded
+    // first so `%6cocalhost` and `127%2e0.0.1` classify the
+    // same as the host they name.
+    let decoded;
+    let host = if host.contains(':') {
+        host.trim_end_matches('.')
+    } else {
+        decoded = match decode_host_spelling(host) {
+            Some(d) => d.to_ascii_lowercase(),
+            None => return false,
+        };
+        decoded.trim_end_matches('.')
+    };
     let host = host
         .strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(&host);
+        .unwrap_or(host);
     if host == "localhost" || host.ends_with(".localhost") {
         return true;
     }
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        return ip.is_loopback() || ip.is_unspecified();
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
+            // std does not call ::ffff:127.0.0.1 loopback,
+            // but it connects to loopback all the same.
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6
+                        .to_ipv4_mapped()
+                        .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+            }
+        };
     }
     // inet_aton spellings (127.1, 2130706433, 0x7f000001) are
     // resolved by some resolvers; treat loopback forms as local.
@@ -280,7 +358,10 @@ pub(crate) fn parse_aton_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
                 (part, 10)
             };
         if digits.is_empty() {
-            return None;
+            // WHATWG IPv4 number parser: a bare `0x` is 0
+            // (urlpattern's parse_ipv4 does the same), so
+            // `0x` is 0.0.0.0 and `127.0x` is 127.0.0.0.
+            return if radix == 16 { Some(0) } else { None };
         }
         u32::from_str_radix(digits, radix).ok()
     };
@@ -341,6 +422,24 @@ fn host_is_valid(host: &str) -> bool {
     if host.parse::<std::net::Ipv4Addr>().is_ok() {
         return true;
     }
+    // WHATWG ends-in-a-number: a last label that is a
+    // number (all decimal digits, or a `0x` hex form --
+    // a bare `0x` is the number 0) makes the whole host
+    // an IPv4 candidate, so `example.123` and
+    // `example.0x7f` fail instead of storing as domains
+    // with a numeric TLD (urlpattern already refuses
+    // them). Hosts reaching here are decoded, lowercased
+    // and root-dot-trimmed, and real IPv4/atons forms
+    // were canonicalized to dotted decimal above.
+    let last = host.rsplit('.').next().unwrap_or(host);
+    let ends_in_number = (!last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()))
+        || last
+            .strip_prefix("0x")
+            .or_else(|| last.strip_prefix("0X"))
+            .is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    if ends_in_number && parse_aton_ipv4(host).is_none() {
+        return false;
+    }
     // Numeric-only hosts must be a real IPv4/atons form, never a
     // partial like 999.1.1.1 that some resolvers reinterpret.
     let numericish = host.split('.').all(|l| {
@@ -360,27 +459,60 @@ fn host_is_valid(host: &str) -> bool {
     })
 }
 
-fn is_ipv4(host: &str) -> bool {
+/// Canonical stored form of an IP-literal host, so every
+/// spelling of one address is one origin: inet_aton forms
+/// (`127.1`, `0x7f000001`, `0177.0.0.1`) become dotted
+/// decimal and IPv6 forms (`0:0:0:0:0:0:0:1`,
+/// `::ffff:7f00:1`) become the std compressed form
+/// (`::1`, `::ffff:127.0.0.1`). Non-IP hosts pass through
+/// unchanged; out-of-range numeric hosts also pass through
+/// so `host_is_valid` refuses them rather than wrapping.
+fn canonicalize_ip_host(host: &str) -> String {
+    if host.contains(':') {
+        if let Ok(v6) = host.parse::<std::net::Ipv6Addr>() {
+            return v6.to_string();
+        }
+        return host.to_string();
+    }
+    match parse_aton_ipv4(host) {
+        Some(v4) => v4.to_string(),
+        None => host.to_string(),
+    }
+}
+
+/// Recognize dotted decimal IPv4 intent before validating octet values.
+fn looks_like_ipv4(host: &str) -> bool {
     let parts: Vec<&str> = host.split('.').collect();
     parts.len() == 4
         && parts
             .iter()
-            .all(|p| !p.is_empty() && p.len() <= 3 && p.parse::<u8>().is_ok())
+            .all(|p| !p.is_empty() && p.len() <= 3 && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Does this bare token look like a host (optionally `host:port`,
 /// optionally followed by `/path`, `?query` or `#frag`)?
 fn looks_like_host(token: &str) -> bool {
     let authority = token.split(['/', '?', '#']).next().unwrap_or("");
-    let host = match authority.rsplit_once(':') {
-        Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => h,
-        _ => authority,
-    };
-    let host = host.trim_end_matches('.');
-    if is_local_host(host) || is_ipv4(host) {
+    // Userinfo requires an explicit URL. For a bare host, the parser
+    // decides whether a port suffix is empty, valid, or malformed.
+    if authority.contains('@') {
+        return false;
+    }
+    // A standalone IPv6 literal has already been handled. If the
+    // authority still contains a recognizable IPv6 host, it needs
+    // URL validation rather than falling through to search.
+    if authority.rsplit_once(':').is_some_and(|(host, _)| {
+        authority.parse::<std::net::Ipv6Addr>().is_ok()
+            || host.parse::<std::net::Ipv6Addr>().is_ok()
+    }) {
         return true;
     }
-    // domain.tld — labels of letters/digits/hyphens, alpha TLD >= 2.
+    let host = authority.split(':').next().unwrap_or("");
+    let host = host.trim_end_matches('.');
+    if is_local_host(host) || looks_like_ipv4(host) {
+        return true;
+    }
+    // A dotted name has an alphabetic suffix or an ASCII IDNA A-label.
     let mut labels = host.split('.');
     let Some(first) = labels.next() else {
         return false;
@@ -397,10 +529,59 @@ fn looks_like_host(token: &str) -> bool {
     };
     label_ok(first)
         && rest.iter().all(|l| label_ok(l))
-        && rest
-            .last()
-            .map(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_alphabetic()))
-            .unwrap_or(false)
+        && rest.last().is_some_and(|tld| {
+            (tld.len() >= 2 && tld.chars().all(|c| c.is_alphabetic()))
+                || (tld.is_ascii() && tld.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("xn--")))
+        })
+}
+
+/// Percent-encode bytes that must never survive verbatim in a
+/// stored/displayed URL component: C0 controls, space, DEL,
+/// bidi/format characters (address-bar spoofing) and the
+/// HTML-unsafe delimiters. Everything else (including existing
+/// percent-escapes and non-ASCII text) is kept as typed.
+fn encode_url_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if (c as u32) <= 0x20
+            || c == '\u{7f}'
+            || matches!(
+                c,
+                '"' | '<'
+                    | '>'
+                    | '`'
+                    | '\u{ad}'
+                    | '\u{61c}'
+                    | '\u{180e}'
+                    | '\u{200b}'
+                    | '\u{200e}'
+                    | '\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{feff}'
+            )
+        {
+            let mut buf = [0u8; 4];
+            for b in c.encode_utf8(&mut buf).bytes() {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// A canonical origin port: decimal digits only, no sign, no
+/// leading zeros (`0443`/`+443` are spellings other parsers
+/// disagree on, so they are refused rather than repaired).
+fn parse_port(s: &str) -> Option<u16> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse::<u16>().ok()
 }
 
 /// Resolve `.` / `..` segments and guarantee a leading `/`.
@@ -434,7 +615,7 @@ fn normalize_path(path: &str) -> String {
     {
         out.push('/');
     }
-    out.replace(' ', "%20")
+    encode_url_component(&out)
 }
 
 fn default_port(scheme: &str) -> Option<u16> {
@@ -446,27 +627,38 @@ fn default_port(scheme: &str) -> Option<u16> {
     }
 }
 
-/// Parse an absolute `scheme://authority/path?query#frag` URL.
-/// Returns None for anything malformed or with an empty host
-/// (except `file://`, whose host may be empty).
+/// Parse an absolute `scheme://authority/path?query#frag` URL
+/// (special schemes other than file also accept any number
+/// of authority slashes, including none; `file:` follows
+/// its own WHATWG state machine below). Returns None for
+/// anything malformed or with an empty host (except
+/// `file:`, whose host may be empty).
 pub fn parse_absolute(raw: &str) -> Option<ParsedUrl> {
     let cleaned = preprocess_url_input(raw);
     let raw = cleaned.as_str();
     // Special schemes treat backslash as slash (WHATWG): a
     // `https://example.com\@evil.example/` or
     // `https:\\evil.example` must not parse with a host that
-    // differs from what a server/resolver sees.
+    // differs from what a server/resolver sees. The special
+    // schemes are ftp/file/http/https/ws/wss; non-special
+    // schemes keep backslash as an ordinary character.
     let normalized;
     let raw = {
         let lower = raw.to_ascii_lowercase();
-        if lower.starts_with("http:") || lower.starts_with("https:") || lower.starts_with("file:") {
+        if lower.starts_with("http:")
+            || lower.starts_with("https:")
+            || lower.starts_with("file:")
+            || lower.starts_with("ws:")
+            || lower.starts_with("wss:")
+            || lower.starts_with("ftp:")
+        {
             normalized = raw.replace('\\', "/");
             &normalized
         } else {
             raw
         }
     };
-    let (scheme, rest) = raw.split_once("://")?;
+    let (scheme, rest) = raw.split_once(':')?;
     let scheme = scheme.to_ascii_lowercase();
     if scheme.is_empty()
         || !scheme
@@ -479,38 +671,103 @@ pub fn parse_absolute(raw: &str) -> Option<ParsedUrl> {
     {
         return None;
     }
+    // Special schemes other than file skip any number of
+    // slashes before the authority (WHATWG special
+    // authority ignore-slashes; backslashes already became
+    // slashes above), so `https:example.com`,
+    // `https:/example.com` and `https:///example.com` are
+    // the same URL as `https://example.com`, matching
+    // urlpattern. File keeps everything after the colon
+    // for its own state machine below, and non-special
+    // schemes still require `://`; an empty authority
+    // after the skipped slashes fails below.
+    let rest = if scheme == "file" {
+        rest
+    } else if matches!(scheme.as_str(), "http" | "https" | "ws" | "wss" | "ftp") {
+        rest.trim_start_matches('/')
+    } else {
+        rest.strip_prefix("//")?
+    };
     let (before_frag, fragment) = match rest.split_once('#') {
-        Some((a, f)) => (a, Some(f.to_string())),
+        Some((a, f)) => (a, Some(encode_url_component(f))),
         None => (rest, None),
     };
     let (before_query, query) = match before_frag.split_once('?') {
-        Some((a, q)) => (a, Some(q.replace(' ', "%20"))),
+        Some((a, q)) => (a, Some(encode_url_component(q))),
         None => (before_frag, None),
     };
-    // Windows file URLs: file://C:\path, file://C:/path and
-    // file:///C:/path all mean the local drive path. Normalize
-    // backslashes first so authority/path splitting works.
-    let file_rest;
-    let before_query = if scheme == "file" {
-        file_rest = before_query.replace('\\', "/");
-        &file_rest
-    } else {
-        before_query
-    };
-    let (authority, path) = match before_query.find('/') {
-        Some(i) => (&before_query[..i], &before_query[i..]),
-        None => (before_query, "/"),
-    };
     if scheme == "file" {
-        let drive = authority.len() == 2
-            && authority.as_bytes()[0].is_ascii_alphabetic()
-            && authority.as_bytes()[1] == b':';
-        let (host, path) = if drive {
-            (String::new(), format!("/{authority}{path}"))
-        } else {
-            (authority.to_ascii_lowercase(), path.to_string())
+        // WHATWG file state machine (backslashes already
+        // became slashes above): only `//` introduces an
+        // authority. One slash, no slash, or a bare
+        // relative segment is a local path with an empty
+        // host, so `file:/tmp/x`, `file:tmp/x` and
+        // `file:///tmp/x` are one URL. A localhost
+        // authority is the empty host, never a distinct
+        // origin; other hosts (including `sub.localhost`)
+        // stay. `|` is the legacy drive-letter colon:
+        // `file:C|/x`, `file:/C|/x`, `file:///C|/x` and
+        // `file://C|/x` all mean `/C:/x`, as `file://C:/x`
+        // already did. A file authority takes no port or
+        // userinfo: the host decode below refuses the
+        // `:`/`@` spellings instead of dropping them.
+        let drive_pipe = |path: &str| -> String {
+            let b = path.as_bytes();
+            if b.len() >= 3
+                && b[0] == b'/'
+                && b[1].is_ascii_alphabetic()
+                && b[2] == b'|'
+                && (b.len() == 3 || b[3] == b'/')
+            {
+                format!("/{}:{}", &path[1..2], &path[3..])
+            } else {
+                path.to_string()
+            }
         };
-        if !host.is_empty() && host != "localhost" && !host_is_valid(&host) {
+        let (host, path) = if let Some(after) = before_query.strip_prefix("//") {
+            let (authority, path) = match after.find('/') {
+                Some(i) => (&after[..i], &after[i..]),
+                None => (after, "/"),
+            };
+            let drive = authority.len() == 2
+                && authority.as_bytes()[0].is_ascii_alphabetic()
+                && matches!(authority.as_bytes()[1], b':' | b'|');
+            if drive {
+                (String::new(), format!("/{}:{path}", &authority[..1]))
+            } else if let Some(stripped) = authority.strip_prefix('[') {
+                // Bracketed IPv6 file host, canonicalized
+                // like any other scheme's; no tail (port).
+                let (h, tail) = stripped.split_once(']')?;
+                if !tail.is_empty() {
+                    return None;
+                }
+                h.parse::<std::net::Ipv6Addr>().ok()?;
+                (
+                    canonicalize_ip_host(&h.to_ascii_lowercase()),
+                    drive_pipe(path),
+                )
+            } else {
+                let host = canonicalize_ip_host(
+                    decode_host_spelling(authority)?
+                        .to_lowercase()
+                        .trim_end_matches('.'),
+                );
+                let host = if host == "localhost" {
+                    String::new()
+                } else {
+                    host
+                };
+                (host, drive_pipe(path))
+            }
+        } else {
+            let path = if before_query.starts_with('/') {
+                before_query.to_string()
+            } else {
+                format!("/{before_query}")
+            };
+            (String::new(), drive_pipe(&path))
+        };
+        if !host.is_empty() && !host_is_valid(&host) {
             return None;
         }
         return Some(ParsedUrl {
@@ -522,24 +779,44 @@ pub fn parse_absolute(raw: &str) -> Option<ParsedUrl> {
             fragment: fragment.filter(|f| !f.is_empty()),
         });
     }
+    let (authority, path) = match before_query.find('/') {
+        Some(i) => (&before_query[..i], &before_query[i..]),
+        None => (before_query, "/"),
+    };
     // Strip any userinfo; we never store credentials in history.
     let authority = authority.rsplit('@').next().unwrap_or(authority);
     let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
         // IPv6 literal [::1]:8080
         let (h, tail) = stripped.split_once(']')?;
+        h.parse::<std::net::Ipv6Addr>().ok()?;
         let p = match tail.strip_prefix(':') {
-            Some(p) => Some(p.parse::<u16>().ok()?),
+            Some("") => None,
+            Some(p) => Some(parse_port(p)?),
             None if tail.is_empty() => None,
             None => return None,
         };
         (h.to_ascii_lowercase(), p)
     } else {
-        match authority.rsplit_once(':') {
-            Some((h, p)) if !p.is_empty() => (h.to_string(), Some(p.parse::<u16>().ok()?)),
-            _ => (authority.to_string(), None),
+        let (h, p) = authority.rsplit_once(':').unwrap_or((authority, ""));
+        if h.contains(':') {
+            return None;
         }
+        let port = if p.is_empty() {
+            None
+        } else {
+            Some(parse_port(p)?)
+        };
+        (h.to_string(), port)
     };
-    let host = host.trim_end_matches('.').to_lowercase();
+    // Bracketed IPv6 is already canonicalized below; other
+    // hosts percent/ideographic-decode first so every
+    // spelling of one host stores as that host.
+    let host = if host.contains(':') {
+        host
+    } else {
+        decode_host_spelling(&host)?
+    };
+    let host = canonicalize_ip_host(host.trim_end_matches('.').to_lowercase().as_str());
     if host.is_empty() && scheme != "file" {
         return None;
     }
@@ -601,8 +878,23 @@ pub fn parse_address(input: &str, engine: SearchEngine) -> Address {
         }
     }
     if lower.starts_with("data:") {
-        let meta = lower[5..].split(',').next().unwrap_or("");
-        let mime = meta.split(';').next().unwrap_or("").trim();
+        // No comma = no body: not a renderable data page.
+        // Whitespace in the metadata is likewise refused
+        // rather than trimmed into a mime it did not declare.
+        let Some(comma) = lower.find(',') else {
+            return Address::Invalid {
+                input: input.to_string(),
+                reason: "data: URL has no body (missing ',')".into(),
+            };
+        };
+        let meta = &lower[5..comma];
+        if meta.chars().any(char::is_whitespace) {
+            return Address::Invalid {
+                input: input.to_string(),
+                reason: "data: URL metadata must not contain whitespace".into(),
+            };
+        }
+        let mime = meta.split(';').next().unwrap_or("");
         return if matches!(
             mime,
             "" | "text/html" | "text/plain" | "application/xhtml+xml"
@@ -629,15 +921,21 @@ pub fn parse_address(input: &str, engine: SearchEngine) -> Address {
             return Address::Web(url);
         }
     }
-    // Bracketed IPv6 bare host ([::1]:8080/app).
-    if input.starts_with('[') {
-        if let Some(url) = parse_absolute(&format!("http://{input}")) {
-            return Address::Web(url);
-        }
-        return Address::Invalid {
-            input: input.to_string(),
-            reason: "That does not look like a valid URL".into(),
-        };
+    let invalid_url = || Address::Invalid {
+        input: input.to_string(),
+        reason: "That does not look like a valid URL".into(),
+    };
+    // An unbracketed IPv6 address must be a complete literal.
+    // A port or path needs an explicitly bracketed host.
+    let bracketed = input
+        .parse::<std::net::Ipv6Addr>()
+        .ok()
+        .map(|_| format!("[{input}]"));
+    let ipv6_input = bracketed.as_deref().unwrap_or(input);
+    if ipv6_input.starts_with('[') {
+        return parse_absolute(&format!("http://{ipv6_input}"))
+            .map(Address::Web)
+            .unwrap_or_else(invalid_url);
     }
     // Absolute local path -> file:// (spaces percent-encoded).
     if input.starts_with('/') {
@@ -646,7 +944,10 @@ pub fn parse_address(input: &str, engine: SearchEngine) -> Address {
             return Address::Web(url);
         }
     }
-    if input.contains("://") {
+    let has_explicit_authority = input.split_once("://").is_some_and(|(prefix, _)| {
+        !prefix.contains(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#'))
+    });
+    if has_explicit_authority {
         return match parse_absolute(input) {
             Some(url) if matches!(url.scheme.as_str(), "http" | "https" | "file") => {
                 Address::Web(url)
@@ -655,13 +956,15 @@ pub fn parse_address(input: &str, engine: SearchEngine) -> Address {
                 input: input.to_string(),
                 reason: format!("Unsupported scheme: {}", url.scheme),
             },
-            None => Address::Invalid {
-                input: input.to_string(),
-                reason: "That does not look like a valid URL".into(),
-            },
+            None => invalid_url(),
         };
     }
-    if !input.contains(char::is_whitespace) && looks_like_host(input) {
+    let has_whitespace = input.contains(char::is_whitespace);
+    let scheme = lower.split_once(':').map(|(scheme, _)| scheme);
+    if !has_whitespace && matches!(scheme, Some("http" | "https" | "file")) {
+        return invalid_url();
+    }
+    if !has_whitespace && looks_like_host(input) {
         let authority = input.split(['/', '?', '#']).next().unwrap_or("");
         let host_part = authority.split(':').next().unwrap_or("");
         let scheme = if is_local_host(host_part) {
@@ -669,9 +972,9 @@ pub fn parse_address(input: &str, engine: SearchEngine) -> Address {
         } else {
             "https"
         };
-        if let Some(url) = parse_absolute(&format!("{scheme}://{input}")) {
-            return Address::Web(url);
-        }
+        return parse_absolute(&format!("{scheme}://{input}"))
+            .map(Address::Web)
+            .unwrap_or_else(invalid_url);
     }
     Address::Search {
         query: input.to_string(),
@@ -682,6 +985,664 @@ pub fn parse_address(input: &str, engine: SearchEngine) -> Address {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn omnibox_address_classification() {
+        let long_query = "rust browser ".repeat(512) + "engine";
+        let long_host = format!("{}.example.com", "a".repeat(64));
+        // Expectations follow the browser README and the WHATWG URL rules for
+        // hosts, components and preprocessing. Crabby decides which inputs are
+        // navigation candidates and which schemes and port spellings it accepts.
+        let categories = [
+            (
+                "Bare domains",
+                &[
+                    (
+                        "example.com",
+                        "Web",
+                        Some("https://example.com/"),
+                        "A conventional dotted hostname gets the default HTTPS scheme.",
+                    ),
+                    (
+                        "www.example.com",
+                        "Web",
+                        Some("https://www.example.com/"),
+                        "A www label is part of the hostname.",
+                    ),
+                    (
+                        "subdomain.example.org",
+                        "Web",
+                        Some("https://subdomain.example.org/"),
+                        "Multiple DNS labels are valid.",
+                    ),
+                    (
+                        "EXAMPLE.COM.",
+                        "Web",
+                        Some("https://example.com/"),
+                        "A DNS root dot and ASCII uppercase normalize to the canonical host.",
+                    ),
+                    (
+                        "foo.bar",
+                        "Web",
+                        Some("https://foo.bar/"),
+                        "A plausible dotted token gets navigation without a suffix lookup.",
+                    ),
+                ] as &[_],
+            ),
+            (
+                "Ports, paths, queries and fragments",
+                &[
+                    (
+                        "example.com:8080",
+                        "Web",
+                        Some("https://example.com:8080/"),
+                        "8080 is a non-default decimal origin port.",
+                    ),
+                    (
+                        "example.com:443",
+                        "Web",
+                        Some("https://example.com/"),
+                        "443 is the default HTTPS port and normalizes away.",
+                    ),
+                    (
+                        "example.com:65535",
+                        "Web",
+                        Some("https://example.com:65535/"),
+                        "The largest nonzero 16-bit port is valid.",
+                    ),
+                    (
+                        "example.com:/a",
+                        "Web",
+                        Some("https://example.com/a"),
+                        "An empty port means the default, as it does with an explicit scheme.",
+                    ),
+                    (
+                        "example.com/path",
+                        "Web",
+                        Some("https://example.com/path"),
+                        "The slash delimits the host and the path.",
+                    ),
+                    (
+                        "example.com?q=test",
+                        "Web",
+                        Some("https://example.com/?q=test"),
+                        "A query can follow an authority without a path.",
+                    ),
+                    (
+                        "example.com/path#section",
+                        "Web",
+                        Some("https://example.com/path#section"),
+                        "A fragment can follow a path directly.",
+                    ),
+                    (
+                        "example.com#section",
+                        "Web",
+                        Some("https://example.com/#section"),
+                        "A fragment can follow an authority without a path.",
+                    ),
+                    (
+                        "example.com/?next=https://example.org/a",
+                        "Web",
+                        Some("https://example.com/?next=https://example.org/a"),
+                        "A scheme marker within a query belongs to the query value.",
+                    ),
+                    (
+                        "example.com/a@b",
+                        "Web",
+                        Some("https://example.com/a@b"),
+                        "An at-sign in a path is ordinary path text.",
+                    ),
+                ],
+            ),
+            (
+                "Localhost and IP literals",
+                &[
+                    (
+                        "localhost",
+                        "Web",
+                        Some("http://localhost/"),
+                        "The special-use loopback name gets the local HTTP default.",
+                    ),
+                    (
+                        "localhost:8080",
+                        "Web",
+                        Some("http://localhost:8080/"),
+                        "A development port preserves the loopback HTTP default.",
+                    ),
+                    (
+                        "dev.LOCALHOST",
+                        "Web",
+                        Some("http://dev.localhost/"),
+                        "Names under localhost are covered by the same local policy.",
+                    ),
+                    (
+                        "127.0.0.1",
+                        "Web",
+                        Some("http://127.0.0.1/"),
+                        "An IPv4 loopback literal gets HTTP.",
+                    ),
+                    (
+                        "127.1:8000",
+                        "Web",
+                        Some("http://127.0.0.1:8000/"),
+                        "The loopback shorthand gets HTTP and canonicalizes.",
+                    ),
+                    (
+                        "192.168.1.1:8000",
+                        "Web",
+                        Some("https://192.168.1.1:8000/"),
+                        "Private IPv4 addresses still use Crabby's non-loopback HTTPS default.",
+                    ),
+                    (
+                        "[::1]",
+                        "Web",
+                        Some("http://[::1]/"),
+                        "Brackets delimit an IPv6 URL host.",
+                    ),
+                    (
+                        "[::1]:8080",
+                        "Web",
+                        Some("http://[::1]:8080/"),
+                        "The port is outside the IPv6 brackets.",
+                    ),
+                    (
+                        "[2001:db8::1]:8443",
+                        "Web",
+                        Some("http://[2001:db8::1]:8443/"),
+                        "Bracketed IPv6 retains Crabby's existing implicit HTTP scheme.",
+                    ),
+                    (
+                        "https://[2001:db8::1]:8443/",
+                        "Web",
+                        Some("https://[2001:db8::1]:8443/"),
+                        "An explicit HTTPS URL can use a bracketed IPv6 authority and port.",
+                    ),
+                    (
+                        "::1",
+                        "Web",
+                        Some("http://[::1]/"),
+                        "A standalone IPv6 literal can be bracketed for navigation.",
+                    ),
+                    (
+                        "2001:db8::1:8080",
+                        "Web",
+                        Some("http://[2001:db8::1:8080]/"),
+                        "Without brackets, all groups belong to the valid IPv6 literal.",
+                    ),
+                ],
+            ),
+            (
+                "Explicit schemes",
+                &[
+                    (
+                        "https://example.com",
+                        "Web",
+                        Some("https://example.com/"),
+                        "The explicit HTTPS scheme is retained.",
+                    ),
+                    (
+                        "HTTP://example.org",
+                        "Web",
+                        Some("http://example.org/"),
+                        "Schemes are case-insensitive and explicit HTTP is retained.",
+                    ),
+                    (
+                        "http://intranet",
+                        "Web",
+                        Some("http://intranet/"),
+                        "An explicit HTTP scheme disambiguates a single-label host.",
+                    ),
+                    (
+                        "about:blank",
+                        "Internal",
+                        Some("crabby://start"),
+                        "Crabby maps this built-in page to its start page.",
+                    ),
+                    (
+                        "crabby://history",
+                        "Internal",
+                        Some("crabby://history"),
+                        "Crabby handles its history URL internally.",
+                    ),
+                    (
+                        "about:unknown",
+                        "Invalid",
+                        None,
+                        "Only known internal page aliases are supported.",
+                    ),
+                    (
+                        "file:///tmp/example.txt",
+                        "Web",
+                        Some("file:///tmp/example.txt"),
+                        "An explicit file URL may have an empty authority.",
+                    ),
+                    (
+                        "/tmp/my file.txt",
+                        "Web",
+                        Some("file:///tmp/my%20file.txt"),
+                        "An absolute local path is disambiguated by its initial slash.",
+                    ),
+                    (
+                        "data:text/plain,hello",
+                        "Data",
+                        Some("data:text/plain,hello"),
+                        "User-typed plain-text data pages are supported.",
+                    ),
+                    (
+                        "ftp://example.com/",
+                        "Invalid",
+                        None,
+                        "A well-formed FTP URL uses an unsupported navigation scheme.",
+                    ),
+                    (
+                        "custom://example.com",
+                        "Invalid",
+                        None,
+                        "An explicit unknown scheme is refused.",
+                    ),
+                    (
+                        "data:text/plain",
+                        "Invalid",
+                        None,
+                        "A data URL requires a comma before the payload.",
+                    ),
+                ],
+            ),
+            (
+                "Search queries",
+                &[
+                    (
+                        "weather",
+                        "Search",
+                        Some("weather"),
+                        "An unqualified word is usually search intent.",
+                    ),
+                    (
+                        "rust programming",
+                        "Search",
+                        Some("rust programming"),
+                        "Space-separated words form a search query.",
+                    ),
+                    (
+                        "best gaming laptops",
+                        "Search",
+                        Some("best gaming laptops"),
+                        "A natural-language product query is search input.",
+                    ),
+                    (
+                        "what is an IP address",
+                        "Search",
+                        Some("what is an IP address"),
+                        "An IP-related question contains no address to navigate to.",
+                    ),
+                    (
+                        "what is https://example.com",
+                        "Search",
+                        Some("what is https://example.com"),
+                        "A URL mentioned after words does not make the entire input a URL.",
+                    ),
+                ],
+            ),
+            (
+                "Whitespace",
+                &[
+                    (
+                        "  example.com",
+                        "Web",
+                        Some("https://example.com/"),
+                        "Leading ASCII spaces are trimmed.",
+                    ),
+                    (
+                        "example.com  ",
+                        "Web",
+                        Some("https://example.com/"),
+                        "Trailing ASCII spaces are trimmed.",
+                    ),
+                    (
+                        "  rust  programming  ",
+                        "Search",
+                        Some("rust  programming"),
+                        "Edge spaces are trimmed while internal spaces remain.",
+                    ),
+                    (
+                        "\texample.com\t",
+                        "Web",
+                        Some("https://example.com/"),
+                        "Tabs at either edge are stripped.",
+                    ),
+                    (
+                        "exa\tmple.com",
+                        "Web",
+                        Some("https://example.com/"),
+                        "WHATWG preprocessing removes embedded ASCII tabs.",
+                    ),
+                    (
+                        "example.com/path with spaces",
+                        "Search",
+                        Some("example.com/path with spaces"),
+                        "Spaces in a schemeless address leave it a search query.",
+                    ),
+                    (
+                        "https://example.com/path with spaces",
+                        "Web",
+                        Some("https://example.com/path%20with%20spaces"),
+                        "An explicit scheme permits encoding spaces in the path.",
+                    ),
+                    (
+                        "\t \r\n",
+                        "Internal",
+                        Some("crabby://start"),
+                        "Whitespace-only ASCII input becomes empty and opens Start.",
+                    ),
+                    (
+                        "",
+                        "Internal",
+                        Some("crabby://start"),
+                        "Empty input opens Start.",
+                    ),
+                    (
+                        "\u{a0}example.com\u{a0}",
+                        "Search",
+                        Some("\u{a0}example.com\u{a0}"),
+                        "WHATWG URL preprocessing does not trim non-breaking spaces.",
+                    ),
+                ],
+            ),
+            (
+                "Unicode",
+                &[
+                    (
+                        "MÜNCHEN.de",
+                        "Web",
+                        Some("https://münchen.de/"),
+                        "An umlaut in a domain is accepted and lowercased.",
+                    ),
+                    (
+                        "café.fr",
+                        "Web",
+                        Some("https://café.fr/"),
+                        "An accented Latin letter is permitted in a label.",
+                    ),
+                    (
+                        "例子.中国",
+                        "Web",
+                        Some("https://例子.中国/"),
+                        "Non-Latin alphabetic labels qualify as a dotted hostname.",
+                    ),
+                    (
+                        "例子.example",
+                        "Web",
+                        Some("https://例子.example/"),
+                        "Mixed scripts across labels are not a classification rejection.",
+                    ),
+                    (
+                        "xn--bcher-kva.de",
+                        "Web",
+                        Some("https://xn--bcher-kva.de/"),
+                        "An ASCII IDNA A-label is preserved as written.",
+                    ),
+                    (
+                        "xn--e1afmkfd.xn--p1ai",
+                        "Web",
+                        Some("https://xn--e1afmkfd.xn--p1ai/"),
+                        "An IDNA A-label can also appear in the final DNS label.",
+                    ),
+                    (
+                        "東京 天気",
+                        "Search",
+                        Some("東京 天気"),
+                        "A Japanese weather query is ordinary search text.",
+                    ),
+                    (
+                        "café",
+                        "Search",
+                        Some("café"),
+                        "A single accented word is still unqualified.",
+                    ),
+                ],
+            ),
+            (
+                "Ambiguous input",
+                &[
+                    (
+                        "a@b",
+                        "Search",
+                        Some("a@b"),
+                        "A bare at-sign does not imply userinfo in a URL.",
+                    ),
+                    (
+                        "user@example.com",
+                        "Search",
+                        Some("user@example.com"),
+                        "An email-looking token should not navigate to its domain.",
+                    ),
+                    (
+                        "example.com:user@example.org",
+                        "Search",
+                        Some("example.com:user@example.org"),
+                        "A colon before an at-sign does not imply a bare URL authority.",
+                    ),
+                    (
+                        "https://user@example.com/",
+                        "Web",
+                        Some("https://example.com/"),
+                        "An explicit URL may contain userinfo, which is discarded.",
+                    ),
+                    (
+                        "example",
+                        "Search",
+                        Some("example"),
+                        "A single-label name needs an explicit scheme unless it is local.",
+                    ),
+                    (
+                        "localhost test",
+                        "Search",
+                        Some("localhost test"),
+                        "A local name in a phrase does not establish navigation intent.",
+                    ),
+                    (
+                        "time:12:30",
+                        "Search",
+                        Some("time:12:30"),
+                        "Colons alone do not establish an address or supported scheme.",
+                    ),
+                    (
+                        "http: troubleshooting",
+                        "Search",
+                        Some("http: troubleshooting"),
+                        "A scheme name followed by space-separated text can be a search topic.",
+                    ),
+                    (
+                        "custom:example.com",
+                        "Search",
+                        Some("custom:example.com"),
+                        "An unknown colon prefix without an authority marker is search text.",
+                    ),
+                    (
+                        "1.2.3",
+                        "Search",
+                        Some("1.2.3"),
+                        "A short non-loopback numeric token is more plausibly a version.",
+                    ),
+                    (
+                        "bad..example.com",
+                        "Search",
+                        Some("bad..example.com"),
+                        "An empty DNS label prevents a bare token from qualifying as a hostname.",
+                    ),
+                ],
+            ),
+            (
+                "Malformed and unusual input",
+                &[
+                    (
+                        "https://",
+                        "Invalid",
+                        None,
+                        "An explicit HTTPS URL needs a host.",
+                    ),
+                    (
+                        "https:",
+                        "Invalid",
+                        None,
+                        "A recognized web scheme by itself is incomplete.",
+                    ),
+                    (
+                        "http:/example.com",
+                        "Invalid",
+                        None,
+                        "Crabby requires the authority marker for an explicit web URL.",
+                    ),
+                    (
+                        "file:",
+                        "Invalid",
+                        None,
+                        "A file scheme with no path or authority is incomplete.",
+                    ),
+                    (
+                        "https://bad..example.com",
+                        "Invalid",
+                        None,
+                        "An explicit URL with an empty DNS label must be refused.",
+                    ),
+                    (
+                        "https://exa mple.com/",
+                        "Invalid",
+                        None,
+                        "An embedded space is invalid in an explicit URL authority.",
+                    ),
+                    (
+                        "256.0.0.1",
+                        "Invalid",
+                        None,
+                        "Four decimal components signal IPv4 intent but 256 is not an octet.",
+                    ),
+                    (
+                        "http://999.1.1.1/",
+                        "Invalid",
+                        None,
+                        "An explicit IPv4 URL cannot contain an out-of-range octet.",
+                    ),
+                    (
+                        "[::zz]",
+                        "Invalid",
+                        None,
+                        "IPv6 groups cannot contain non-hexadecimal characters.",
+                    ),
+                    (
+                        "[::1:8080",
+                        "Invalid",
+                        None,
+                        "An IPv6 authority requires a closing bracket.",
+                    ),
+                    (
+                        "::1:65536",
+                        "Invalid",
+                        None,
+                        "The last group is too long for IPv6 and too large for a port.",
+                    ),
+                    (
+                        "2001:db8::1/app",
+                        "Invalid",
+                        None,
+                        "An IPv6 literal followed by a path needs brackets around the host.",
+                    ),
+                    (
+                        "[example.com]",
+                        "Invalid",
+                        None,
+                        "Brackets cannot delimit a DNS name in an IP literal.",
+                    ),
+                    (
+                        "https://[example.com]/",
+                        "Invalid",
+                        None,
+                        "Adding a scheme does not make a bracketed DNS name valid.",
+                    ),
+                    (
+                        "https://2001:db8::1:443/",
+                        "Invalid",
+                        None,
+                        "An IPv6 host in an explicit URL authority must be bracketed.",
+                    ),
+                    (
+                        "example.com:65536",
+                        "Invalid",
+                        None,
+                        "A port above 65535 is unrepresentable.",
+                    ),
+                    (
+                        "example.com:0",
+                        "Invalid",
+                        None,
+                        "Crabby refuses port zero for a connectable origin.",
+                    ),
+                    (
+                        "example.com:abc",
+                        "Invalid",
+                        None,
+                        "A domain followed by a non-decimal port is an invalid address.",
+                    ),
+                    (
+                        "localhost:+8080",
+                        "Invalid",
+                        None,
+                        "Crabby refuses signed ports.",
+                    ),
+                    (
+                        "[::1]:08080",
+                        "Invalid",
+                        None,
+                        "Crabby refuses ports with leading zeros.",
+                    ),
+                    (
+                        "https://exam\u{0}ple.com",
+                        "Invalid",
+                        None,
+                        "An embedded NUL cannot be part of a URL host.",
+                    ),
+                    (
+                        "https://example.com/a\u{1b}b",
+                        "Web",
+                        Some("https://example.com/a%1Bb"),
+                        "An embedded control in a path is percent-encoded.",
+                    ),
+                    (
+                        long_query.as_str(),
+                        "Search",
+                        Some(long_query.as_str()),
+                        "A long multi-word query still follows the classifier's search fallback.",
+                    ),
+                    (
+                        long_host.as_str(),
+                        "Invalid",
+                        None,
+                        "A DNS label over 63 octets cannot be an origin host.",
+                    ),
+                ],
+            ),
+        ];
+
+        let mut failures = Vec::new();
+        for (category, cases) in categories {
+            for &(input, expected_kind, expected_value, reason) in cases {
+                let address = parse_address(input, SearchEngine::DuckDuckGo);
+                let (actual_kind, actual_value) = match &address {
+                    Address::Web(url) => ("Web", Some(url.display())),
+                    Address::Internal(page) => ("Internal", Some(page.url().to_owned())),
+                    Address::Data { url } => ("Data", Some(url.clone())),
+                    Address::Search { query, .. } => ("Search", Some(query.clone())),
+                    Address::Invalid { .. } => ("Invalid", None),
+                };
+                if (actual_kind, actual_value.as_deref()) != (expected_kind, expected_value) {
+                    failures.push(format!(
+                        "{category}, input {input:?}: expected {expected_kind} {expected_value:?}, got {address:?}. {reason}"
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
 
     fn web(input: &str) -> ParsedUrl {
         match parse_address(input, SearchEngine::DuckDuckGo) {
@@ -904,7 +1865,7 @@ mod tests {
             assert!(parse_absolute(bad).is_none(), "{bad}");
         }
         // Loopback spellings are local (http, no https upgrade).
-        assert_eq!(web("127.1:8080/").display(), "http://127.1:8080/");
+        assert_eq!(web("127.1:8080/").display(), "http://127.0.0.1:8080/");
         assert!(is_local_host("foo.localhost"));
         assert!(is_local_host("127.5.0.9"));
         assert!(!is_local_host("example.com"));
@@ -917,8 +1878,591 @@ mod tests {
     }
 
     #[test]
+    fn special_scheme_backslash_normalization_covers_ws_wss_ftp() {
+        // WHATWG special schemes are ftp/file/http/https/ws/wss:
+        // backslash is a slash for all of them, so authority
+        // confusion spellings must resolve to the real host,
+        // exactly as they already do for http/https/file.
+        for scheme in ["ws", "wss", "ftp"] {
+            assert_eq!(
+                parse_absolute(&format!("{scheme}://example.com\\@evil.example/"))
+                    .unwrap_or_else(|| panic!("{scheme} authority confusion"))
+                    .host,
+                "example.com",
+                "{scheme}"
+            );
+            assert_eq!(
+                parse_absolute(&format!("{scheme}:\\\\evil.example/x"))
+                    .unwrap_or_else(|| panic!("{scheme} backslash authority"))
+                    .host,
+                "evil.example",
+                "{scheme}"
+            );
+            assert_eq!(
+                parse_absolute(&format!("{scheme}://example.com\\pub\\file"))
+                    .unwrap_or_else(|| panic!("{scheme} backslash path"))
+                    .path,
+                "/pub/file",
+                "{scheme}"
+            );
+        }
+        // Scheme matching for the gate is case-insensitive.
+        assert_eq!(
+            parse_absolute("WS:\\\\evil.example/x").unwrap().host,
+            "evil.example"
+        );
+        // Non-special schemes keep backslash as an ordinary
+        // character: no authority is conjured out of `:\\`.
+        assert!(parse_absolute("custom:\\\\evil.example/x").is_none());
+    }
+
+    #[test]
     fn percent_encoding() {
         assert_eq!(percent_encode("a b&c=d"), "a+b%26c%3Dd");
         assert_eq!(percent_encode("café"), "caf%C3%A9");
+    }
+
+    #[test]
+    fn chief0025_url_canonicalization_hostile() {
+        // Control/bidi/space bytes in path/query/fragment must
+        // not survive into the stored/displayed URL (profile
+        // line injection + address-bar spoofing); the result
+        // must re-parse to itself.
+        let u = parse_absolute("https://example.com/a\u{1b}b?x=\u{202e}y#z w").unwrap();
+        let shown = u.display();
+        assert!(
+            !shown
+                .chars()
+                .any(|c| c.is_control() || c == '\u{202e}' || c == ' '),
+            "{shown:?}"
+        );
+        assert_eq!(parse_absolute(&shown).unwrap(), u);
+        // Non-canonical ports are refused, not repaired; an
+        // empty port is the WHATWG spelling of the default.
+        for bad in [
+            "https://example.com:+443/",
+            "https://example.com:0443/",
+            "https://example.com:08080/",
+            "http://[::1]:+80/",
+            "http://[::1]:080/",
+        ] {
+            assert!(parse_absolute(bad).is_none(), "{bad}");
+        }
+        assert_eq!(
+            parse_absolute("https://example.com:/a").unwrap().display(),
+            "https://example.com/a"
+        );
+        // A data: URL without the comma has no body: invalid,
+        // not a renderable page. With the comma it is fine.
+        assert!(matches!(
+            parse_address("data:text/html", SearchEngine::DuckDuckGo),
+            Address::Invalid { .. }
+        ));
+        assert!(matches!(
+            parse_address("data:text/plain;charset=utf-8", SearchEngine::DuckDuckGo),
+            Address::Invalid { .. }
+        ));
+        assert!(matches!(
+            parse_address("data:text/html,hi", SearchEngine::DuckDuckGo),
+            Address::Data { .. }
+        ));
+        // A host-shaped token with an unusable port is an
+        // invalid URL, not a search query sent to a search
+        // engine (which would leak the typed host).
+        for bad in ["example.com:99999", "example.com:0", "example.com:+443"] {
+            assert!(
+                matches!(
+                    parse_address(bad, SearchEngine::DuckDuckGo),
+                    Address::Invalid { .. }
+                ),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn ip_literal_hosts_canonicalize_and_mapped_loopback_is_local() {
+        // inet_aton spellings of one address are one origin:
+        // the stored host/display must be dotted decimal, not
+        // whichever spelling was typed.
+        for raw in [
+            "http://127.1/app",
+            "http://0x7f000001/app",
+            "http://0x7f.1/app",
+            "http://0177.0.0.1/app",
+            "http://2130706433/app",
+            "http://127.0.0.1/app",
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, "127.0.0.1", "{raw}");
+            assert_eq!(u.display(), "http://127.0.0.1/app", "{raw}");
+            assert!(u.is_local(), "{raw}");
+        }
+        assert_eq!(
+            parse_absolute("http://127.1:8080/").unwrap(),
+            parse_absolute("http://127.0.0.1:8080/").unwrap()
+        );
+        assert_eq!(web("127.1:8080/").display(), "http://127.0.0.1:8080/");
+        // Public aton forms canonicalize too, without
+        // becoming local.
+        let public = parse_absolute("http://0x08080808/").unwrap();
+        assert_eq!(public.host, "8.8.8.8");
+        assert!(!public.is_local());
+        assert_eq!(
+            parse_absolute("http://192.168.257/").unwrap().host,
+            "192.168.1.1"
+        );
+        assert_eq!(parse_absolute("http://123/").unwrap().host, "0.0.0.123");
+        // Expanded / zero-padded IPv6 compresses to one form.
+        let v6 = parse_absolute("http://[0:0:0:0:0:0:0:1]:8080/app").unwrap();
+        assert_eq!(v6.host, "::1");
+        assert_eq!(v6.display(), "http://[::1]:8080/app");
+        assert!(v6.is_local());
+        let v6_public =
+            parse_absolute("https://[2001:0DB8:0000:0000:0000:0000:0000:0001]/").unwrap();
+        assert_eq!(v6_public.host, "2001:db8::1");
+        assert!(!v6_public.is_local());
+        // IPv4-mapped loopback is loopback in every spelling,
+        // and all spellings store as the same host.
+        for raw in [
+            "http://[::ffff:127.0.0.1]/app",
+            "http://[::ffff:7f00:1]/app",
+            "http://[0:0:0:0:0:ffff:7f00:0001]/app",
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, "::ffff:127.0.0.1", "{raw}");
+            assert_eq!(u.display(), "http://[::ffff:127.0.0.1]/app", "{raw}");
+            assert!(u.is_local(), "{raw}");
+        }
+        assert!(is_local_host("::ffff:127.0.0.1"));
+        assert!(is_local_host("[::ffff:7f00:1]"));
+        assert!(is_local_host("::ffff:0.0.0.0"));
+        assert_eq!(
+            web("[::ffff:127.0.0.1]:3000/x").display(),
+            "http://[::ffff:127.0.0.1]:3000/x"
+        );
+        assert!(web("[::ffff:127.0.0.1]:3000/x").is_local());
+        // Mapped public addresses stay public.
+        let mapped_public = parse_absolute("http://[::ffff:8.8.8.8]/").unwrap();
+        assert_eq!(mapped_public.host, "::ffff:8.8.8.8");
+        assert!(!mapped_public.is_local());
+        assert!(!is_local_host("::ffff:8.8.8.8"));
+        // file:// IP hosts canonicalize the same way.
+        assert_eq!(
+            parse_absolute("file://127.1/share").unwrap().host,
+            "127.0.0.1"
+        );
+        // Out-of-range numeric hosts are still refused, not
+        // wrapped into a different address.
+        for bad in [
+            "http://999.1.1.1/",
+            "http://0x100000000/",
+            "http://127.16777216/",
+            "http://[::ffff:999.1.1.1]/",
+        ] {
+            assert!(parse_absolute(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn percent_and_ideographic_dot_hosts_canonicalize() {
+        // WHATWG host parsing percent-decodes and maps
+        // ideographic dots before IDNA/IP parsing (urlpattern
+        // already does), so these spellings are the same host
+        // as the plain form, not a different origin / refusal.
+        for (raw, host, display) in [
+            (
+                "https://%65xample.com/a",
+                "example.com",
+                "https://example.com/a",
+            ),
+            (
+                "https://%45XAMPLE.com/a",
+                "example.com",
+                "https://example.com/a",
+            ),
+            (
+                "https://example%2ecom/a",
+                "example.com",
+                "https://example.com/a",
+            ),
+            (
+                "https://example\u{3002}com/a",
+                "example.com",
+                "https://example.com/a",
+            ),
+            (
+                "https://example\u{ff0e}com/a",
+                "example.com",
+                "https://example.com/a",
+            ),
+            (
+                "https://example\u{ff61}com/a",
+                "example.com",
+                "https://example.com/a",
+            ),
+            (
+                "https://m%C3%BCnchen.de/a",
+                "m\u{fc}nchen.de",
+                "https://m\u{fc}nchen.de/a",
+            ),
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, host, "{raw}");
+            assert_eq!(u.display(), display, "{raw}");
+            assert!(!u.is_local(), "{raw}");
+        }
+        // Encoded loopback is loopback, in every spelling, and
+        // stores as the canonical address.
+        for raw in [
+            "http://%31%32%37.0.0.1/app",
+            "http://127%2e0%2e0%2e1/app",
+            "http://127\u{3002}0\u{3002}0\u{3002}1/app",
+            "http://%31%32%37%2e1/app",
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, "127.0.0.1", "{raw}");
+            assert_eq!(u.display(), "http://127.0.0.1/app", "{raw}");
+            assert!(u.is_local(), "{raw}");
+        }
+        assert!(is_local_host("%6cocalhost"));
+        assert!(is_local_host("dev%2elocalhost"));
+        assert!(is_local_host("localhost\u{3002}"));
+        assert!(is_local_host("%31%32%37.0.0.1"));
+        assert!(!is_local_host("%65xample.com"));
+        assert_eq!(
+            web("%6cocalhost:8080/app").display(),
+            "http://localhost:8080/app"
+        );
+        // file:// hosts decode the same way.
+        assert_eq!(
+            parse_absolute("file://127%2e1/share").unwrap().host,
+            "127.0.0.1"
+        );
+        // A decoded localhost file host canonicalizes to
+        // the empty host (WHATWG file host state).
+        assert_eq!(parse_absolute("file://%6cocalhost/share").unwrap().host, "");
+        assert_eq!(
+            parse_absolute("file://localhost\u{3002}/share")
+                .unwrap()
+                .host,
+            ""
+        );
+        // Decoding happens once and never conjures authority
+        // structure: encoded slash/@/colon/brackets/space/NUL,
+        // malformed escapes, non-UTF-8, and double-encoding
+        // are refused, not reinterpreted.
+        for bad in [
+            "https://example%2f.com/",
+            "https://example%40evil.example/",
+            "https://example%3a8080/",
+            "https://%5b::1%5d/",
+            "https://exa%20mple.com/",
+            "https://exa%00mple.com/",
+            "https://exa%zzmple.com/",
+            "https://example.com%/",
+            "https://%ff.com/",
+            "https://%2565xample.com/",
+            "https://%3a%3a1/",
+        ] {
+            assert!(parse_absolute(bad).is_none(), "{bad}");
+        }
+        assert!(!is_local_host("%zzlocalhost"));
+        assert!(!is_local_host("%3a%3a1"));
+        // Bracketed IPv6 classification is untouched.
+        assert!(is_local_host("[::ffff:7f00:1]"));
+        assert!(is_local_host("::ffff:127.0.0.1"));
+    }
+
+    #[test]
+    fn special_scheme_authority_slashes_are_ignored() {
+        // WHATWG special-authority-ignore-slashes: for a
+        // special scheme other than file, any number of `/`
+        // or `\` after the scheme colon is skipped before
+        // the authority (urlpattern already parses this
+        // way). Every spelling below is the same URL as the
+        // canonical `scheme://example.com/a`, not a refusal
+        // that downstream host/origin checks would miss.
+        for scheme in ["http", "https", "ws", "wss", "ftp"] {
+            let canonical = parse_absolute(&format!("{scheme}://example.com/a")).unwrap();
+            for raw in [
+                format!("{scheme}:example.com/a"),
+                format!("{scheme}:/example.com/a"),
+                format!("{scheme}:///example.com/a"),
+                format!("{scheme}:////example.com/a"),
+                format!("{scheme}:\\\\\\example.com/a"),
+                format!("{scheme}:/\\/example.com/a"),
+            ] {
+                assert_eq!(
+                    parse_absolute(&raw).unwrap_or_else(|| panic!("{raw}")),
+                    canonical,
+                    "{raw}"
+                );
+            }
+        }
+        // Credentials, port, query and fragment still split
+        // after the skipped slashes; userinfo is discarded.
+        let u = parse_absolute("https:/user@example.com:8443/a?x=1#frag").unwrap();
+        assert_eq!(u.display(), "https://example.com:8443/a?x=1#frag");
+        // Loopback spelled this way is still loopback.
+        assert!(parse_absolute("http:///127.0.0.1/app").unwrap().is_local());
+        assert_eq!(
+            parse_absolute("http:localhost:8080/app").unwrap().display(),
+            "http://localhost:8080/app"
+        );
+        // Skipping slashes never conjures a host: an empty
+        // authority is still a failure, and non-special
+        // schemes gain no authority from a bare colon.
+        for bad in [
+            "https:",
+            "https:/",
+            "https:///",
+            "https:?q",
+            "https:#frag",
+            "https://?q",
+            "custom:example.com/a",
+            "custom:/example.com/a",
+        ] {
+            assert!(parse_absolute(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn file_scheme_forms_canonicalize_to_empty_host() {
+        // WHATWG file state machine (the gap left by the
+        // special-authority slash work): `file:` has no
+        // required `//`. A single slash, no slash, and a
+        // bare relative segment are all the same local path
+        // as the `file:///` spelling, so host/origin
+        // consumers must not miss the file a WHATWG parser
+        // sees -- or see a different one.
+        let canonical = parse_absolute("file:///tmp/page.html").unwrap();
+        for raw in [
+            "file:/tmp/page.html",
+            "file:tmp/page.html",
+            "file:./tmp/page.html",
+            "file:../tmp/page.html",
+            "file:\\tmp\\page.html",
+            "FILE:/tmp/page.html",
+        ] {
+            assert_eq!(
+                parse_absolute(raw).unwrap_or_else(|| panic!("{raw}")),
+                canonical,
+                "{raw}"
+            );
+        }
+        assert_eq!(canonical.host, "");
+        assert_eq!(canonical.display(), "file:///tmp/page.html");
+        // Empty file URL is the root path, query/fragment kept.
+        assert_eq!(parse_absolute("file:").unwrap().display(), "file:///");
+        assert_eq!(
+            parse_absolute("file:?q=1#frag").unwrap().display(),
+            "file:///?q=1#frag"
+        );
+        // A localhost file host is the empty host (every
+        // spelling of it), never a distinct origin; other
+        // hosts, including subdomains of localhost, stay.
+        for raw in [
+            "file://localhost/tmp/page.html",
+            "file://LOCALHOST/tmp/page.html",
+            "file://%6cocalhost/tmp/page.html",
+            "file://localhost\u{3002}/tmp/page.html",
+        ] {
+            assert_eq!(
+                parse_absolute(raw).unwrap_or_else(|| panic!("{raw}")),
+                canonical,
+                "{raw}"
+            );
+        }
+        let remote = parse_absolute("file://sub.localhost/share").unwrap();
+        assert_eq!(remote.host, "sub.localhost");
+        assert_eq!(
+            parse_absolute("file://127.1/share").unwrap().host,
+            "127.0.0.1"
+        );
+        // Bracketed IPv6 file hosts parse and canonicalize
+        // like any other scheme's; a port or userinfo in a
+        // file authority is refused, never dropped.
+        let v6 = parse_absolute("file://[0:0:0:0:0:ffff:7f00:0001]/share").unwrap();
+        assert_eq!(v6.host, "::ffff:127.0.0.1");
+        assert_eq!(v6.display(), "file://[::ffff:127.0.0.1]/share");
+        assert!(v6.is_local());
+        // Windows drive letters: `|` is the legacy spelling
+        // of the drive colon in every position.
+        let drive = parse_absolute("file:///C:/Users/page.html").unwrap();
+        for raw in [
+            "file:C:/Users/page.html",
+            "file:/C:/Users/page.html",
+            "file:C|/Users/page.html",
+            "file:/C|/Users/page.html",
+            "file:///C|/Users/page.html",
+            "file://C|/Users/page.html",
+            "file://C:/Users/page.html",
+        ] {
+            assert_eq!(
+                parse_absolute(raw).unwrap_or_else(|| panic!("{raw}")),
+                drive,
+                "{raw}"
+            );
+        }
+        assert_eq!(drive.host, "");
+        assert_eq!(drive.path, "/C:/Users/page.html");
+        // Refused, not reinterpreted: file ports/userinfo,
+        // a percent-encoded drive letter, and a non-letter
+        // drive authority.
+        for bad in [
+            "file://host:123/x",
+            "file://localhost:123/x",
+            "file://user@host/x",
+            "file://[::1]:123/x",
+            "file://%43:/x",
+            "file://1:/x",
+        ] {
+            assert!(parse_absolute(bad).is_none(), "{bad}");
+        }
+        // Address-bar policy unchanged (same split as the
+        // special-scheme slash work): typed `file:` forms
+        // without `://` stay invalid in the omnibox.
+        for typed in ["file:", "file:/tmp/page.html", "file:tmp/page.html"] {
+            assert!(
+                matches!(
+                    parse_address(typed, SearchEngine::DuckDuckGo),
+                    Address::Invalid { .. }
+                ),
+                "{typed}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_ending_in_number_must_be_ipv4() {
+        // WHATWG ends-in-a-number: a host whose last label
+        // is a number (decimal, or a 0x hex form) is parsed
+        // as IPv4 or the URL fails -- it is never a domain
+        // with a numeric TLD. urlpattern's canonicalize_host
+        // already refuses these; parse_absolute must not
+        // mint an origin a WHATWG consumer rejects (or a
+        // resolver reinterprets as an address).
+        for bad in [
+            "https://example.123/a",
+            "https://example.123./a",
+            "https://example.1.2/a",
+            "https://example.0x7f/a",
+            "https://example.0X7F/a",
+            "https://example.0x/a",
+            "https://example.08/a",
+            "http://foo.999/",
+            "file://example.123/share",
+            // Percent/ideographic spellings decode first,
+            // so they cannot smuggle a numeric TLD past.
+            "https://example%2e123/a",
+            "https://example\u{3002}123/a",
+        ] {
+            assert!(parse_absolute(bad).is_none(), "{bad}");
+        }
+        assert!(matches!(
+            parse_address("https://example.123/a", SearchEngine::DuckDuckGo),
+            Address::Invalid { .. }
+        ));
+        // Empty hex digits are the IPv4 number 0 (WHATWG
+        // IPv4 number parser; urlpattern's parse_ipv4 does
+        // the same), so these canonicalize, not refuse.
+        assert_eq!(parse_absolute("http://0x/").unwrap().host, "0.0.0.0");
+        assert!(parse_absolute("http://0x/").unwrap().is_local());
+        assert_eq!(parse_absolute("http://127.0x/").unwrap().host, "127.0.0.0");
+        // Positive controls: a numeric label that is not
+        // last, or a last label that is not a number, is
+        // still an ordinary domain; real IPv4/atons forms
+        // still canonicalize.
+        for (raw, host) in [
+            ("https://123.example.com/a", "123.example.com"),
+            ("https://example.1a/a", "example.1a"),
+            ("https://example.0x1g/a", "example.0x1g"),
+            ("http://127.1/a", "127.0.0.1"),
+            ("http://0x7f000001/a", "127.0.0.1"),
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, host, "{raw}");
+        }
+    }
+
+    #[test]
+    fn fullwidth_host_spellings_canonicalize() {
+        // WHATWG domain-to-ASCII (UTS46) maps fullwidth
+        // ASCII (U+FF01..=U+FF5E) to ASCII before IDNA/IP
+        // parsing, like the ideographic dots already
+        // handled. A fullwidth spelling is therefore the
+        // same host as the plain form, never a distinct
+        // origin -- and fullwidth loopback is loopback,
+        // not a public domain exempt from local handling.
+        for (raw, host) in [
+            (
+                "https://\u{ff45}\u{ff58}\u{ff41}\u{ff4d}\u{ff50}\u{ff4c}\u{ff45}.com/a",
+                "example.com",
+            ),
+            (
+                "https://\u{ff25}\u{ff38}\u{ff21}\u{ff2d}\u{ff30}\u{ff2c}\u{ff25}.com/a",
+                "example.com",
+            ),
+            ("https://example\u{ff0d}test.com/a", "example-test.com"),
+            (
+                "https://\u{ff58}\u{ff4e}\u{ff0d}\u{ff0d}bcher-kva.de/a",
+                "xn--bcher-kva.de",
+            ),
+            // Percent-encoded UTF-8 fullwidth decodes, then maps.
+            ("https://%ef%bd%85xample.com/a", "example.com"),
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, host, "{raw}");
+            assert!(!u.is_local(), "{raw}");
+        }
+        // Fullwidth loopback / localhost canonicalize and
+        // classify local in every entry point.
+        let v4 = parse_absolute(
+            "http://\u{ff11}\u{ff12}\u{ff17}\u{ff0e}\u{ff10}\u{ff0e}\u{ff10}\u{ff0e}\u{ff11}/app",
+        )
+        .unwrap();
+        assert_eq!(v4.host, "127.0.0.1");
+        assert!(v4.is_local());
+        let local = parse_absolute(
+            "http://\u{ff4c}\u{ff4f}\u{ff43}\u{ff41}\u{ff4c}\u{ff48}\u{ff4f}\u{ff53}\u{ff54}/app",
+        )
+        .unwrap();
+        assert_eq!(local.host, "localhost");
+        assert!(local.is_local());
+        assert!(is_local_host(
+            "\u{ff4c}\u{ff4f}\u{ff43}\u{ff41}\u{ff4c}\u{ff48}\u{ff4f}\u{ff53}\u{ff54}"
+        ));
+        assert_eq!(
+            web(
+                "\u{ff4c}\u{ff4f}\u{ff43}\u{ff41}\u{ff4c}\u{ff48}\u{ff4f}\u{ff53}\u{ff54}:8080/app"
+            )
+            .display(),
+            "http://localhost:8080/app"
+        );
+        // A fullwidth localhost file host is the empty host.
+        assert_eq!(
+            parse_absolute(
+                "file://\u{ff4c}\u{ff4f}\u{ff43}\u{ff41}\u{ff4c}\u{ff48}\u{ff4f}\u{ff53}\u{ff54}/share"
+            )
+            .unwrap()
+            .host,
+            ""
+        );
+        // Mapping happens before the ends-in-a-number rule,
+        // so a fullwidth numeric/hex TLD cannot smuggle
+        // past it (the previous cycle's rule).
+        for bad in [
+            "https://example.\u{ff11}\u{ff12}\u{ff13}/a",
+            "https://example.\u{ff10}\u{ff58}\u{ff17}\u{ff46}/a",
+            // Fullwidth authority structure maps to the
+            // forbidden ASCII form and is refused, never
+            // reinterpreted as a separator.
+            "https://example\u{ff0f}evil.com/a",
+            "https://example\u{ff20}evil.com/a",
+            "https://example\u{ff1a}8080/a",
+        ] {
+            assert!(parse_absolute(bad).is_none(), "{bad}");
+        }
     }
 }
