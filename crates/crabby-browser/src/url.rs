@@ -2962,4 +2962,66 @@ mod tests {
             ""
         );
     }
+
+    #[test]
+    fn latin_ligature_host_spellings_canonicalize() {
+        // Next UTS46 class after Roman numerals: the
+        // Latin ligatures (U+FB00..=U+FB06, ff/fi/fl/
+        // ffi/ffl/long-s-t/st) map to plain ASCII letter
+        // sequences in domain-to-ASCII, so they are the
+        // same host as the ASCII spelling, never a
+        // distinct origin -- and ligature-spelled
+        // localhost is loopback, not a public domain.
+        // (Verified against Node's WHATWG URL parser,
+        // codepoint by codepoint.)
+        for (raw, host) in [
+            ("\u{fb00}", "ff"),
+            ("\u{fb01}", "fi"),
+            ("\u{fb02}", "fl"),
+            ("\u{fb03}", "ffi"),
+            ("\u{fb04}", "ffl"),
+            ("\u{fb05}", "st"),
+            ("\u{fb06}", "st"),
+        ] {
+            let u = parse_absolute(&format!("https://{raw}.example.com/a"))
+                .unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, format!("{host}.example.com"), "{raw}");
+            assert!(!u.is_local(), "{raw}");
+        }
+        // Expansions compose inside a label, mixed with
+        // plain ASCII.
+        for (raw, host) in [
+            ("https://e\u{fb00}ect.example.com/a", "effect.example.com"),
+            ("https://\u{fb01}le.example.com/a", "file.example.com"),
+            ("https://o\u{fb03}ce.example.com/a", "office.example.com"),
+            ("https://wa\u{fb04}e.example.com/a", "waffle.example.com"),
+            // Percent-encoded UTF-8 ligature decodes, then maps.
+            ("https://%ef%ac%86.example.com/a", "st.example.com"),
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, host, "{raw}");
+            assert!(!u.is_local(), "{raw}");
+        }
+        // Ligature-spelled localhost (both st forms)
+        // canonicalizes and classifies local in every
+        // entry point.
+        for ligature_localhost in ["localho\u{fb05}", "localho\u{fb06}"] {
+            let local = parse_absolute(&format!("http://{ligature_localhost}/app")).unwrap();
+            assert_eq!(local.host, "localhost");
+            assert!(local.is_local());
+            assert!(is_local_host(ligature_localhost));
+            assert!(is_local_host(&format!("dev.{ligature_localhost}")));
+            assert_eq!(
+                web(&format!("{ligature_localhost}:8080/app")).display(),
+                "http://localhost:8080/app"
+            );
+            // A ligature localhost file host is the empty host.
+            assert_eq!(
+                parse_absolute(&format!("file://{ligature_localhost}/share"))
+                    .unwrap()
+                    .host,
+                ""
+            );
+        }
+    }
 }
