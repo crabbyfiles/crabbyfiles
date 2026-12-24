@@ -39944,4 +39944,218 @@ mod proof223b_tests {
             "PNG eXIf ComponentsConfiguration cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof294_heif_icc_v2_colorant_psei_types() {
+        // Beside the v4 element types proof293 states
+        // (mluc, mAB/mBA, para), the colorantOrder
+        // (clro) and colorantTable (clrt) element
+        // types are likewise version 4 types, and the
+        // profileSequenceIdentifier (psei) type was
+        // added in profile version 4.3: a version 2
+        // profile states none of them, whichever tag
+        // carries the element. Version 4 states them
+        // as before. The cicp/dict types state a
+        // minor-version axis and stay unpinned here.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let desc = |text: &[u8]| {
+            let mut e = b"desc".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&((text.len() + 1) as u32).to_be_bytes());
+            e.extend_from_slice(text);
+            e.push(0);
+            e
+        };
+        let v2_base: Vec<(&[u8; 4], Vec<u8>)> = vec![
+            (b"desc", desc(b"test")),
+            (b"cprt", desc(b"test")),
+            (b"wtpt", p234_d50()),
+        ];
+        let with = |sig: &'static [u8; 4], element: Vec<u8>| {
+            let mut tags = p236_joined(&[v2_base.clone(), p236_matrix()]);
+            tags.push((sig, element));
+            p234_icc(&tags)
+        };
+        let v2 = |profile: &[u8]| {
+            let mut p = profile.to_vec();
+            p[8] = 2;
+            p[9] = 0x10;
+            p
+        };
+        let clro = {
+            let mut e = b"clro".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&3u32.to_be_bytes());
+            e.extend_from_slice(&[0, 1, 2]);
+            e
+        };
+        let clrt = {
+            let mut e = b"clrt".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&1u32.to_be_bytes());
+            let mut name = b"red".to_vec();
+            name.resize(32, 0);
+            e.extend_from_slice(&name);
+            e.extend_from_slice(&[0; 6]);
+            e
+        };
+        let psei = {
+            let mut e = b"psei".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&1u32.to_be_bytes());
+            e.extend_from_slice(&[7; 16]);
+            e.extend_from_slice(&p234_mluc());
+            e
+        };
+        add(
+            &v2(&p234_icc(&p236_joined(&[v2_base.clone(), p236_matrix()]))),
+            true,
+            "pin: v2 matrix base",
+        );
+        for (sig, element, pin_label, label) in [
+            (
+                b"clro" as &'static [u8; 4],
+                clro.clone(),
+                "pin: v4 clro",
+                "v2 clro",
+            ),
+            (b"priv", clro, "pin: v4 private clro", "v2 private clro"),
+            (b"clrt", clrt.clone(), "pin: v4 clrt", "v2 clrt"),
+            (
+                b"clot",
+                clrt.clone(),
+                "pin: v4 clot clrt element",
+                "v2 clot clrt element",
+            ),
+            (b"priv", clrt, "pin: v4 private clrt", "v2 private clrt"),
+            (
+                b"psid",
+                psei.clone(),
+                "pin: v4 psid psei element",
+                "v2 psid psei element",
+            ),
+            (b"priv", psei, "pin: v4 private psei", "v2 private psei"),
+        ] {
+            let profile = with(sig, element);
+            add(&profile, true, pin_label);
+            add(&v2(&profile), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "HEIF ICC v2 colorant/psei type cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof294_png_exif_new_subfile_mask_photometric() {
+        // NewSubfileType bit 2 states a transparency
+        // mask for another image, and the TIFF
+        // specification states its
+        // PhotometricInterpretation must be 4
+        // (transparency mask). This profile states no
+        // photometric 4 (its stated values are
+        // 0/1/2/3/6), so a mask beside any stated
+        // photometric contradicts it; the mask alone
+        // and the reduced-resolution/page bits beside
+        // a photometric state as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let case = |new_subfile: u32, photometric: Option<u16>| {
+            let mut entries = vec![entry(0x00FE, 4, 1, new_subfile.to_le_bytes())];
+            if let Some(photo) = photometric {
+                let mut field = [0u8; 4];
+                field[..2].copy_from_slice(&photo.to_le_bytes());
+                entries.push(entry(0x0106, 3, 1, field));
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for e in &entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            rgb(d)
+        };
+        for (new_subfile, photometric, label) in [
+            (4, None, "pin: mask alone"),
+            (5, None, "pin: reduced mask alone"),
+            (6, None, "pin: page mask alone"),
+            (7, None, "pin: reduced page mask alone"),
+            (0, Some(2), "pin: full beside RGB photometric"),
+            (1, Some(2), "pin: reduced beside RGB photometric"),
+            (2, Some(0), "pin: page beside gray photometric"),
+            (3, Some(6), "pin: reduced page beside YCbCr photometric"),
+        ] {
+            add(&case(new_subfile, photometric), true, label);
+        }
+        for (new_subfile, photometric, label) in [
+            (4, Some(2), "mask beside RGB photometric"),
+            (5, Some(2), "reduced mask beside RGB photometric"),
+            (6, Some(2), "page mask beside RGB photometric"),
+            (7, Some(2), "reduced page mask beside RGB photometric"),
+            (4, Some(0), "mask beside gray photometric"),
+            (4, Some(6), "mask beside YCbCr photometric"),
+        ] {
+            add(&case(new_subfile, photometric), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf NewSubfileType mask cases wrong: {bad:?}"
+        );
+    }
 }
