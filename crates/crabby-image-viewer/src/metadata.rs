@@ -202,6 +202,51 @@ fn jpeg_scans_have_entropy(data: &[u8]) -> bool {
     }
 }
 
+/// EXIF payload is a TIFF blob at all (byte order,
+/// magic, first IFD inside the payload). Deliberately
+/// not audit-clean: audit is stricter than the EXIF
+/// reader (odd IFD offsets in real-world blobs), so
+/// gating claims on sub-audit voided readable EXIF.
+fn exif_blob_shape_ok(body: &[u8]) -> bool {
+    let le = if body.starts_with(b"II") {
+        true
+    } else if body.starts_with(b"MM") {
+        false
+    } else {
+        return false;
+    };
+    let u16v = |at: usize| -> Option<u16> {
+        let b: [u8; 2] = body.get(at..at + 2)?.try_into().ok()?;
+        Some(if le {
+            u16::from_le_bytes(b)
+        } else {
+            u16::from_be_bytes(b)
+        })
+    };
+    let u32v = |at: usize| -> Option<u32> {
+        let b: [u8; 4] = body.get(at..at + 4)?.try_into().ok()?;
+        Some(if le {
+            u32::from_le_bytes(b)
+        } else {
+            u32::from_be_bytes(b)
+        })
+    };
+    let u64v = |at: usize| -> Option<u64> {
+        let b: [u8; 8] = body.get(at..at + 8)?.try_into().ok()?;
+        Some(if le {
+            u64::from_le_bytes(b)
+        } else {
+            u64::from_be_bytes(b)
+        })
+    };
+    let ifd = match u16v(2) {
+        Some(42) => u32v(4).unwrap_or(0) as u64,
+        Some(43) => u64v(8).unwrap_or(0),
+        _ => return false,
+    };
+    ifd > 0 && ifd < body.len() as u64
+}
+
 /// Locate the embedded XMP packet, if any.
 /// A metadata claim needs an image to attach to: header-
 /// only stubs (JPEG without frame/scan, PNG without IDAT,
@@ -223,7 +268,29 @@ pub(crate) fn container_has_image(data: &[u8]) -> bool {
         let mut dqt: Vec<u8> = Vec::new();
         let mut dht: Vec<u8> = Vec::new();
         let mut dac: Vec<u8> = Vec::new();
+        // Proof27 parity: the strip/embed coding-state
+        // validation (component ids/sampling, table
+        // redefinition, scan shape, JFIF/JFXX placement,
+        // DRI shape) plus duplicate JFIF, DAC in a
+        // Huffman process, and malformed EXIF APP1 all
+        // audit/refuse while the reader claimed.
+        let mut coding = JpegCodingState::default();
+        let mut seen_jfif = false;
         let ok = walk_jpeg_segments_pub(data, &mut |marker, seg| {
+            if validate_jpeg_coding_segment(marker, seg, "reader gate").is_err()
+                || coding.observe(marker, seg, "reader gate").is_err()
+            {
+                bad = true;
+            }
+            if marker == 0xE0 && seg.starts_with(b"JFIF\0") {
+                if seen_jfif {
+                    bad = true;
+                }
+                seen_jfif = true;
+            }
+            if marker == 0xE1 && seg.starts_with(b"Exif\0\0") && !exif_blob_shape_ok(&seg[6..]) {
+                bad = true;
+            }
             match marker {
                 0xC8 | 0xDE => bad = true, // JPG / DHP reserved
                 0xDB => {
@@ -335,7 +402,8 @@ pub(crate) fn container_has_image(data: &[u8]) -> bool {
                 _ => {}
             }
         });
-        ok && sof && sos && !bad && jpeg_scans_have_entropy(data)
+        let arithmetic = matches!(sof_marker, 0xC9 | 0xCA | 0xCB);
+        ok && sof && sos && !bad && (dac.is_empty() || arithmetic) && jpeg_scans_have_entropy(data)
     } else if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
         let mut pos = 8usize;
         let (mut ihdr, mut idat, mut iend) = (false, false, false);
@@ -343,6 +411,21 @@ pub(crate) fn container_has_image(data: &[u8]) -> bool {
         let mut idat_stream: Vec<u8> = Vec::new();
         let mut palette_entries: Option<usize> = None;
         let mut seen_any_idat = false;
+        // Proof27 parity with audit: chunk-type shape,
+        // CRC on every chunk, duplicate singletons,
+        // ancillary placement/values, PLTE shape for
+        // every colour type, APNG structure, and split
+        // IDAT all audit as errors while the reader
+        // claimed the packet.
+        let mut seen_singletons: Vec<[u8; 4]> = Vec::new();
+        let mut seen_plte = false;
+        let mut idat_ended = false;
+        let mut actl_frames: Option<u32> = None;
+        let mut fctl_count = 0u32;
+        let mut seq_expected = 0u32;
+        let mut current_frame: Option<(u32, u32)> = None;
+        let mut fdat_frames: Vec<(u32, u32, u32, Vec<u8>)> = Vec::new();
+        let mut splt_names: Vec<Vec<u8>> = Vec::new();
         while pos + 8 <= data.len() {
             let len = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
             let kind = &data[pos + 4..pos + 8];
@@ -421,6 +504,175 @@ pub(crate) fn container_has_image(data: &[u8]) -> bool {
                     idat_stream.extend_from_slice(&data[pos + 8..pos + 8 + len]);
                 }
             }
+            {
+                let kind4: [u8; 4] = kind.try_into().unwrap();
+                let body = &data[pos + 8..pos + 8 + len];
+                if !kind.iter().all(|b| b.is_ascii_alphabetic()) || kind[2].is_ascii_lowercase() {
+                    return false; // bad / reserved-bit chunk type
+                }
+                if kind[0].is_ascii_uppercase()
+                    && !matches!(kind, b"IHDR" | b"PLTE" | b"IDAT" | b"IEND")
+                {
+                    return false; // unknown critical chunk
+                }
+                let stored = u32::from_be_bytes(data[end - 4..end].try_into().unwrap());
+                if crate::hostile::crc32(&data[pos + 4..pos + 8 + len]) != stored {
+                    return false; // CRC on every chunk, not just relied-on ones
+                }
+                if matches!(
+                    kind,
+                    b"PLTE"
+                        | b"iCCP"
+                        | b"sRGB"
+                        | b"gAMA"
+                        | b"cHRM"
+                        | b"tRNS"
+                        | b"bKGD"
+                        | b"pHYs"
+                        | b"eXIf"
+                        | b"sBIT"
+                        | b"hIST"
+                        | b"cICP"
+                        | b"mDCv"
+                        | b"cLLI"
+                        | b"tIME"
+                        | b"oFFs"
+                        | b"pCAL"
+                        | b"sCAL"
+                        | b"sTER"
+                ) {
+                    if seen_singletons.contains(&kind4) {
+                        return false; // duplicate singleton
+                    }
+                    seen_singletons.push(kind4);
+                }
+                if seen_any_idat && kind != b"IDAT" && kind != b"IEND" {
+                    idat_ended = true;
+                }
+                if kind == b"IDAT" && idat_ended {
+                    return false; // split IDAT
+                }
+                let ancillary_len: Option<usize> = match kind {
+                    b"gAMA" => Some(4),
+                    b"sRGB" => Some(1),
+                    b"cHRM" => Some(32),
+                    b"cICP" => Some(4),
+                    b"mDCv" => Some(24),
+                    b"cLLI" => Some(8),
+                    b"pHYs" => Some(9),
+                    _ => None,
+                };
+                if let Some(want) = ancillary_len {
+                    if len != want || seen_any_idat || (seen_plte && kind != b"pHYs") {
+                        return false;
+                    }
+                }
+                match kind {
+                    b"pHYs" if body[8] > 1 => return false,
+                    b"sRGB" if body[0] > 3 => return false,
+                    b"tIME" => {
+                        if len != 7 {
+                            return false;
+                        }
+                        let year = u16::from_be_bytes([body[0], body[1]]) as u32;
+                        let (month, day) = (body[2], body[3]);
+                        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+                        let days = match month {
+                            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+                            4 | 6 | 9 | 11 => 30,
+                            2 if leap => 29,
+                            2 => 28,
+                            _ => 0,
+                        };
+                        if days == 0
+                            || day == 0
+                            || day > days
+                            || body[4] >= 24
+                            || body[5] >= 60
+                            || body[6] > 60
+                        {
+                            return false;
+                        }
+                    }
+                    b"tRNS" if matches!(ihdr_facts.3, 4 | 6) || seen_any_idat => return false,
+                    b"bKGD" | b"hIST" | b"eXIf" if seen_any_idat => return false,
+                    b"sBIT" if seen_plte || seen_any_idat => return false,
+                    b"sPLT" => {
+                        if seen_any_idat {
+                            return false;
+                        }
+                        if let Some(nul) = body.iter().position(|&b| b == 0) {
+                            let name = body[..nul].to_vec();
+                            if splt_names.contains(&name) {
+                                return false; // duplicate sPLT palette name
+                            }
+                            splt_names.push(name);
+                        }
+                    }
+                    b"PLTE" => {
+                        if seen_plte
+                            || seen_any_idat
+                            || len == 0
+                            || len % 3 != 0
+                            || len > 768
+                            || matches!(ihdr_facts.3, 0 | 4)
+                        {
+                            return false;
+                        }
+                        seen_plte = true;
+                    }
+                    b"acTL" => {
+                        if actl_frames.is_some() || seen_any_idat || seen_plte || len != 8 {
+                            return false;
+                        }
+                        let frames = u32::from_be_bytes(body[0..4].try_into().unwrap());
+                        if frames == 0 {
+                            return false;
+                        }
+                        actl_frames = Some(frames);
+                    }
+                    b"fcTL" => {
+                        if actl_frames.is_none() || len != 26 {
+                            return false;
+                        }
+                        let be32 =
+                            |at: usize| u32::from_be_bytes(body[at..at + 4].try_into().unwrap());
+                        if be32(0) != seq_expected {
+                            return false;
+                        }
+                        seq_expected = seq_expected.wrapping_add(1);
+                        let (fw, fh, fx, fy) = (be32(4), be32(8), be32(12), be32(16));
+                        if fw == 0
+                            || fh == 0
+                            || fx as u64 + fw as u64 > ihdr_facts.0 as u64
+                            || fy as u64 + fh as u64 > ihdr_facts.1 as u64
+                            || body[24] > 2
+                            || body[25] > 1
+                        {
+                            return false;
+                        }
+                        fctl_count += 1;
+                        current_frame = Some((fw, fh));
+                    }
+                    b"fdAT" => {
+                        if actl_frames.is_none() || fctl_count == 0 || len < 4 {
+                            return false;
+                        }
+                        if u32::from_be_bytes(body[0..4].try_into().unwrap()) != seq_expected {
+                            return false;
+                        }
+                        seq_expected = seq_expected.wrapping_add(1);
+                        let (fw, fh) = current_frame.unwrap_or((0, 0));
+                        match fdat_frames.last_mut() {
+                            Some((frame, _, _, stream)) if *frame == fctl_count => {
+                                stream.extend_from_slice(&body[4..]);
+                            }
+                            _ => fdat_frames.push((fctl_count, fw, fh, body[4..].to_vec())),
+                        }
+                    }
+                    _ => {}
+                }
+            }
             if kind == b"IEND" {
                 // Exact end: bytes after IEND are appended
                 // data the claim does not describe.
@@ -431,6 +683,19 @@ pub(crate) fn container_has_image(data: &[u8]) -> bool {
         }
         if !(ihdr && idat && iend) {
             return false;
+        }
+        if actl_frames.is_some_and(|frames| frames != fctl_count) {
+            return false; // acTL count disagrees with fcTL count
+        }
+        for (_, fw, fh, stream) in &fdat_frames {
+            let Some(expected) = png_raw_size(*fw, *fh, ihdr_facts.2, ihdr_facts.3, ihdr_facts.4)
+            else {
+                return false;
+            };
+            match inflate_zlib_exact(stream, expected + 1) {
+                Some(raw) if raw.len() == expected => {}
+                _ => return false, // fdAT does not inflate to its frame
+            }
         }
         // The IDAT stream must inflate to exactly the
         // IHDR geometry: junk IDAT bytes reported XMP
@@ -499,6 +764,13 @@ pub(crate) fn container_has_image(data: &[u8]) -> bool {
         let mut have: Vec<[u8; 4]> = Vec::new();
         let mut still_alpha = false;
         let mut frame_alpha = false;
+        // Proof27 parity: duplicate singletons, ALPH
+        // placement/shape, ICCP placement, ANIM pairing
+        // and length, metadata between frames, ANMF
+        // sub-chunk structure, pad/FourCC framing, and
+        // EXIF payload shape all audit as errors while
+        // the reader claimed the packet.
+        let mut metadata_after_anmf = false;
         let mut pos = 12usize;
         while pos + 8 <= end {
             let kind: [u8; 4] = data[pos..pos + 4].try_into().unwrap();
@@ -506,11 +778,42 @@ pub(crate) fn container_has_image(data: &[u8]) -> bool {
             let Some(body) = data.get(pos + 8..pos + 8 + len) else {
                 return false;
             };
+            if !kind.iter().all(|b| (0x20..=0x7E).contains(b)) {
+                return false; // non-printable FourCC
+            }
+            if len % 2 == 1 && data.get(pos + 8 + len).is_some_and(|&b| b != 0) {
+                return false; // nonzero pad byte
+            }
+            if matches!(
+                &kind,
+                b"VP8X" | b"VP8 " | b"VP8L" | b"ICCP" | b"EXIF" | b"XMP " | b"ANIM" | b"ALPH"
+            ) && have.contains(&kind)
+            {
+                return false; // duplicate singleton chunk
+            }
+            if matches!(&kind, b"EXIF" | b"XMP " | b"ICCP") && body.is_empty() {
+                return false; // empty metadata chunk
+            }
             if matches!(&kind, b"EXIF" | b"XMP ") && still.is_none() && frames == 0 {
                 return false; // metadata before the image chunk
             }
+            if matches!(&kind, b"EXIF" | b"XMP ") && frames > 0 {
+                metadata_after_anmf = true;
+            }
+            if &kind == b"EXIF" && !exif_blob_shape_ok(body) {
+                return false; // EXIF payload is not a TIFF blob
+            }
+            if &kind == b"ICCP" && (still.is_some() || frames > 0 || have.contains(b"ANIM")) {
+                return false; // ICCP after the image/animation
+            }
             if &kind == b"ALPH" {
+                if still.is_some() || frames > 0 || !crate::hostile::webp_alph_ok(body) {
+                    return false; // ALPH after image / malformed
+                }
                 still_alpha = true;
+            }
+            if &kind == b"ANIM" && (body.len() != 6 || frames > 0 || still.is_some()) {
+                return false; // bad ANIM length / order
             }
             have.push(kind);
             match &kind {
@@ -532,7 +835,7 @@ pub(crate) fn container_has_image(data: &[u8]) -> bool {
                     // not beside animation frames: a second
                     // (or mixed-kind) image is ambiguous,
                     // not first-wins.
-                    if still.is_some() || frames > 0 {
+                    if still.is_some() || frames > 0 || have.contains(b"ANIM") {
                         return false;
                     }
                     let Some(dims) = crate::hostile::webp_image_dims(&kind, body) else {
@@ -558,7 +861,12 @@ pub(crate) fn container_has_image(data: &[u8]) -> bool {
                     still = Some(dims);
                 }
                 b"ANMF" => {
-                    if still.is_some() || body.len() < 16 {
+                    if still.is_some()
+                        || body.len() < 16
+                        || !have.contains(b"ANIM")
+                        || metadata_after_anmf
+                        || body[15] & !0b11 != 0
+                    {
                         return false;
                     }
                     let (fx, fy, fw, fh) = webp_frame_rect(&body[..16]);
@@ -567,14 +875,30 @@ pub(crate) fn container_has_image(data: &[u8]) -> bool {
                     }
                     let mut sub = &body[16..];
                     let mut frame_image = false;
+                    let mut frame_alph = false;
+                    let mut frame_vp8l = false;
                     while sub.len() >= 8 {
                         let sub_kind: [u8; 4] = sub[0..4].try_into().unwrap();
                         let sub_len = u32::from_le_bytes(sub[4..8].try_into().unwrap()) as usize;
                         let Some(sub_body) = sub.get(8..8 + sub_len) else {
                             return false;
                         };
+                        if !matches!(&sub_kind, b"ALPH" | b"VP8 " | b"VP8L") {
+                            return false; // unknown ANMF sub-chunk
+                        }
+                        if sub_len % 2 == 1 && sub.get(8 + sub_len).is_some_and(|&b| b != 0) {
+                            return false; // nonzero sub-chunk pad
+                        }
                         if &sub_kind == b"ALPH" {
+                            if frame_alph || frame_image || !crate::hostile::webp_alph_ok(sub_body)
+                            {
+                                return false;
+                            }
+                            frame_alph = true;
                             frame_alpha = true;
+                        }
+                        if &sub_kind == b"VP8L" {
+                            frame_vp8l = true;
                         }
                         if matches!(&sub_kind, b"VP8 " | b"VP8L") {
                             if frame_image
@@ -605,7 +929,7 @@ pub(crate) fn container_has_image(data: &[u8]) -> bool {
                         }
                         sub = &sub[next..];
                     }
-                    if !sub.is_empty() || !frame_image {
+                    if !sub.is_empty() || !frame_image || (frame_alph && frame_vp8l) {
                         return false;
                     }
                     frames += 1;
@@ -634,6 +958,9 @@ pub(crate) fn container_has_image(data: &[u8]) -> bool {
                     return false;
                 }
             }
+        }
+        if have.contains(b"ANIM") && frames == 0 {
+            return false; // ANIM with no ANMF frames
         }
         match (still, frames, canvas) {
             // A still image must be the canvas the VP8X
@@ -773,18 +1100,30 @@ pub(crate) fn tiff_has_image(data: &[u8]) -> bool {
         }
         Some(out)
     };
+    // Proof27 parity: out-of-order/duplicate entries,
+    // unknown field types, and zero-count entries audit
+    // as errors; the zero-count skip also evaded the
+    // duplicate-geometry check below.
+    let mut prev_tag: Option<u16> = None;
     for i in 0..count {
         let at = ifd + header + i * entry_size;
         let (Some(tag), Some(typ)) = (u16v(at), u16v(at + 2)) else {
             return false;
         };
+        if prev_tag.is_some_and(|prev| tag <= prev) {
+            return false; // entries not in ascending tag order
+        }
+        prev_tag = Some(tag);
+        if !(1..=13).contains(&typ) && !(big && matches!(typ, 16 | 17 | 18)) {
+            return false; // unknown field type
+        }
         let n = if big {
             u64v(at + 4).unwrap_or(0)
         } else {
             u32v(at + 4).unwrap_or(0) as u64
         };
         if n == 0 {
-            continue;
+            return false;
         }
         // Duplicate geometry/strip tags are ambiguous:
         // entry order decided the gate (first width 0,
@@ -816,6 +1155,41 @@ pub(crate) fn tiff_has_image(data: &[u8]) -> bool {
             324 => tile_offsets = segment_values(at, typ, n),
             325 => tile_counts = segment_values(at, typ, n),
             _ => {}
+        }
+    }
+    // The next-IFD chain must terminate inside the
+    // file: a cycle or a pointer past EOF audits as an
+    // error while the gate never read the pointer.
+    {
+        let mut visited = vec![ifd];
+        let (mut at_ifd, mut at_count) = (ifd, count);
+        loop {
+            let next_at = at_ifd + header + at_count * entry_size;
+            let next = if big {
+                usize::try_from(u64v(next_at).unwrap_or(0)).unwrap_or(usize::MAX)
+            } else {
+                u32v(next_at).unwrap_or(0) as usize
+            };
+            if next == 0 {
+                break;
+            }
+            if next >= data.len() || visited.contains(&next) || visited.len() > 1024 {
+                return false;
+            }
+            visited.push(next);
+            at_count = if big {
+                usize::try_from(u64v(next).unwrap_or(0)).unwrap_or(usize::MAX)
+            } else {
+                u16v(next).unwrap_or(0) as usize
+            };
+            if at_count > 512
+                || next
+                    .checked_add(header + at_count * entry_size + if big { 8 } else { 4 })
+                    .is_none_or(|end| end > data.len())
+            {
+                return false;
+            }
+            at_ifd = next;
         }
     }
     // Every declared segment extent must lie inside the
@@ -6308,6 +6682,7 @@ fn embed_png(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), String
     let mut prev_was_idat = false;
     let mut stream_check = PngStreamCheck::default();
     let mut apng_check = ApngCheck::default();
+    let mut ancillary_inflate_budget = crate::hostile::PNG_ANCILLARY_INFLATE_BUDGET;
     // IHDR facts the fixed-size ancillary shapes check
     // against, mirroring strip_png.
     let (mut bit_depth, mut color_type) = (8u8, 2u8);
@@ -6411,7 +6786,11 @@ fn embed_png(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), String
             }
             b"gAMA" | b"cHRM" | b"pHYs" | b"cICP" | b"mDCv" | b"tEXt" | b"zTXt" | b"iTXt"
             | b"iCCP" | b"sPLT" | b"oFFs" | b"gIFg" | b"gIFt" | b"gIFx" | b"pCAL" | b"sCAL"
-            | b"cLLI" | b"tIME" | b"sTER" => !crate::hostile::png_ancillary_value_ok(kind, body),
+            | b"cLLI" | b"tIME" | b"sTER" => !crate::hostile::png_ancillary_value_ok_budget(
+                kind,
+                body,
+                &mut ancillary_inflate_budget,
+            ),
             b"sRGB" => len != 1 || body[0] > 3,
             b"acTL" => len != 8,
             b"fcTL" => len != 26,

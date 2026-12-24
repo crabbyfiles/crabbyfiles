@@ -1941,6 +1941,20 @@ fn png_keyword_ok(keyword: &[u8]) -> bool {
 /// text-chunk keyword/framing, iCCP name/compression/
 /// profile exactness. Shared by audit and strip/embed.
 pub(crate) fn png_ancillary_value_ok(kind: &[u8], body: &[u8]) -> bool {
+    let mut budget = PNG_ANCILLARY_INFLATE_BUDGET;
+    png_ancillary_value_ok_budget(kind, body, &mut budget)
+}
+
+/// Aggregate ancillary-inflate budget across one PNG
+/// walk (proof27): each zTXt/compressed-iTXt chunk was
+/// capped at 16 MiB alone, so 24 of them inflated
+/// 384 MiB in audit from a ~2.5 MB file. Past the
+/// aggregate budget the chunk is not value-ok (audit
+/// errors, strip/embed refuse) rather than silently
+/// unexamined.
+pub(crate) const PNG_ANCILLARY_INFLATE_BUDGET: usize = 16 * 1024 * 1024;
+
+pub(crate) fn png_ancillary_value_ok_budget(kind: &[u8], body: &[u8], budget: &mut usize) -> bool {
     let be32 = |at: usize| -> u32 {
         body.get(at..at + 4)
             .map(|b| u32::from_be_bytes(b.try_into().unwrap()))
@@ -1987,10 +2001,27 @@ pub(crate) fn png_ancillary_value_ok(kind: &[u8], body: &[u8]) -> bool {
             // every byte: a tail past its end smuggled
             // payload in a chunk embed certifies.
             Some(nul) => {
-                png_keyword_ok(&body[..nul])
-                    && body.get(nul + 1) == Some(&0)
-                    && crate::metadata::inflate_zlib_exact(&body[nul + 2..], 16 * 1024 * 1024 + 1)
-                        .is_some_and(|text| text.len() <= 16 * 1024 * 1024)
+                if !png_keyword_ok(&body[..nul]) || body.get(nul + 1) != Some(&0) {
+                    return false;
+                }
+                if *budget == 0 {
+                    return false; // budget spent: do not walk the stream
+                }
+                let cap = (*budget).min(16 * 1024 * 1024);
+                match crate::metadata::inflate_zlib_exact(&body[nul + 2..], cap + 1) {
+                    Some(text) if text.len() <= cap => {
+                        *budget -= text.len();
+                        true
+                    }
+                    _ => {
+                        // A refused over-cap stream still
+                        // cost a full walk; exhaust the
+                        // budget so repeats are refused
+                        // without re-walking.
+                        *budget = 0;
+                        false
+                    }
+                }
             }
             None => false,
         },
@@ -2030,8 +2061,20 @@ pub(crate) fn png_ancillary_value_ok(kind: &[u8], body: &[u8]) -> bool {
             }
             let text = &after_lang[trans_end + 1..];
             if rest[0] == 1 {
-                crate::metadata::inflate_zlib_exact(text, 16 * 1024 * 1024 + 1)
-                    .is_some_and(|t| t.len() <= 16 * 1024 * 1024 && std::str::from_utf8(&t).is_ok())
+                if *budget == 0 {
+                    return false;
+                }
+                let cap = (*budget).min(16 * 1024 * 1024);
+                match crate::metadata::inflate_zlib_exact(text, cap + 1) {
+                    Some(t) if t.len() <= cap && std::str::from_utf8(&t).is_ok() => {
+                        *budget -= t.len();
+                        true
+                    }
+                    _ => {
+                        *budget = 0;
+                        false
+                    }
+                }
             } else {
                 std::str::from_utf8(text).is_ok()
             }
@@ -2188,6 +2231,7 @@ pub fn png_chunks(data: &[u8]) -> (Vec<PngChunk>, AuditReport) {
     let mut frame_has_data = true;
     let mut splt_names: HashSet<Vec<u8>> = HashSet::new();
     let mut seen_xmp_carrier = false;
+    let mut ancillary_inflate_budget = PNG_ANCILLARY_INFLATE_BUDGET;
     let mut trns_before_plte = false;
     let mut bkgd_before_plte = false;
     let mut interlace = 0u8;
@@ -2471,7 +2515,7 @@ pub fn png_chunks(data: &[u8]) -> (Vec<PngChunk>, AuditReport) {
                 | b"tIME"
                 | b"sTER"
                 | b"gIFx"
-        ) && !png_ancillary_value_ok(&kind, body)
+        ) && !png_ancillary_value_ok_budget(&kind, body, &mut ancillary_inflate_budget)
         {
             report.error(
                 "png-bad-ancillary-value",
@@ -3093,7 +3137,12 @@ pub fn audit_webp(data: &[u8]) -> AuditReport {
         return report;
     }
     let riff_size = le_u32(data, 4).unwrap_or(0) as u64;
-    if riff_size + 8 != data.len() as u64 {
+    // RIFF size 0 is the streaming placeholder reader,
+    // strip, and embed accept when chunks tile the file
+    // exactly (proof27); a nonzero mismatch still
+    // errors, and size-0 with trailing bytes is caught
+    // by the chunk walk below.
+    if riff_size != 0 && riff_size + 8 != data.len() as u64 {
         report.error(
             "webp-riff-size-mismatch",
             format!(
@@ -3330,6 +3379,7 @@ pub fn audit_webp(data: &[u8]) -> AuditReport {
                 // while readers last-win or leak them.
                 let mut sub = &body[16..];
                 let (mut images, mut alphs) = (0usize, 0usize);
+                let mut frame_vp8l = false;
                 while sub.len() >= 8 {
                     let sub_kind: [u8; 4] = sub[0..4].try_into().unwrap();
                     let sub_len = le_u32(sub, 4).unwrap_or(0) as usize;
@@ -3350,6 +3400,9 @@ pub fn audit_webp(data: &[u8]) -> AuditReport {
                     match &sub_kind {
                         b"VP8 " | b"VP8L" => {
                             images += 1;
+                            if &sub_kind == b"VP8L" {
+                                frame_vp8l = true;
+                            }
                             if &sub_kind == b"VP8L"
                                 && sub_len >= 5
                                 && sub[8] == 0x2F
@@ -3401,6 +3454,12 @@ pub fn audit_webp(data: &[u8]) -> AuditReport {
                     report.error(
                         "webp-anmf-duplicate-image",
                         "ANMF frame carries duplicate image/alpha sub-chunks",
+                    );
+                }
+                if alphs > 0 && frame_vp8l {
+                    report.error(
+                        "webp-anmf-alph-with-vp8l",
+                        "ANMF ALPH sub-chunk beside VP8L (lossless alpha is in the bitstream)",
                     );
                 }
                 if !sub.is_empty() {
@@ -4563,6 +4622,8 @@ impl TiffAudit<'_> {
         ifd_extents: &mut Vec<(usize, usize)>,
         value_extents: &mut Vec<(u16, u16, u64, usize, usize)>,
         segment_extents: &mut Vec<(usize, usize)>,
+        segment_seen: &mut HashSet<(usize, usize)>,
+        segment_arrays_seen: &mut HashSet<(usize, usize, u64, usize, usize, u64)>,
     ) -> (usize, Vec<(usize, IfdKind)>) {
         let mut sub_ifds = Vec::new();
         if at == 0 {
@@ -5170,12 +5231,25 @@ impl TiffAudit<'_> {
                 }
             };
             if let (Some(offsets), Some(counts)) = (array(off_tag), array(count_tag)) {
+                // The identical array pair shared by
+                // chained IFDs was already extent-audited;
+                // re-walking it per page is the
+                // amplification, not just re-pushing.
+                if !segment_arrays_seen.insert((
+                    offsets.0, offsets.1, offsets.2, counts.0, counts.1, counts.2,
+                )) {
+                    continue;
+                }
                 // Identical extents (legal strip dedup, and
                 // the >100k-strip shape) collapse here so
                 // the sweep-line cross-checks stay small;
                 // distinct extents are bounded by the array
-                // bytes present in the file.
-                let mut seen: HashSet<(usize, usize)> = HashSet::new();
+                // bytes present in the file. The dedup set
+                // is global across IFDs (proof27): chained
+                // IFDs sharing one strip array re-pushed
+                // every extent per page (20M extents from
+                // a 400 KB file, cloned and sorted below).
+                let seen = &mut *segment_seen;
                 for k in 0..offsets.2.min(counts.2) {
                     let (off, len) = (value_at(offsets, k), value_at(counts, k));
                     if let (Ok(start), Ok(len)) = (usize::try_from(off), usize::try_from(len)) {
@@ -5309,6 +5383,8 @@ fn audit_tiff_like(data: &[u8], format: &'static str) -> AuditReport {
     let mut ifd_extents: Vec<(usize, usize)> = Vec::new();
     let mut value_extents: Vec<(u16, u16, u64, usize, usize)> = Vec::new();
     let mut segment_extents: Vec<(usize, usize)> = Vec::new();
+    let mut segment_seen: HashSet<(usize, usize)> = HashSet::new();
+    let mut segment_arrays_seen: HashSet<(usize, usize, u64, usize, usize, u64)> = HashSet::new();
     while let Some((at, depth, kind)) = queue.pop() {
         let (next, subs) = t.audit_ifd(
             &mut report,
@@ -5319,6 +5395,8 @@ fn audit_tiff_like(data: &[u8], format: &'static str) -> AuditReport {
             &mut ifd_extents,
             &mut value_extents,
             &mut segment_extents,
+            &mut segment_seen,
+            &mut segment_arrays_seen,
         );
         for (sub, sub_kind) in subs {
             queue.push((sub, depth + 1, sub_kind));
