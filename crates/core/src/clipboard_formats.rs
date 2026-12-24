@@ -1627,6 +1627,37 @@ mod tests {
     }
 
     #[test]
+    fn seeded_mac_plist_non_container_nesting_is_not_entries() {
+        // Only `<string>` entries *directly* inside the top array
+        // are filenames, and only an `<array>` at plist level is
+        // that top array. Depth tracking that counts just
+        // `<array>`/`<dict>` misses every other element: an
+        // `<array>` nested in a dict (or spelled inside a
+        // `<string>`) before the real top array becomes the entry
+        // list and drops the real entries, and a `<string>`
+        // nested in any other element inside the top array is
+        // harvested as a file the sender never listed.
+        let text = "<plist version=\"1.0\">\n\
+                    <dict><key>files</key>\
+                    <array><string>/nested-array.txt</string></array></dict>\n\
+                    <string><array><string>/in-string.txt</string></array></string>\n\
+                    <array>\n\
+                    <string>/before.txt</string>\n\
+                    <key><string>/in-key.txt</string></key>\n\
+                    <foo><string>/in-foo.txt</string></foo>\n\
+                    <string>/after.txt</string>\n\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(parsed.paths, paths(&["/before.txt", "/after.txt"]));
+        // A dict-rooted plist whose only array is a dict value is
+        // not an NSFilenames payload at all.
+        let dict_root = "<plist version=\"1.0\"><dict><key>files</key>\
+                         <array><string>/nested.txt</string></array>\
+                         </dict></plist>";
+        assert!(decode_mac_filenames_plist(dict_root).is_none());
+    }
+
+    #[test]
     fn caps_and_dedupe() {
         let mut text = String::from("copy\n");
         for i in 0..(MAX_CLIPBOARD_PATHS + 5) {
