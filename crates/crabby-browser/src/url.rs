@@ -239,10 +239,18 @@ pub fn percent_encode(s: &str) -> String {
 /// once (UTF-8), then apply the UTS46 compatibility maps
 /// domain-to-ASCII performs before IDNA/IP parsing:
 /// ideographic dots (U+3002, U+FF61; U+FF0E is covered by
-/// the fullwidth range) to `.` and fullwidth ASCII
-/// (U+FF01..=U+FF5E) to ASCII, so a fullwidth spelling is
-/// the same host as the plain form (fullwidth loopback
-/// included), never a distinct origin. `None` on a
+/// the fullwidth range) to `.`, fullwidth ASCII
+/// (U+FF01..=U+FF5E) to ASCII, and the enclosed/script
+/// forms that map to plain ASCII alphanumerics (circled
+/// digits U+2460..=U+2473 and U+24EA, circled letters
+/// U+24B6..=U+24E9, squared capitals U+1F130..=U+1F149,
+/// superscript/subscript digits and the ASCII letters of
+/// that block), so such a spelling is the same host as
+/// the plain form (enclosed/script loopback included),
+/// never a distinct origin. Forms UTS46 maps to
+/// non-alphanumeric ASCII (parenthesized letters to
+/// `(a)`, superscript plus to `+`) are not mapped here
+/// and stay refused by the label rules. `None` on a
 /// malformed escape, non-UTF-8, or a decoded/mapped
 /// character that would conjure authority structure (`/`,
 /// `@`, `:`, brackets, space, controls) -- decoding must
@@ -267,15 +275,62 @@ fn decode_host_spelling(host: &str) -> Option<String> {
     let decoded = String::from_utf8(out).ok()?;
     // Map first, then check: a fullwidth slash/@/colon
     // becomes the forbidden ASCII form and is refused,
-    // exactly like its percent-encoded spelling.
-    let mapped: String = decoded
-        .chars()
-        .map(|c| match c {
-            '\u{3002}' | '\u{ff61}' => '.',
-            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xff01 + 0x21).unwrap_or(c),
-            c => c,
-        })
-        .collect();
+    // exactly like its percent-encoded spelling. Circled
+    // 10..=20 expand to two ASCII digits, so this builds
+    // a string rather than mapping char to char.
+    let mut mapped = String::with_capacity(decoded.len());
+    for c in decoded.chars() {
+        match c {
+            '\u{3002}' | '\u{ff61}' => mapped.push('.'),
+            '\u{ff01}'..='\u{ff5e}' => {
+                mapped.push(char::from_u32(c as u32 - 0xff01 + 0x21).unwrap_or(c))
+            }
+            // Circled digits 1..=20, then circled zero.
+            '\u{2460}'..='\u{2473}' => {
+                mapped.push_str(&(c as u32 - 0x2460 + 1).to_string());
+            }
+            '\u{24ea}' => mapped.push('0'),
+            // Circled capitals, circled smalls, squared capitals.
+            '\u{24b6}'..='\u{24cf}' => {
+                mapped.push(char::from_u32(c as u32 - 0x24b6 + 'A' as u32).unwrap_or(c))
+            }
+            '\u{24d0}'..='\u{24e9}' => {
+                mapped.push(char::from_u32(c as u32 - 0x24d0 + 'a' as u32).unwrap_or(c))
+            }
+            '\u{1f130}'..='\u{1f149}' => {
+                mapped.push(char::from_u32(c as u32 - 0x1f130 + 'A' as u32).unwrap_or(c))
+            }
+            // Superscript digits (1/2/3 live in Latin-1).
+            '\u{2070}' => mapped.push('0'),
+            '\u{b9}' => mapped.push('1'),
+            '\u{b2}' => mapped.push('2'),
+            '\u{b3}' => mapped.push('3'),
+            '\u{2074}'..='\u{2079}' => {
+                mapped.push(char::from_u32(c as u32 - 0x2074 + '4' as u32).unwrap_or(c))
+            }
+            // Subscript digits.
+            '\u{2080}'..='\u{2089}' => {
+                mapped.push(char::from_u32(c as u32 - 0x2080 + '0' as u32).unwrap_or(c))
+            }
+            // Superscript/subscript letters that are ASCII
+            // (U+2094 schwa is not, and stays unmapped).
+            '\u{2071}' => mapped.push('i'),
+            '\u{207f}' => mapped.push('n'),
+            '\u{2090}' => mapped.push('a'),
+            '\u{2091}' => mapped.push('e'),
+            '\u{2092}' => mapped.push('o'),
+            '\u{2093}' => mapped.push('x'),
+            '\u{2095}' => mapped.push('h'),
+            '\u{2096}' => mapped.push('k'),
+            '\u{2097}' => mapped.push('l'),
+            '\u{2098}' => mapped.push('m'),
+            '\u{2099}' => mapped.push('n'),
+            '\u{209a}' => mapped.push('p'),
+            '\u{209b}' => mapped.push('s'),
+            '\u{209c}' => mapped.push('t'),
+            c => mapped.push(c),
+        }
+    }
     if mapped.chars().any(|c| {
         c.is_control()
             || matches!(
@@ -2487,7 +2542,7 @@ mod tests {
             ),
             // Squared capital letters (U+1F130..=U+1F149).
             (
-                "https://\u{1f134}\u{1f141}\u{1f130}\u{1f13c}\u{1f13f}\u{1f13b}\u{1f134}.com/a",
+                "https://\u{1f134}\u{1f147}\u{1f130}\u{1f13c}\u{1f13f}\u{1f13b}\u{1f134}.com/a",
                 "example.com",
             ),
             // Circled 10/20 expand to two ASCII digits.
@@ -2500,10 +2555,7 @@ mod tests {
                 "https://\u{2095}\u{2092}\u{209b}\u{209c}.example.com/a",
                 "host.example.com",
             ),
-            (
-                "https://\u{2071}\u{207f}.example.com/a",
-                "in.example.com",
-            ),
+            ("https://\u{2071}\u{207f}.example.com/a", "in.example.com"),
             // Percent-encoded UTF-8 circled decodes, then maps.
             ("https://%e2%93%94xample.com/a", "example.com"),
         ] {
