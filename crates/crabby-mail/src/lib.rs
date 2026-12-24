@@ -11617,4 +11617,104 @@ mod address_list_corpus_912_tests {
             assert_eq!(emails(raw), *expected, "input {raw:?}");
         }
     }
+
+    /// Issue #912 follow-up: the unterminated-tag resync
+    /// above only fires after a closed angle-addr. The same
+    /// tag after a bare mailbox (`maya@example.com
+    /// [EXTERNAL, sam@example.com`) still swallows the rest
+    /// of the field: the ','/';' is treated as tag data,
+    /// the bracket never closes, and the whole tail --
+    /// valid neighbours included -- is dropped. A separator
+    /// inside a tag that follows a complete mailbox token
+    /// must end that entry instead: the broken entry keeps
+    /// its existing reading (a trailing tag after a bare
+    /// mailbox is refused, closed or not), and its
+    /// neighbours survive. A separator inside a tag before
+    /// any mailbox (a display-name tag) is still tag data.
+    #[test]
+    fn issue912_unterminated_tag_after_bare_mailbox_resyncs() {
+        let cases: &[(&str, &[&str])] = &[
+            // Missing ']' after a bare mailbox: the separator
+            // inside the tag still separates.
+            (
+                "maya@example.com [EXTERNAL, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@example.com [EXTERNAL; sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "x@w.com, maya@example.com [EXTERNAL, sam@example.com, lee@example.com",
+                &["x@w.com", "sam@example.com", "lee@example.com"],
+            ),
+            (
+                "Team: maya@example.com [tag; sam@example.com; lee@example.com",
+                &["sam@example.com", "lee@example.com"],
+            ),
+            // Domain-literal and quoted-local bare mailboxes
+            // are complete mailbox tokens too.
+            (
+                "maya@[127.0.0.1] [tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "\"a,b\"@example.com [tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // A closed tag before the mailbox does not matter;
+            // the mailbox token before the open tag does.
+            (
+                "[EXTERNAL] maya@example.com [tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // Closed tags after a bare mailbox keep their
+            // existing reading: that entry is refused, its
+            // neighbours survive either way.
+            (
+                "maya@example.com [Ops, Team], sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@example.com [tag], sam@example.com",
+                &["sam@example.com"],
+            ),
+            // A separator inside a tag before any mailbox is
+            // still tag data, including in the entry after a
+            // resync (the resync state must reset).
+            (
+                "[Ops, Team] Maya <maya@example.com>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "Maya Chen [Ops, Team] <maya@example.com>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@example.com [tag, [Ops, Team] Bob <bob@example.com>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // No separator after the broken entry: the
+            // unterminated tail is still not trusted, and
+            // completed neighbours are kept.
+            ("maya@example.com [EXTERNAL", &[]),
+            (
+                "sam@example.com, maya@example.com [EXTERNAL",
+                &["sam@example.com"],
+            ),
+            // Plain bare mailboxes and closed tags are
+            // unchanged.
+            (
+                "maya@example.com, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "[EXTERNAL] Maya <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(emails(raw), *expected, "input {raw:?}");
+        }
+    }
 }
