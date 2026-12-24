@@ -738,6 +738,45 @@ mod tests {
     }
 
     #[test]
+    fn chief1641_utf8_bom_first_line_round_trips() {
+        // A UTF-8 BOM (Windows editors prepend one on save)
+        // is not whitespace, so it glued itself to the first
+        // key: re-importing our own export lost exactly the
+        // first setting — the wrapper pref flipped back to
+        // its default — while later lines imported fine.
+        // settings_display already tolerates a BOM on line 1.
+        let mut settings = ConfigEditorSettings {
+            show_protected: false,
+            ..Default::default()
+        };
+        settings
+            .tree
+            .set("ui.theme", ConfigValue::Str("dark".into()))
+            .unwrap();
+        let bom_text = format!("\u{feff}{}", settings.to_text());
+        let (back, skipped) = ConfigEditorSettings::from_text_counted(&bom_text).unwrap();
+        assert_eq!(skipped, 0, "BOM-prefixed own export counted corrupt");
+        assert_eq!(back, settings, "BOM lost the wrapper pref");
+        // Same for a bare tree export: first key must survive.
+        let (tree, skipped) =
+            ConfigTree::import(&format!("\u{feff}{}", settings.tree.export())).unwrap();
+        assert_eq!(skipped, 0, "BOM-prefixed tree export counted corrupt");
+        assert_eq!(tree, settings.tree, "BOM lost the first tree key");
+        // Only one BOM at byte 0 is file framing: a second
+        // BOM, or one after leading spaces, is still a
+        // corrupt line and stays counted, never silently
+        // fabricating the key behind it.
+        let (tree, skipped) =
+            ConfigTree::import("\u{feff}\u{feff}ui.theme=str:dark\nui.glass=bool:true").unwrap();
+        assert_eq!(tree.get("ui.theme"), None, "double BOM fabricated a key");
+        assert_eq!(skipped, 1);
+        assert_eq!(tree.get("ui.glass"), Some(&ConfigValue::Bool(true)));
+        let (tree, skipped) = ConfigTree::import(" \u{feff}ui.theme=str:dark").unwrap();
+        assert_eq!(tree.get("ui.theme"), None, "mid-line BOM fabricated a key");
+        assert_eq!(skipped, 1);
+    }
+
+    #[test]
     fn proof8_remove_protected_subtree_empty_still_refused() {
         let mut tree = ConfigTree::default();
         assert!(matches!(
