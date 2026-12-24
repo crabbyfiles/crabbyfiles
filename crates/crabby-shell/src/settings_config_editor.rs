@@ -678,6 +678,45 @@ mod tests {
     }
 
     #[test]
+    fn chief1611_single_empty_list_item_round_trips() {
+        // A list holding one empty string is a legal value
+        // (validate_value accepts it), but it exported as
+        // `list:` — the same text as the empty list — so
+        // import silently returned `List([])` at skipped == 0.
+        let mut tree = ConfigTree::default();
+        tree.set("ui.one_empty", ConfigValue::List(vec!["".into()]))
+            .unwrap();
+        tree.set("ui.empty", ConfigValue::List(Vec::new())).unwrap();
+        tree.set(
+            "ui.mixed",
+            ConfigValue::List(vec!["".into(), "a".into(), "".into()]),
+        )
+        .unwrap();
+        // An item that merely spells the empty-item marker
+        // must stay distinct from an actually empty item.
+        tree.set("ui.marker", ConfigValue::List(vec!["%00".into()]))
+            .unwrap();
+        let (back, skipped) = ConfigTree::import(&tree.export()).unwrap();
+        assert_eq!(skipped, 0, "own export counted corrupt");
+        assert_eq!(back, tree, "empty list item changed on import");
+        // Legacy text keeps its meaning: bare `list:` is the
+        // empty list, and empty items around separators in
+        // hand-written text stay empty items.
+        let (hand, skipped) =
+            ConfigTree::import("ui.empty=list:\nui.mixed=list:|a|\nui.marker=list:%2500").unwrap();
+        assert_eq!(skipped, 0, "legacy lines counted skipped");
+        assert_eq!(hand.get("ui.empty"), Some(&ConfigValue::List(Vec::new())));
+        assert_eq!(
+            hand.get("ui.mixed"),
+            Some(&ConfigValue::List(vec!["".into(), "a".into(), "".into()]))
+        );
+        assert_eq!(
+            hand.get("ui.marker"),
+            Some(&ConfigValue::List(vec!["%00".into()]))
+        );
+    }
+
+    #[test]
     fn proof8_remove_protected_subtree_empty_still_refused() {
         let mut tree = ConfigTree::default();
         assert!(matches!(
