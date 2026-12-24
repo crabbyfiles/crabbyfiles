@@ -1309,7 +1309,9 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// Thresholding states 1..=3, CellWidth/CellLength
 /// state a positive dithering-matrix dimension
 /// together, FillOrder states 1 or 2, JPEGProc
-/// states 1 or 14, InkSet states 1 or 2,
+/// states 1 or 14, InkSet states 1 or 2 (1, CMYK,
+/// stating four inks against a stated ink/name/
+/// DotRange count),
 /// NumberOfInks states a positive count, InkNames
 /// states one NUL-terminated name per ink (agreeing
 /// with a stated NumberOfInks), DotRange
@@ -1464,6 +1466,8 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let (mut number_of_inks, mut dot_range_count) = (None::<u64>, None::<u64>);
         let mut ink_names_count: Option<u64> = None;
         let mut indexed_value: Option<u16> = None;
+        let mut ink_set_value: Option<u16> = None;
+        let mut refbw_values: Option<Vec<(u32, u32)>> = None;
         let mut component_values: Vec<u16> = Vec::new();
         let (mut jpeg_proc, mut jpeg_tag) = (None::<u16>, false);
         let (mut jpeg_lossless_tag, mut jpeg_table_tag) = (false, false);
@@ -2037,9 +2041,15 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 }
                 0x0214 => {
                     // ReferenceBlackWhite: black below
-                    // white in each channel pair.
+                    // white in each channel pair, the
+                    // component values fitting a stated
+                    // uniform BitsPerSample depth
+                    // (checked below).
                     refbw_tag = true;
                     let r = rats(value);
+                    if ty == 5 && n == 6 {
+                        refbw_values = Some(r.clone());
+                    }
                     ty == 5
                         && n == 6
                         && r.chunks_exact(2).all(|pair| {
@@ -2133,8 +2143,14 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     ty == 3 && n == 1 && short1(value) <= 2
                 }
                 // InkSet: the ink set, 1 CMYK or 2 not
-                // CMYK.
-                0x014C => ty == 3 && n == 1 && matches!(short1(value), 1 | 2),
+                // CMYK; CMYK states four inks, so a
+                // stated ink count, name count, or
+                // DotRange pair count agrees with four
+                // (checked below).
+                0x014C => {
+                    ink_set_value = (ty == 3 && n == 1).then(|| short1(value));
+                    ty == 3 && n == 1 && matches!(short1(value), 1 | 2)
+                }
                 // NumberOfInks: how many inks the image
                 // uses, a positive count.
                 0x014D => {
@@ -2961,6 +2977,19 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 return false;
             }
         }
+        // InkSet 1 states the CMYK ink set: cyan,
+        // magenta, yellow, and key, four inks. A
+        // stated NumberOfInks or InkNames count
+        // states four beside it, and DotRange states
+        // one pair or one pair per ink (two or eight
+        // values).
+        if ink_set_value == Some(1)
+            && (number_of_inks.is_some_and(|inks| inks != 4)
+                || ink_names_count.is_some_and(|names| names != 4)
+                || dot_range_count.is_some_and(|dot_range| !matches!(dot_range, 2 | 8)))
+        {
+            return false;
+        }
         // BitsPerSample states one value per sample.
         if let (Some(bps), Some(spp)) = (bps_count, spp_value) {
             if bps != u64::from(spp) {
@@ -3047,6 +3076,21 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 && component_values
                     .iter()
                     .any(|value| u64::from(*value) >= (1u64 << bps[0]))
+            {
+                return false;
+            }
+            // ReferenceBlackWhite likewise states
+            // black/white reference component values
+            // for its three channels, fitting the
+            // stated uniform depth as the component
+            // values above do.
+            if !bps.is_empty()
+                && bps.iter().all(|v| *v == bps[0])
+                && refbw_values.as_ref().is_some_and(|values| {
+                    values
+                        .iter()
+                        .any(|(num, den)| u128::from(*num) >= (1u128 << bps[0]) * u128::from(*den))
+                })
             {
                 return false;
             }
