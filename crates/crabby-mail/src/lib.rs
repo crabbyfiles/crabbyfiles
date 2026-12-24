@@ -775,8 +775,9 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
     // Open '[' brackets, innermost last; `true` marks a domain
     // literal (`@[IPv6:...]`, '[' directly after '@'), `false`
     // a display-name tag (`[EXTERNAL] Maya <...>`). Inside
-    // either, ':' is data, not group syntax. A ','/';' inside
-    // a display tag is data too, but one inside a domain
+    // either, ':' and '"' are data, not group/quoted-string
+    // syntax. A ','/';' inside a display tag is data too,
+    // but one inside a domain
     // literal can never be literal content this crate accepts
     // (`mailbox` refuses both there), so it proves the ']'
     // never came and resyncs like an unterminated '<'.
@@ -828,7 +829,17 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
                 cur.push(ch);
                 escaped = true;
             }
-            '"' => {
+            // A '"' inside brackets is bracket data, never a
+            // quoted-string opener: domain-literal content
+            // this crate accepts excludes it, and a display
+            // tag is data too, so a stray quote there must
+            // not merge the rest of the field into one
+            // unterminated entry (same rule as '(' / ':' /
+            // ',' / ';' inside brackets below). Invariant:
+            // `in_quotes` implies the bracket stack is empty
+            // ('[' only pushes outside quotes), so the
+            // closing quote is never bracket-guarded away.
+            '"' if bracket_stack.is_empty() => {
                 in_quotes = !in_quotes;
                 cur.push(ch);
                 escaped = false;
@@ -11432,5 +11443,72 @@ mod address_list_corpus_912_tests {
         let list = parse_address_list("Maya(comment)Chen <maya@example.com>");
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].name.as_deref(), Some("Maya Chen"));
+    }
+
+    /// Issue #912 follow-up: a `"` inside brackets is data,
+    /// never the start of a quoted-string. Domain-literal
+    /// content this crate accepts excludes `"` (`mailbox`
+    /// refuses it), and a display-name tag (`[EXTERNAL]`) is
+    /// bracket data, so a quote there cannot open a
+    /// quoted-string another reader would agree on. The list
+    /// scanner already treats `(`, `:`, `,` and `;` inside
+    /// brackets as data, but a quote still toggled
+    /// quoted-string state: one stray `"` in a literal or
+    /// tag merged the rest of the field into a single
+    /// unterminated entry and every later address was lost.
+    /// The broken entry itself stays refused; its neighbours
+    /// must survive, and real quoted-strings (which may
+    /// carry brackets as data) are unchanged.
+    #[test]
+    fn issue912_quote_inside_brackets_is_data() {
+        let cases: &[(&str, &[&str])] = &[
+            // Stray quote in a domain literal: entry refused,
+            // neighbours after ',' / ';' survive.
+            ("a@[foo\"bar], b@y.com", &["b@y.com"]),
+            ("a@[foo\"bar]; b@y.com", &["b@y.com"]),
+            ("x@w.com, a@[foo\"bar], b@y.com", &["x@w.com", "b@y.com"]),
+            (
+                "Maya <maya@[foo\"bar]>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // Stray quote in a display-name tag: same rule
+            // (that entry is refused for the unquoted special
+            // in its display name, as with a comma in a tag).
+            (
+                "[a\"b] Maya <maya@example.com>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "[a\"b\"c] Maya <maya@example.com>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // Bracket tags and closed literals are unchanged.
+            (
+                "[EXTERNAL] Maya <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            ("a@[127.0.0.1], b@y.com", &["a@[127.0.0.1]", "b@y.com"]),
+            (
+                "a@[IPv6:2001:db8::1], b@y.com",
+                &["a@[IPv6:2001:db8::1]", "b@y.com"],
+            ),
+            // Real quoted-strings may carry brackets/commas as
+            // data and still open and close normally.
+            (
+                "\"[Ops] Maya\" <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "\"[a,b]\"@example.com, c@y.com",
+                &["\"[a,b]\"@example.com", "c@y.com"],
+            ),
+            (
+                "\"Chen, Maya\" <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(emails(raw), *expected, "input {raw:?}");
+        }
     }
 }
