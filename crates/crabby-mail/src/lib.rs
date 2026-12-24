@@ -775,8 +775,9 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
     // Open '[' brackets, innermost last; `true` marks a domain
     // literal (`@[IPv6:...]`, '[' directly after '@'), `false`
     // a display-name tag (`[EXTERNAL] Maya <...>`). Inside
-    // either, ':' is data, not group syntax. A ','/';' inside
-    // a display tag is data too, but one inside a domain
+    // either, ':' and '"' are data, not group/quoted-string
+    // syntax. A ','/';' inside a display tag is data too,
+    // but one inside a domain
     // literal can never be literal content this crate accepts
     // (`mailbox` refuses both there), so it proves the ']'
     // never came and resyncs like an unterminated '<'.
@@ -828,7 +829,17 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
                 cur.push(ch);
                 escaped = true;
             }
-            '"' => {
+            // A '"' inside brackets is bracket data, never a
+            // quoted-string opener: domain-literal content
+            // this crate accepts excludes it, and a display
+            // tag is data too, so a stray quote there must
+            // not merge the rest of the field into one
+            // unterminated entry (same rule as '(' / ':' /
+            // ',' / ';' inside brackets below). Invariant:
+            // `in_quotes` implies the bracket stack is empty
+            // ('[' only pushes outside quotes), so the
+            // closing quote is never bracket-guarded away.
+            '"' if bracket_stack.is_empty() => {
                 in_quotes = !in_quotes;
                 cur.push(ch);
                 escaped = false;
@@ -11455,10 +11466,7 @@ mod address_list_corpus_912_tests {
             // neighbours after ',' / ';' survive.
             ("a@[foo\"bar], b@y.com", &["b@y.com"]),
             ("a@[foo\"bar]; b@y.com", &["b@y.com"]),
-            (
-                "x@w.com, a@[foo\"bar], b@y.com",
-                &["x@w.com", "b@y.com"],
-            ),
+            ("x@w.com, a@[foo\"bar], b@y.com", &["x@w.com", "b@y.com"]),
             (
                 "Maya <maya@[foo\"bar]>, sam@example.com",
                 &["sam@example.com"],
