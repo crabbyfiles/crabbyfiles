@@ -635,6 +635,76 @@ mod tests {
     }
 
     #[test]
+    fn refused_record_on_padded_deck_leaves_book_unchanged() {
+        let mut book = CustomShowsBook {
+            deck: " Q1 Review ".into(),
+            slide_count: 8,
+            entries: Vec::new(),
+        };
+        let before = book.clone();
+        assert!(book
+            .apply_record("Exec summary|1.2|no|manual|ready")
+            .is_err());
+        assert_eq!(book, before);
+    }
+    #[test]
+    fn refused_record_on_duplicate_book_leaves_book_unchanged() {
+        let show = |slides: &str| CustomShow {
+            name: "Exec summary".into(),
+            slides: slides.into(),
+            looping: false,
+            advance: "manual".into(),
+            state: "ready".into(),
+        };
+        let mut book = CustomShowsBook {
+            deck: "Q1 Review".into(),
+            slide_count: 8,
+            entries: vec![show("1.2"), show("3.4")],
+        };
+        let before = book.clone();
+        assert!(book
+            .apply_record("Appendix tour|7.8|no|manual|ready")
+            .is_err());
+        assert_eq!(book, before);
+    }
+    #[test]
+    fn refused_record_on_invalid_existing_entry_leaves_book_unchanged() {
+        let mut book = CustomShowsBook {
+            deck: "Q1 Review".into(),
+            slide_count: 8,
+            entries: vec![CustomShow {
+                name: "Exec summary".into(),
+                slides: "1.2".into(),
+                looping: false,
+                advance: "bogus".into(),
+                state: "ready".into(),
+            }],
+        };
+        let before = book.clone();
+        assert!(book
+            .apply_record("Appendix tour|7.8|no|manual|ready")
+            .is_err());
+        assert_eq!(book, before);
+    }
+    #[test]
+    fn refused_record_step_on_padded_deck_leaves_book_unchanged() {
+        let mut book = CustomShowsBook {
+            deck: " Q1 Review ".into(),
+            slide_count: 8,
+            entries: vec![CustomShow {
+                name: "Appendix tour".into(),
+                slides: "7.8".into(),
+                looping: false,
+                advance: "manual".into(),
+                state: "draft".into(),
+            }],
+        };
+        let before = book.clone();
+        assert!(book.apply_record("state:Appendix tour:ready").is_err());
+        assert_eq!(book, before);
+    }
+
+    #[test]
     fn encode_decode_corrupt_and_persistence_0600() {
         let book = CustomShowsBook::demo();
         assert_eq!(CustomShowsBook::decode(&book.encode()).unwrap(), book);
