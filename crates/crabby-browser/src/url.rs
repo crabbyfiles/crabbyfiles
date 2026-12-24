@@ -235,6 +235,122 @@ pub fn percent_encode(s: &str) -> String {
     out
 }
 
+/// The plain ASCII letter/digit a mathematical
+/// alphanumeric character maps to under UTS46, or
+/// `None`. The block (U+1D400..=U+1D7FF) holds thirteen
+/// 52-letter styles (bold, italic, bold italic, script,
+/// bold script, fraktur, double-struck, bold fraktur,
+/// sans, sans bold, sans italic, sans bold italic,
+/// monospace) and five digit styles, but letters that
+/// already existed as letterlike symbols are holes in
+/// the block (unassigned, refused by the label rules)
+/// and live in U+2100..=U+2149 instead; both halves map.
+/// Ranges below are the assigned runs only, each with
+/// the ASCII letter its first codepoint maps to
+/// (capitals keep their case; callers lowercase).
+/// Mathematical Greek and the multi-letter letterlike
+/// forms (numero, trademark) map to non-ASCII or
+/// several letters and stay unmapped here.
+fn mathematical_alphanumeric_ascii(c: char) -> Option<char> {
+    // Letterlike hole-fillers and double-struck italic
+    // singles (U+2145..=U+2149).
+    let single = match c {
+        '\u{2102}' | '\u{212d}' => 'C',
+        '\u{210a}' => 'g',
+        '\u{210b}' | '\u{210c}' | '\u{210d}' => 'H',
+        '\u{210e}' => 'h',
+        '\u{2110}' | '\u{2111}' => 'I',
+        '\u{2112}' => 'L',
+        '\u{2113}' => 'l',
+        '\u{2115}' => 'N',
+        '\u{2119}' => 'P',
+        '\u{211a}' => 'Q',
+        '\u{211b}' | '\u{211c}' => 'R',
+        '\u{211d}' => 'R',
+        '\u{2124}' | '\u{2128}' => 'Z',
+        '\u{212c}' => 'B',
+        '\u{212f}' => 'e',
+        '\u{2130}' => 'E',
+        '\u{2131}' => 'F',
+        '\u{2133}' => 'M',
+        '\u{2134}' => 'o',
+        '\u{2145}' => 'D',
+        '\u{2146}' => 'd',
+        '\u{2147}' => 'e',
+        '\u{2148}' => 'i',
+        '\u{2149}' => 'j',
+        _ => '\0',
+    };
+    if single != '\0' {
+        return Some(single);
+    }
+    // Assigned runs of the mathematical block:
+    // (first, last, ASCII letter/digit of first).
+    const RUNS: &[(u32, u32, u8)] = &[
+        // Bold, italic (small h is a hole), bold italic.
+        (0x1d400, 0x1d419, b'A'),
+        (0x1d41a, 0x1d433, b'a'),
+        (0x1d434, 0x1d44d, b'A'),
+        (0x1d44e, 0x1d454, b'a'),
+        (0x1d456, 0x1d467, b'i'),
+        (0x1d468, 0x1d481, b'A'),
+        (0x1d482, 0x1d49b, b'a'),
+        // Script capitals (B E F H I L M R are holes),
+        // script smalls (e g o are holes), bold script.
+        (0x1d49c, 0x1d49c, b'A'),
+        (0x1d49e, 0x1d49f, b'C'),
+        (0x1d4a2, 0x1d4a2, b'G'),
+        (0x1d4a5, 0x1d4a6, b'J'),
+        (0x1d4a9, 0x1d4ac, b'N'),
+        (0x1d4ae, 0x1d4b5, b'S'),
+        (0x1d4b6, 0x1d4b9, b'a'),
+        (0x1d4bb, 0x1d4bb, b'f'),
+        (0x1d4bd, 0x1d4c3, b'h'),
+        (0x1d4c5, 0x1d4cf, b'p'),
+        (0x1d4d0, 0x1d4e9, b'A'),
+        (0x1d4ea, 0x1d503, b'a'),
+        // Fraktur capitals (C H I R Z are holes), smalls.
+        (0x1d504, 0x1d505, b'A'),
+        (0x1d507, 0x1d50a, b'D'),
+        (0x1d50d, 0x1d514, b'J'),
+        (0x1d516, 0x1d51c, b'S'),
+        (0x1d51e, 0x1d537, b'a'),
+        // Double-struck capitals (C H N P Q R Z holes),
+        // smalls, bold fraktur.
+        (0x1d538, 0x1d539, b'A'),
+        (0x1d53b, 0x1d53e, b'D'),
+        (0x1d540, 0x1d544, b'I'),
+        (0x1d546, 0x1d546, b'O'),
+        (0x1d54a, 0x1d550, b'S'),
+        (0x1d552, 0x1d56b, b'a'),
+        (0x1d56c, 0x1d585, b'A'),
+        (0x1d586, 0x1d59f, b'a'),
+        // Sans, sans bold, sans italic, sans bold
+        // italic, monospace.
+        (0x1d5a0, 0x1d5b9, b'A'),
+        (0x1d5ba, 0x1d5d3, b'a'),
+        (0x1d5d4, 0x1d5ed, b'A'),
+        (0x1d5ee, 0x1d607, b'a'),
+        (0x1d608, 0x1d621, b'A'),
+        (0x1d622, 0x1d63b, b'a'),
+        (0x1d63c, 0x1d655, b'A'),
+        (0x1d656, 0x1d66f, b'a'),
+        (0x1d670, 0x1d689, b'A'),
+        (0x1d68a, 0x1d6a3, b'a'),
+        // Digits: bold, double-struck, sans, sans bold,
+        // monospace.
+        (0x1d7ce, 0x1d7d7, b'0'),
+        (0x1d7d8, 0x1d7e1, b'0'),
+        (0x1d7e2, 0x1d7eb, b'0'),
+        (0x1d7ec, 0x1d7f5, b'0'),
+        (0x1d7f6, 0x1d7ff, b'0'),
+    ];
+    let cp = c as u32;
+    RUNS.iter()
+        .find(|(first, last, _)| (*first..=*last).contains(&cp))
+        .map(|(first, _, base)| (base + (cp - first) as u8) as char)
+}
+
 /// Decode one host spelling the WHATWG way: percent-decode
 /// once (UTF-8), then apply the UTS46 compatibility maps
 /// domain-to-ASCII performs before IDNA/IP parsing:
@@ -245,7 +361,11 @@ pub fn percent_encode(s: &str) -> String {
 /// digits U+2460..=U+2473 and U+24EA, circled letters
 /// U+24B6..=U+24E9, squared capitals U+1F130..=U+1F149,
 /// superscript/subscript digits and the ASCII letters of
-/// that block), so such a spelling is the same host as
+/// that block), and the mathematical alphanumeric
+/// letters/digits (U+1D400..=U+1D7FF bold/italic/script/
+/// fraktur/double-struck/sans/monospace, plus the
+/// letterlike symbols filling those alphabets' holes),
+/// so such a spelling is the same host as
 /// the plain form (enclosed/script loopback included),
 /// never a distinct origin. Forms UTS46 maps to
 /// non-alphanumeric ASCII (parenthesized letters to
@@ -328,7 +448,10 @@ fn decode_host_spelling(host: &str) -> Option<String> {
             '\u{209a}' => mapped.push('p'),
             '\u{209b}' => mapped.push('s'),
             '\u{209c}' => mapped.push('t'),
-            c => mapped.push(c),
+            c => match mathematical_alphanumeric_ascii(c) {
+                Some(ascii) => mapped.push(ascii),
+                None => mapped.push(c),
+            },
         }
     }
     if mapped.chars().any(|c| {
@@ -2609,6 +2732,117 @@ mod tests {
             // never stored as a distinct host.
             "https://\u{249c}.example.com/a",
             "https://\u{207a}x.example.com/a",
+        ] {
+            assert!(parse_absolute(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn mathematical_alphanumeric_host_spellings_canonicalize() {
+        // Next UTS46 class after enclosed/script:
+        // mathematical alphanumeric letters and digits
+        // (U+1D400..=U+1D7FF, bold/italic/script/
+        // fraktur/double-struck/sans/monospace) and the
+        // letterlike symbols that fill the holes in
+        // those alphabets map to plain ASCII in
+        // domain-to-ASCII, so they are the same host as
+        // the ASCII spelling, never a distinct origin --
+        // and mathematical loopback is loopback, not a
+        // public domain. (Verified against Node's
+        // WHATWG URL parser, codepoint by codepoint.)
+        for (raw, host) in [
+            // Bold small / capital letters.
+            (
+                "https://\u{1d41e}\u{1d431}\u{1d41a}\u{1d426}\u{1d429}\u{1d425}\u{1d41e}.com/a",
+                "example.com",
+            ),
+            (
+                "https://\u{1d404}\u{1d417}\u{1d400}\u{1d40c}\u{1d40f}\u{1d40b}\u{1d404}.com/a",
+                "example.com",
+            ),
+            // Italic, script (small e is the letterlike
+            // U+212F hole-filler), fraktur, double-struck,
+            // sans-serif and monospace small letters.
+            (
+                "https://\u{1d452}\u{1d465}\u{1d44e}\u{1d45a}\u{1d45d}\u{1d459}\u{1d452}.com/a",
+                "example.com",
+            ),
+            (
+                "https://\u{212f}\u{1d4cd}\u{1d4b6}\u{1d4c2}\u{1d4c5}\u{1d4c1}\u{212f}.com/a",
+                "example.com",
+            ),
+            (
+                "https://\u{1d522}\u{1d535}\u{1d51e}\u{1d52a}\u{1d52d}\u{1d529}\u{1d522}.com/a",
+                "example.com",
+            ),
+            (
+                "https://\u{1d556}\u{1d569}\u{1d552}\u{1d55e}\u{1d561}\u{1d55d}\u{1d556}.com/a",
+                "example.com",
+            ),
+            (
+                "https://\u{1d5be}\u{1d5d1}\u{1d5ba}\u{1d5c6}\u{1d5c9}\u{1d5c5}\u{1d5be}.com/a",
+                "example.com",
+            ),
+            (
+                "https://\u{1d68e}\u{1d6a1}\u{1d68a}\u{1d696}\u{1d699}\u{1d695}\u{1d68e}.com/a",
+                "example.com",
+            ),
+            // Letterlike hole-fillers and double-struck
+            // italic singles.
+            ("https://\u{2102}.example.com/a", "c.example.com"),
+            ("https://\u{210e}.example.com/a", "h.example.com"),
+            ("https://\u{2124}.example.com/a", "z.example.com"),
+            ("https://\u{2113}.example.com/a", "l.example.com"),
+            ("https://\u{2147}.example.com/a", "e.example.com"),
+            // Percent-encoded UTF-8 bold decodes, then maps.
+            ("https://%f0%9d%90%9e%f0%9d%90%b1ample.com/a", "example.com"),
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, host, "{raw}");
+            assert!(!u.is_local(), "{raw}");
+        }
+        // Bold, double-struck and monospace digit
+        // loopback / bold localhost canonicalize and
+        // classify local in every entry point.
+        for raw in [
+            "http://\u{1d7cf}\u{1d7d0}\u{1d7d5}.\u{1d7ce}.\u{1d7ce}.\u{1d7cf}/app",
+            "http://\u{1d7d9}\u{1d7da}\u{1d7df}.\u{1d7d8}.\u{1d7d8}.\u{1d7d9}/app",
+            "http://\u{1d7f7}\u{1d7f8}\u{1d7fd}.\u{1d7f6}.\u{1d7f6}.\u{1d7f7}/app",
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, "127.0.0.1", "{raw}");
+            assert!(u.is_local(), "{raw}");
+        }
+        let bold_localhost =
+            "\u{1d425}\u{1d428}\u{1d41c}\u{1d41a}\u{1d425}\u{1d421}\u{1d428}\u{1d42c}\u{1d42d}";
+        let local = parse_absolute(&format!("http://{bold_localhost}/app")).unwrap();
+        assert_eq!(local.host, "localhost");
+        assert!(local.is_local());
+        assert!(is_local_host(bold_localhost));
+        assert!(is_local_host(
+            "\u{1d7cf}\u{1d7d0}\u{1d7d5}.\u{1d7ce}.\u{1d7ce}.\u{1d7cf}"
+        ));
+        assert_eq!(
+            web(&format!("{bold_localhost}:8080/app")).display(),
+            "http://localhost:8080/app"
+        );
+        // A bold localhost file host is the empty host.
+        assert_eq!(
+            parse_absolute(&format!("file://{bold_localhost}/share"))
+                .unwrap()
+                .host,
+            ""
+        );
+        // Mapping happens before the ends-in-a-number
+        // rule, so a mathematical numeric or hex TLD
+        // cannot smuggle past it. The unassigned holes
+        // in the mathematical alphabets (italic h,
+        // script B) stay refused, never mapped.
+        for bad in [
+            "https://example.\u{1d7cf}\u{1d7d0}\u{1d7d1}/a",
+            "https://example.\u{1d7ce}\u{1d431}\u{1d7d5}\u{1d41f}/a",
+            "https://\u{1d455}.example.com/a",
+            "https://\u{1d49d}.example.com/a",
         ] {
             assert!(parse_absolute(bad).is_none(), "{bad}");
         }
