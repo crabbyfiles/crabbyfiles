@@ -763,8 +763,15 @@ pub fn is_valid_email(email: &str) -> bool {
 /// members are flattened. An unterminated `<` or domain literal
 /// (`@[...`) drops that entry and resyncs at the next
 /// comma/semicolon, so one broken entry cannot swallow the rest
-/// of the field.
+/// of the field. An unterminated comment or quote opened after
+/// a complete entry resyncs the same way, but only once it is
+/// known never to close: a separator inside a closed
+/// comment/quote is data, never a resync point.
 pub fn parse_address_list(raw: &str) -> Vec<Address> {
+    parse_address_list_inner(raw, 0)
+}
+
+fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
     // Bound the scan itself: a header value is already capped,
     // but this is also called on typed compose input.
     let raw: String = raw.chars().take(64 * 1024).collect();
@@ -802,6 +809,21 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
     // sets this, so its separators stay tag data. Reset at
     // every separator/group label, like `angle_closed`.
     let mut tag_after_mailbox = false;
+    // Resync point for a comment/quote opened after a
+    // complete entry (closed angle-addr, or a complete bare
+    // mailbox token): `(keep_entry, is_comment, entry, tail)`.
+    // A ','/';' inside a comment/quote can be legitimate
+    // data, so unlike '<'/tag resync this cannot fire at
+    // the separator itself; the tail is recorded and only
+    // used at end of field if the comment/quote never
+    // closed, so closed comment/quote data is never
+    // extracted. `keep_entry` preserves the broken entry's
+    // closed reading: a bare mailbox before a comment
+    // parses, while trailing comment/quote material after
+    // an angle-addr and a quote after a bare mailbox are
+    // refused. Cleared when the comment/quote closes and at
+    // every separator/group label, so it can never go stale.
+    let mut resync: Option<(bool, bool, String, String)> = None;
     let mut comment_depth = 0i32;
     let mut escaped = false;
     // Inside an RFC 5322 group (`Team: a@x, b@y;`): the label
@@ -811,7 +833,20 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
     // bool would leave an inner label (`Outer: Inner: a@x;`)
     // as data and lose the inner group's first member.
     let mut group_depth = 0i32;
+    // Whether the entry read so far is complete enough that
+    // a comment/quote opening now is trailing material, not
+    // part of the entry still being read.
+    fn entry_is_complete(cur: &str, angle_closed: bool) -> bool {
+        angle_closed
+            || cur
+                .split([' ', '\t'])
+                .rfind(|token| !token.is_empty())
+                .is_some_and(is_valid_email)
+    }
     for ch in raw.chars() {
+        if let Some((_, _, _, tail)) = &mut resync {
+            tail.push(ch);
+        }
         if comment_depth > 0 {
             // RFC 5322 comments `(like this)` carry no address;
             // drop them (nested, backslash-escaped) so a comment
@@ -828,6 +863,8 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
                     comment_depth -= 1;
                     if comment_depth == 0 {
                         cur.push(' ');
+                        // Closed: its separators were data.
+                        resync = None;
                     }
                 }
                 _ => escaped = false,
@@ -860,6 +897,16 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
             // ('[' only pushes outside quotes), so the
             // closing quote is never bracket-guarded away.
             '"' if bracket_stack.is_empty() => {
+                if in_quotes {
+                    // Closed: its separators were data.
+                    resync = None;
+                } else if entry_is_complete(&cur, angle_closed) {
+                    // Trailing quote after a complete entry:
+                    // record a resync point in case it never
+                    // closes. The entry itself is refused
+                    // either way, as closed.
+                    resync = Some((false, false, cur.clone(), String::new()));
+                }
                 in_quotes = !in_quotes;
                 cur.push(ch);
                 escaped = false;
@@ -883,7 +930,17 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
                 bracket_stack.pop();
                 cur.push(ch);
             }
-            '(' if !in_quotes && bracket_stack.is_empty() => comment_depth = 1,
+            '(' if !in_quotes && bracket_stack.is_empty() => {
+                if entry_is_complete(&cur, angle_closed) {
+                    // Trailing comment after a complete entry:
+                    // record a resync point in case it never
+                    // closes. A bare mailbox before it parses,
+                    // as with a closed comment; trailing
+                    // comment after an angle-addr is refused.
+                    resync = Some((!angle_closed, true, cur.clone(), String::new()));
+                }
+                comment_depth = 1;
+            }
             '<' if !in_quotes => {
                 depth = (depth + 1).min(8);
                 cur.push(ch);
@@ -914,6 +971,7 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
                     cur.clear();
                     angle_closed = false;
                     tag_after_mailbox = false;
+                    resync = None;
                     group_depth += 1;
                 } else {
                     cur.push(ch);
@@ -948,6 +1006,7 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
                 }
                 angle_closed = false;
                 tag_after_mailbox = false;
+                resync = None;
                 group_depth = (group_depth - 1).max(0);
                 if parts.len() >= MAX_ADDRESSES_PER_FIELD {
                     break;
@@ -979,6 +1038,7 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
                 }
                 angle_closed = false;
                 tag_after_mailbox = false;
+                resync = None;
                 if parts.len() >= MAX_ADDRESSES_PER_FIELD {
                     break;
                 }
@@ -997,11 +1057,53 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
     {
         parts.push(cur);
     }
-    parts
+    let mut addresses: Vec<Address> = parts
         .iter()
         .filter_map(|p| Address::parse(p))
         .take(MAX_ADDRESSES_PER_FIELD)
-        .collect()
+        .collect();
+    // Unterminated comment/quote after a complete entry: it
+    // never closed, so the first unescaped separator at its
+    // outer level was a list separator after all, not data.
+    // Resync there instead of losing every neighbour after
+    // it. No separator in the tail: still dropped whole.
+    // Depth-bounded so a field of nested unterminated tails
+    // cannot recurse without limit.
+    if (in_quotes || comment_depth > 0) && resync_depth < 8 {
+        if let Some((keep_entry, is_comment, entry, tail)) = resync {
+            let mut tail_depth = 1i32;
+            let mut tail_escaped = false;
+            let mut resync_at = None;
+            for (i, ch) in tail.char_indices() {
+                if tail_escaped {
+                    tail_escaped = false;
+                } else if ch == '\\' {
+                    tail_escaped = true;
+                } else if is_comment && ch == '(' {
+                    tail_depth += 1;
+                } else if is_comment && ch == ')' {
+                    tail_depth -= 1;
+                } else if (ch == ',' || ch == ';') && tail_depth == 1 {
+                    resync_at = Some(i + ch.len_utf8());
+                    break;
+                }
+            }
+            if let Some(at) = resync_at {
+                if keep_entry && addresses.len() < MAX_ADDRESSES_PER_FIELD {
+                    if let Some(address) = Address::parse(&entry) {
+                        addresses.push(address);
+                    }
+                }
+                for address in parse_address_list_inner(&tail[at..], resync_depth + 1) {
+                    if addresses.len() >= MAX_ADDRESSES_PER_FIELD {
+                        break;
+                    }
+                    addresses.push(address);
+                }
+            }
+        }
+    }
+    addresses
 }
 
 // ---------- accounts and folders ----------
