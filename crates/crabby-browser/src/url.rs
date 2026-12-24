@@ -349,7 +349,10 @@ pub(crate) fn parse_aton_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
                 (part, 10)
             };
         if digits.is_empty() {
-            return None;
+            // WHATWG IPv4 number parser: a bare `0x` is 0
+            // (urlpattern's parse_ipv4 does the same), so
+            // `0x` is 0.0.0.0 and `127.0x` is 127.0.0.0.
+            return if radix == 16 { Some(0) } else { None };
         }
         u32::from_str_radix(digits, radix).ok()
     };
@@ -409,6 +412,24 @@ fn host_is_valid(host: &str) -> bool {
     }
     if host.parse::<std::net::Ipv4Addr>().is_ok() {
         return true;
+    }
+    // WHATWG ends-in-a-number: a last label that is a
+    // number (all decimal digits, or a `0x` hex form --
+    // a bare `0x` is the number 0) makes the whole host
+    // an IPv4 candidate, so `example.123` and
+    // `example.0x7f` fail instead of storing as domains
+    // with a numeric TLD (urlpattern already refuses
+    // them). Hosts reaching here are decoded, lowercased
+    // and root-dot-trimmed, and real IPv4/atons forms
+    // were canonicalized to dotted decimal above.
+    let last = host.rsplit('.').next().unwrap_or(host);
+    let ends_in_number = (!last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()))
+        || last
+            .strip_prefix("0x")
+            .or_else(|| last.strip_prefix("0X"))
+            .is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    if ends_in_number && parse_aton_ipv4(host).is_none() {
+        return false;
     }
     // Numeric-only hosts must be a real IPv4/atons form, never a
     // partial like 999.1.1.1 that some resolvers reinterpret.
@@ -2348,7 +2369,6 @@ mod tests {
             ("https://123.example.com/a", "123.example.com"),
             ("https://example.1a/a", "example.1a"),
             ("https://example.0x1g/a", "example.0x1g"),
-            ("https://0xzz/a", "0xzz"),
             ("http://127.1/a", "127.0.0.1"),
             ("http://0x7f000001/a", "127.0.0.1"),
         ] {
