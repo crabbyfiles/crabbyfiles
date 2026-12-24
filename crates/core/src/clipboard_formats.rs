@@ -605,7 +605,7 @@ pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
         if let Some(after_name) = search.strip_prefix("<array") {
             // `<arrayx>` is a different element, not the top array.
             if after_name.starts_with(['>', '/', ' ', '\t', '\r', '\n']) {
-                let tag_end = after_name.find('>')?;
+                let tag_end = plist_tag_end(after_name)?;
                 if after_name[..tag_end].trim_end().ends_with('/') {
                     break "";
                 }
@@ -614,7 +614,7 @@ pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
         }
         // Any other tag (xml declaration is a PI, above; DOCTYPE,
         // <plist>, a dict before the array): step over it.
-        let gt = search.find('>')?;
+        let gt = plist_tag_end(search)?;
         search = &search[gt + 1..];
     };
     let mut out = FileClipboard::new(ClipboardFormat::MacFilenamesPlist);
@@ -649,17 +649,31 @@ pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
             continue;
         }
         if depth == 1 {
-            if let Some(after) = rest.strip_prefix("<string>") {
-                let Some((s, tail)) = plist_string_content(after) else {
-                    break;
-                };
-                rest = tail;
-                if s.is_empty() || s.contains('\0') || s.len() > MAX_CLIPBOARD_PATH_LEN {
-                    out.skipped += 1;
-                } else {
-                    out.push(PathBuf::from(s));
+            // `<string>` entries may carry attributes or
+            // whitespace (`<string xml:space="preserve">`,
+            // `<string >`) and may be self-closing (`<string/>`,
+            // an empty entry); `<stringx>` is another element.
+            // Matching only the exact `<string>` spelling drops
+            // those entries silently.
+            if let Some(after_name) = rest.strip_prefix("<string") {
+                if after_name.starts_with(['>', '/', ' ', '\t', '\r', '\n']) {
+                    let Some(gt) = plist_tag_end(rest) else { break };
+                    if rest[..gt].trim_end().ends_with('/') {
+                        out.skipped += 1; // self-closing: empty entry
+                        rest = &rest[gt + 1..];
+                        continue;
+                    }
+                    let Some((s, tail)) = plist_string_content(&rest[gt + 1..]) else {
+                        break;
+                    };
+                    rest = tail;
+                    if s.is_empty() || s.contains('\0') || s.len() > MAX_CLIPBOARD_PATH_LEN {
+                        out.skipped += 1;
+                    } else {
+                        out.push(PathBuf::from(s));
+                    }
+                    continue;
                 }
-                continue;
             }
         }
         let closing = rest.starts_with("</");
@@ -669,7 +683,7 @@ pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
             .map(|i| i + name_start)
             .unwrap_or(rest.len());
         let name = &rest[name_start..name_end];
-        let Some(gt) = rest.find('>') else { break };
+        let Some(gt) = plist_tag_end(rest) else { break };
         let self_closing = !closing && rest[..gt].trim_end().ends_with('/');
         match (closing, name, self_closing) {
             (false, "array" | "dict", false) => depth += 1,
@@ -713,8 +727,14 @@ fn plist_string_content(after: &str) -> Option<(String, &str)> {
     let mut out = String::new();
     let mut rest = after;
     loop {
-        if let Some(tail) = rest.strip_prefix("</string>") {
-            return Some((out, tail));
+        // End tags allow whitespace before `>` (`</string >`);
+        // missing that spelling runs the scan past the close and
+        // merges the following entry into this path.
+        if let Some(after_name) = rest.strip_prefix("</string") {
+            let tail = after_name.trim_start_matches([' ', '\t', '\r', '\n']);
+            if let Some(tail) = tail.strip_prefix('>') {
+                return Some((out, tail));
+            }
         }
         if let Some(cdata) = rest.strip_prefix("<![CDATA[") {
             let end = cdata.find("]]>")?;
@@ -745,6 +765,30 @@ fn plist_string_content(after: &str) -> Option<(String, &str)> {
         out.push_str(&xml_unescape(&rest[..chunk_end]));
         rest = &rest[chunk_end..];
     }
+}
+
+/// Index of the `>` ending the tag `rest` opens, ignoring `>`
+/// inside quoted attribute values (`<string data="a>b">`): the
+/// first raw `>` there is attribute data, and treating it as
+/// the tag end desyncs every following entry. `None` when the
+/// tag never closes (truncated damage).
+fn plist_tag_end(rest: &str) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    for (i, &b) in rest.as_bytes().iter().enumerate() {
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'>' => return Some(i),
+                _ => {}
+            },
+        }
+    }
+    None
 }
 
 fn xml_escape(s: &str) -> String {
