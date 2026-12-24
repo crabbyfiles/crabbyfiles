@@ -846,6 +846,72 @@ mod tests {
     }
 
     #[test]
+    fn chief1741_spaces_around_equals_round_trip() {
+        // Hand editors write `key = value` as readily as
+        // `key=value`, and import already tolerates the
+        // neighbouring framing (leading line whitespace,
+        // trailing space on num:/bool:, `wrapper= false`).
+        // But a space before `=` glued itself to the key:
+        // the line counted corrupt and the setting was lost
+        // — for the wrapper line, silently flipping back to
+        // the default. Whitespace around `=` is unambiguous
+        // framing: valid paths contain none, and a typed
+        // value must start with its kind prefix, so str:/list:
+        // data after the colon stays exact.
+        let (settings, skipped) = ConfigEditorSettings::from_text_counted(
+            "config_editor.show_protected = false\n\
+             ui.theme = str:dark \n\
+             ui.blank\t=\tstr: \n\
+             ui.recent = list:a|b \n\
+             ui.glass= bool:true\n\
+             ui.size =num:5",
+        )
+        .unwrap();
+        assert_eq!(skipped, 0, "spaced lines counted corrupt");
+        assert!(!settings.show_protected, "wrapper pref lost to spacing");
+        assert_eq!(
+            settings.tree.get("ui.theme"),
+            Some(&ConfigValue::Str("dark ".into()))
+        );
+        assert_eq!(
+            settings.tree.get("ui.blank"),
+            Some(&ConfigValue::Str(" ".into())),
+            "str: data space eaten as framing"
+        );
+        assert_eq!(
+            settings.tree.get("ui.recent"),
+            Some(&ConfigValue::List(vec!["a".into(), "b ".into()]))
+        );
+        assert_eq!(
+            settings.tree.get("ui.glass"),
+            Some(&ConfigValue::Bool(true))
+        );
+        assert_eq!(settings.tree.get("ui.size"), Some(&ConfigValue::Number(5)));
+        // Spacing must not become a bypass: a spaced duplicate
+        // still counts (first wins), spaced protected and
+        // reserved keys still refuse, and whitespace inside
+        // the path or before the kind colon stays corrupt.
+        let (tree, skipped) = ConfigTree::import(
+            "ui.theme=str:dark\n\
+             ui.theme = str:light\n\
+             system.version = num:1\n\
+             config_editor.show_protected.x = bool:true\n\
+             ui .glass=bool:true\n\
+             ui.size=num :5",
+        )
+        .unwrap();
+        assert_eq!(
+            tree.get("ui.theme"),
+            Some(&ConfigValue::Str("dark".into())),
+            "spaced duplicate overrode the first value"
+        );
+        assert_eq!(tree.get("system.version"), None);
+        assert_eq!(tree.get("ui.glass"), None);
+        assert_eq!(tree.get("ui.size"), None);
+        assert_eq!(skipped, 5);
+    }
+
+    #[test]
     fn proof8_remove_protected_subtree_empty_still_refused() {
         let mut tree = ConfigTree::default();
         assert!(matches!(
