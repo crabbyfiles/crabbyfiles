@@ -3238,6 +3238,19 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
         "log in",
         "sign in",
         "get in",
+        // Round-26 labels / shapes: hyphenated and
+        // underscored identifier labels carry no
+        // space-separated marker, and `enter X when
+        // prompted` has no credential noun at all.
+        "when prompted",
+        "-id",
+        "_id",
+        "-number",
+        "_number",
+        "-reference",
+        "_reference",
+        "birth-date",
+        "social-security",
     ];
     let gated = match ctx {
         Some(ctx) => ctx.contains_any(GATE),
@@ -3438,6 +3451,12 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                                 | "sent"
                                 | "held"
                                 | "unchanged"
+                                // Adverbs in verb forms
+                                // (`type carefully to log
+                                // in`, proof26) are not
+                                // values.
+                                | "carefully"
+                                | "slowly"
                                 | "example"
                                 | "rotation"
                                 | "policy"
@@ -3577,6 +3596,50 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                 && word(i + 2) == "in"
                 && matches!(word(i + 3), "use" | "enter" | "type")
                 && value_ok(i + 4)
+            {
+                return true;
+            }
+            // Round-26 verb forms: `password needed is
+            // X`, `password to use is X`, `enter X when
+            // prompted`, `sign/log in using X`, `sign in
+            // with the password X`, `type/enter/use X to
+            // log/sign in`. Same value guard, so `sign in
+            // using google`, `type carefully to log in`
+            // and status values stay visible.
+            if matches!(word(i), "password" | "passphrase" | "pin")
+                && ((word(i + 1) == "needed" && word(i + 2) == "is" && value_ok(i + 3))
+                    || (word(i + 1) == "to"
+                        && word(i + 2) == "use"
+                        && word(i + 3) == "is"
+                        && value_ok(i + 4)))
+            {
+                return true;
+            }
+            if matches!(word(i), "enter" | "type" | "use")
+                && value_ok(i + 1)
+                && word(i + 2) == "when"
+                && word(i + 3) == "prompted"
+                && i + 4 == tokens.len()
+            {
+                return true;
+            }
+            if matches!(word(i), "log" | "sign")
+                && word(i + 1) == "in"
+                && ((word(i + 2) == "using" && value_ok(i + 3) && i + 4 == tokens.len())
+                    || (word(i + 2) == "with"
+                        && word(i + 3) == "the"
+                        && matches!(word(i + 4), "password" | "passphrase")
+                        && value_ok(i + 5)
+                        && i + 6 == tokens.len()))
+            {
+                return true;
+            }
+            if matches!(word(i), "type" | "enter" | "use")
+                && value_ok(i + 1)
+                && word(i + 2) == "to"
+                && matches!(word(i + 3), "log" | "sign")
+                && word(i + 4) == "in"
+                && i + 5 == tokens.len()
             {
                 return true;
             }
@@ -4204,6 +4267,50 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                 ) =>
                 {
                     Some((1, 5))
+                }
+                // Round-26 hyphenated/underscored labels:
+                // the same labels as their space-separated
+                // forms, glued into one token (`patient-id
+                // is X`, `case_number is X`). Same value
+                // kinds, so status values stay visible.
+                _ if matches!(
+                    word(i),
+                    "patient-id"
+                        | "patient_id"
+                        | "booking-reference"
+                        | "booking_reference"
+                        | "student-number"
+                        | "student_number"
+                        | "nhs-number"
+                        | "nhs_number"
+                        | "device-id"
+                        | "device_id"
+                        | "case-number"
+                        | "case_number"
+                        | "frequent-flyer-number"
+                        | "frequent_flyer_number"
+                ) =>
+                {
+                    Some((1, 3))
+                }
+                _ if matches!(
+                    word(i),
+                    "session-id"
+                        | "access-pass"
+                        | "access_pass"
+                        | "guest-pass"
+                        | "guest_pass"
+                        | "birth-date"
+                        | "birth_date"
+                ) =>
+                {
+                    Some((1, 0))
+                }
+                _ if matches!(word(i), "safe-combination" | "safe_combination") => {
+                    Some((1, 1))
+                }
+                _ if matches!(word(i), "social-security" | "social_security") => {
+                    Some((1, 7))
                 }
                 _ => None,
             };

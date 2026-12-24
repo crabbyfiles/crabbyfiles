@@ -288,7 +288,10 @@ mod tests {
         .is_err());
         assert!(crate::collections::diff_entries(&h.entries[0], &h.entries[1]).is_err());
         let topics = crate::leap15::topic_report(&h, 10).unwrap();
-        assert!(!format!("{topics:?}").contains("purplemonkey"), "{topics:?}");
+        assert!(
+            !format!("{topics:?}").contains("purplemonkey"),
+            "{topics:?}"
+        );
         let audit = crate::analytics::privacy_audit(&h, 2_000);
         assert_eq!(audit.withheld, 1, "{audit:?}");
     }
@@ -362,9 +365,8 @@ mod tests {
             "PHOTO:https://example.com/ada.jpg\r\n",
             "KEY:https://example.com/ada.asc\r\n",
         ] {
-            let text = format!(
-                "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ada Example\r\n{extra}END:VCARD\r\n"
-            );
+            let text =
+                format!("BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ada Example\r\n{extra}END:VCARD\r\n");
             let c = crate::cards::parse_vcard(&text).unwrap();
             let name = extra.split(':').next().unwrap();
             assert!(

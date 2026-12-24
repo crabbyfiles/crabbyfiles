@@ -662,7 +662,8 @@ pub fn parse_vcard(text: &str) -> Result<VCard, String> {
     let mut properties = 0usize;
     let mut seen_singletons: Vec<&str> = Vec::new();
     let mut contact_overflow_warned = false;
-    let mut outside_warned = false;
+    let mut before_warned = false;
+    let mut after_warned = false;
     for line in &lines {
         let upper = line.trim().to_ascii_uppercase();
         if upper == "BEGIN:VCARD" {
@@ -686,15 +687,15 @@ pub fn parse_vcard(text: &str) -> Result<VCard, String> {
             // Content after END:VCARD (a concatenated or
             // truncated payload) must not vanish silently
             // (proof25); a second BEGIN already warned.
-            if !outside_warned && upper != "BEGIN:VCARD" {
-                outside_warned = true;
+            if !after_warned && upper != "BEGIN:VCARD" {
+                after_warned = true;
                 card.warnings.push("content after END:VCARD ignored".into());
             }
             continue;
         }
         if !seen_begin {
-            if !outside_warned {
-                outside_warned = true;
+            if !before_warned {
+                before_warned = true;
                 card.warnings
                     .push("content before BEGIN:VCARD ignored".into());
             }
@@ -758,6 +759,13 @@ pub fn parse_vcard(text: &str) -> Result<VCard, String> {
             "TITLE" => keep_repeat(&mut card.title, prop.text(), ", "),
             "EMAIL" => {
                 let email = prop.text().trim().to_string();
+                if email.is_empty() {
+                    // As empty TEL (proof25): keeping it
+                    // made render refuse a card parse had
+                    // accepted cleanly (proof26).
+                    card.warnings.push("empty EMAIL property".into());
+                    continue;
+                }
                 if !looks_like_email(&email) {
                     card.warnings.push("email with unexpected shape".into());
                 }
@@ -793,6 +801,10 @@ pub fn parse_vcard(text: &str) -> Result<VCard, String> {
             }
             "URL" => {
                 let url = prop.value.trim().to_string();
+                if url.is_empty() {
+                    card.warnings.push("empty URL property".into());
+                    continue;
+                }
                 if !crate::markdown::is_safe_destination(&url) {
                     card.warnings.push("URL with unsafe shape".into());
                 }
@@ -809,7 +821,7 @@ pub fn parse_vcard(text: &str) -> Result<VCard, String> {
             // carry must not vanish into other_properties
             // without a word (proof25, as DURATION in
             // proof24).
-            "BDAY" | "ANNIVERSARY" | "ADR" | "GEO" => {
+            "BDAY" | "ANNIVERSARY" | "ADR" | "GEO" | "PHOTO" | "KEY" => {
                 card.warnings
                     .push(format!("{} property not modelled", prop.name));
                 card.other_properties += 1;
@@ -1381,6 +1393,20 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
         }
         match upper.as_str() {
             "BEGIN:VCALENDAR" => {
+                if in_calendar {
+                    // A second/nested envelope must not be
+                    // silently absorbed (proof26).
+                    event
+                        .warnings
+                        .push("additional BEGIN:VCALENDAR ignored".into());
+                } else if lines[..line_at].iter().any(|l| !l.trim().is_empty()) {
+                    // Content before the envelope vanishes
+                    // as silently as content after it
+                    // (proof25) did (proof26).
+                    event
+                        .warnings
+                        .push("content before BEGIN:VCALENDAR ignored".into());
+                }
                 in_calendar = true;
                 continue;
             }
@@ -1421,7 +1447,11 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
         if !in_event {
             if in_calendar && !closed_calendar {
                 if let Some(version) = upper.strip_prefix("VERSION:") {
-                    calendar_version = Some(version.trim().to_string());
+                    if calendar_version.is_some() {
+                        event.warnings.push("duplicate VERSION property".into());
+                    } else {
+                        calendar_version = Some(version.trim().to_string());
+                    }
                 }
             }
             continue;
@@ -1459,6 +1489,22 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
                 // date-time: a floating/date-only stamp is
                 // not the instant it claims (proof25).
                 let stamp = parse_card_datetime(&prop.value)?;
+                // A VALUE parameter contradicting the
+                // stamp shape discards the declared type
+                // silently, as on DTSTART (proof25/26).
+                if let Some(declared) = prop.param("VALUE") {
+                    let declared = declared.trim().to_ascii_uppercase();
+                    let matches_shape = match declared.as_str() {
+                        "DATE" => stamp.date_only,
+                        "DATE-TIME" => !stamp.date_only,
+                        _ => false,
+                    };
+                    if !matches_shape {
+                        event
+                            .warnings
+                            .push("DTSTAMP VALUE parameter does not match the value shape".into());
+                    }
+                }
                 if stamp.date_only || !stamp.utc {
                     event.warnings.push("DTSTAMP is not a UTC date-time".into());
                 }
@@ -1532,7 +1578,8 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
             // would silently change the event (proof25,
             // as DURATION in proof24).
             "EXDATE" | "RDATE" | "RECURRENCE-ID" | "TRANSP" | "CLASS" | "ATTENDEE"
-            | "ORGANIZER" | "GEO" => {
+            | "ORGANIZER" | "GEO" | "URL" | "PRIORITY" | "SEQUENCE" | "CREATED"
+            | "LAST-MODIFIED" => {
                 event
                     .warnings
                     .push(format!("{} property not modelled", prop.name));
