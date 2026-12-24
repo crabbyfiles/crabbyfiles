@@ -596,6 +596,69 @@ mod tests {
         assert!(CrossRefsBook::parse_spec("password=x", "a|heading|L|1", "").is_err());
     }
     #[test]
+    fn refused_record_on_padded_document_leaves_book_unchanged() {
+        let mut book = CrossRefsBook {
+            document: " Annual Report ".into(),
+            targets: Vec::new(),
+            refs: Vec::new(),
+        };
+        let before = book.clone();
+        assert!(book
+            .apply_record("target|intro|heading|Introduction|1")
+            .is_err());
+        assert_eq!(book, before);
+    }
+    #[test]
+    fn refused_record_on_duplicate_book_leaves_book_unchanged() {
+        let target = |label: &str| XrefTarget {
+            id: "intro".into(),
+            kind: "heading".into(),
+            label: label.into(),
+            page: 1,
+        };
+        let mut book = CrossRefsBook {
+            document: "Annual Report".into(),
+            targets: vec![target("Introduction"), target("Again")],
+            refs: Vec::new(),
+        };
+        let before = book.clone();
+        assert!(book.apply_record("ref|Summary|intro|2").is_err());
+        assert_eq!(book, before);
+    }
+    #[test]
+    fn refused_record_on_invalid_existing_target_leaves_book_unchanged() {
+        let mut book = CrossRefsBook {
+            document: "Annual Report".into(),
+            targets: vec![XrefTarget {
+                id: "intro".into(),
+                kind: "heading".into(),
+                label: "Introduction".into(),
+                page: 0,
+            }],
+            refs: Vec::new(),
+        };
+        let before = book.clone();
+        assert!(book.apply_record("ref|Summary|intro|2").is_err());
+        assert_eq!(book, before);
+    }
+    #[test]
+    fn refused_record_on_invalid_existing_ref_leaves_book_unchanged() {
+        let mut book = CrossRefsBook {
+            document: "Annual Report".into(),
+            targets: Vec::new(),
+            refs: vec![XrefRef {
+                source: "Summary".into(),
+                target_id: "intro".into(),
+                page: 0,
+            }],
+        };
+        let before = book.clone();
+        assert!(book
+            .apply_record("target|intro|heading|Introduction|1")
+            .is_err());
+        assert_eq!(book, before);
+    }
+    #[test]
     fn encode_decode_corrupt_and_persistence_0600() {
         let book = CrossRefsBook::demo();
         assert_eq!(CrossRefsBook::decode(&book.encode()).unwrap(), book);
