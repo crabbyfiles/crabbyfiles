@@ -5723,4 +5723,43 @@ mod gui_wiring_tests {
         let mut fb = Framebuffer::new(1280, 820);
         draw(&mut app, &text, &mut fb, 1280.0, 820.0, 1.0);
     }
+
+    #[test]
+    fn proof26_forged_editor_and_stepper_fields_do_not_panic() {
+        // Forged editor/stepper fields overflowed their
+        // steppers: edit_hour/edit_minute + step, city_page
+        // + 1 in the status line, custom_minutes + step,
+        // and focus_minutes + delta.
+        let mut app = App::new(
+            ThemeKind::Light,
+            true,
+            -300,
+            OffsetSource::Explicit,
+            None,
+            None,
+        );
+        app.edit_hour = u32::MAX;
+        app.activate("edit-hour-up");
+        assert!(app.edit_hour < 24, "edit_hour={}", app.edit_hour);
+        app.edit_hour = u32::MAX;
+        app.activate("edit-hour-down");
+        assert!(app.edit_hour < 24, "edit_hour={}", app.edit_hour);
+        app.edit_minute = u32::MAX;
+        app.activate("edit-min-up");
+        assert!(app.edit_minute < 60, "edit_minute={}", app.edit_minute);
+        app.edit_minute = u32::MAX;
+        app.activate("edit-min-down");
+        assert!(app.edit_minute < 60, "edit_minute={}", app.edit_minute);
+        app.city_page = usize::MAX;
+        app.activate("city-page-next");
+        app.custom_minutes = i64::MAX;
+        app.activate("custom-step:10");
+        assert!(
+            (1..=24 * 60).contains(&app.custom_minutes),
+            "custom_minutes={}",
+            app.custom_minutes
+        );
+        app.focus.focus_minutes = i64::MAX;
+        app.activate("focus-step:focus:5");
+    }
 }
