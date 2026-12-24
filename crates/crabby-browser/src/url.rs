@@ -597,9 +597,11 @@ fn default_port(scheme: &str) -> Option<u16> {
     }
 }
 
-/// Parse an absolute `scheme://authority/path?query#frag` URL.
-/// Returns None for anything malformed or with an empty host
-/// (except `file://`, whose host may be empty).
+/// Parse an absolute `scheme://authority/path?query#frag` URL
+/// (special schemes other than file also accept any number
+/// of authority slashes, including none). Returns None for
+/// anything malformed or with an empty host (except
+/// `file://`, whose host may be empty).
 pub fn parse_absolute(raw: &str) -> Option<ParsedUrl> {
     let cleaned = preprocess_url_input(raw);
     let raw = cleaned.as_str();
@@ -625,7 +627,7 @@ pub fn parse_absolute(raw: &str) -> Option<ParsedUrl> {
             raw
         }
     };
-    let (scheme, rest) = raw.split_once("://")?;
+    let (scheme, rest) = raw.split_once(':')?;
     let scheme = scheme.to_ascii_lowercase();
     if scheme.is_empty()
         || !scheme
@@ -638,6 +640,20 @@ pub fn parse_absolute(raw: &str) -> Option<ParsedUrl> {
     {
         return None;
     }
+    // Special schemes other than file skip any number of
+    // slashes before the authority (WHATWG special
+    // authority ignore-slashes; backslashes already became
+    // slashes above), so `https:example.com`,
+    // `https:/example.com` and `https:///example.com` are
+    // the same URL as `https://example.com`, matching
+    // urlpattern. File keeps its own `file://` shape and
+    // non-special schemes still require `://`; an empty
+    // authority after the skipped slashes fails below.
+    let rest = if matches!(scheme.as_str(), "http" | "https" | "ws" | "wss" | "ftp") {
+        rest.trim_start_matches('/')
+    } else {
+        rest.strip_prefix("//")?
+    };
     let (before_frag, fragment) = match rest.split_once('#') {
         Some((a, f)) => (a, Some(encode_url_component(f))),
         None => (rest, None),
