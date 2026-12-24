@@ -2432,10 +2432,16 @@ pub fn parse_range(input: &str) -> Result<VersionRange, String> {
 /// (precedence order; build metadata does not break ties —
 /// the first maximal version wins).
 pub fn max_satisfying<'a>(versions: &'a [Version], range: &VersionRange) -> Option<&'a Version> {
-    versions
-        .iter()
-        .filter(|v| range.satisfies(v))
-        .max_by(|a, b| a.cmp(b))
+    // Not `max_by`: it returns the *last* of equally maximal
+    // versions, but build metadata must not break ties and
+    // the first maximal version wins (proof27).
+    let mut best: Option<&Version> = None;
+    for version in versions.iter().filter(|v| range.satisfies(v)) {
+        if best.map_or(true, |current| version.cmp(current) == Ordering::Greater) {
+            best = Some(version);
+        }
+    }
+    best
 }
 
 /// Sort versions by precedence, ascending (stable).
@@ -2773,13 +2779,27 @@ impl<'a> SelectorParser<'a> {
     /// Specificity of a selector *list* argument: the maximum
     /// over its comma-separated selectors (top-level commas
     /// only — commas inside `:is(…)` or strings don't split).
-    fn list_specificity(&mut self, inner: &str) -> Result<Specificity, String> {
+    /// With `allow_leading_combinator` (`:has()` relative
+    /// selectors only, proof27) each item may lead with a
+    /// combinator, which contributes nothing.
+    fn list_specificity(
+        &mut self,
+        inner: &str,
+        allow_leading_combinator: bool,
+    ) -> Result<Specificity, String> {
         if self.depth >= MAX_SELECTOR_DEPTH {
             return Err(self.err("functional pseudo-classes nested too deep"));
         }
         let mut best = Specificity::default();
         for part in split_selector_list(inner) {
             let part = part.trim();
+            let part = if allow_leading_combinator {
+                part.strip_prefix(['>', '+', '~'])
+                    .map(|s| s.trim_start())
+                    .unwrap_or(part)
+            } else {
+                part
+            };
             if part.is_empty() {
                 return Err(self.err("empty selector in list"));
             }
@@ -2799,6 +2819,38 @@ impl<'a> SelectorParser<'a> {
             best = best.max(spec);
         }
         Ok(best)
+    }
+
+    /// Validate a whitespace-separated identifier list
+    /// argument (`::part(foo bar)`): at least one identifier,
+    /// nothing else. It contributes no specificity (proof27),
+    /// but garbage must not score as valid either.
+    fn validate_ident_list(&self, inner: &str) -> Result<(), String> {
+        let mut sub = SelectorParser {
+            chars: inner.chars().collect(),
+            pos: 0,
+            depth: self.depth + 1,
+            parts: Vec::new(),
+            parts_truncated: false,
+            source: self.source,
+        };
+        sub.skip_ws();
+        if sub.peek().is_none() {
+            return Err(self.err("expected an identifier argument"));
+        }
+        loop {
+            sub.ident()?;
+            if !sub.skip_ws() {
+                break;
+            }
+            if sub.peek().is_none() {
+                break;
+            }
+        }
+        if sub.pos != sub.chars.len() {
+            return Err(sub.err("trailing characters in identifier argument"));
+        }
+        Ok(())
     }
 
     /// One compound selector: optional type/universal, then
@@ -2895,13 +2947,17 @@ impl<'a> SelectorParser<'a> {
                     let name = self.ident()?.to_ascii_lowercase();
                     let functional = self.peek() == Some('(');
                     if double_colon {
-                        // Pseudo-element; functional ones like
-                        // ::slotted(…) add their argument too.
+                        // Pseudo-element; ::slotted(…) adds its
+                        // argument too, but ::part(…)'s
+                        // identifier argument adds nothing
+                        // (proof27).
                         let mut contribution = Specificity::new(0, 0, 1);
                         if functional {
                             let inner = self.paren_group()?;
-                            if name == "slotted" || name == "part" {
-                                contribution.add(self.list_specificity(&inner)?);
+                            if name == "slotted" {
+                                contribution.add(self.list_specificity(&inner, false)?);
+                            } else if name == "part" {
+                                self.validate_ident_list(&inner)?;
                             }
                         }
                         spec.add(contribution);
@@ -2923,18 +2979,33 @@ impl<'a> SelectorParser<'a> {
                         }
                         let inner = self.paren_group()?;
                         // `:has()` arguments are relative
-                        // selectors; a leading combinator is
-                        // allowed and contributes nothing.
-                        let inner = inner.trim_start();
-                        let inner = inner
-                            .strip_prefix(['>', '+', '~'])
-                            .map(|s| s.trim_start())
-                            .unwrap_or(inner);
-                        let contribution = self.list_specificity(inner)?;
+                        // selectors; each item in the list may
+                        // lead with a combinator, which
+                        // contributes nothing (proof27).
+                        let contribution = self.list_specificity(&inner, name == "has")?;
                         spec.add(contribution);
                         self.record(
                             SelectorPartKind::PseudoClass,
                             format!(":{name}(…)"),
+                            contribution,
+                        );
+                    } else if name == "host" || name == "host-context" {
+                        // The pseudo-class itself plus its
+                        // argument (proof27: :host(.active) is
+                        // (0, 2, 0)); bare :host is (0, 1, 0).
+                        let mut contribution = Specificity::new(0, 1, 0);
+                        if functional {
+                            let inner = self.paren_group()?;
+                            contribution.add(self.list_specificity(&inner, false)?);
+                        }
+                        spec.add(contribution);
+                        self.record(
+                            SelectorPartKind::PseudoClass,
+                            if functional {
+                                format!(":{name}(…)")
+                            } else {
+                                format!(":{name}")
+                            },
                             contribution,
                         );
                     } else if name == "where" {
@@ -2943,7 +3014,7 @@ impl<'a> SelectorParser<'a> {
                         }
                         let inner = self.paren_group()?;
                         // Validate the argument, score zero.
-                        let _ = self.list_specificity(inner.trim())?;
+                        let _ = self.list_specificity(inner.trim(), false)?;
                         self.record(
                             SelectorPartKind::Zero,
                             ":where(…)".to_string(),
@@ -2966,7 +3037,7 @@ impl<'a> SelectorParser<'a> {
                             return Err(self.err("invalid An+B argument"));
                         }
                         if let Some(of_part) = of_part {
-                            contribution.add(self.list_specificity(of_part.trim())?);
+                            contribution.add(self.list_specificity(of_part.trim(), false)?);
                         }
                         spec.add(contribution);
                         self.record(
@@ -3083,16 +3154,14 @@ fn valid_an_plus_b(text: &str) -> bool {
     if text == "odd" || text == "even" {
         return true;
     }
-    // Reject whitespace inside tokens (`2 n`, `+ 1`): only
-    // spaces around a `+`/`-` that follows the `n` term are
-    // legal, which the compact check below then verifies.
-    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-    if compact.is_empty() {
-        return false;
-    }
-    let bytes = compact.as_bytes();
+    // Whitespace inside tokens is invalid (`2 n`, `+ 1`,
+    // `- n`): the only whitespace allowed is around the
+    // `+`/`-` sign that follows the `n` term (`2n + 1`).
+    // Compacting all whitespace away blessed `2 n`
+    // (proof27), so parse the uncompacted text.
+    let bytes = text.as_bytes();
     let mut i = 0usize;
-    if matches!(bytes[i], b'+' | b'-') {
+    if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
         i += 1;
     }
     let coeff_start = i;
@@ -3106,6 +3175,11 @@ fn valid_an_plus_b(text: &str) -> bool {
         return false;
     }
     i += 1;
+    // Optional B term: whitespace*, sign, whitespace*,
+    // signless integer, end of input.
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
     if i == bytes.len() {
         return true;
     }
@@ -3113,6 +3187,9 @@ fn valid_an_plus_b(text: &str) -> bool {
         return false;
     }
     i += 1;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
     let b_start = i;
     while i < bytes.len() && bytes[i].is_ascii_digit() {
         i += 1;
@@ -3121,18 +3198,40 @@ fn valid_an_plus_b(text: &str) -> bool {
 }
 
 /// Split `:nth-child(2n+1 of .item, #x)` into the An+B part
-/// and the selector list, on a top-level ` of `.
+/// and the selector list, on a top-level `of` surrounded by
+/// whitespace (any CSS whitespace, not just spaces —
+/// proof27: tabs around `of` were refused).
 fn split_nth_of(inner: &str) -> Option<(&str, &str)> {
     let lower = inner.to_ascii_lowercase();
-    let mut search_from = 0usize;
-    while let Some(found) = lower[search_from..].find(" of ") {
-        let at = search_from + found;
-        // Only a top-level `of` counts.
-        let before = &inner[..at];
-        if before.matches('(').count() == before.matches(')').count() {
-            return Some((&inner[..at], &inner[at + 4..]));
+    let bytes = lower.as_bytes();
+    let mut depth = 0i64;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match quote {
+            Some(q) => {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                } else if bytes[i] == q {
+                    quote = None;
+                }
+            }
+            None => match bytes[i] {
+                b'"' | b'\'' => quote = Some(bytes[i]),
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => depth -= 1,
+                b'o' if depth == 0
+                    && bytes.get(i + 1) == Some(&b'f')
+                    && i > 0
+                    && bytes[i - 1].is_ascii_whitespace()
+                    && bytes.get(i + 2).is_some_and(|b| b.is_ascii_whitespace()) =>
+                {
+                    return Some((&inner[..i], &inner[i + 2..]));
+                }
+                _ => {}
+            },
         }
-        search_from = at + 4;
+        i += 1;
     }
     None
 }
@@ -3461,6 +3560,14 @@ pub fn parse_cron(input: &str) -> Result<CronExpr, String> {
     let months = parse_cron_field(fields[3], 1, 12, Some(&MONTH_NAMES), "month")?;
     // Day-of-week parses over 0..=7, then folds 7 into 0.
     let dow_raw = parse_cron_field(fields[4], 0, 7, Some(&DOW_NAMES), "day-of-week")?;
+    // Unrestricted for the dom/dow OR rule only when a
+    // star-form field (`*`, `?`, `*/1`) actually covers the
+    // full set: a step subset (`*/2`) restricts (proof27),
+    // while an explicit full range (`1-31`) stays restricted
+    // and still ORs (proof14).
+    let star_form = |field: &str| field.starts_with('*') || field.starts_with('?');
+    let dom_full = dom[1..=31].iter().all(|&on| on);
+    let dow_full = (0..7).all(|d| dow_raw[d] || (d == 0 && dow_raw[7]));
     let mut expr = CronExpr {
         source: s.to_string(),
         minutes: [false; 60],
@@ -3468,11 +3575,8 @@ pub fn parse_cron(input: &str) -> Result<CronExpr, String> {
         days_of_month: [false; 32],
         months: [false; 13],
         days_of_week: [false; 7],
-        // Vixie star flag: a field starting with '*' (*/1,
-        // */2) is unrestricted for the dom/dow OR rule, even
-        // though its value set is a step subset (proof14).
-        dom_restricted: !fields[2].starts_with('*') && fields[2] != "?",
-        dow_restricted: !fields[4].starts_with('*') && fields[4] != "?",
+        dom_restricted: !(star_form(fields[2]) && dom_full),
+        dow_restricted: !(star_form(fields[4]) && dow_full),
     };
     expr.minutes.copy_from_slice(&minutes[..60]);
     expr.hours.copy_from_slice(&hours[..24]);

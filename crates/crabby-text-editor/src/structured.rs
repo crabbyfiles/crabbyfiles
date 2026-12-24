@@ -1285,6 +1285,9 @@ fn count_keys(v: &JsonValue) -> usize {
 /// Pretty-print JSON (optionally sorting keys). The error
 /// is the parse diagnostic; nothing is rendered on error.
 pub fn format_json(text: &str, indent: usize, sort_keys: bool) -> Result<String, Diagnostic> {
+    // A single leading BOM is accepted as in validate_json
+    // (proof27); the rendered output carries no BOM.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut value = parse_json(text)?;
     if sort_keys {
         value.sort_keys();
@@ -1305,6 +1308,9 @@ pub fn format_json(text: &str, indent: usize, sort_keys: bool) -> Result<String,
 
 /// Minify JSON (optionally sorting keys).
 pub fn minify_json(text: &str, sort_keys: bool) -> Result<String, Diagnostic> {
+    // A single leading BOM is accepted as in validate_json
+    // (proof27); the rendered output carries no BOM.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut value = parse_json(text)?;
     if sort_keys {
         value.sort_keys();

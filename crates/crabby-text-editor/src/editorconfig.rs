@@ -528,7 +528,11 @@ pub fn resolve_editorconfig(
         let dir = dir.replace('\\', "/");
         let dir = dir.trim_end_matches('/');
         let rel = if dir.is_empty() {
-            Some(target.clone())
+            // A config in "/" (trimmed to "") anchors its
+            // patterns at the root: the relative path of
+            // "/src/main.rs" is "src/main.rs", not the
+            // absolute path (proof27).
+            Some(target.trim_start_matches('/').to_string())
         } else {
             target
                 .strip_prefix(dir)
@@ -730,7 +734,17 @@ pub fn apply_editorconfig(text: &str, settings: &ResolvedSettings) -> String {
                 let (indent, rest) = line.split_at(indent_len);
                 if !rest.is_empty() {
                     let converted = match style {
-                        EcIndentStyle::Space => indent.replace('\t', &" ".repeat(step)),
+                        EcIndentStyle::Space => {
+                            // Visual width: a tab advances to
+                            // the next tabstop, so " \t" at
+                            // step 4 is column 4, not 1 + 4
+                            // (proof27).
+                            let mut width = 0usize;
+                            for c in indent.chars() {
+                                width += if c == '\t' { step - (width % step) } else { 1 };
+                            }
+                            " ".repeat(width)
+                        }
                         EcIndentStyle::Tab => {
                             // Visual width of the existing indent.
                             let mut width = 0usize;

@@ -388,6 +388,11 @@ fn parse_function(s: &str) -> Option<Rgba> {
             let hue_text = parts[0].trim();
             let hue = if let Some(deg) = hue_text.strip_suffix("deg") {
                 parse_number(deg)?
+            } else if let Some(grad) = hue_text.strip_suffix("grad") {
+                // CSS angle unit: 400grad = 360deg. Checked
+                // before "rad", which "grad" also ends with
+                // (proof27).
+                parse_number(grad)? * 360.0 / 400.0
             } else if let Some(turn) = hue_text.strip_suffix("turn") {
                 parse_number(turn)? * 360.0
             } else if let Some(rad) = hue_text.strip_suffix("rad") {

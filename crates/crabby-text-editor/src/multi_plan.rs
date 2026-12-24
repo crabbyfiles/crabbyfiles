@@ -805,16 +805,43 @@ pub fn plan_surround(
             }],
         };
     }
-    let (kept, errors) = prepare(text, selections);
-    let mut edits = Vec::new();
-    for (sel, start, end) in kept {
+    let (kept, mut errors) = prepare(text, selections);
+    // Account for every replacement before materializing
+    // any of them (proof27: an over-cap selection was
+    // copied into a replacement for finish() to reject).
+    // Unwrap replaces with the selection alone; surround
+    // adds both delimiters.
+    let mut unwrap: Vec<bool> = Vec::with_capacity(kept.len());
+    let mut total = 0usize;
+    for &(_, start, end) in &kept {
         let before_ok = start >= open.len()
             && text.is_char_boundary(start - open.len())
             && &text[start - open.len()..start] == open;
         let after_ok = end + close.len() <= text.len()
             && text.is_char_boundary(end + close.len())
             && &text[end..end + close.len()] == close;
-        if before_ok && after_ok && start < end {
+        let is_unwrap = before_ok && after_ok && start < end;
+        unwrap.push(is_unwrap);
+        let replacement = (end - start).saturating_add(if is_unwrap {
+            0
+        } else {
+            open.len() + close.len()
+        });
+        total = total.saturating_add(replacement);
+    }
+    if total > MAX_PLAN_BYTES {
+        errors.push(PlanError {
+            selection: usize::MAX,
+            message: PLAN_CAP_ERROR.to_string(),
+        });
+        return EditPlan {
+            edits: Vec::new(),
+            errors,
+        };
+    }
+    let mut edits = Vec::new();
+    for ((sel, start, end), is_unwrap) in kept.into_iter().zip(unwrap) {
+        if is_unwrap {
             // Unwrap: one edit spanning delimiters+selection.
             edits.push(PlanEdit {
                 start: start - open.len(),

@@ -3162,11 +3162,27 @@ impl Rational {
             Ok(self.sub(half)?.ceil())
         }
     }
+    /// Absolute value, saturating: `abs(i128::MIN)` has no
+    /// `i128` form, so it yields `i128::MAX` instead of the
+    /// true magnitude. Prefer [`Rational::checked_abs`] where
+    /// exactness matters (proof27: exact-mode `abs(x)` for
+    /// `x = i128::MIN` silently returned `i128::MAX`).
     pub fn abs(&self) -> Rational {
         Rational {
             num: self.num.saturating_abs(),
             den: self.den,
         }
+    }
+    /// Exact absolute value: `Err` when the numerator is
+    /// `i128::MIN`, whose magnitude is unrepresentable.
+    pub fn checked_abs(&self) -> Res<Rational> {
+        Ok(Rational {
+            num: self
+                .num
+                .checked_abs()
+                .ok_or_else(|| err("rational: abs overflow"))?,
+            den: self.den,
+        })
     }
     /// Decimal expansion with the repetend in parentheses:
     pub fn to_decimal_string(&self) -> String {
@@ -3545,7 +3561,7 @@ fn eval_rat(e: &Expr, vars: &HashMap<String, Rational>, depth: usize) -> Res<Rat
                 .map(|a| eval_rat(a, vars, depth + 1))
                 .collect::<Res<_>>()?;
             match name.as_str() {
-                "abs" => Ok(one_arg(&vals, name)?.abs()),
+                "abs" => one_arg(&vals, name)?.checked_abs(),
                 "floor" => Ok(Rational::int(one_arg(&vals, name)?.floor())),
                 "ceil" => Ok(Rational::int(one_arg(&vals, name)?.ceil())),
                 "round" => Ok(Rational::int(one_arg(&vals, name)?.round()?)),

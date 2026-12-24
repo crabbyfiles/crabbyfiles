@@ -363,22 +363,61 @@ pub fn indent_guides(
             effective_indent_at(text, c, tab)
         }
     });
+    // Deepest guide column inside the caret indent:
+    // indent 6 / unit 4 is column 4, not 0 (proof25).
+    let level_col = caret_indent
+        .filter(|&ci| ci > 0)
+        .map(|ci| (ci - 1) / unit * unit);
+    // Block contiguity (proof27): the active guide belongs
+    // to the caret's block only. A non-blank line dedented
+    // to the guide column (or shallower) between the caret
+    // and a row is a barrier; blank lines never are. The
+    // prefix counts keep the per-row check O(1).
+    let mut barrier_prefix = vec![0usize; indents.len() + 1];
+    if let Some(level) = level_col {
+        for (j, &(indent, blank)) in indents.iter().enumerate() {
+            barrier_prefix[j + 1] = barrier_prefix[j] + usize::from(!blank && indent <= level);
+        }
+    }
+    // Barrier between an out-of-viewport caret and the
+    // range, in one streaming pass (no storage).
+    let external_barrier = match (caret_line, level_col) {
+        (Some(c), Some(level)) if c < start_line => {
+            barrier_between(text, c, start_line, level, tab)
+        }
+        (Some(c), Some(level)) if c >= start_line + indents.len() && !indents.is_empty() => {
+            barrier_between(text, start_line + indents.len() - 1, c, level, tab)
+        }
+        _ => false,
+    };
     let mut out = Vec::new();
     for (j, &(indent_raw, blank)) in indents.iter().enumerate() {
         let _ = indent_raw;
         let indent = effective[j];
         let columns = guide_columns(indent, unit);
-        // Active guide: on the caret line and lines of its block,
-        // the guide at the caret's indent level (deepest guide
-        // not past the caret indent), when this line reaches it.
-        let active = caret_indent.and_then(|ci| {
-            if indent == 0 || ci == 0 {
+        // Active guide: on the caret line and lines of its
+        // block, the guide at the caret's indent level,
+        // when this line reaches it.
+        let active = level_col.and_then(|level| {
+            if indent == 0 {
                 return None;
             }
-            // Deepest guide column inside the caret indent:
-            // indent 6 / unit 4 is column 4, not 0 (proof25).
-            let level_col = (ci - 1) / unit * unit;
-            columns.iter().position(|&c| c == level_col)
+            let in_block = match caret_line {
+                Some(c) if c >= start_line && c < start_line + indents.len() => {
+                    let k = c - start_line;
+                    let (lo, hi) = if k < j { (k, j) } else { (j, k) };
+                    barrier_prefix[hi] - barrier_prefix[(lo + 1).min(hi)] == 0
+                }
+                Some(c) if c < start_line => !external_barrier && barrier_prefix[j] == 0,
+                Some(_) => {
+                    !external_barrier && barrier_prefix[indents.len()] - barrier_prefix[j + 1] == 0
+                }
+                None => false,
+            };
+            if !in_block {
+                return None;
+            }
+            columns.iter().position(|&c| c == level)
         });
         out.push(LineGuides {
             line: start_line + j,
@@ -388,6 +427,36 @@ pub fn indent_guides(
         });
     }
     out
+}
+
+/// Is there a block barrier — a non-blank line indented
+/// to `level` or shallower — strictly between lines `a`
+/// and `b` (`a < b`)? Streaming, no storage.
+fn barrier_between(text: &str, a: usize, b: usize, level: usize, tab: usize) -> bool {
+    if b <= a + 1 {
+        return false;
+    }
+    let mut lines = text.split('\n').peekable();
+    let mut i = 0usize;
+    while let Some(raw) = lines.next() {
+        if i >= b {
+            break;
+        }
+        if i > a {
+            let is_last = lines.peek().is_none();
+            let l = if !is_last {
+                raw.strip_suffix('\r').unwrap_or(raw)
+            } else {
+                raw
+            };
+            let (indent, blank) = indent_of(l, tab);
+            if !blank && indent <= level {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Effective indent of one line (blank lines inherit the

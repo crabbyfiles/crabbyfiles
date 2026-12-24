@@ -294,10 +294,7 @@ mod tests {
         // an outline heading.
         let doc = Document::from_path(PathBuf::from("a.md"), "## Title\n".to_string());
         assert_eq!(doc.minimap_rows(10)[0].kind, MinimapKind::Heading);
-        let doc = Document::from_path(
-            PathBuf::from("a.md"),
-            "    # not a heading\n".to_string(),
-        );
+        let doc = Document::from_path(PathBuf::from("a.md"), "    # not a heading\n".to_string());
         assert!(doc.outline().is_empty(), "{:?}", doc.outline());
     }
 
@@ -323,10 +320,7 @@ mod tests {
     fn proof27_brackets_rust_lifetimes() {
         use crate::brackets::{diagnose, DiagnoseOptions};
         // Lifetime quotes are not string delimiters.
-        let d = diagnose(
-            "fn f<'a>(x: &'a str) { }\n",
-            &DiagnoseOptions::default(),
-        );
+        let d = diagnose("fn f<'a>(x: &'a str) { }\n", &DiagnoseOptions::default());
         assert!(d.is_balanced(), "{}", d.summary());
     }
 

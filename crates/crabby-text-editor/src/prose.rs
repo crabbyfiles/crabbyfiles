@@ -624,6 +624,15 @@ pub fn lint_style(text: &str, options: &StyleOptions) -> StyleReport {
         report.lines_checked += 1;
         let this_offset = line_offset;
         line_offset += line.len() + 1;
+        // A CR before the LF is part of the CRLF terminator,
+        // not content: "a \r\n" has trailing whitespace and
+        // a clean CRLF blank line is empty (proof27). The
+        // final unterminated segment keeps a lone CR.
+        let line: &str = if line_idx + 1 < lines.len() {
+            line.strip_suffix('\r').unwrap_or(line)
+        } else {
+            line
+        };
         if fence_step(&mut in_fence, line) {
             blank_run = 0;
             continue;
@@ -659,9 +668,11 @@ pub fn lint_style(text: &str, options: &StyleOptions) -> StyleReport {
         }
         blank_run = 0;
         let chars: Vec<char> = line.chars().collect();
+        // Indentation is spaces *and* tabs: the spaces in
+        // "\t  text" are indent, not a double space (proof27).
         let first_non_space = chars
             .iter()
-            .position(|&ch| ch != ' ')
+            .position(|&ch| !matches!(ch, ' ' | '\t'))
             .unwrap_or(chars.len());
         // Byte offset of each char index, for O(1) positions
         // (a hostile megabyte-long line must stay linear).
@@ -840,15 +851,36 @@ pub fn apply_style_fixes(text: &str, options: &StyleOptions) -> (String, usize) 
     let mut fixes = 0usize;
     let mut in_fence: Option<(char, usize)> = None;
     let final_newline = text.ends_with('\n');
-    let body = text.strip_suffix('\n').unwrap_or(text);
-    let mut out_lines: Vec<String> = Vec::new();
-    for line in body.split('\n') {
+    // Split into (content, terminator) so each line keeps
+    // its own CRLF/LF ending: joining with "\n" rewrote
+    // clean CRLF files and counted the CRs as trailing-
+    // whitespace fixes (proof27). A lone CR on the final
+    // unterminated line stays content.
+    let parts: Vec<&str> = text.split('\n').collect();
+    let line_count = if final_newline {
+        parts.len() - 1
+    } else {
+        parts.len()
+    };
+    let mut segments: Vec<(&str, &str)> = Vec::with_capacity(line_count);
+    for (idx, part) in parts.iter().take(line_count).enumerate() {
+        if idx + 1 < parts.len() {
+            match part.strip_suffix('\r') {
+                Some(content) => segments.push((content, "\r\n")),
+                None => segments.push((*part, "\n")),
+            }
+        } else {
+            segments.push((*part, ""));
+        }
+    }
+    let mut out_lines: Vec<(String, &str)> = Vec::new();
+    for (line, terminator) in segments {
         if fence_step(&mut in_fence, line) {
-            out_lines.push(line.to_string());
+            out_lines.push((line.to_string(), terminator));
             continue;
         }
         if in_fence.is_some() {
-            out_lines.push(line.to_string());
+            out_lines.push((line.to_string(), terminator));
             continue;
         }
         let mut fixed = line.to_string();
@@ -864,19 +896,20 @@ pub fn apply_style_fixes(text: &str, options: &StyleOptions) -> (String, usize) 
             let chars: Vec<char> = fixed.chars().collect();
             // Incremental indent tracking: rescanning the
             // prefix per candidate was quadratic on a space
-            // flood. prefix_all_spaces describes chars[..i].
-            let mut prefix_all_spaces = true;
+            // flood. prefix_all_indent describes chars[..i];
+            // tabs count as indentation too (proof27).
+            let mut prefix_all_indent = true;
             for (i, &c) in chars.iter().enumerate() {
                 if c == ' '
                     && matches!(chars.get(i + 1), Some(',' | '.' | ';' | ':' | '!' | '?'))
                     && i > 0
-                    && !prefix_all_spaces
+                    && !prefix_all_indent
                 {
                     fixes += 1;
                     continue;
                 }
-                if c != ' ' {
-                    prefix_all_spaces = false;
+                if !matches!(c, ' ' | '\t') {
+                    prefix_all_indent = false;
                 }
                 rebuilt.push(c);
             }
@@ -887,21 +920,23 @@ pub fn apply_style_fixes(text: &str, options: &StyleOptions) -> (String, usize) 
             let chars: Vec<char> = fixed.chars().collect();
             // Incremental state instead of rescanning back
             // over the whole space run per space (quadratic
-            // on a space flood): whether chars[..=i] is all
-            // spaces, and the last non-space before i.
-            let mut prefix_all_spaces = true;
+            // on a space flood): whether the prefix is all
+            // indentation (spaces *and* tabs — "\t  text"
+            // is indented, proof27), and the last non-space
+            // before i.
+            let mut prefix_all_indent = true;
             let mut prev_non_space: Option<char> = None;
             for (i, &c) in chars.iter().enumerate() {
                 if c == ' ' && chars.get(i + 1) == Some(&' ') {
-                    let in_indent = prefix_all_spaces;
+                    let in_indent = prefix_all_indent;
                     let sentence_gap = matches!(prev_non_space, Some('.' | '!' | '?'));
                     if !in_indent && !(sentence_gap && options.allow_sentence_double_space) {
                         fixes += 1;
                         continue;
                     }
                 }
-                if c != ' ' {
-                    prefix_all_spaces = false;
+                if !matches!(c, ' ' | '\t') {
+                    prefix_all_indent = false;
                     prev_non_space = Some(c);
                 }
                 rebuilt.push(c);
@@ -944,12 +979,14 @@ pub fn apply_style_fixes(text: &str, options: &StyleOptions) -> (String, usize) 
             }
             fixed = rebuilt.into_iter().collect();
         }
-        out_lines.push(fixed);
+        out_lines.push((fixed, terminator));
     }
-    let mut result = out_lines.join("\n");
-    if final_newline {
-        result.push('\n');
-    } else if options.check_final_newline && !result.is_empty() {
+    let mut result = String::with_capacity(text.len());
+    for (line, terminator) in &out_lines {
+        result.push_str(line);
+        result.push_str(terminator);
+    }
+    if !final_newline && options.check_final_newline && !result.is_empty() {
         result.push('\n');
         fixes += 1;
     }

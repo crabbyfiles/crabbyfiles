@@ -2399,7 +2399,10 @@ impl<'a> XmlParser<'a> {
             .find("-->")
             .ok_or_else(|| self.err("unterminated comment"))?;
         let body = &self.rest()[..end];
-        if body.contains("--") || !valid_xml_chars(body) {
+        // A body ending in '-' (<!--x--->) is refused too:
+        // the validator/serializer reject it, so accepting
+        // it here produced unserializable trees (proof27).
+        if body.contains("--") || body.ends_with('-') || !valid_xml_chars(body) {
             return Err(self.err("invalid XML comment"));
         }
         let node = XmlNode::Comment(body.to_string());
@@ -2990,11 +2993,14 @@ pub fn xpath_lite<'a>(root: &'a XmlElement, path: &str) -> Res<Vec<XpathHit<'a>>
                     .map(|value| XpathHit::Attribute { element: e, value })
             })
             .collect(),
-        Some(XpathTerminal::Text(true)) => {
-            // //text() is descendant text nodes, not the
-            // aggregated text of every descendant element.
+        Some(XpathTerminal::Text(descendant)) => {
+            // text() is one hit per direct text/CDATA child
+            // node (proof27: /a/text() on <a>x<b/>y</a>
+            // aggregated to "xy" and invented an empty hit
+            // for elements with no text). //text() first
+            // expands to descendants-or-self.
             let mut hits = Vec::new();
-            for elem in expand(current, true) {
+            for elem in expand(current, descendant) {
                 for child in &elem.children {
                     if let XmlNode::Text(t) | XmlNode::CData(t) = child {
                         hits.push(XpathHit::Text(t.clone()));
@@ -3003,10 +3009,6 @@ pub fn xpath_lite<'a>(root: &'a XmlElement, path: &str) -> Res<Vec<XpathHit<'a>>
             }
             hits
         }
-        Some(XpathTerminal::Text(false)) => current
-            .into_iter()
-            .map(|e| XpathHit::Text(e.text()))
-            .collect(),
     })
 }
 /// Fast hasher for element-pointer sets: SipHash over
@@ -4274,11 +4276,22 @@ pub fn parse_rrule(value: &str) -> Res<RRule> {
         bymonth: Vec::new(),
     };
     let mut seen_freq = false;
+    let mut seen_parts: HashSet<String> = HashSet::new();
     for part in value.split(';') {
         let (key, val) = part
             .split_once('=')
             .ok_or_else(|| err(format!("bad RRULE part {part:?}")))?;
         let val = val.trim();
+        // RFC 5545 rule parts occur at most once (proof27:
+        // duplicates silently overwrote, last wins). BYDAY
+        // and its BYWEEKDAY alias are the same part.
+        let canonical = match key.trim().to_ascii_uppercase().as_str() {
+            "BYWEEKDAY" => "BYDAY".to_string(),
+            other => other.to_string(),
+        };
+        if !seen_parts.insert(canonical.clone()) {
+            return Err(err(format!("duplicate RRULE part {canonical}")));
+        }
         match key.trim().to_ascii_uppercase().as_str() {
             "FREQ" => {
                 seen_freq = true;

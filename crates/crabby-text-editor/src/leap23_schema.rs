@@ -933,10 +933,31 @@ fn infer_values(values: &[&V], opts: &InferOptions, steps: &mut u64) -> Result<V
             .iter()
             .any(|v| matches!(v, V::Number(_)) && v.as_f64().is_none())
     {
-        let nums: Vec<f64> = values.iter().filter_map(|v| v.as_f64()).collect();
-        seq!(let lo = nums.iter().copied().reduce(f64::min); let hi = nums.iter().copied().reduce(f64::max););
-        seq!(when!( lo.is_some(), members.push(kv("minimum", V::Number(fmt_num(lo.unwrap_or_default())))) ););
-        seq!(when!( hi.is_some(), members.push(kv("maximum", V::Number(fmt_num(hi.unwrap_or_default())))) ););
+        // Bounds are the exact sample lexemes, compared
+        // exactly (proof27: routing 9007199254740993 through
+        // f64 rounded the maximum down to ...992, so the
+        // inferred schema rejected its own sample).
+        let lexemes: Vec<&str> = values
+            .iter()
+            .filter_map(|v| match v {
+                V::Number(raw) => Some(raw.as_str()),
+                _ => None,
+            })
+            .collect();
+        let lo = lexemes
+            .iter()
+            .copied()
+            .min_by(|a, b| cmp_json_numbers(a, b).unwrap_or(std::cmp::Ordering::Equal));
+        let hi = lexemes
+            .iter()
+            .copied()
+            .max_by(|a, b| cmp_json_numbers(a, b).unwrap_or(std::cmp::Ordering::Equal));
+        if let Some(lo) = lo {
+            members.push(kv("minimum", V::Number(lo.to_string())));
+        }
+        if let Some(hi) = hi {
+            members.push(kv("maximum", V::Number(hi.to_string())));
+        }
     }
     Ok(V::Object(members))
 }
@@ -955,11 +976,67 @@ impl Rng {
     }
 }
 struct Gen<'a>(&'a V, Rng, u64); // (root schema, rng, steps)
+/// Whether generation is only best-effort for this schema:
+/// `pattern`/`patternProperties` are not synthesized, `$ref`
+/// siblings are ignored and required-recursive `$ref` stops
+/// at the depth cap, and `not` may fall back to a base value.
+/// Schema positions only -- a property *named* `pattern`, or
+/// a `const`/`enum` value containing one, does not count.
+fn generation_best_effort(schema: &V) -> bool {
+    let mut stack = vec![schema];
+    while let Some(node) = stack.pop() {
+        let Some(members) = as_obj(node) else {
+            continue;
+        };
+        if members
+            .iter()
+            .any(|(k, _)| matches!(k.as_str(), "pattern" | "patternProperties" | "$ref" | "not"))
+        {
+            return true;
+        }
+        for (key, value) in members {
+            match key.as_str() {
+                "properties" | "$defs" | "definitions" | "dependentSchemas" => {
+                    if let Some(subs) = as_obj(value) {
+                        stack.extend(subs.iter().map(|(_, sub)| sub));
+                    }
+                }
+                "allOf" | "anyOf" | "oneOf" | "prefixItems" => {
+                    if let Some(subs) = as_arr(value) {
+                        stack.extend(subs.iter());
+                    }
+                }
+                "items"
+                | "contains"
+                | "propertyNames"
+                | "if"
+                | "then"
+                | "else"
+                | "additionalProperties" => stack.push(value),
+                _ => {}
+            }
+        }
+    }
+    false
+}
 /// Deterministic example for `schema` from `seed` (same inputs, same output). `Err` for
 /// `false`/empty-`enum`/external-`$ref` schemas or size demands over [`MAX_GENERATED_SIZE`].
+/// The generated value is validated before `Ok` (proof27: an
+/// `allOf` string/minLength pair and contradictory numeric
+/// bounds returned `Ok` examples failing their own schema),
+/// except for the documented best-effort keywords above,
+/// where an invalid example may still be returned.
 pub fn generate_example(schema: &JsonValue, seed: u64) -> Result<JsonValue> {
     check_val("schema", schema)?;
-    Gen(schema, Rng(seed), 0).gen(schema, 0)
+    let example = Gen(schema, Rng(seed), 0).gen(schema, 0)?;
+    if generation_best_effort(schema) {
+        return Ok(example);
+    }
+    match validate(schema, &example) {
+        Ok(report) if report.valid => Ok(example),
+        Ok(_) => err("generated example does not validate against schema"),
+        Err(e) => Err(e),
+    }
 }
 fn cap(n: usize, what: &str) -> Result<usize> {
     seq!(when!( n > MAX_GENERATED_SIZE, return err(format!("{what} {n} exceeds generated-size cap")) ););
@@ -1393,7 +1470,14 @@ fn diff(old: &V, new: &V, segs: &mut Vec<String>, out: &mut Changes, steps: &mut
             _ => {}
         }
     }
-    for key in "items additionalProperties allOf anyOf oneOf".split_whitespace() {
+    // contains/not/propertyNames join the child-diff loop
+    // (proof27: content changes under them diffed as empty;
+    // added/removed is already reported above). Note the
+    // breaking/non-breaking polarity inside `not` is not
+    // inverted -- heuristic diff, chief-call if that matters.
+    for key in
+        "items additionalProperties contains not propertyNames allOf anyOf oneOf".split_whitespace()
+    {
         match key {
             "allOf" | "anyOf" | "oneOf" => {
                 if let (Some(a), Some(b)) =

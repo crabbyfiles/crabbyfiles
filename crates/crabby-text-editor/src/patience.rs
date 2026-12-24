@@ -164,11 +164,31 @@ fn split_lines(text: &str) -> Vec<String> {
     if text.is_empty() {
         return Vec::new();
     }
-    let mut lines: Vec<String> = text.split('\n').map(|s| s.to_string()).collect();
-    if text.ends_with('\n') {
-        lines.pop();
-    }
-    lines
+    // Normalise the CRLF terminator the way diff.rs does,
+    // so CRLF vs LF is the same content, not a rewrite
+    // (proof27). A lone CR on the final unterminated line
+    // is content and stays. The stored lines are the
+    // normalised ones, so apply_ops still reconstructs
+    // new_lines from the op stream.
+    let trailing = text.ends_with('\n');
+    let body = if trailing {
+        &text[..text.len() - 1]
+    } else {
+        text
+    };
+    let parts: Vec<&str> = body.split('\n').collect();
+    let last = parts.len() - 1;
+    parts
+        .into_iter()
+        .enumerate()
+        .map(|(i, l)| {
+            if trailing || i < last {
+                l.strip_suffix('\r').unwrap_or(l).to_string()
+            } else {
+                l.to_string()
+            }
+        })
+        .collect()
 }
 
 /// Reconstruct the new lines from old lines + ops. Returns

@@ -207,6 +207,12 @@ fn prev_in_tail(before: &str, chars: &[(usize, char)]) -> usize {
     if i >= 2 && chars[i - 2].1 == '\r' && chars[i - 1].1 == '\n' {
         return chars[i - 2].0;
     }
+    // A lone CR/LF is its own cluster even after a ZWJ:
+    // ZWJ must not join a line break (proof27), matching
+    // next_grapheme.
+    if matches!(chars[i - 1].1, '\r' | '\n') {
+        return chars[i - 1].0;
+    }
     // Regional indicators pair up: an even run ending here
     // means the last two form one flag.
     if is_regional_indicator(chars[i - 1].1) {
@@ -293,7 +299,15 @@ pub fn next_grapheme(text: &str, offset: usize) -> usize {
             end = offset + j + c.len_utf8();
             it.next();
         } else if c == ZWJ {
-            // ZWJ joins the next base (and its extenders).
+            // ZWJ joins the next base (and its extenders) —
+            // but never a CR/LF: joining "\r" would split
+            // the CRLF cluster that follows (proof27).
+            let mut lookahead = it.clone();
+            lookahead.next(); // the ZWJ itself
+            if matches!(lookahead.peek(), Some(&(_, '\r' | '\n'))) {
+                end = offset + j + c.len_utf8();
+                break;
+            }
             it.next();
             match it.next() {
                 Some((j2, base)) => {
