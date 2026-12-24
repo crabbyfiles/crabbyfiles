@@ -688,8 +688,10 @@ mod tests {
         let data = png_wrap(chunks);
         let start = std::time::Instant::now();
         let report = crate::hostile::audit_png(&data);
+        // Pre-fix ~19 s; one budgeted 16 MiB inflate in a
+        // debug build is ~2 s, so the bound sits between.
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(2),
+            start.elapsed() < std::time::Duration::from_secs(6),
             "aggregate ancillary inflate audit took {:?}",
             start.elapsed()
         );
@@ -1157,5 +1159,37 @@ mod tests {
         // Guard: clean TIFF reads.
         let ok = tiff_xmp(&[], 0);
         assert_eq!(crate::xmp_metadata(&ok).title.as_deref(), Some("T"));
+    }
+    #[test]
+    fn webp_riff_size_zero_audit_agrees() {
+        // RIFF size 0 is the streaming placeholder the
+        // reader, strip, and embed all accept when the
+        // chunks tile the file exactly; audit alone
+        // called it hostile.
+        let mut data = webp_wrap(vec![vp8x(0x04, 1, 1), vp8l(1, 1), webp_xmp()]);
+        data[4..8].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(crate::xmp_metadata(&data).title.as_deref(), Some("T"));
+        assert!(crate::strip_metadata(&data, true).is_ok());
+        assert!(
+            !crate::hostile::audit_image(&data).has_errors(),
+            "size-0 RIFF with exact tiling must audit clean: {}",
+            crate::hostile::audit_image(&data).summary()
+        );
+        // A nonzero wrong size still errors.
+        let mut bad = webp_wrap(vec![vp8x(0x04, 1, 1), vp8l(1, 1), webp_xmp()]);
+        bad[4..8].copy_from_slice(&4u32.to_le_bytes());
+        assert!(crate::hostile::audit_image(&bad).has_errors());
+    }
+
+    #[test]
+    fn png_splt_duplicate_name_reader_voids() {
+        let splt = || {
+            let mut body = b"pal\0".to_vec();
+            body.push(8);
+            body.extend([255, 0, 0, 255, 0, 1]);
+            png_chunk(b"sPLT", &body)
+        };
+        let data = rgb_png(vec![splt(), splt(), xmp_itxt(title_packet("T").as_bytes())]);
+        assert_void("splt-duplicate-name", &data);
     }
 }
