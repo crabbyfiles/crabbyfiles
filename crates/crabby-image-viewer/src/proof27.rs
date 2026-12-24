@@ -1192,4 +1192,45 @@ mod tests {
         let data = rgb_png(vec![splt(), splt(), xmp_itxt(title_packet("T").as_bytes())]);
         assert_void("splt-duplicate-name", &data);
     }
+
+    #[test]
+    fn apng_aggregate_ancillary_inflate_bounded() {
+        // Same 24x16 MiB zTXt pile as the audit seed, but
+        // in a playable APNG: the animation decoder walked
+        // every ancillary chunk through the unbudgeted
+        // per-chunk check, so playback inflated 384 MiB
+        // from a ~2.5 MB file.
+        let stream = zlib_zeros(16 * 1024 * 1024);
+        let actl = {
+            let mut b = 2u32.to_be_bytes().to_vec();
+            b.extend(0u32.to_be_bytes());
+            png_chunk(b"acTL", &b)
+        };
+        let fctl = |seq: u32| {
+            let mut b = vec![0u8; 26];
+            b[0..4].copy_from_slice(&seq.to_be_bytes());
+            b[4..8].copy_from_slice(&1u32.to_be_bytes());
+            b[8..12].copy_from_slice(&1u32.to_be_bytes());
+            png_chunk(b"fcTL", &b)
+        };
+        let mut fdat_body = 2u32.to_be_bytes().to_vec();
+        fdat_body.extend_from_slice(&stored_zlib(&[0, 255, 0, 0]));
+        let mut chunks = vec![ihdr(1, 1), actl, fctl(0), idat_rgb(), fctl(1)];
+        chunks.push(png_chunk(b"fdAT", &fdat_body));
+        for i in 0..24 {
+            let mut body = format!("K{i}\0").into_bytes();
+            body.push(0);
+            body.extend_from_slice(&stream);
+            chunks.push(png_chunk(b"zTXt", &body));
+        }
+        let data = png_wrap(chunks);
+        let start = std::time::Instant::now();
+        let anim = crate::anim::decode_animation(&data);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(6),
+            "aggregate ancillary inflate decode took {:?}",
+            start.elapsed()
+        );
+        assert!(anim.is_none(), "over-budget ancillary inflate must refuse");
+    }
 }
