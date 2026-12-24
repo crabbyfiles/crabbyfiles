@@ -782,6 +782,14 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
     // (`mailbox` refuses both there), so it proves the ']'
     // never came and resyncs like an unterminated '<'.
     let mut bracket_stack: Vec<bool> = Vec::new();
+    // A complete angle-addr has closed in the current entry.
+    // A ','/';' inside a display tag is tag data only until
+    // then: after `>` the next separator ends the entry even
+    // if an earlier '[' never closed, so an unterminated tag
+    // cannot swallow the rest of the field. Reset at every
+    // separator/group label so the next entry's tag commas
+    // are data again.
+    let mut angle_closed = false;
     let mut comment_depth = 0i32;
     let mut escaped = false;
     // Inside an RFC 5322 group (`Team: a@x, b@y;`): the label
@@ -861,7 +869,12 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
                 cur.push(ch);
             }
             '>' if !in_quotes => {
-                depth = (depth - 1).max(0);
+                if depth > 0 {
+                    depth -= 1;
+                    if depth == 0 {
+                        angle_closed = true;
+                    }
+                }
                 cur.push(ch);
             }
             ':' if !in_quotes && depth <= 0 && bracket_stack.is_empty() && group_depth < 32 => {
@@ -879,12 +892,15 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
                     && (quoted || !label.chars().any(|c| "@<>[]();,\"\\".contains(c)));
                 if plausible {
                     cur.clear();
+                    angle_closed = false;
                     group_depth += 1;
                 } else {
                     cur.push(ch);
                 }
             }
-            ';' if !in_quotes && (bracket_stack.is_empty() || bracket_stack.contains(&true)) => {
+            ';' if !in_quotes
+                && (bracket_stack.is_empty() || bracket_stack.contains(&true) || angle_closed) =>
+            {
                 if depth > 0 || bracket_stack.contains(&true) {
                     // Unterminated '<' or domain literal: an
                     // unquoted ';' is never angle-addr or
@@ -895,16 +911,25 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
                     depth = 0;
                     bracket_stack.clear();
                 } else if !cur.trim().is_empty() {
+                    // Also the unterminated-tag resync: a
+                    // complete angle-addr closed, so this ';'
+                    // ends the entry and any tag bracket left
+                    // open is dropped with it.
                     parts.push(std::mem::take(&mut cur));
+                    bracket_stack.clear();
                 } else {
                     cur.clear();
+                    bracket_stack.clear();
                 }
+                angle_closed = false;
                 group_depth = (group_depth - 1).max(0);
                 if parts.len() >= MAX_ADDRESSES_PER_FIELD {
                     break;
                 }
             }
-            ',' if !in_quotes && (bracket_stack.is_empty() || bracket_stack.contains(&true)) => {
+            ',' if !in_quotes
+                && (bracket_stack.is_empty() || bracket_stack.contains(&true) || angle_closed) =>
+            {
                 if depth > 0 || bracket_stack.contains(&true) {
                     // Unterminated '<' / domain-literal
                     // comma-resync, as for ';' above: a comma
@@ -918,8 +943,12 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
                     depth = 0;
                     bracket_stack.clear();
                 } else {
+                    // Also the unterminated-tag resync, as
+                    // for ';' above.
                     parts.push(std::mem::take(&mut cur));
+                    bracket_stack.clear();
                 }
+                angle_closed = false;
                 if parts.len() >= MAX_ADDRESSES_PER_FIELD {
                     break;
                 }
