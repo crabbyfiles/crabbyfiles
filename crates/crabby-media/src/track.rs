@@ -1292,7 +1292,9 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// form in their stated IFD (type, count, and value
 /// range: dimensions positive, Compression 1/6,
 /// DateTime a stated date, defined version values, GPS
-/// references and coordinates in range). Thumbnail
+/// references and coordinates in range,
+/// ComponentsConfiguration one colour model's component
+/// sequence with a zero ending it). Thumbnail
 /// data is a pair: JPEGInterchangeFormat with its
 /// length in IFD1 under Compression 6 naming a JPEG
 /// stream inside the profile, or StripOffsets with
@@ -2603,6 +2605,14 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 // FlashPixVersion: 0100 is the only
                 // defined version.
                 0xA000 => ty == 7 && n == 4 && value == b"0100",
+                // ComponentsConfiguration: the meaning
+                // of each component in order (0 does not
+                // exist, 1/2/3 Y/Cb/Cr, 4/5/6 R/G/B).
+                // The components state one colour
+                // model's sequence, so the YCbCr and
+                // RGB meanings do not mix, and a zero
+                // ends the sequence (no stated component
+                // follows it, and the first exists).
                 0x9101 => {
                     ty == 7
                         && n == 4
@@ -2611,6 +2621,10 @@ fn png_exif_exact(data: &[u8]) -> bool {
                             .iter()
                             .enumerate()
                             .all(|(i, b)| *b == 0 || !value[i + 1..].contains(b))
+                        && !(value.iter().any(|b| (1..=3).contains(b))
+                            && value.iter().any(|b| (4..=6).contains(b)))
+                        && value[0] != 0
+                        && value.iter().skip_while(|b| **b != 0).all(|b| *b == 0)
                 }
                 0x9207 => ty == 3 && n == 1 && (short1(value) <= 6 || short1(value) == 255),
                 0x927C => ty == 7,
@@ -6298,7 +6312,9 @@ fn icc_tag_element_exact(
 /// primary platform is an assigned signature or
 /// zero, the other header signature fields are
 /// trailing-space-padded signatures or zero, the
-/// version minor/bugfix byte is BCD, the creation
+/// version minor/bugfix byte is BCD, a version 2
+/// profile states no version 4 element type
+/// (mluc/mAB/mBA/para), the creation
 /// date is a real calendar date, and a non-zero
 /// profile ID is the MD5 of the profile with flags,
 /// rendering intent, and the ID itself zeroed, and
@@ -6482,6 +6498,18 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
                 .checked_add(size)
                 .is_none_or(|end| end > profile.len())
             || profile[offset + 4..offset + 8] != [0, 0, 0, 0]
+        {
+            return None;
+        }
+        // The mluc, mAB/mBA, and para element types
+        // were introduced in ICC version 4, so a
+        // version 2 profile states no element of those
+        // types, whichever tag carries it.
+        if profile[8] == 2
+            && matches!(
+                &profile[offset..offset + 4],
+                b"mluc" | b"mAB " | b"mBA " | b"para"
+            )
         {
             return None;
         }
