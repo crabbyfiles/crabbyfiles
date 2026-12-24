@@ -790,6 +790,18 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
     // separator/group label so the next entry's tag commas
     // are data again.
     let mut angle_closed = false;
+    // A display tag opened after a complete bare mailbox
+    // token (`maya@example.com [EXTERNAL, ...`). Same rule
+    // as `angle_closed`: a ','/';' inside that tag ends the
+    // entry instead of being tag data, so a missing ']'
+    // cannot swallow the rest of the field. The entry
+    // itself keeps its existing reading either way (a
+    // trailing tag after a bare mailbox is refused, closed
+    // or not); only its neighbours are recovered. A tag
+    // before any mailbox (`[Ops, Team] Maya <...>`) never
+    // sets this, so its separators stay tag data. Reset at
+    // every separator/group label, like `angle_closed`.
+    let mut tag_after_mailbox = false;
     let mut comment_depth = 0i32;
     let mut escaped = false;
     // Inside an RFC 5322 group (`Team: a@x, b@y;`): the label
@@ -853,8 +865,16 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
                 escaped = false;
             }
             '[' if !in_quotes => {
+                let domain_literal = cur.trim_end_matches([' ', '\t']).ends_with('@');
+                if !domain_literal
+                    && cur
+                        .split([' ', '\t'])
+                        .rfind(|token| !token.is_empty())
+                        .is_some_and(is_valid_email)
+                {
+                    tag_after_mailbox = true;
+                }
                 if bracket_stack.len() < 8 {
-                    let domain_literal = cur.trim_end_matches([' ', '\t']).ends_with('@');
                     bracket_stack.push(domain_literal);
                 }
                 cur.push(ch);
@@ -893,13 +913,17 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
                 if plausible {
                     cur.clear();
                     angle_closed = false;
+                    tag_after_mailbox = false;
                     group_depth += 1;
                 } else {
                     cur.push(ch);
                 }
             }
             ';' if !in_quotes
-                && (bracket_stack.is_empty() || bracket_stack.contains(&true) || angle_closed) =>
+                && (bracket_stack.is_empty()
+                    || bracket_stack.contains(&true)
+                    || angle_closed
+                    || tag_after_mailbox) =>
             {
                 if depth > 0 || bracket_stack.contains(&true) {
                     // Unterminated '<' or domain literal: an
@@ -912,7 +936,8 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
                     bracket_stack.clear();
                 } else if !cur.trim().is_empty() {
                     // Also the unterminated-tag resync: a
-                    // complete angle-addr closed, so this ';'
+                    // complete angle-addr closed, or a tag
+                    // followed a bare mailbox, so this ';'
                     // ends the entry and any tag bracket left
                     // open is dropped with it.
                     parts.push(std::mem::take(&mut cur));
@@ -922,13 +947,17 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
                     bracket_stack.clear();
                 }
                 angle_closed = false;
+                tag_after_mailbox = false;
                 group_depth = (group_depth - 1).max(0);
                 if parts.len() >= MAX_ADDRESSES_PER_FIELD {
                     break;
                 }
             }
             ',' if !in_quotes
-                && (bracket_stack.is_empty() || bracket_stack.contains(&true) || angle_closed) =>
+                && (bracket_stack.is_empty()
+                    || bracket_stack.contains(&true)
+                    || angle_closed
+                    || tag_after_mailbox) =>
             {
                 if depth > 0 || bracket_stack.contains(&true) {
                     // Unterminated '<' / domain-literal
@@ -949,6 +978,7 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
                     bracket_stack.clear();
                 }
                 angle_closed = false;
+                tag_after_mailbox = false;
                 if parts.len() >= MAX_ADDRESSES_PER_FIELD {
                     break;
                 }
@@ -11611,6 +11641,106 @@ mod address_list_corpus_912_tests {
             (
                 "sam@example.com, [EXTERNAL Maya <maya@example.com>",
                 &["sam@example.com"],
+            ),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(emails(raw), *expected, "input {raw:?}");
+        }
+    }
+
+    /// Issue #912 follow-up: the unterminated-tag resync
+    /// above only fires after a closed angle-addr. The same
+    /// tag after a bare mailbox (`maya@example.com
+    /// [EXTERNAL, sam@example.com`) still swallows the rest
+    /// of the field: the ','/';' is treated as tag data,
+    /// the bracket never closes, and the whole tail --
+    /// valid neighbours included -- is dropped. A separator
+    /// inside a tag that follows a complete mailbox token
+    /// must end that entry instead: the broken entry keeps
+    /// its existing reading (a trailing tag after a bare
+    /// mailbox is refused, closed or not), and its
+    /// neighbours survive. A separator inside a tag before
+    /// any mailbox (a display-name tag) is still tag data.
+    #[test]
+    fn issue912_unterminated_tag_after_bare_mailbox_resyncs() {
+        let cases: &[(&str, &[&str])] = &[
+            // Missing ']' after a bare mailbox: the separator
+            // inside the tag still separates.
+            (
+                "maya@example.com [EXTERNAL, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@example.com [EXTERNAL; sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "x@w.com, maya@example.com [EXTERNAL, sam@example.com, lee@example.com",
+                &["x@w.com", "sam@example.com", "lee@example.com"],
+            ),
+            (
+                "Team: maya@example.com [tag; sam@example.com; lee@example.com",
+                &["sam@example.com", "lee@example.com"],
+            ),
+            // Domain-literal and quoted-local bare mailboxes
+            // are complete mailbox tokens too.
+            (
+                "maya@[127.0.0.1] [tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "\"a,b\"@example.com [tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // A closed tag before the mailbox does not matter;
+            // the mailbox token before the open tag does.
+            (
+                "[EXTERNAL] maya@example.com [tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // Closed tags after a bare mailbox keep their
+            // existing reading: that entry is refused, its
+            // neighbours survive either way.
+            (
+                "maya@example.com [Ops, Team], sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@example.com [tag], sam@example.com",
+                &["sam@example.com"],
+            ),
+            // A separator inside a tag before any mailbox is
+            // still tag data, including in the entry after a
+            // resync (the resync state must reset).
+            (
+                "[Ops, Team] Maya <maya@example.com>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "Maya Chen [Ops, Team] <maya@example.com>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@example.com [tag, [Ops, Team] Bob <bob@example.com>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // No separator after the broken entry: the
+            // unterminated tail is still not trusted, and
+            // completed neighbours are kept.
+            ("maya@example.com [EXTERNAL", &[]),
+            (
+                "sam@example.com, maya@example.com [EXTERNAL",
+                &["sam@example.com"],
+            ),
+            // Plain bare mailboxes and closed tags are
+            // unchanged.
+            (
+                "maya@example.com, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "[EXTERNAL] Maya <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
             ),
         ];
         for (raw, expected) in cases {
