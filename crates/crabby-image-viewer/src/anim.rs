@@ -784,6 +784,10 @@ fn decode_apng(data: &[u8]) -> Option<Animation> {
     // an unbounded pile of tiny pre-IDAT chunks times the
     // frame count is quadratic copy work from a small file.
     let mut header_bytes = 0usize;
+    // Aggregate ancillary-inflate budget across the walk
+    // (proof27), matching audit/embed: per-chunk caps
+    // alone let a zTXt pile inflate 384 MiB in playback.
+    let mut ancillary_inflate_budget = crate::hostile::PNG_ANCILLARY_INFLATE_BUDGET;
 
     while pos + 8 <= data.len() {
         let len = u32::from_be_bytes(data[pos..pos + 4].try_into().ok()?) as usize;
@@ -956,7 +960,11 @@ fn decode_apng(data: &[u8]) -> Option<Animation> {
                 // of length 3 or a non-letter chunk type
                 // audited as an error yet played.
                 if !kind.iter().all(|b| b.is_ascii_alphabetic())
-                    || !crate::hostile::png_ancillary_value_ok(kind, chunk)
+                    || !crate::hostile::png_ancillary_value_ok_budget(
+                        kind,
+                        chunk,
+                        &mut ancillary_inflate_budget,
+                    )
                 {
                     return None;
                 }
