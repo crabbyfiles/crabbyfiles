@@ -220,6 +220,12 @@ impl Lut3d {
     /// mapped through the domain and clamped to the lattice;
     /// output is unclamped (see the type docs).
     pub fn sample(&self, rgb: [f32; 3], method: LutMethod) -> [f32; 3] {
+        // NaN input is not the domain low edge (proof26,
+        // cf. tone_map_rgb); infinities still clamp to the
+        // near edge as proof8 pins.
+        if rgb.iter().any(|v| v.is_nan()) {
+            return [f32::NAN; 3];
+        }
         let (base, f) = self.locate(rgb);
         let [r, g, b] = base;
         match method {
@@ -312,6 +318,10 @@ impl Lut3d {
             (px & 0xff) as f32 / 255.0,
         ];
         let mapped = self.sample(input, method);
+        if mapped.iter().any(|v| v.is_nan()) {
+            // A refused (NaN) lattice does not paint black.
+            return px;
+        }
         let mut out = px & 0xff00_0000;
         for ch in 0..3 {
             let v = input[ch] + (mapped[ch] - input[ch]) * strength;
@@ -383,6 +393,18 @@ impl Lut3d {
     /// identity entry, so applying the copy at strength 1
     /// equals applying `self` at `strength`.
     pub fn blended(&self, strength: f32) -> Lut3d {
+        if strength.is_nan() {
+            // NaN strength must not launder into a titled
+            // identity look (proof26): refusal sentinel is
+            // NaN entries with no title, so report/sample/
+            // apply cannot read as a real look.
+            let mut out = self.clone();
+            out.title = None;
+            for entry in &mut out.data {
+                *entry = [f32::NAN; 3];
+            }
+            return out;
+        }
         let strength = clamp01(strength);
         let grid = Lut3d::identity(self.size);
         let mut out = self.clone();
@@ -411,7 +433,9 @@ impl Lut3d {
                 + (entry[2] - id[2]).powi(2))
             .sqrt();
             total += d as f64;
-            max = max.max(d);
+            // f32::max discards NaN; a NaN entry must not
+            // report as identity (proof26).
+            max = if d.is_nan() { f32::NAN } else { max.max(d) };
             if entry.iter().any(|v| !(0.0..=1.0).contains(v)) {
                 out_of_range += 1;
             }
@@ -573,7 +597,43 @@ pub fn parse_cube(text: &str) -> Result<Lut3d, String> {
         if in_data {
             return Err(format!("line {}: keyword after data block", lineno + 1));
         }
-        match head.to_ascii_uppercase().as_str() {
+        // Keywords are canonical uppercase only: a lowercase
+        // spelling of a known/semantic keyword was silently
+        // accepted as that keyword (proof26).
+        const CANONICAL: [&str; 24] = [
+            "TITLE",
+            "LUT_3D_SIZE",
+            "DOMAIN_MIN",
+            "DOMAIN_MAX",
+            "LUT_1D_SIZE",
+            "LUT_1D_INPUT_RANGE",
+            "LUT_3D_INPUT_RANGE",
+            "LUT_3D_ORDER",
+            "LUT_1D_ORDER",
+            "GAMMA",
+            "GAMMA_VALUE",
+            "COLORSPACE",
+            "COLOURSPACE",
+            "COLOR_SPACE",
+            "COLOUR_SPACE",
+            "INPUT_COLORSPACE",
+            "OUTPUT_COLORSPACE",
+            "INPUT_COLOURSPACE",
+            "OUTPUT_COLOURSPACE",
+            "INPUT_RANGE",
+            "OUTPUT_RANGE",
+            "DOMAIN",
+            "LUT_1D_ORDER",
+            "LUT_3D_ORDER",
+        ];
+        let upper_head = head.to_ascii_uppercase();
+        if head != upper_head && CANONICAL.contains(&upper_head.as_str()) {
+            return Err(format!(
+                "line {}: keyword {head:?} is not canonical uppercase",
+                lineno + 1
+            ));
+        }
+        match upper_head.as_str() {
             "TITLE" => {
                 if title.is_some() {
                     return Err("duplicate TITLE".into());
@@ -650,8 +710,10 @@ pub fn parse_cube(text: &str) -> Result<Lut3d, String> {
             // Semantic vendor keywords change how every
             // entry is interpreted; ignoring them misrenders
             // silently (proof24), like the 1D stages.
-            "LUT_3D_ORDER" | "LUT_1D_ORDER" | "GAMMA" | "COLORSPACE" | "COLOURSPACE"
-            | "INPUT_COLORSPACE" | "OUTPUT_COLORSPACE" | "DOMAIN" => {
+            "LUT_3D_ORDER" | "LUT_1D_ORDER" | "GAMMA" | "GAMMA_VALUE" | "COLORSPACE"
+            | "COLOURSPACE" | "COLOR_SPACE" | "COLOUR_SPACE" | "INPUT_COLORSPACE"
+            | "OUTPUT_COLORSPACE" | "INPUT_COLOURSPACE" | "OUTPUT_COLOURSPACE" | "INPUT_RANGE"
+            | "OUTPUT_RANGE" | "DOMAIN" => {
                 return Err(format!(
                     "line {}: semantic LUT keyword {head:?} is not supported",
                     lineno + 1

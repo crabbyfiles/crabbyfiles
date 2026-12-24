@@ -124,10 +124,18 @@ impl SuperpixelMap {
     fn centers_consistent(&self) -> bool {
         self.consistent()
             && !self.centers.is_empty()
-            && self
-                .centers
-                .iter()
-                .all(|c| c.x.is_finite() && c.y.is_finite())
+            && self.centers.iter().all(|c| {
+                // Producer centres are means of pixel
+                // coordinates with an opaque (or canonical
+                // alpha-0) colour; forged positions/colours
+                // refuse (proof26).
+                c.x.is_finite()
+                    && c.y.is_finite()
+                    && (0.0..=(self.width - 1) as f32).contains(&c.x)
+                    && (0.0..=(self.height - 1) as f32).contains(&c.y)
+                    && matches!(c.color >> 24, 0 | 0xff)
+                    && c.count > 0
+            })
             && self
                 .label_histogram()
                 .is_some_and(|hist| hist.iter().zip(&self.centers).all(|(n, c)| *n == c.count))
@@ -309,7 +317,10 @@ pub fn slic(
 /// Mosaic render: every pixel replaced by its region's mean
 /// colour. `None` on an inconsistent map.
 pub fn superpixel_mean_canvas(map: &SuperpixelMap) -> Option<Canvas> {
-    if !map.consistent() || map.label_histogram().is_none() {
+    // Centres must agree with the label map, as merge
+    // already required; forged centres rendered a mosaic
+    // for a different segmentation (proof26).
+    if !map.centers_consistent() {
         return None;
     }
     let mut out = Canvas::new(map.width, map.height, 0xff00_0000);

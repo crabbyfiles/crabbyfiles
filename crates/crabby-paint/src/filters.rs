@@ -335,14 +335,17 @@ pub fn bilateral(
     sigma_space: f32,
     sigma_color: f32,
 ) -> Option<Canvas> {
-    if radius == 0 {
-        return usable(canvas).then(|| canvas.clone());
-    }
+    // Validate before the radius-0 identity shortcut:
+    // invalid sigmas were laundered into a successful
+    // clone (proof26).
     if radius > MAX_FILTER_RADIUS
         || !(0.1..=64.0).contains(&sigma_space)
         || !(1.0..=512.0).contains(&sigma_color)
     {
         return None;
+    }
+    if radius == 0 {
+        return usable(canvas).then(|| canvas.clone());
     }
     if !window_work_ok(canvas, radius) {
         return None;
@@ -389,14 +392,16 @@ pub fn anisotropic_diffusion(
     if !usable(canvas) {
         return None;
     }
-    if iterations == 0 {
-        return Some(canvas.clone());
-    }
+    // Validate before the iterations-0 identity shortcut
+    // (proof26).
     if iterations > MAX_DIFFUSION_ITERATIONS
         || !(1.0..=255.0).contains(&kappa)
         || !(0.01..=0.25).contains(&gamma)
     {
         return None;
+    }
+    if iterations == 0 {
+        return Some(canvas.clone());
     }
     if canvas.pixels.len() as u64 * iterations as u64 > MAX_FILTER_WORK {
         return None;

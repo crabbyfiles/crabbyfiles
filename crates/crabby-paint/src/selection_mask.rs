@@ -131,9 +131,29 @@ impl SelectionMask {
             && canvas.pixels.len() == self.coverage.len()
     }
 
+    /// Reports describe the mask rectangle when the
+    /// dimensions are in range and the buffer holds at
+    /// least the rectangle (a junk tail is ignored, proof3);
+    /// forged dimensions or a short buffer report empty
+    /// (proof26).
+    fn reports_valid(&self) -> bool {
+        self.width >= 1
+            && self.height >= 1
+            && self.width <= MAX_CANVAS_DIM
+            && self.height <= MAX_CANVAS_DIM
+            && self.coverage.len() as u64 >= self.width as u64 * self.height as u64
+    }
+
     /// Coverage at a point; 0 outside the mask.
     pub fn coverage_at(&self, x: i32, y: i32) -> u8 {
-        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+        // Forged masks report as empty everywhere, like
+        // bounds/combine already refused them (proof26).
+        if !self.reports_valid()
+            || x < 0
+            || y < 0
+            || x >= self.width as i32
+            || y >= self.height as i32
+        {
             return 0;
         }
         self.coverage
@@ -158,6 +178,9 @@ impl SelectionMask {
     }
 
     pub fn selected_count(&self) -> u64 {
+        if !self.reports_valid() {
+            return 0;
+        }
         self.bounded_coverage()
             .iter()
             .filter(|&&c| c >= 128)
@@ -167,6 +190,9 @@ impl SelectionMask {
     /// Sum of coverage / 255: the effective selected area,
     /// counting feathered edges fractionally.
     pub fn effective_area(&self) -> f64 {
+        if !self.reports_valid() {
+            return 0.0;
+        }
         self.bounded_coverage()
             .iter()
             .map(|&c| c as f64)
@@ -175,7 +201,7 @@ impl SelectionMask {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.bounded_coverage().iter().all(|&c| c == 0)
+        !self.reports_valid() || self.bounded_coverage().iter().all(|&c| c == 0)
     }
 
     /// Bounding box of pixels with any coverage, or `None`
@@ -412,7 +438,18 @@ impl SelectionMask {
     }
 
     pub fn invert(&mut self) {
-        for c in &mut self.coverage {
+        // Forged masks are untouched; a junk tail past
+        // width*height is not part of the mask (proof26).
+        if self.width == 0
+            || self.height == 0
+            || self.width > MAX_CANVAS_DIM
+            || self.height > MAX_CANVAS_DIM
+            || (self.coverage.len() as u64) < self.width as u64 * self.height as u64
+        {
+            return;
+        }
+        let n = (self.width as u64 * self.height as u64) as usize;
+        for c in &mut self.coverage[..n] {
             *c = 255 - *c;
         }
     }

@@ -773,6 +773,9 @@ pub fn sharpness(canvas: &Canvas) -> Option<f32> {
 
 /// Mean squared error between two same-sized canvases in
 /// `0..=1` channel units — the restoration scoreboard.
+/// Premultiplied RGB plus the alpha channel itself: an
+/// alpha-only difference is an error, not identity
+/// (proof26, cf. proof25 difference_canvas).
 pub fn mean_squared_error(a: &Canvas, b: &Canvas) -> Option<f32> {
     if a.width != b.width || a.height != b.height {
         return None;
@@ -786,7 +789,11 @@ pub fn mean_squared_error(a: &Canvas, b: &Canvas) -> Option<f32> {
             sum += d * d;
         }
     }
-    Some((sum / (3 * ra[0].len()) as f64) as f32)
+    for (&pa, &pb) in a.pixels.iter().zip(&b.pixels) {
+        let d = ((pa >> 24) as f64 - (pb >> 24) as f64) / 255.0;
+        sum += d * d;
+    }
+    Some((sum / (4 * ra[0].len()) as f64) as f32)
 }
 
 #[cfg(test)]

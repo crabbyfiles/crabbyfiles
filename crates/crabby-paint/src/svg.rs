@@ -467,10 +467,12 @@ fn shape_paint(attrs: &[(String, String)]) -> Option<(Option<u32>, Option<u32>, 
         Some(s) => parse_paint(s)?,
     }
     .map(|c| apply_opacity(c, opacity * stroke_opacity));
-    if !stroke_width.is_finite() || stroke_width < 0.0 {
+    // Past the honoured cap the shape is skipped, never
+    // clamped into a thinner stroke (proof26).
+    if !(0.0..=10_000.0).contains(&stroke_width) {
         return None;
     }
-    Some((fill, stroke, stroke_width.clamp(0.0, 10_000.0)))
+    Some((fill, stroke, stroke_width))
 }
 
 fn push_point(points: &mut Vec<(f32, f32)>, p: (f32, f32)) -> Result<(), String> {
@@ -1495,6 +1497,16 @@ pub fn rasterize_svg(
             .any(|&(x, y)| x.abs() > MAX_SVG_COORD || y.abs() > MAX_SVG_COORD)
     {
         return Err("SVG coordinates exceed the parser cap".into());
+    }
+    // Hand-built shapes get the parser's stroke-width cap
+    // too (proof26): a forged width past it was clamped
+    // into a different stroke.
+    if doc
+        .shapes
+        .iter()
+        .any(|sh| sh.stroke.is_some() && !(0.0..=10_000.0).contains(&sh.stroke_width))
+    {
+        return Err("SVG stroke width exceeds the parser cap".into());
     }
     // Hand-built shapes: non-finite points would paint
     // through saturated casts; refuse them.

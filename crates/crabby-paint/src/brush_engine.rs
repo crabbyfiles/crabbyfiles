@@ -465,6 +465,13 @@ impl BrushPreset {
                 _ => {} // unknown key: ignore for forward compat
             }
         }
+        // No known key at all is not a preset: empty,
+        // comment-only and unknown-only text silently
+        // became the default brush (proof26). Partial
+        // presets with at least one known key stay legal.
+        if seen_keys.is_empty() {
+            return Err("preset text has no recognised keys".into());
+        }
         Ok(p.sanitized())
     }
 }
