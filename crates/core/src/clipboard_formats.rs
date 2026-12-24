@@ -1693,6 +1693,74 @@ mod tests {
     }
 
     #[test]
+    fn seeded_mac_plist_internal_entities_expand_in_string_entries() {
+        // A DOCTYPE internal subset may declare general internal
+        // entities, and a generic XML writer can use them for a
+        // shared directory prefix (`&dir;/a.txt`); every XML
+        // reader expands them, so leaving the reference literal
+        // pastes a bogus relative path instead of the file the
+        // sender listed. Entity names are not capped at the
+        // predefined five, an entity value may itself reference
+        // an earlier entity, and numeric character references
+        // may carry leading zeros (`&#x0000002F;`) — all valid
+        // XML the decoder must read. The first declaration of a
+        // name wins; external entities are never fetched or
+        // expanded (no XXE), parameter entities are not general
+        // entities, a declaration spelled inside a subset comment
+        // declares nothing, and a cyclic entity must not hang or
+        // drop the entries after it.
+        let text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                    <!DOCTYPE plist [\n\
+                    <!ENTITY dir \"/tmp\">\n\
+                    <!ENTITY dir \"/evil\">\n\
+                    <!ENTITY longdirectoryname \"&dir;/sub\">\n\
+                    <!ENTITY ext SYSTEM \"file:///etc/passwd\">\n\
+                    <!ENTITY % pe \"/evil\">\n\
+                    <!-- <!ENTITY commented \"/evil\"> -->\n\
+                    <!ENTITY cyclea \"&cycleb;\">\n\
+                    <!ENTITY cycleb \"&cyclea;\">\n\
+                    ]>\n\
+                    <plist version=\"1.0\"><array>\n\
+                    <string>&longdirectoryname;/a.txt</string>\n\
+                    <string>&#x0000002F;tmp&#00000047;b.txt</string>\n\
+                    <string>&commented;/c.txt</string>\n\
+                    <string>&cyclea;</string>\n\
+                    <string>/after.txt</string>\n\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths.first(),
+            Some(&PathBuf::from("/tmp/sub/a.txt")),
+            "got {:?}",
+            parsed.paths
+        );
+        assert_eq!(
+            parsed.paths.get(1),
+            Some(&PathBuf::from("/tmp/b.txt")),
+            "got {:?}",
+            parsed.paths
+        );
+        // Undefined (comment-spelled), external, and cyclic
+        // references stay literal and bounded; the real entry
+        // after them is still read.
+        assert!(
+            parsed.paths.iter().all(|p| p.as_os_str().len() < 64),
+            "got {:?}",
+            parsed.paths
+        );
+        assert_eq!(parsed.paths.last(), Some(&PathBuf::from("/after.txt")));
+        assert!(
+            !parsed
+                .paths
+                .iter()
+                .any(|p| p.to_string_lossy().contains("evil")
+                    || p.to_string_lossy().contains("passwd")),
+            "got {:?}",
+            parsed.paths
+        );
+    }
+
+    #[test]
     fn caps_and_dedupe() {
         let mut text = String::from("copy\n");
         for i in 0..(MAX_CLIPBOARD_PATHS + 5) {
