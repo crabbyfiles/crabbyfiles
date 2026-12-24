@@ -477,6 +477,9 @@ impl Sequence {
                     fin.is_none() && plain
                 } else {
                     (inter.is_empty() && fin == Some(b'c') && self.private_marker.is_none())
+                        || (inter == b"#"
+                            && matches!(fin, Some(b'3'..=b'6' | b'8'))
+                            && self.private_marker.is_none())
                         || (inter.is_empty() && fin == Some(b'y'))
                         || fin.is_some_and(|f| {
                             classify_csi(self.private_marker, &[], inter, f)
@@ -1053,6 +1056,13 @@ fn scan_csi(
 pub(crate) fn classify_escape(intermediates: &[u8], final_byte: u8) -> SequenceKind {
     if intermediates.is_empty() && final_byte == b'c' {
         return SequenceKind::HostCommand; // RIS full reset
+    }
+    if intermediates == b"#" && matches!(final_byte, b'3'..=b'6' | b'8') {
+        // DECALN (ESC # 8) fills the screen; ESC # 3-6 are
+        // double-height/width line attributes. Neither is a
+        // benign stateful escape a replay may inherit
+        // (proof26).
+        return SequenceKind::HostCommand;
     }
     if intermediates.is_empty() && final_byte == b'Z' {
         // DECID: elicits a DA response on the input stream.

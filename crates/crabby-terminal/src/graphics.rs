@@ -1044,7 +1044,15 @@ pub fn parse_kitty(payload: &[u8]) -> Result<KittyCommand, GraphicsError> {
                 // w/h (source rect), U (unicode placeholder).
                 'S' => declared_data_size = Some(num(u32::MAX / 2)?),
                 'O' | 'N' | 'w' | 'h' | 'U' | 'P' | 'Q' | 'H' | 'V' => {
+                    // Recognised semantic operands this model
+                    // does not carry (source rect, placeholder,
+                    // parent/frame/offset): refuse rather than
+                    // plan a different image (proof26, as t=
+                    // in proof25).
                     let _ = num(u32::MAX / 2)?;
+                    return Err(GraphicsError::Unsupported(
+                        "kitty unmodelled semantic operand",
+                    ));
                 }
                 // t= transmission medium: only direct (d)
                 // is modelled. f/t/s name a file, temp file
@@ -1138,6 +1146,22 @@ fn validate_kitty_operands(
         // payload; a delete spec (or other semantic operand
         // keys) on one was silently swallowed.
         if cmd.delete.is_some()
+            || cmd.delete_frees
+            || cmd.compressed
+            || cmd.no_cursor_move
+            || cmd.width.is_some()
+            || cmd.height.is_some()
+            || cmd.cols.is_some()
+            || cmd.rows.is_some()
+            || cmd.x_offset != 0
+            || cmd.y_offset != 0
+            || cmd.z != 0
+            || cmd.quiet != 0
+            || cmd.format != KittyFormat::Rgba
+            // A parsed continuation carries the default
+            // action; any other action is forged intent the
+            // assembler would silently eat (proof26).
+            || cmd.action != KittyAction::TransmitDisplay
             || cmd.declared_data_size.is_some()
             // Forged chunks carry no seen_keys: id/number/
             // placement operands are Options and check
@@ -1182,6 +1206,11 @@ fn validate_kitty_operands(
         return Err(GraphicsError::Malformed(
             "kitty payload on a non-transmission action",
         ));
+    }
+    // A query answers by id; id-less it minted reserved
+    // i=0 with an OK (proof26).
+    if cmd.action == KittyAction::Query && cmd.image_id.is_none() {
+        return Err(GraphicsError::Malformed("kitty query without an image id"));
     }
     // Actions that name an existing image must name one.
     if matches!(
@@ -1257,7 +1286,8 @@ pub fn kitty_response(cmd: &KittyCommand, result: Result<(), &GraphicsError>) ->
         (1, Ok(())) => return None,
         _ => {}
     }
-    let id = cmd.image_id.unwrap_or(0);
+    // Never mint reserved id 0 in a reply (proof26).
+    let id = cmd.image_id.filter(|id| *id != 0)?;
     let body = match result {
         Ok(()) => "OK".to_string(),
         Err(GraphicsError::TooLarge { .. }) => "ENOSPC:payload too large".to_string(),

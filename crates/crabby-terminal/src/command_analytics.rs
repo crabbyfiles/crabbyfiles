@@ -307,7 +307,36 @@ fn credential_shape(command: &str) -> bool {
         rest = after;
     }
     let tokens: Vec<&str> = command.split_whitespace().collect();
+    // Password-flag shapes (proof26): mysql -p<secret> /
+    // docker login -p <secret> / redis-cli -a <secret> /
+    // curl --oauth2-bearer <secret> carry no marker word.
+    // Program-scoped so `ssh -p 22` / `ls -a` stay clean.
+    let program = tokens
+        .first()
+        .and_then(|t| t.rsplit(['/', '\\']).next())
+        .unwrap_or("");
     for (i, token) in tokens.iter().enumerate() {
+        if *token == "--oauth2-bearer"
+            || token.starts_with("--oauth2-bearer=")
+            || token.starts_with("--password")
+        {
+            return true;
+        }
+        if matches!(
+            program,
+            "mysql" | "mariadb" | "mysqldump" | "mariadb-dump" | "docker" | "podman"
+        ) && (*token == "-p" && tokens.get(i + 1).is_some()
+            || (token.starts_with("-p") && token.len() > 2))
+        {
+            return true;
+        }
+        if matches!(program, "redis-cli")
+            && ((*token == "-a" && tokens.get(i + 1).is_some())
+                || (token.starts_with("-a") && token.len() > 2)
+                || token.starts_with("--pass"))
+        {
+            return true;
+        }
         // Basename, not exact token: /usr/bin/sshpass is
         // the same credential shape (proof 19).
         if token.rsplit(['/', '\\']).next() == Some("sshpass")

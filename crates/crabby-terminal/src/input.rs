@@ -177,6 +177,10 @@ impl InputModes {
         match mode {
             1 => self.cursor_keys_application = set,
             25 => self.cursor_visible = set,
+            // DEC 66 is application keypad (DECKPAM), the
+            // same state ESC = / ESC > drive; the registry
+            // calls it Mutable (proof26).
+            66 => self.keypad_application = set,
             47 | 1047 | 1049 => {
                 stack_apply(&mut self.alt_stack, mode, set);
                 self.alternate_screen = self.alt_stack.iter().any(|slot| slot.is_some());
@@ -224,6 +228,7 @@ impl InputModes {
         let state = match mode {
             1 => Some(self.cursor_keys_application),
             25 => Some(self.cursor_visible),
+            66 => Some(self.keypad_application),
             47 | 1047 | 1049 => Some(
                 self.alt_stack.contains(&Some(mode))
                     || (self.alternate_screen && self.alt_stack.iter().all(|s| s.is_none())),
@@ -768,7 +773,7 @@ impl SyncOutput {
 }
 
 /// One thing the tracker recognised in program output.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ModeEvent {
     /// DECSET/DECRST for one mode (`CSI ? mode h/l`, one
     /// event per mode in a multi-mode sequence).
@@ -792,6 +797,33 @@ pub enum ModeEvent {
     /// lossy decode would invent titles/notifications the
     /// program never sent.
     Osc(String),
+}
+
+// Debug is lengths only for Osc: payloads can be clipboard
+// content (proof26).
+impl std::fmt::Debug for ModeEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ModeEvent::DecMode { mode, set } => f
+                .debug_struct("DecMode")
+                .field("mode", mode)
+                .field("set", set)
+                .finish(),
+            ModeEvent::DecrqmQuery { mode } => {
+                f.debug_struct("DecrqmQuery").field("mode", mode).finish()
+            }
+            ModeEvent::Kitty(cmd) => f.debug_tuple("Kitty").field(cmd).finish(),
+            ModeEvent::ModifyOtherKeys(cmd) => f.debug_tuple("ModifyOtherKeys").field(cmd).finish(),
+            ModeEvent::KeypadApplication(on) => {
+                f.debug_tuple("KeypadApplication").field(on).finish()
+            }
+            ModeEvent::FullReset => f.write_str("FullReset"),
+            ModeEvent::Osc(payload) => f
+                .debug_tuple("Osc")
+                .field(&format_args!("{} byte(s)", payload.len()))
+                .finish(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -824,12 +856,25 @@ enum TrackState {
 /// sequences split at any byte are recognised exactly as if
 /// they had arrived whole. All buffers are capped; hostile
 /// input degrades to dropped sequences, never growth.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ModeTracker {
     state: TrackState,
     csi: Vec<u8>,
     osc: Vec<u8>,
     dropped_sequences: u64,
+}
+
+// Buffer lengths only: a pending OSC may be clipboard
+// content (proof26).
+impl std::fmt::Debug for ModeTracker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModeTracker")
+            .field("state", &self.state)
+            .field("csi_len", &self.csi.len())
+            .field("osc_len", &self.osc.len())
+            .field("dropped_sequences", &self.dropped_sequences)
+            .finish()
+    }
 }
 
 impl Default for ModeTracker {

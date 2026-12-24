@@ -254,6 +254,13 @@ impl LinkPlan {
         let scheme = parsed.scheme.as_str();
         let parsed_ok = OPENABLE_SCHEMES.contains(&scheme)
             && parsed.port != Some(0)
+            // A forged path carrying controls/whitespace/
+            // hidden format is no parser shape (proof26).
+            && parsed.path.len() <= 8192
+            && !parsed
+                .path
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || crate::proof2::is_hidden_format(c))
             && match scheme {
                 "http" | "https" => valid_host(&parsed.host),
                 // Parser emits path=before_query, non-empty
@@ -913,6 +920,19 @@ fn percent_decode_once(text: &str) -> String {
 
 fn token_like(query_or_frag: &str) -> bool {
     let lower = query_or_frag.to_ascii_lowercase();
+    // OAuth callback / API parameters are credentials too
+    // (proof26): code=, key=, jwt=, sessionid=/sid=.
+    let names = ["code", "key", "jwt", "sessionid", "sid", "otp", "api-key"];
+    if lower.split(['&', ';']).any(|pair| {
+        pair.split_once('=').is_some_and(|(name, value)| {
+            !value.is_empty()
+                && names
+                    .iter()
+                    .any(|n| name == *n || name.ends_with(&format!("_{n}")))
+        })
+    }) {
+        return true;
+    }
     [
         "token=",
         "access_token=",

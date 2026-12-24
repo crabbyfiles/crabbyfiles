@@ -445,6 +445,12 @@ impl PendingWrap {
             // rather than advancing by a forged amount.
             return PrintOutcome::DoesNotFit;
         }
+        if self.pending && self.col.checked_add(1) != Some(self.cols) {
+            // Pending wrap is only meaningful at the right
+            // margin; forged col/cols must not fire a wrap
+            // mid-line (proof26, as VtGeometry in proof25).
+            self.pending = false;
+        }
         if self.pending && !self.autowrap {
             // autowrap is pub: a direct write bypasses
             // set_autowrap's pending clear. DECAWM off

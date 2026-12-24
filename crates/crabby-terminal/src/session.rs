@@ -85,7 +85,7 @@ pub const MAX_PENDING_NOTIFICATIONS: usize = 16;
 /// working directory and titles. Honest scope: the running
 /// process, its state and the scrollback do not come back —
 /// reopen/duplicate start a fresh shell in the same place.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TabSnapshot {
     pub kind: ProfileKind,
     pub cwd: PathBuf,
@@ -98,13 +98,39 @@ pub struct TabSnapshot {
 
 /// Extracted plain text (transcript or one command's output),
 /// with the bounds that were applied stated, not hidden.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ExtractedText {
     pub text: String,
     pub lines: usize,
     /// True when older lines were dropped to fit
     /// [`MAX_TRANSCRIPT_BYTES`].
     pub truncated: bool,
+}
+
+// Debug is counts/lengths only: cwd/title/transcript are
+// user content (proof26).
+impl std::fmt::Debug for TabSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TabSnapshot")
+            .field("kind", &self.kind)
+            .field("cwd_len", &self.cwd.as_os_str().len())
+            .field("title_len", &self.title.len())
+            .field(
+                "custom_title_len",
+                &self.custom_title.as_ref().map(|t| t.len()),
+            )
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ExtractedText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtractedText")
+            .field("text_len", &self.text.len())
+            .field("lines", &self.lines)
+            .field("truncated", &self.truncated)
+            .finish()
+    }
 }
 
 /// Join `lines[start..=end]` (clamped), trimming trailing

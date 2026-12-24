@@ -530,6 +530,33 @@ impl DamageTracker {
             self.full_frames = self.full_frames.saturating_add(1);
             return FramePlan::Full;
         }
+        // Rects repainting the whole non-exposed region make
+        // the scroll copy save nothing: drop it and credit
+        // no saving (proof26).
+        let scroll = scroll.filter(|op| {
+            let region = op.region;
+            let (keep_y, keep_h) = if op.exposed.y == region.y {
+                (region.y + op.exposed.h, region.h - op.exposed.h)
+            } else {
+                (region.y, region.h - op.exposed.h)
+            };
+            !(keep_y..keep_y + keep_h).all(|y| {
+                let mut covered_to = region.x;
+                let mut intervals: Vec<(usize, usize)> = rects
+                    .iter()
+                    .filter(|r| y >= r.y && y < r.bottom())
+                    .map(|r| (r.x, r.right()))
+                    .collect();
+                intervals.sort_unstable();
+                for (x0, x1) in intervals {
+                    if x0 > covered_to {
+                        break;
+                    }
+                    covered_to = covered_to.max(x1);
+                }
+                covered_to >= region.right()
+            })
+        });
         match scroll {
             Some(op) if op.saving() > 0 => {
                 self.scroll_frames = self.scroll_frames.saturating_add(1);

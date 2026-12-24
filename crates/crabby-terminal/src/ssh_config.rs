@@ -1008,7 +1008,11 @@ pub fn resolve(config: &SshConfig, alias: &str, ctx: &ResolveContext) -> Effecti
                     )),
                 },
                 "identityfile" => {
-                    if eff.identity_files.len() < MAX_IDENTITY_FILES {
+                    if option.value.eq_ignore_ascii_case("none") {
+                        // OpenSSH: `none` loads no identity
+                        // files; it is not a path (proof26).
+                        eff.identity_files.clear();
+                    } else if eff.identity_files.len() < MAX_IDENTITY_FILES {
                         eff.identity_files.push(option.value.clone());
                     } else if !eff.warnings.iter().any(|w| w.contains("identity file cap")) {
                         eff.warnings.push(format!(

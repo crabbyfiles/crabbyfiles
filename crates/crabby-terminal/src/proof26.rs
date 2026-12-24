@@ -15,13 +15,7 @@ mod tests {
         // DECALN fills the screen with E on replay; line-size
         // ESC # 3-6 restyles lines. Both classified EscapeOther
         // (stateful) and survived the default replay policy.
-        for input in [
-            &b"\x1b#8"[..],
-            b"\x1b#3",
-            b"\x1b#4",
-            b"\x1b#5",
-            b"\x1b#6",
-        ] {
+        for input in [&b"\x1b#8"[..], b"\x1b#3", b"\x1b#4", b"\x1b#5", b"\x1b#6"] {
             assert!(
                 sanitize_for_replay(input, ReplayPolicy::default()).is_empty(),
                 "{input:?} kept for replay"
@@ -35,9 +29,7 @@ mod tests {
 
     #[test]
     fn proof26_capabilities_da1_forged_record() {
-        use crate::capabilities::{
-            apply_da1, Capabilities, DeviceAttributes, Feature, Support,
-        };
+        use crate::capabilities::{apply_da1, Capabilities, DeviceAttributes, Feature, Support};
         // proof25 refused out-of-domain conformance, but a
         // forged record with no conformance, duplicate or
         // over-cap features (all refused by parse_da1) still
@@ -327,7 +319,10 @@ mod tests {
         };
         for op in [WindowOp::ReportScreenPixels, WindowOp::ReportScreenCells] {
             assert!(
-                matches!(plan(op, &geometry, &WindowPolicy::default()), Plan::Denied(_)),
+                matches!(
+                    plan(op, &geometry, &WindowPolicy::default()),
+                    Plan::Denied(_)
+                ),
                 "{op:?} reported zero screen"
             );
         }
@@ -343,7 +338,9 @@ mod tests {
 
     #[test]
     fn proof26_keyboard_legacy_collides_ctrl_digits() {
-        use crate::keyboard::{encode_modify_other_keys, legacy_collides, KeyMods, ModifyOtherKeys};
+        use crate::keyboard::{
+            encode_modify_other_keys, legacy_collides, KeyMods, ModifyOtherKeys,
+        };
         // proof20 fixed Ctrl+2..8 in keybindings and proof23
         // extended legacy_collides to 2/6 only: Ctrl+3 (ESC),
         // 4 (FS), 5 (GS), 7 (US), 8 (DEL) still sent legacy.
@@ -489,7 +486,11 @@ mod tests {
             immediate_frames: 50_000,
             truncated: false,
         };
-        assert!(plan.coalescing_permille() <= 2000, "{}", plan.coalescing_permille());
+        assert!(
+            plan.coalescing_permille() <= 2000,
+            "{}",
+            plan.coalescing_permille()
+        );
         let text = summary(&plan);
         assert!(!text.contains("100000"), "{text}");
         assert!(!text.contains("999999"), "{text}");
@@ -543,7 +544,10 @@ mod tests {
             );
         }
         assert!(session.render_plan(0, 0, 0, 1).is_none(), "0-col grid plan");
-        assert!(session.render_plan(0, 0, 80, 0).is_none(), "0-row grid plan");
+        assert!(
+            session.render_plan(0, 0, 80, 0).is_none(),
+            "0-row grid plan"
+        );
     }
 
     #[test]
@@ -665,17 +669,16 @@ mod tests {
         // IdentityFile none means "load no identities"; it was
         // planned as a literal -i none path.
         let report = parse("Host target\n HostName example.com\n IdentityFile none\n");
-        let plan = plan_connection(&report.config, "target", &ResolveContext::default())
-            .expect("plan");
+        let plan =
+            plan_connection(&report.config, "target", &ResolveContext::default()).expect("plan");
         assert!(
             !plan.argv.iter().any(|a| a == "none"),
             "-i none planned: {:?}",
             plan.argv
         );
-        let report =
-            parse("Host target\n HostName example.com\n IdentityFile ~/.ssh/id_test\n");
-        let plan = plan_connection(&report.config, "target", &ResolveContext::default())
-            .expect("plan");
+        let report = parse("Host target\n HostName example.com\n IdentityFile ~/.ssh/id_test\n");
+        let plan =
+            plan_connection(&report.config, "target", &ResolveContext::default()).expect("plan");
         assert!(plan.argv.iter().any(|a| a.contains("id_test")));
     }
 
@@ -745,5 +748,18 @@ mod tests {
             out.to_lowercase().contains("truncat"),
             "truncation not noted: {out}"
         );
+    }
+
+    #[test]
+    fn proof26_tmux_try_escape_hex_distinguishes_refusal() {
+        use crate::tmux_control::{escape_hex, try_escape_hex, MAX_OUTPUT_BYTES};
+        // Cross-review candidate: past-cap escape_hex returned
+        // empty, indistinguishable from empty input. Not in
+        // the seeded checkpoint (new pub API would not compile
+        // pre-fix); chief-call.
+        assert_eq!(try_escape_hex(b""), Some(String::new()));
+        assert_eq!(try_escape_hex(b"ab"), Some("61 62".to_string()));
+        assert_eq!(try_escape_hex(&vec![0u8; MAX_OUTPUT_BYTES + 1]), None);
+        assert!(escape_hex(&vec![0u8; MAX_OUTPUT_BYTES + 1]).is_empty());
     }
 }

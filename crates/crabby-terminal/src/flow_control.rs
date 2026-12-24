@@ -346,11 +346,21 @@ pub struct PacingPlan {
 
 impl PacingPlan {
     /// Events merged per frame, permille (1000 = 1:1).
+    /// Recomputed from retained frames, capped to the
+    /// planner's domain: forged totals must not mint a
+    /// permille no plan could produce (proof26).
     pub fn coalescing_permille(&self) -> usize {
         if self.frames.is_empty() {
             return 0;
         }
-        self.total_events.saturating_mul(1000) / self.frames.len()
+        let events: usize = self
+            .frames
+            .iter()
+            .take(MAX_EVENTS)
+            .map(|f| f.events.min(MAX_EVENTS))
+            .sum::<usize>()
+            .min(MAX_EVENTS);
+        events.saturating_mul(1000) / self.frames.len().min(MAX_EVENTS).max(1)
     }
 }
 
@@ -656,13 +666,31 @@ pub fn estimate_pacing(bytes_per_sec: usize, frame_interval_ms: u64) -> PacingEs
 
 /// Counts-only summary for agent/audit surfaces.
 pub fn summary(plan: &PacingPlan) -> String {
+    // Recompute from retained frames like sibling summaries:
+    // forged pub totals are not reported as fact (proof26).
+    let frames = &plan.frames[..plan.frames.len().min(MAX_EVENTS)];
+    let events: usize = frames
+        .iter()
+        .map(|f| f.events.min(MAX_EVENTS))
+        .sum::<usize>()
+        .min(MAX_EVENTS);
+    let bytes: usize = frames
+        .iter()
+        .map(|f| f.bytes.min(MAX_EVENT_BYTES))
+        .fold(0usize, usize::saturating_add)
+        .min(MAX_EVENTS.saturating_mul(MAX_EVENT_BYTES));
+    let immediate = frames
+        .iter()
+        .filter(|f| f.reason == FlushReason::ImmediateEcho)
+        .count();
+    let worst = frames.iter().map(|f| f.max_latency_ms).max().unwrap_or(0);
     format!(
         "pacing plan: {} event(s), {} byte(s) -> {} frame(s) ({} immediate), worst latency {} ms, coalescing {} permille{}",
-        plan.total_events,
-        plan.total_bytes,
-        plan.frames.len(),
-        plan.immediate_frames,
-        plan.worst_latency_ms,
+        events,
+        bytes,
+        frames.len(),
+        immediate,
+        worst,
         plan.coalescing_permille(),
         if plan.truncated { ", trace truncated" } else { "" }
     )

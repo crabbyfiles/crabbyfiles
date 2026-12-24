@@ -195,6 +195,11 @@ pub fn name_looks_secret(name: &str) -> bool {
         "MNEMONIC",
         "_KEY",
         "KEY_",
+        // Webhook URLs and recovery phrases are credentials
+        // by name; MASTERKEY has no _KEY segment (proof26).
+        "WEBHOOK",
+        "RECOVERY",
+        "MASTERKEY",
     ]
     .iter()
     .any(|needle| upper.contains(needle))
@@ -273,6 +278,16 @@ pub fn value_looks_secret(value: &str) -> bool {
             if !userinfo.is_empty() {
                 return true;
             }
+        }
+        // Webhook URLs carry the credential in the path
+        // (proof26): hooks.* hosts, /api/webhooks/, and
+        // /services/ webhook endpoints.
+        let lower_url = trimmed.to_ascii_lowercase();
+        if lower_url.contains("://hooks.")
+            || lower_url.contains("/api/webhooks/")
+            || (lower_url.contains("webhook") && lower_url.contains("://"))
+        {
+            return true;
         }
         // Credential-looking query parameters (proof23).
         if let Some((_, query)) = after_scheme.split_once('?') {

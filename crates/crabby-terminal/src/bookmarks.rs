@@ -28,12 +28,22 @@ pub const MAX_BOOKMARKS: usize = 256;
 pub const MAX_LABEL_CHARS: usize = 80;
 
 /// One pinned line.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Bookmark {
     /// Absolute line (0 = oldest retained scrollback line).
     pub line: usize,
     /// Optional user label, sanitized; empty = unlabelled.
     pub label: String,
+}
+
+// Label length only (proof26).
+impl std::fmt::Debug for Bookmark {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Bookmark")
+            .field("line", &self.line)
+            .field("label_len", &self.label.len())
+            .finish()
+    }
 }
 
 /// Sanitize a label for display: strip controls, bidi

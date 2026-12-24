@@ -364,7 +364,24 @@ impl NotificationAssembler {
             // icon/buttons/alive/query payloads are not text
             // notifications; consuming them silently is the
             // honest behaviour (we claim no icon support).
-            _ => return None,
+            // But a final (d=1) such chunk still ends its
+            // assembly: leaving it pending let a later body
+            // chunk resurrect stale text (proof26).
+            _ => {
+                if done && !id.is_empty() {
+                    if let Some(idx) = self.pending.iter().position(|p| p.id == id) {
+                        let partial = self.pending.remove(idx)?;
+                        return make_notification(
+                            &partial.title,
+                            &partial.body,
+                            NotificationSource::Osc99,
+                            partial.urgency,
+                            Some(partial.id),
+                        );
+                    }
+                }
+                return None;
+            }
         }
         let text = if encoded {
             match crate::osc52::decode_base64(payload)

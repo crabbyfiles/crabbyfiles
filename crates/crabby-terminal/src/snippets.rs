@@ -351,11 +351,13 @@ fn placeholder_in_heredoc(body: &str, at: usize) -> bool {
         let line = lines[idx];
         let bytes = line.as_bytes();
         let mut delimiter: Option<String> = None;
+        let mut strip_tabs = false;
         let mut i = 0;
         while i + 1 < bytes.len() {
             if &bytes[i..i + 2] == b"<<" && bytes.get(i + 2) != Some(&b'<') {
                 let mut j = i + 2;
                 if bytes.get(j) == Some(&b'-') {
+                    strip_tabs = true;
                     j += 1;
                 }
                 while bytes.get(j).is_some_and(|b| *b == b' ' || *b == b'\t') {
@@ -389,8 +391,18 @@ fn placeholder_in_heredoc(body: &str, at: usize) -> bool {
         // Body lines follow until the delimiter line; the
         // placeholder line is lines.last(), so reaching it
         // without a close means we are inside the body.
+        // Only an exact delimiter line closes a plain
+        // heredoc; <<- additionally strips leading tabs.
+        // A space-indented delimiter is body text (proof26).
+        let closes = |line: &str| {
+            if strip_tabs {
+                line.trim_start_matches('\t') == delimiter
+            } else {
+                line == delimiter
+            }
+        };
         while idx + 1 < lines.len() {
-            if lines[idx].trim() == delimiter {
+            if closes(lines[idx]) {
                 idx += 1;
                 break;
             }
@@ -400,7 +412,7 @@ fn placeholder_in_heredoc(body: &str, at: usize) -> bool {
             // Either still inside the body, or the closing
             // delimiter was the last complete line and the
             // placeholder sits after it.
-            return !(idx > 0 && lines[idx - 1].trim() == delimiter && idx == lines.len() - 1);
+            return !(idx > 0 && closes(lines[idx - 1]) && idx == lines.len() - 1);
         }
     }
     false

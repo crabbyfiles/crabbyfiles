@@ -128,12 +128,21 @@ impl ResolvedProfile {
         }
         let mut parts = vec![component(&self.program)];
         parts.extend(self.args.iter().take(16).map(|a| component(a)));
+        let joined = parts.join(" ");
         if self.args.len() > 16 {
             // Omitted args are named, not silently dropped
-            // (proof 20).
-            parts.push(format!("… (+{} args)", self.args.len() - 16));
+            // (proof 20) — and the note must survive the
+            // length cap, so reserve room for it (proof26).
+            let note = format!("… (+{} args)", self.args.len() - 16);
+            let budget = 200usize.saturating_sub(note.chars().count() + 1);
+            if joined.chars().count() > budget {
+                let mut out: String = joined.chars().take(budget).collect();
+                out.push(' ');
+                out.push_str(&note);
+                return out;
+            }
+            return format!("{joined} {note}");
         }
-        let joined = parts.join(" ");
         if joined.chars().count() > 200 {
             let mut out: String = joined.chars().take(199).collect();
             out.push('…');

@@ -588,7 +588,7 @@ mod tests {
         // scan per pair (quadratic on a 1 MiB chunk), the
         // stored unknown list stays capped, and a real
         // duplicate is still refused.
-        let mut payload = String::from("Ga=q");
+        let mut payload = String::from("Ga=q,i=9");
         let mut n = 0usize;
         let mut cp = 0x100u32;
         while n < 30_000 {

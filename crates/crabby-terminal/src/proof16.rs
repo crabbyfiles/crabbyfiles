@@ -1160,7 +1160,7 @@ mod tests {
         use crate::graphics::{kitty_response, parse_kitty};
         // Forged quiet > 2 fell through to "reply always"
         // (fail-open) and echoed a forged image id.
-        let mut cmd = parse_kitty(b"Ga=t,f=32,s=1,v=1;AAAAAA==").unwrap();
+        let mut cmd = parse_kitty(b"Ga=t,f=32,s=1,v=1,i=7;AAAAAA==").unwrap();
         assert!(kitty_response(&cmd, Ok(())).is_some());
         cmd.quiet = 3;
         cmd.image_id = Some(u32::MAX);
@@ -1325,7 +1325,7 @@ mod tests {
             source: "test",
         };
         assert!(!format!("{profile:?}").contains(secret));
-        let mut cmd = parse_kitty(b"Ga=t,f=32,s=1,v=1;AAAAAA==").unwrap();
+        let mut cmd = parse_kitty(b"Ga=t,f=32,s=1,v=1,i=7;AAAAAA==").unwrap();
         cmd.payload_b64 = secret.to_string();
         assert!(!format!("{cmd:?}").contains(secret));
         let link = Osc8 {

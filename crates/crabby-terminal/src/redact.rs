@@ -163,6 +163,11 @@ const SECRET_KEYWORDS: &[&str] = &[
     "privatekey",
     "accountkey",
     "signature",
+    // Concatenated *Key names (proof26).
+    "masterkey",
+    "signingkey",
+    "encryptionkey",
+    "accesskey",
 ];
 
 fn is_secret_name(name: &str) -> bool {
@@ -177,7 +182,19 @@ fn is_secret_name(name: &str) -> bool {
     // `auth=`/`session=`/`dsn=` redact but `author=` and
     // `session_count=`-style neighbours are judged by
     // their other segments (proof 14).
-    lower.split(['_', '-', '.']).any(|segment| {
+    // CamelCase segments too: masterKey/signingKey split
+    // to a `key` segment, while MONKEY (no boundary) does
+    // not (proof26).
+    let mut segmented = String::with_capacity(name.len() + 4);
+    let mut prev_lower = false;
+    for c in name.chars() {
+        if c.is_ascii_uppercase() && prev_lower {
+            segmented.push('_');
+        }
+        prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+        segmented.push(c.to_ascii_lowercase());
+    }
+    segmented.split(['_', '-', '.']).any(|segment| {
         matches!(
             segment,
             "auth"

@@ -365,6 +365,11 @@ impl VtGeometry {
                     self.pending_wrap = false;
                 }
                 self.clamp_cursor();
+                // Restored pending_wrap must still be at the
+                // current right margin with autowrap on; a
+                // resize/mode change since save invalidates
+                // it (proof26).
+                self.sanitize();
                 Outcome::CursorMoved
             }
             None => {
