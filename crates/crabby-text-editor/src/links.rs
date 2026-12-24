@@ -372,6 +372,12 @@ pub fn classify_target(target: &str) -> TargetKind {
     if t.starts_with('/') || t.starts_with("\\\\") {
         return TargetKind::AbsolutePath;
     }
+    // Bare `www.` before scheme parsing: the port colon in
+    // `www.example.com:8080/x` otherwise made the host a
+    // scheme (`OtherScheme`, no host) (proof15 review).
+    if t.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("www.")) {
+        return TargetKind::Web;
+    }
     if let Some(colon) = t.find(':') {
         let scheme = &t[..colon];
         let valid_scheme = !scheme.is_empty()
@@ -391,9 +397,6 @@ pub fn classify_target(target: &str) -> TargetKind {
                 _ => TargetKind::OtherScheme,
             };
         }
-    }
-    if t.to_ascii_lowercase().starts_with("www.") {
-        return TargetKind::Web;
     }
     if looks_like_email(t) {
         return TargetKind::Email;
@@ -453,23 +456,21 @@ pub fn host_of(target: &str) -> Option<String> {
         .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
         .collect();
     let t = cleaned.trim();
-    let lower = t.to_ascii_lowercase();
+    // The bare-target fallback is `www.`-only: a scheme
+    // target without `://` (`https:/example.com`,
+    // `https:\\example.com`, `ftp:/x`) has no authority,
+    // and falling through parsed the scheme itself as the
+    // host (`https`, empty port) (proof15 review; the
+    // proof25 backslash-authority form is superseded by
+    // that ruling -- chief-call in the PR body).
     let rest = if let Some(idx) = t.find("://") {
         &t[idx + 3..]
     } else if let Some(rest) = t.strip_prefix("//") {
         rest
-    } else if ["https:", "http:", "ftp:"]
-        .iter()
-        .any(|scheme| lower.starts_with(scheme))
-    {
-        // Backslash form `https:\\evil.example/x` (proof25):
-        // browsers treat backslashes as slashes for special
-        // schemes; the authority follows the scheme colon,
-        // not the scheme word itself.
-        let colon = t.find(':').unwrap_or(0);
-        t[colon + 1..].trim_start_matches(['/', '\\'])
-    } else {
+    } else if t.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("www.")) {
         t
+    } else {
+        return None;
     };
     let authority = rest.split(['/', '?', '#', '\\']).next()?;
     let authority = match authority.rsplit_once('@') {

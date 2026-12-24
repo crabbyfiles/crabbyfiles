@@ -212,6 +212,12 @@ impl VtGeometry {
         }
         self.col = self.col.min(self.cols - 1);
         self.row = self.row.min(self.rows - 1);
+        // Pending wrap is only meaningful at the right
+        // margin with autowrap on; a forged flag elsewhere
+        // wrapped/scrolled on the next printable (proof25).
+        if self.pending_wrap && (!self.autowrap || self.col != self.h_bounds().1) {
+            self.pending_wrap = false;
+        }
         if self.tab_stops.len() != self.cols {
             self.tab_stops.resize(self.cols, false);
         }
@@ -430,20 +436,41 @@ impl VtGeometry {
     /// pending wrap fires at the bottom of the scroll region.
     pub fn print_advance(&mut self, width: usize) -> Outcome {
         self.sanitize();
-        let width = width.clamp(1, 2);
+        if width == 0 {
+            // Combining mark: never moves the cursor and
+            // never fires/clears pending wrap, as in
+            // charset::PendingWrap (proof24; clamping to 1
+            // advanced and set pending wrap).
+            return Outcome::None;
+        }
+        if width > 2 {
+            self.ops_rejected = self.ops_rejected.saturating_add(1);
+            return Outcome::Rejected;
+        }
         let (_, r) = self.h_bounds();
+        // A wide char straddling the margin has not
+        // printed: refuse with state unchanged (mirroring
+        // PrintOutcome::DoesNotFit) instead of parking
+        // silently where the caller reads success and the
+        // next character wraps past it (proof24). Pending
+        // wrap firing first puts it at the left margin,
+        // where it fits unless the region is 1 cell wide.
+        let start_col = if self.pending_wrap && self.autowrap {
+            self.h_bounds().0
+        } else {
+            self.col
+        };
+        if start_col.saturating_add(width) > r.saturating_add(1) {
+            self.ops_rejected = self.ops_rejected.saturating_add(1);
+            return Outcome::Rejected;
+        }
         let mut outcome = Outcome::CursorMoved;
         if self.pending_wrap && self.autowrap {
             self.col = self.h_bounds().0;
             outcome = self.index();
         }
         self.pending_wrap = false;
-        if self.col.saturating_add(width) > r {
-            // Wide char straddling the margin: park in last cell
-            // with pending wrap (grid paints a blank + wraps).
-            self.col = r;
-            self.pending_wrap = self.autowrap;
-        } else if self.col.saturating_add(width) == r.saturating_add(1) {
+        if self.col.saturating_add(width) == r.saturating_add(1) {
             self.col = r;
             self.pending_wrap = self.autowrap;
         } else {
@@ -469,7 +496,26 @@ impl VtGeometry {
         final_byte: u8,
     ) -> Outcome {
         self.sanitize();
-        let params = &params[..params.len().min(MAX_PARAMS)];
+        // Over-cap parameter lists and extra parameters for
+        // fixed-arity ops refuse whole instead of truncating
+        // to a different request that still reports applied.
+        let arity_ok = params.len() <= MAX_PARAMS
+            && match (private, intermediates, final_byte) {
+                (_, b"\"", b'p') => params.len() <= 2,
+                (_, b"!", b'p') => params.is_empty(),
+                (
+                    None,
+                    [],
+                    b'A' | b'B' | b'e' | b'C' | b'a' | b'D' | b'E' | b'F' | b'G' | b'`' | b'd'
+                    | b'g' | b'I' | b'Z' | b'S' | b'T' | b'u',
+                ) => params.len() <= 1,
+                (None, [], b'H' | b'f' | b'r' | b's') => params.len() <= 2,
+                _ => true,
+            };
+        if !arity_ok {
+            self.ops_rejected = self.ops_rejected.saturating_add(1);
+            return Outcome::Rejected;
+        }
         let outcome = self.apply_csi_inner(private, params, intermediates, final_byte);
         match outcome {
             Outcome::Ignored => self.ops_ignored = self.ops_ignored.saturating_add(1),
@@ -513,20 +559,24 @@ impl VtGeometry {
         let n = Self::param(p, 0, 1) as usize;
         match (private, fin) {
             (None, b'A') => {
+                self.pending_wrap = false;
                 self.row = self.row.saturating_sub(n);
                 self.clamp_cursor();
                 Outcome::CursorMoved
             }
             (None, b'B') | (None, b'e') => {
+                self.pending_wrap = false;
                 self.row = self.row.saturating_add(n).min(self.rows - 1);
                 self.clamp_cursor();
                 Outcome::CursorMoved
             }
             (None, b'C') | (None, b'a') => {
+                self.pending_wrap = false;
                 self.col = self.col.saturating_add(n).min(self.h_bounds().1);
                 Outcome::CursorMoved
             }
             (None, b'D') => {
+                self.pending_wrap = false;
                 self.col = self
                     .col
                     .saturating_sub(n)
@@ -534,16 +584,19 @@ impl VtGeometry {
                 Outcome::CursorMoved
             }
             (None, b'E') => {
+                self.pending_wrap = false;
                 self.col = self.h_bounds().0;
                 self.row = self.row.saturating_add(n).min(self.rows - 1);
                 Outcome::CursorMoved
             }
             (None, b'F') => {
+                self.pending_wrap = false;
                 self.col = self.h_bounds().0;
                 self.row = self.row.saturating_sub(n);
                 Outcome::CursorMoved
             }
             (None, b'G') | (None, b'`') => {
+                self.pending_wrap = false;
                 let base = if self.origin_mode {
                     self.h_bounds().0
                 } else {
@@ -553,6 +606,7 @@ impl VtGeometry {
                 Outcome::CursorMoved
             }
             (None, b'd') => {
+                self.pending_wrap = false;
                 let base = if self.origin_mode { self.scroll_top } else { 0 };
                 self.row = base.saturating_add(n - 1).min(self.v_bounds().1);
                 Outcome::CursorMoved
@@ -737,6 +791,12 @@ impl VtGeometry {
     /// Returns the last outcome; counts accumulate in the state.
     pub fn feed(&mut self, bytes: &[u8]) -> Outcome {
         self.sanitize();
+        // Truncation past the cap is signalled, never
+        // silent (proof24): the prefix is applied, but the
+        // outcome is Rejected and ops_rejected counts it,
+        // so a caller chunking PTY output cannot desync
+        // geometry believing the whole chunk landed.
+        let truncated = bytes.len() > MAX_FEED_BYTES;
         let bytes = &bytes[..bytes.len().min(MAX_FEED_BYTES)];
         let mut i = 0usize;
         let mut last = Outcome::None;
@@ -771,6 +831,19 @@ impl VtGeometry {
                                     j += 1;
                                     break;
                                 }
+                                // CAN/SUB abort the string;
+                                // ESC-not-ST starts a new
+                                // sequence. Skipping past them
+                                // swallowed the following CSI
+                                // whole (proof25; both shared
+                                // scanners abort here).
+                                if matches!(bytes[j], 0x18 | 0x1A) {
+                                    j += 1;
+                                    break;
+                                }
+                                if bytes[j] == 0x1B {
+                                    break;
+                                }
                                 j += 1;
                             }
                             self.ops_ignored = self.ops_ignored.saturating_add(1);
@@ -786,7 +859,24 @@ impl VtGeometry {
                                 inter.push(bytes[j]);
                                 j += 1;
                             }
-                            if j < bytes.len() {
+                            if j < bytes.len()
+                                && inter.len() >= 4
+                                && (0x20..=0x2F).contains(&bytes[j])
+                            {
+                                // Intermediate overflow:
+                                // consume the whole malformed
+                                // sequence, never print its
+                                // tail (proof25).
+                                while j < bytes.len() && (0x20..=0x2F).contains(&bytes[j]) {
+                                    j += 1;
+                                }
+                                if j < bytes.len() && (0x30..=0x7E).contains(&bytes[j]) {
+                                    j += 1;
+                                }
+                                self.ops_rejected = self.ops_rejected.saturating_add(1);
+                                last = Outcome::Rejected;
+                                i = j;
+                            } else if j < bytes.len() {
                                 last = self.apply_esc(&inter, bytes[j]);
                                 i = j + 1;
                             } else {
@@ -826,11 +916,20 @@ impl VtGeometry {
                         }
                         i += 1;
                     }
-                    for _ in 0..width_cells.min(MAX_DIM * 4) {
+                    // Every printable in the examined chunk
+                    // advances (proof23): capping at
+                    // MAX_DIM*4 silently lost the rest of
+                    // the run. The chunk is already bounded
+                    // by MAX_FEED_BYTES.
+                    for _ in 0..width_cells {
                         last = self.print_advance(1);
                     }
                 }
             }
+        }
+        if truncated {
+            self.ops_rejected = self.ops_rejected.saturating_add(1);
+            return Outcome::Rejected;
         }
         last
     }
@@ -846,7 +945,17 @@ impl VtGeometry {
         };
         let mut params: Vec<u32> = Vec::new();
         let mut current: Option<u32> = None;
-        while i < rest.len() && (0x30..=0x3F).contains(&rest[i]) {
+        let mut poisoned = false;
+        // DEL is padding inside CSI (both scanners agree):
+        // rejecting at it printed the rest as text (proof25).
+        while i < rest.len() && rest[i] == 0x7F {
+            i += 1;
+        }
+        while i < rest.len() && ((0x30..=0x3F).contains(&rest[i]) || rest[i] == 0x7F) {
+            if rest[i] == 0x7F {
+                i += 1;
+                continue;
+            }
             match rest[i] {
                 b'0'..=b'9' => {
                     let v = current.unwrap_or(0);
@@ -856,31 +965,69 @@ impl VtGeometry {
                             .min(MAX_PARAM),
                     );
                 }
-                b';' | b':' => {
-                    if params.len() < MAX_PARAMS {
-                        params.push(current.unwrap_or(0));
-                    }
+                b';' => {
+                    params.push(current.unwrap_or(0));
                     current = None;
                 }
-                _ => {}
+                // ':' sub-parameters and private-marker bytes
+                // inside the parameter run poison it: skipping
+                // them fused digits ("1<2" became 12) and
+                // flattened sub-parameters into parameters.
+                _ => poisoned = true,
             }
             i += 1;
             if i > 512 {
+                // proof21: consume the rest of the sequence
+                // (params, intermediates, final) before
+                // refusing; returning mid-sequence resynced
+                // the remaining digits/final as printable text.
+                while i < rest.len() && ((0x30..=0x3F).contains(&rest[i]) || rest[i] == 0x7F) {
+                    i += 1;
+                }
+                while i < rest.len() && ((0x20..=0x2F).contains(&rest[i]) || rest[i] == 0x7F) {
+                    i += 1;
+                }
+                if i < rest.len() && (0x40..=0x7E).contains(&rest[i]) {
+                    i += 1;
+                }
                 self.ops_rejected = self.ops_rejected.saturating_add(1);
                 return (Outcome::Rejected, i);
             }
         }
         if current.is_some() || !params.is_empty() {
-            if params.len() < MAX_PARAMS {
-                params.push(current.unwrap_or(0));
+            params.push(current.unwrap_or(0));
+        }
+        if poisoned || params.len() > MAX_PARAMS {
+            // Consume intermediates + final to resynchronise,
+            // then refuse whole.
+            while i < rest.len() && ((0x20..=0x2F).contains(&rest[i]) || rest[i] == 0x7F) {
+                i += 1;
             }
+            if i < rest.len() && (0x40..=0x7E).contains(&rest[i]) {
+                i += 1;
+            }
+            self.ops_rejected = self.ops_rejected.saturating_add(1);
+            return (Outcome::Rejected, i);
         }
         let mut inter = Vec::new();
-        while i < rest.len() && (0x20..=0x2F).contains(&rest[i]) {
-            if inter.len() < 4 {
+        while i < rest.len() && ((0x20..=0x2F).contains(&rest[i]) || rest[i] == 0x7F) {
+            if rest[i] != 0x7F {
                 inter.push(rest[i]);
             }
             i += 1;
+            if inter.len() > 4 {
+                // Consume the rest of the sequence before
+                // refusing: returning mid-sequence printed
+                // the remaining intermediates/final (proof25).
+                while i < rest.len() && ((0x20..=0x2F).contains(&rest[i]) || rest[i] == 0x7F) {
+                    i += 1;
+                }
+                if i < rest.len() && (0x40..=0x7E).contains(&rest[i]) {
+                    i += 1;
+                }
+                self.ops_rejected = self.ops_rejected.saturating_add(1);
+                return (Outcome::Rejected, i);
+            }
         }
         if i >= rest.len() || !(0x40..=0x7E).contains(&rest[i]) {
             self.ops_rejected = self.ops_rejected.saturating_add(1);
@@ -1128,7 +1275,13 @@ mod tests {
     #[test]
     fn string_sequences_do_not_move_cursor() {
         let mut g = VtGeometry::new(80, 24);
-        g.feed(b"\x1b]0;title with \x1b[5;5H inside\x07ab");
+        g.feed(b"\x1b]0;title\x07ab");
         assert_eq!((g.col, g.row), (2, 0));
+        // ESC-not-ST inside a string aborts it (both shared
+        // scanners agree, proof25): the CSI after it is a
+        // real sequence, not title text.
+        let mut g = VtGeometry::new(80, 24);
+        g.feed(b"\x1b]0;title with \x1b[5;5H inside\x07ab");
+        assert_eq!((g.col, g.row), (13, 4));
     }
 }
