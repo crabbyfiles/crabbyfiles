@@ -12,11 +12,13 @@
 //! [`ActuatorExecutor`] so tests substitute a fake and never
 //! touch a real session.
 //!
-//! Batch rules ([`plan_batch`]): duplicates are dropped,
-//! plans come out in `IdleAction` declaration order (display,
-//! lock, sleep, hibernate — so locking always precedes a
-//! suspend), display-off is coalesced away when a suspend is
-//! in the same batch, and hibernate supersedes sleep.
+//! Batch rules ([`plan_batch`], re-enforced by
+//! [`execute_batch`] so a hand-built batch cannot bypass
+//! them): duplicates are dropped, plans come out in
+//! `IdleAction` declaration order (display, lock, sleep,
+//! hibernate — so locking always precedes a suspend),
+//! display-off is coalesced away when a suspend is in the
+//! same batch, and hibernate supersedes sleep.
 //! Coalescing only drops an action in favour of a plan that
 //! actually succeeded: if hibernate is refused (unavailable),
 //! a sleep request in the same batch is kept as the fallback.
@@ -743,8 +745,26 @@ fn argv_matches_action(plan: &ActuatorPlan) -> bool {
 }
 
 /// Execute a batch's plans, returning one result per plan in
-/// execution order. Refusals and coalescing notes are not
-/// re-reported; they are already in the [`BatchPlan`].
+/// execution order. Refusals and coalescing notes recorded
+/// by [`plan_batch`] are not re-reported; they are already
+/// in the [`BatchPlan`].
+///
+/// The batch coalescing rules are enforced again here, so a
+/// hand-built batch gets the same outcome `plan_batch` would
+/// have produced rather than running everything listed:
+/// - duplicate plans for one action are dropped (the first
+///   listed wins), hibernate supersedes sleep, and
+///   display-off is dropped as moot beside a suspend;
+/// - coalescing only drops a plan in favour of one that can
+///   actually run, mirroring `plan_batch`: a forged
+///   hibernate does not supersede a valid sleep fallback,
+///   and display-off still runs when every suspend plan is
+///   forged or already blocked by a recorded/forged lock
+///   refusal (a lock that merely fails at run time does not
+///   resurrect it, exactly as in a planned batch);
+/// - every dropped plan still gets its own result, an
+///   `Err` naming the coalescing reason, so nothing
+///   vanishes silently.
 ///
 /// Fail-closed locking, enforced again here so even a
 /// hand-built batch cannot suspend unlocked:
@@ -774,8 +794,38 @@ pub fn execute_batch<E: ActuatorExecutor + ?Sized>(
     // batches are unaffected.
     let mut plans: Vec<&ActuatorPlan> = batch.plans.iter().collect();
     plans.sort_by_key(|plan| plan.action);
+    // Coalescing candidates: the first listed plan per
+    // action. A candidate only supersedes/coalesces others
+    // when its argv is the planner's command for the action
+    // (a forged plan is refused below, not planned).
+    let candidate = |action: IdleAction| plans.iter().copied().find(|p| p.action == action);
+    let runnable = |action: IdleAction| candidate(action).is_some_and(argv_matches_action);
+    let hibernate_runnable = runnable(IdleAction::HibernateRequest);
+    // A suspend that will actually be attempted: a runnable
+    // sleep/hibernate not already blocked by a recorded
+    // lock refusal or a forged lock plan.
+    let lock_known_blocked =
+        lock_blocked || candidate(IdleAction::Lock).is_some_and(|p| !argv_matches_action(p));
+    let suspend_attempted =
+        !lock_known_blocked && (hibernate_runnable || runnable(IdleAction::SleepRequest));
+    let mut seen: Vec<IdleAction> = Vec::new();
     let mut results = Vec::with_capacity(plans.len());
     for plan in plans {
+        // Execute-time coalescing, with plan_batch's reasons.
+        let coalesced = if seen.contains(&plan.action) {
+            Some("duplicate request in the same batch, dropped")
+        } else if plan.action == IdleAction::SleepRequest && hibernate_runnable {
+            Some("hibernate in the same batch supersedes sleep, dropped")
+        } else if plan.action == IdleAction::DisplayOff && suspend_attempted {
+            Some("suspend in the same batch makes display-off moot, dropped")
+        } else {
+            None
+        };
+        seen.push(plan.action);
+        if let Some(reason) = coalesced {
+            results.push((plan.action, Err(format!("not attempted: {reason}"))));
+            continue;
+        }
         let suspend = matches!(
             plan.action,
             IdleAction::SleepRequest | IdleAction::HibernateRequest
@@ -1563,5 +1613,60 @@ mod proof7b_tests {
             started.elapsed() < Duration::from_secs(10),
             "hung on grandchild stderr"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof27_tests {
+    use super::*;
+
+    struct Fake {
+        ran: Vec<IdleAction>,
+    }
+    impl ActuatorExecutor for Fake {
+        fn run(&mut self, plan: &ActuatorPlan) -> Result<(), String> {
+            self.ran.push(plan.action);
+            Ok(())
+        }
+    }
+    fn plan(action: IdleAction, argv: &[&str]) -> ActuatorPlan {
+        ActuatorPlan {
+            action,
+            argv: argv.iter().map(|a| a.to_string()).collect(),
+            description: String::new(),
+        }
+    }
+
+    #[test]
+    fn proof27_hand_built_batch_coalescing_enforced_at_execute() {
+        // plan_batch dedupes, hibernate supersedes sleep, and
+        // display-off is moot beside a suspend. A hand-built
+        // batch must get the same rules at execute time, not
+        // run sleep+hibernate (twice each) plus display-off.
+        let batch = BatchPlan {
+            plans: vec![
+                plan(IdleAction::SleepRequest, &["systemctl", "suspend"]),
+                plan(IdleAction::HibernateRequest, &["systemctl", "hibernate"]),
+                plan(IdleAction::SleepRequest, &["systemctl", "suspend"]),
+                plan(IdleAction::HibernateRequest, &["systemctl", "hibernate"]),
+                plan(IdleAction::DisplayOff, &["xset", "dpms", "force", "off"]),
+                plan(IdleAction::Lock, &["loginctl", "lock-session"]),
+                plan(IdleAction::Lock, &["loginctl", "lock-session"]),
+            ],
+            refusals: Vec::new(),
+            coalesced: Vec::new(),
+        };
+        let mut fake = Fake { ran: Vec::new() };
+        let results = execute_batch(&mut fake, &batch);
+        assert_eq!(
+            fake.ran,
+            vec![IdleAction::Lock, IdleAction::HibernateRequest],
+            "hand-built batch ran uncoalesced: {:?}",
+            fake.ran
+        );
+        // One result per plan; dropped plans are reported, not
+        // silently vanished.
+        assert_eq!(results.len(), batch.plans.len());
+        assert_eq!(results.iter().filter(|(_, r)| r.is_ok()).count(), 2);
     }
 }

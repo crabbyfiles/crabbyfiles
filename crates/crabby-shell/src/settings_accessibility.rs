@@ -19,6 +19,8 @@
 //! Security invariants for agent access (an AI/agent acting through
 //! accessibility APIs on the user's behalf):
 //! * Agent access is off by default and requires the audit log.
+//!   An `Allow` the audit config would not log is never granted:
+//!   it downgrades to `Ask`, so nothing runs silently unlogged.
 //! * High/critical-risk actions can never be silently `Allow`ed; they
 //!   are capped at `Ask` even if a stale config says otherwise.
 //! * An agent can never change its own permissions: that action is
@@ -976,7 +978,10 @@ impl Default for AgentAccessSettings {
 impl AgentAccessSettings {
     /// Effective decision for an action right now. Disabled access and
     /// critical actions always deny; expired grants fall back to the
-    /// default; every result is clamped by [`permission_cap`].
+    /// default; every result is clamped by [`permission_cap`]. An
+    /// `Allow` the audit config would not record (see
+    /// [`AuditConfig::should_log`]) downgrades to `Ask` instead of
+    /// executing with no audit entry.
     pub fn decision(&self, action: AgentAction, now_unix: u64) -> Permission {
         if !self.enabled || action == AgentAction::ChangeAgentPermissions {
             return Permission::Deny;
@@ -999,6 +1004,18 @@ impl AgentAccessSettings {
             .reduce(Permission::most_restrictive)
             .unwrap_or(self.default_permission);
         let decided = requested.most_restrictive(permission_cap(action));
+        if decided == Permission::Allow && !self.audit.should_log(action, Permission::Allow) {
+            // Audit on but this Allow would leave no entry
+            // (log_allowed off, and for a setting change
+            // log_setting_changes off too): never grant a
+            // silent, unlogged Allow. Downgrade to Ask, like
+            // the redaction guard below, so the user approves
+            // the single action in the moment. A setting
+            // change with log_setting_changes on is logged by
+            // should_log, so its Allow stands; that flag never
+            // covers non-setting actions.
+            return Permission::Ask;
+        }
         if action.is_sensitive_content()
             && !self.audit.redact_sensitive_content
             && decided == Permission::Allow
@@ -2471,6 +2488,39 @@ mod proof18_tests {
             agent.decision(AgentAction::ReadScreenText, 100),
             Permission::Allow,
             "sensitive read allowed without redaction"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof27_tests {
+    use super::*;
+
+    #[test]
+    fn proof27_unlogged_allow_is_never_granted() {
+        // Audit on but allowed actions not logged: an Allow
+        // would execute with no audit entry at all.
+        let mut agent = AgentAccessSettings {
+            enabled: true,
+            default_permission: Permission::Allow,
+            ..Default::default()
+        };
+        agent.audit.log_allowed = false;
+        agent.audit.log_setting_changes = false;
+        for action in AgentAction::ALL {
+            assert_ne!(
+                agent.decision(action, 100),
+                Permission::Allow,
+                "{action:?} allowed with log_allowed=false"
+            );
+        }
+        // Even with setting-change logging on, non-setting
+        // actions must not slip through unlogged.
+        agent.audit.log_setting_changes = true;
+        assert_ne!(
+            agent.decision(AgentAction::ToggleMagnifier, 100),
+            Permission::Allow,
+            "non-setting action allowed unlogged"
         );
     }
 }

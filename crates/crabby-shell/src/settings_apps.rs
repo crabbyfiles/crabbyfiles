@@ -476,7 +476,10 @@ pub struct StorageBreakdown {
 
 impl InstalledApps {
     pub fn total_storage_bytes(&self) -> u64 {
-        self.apps.iter().map(|a| a.total_bytes()).sum()
+        // Saturating like total_bytes/reclaim_bytes (proof27).
+        self.apps
+            .iter()
+            .fold(0u64, |acc, a| acc.saturating_add(a.total_bytes()))
     }
 
     /// Per-app storage, largest first — the "Storage" settings list.
@@ -898,7 +901,9 @@ impl OptionalFeatures {
     }
 
     pub fn installed_size_bytes(&self) -> u64 {
-        self.installed().iter().map(|f| f.size_bytes).sum()
+        self.installed()
+            .iter()
+            .fold(0u64, |acc, f| acc.saturating_add(f.size_bytes))
     }
 
     /// Install order for `id`: dependencies first (transitively),
@@ -994,8 +999,7 @@ impl OptionalFeatures {
     pub fn plan_size_bytes(&self, plan: &[String]) -> u64 {
         plan.iter()
             .filter_map(|id| self.get(id))
-            .map(|f| f.size_bytes)
-            .sum()
+            .fold(0u64, |acc, f| acc.saturating_add(f.size_bytes))
     }
 }
 
@@ -1220,9 +1224,13 @@ impl UninstallPlan {
             app_id: app.id.clone(),
             app_name: app.name.clone(),
             remove_data,
-            reclaim_bytes: app.size_bytes
-                + app.cache_bytes
-                + if remove_data { app.data_bytes } else { 0 },
+            // Saturating (proof27): caller-measured sizes near
+            // u64::MAX must not panic (debug) or wrap to a small
+            // reclaim figure (release).
+            reclaim_bytes: app
+                .size_bytes
+                .saturating_add(app.cache_bytes)
+                .saturating_add(if remove_data { app.data_bytes } else { 0 }),
             kept_data_bytes: if remove_data { 0 } else { app.data_bytes },
             affected_defaults,
             startup_entry_ids,
@@ -1281,6 +1289,17 @@ pub fn apply_uninstall(
         PlanState::Confirmed => {}
         PlanState::AwaitingConfirmation => return Err(AppsError::PlanNotConfirmed),
         PlanState::Cancelled | PlanState::Executed => return Err(AppsError::PlanAlreadyResolved),
+    }
+    // Recheck system status at apply time (proof27), not only at
+    // plan build: the app may have been reclassified since
+    // confirmation, and a hand-built confirmed plan never went
+    // through build at all. Refuse before mutating anything, so
+    // the plan stays Confirmed and every list is untouched.
+    let app = apps
+        .get(&plan.app_id)
+        .ok_or_else(|| AppsError::AppNotFound(plan.app_id.clone()))?;
+    if !app.uninstallable() {
+        return Err(AppsError::SystemAppProtected(plan.app_id.clone()));
     }
     apps.remove(&plan.app_id)?;
     let removed_defaults = defaults.remove_owned_by(&plan.app_id);
@@ -3412,5 +3431,108 @@ mod proof26_tests {
             ),
             AgentDecision::Denied
         );
+    }
+}
+
+#[cfg(test)]
+mod proof27_tests {
+    use super::*;
+
+    fn proof27_apps() -> InstalledApps {
+        let mut apps = InstalledApps::new();
+        let mut browser = InstalledApp::new("org.example.browser", "Example Browser", "browser");
+        browser.size_bytes = 100;
+        apps.add(browser).unwrap();
+        let mut shell = InstalledApp::new("com.crabby.shell", "Crabby Shell", "crabby-shell");
+        shell.system = true;
+        shell.source = InstallSource::System;
+        apps.add(shell).unwrap();
+        apps
+    }
+
+    #[test]
+    fn proof27_apply_uninstall_rechecks_system_status() {
+        // App reclassified as system between confirm and apply:
+        // apply must refuse and mutate nothing.
+        let mut apps = proof27_apps();
+        let mut defaults = DefaultApps::new();
+        let mut startup = StartupApps::new();
+        let mut perms = AppPermissions::new();
+        let mut plan = UninstallPlan::build(
+            &apps,
+            &defaults,
+            &startup,
+            &perms,
+            "org.example.browser",
+            true,
+        )
+        .unwrap();
+        plan.confirm("Example Browser").unwrap();
+        apps.remove("org.example.browser").unwrap();
+        let mut reclassified =
+            InstalledApp::new("org.example.browser", "Example Browser", "browser");
+        reclassified.system = true;
+        reclassified.source = InstallSource::System;
+        apps.add(reclassified).unwrap();
+        let outcome = apply_uninstall(
+            &mut apps,
+            &mut defaults,
+            &mut startup,
+            &mut perms,
+            &mut plan,
+        );
+        assert!(
+            matches!(outcome, Err(AppsError::SystemAppProtected(_))),
+            "system app uninstalled at apply: {outcome:?}"
+        );
+        assert!(apps.get("org.example.browser").is_some());
+        assert_eq!(plan.state, PlanState::Confirmed);
+
+        // Hand-built confirmed plan naming a system app.
+        let mut forged = UninstallPlan {
+            app_id: "com.crabby.shell".into(),
+            app_name: "Crabby Shell".into(),
+            remove_data: true,
+            reclaim_bytes: 0,
+            kept_data_bytes: 0,
+            affected_defaults: Vec::new(),
+            startup_entry_ids: Vec::new(),
+            explicit_permissions: 0,
+            requires_admin: false,
+            warnings: Vec::new(),
+            state: PlanState::Confirmed,
+        };
+        let outcome = apply_uninstall(
+            &mut apps,
+            &mut defaults,
+            &mut startup,
+            &mut perms,
+            &mut forged,
+        );
+        assert!(
+            outcome.is_err(),
+            "forged plan removed system app: {outcome:?}"
+        );
+        assert!(apps.get("com.crabby.shell").is_some());
+    }
+
+    #[test]
+    fn proof27_uninstall_plan_reclaim_bytes_never_overflows() {
+        let mut apps = InstalledApps::new();
+        let mut huge = InstalledApp::new("org.example.huge", "Huge", "huge");
+        huge.size_bytes = u64::MAX;
+        huge.cache_bytes = 1;
+        huge.data_bytes = 1;
+        apps.add(huge).unwrap();
+        let plan = UninstallPlan::build(
+            &apps,
+            &DefaultApps::new(),
+            &StartupApps::new(),
+            &AppPermissions::new(),
+            "org.example.huge",
+            true,
+        )
+        .unwrap();
+        assert_eq!(plan.reclaim_bytes, u64::MAX, "reclaim bytes wrapped");
     }
 }

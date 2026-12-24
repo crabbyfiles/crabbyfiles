@@ -1391,9 +1391,41 @@ pub fn parse_mimeapps(text: &str) -> Vec<(String, String)> {
     out
 }
 
+/// A mime type safe to write as a mimeapps.list key: exactly
+/// `type/subtype`, each an RFC 6838 restricted name (starts
+/// alphanumeric, then alphanumerics or `!#$&^_.+-`). Anything
+/// else — empty, a second `/`, `=`, `;`, brackets, whitespace
+/// or controls — is injection-shaped in an INI-like file: a
+/// newline or `=` in the key would forge a second default.
+fn valid_mime_type(mime: &str) -> bool {
+    let Some((ty, subtype)) = mime.split_once('/') else {
+        return false;
+    };
+    !subtype.contains('/')
+        && [ty, subtype].iter().all(|part| {
+            !part.is_empty()
+                && part.len() <= 127
+                && part
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+                && part.chars().all(|c| {
+                    c.is_ascii_alphanumeric()
+                        || matches!(c, '!' | '#' | '$' | '&' | '^' | '_' | '.' | '+' | '-')
+                })
+        })
+}
+
 /// Set (or with `None`, remove) one mimeapps.list default, preserving
 /// every other line. Creates the section when missing.
+/// Injection-shaped inputs (proof27) — a mime key that is not
+/// a plain `type/subtype`, or a desktop id that is not a plain
+/// file stem per [`valid_desktop_id`] — return `text`
+/// unchanged, so nothing is written under a forged key/value.
 pub fn mimeapps_set(text: &str, mime: &str, desktop_id: Option<&str>) -> String {
+    if !valid_mime_type(mime) || desktop_id.is_some_and(|id| !valid_desktop_id(id)) {
+        return text.to_string();
+    }
     let mut out: Vec<String> = Vec::new();
     let mut in_defaults = false;
     let mut done = false;
@@ -1515,9 +1547,26 @@ pub fn parse_autostart(text: &str, file: &str) -> Option<StartupEntry> {
     })
 }
 
+/// How many `[Desktop Entry]` group headers `text` carries.
+/// Exactly one is a flippable entry: none means there is no
+/// entry to flip, and a repeat is the corrupt shape
+/// [`parse_autostart`] already refuses.
+fn desktop_entry_groups(text: &str) -> usize {
+    text.lines()
+        .filter(|line| line.trim() == "[Desktop Entry]")
+        .count()
+}
+
 /// Flip an autostart entry by rewriting Hidden /
 /// X-GNOME-Autostart-enabled, preserving other lines.
+/// Without exactly one `[Desktop Entry]` group (proof27) the
+/// text comes back unchanged: appending `Hidden=` under some
+/// other group (or nowhere) must not pretend an entry was
+/// flipped, and callers can tell nothing happened.
 pub fn autostart_set_enabled(text: &str, enabled: bool) -> String {
+    if desktop_entry_groups(text) != 1 {
+        return text.to_string();
+    }
     let mut out: Vec<String> = Vec::new();
     let mut in_entry = false;
     let mut wrote = false;
@@ -4841,13 +4890,12 @@ pub fn set_default_app(mime: &str, desktop_id: &str) -> std::io::Result<()> {
 /// Write every mimeapps.list key a role owns in one read/write, so
 /// browser http/https/text/html can never half-apply.
 pub fn set_default_app_mimes(mimes: &[&str], desktop_id: &str) -> std::io::Result<()> {
+    // Same predicates `mimeapps_set` enforces (proof27), so a
+    // refused key/id surfaces here as an error instead of an
+    // unchanged file written back under a success report.
     if mimes.is_empty()
         || !valid_desktop_id(desktop_id)
-        || mimes.iter().any(|m| {
-            m.is_empty()
-                || !m.contains('/')
-                || m.chars().any(|c| c.is_control() || c.is_whitespace())
-        })
+        || mimes.iter().any(|m| !valid_mime_type(m))
     {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -5320,6 +5368,15 @@ pub fn set_startup_enabled(file_name: &str, enabled: bool) -> std::io::Result<()
     }
     let path = autostart_dir().join(file_name);
     let text = std::fs::read_to_string(&path)?;
+    // No single [Desktop Entry] group: nothing can flip, so
+    // refuse instead of writing the unchanged text back as a
+    // success (proof27).
+    if desktop_entry_groups(&text) != 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "autostart file has no single [Desktop Entry] group",
+        ));
+    }
     std::fs::write(&path, autostart_set_enabled(&text, enabled))
 }
 
@@ -7653,5 +7710,63 @@ mod proof19_tests {
         assert_eq!(backlight_pct(200, 100), None);
         assert_eq!(parse_uptime("inf 0"), 0);
         assert_eq!(parse_uptime("-5 0"), 0);
+    }
+}
+
+#[cfg(test)]
+mod proof27_tests {
+    use super::*;
+
+    #[test]
+    fn proof27_autostart_disable_without_entry_group_is_not_false_success() {
+        // No [Desktop Entry] group: appending Hidden=true under
+        // some other group (or nowhere) must not pretend the
+        // entry was disabled. The text must come back unchanged
+        // so callers can tell nothing was flipped.
+        for text in [
+            "[Desktop Action new-window]\nExec=browser --new-window\n",
+            "Name=Browser\nExec=browser\nType=Application\n",
+            "",
+        ] {
+            assert_eq!(
+                autostart_set_enabled(text, false),
+                text,
+                "disable without [Desktop Entry] rewrote text: {text:?}"
+            );
+            assert_eq!(
+                autostart_set_enabled(text, true),
+                text,
+                "enable without [Desktop Entry] rewrote text: {text:?}"
+            );
+        }
+        // A real entry still flips, and re-parses disabled.
+        let entry = "[Desktop Entry]\nName=Browser\nExec=browser\nType=Application\n";
+        let disabled = autostart_set_enabled(entry, false);
+        assert_eq!(
+            parse_autostart(&disabled, "browser.desktop").map(|e| e.enabled),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn proof27_mimeapps_set_refuses_injection_shaped_inputs() {
+        let text = "[Default Applications]\ntext/html=old.desktop\n";
+        // Newline in the desktop id must not inject a second
+        // default; newline/equals in the mime key likewise.
+        let injected = mimeapps_set(
+            text,
+            "text/html",
+            Some("evil.desktop\nx-scheme-handler/http=evil"),
+        );
+        assert_eq!(injected, text, "desktop id injection rewrote mimeapps");
+        let injected = mimeapps_set(text, "text/html\nx-scheme-handler/http", Some("evil"));
+        assert_eq!(injected, text, "mime key injection rewrote mimeapps");
+        let injected = mimeapps_set(text, "text/html=evil", Some("evil"));
+        assert_eq!(injected, text, "mime key with '=' rewrote mimeapps");
+        assert_eq!(mimeapps_set(text, "text/html", Some("../evil")), text);
+        assert_eq!(mimeapps_set(text, "", Some("evil")), text);
+        // Legitimate set still works.
+        let ok = mimeapps_set(text, "text/html", Some("chromium"));
+        assert!(ok.contains("text/html=chromium.desktop"), "{ok}");
     }
 }

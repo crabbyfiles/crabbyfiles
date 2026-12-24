@@ -655,19 +655,77 @@ fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
                 .lines()
                 .filter_map(|l| l.split_once('=').map(|(k, _)| k.trim()))
                 .collect();
+            // Known boolean keys, derived from the canonical
+            // text itself (scalar lines whose value is exactly
+            // true/false) so the set cannot drift from the
+            // model. `parse` is last-wins and ignores garbage
+            // booleans, so without the checks below a duplicated
+            // `agent.enabled` flipped agent access, or
+            // `agent.enabled=maybe` silently kept the default,
+            // and both canonicalised clean with skipped=0
+            // (proof27). Other modules need no such wrapper:
+            // their counted parsers already count duplicates /
+            // garbage as skipped, and their strict parsers
+            // refuse — power is the lenient-parser outlier.
+            let bool_keys: std::collections::BTreeSet<&str> = canonical
+                .lines()
+                .filter_map(|l| l.split_once('='))
+                .filter(|(_, v)| matches!(v.trim(), "true" | "false"))
+                .map(|(k, _)| k.trim())
+                .collect();
+            // Canonical repeated-row lines, consumed as a
+            // multiset: wake_timer / app_policy rows are the
+            // only keys allowed to repeat, and each input row
+            // must be a row the model actually kept — a
+            // duplicate identity, a garbage row beside a valid
+            // one, or a non-boolean timer `enabled` field is
+            // refused instead of silently dropped/overwritten.
+            let mut canonical_rows: Vec<&str> = canonical
+                .lines()
+                .filter(|l| {
+                    matches!(
+                        l.split_once('=').map(|(k, _)| k.trim()),
+                        Some("wake_timer" | "app_policy")
+                    )
+                })
+                .collect();
+            let mut seen_scalars: std::collections::BTreeSet<&str> =
+                std::collections::BTreeSet::new();
             for line in text.lines() {
                 let line = line.trim();
                 if line.is_empty() || line.starts_with('#') {
                     continue;
                 }
-                let Some((key, _)) = line.split_once('=') else {
+                let Some((key, value)) = line.split_once('=') else {
                     return Err(format!("power state refused: malformed line {line:?}"));
                 };
                 // Repeated wake_timer / app_policy rows are in
                 // the canonical key set whenever they parse.
-                let key = key.trim();
+                let (key, value) = (key.trim(), value.trim());
                 if !known.contains(key) {
                     return Err(format!("power state refused: unknown key {key:?}"));
+                }
+                if matches!(key, "wake_timer" | "app_policy") {
+                    let row = format!("{key}={value}");
+                    match canonical_rows.iter().position(|r| *r == row) {
+                        Some(i) => {
+                            canonical_rows.remove(i);
+                        }
+                        None => {
+                            return Err(format!(
+                                "power state refused: unrecognised {key} row {value:?}"
+                            ));
+                        }
+                    }
+                    continue;
+                }
+                if !seen_scalars.insert(key) {
+                    return Err(format!("power state refused: duplicate key {key:?}"));
+                }
+                if bool_keys.contains(key) && !matches!(value, "true" | "false") {
+                    return Err(format!(
+                        "power state refused: {key} is not a boolean: {value:?}"
+                    ));
                 }
             }
             if s.has_errors() {
@@ -3771,5 +3829,27 @@ mod proof18_tests {
         );
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "sentinel\n");
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod proof27_tests {
+    use super::*;
+
+    #[test]
+    fn proof27_power_canonicalisation_refuses_duplicate_agent_flip() {
+        // The backend claims strictness: a duplicated scalar key
+        // must not last-wins flip agent access on (or off) and
+        // still canonicalise clean with skipped=0.
+        for text in [
+            "agent.enabled=false\nagent.enabled=true\n",
+            "agent.enabled=true\nagent.enabled=false\n",
+            "agent.enabled=true\nagent.enabled=true\n",
+            // A garbage boolean is not a clean canonical state.
+            "agent.enabled=maybe\n",
+        ] {
+            let out = canonical_text("power", text);
+            assert!(out.is_err(), "power state accepted: {text:?} -> {out:?}");
+        }
     }
 }

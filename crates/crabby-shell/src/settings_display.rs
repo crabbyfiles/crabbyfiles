@@ -22,7 +22,7 @@
 //! `#` comments, unknown keys ignored for forward compatibility) so
 //! it can be embedded in, or sit beside, the shell's settings file.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -1597,13 +1597,56 @@ impl DisplaySettings {
 
     /// Parse the format written by `to_config_string`. Unknown keys
     /// are ignored (forward compatibility); malformed known values
-    /// are errors with line numbers. Result is *not* auto-validated:
-    /// call `validate` so the caller decides how to surface issues.
+    /// are errors with line numbers. Duplicate known keys are
+    /// refused rather than last-wins, and numeric values outside
+    /// the range `validate` accepts are refused rather than
+    /// clamped/wrapped into a plausible value (proof27). Result is
+    /// still *not* auto-validated for cross-field consistency
+    /// (primary/overlap/...): call `validate` for that.
     pub fn from_config_str(text: &str) -> Result<DisplaySettings, DisplayError> {
+        // Known keys, for duplicate detection. Unknown keys stay
+        // ignored (and may repeat) for forward compatibility.
+        const TOP_KEYS: [&str; 8] = [
+            "arrangement",
+            "sleep_after_minutes",
+            "lock_on_sleep",
+            "night_light.enabled",
+            "night_light.temperature_k",
+            "night_light.schedule",
+            "night_light.start_minute",
+            "night_light.end_minute",
+        ];
+        const MONITOR_FIELDS: [&str; 24] = [
+            "enabled",
+            "primary",
+            "resolution",
+            "refresh_millihz",
+            "scale_percent",
+            "orientation",
+            "position_x",
+            "position_y",
+            "brightness_percent",
+            "color_space",
+            "icc_profile",
+            "color_temperature_k",
+            "gamma",
+            "hdr_mode",
+            "hdr_panel_supports",
+            "hdr_peak_nits",
+            "hdr_sdr_brightness_percent",
+            "vrr",
+            "vrr_panel_supports",
+            "fractional_scaling",
+            "color_depth_bits",
+            "rgb_range",
+            "overscan_percent",
+            "prevent_sleep",
+        ];
         let mut settings = DisplaySettings::default();
         // Monitors in first-seen order.
         let mut order: Vec<String> = Vec::new();
         let mut monitors: BTreeMap<String, MonitorSettings> = BTreeMap::new();
+        let mut seen_keys: BTreeSet<String> = BTreeSet::new();
         let mut nl_start: Option<MinuteOfDay> = None;
         let mut nl_end: Option<MinuteOfDay> = None;
         let mut nl_custom = false;
@@ -1613,11 +1656,6 @@ impl DisplaySettings {
             message: msg.to_string(),
         };
 
-        // First occurrence of a known key wins: appended
-        // duplicate lines (a second writer, a hostile edit)
-        // cannot rewrite earlier settings. Unknown keys stay
-        // ignored for forward compatibility.
-        let mut seen_keys: Vec<String> = Vec::new();
         for (idx, raw) in text.lines().enumerate() {
             let line = idx + 1;
             // Tolerate a UTF-8 BOM (Windows editors) on line 1.
@@ -1630,64 +1668,49 @@ impl DisplaySettings {
             };
             let key = key.trim();
             let value = value.trim();
-            const KNOWN_TOP: &[&str] = &[
-                "arrangement",
-                "sleep_after_minutes",
-                "lock_on_sleep",
-                "night_light.enabled",
-                "night_light.temperature_k",
-                "night_light.schedule",
-                "night_light.start_minute",
-                "night_light.end_minute",
-            ];
-            const KNOWN_MONITOR_FIELDS: &[&str] = &[
-                "enabled",
-                "primary",
-                "resolution",
-                "refresh_millihz",
-                "scale_percent",
-                "orientation",
-                "position_x",
-                "position_y",
-                "brightness_percent",
-                "color_space",
-                "icc_profile",
-                "color_temperature_k",
-                "gamma",
-                "hdr_mode",
-                "hdr_panel_supports",
-                "hdr_peak_nits",
-                "hdr_sdr_brightness_percent",
-                "vrr",
-                "vrr_panel_supports",
-                "fractional_scaling",
-                "color_depth_bits",
-                "rgb_range",
-                "overscan_percent",
-                "prevent_sleep",
-            ];
-            let known = KNOWN_TOP.contains(&key)
-                || key
-                    .strip_prefix("monitor.")
-                    .and_then(|rest| rest.split_once('.'))
-                    .is_some_and(|(_, field)| KNOWN_MONITOR_FIELDS.contains(&field));
-            if known {
-                if seen_keys.iter().any(|k| k == key) {
-                    continue;
+            // Duplicate known keys refuse (proof27): a second
+            // occurrence must not silently override the first.
+            // Monitor keys canonicalise through MonitorId, so ids
+            // that sanitise to the same monitor still collide.
+            let canonical_key = if TOP_KEYS.contains(&key) {
+                Some(key.to_string())
+            } else if let Some(rest) = key.strip_prefix("monitor.") {
+                rest.split_once('.').and_then(|(id, field)| {
+                    MONITOR_FIELDS
+                        .contains(&field)
+                        .then(|| format!("monitor.{}.{}", MonitorId::new(id).0, field))
+                })
+            } else {
+                None
+            };
+            if let Some(canonical_key) = canonical_key {
+                if !seen_keys.insert(canonical_key) {
+                    return Err(err(line, "duplicate key"));
                 }
-                seen_keys.push(key.to_string());
             }
-            let parse_num = |v: &str| -> Result<i64, DisplayError> {
-                v.parse::<i64>().map_err(|_| err(line, "expected a number"))
+            // Range-checked numbers (proof27): refuse values
+            // outside the range validate() accepts instead of
+            // clamping/wrapping them into plausible ones. Every
+            // caller passes lo..=hi within the target type, so
+            // the `as` casts below cannot wrap.
+            let parse_range = |v: &str, lo: i64, hi: i64| -> Result<i64, DisplayError> {
+                let n = v
+                    .parse::<i64>()
+                    .map_err(|_| err(line, "expected a number"))?;
+                if (lo..=hi).contains(&n) {
+                    Ok(n)
+                } else {
+                    Err(err(line, "number out of range"))
+                }
             };
             match key {
                 "arrangement" => {
                     settings.arrangement = ArrangementMode::from_name(value)
                         .ok_or_else(|| err(line, "unknown arrangement"))?;
                 }
+                // 0 = never; validate() caps at 24h.
                 "sleep_after_minutes" => {
-                    settings.sleep_after_minutes =
-                        parse_num(value)?.clamp(0, i64::from(u16::MAX)) as u16;
+                    settings.sleep_after_minutes = parse_range(value, 0, 24 * 60)? as u16;
                 }
                 "lock_on_sleep" => {
                     settings.lock_on_sleep =
@@ -1698,8 +1721,11 @@ impl DisplaySettings {
                         parse_bool(value).ok_or_else(|| err(line, "expected true/false"))?;
                 }
                 "night_light.temperature_k" => {
-                    settings.night_light.temperature_k =
-                        parse_num(value)?.clamp(0, i64::from(u16::MAX)) as u16;
+                    settings.night_light.temperature_k = parse_range(
+                        value,
+                        i64::from(NightLight::MIN_K),
+                        i64::from(NightLight::MAX_K),
+                    )? as u16;
                 }
                 "night_light.schedule" => match value.to_ascii_lowercase().as_str() {
                     "manual" => settings.night_light.schedule = NightLightSchedule::Manual,
@@ -1707,10 +1733,8 @@ impl DisplaySettings {
                     "custom" => nl_custom = true,
                     _ => return Err(err(line, "unknown night light schedule")),
                 },
-                "night_light.start_minute" => {
-                    nl_start = Some(parse_num(value)?.clamp(0, 1439) as u16)
-                }
-                "night_light.end_minute" => nl_end = Some(parse_num(value)?.clamp(0, 1439) as u16),
+                "night_light.start_minute" => nl_start = Some(parse_range(value, 0, 1439)? as u16),
+                "night_light.end_minute" => nl_end = Some(parse_range(value, 0, 1439)? as u16),
                 _ => {
                     if let Some(rest) = key.strip_prefix("monitor.") {
                         // monitor.<id>.<field>; ids contain no dots
@@ -1722,19 +1746,23 @@ impl DisplaySettings {
                         // (MonitorId-sanitised, bounded). A
                         // non-canonical id would sanitise into a
                         // *different* monitor's id and collide
-                        // with it, so refuse it by name.
+                        // with it, so refuse it by name (main);
+                        // this is stricter than proof27's
+                        // sanitise-and-merge, and subsumes it:
+                        // accepted ids are already canonical.
                         if id.is_empty() || id.len() > 64 || MonitorId::new(id).0 != id {
                             return Err(err(line, "non-canonical monitor id"));
                         }
-                        if !monitors.contains_key(id) && monitors.len() >= MAX_MONITORS {
+                        let id = id.to_string();
+                        if !monitors.contains_key(&id) && monitors.len() >= MAX_MONITORS {
                             return Err(err(line, "too many displays"));
                         }
-                        if !monitors.contains_key(id) {
-                            order.push(id.to_string());
+                        if !monitors.contains_key(&id) {
+                            order.push(id.clone());
                             monitors.insert(
-                                id.to_string(),
+                                id.clone(),
                                 MonitorSettings::new(
-                                    MonitorId::new(id),
+                                    MonitorId(id.clone()),
                                     DisplayMode::new(
                                         Resolution::new(1920, 1080),
                                         RefreshRate::from_hz(60),
@@ -1742,7 +1770,7 @@ impl DisplaySettings {
                                 ),
                             );
                         }
-                        let m = monitors.get_mut(id).expect("just inserted");
+                        let m = monitors.get_mut(&id).expect("just inserted");
                         match field {
                             "enabled" => {
                                 m.enabled = parse_bool(value)
@@ -1756,30 +1784,32 @@ impl DisplaySettings {
                                 m.mode.resolution = Resolution::parse(value)
                                     .ok_or_else(|| err(line, "expected WxH resolution"))?
                             }
+                            // RefreshRate::is_valid range.
                             "refresh_millihz" => {
                                 m.mode.refresh.millihz =
-                                    parse_num(value)?.clamp(0, i64::from(u32::MAX)) as u32
+                                    parse_range(value, 10_000, 1_000_000)? as u32
                             }
                             "scale_percent" => {
-                                m.scale.percent =
-                                    parse_num(value)?.clamp(0, i64::from(u16::MAX)) as u16
+                                m.scale.percent = parse_range(
+                                    value,
+                                    i64::from(Scale::MIN_PERCENT),
+                                    i64::from(Scale::MAX_PERCENT),
+                                )? as u16
                             }
                             "orientation" => {
                                 m.orientation = Orientation::from_name(value)
                                     .ok_or_else(|| err(line, "unknown orientation"))?
                             }
+                            // validate()'s position bound; the old
+                            // i64->i32 cast wrapped 4294967297 to 1.
                             "position_x" => {
-                                m.position_x = parse_num(value)?
-                                    .clamp(i64::from(i32::MIN), i64::from(i32::MAX))
-                                    as i32
+                                m.position_x = parse_range(value, -100_000, 100_000)? as i32
                             }
                             "position_y" => {
-                                m.position_y = parse_num(value)?
-                                    .clamp(i64::from(i32::MIN), i64::from(i32::MAX))
-                                    as i32
+                                m.position_y = parse_range(value, -100_000, 100_000)? as i32
                             }
                             "brightness_percent" => {
-                                m.brightness_pct = Some(parse_num(value)?.clamp(0, 255) as u8)
+                                m.brightness_pct = Some(parse_range(value, 0, 100)? as u8)
                             }
                             "color_space" => {
                                 m.color.space = ColorSpace::from_name(value)
@@ -1793,16 +1823,17 @@ impl DisplaySettings {
                             }
                             "color_temperature_k" => {
                                 m.color.temperature_k =
-                                    Some(parse_num(value)?.clamp(0, i64::from(u16::MAX)) as u16)
+                                    Some(parse_range(value, 1000, 12000)? as u16)
                             }
                             "gamma" => {
-                                // "NaN"/"inf" parse as f32; they
-                                // are not gamma values.
                                 let gamma = value
                                     .parse::<f32>()
-                                    .ok()
-                                    .filter(|g| g.is_finite())
-                                    .ok_or_else(|| err(line, "expected gamma number"))?;
+                                    .map_err(|_| err(line, "expected gamma number"))?;
+                                // validate()'s range; also refuses
+                                // NaN/inf, which f32 parsing accepts.
+                                if !gamma.is_finite() || !(0.5..=3.0).contains(&gamma) {
+                                    return Err(err(line, "gamma out of range"));
+                                }
                                 m.color.gamma = Some(gamma)
                             }
                             "hdr_mode" => {
@@ -1814,11 +1845,13 @@ impl DisplaySettings {
                                     .ok_or_else(|| err(line, "expected true/false"))?
                             }
                             "hdr_peak_nits" => {
-                                m.hdr.peak_nits =
-                                    parse_num(value)?.clamp(0, i64::from(u32::MAX)) as u32
+                                m.hdr.peak_nits = parse_range(value, 100, 10_000)? as u32
                             }
+                            // Documented 0-100 (validate() does not
+                            // check this field; parse still refuses
+                            // laundering it into range).
                             "hdr_sdr_brightness_percent" => {
-                                m.hdr.sdr_brightness_pct = parse_num(value)?.clamp(0, 255) as u8
+                                m.hdr.sdr_brightness_pct = parse_range(value, 0, 100)? as u8
                             }
                             "vrr" => {
                                 m.advanced.variable_refresh = VrrMode::from_name(value)
@@ -1833,14 +1866,18 @@ impl DisplaySettings {
                                     .ok_or_else(|| err(line, "expected true/false"))?
                             }
                             "color_depth_bits" => {
-                                m.advanced.color_depth_bits = parse_num(value)?.clamp(0, 255) as u8
+                                let bits = parse_range(value, 6, 12)?;
+                                if !matches!(bits, 6 | 8 | 10 | 12) {
+                                    return Err(err(line, "color depth out of range"));
+                                }
+                                m.advanced.color_depth_bits = bits as u8
                             }
                             "rgb_range" => {
                                 m.advanced.rgb_range = RgbRange::from_name(value)
                                     .ok_or_else(|| err(line, "unknown RGB range"))?
                             }
                             "overscan_percent" => {
-                                m.advanced.overscan_pct = parse_num(value)?.clamp(0, 255) as u8
+                                m.advanced.overscan_pct = parse_range(value, 0, 25)? as u8
                             }
                             "prevent_sleep" => {
                                 m.advanced.prevent_sleep = parse_bool(value)
@@ -4327,26 +4364,21 @@ mod exec_tests {
 
     #[test]
     fn hostile_display_config_is_bounded() {
-        // Duplicate keys: first wins.
-        let parsed = DisplaySettings::from_config_str(
+        // Duplicate keys: refused outright (proof27 stricter
+        // semantics supersede first-wins on merge).
+        assert!(DisplaySettings::from_config_str(
             "monitor.DP-1.scale_percent=125\nmonitor.DP-1.scale_percent=300\n",
         )
-        .unwrap();
-        assert_eq!(parsed.monitors[0].scale.percent, 125);
+        .is_err());
         // BOM tolerated.
         let parsed = DisplaySettings::from_config_str("\u{feff}arrangement=mirror\n").unwrap();
         assert_eq!(parsed.arrangement, ArrangementMode::Mirror);
-        // Huge positions clamp to i32 range (no wrap), then
-        // validation refuses them by name.
-        let parsed = DisplaySettings::from_config_str(
+        // Huge positions are refused at parse (proof27 range
+        // check supersedes clamp-then-validate on merge).
+        assert!(DisplaySettings::from_config_str(
             "monitor.DP-1.primary=true\nmonitor.DP-1.position_x=99999999999\n",
         )
-        .unwrap();
-        assert_eq!(parsed.monitors[0].position_x, i32::MAX);
-        assert!(matches!(
-            parsed.validate(&[]),
-            Err(DisplayError::InvalidPosition(..))
-        ));
+        .is_err());
         // Non-canonical monitor id (would sanitise-collide).
         assert!(DisplaySettings::from_config_str("monitor.HDMI A 1.enabled=true\n").is_err());
         assert!(DisplaySettings::from_config_str("monitor..enabled=true\n").is_err());
@@ -4357,11 +4389,9 @@ mod exec_tests {
             flood.push_str(&format!("monitor.DP-{i}.enabled=true\n"));
         }
         assert!(DisplaySettings::from_config_str(&flood).is_err());
-        // Hostile scale in file: geometry stays sane pre-validate.
-        let parsed = DisplaySettings::from_config_str("monitor.DP-1.scale_percent=0\n").unwrap();
-        let (w, h) = parsed.monitors[0].logical_size();
-        assert!(w <= 7680 && h <= 4320, "{w}x{h}");
-        assert!(parsed.validate(&[]).is_err());
+        // Hostile scale in file: refused at parse (proof27
+        // range check; Scale::MIN_PERCENT is 50).
+        assert!(DisplaySettings::from_config_str("monitor.DP-1.scale_percent=0\n").is_err());
     }
 }
 
@@ -4511,5 +4541,52 @@ mod proof26_tests {
         settings.monitors[1].position_y = i32::MAX;
         assert!(settings.validate(&infos).is_err());
         assert!(settings.desktop_bounds().is_some());
+    }
+}
+
+#[cfg(test)]
+mod proof27_tests {
+    use super::*;
+
+    #[test]
+    fn proof27_config_duplicate_keys_refused_not_last_wins() {
+        // A duplicated lock_on_sleep must not flip the first
+        // value silently; same for per-monitor fields.
+        let dup = DisplaySettings::from_config_str(
+            "lock_on_sleep=true\nlock_on_sleep=false\nmonitor.eDP-1.primary=true\n",
+        );
+        assert!(dup.is_err(), "duplicate lock_on_sleep accepted: {dup:?}");
+        let dup_monitor = DisplaySettings::from_config_str(
+            "monitor.eDP-1.primary=true\nmonitor.eDP-1.primary=false\n",
+        );
+        assert!(
+            dup_monitor.is_err(),
+            "duplicate monitor field accepted: {dup_monitor:?}"
+        );
+    }
+
+    #[test]
+    fn proof27_config_out_of_range_numbers_refused_not_laundered() {
+        // i64 -> i32 wrap: 4294967297 used to become position 1.
+        for text in [
+            "monitor.eDP-1.primary=true\nmonitor.eDP-1.position_x=4294967297\n",
+            "monitor.eDP-1.primary=true\nmonitor.eDP-1.position_y=-4294967297\n",
+            // Negative / absurd sleep timeouts clamped to a
+            // plausible value instead of refusing.
+            "sleep_after_minutes=-5\nmonitor.eDP-1.primary=true\n",
+            "sleep_after_minutes=99999\nmonitor.eDP-1.primary=true\n",
+            // Non-finite / out-of-range gamma accepted.
+            "monitor.eDP-1.primary=true\nmonitor.eDP-1.gamma=NaN\n",
+            "monitor.eDP-1.primary=true\nmonitor.eDP-1.gamma=inf\n",
+            "monitor.eDP-1.primary=true\nmonitor.eDP-1.gamma=99\n",
+            // Brightness past 100 clamped to 255/100-ish.
+            "monitor.eDP-1.primary=true\nmonitor.eDP-1.brightness_percent=999\n",
+            "monitor.eDP-1.primary=true\nmonitor.eDP-1.brightness_percent=-1\n",
+            // Night-light minute past a day clamped to 1439.
+            "night_light.schedule=custom\nnight_light.start_minute=9999\nmonitor.eDP-1.primary=true\n",
+        ] {
+            let parsed = DisplaySettings::from_config_str(text);
+            assert!(parsed.is_err(), "laundered config accepted: {text:?} -> {parsed:?}");
+        }
     }
 }
