@@ -1479,6 +1479,34 @@ mod tests {
     }
 
     #[test]
+    fn seeded_mac_plist_string_tag_spelling_variants_are_entries() {
+        // XML allows attributes and whitespace in a start tag
+        // (`<string xml:space="preserve">`, `<string >`), whitespace
+        // before an end tag's `>` (`</string >`), and a self-closing
+        // empty element (`<string/>`). Matching only the exact
+        // `<string>`/`</string>` spellings drops those entries
+        // silently, and an unrecognized `</string >` close is worse:
+        // the content scan runs past it and merges the following
+        // entry into one bogus path. A `>` inside a quoted attribute
+        // value is data, not the tag end, and `<stringx>` is a
+        // different element, not an entry.
+        let text = "<plist version=\"1.0\"><array>\n\
+                    <string xml:space=\"preserve\">/attr.txt</string >\n\
+                    <string >/spaced.txt</string>\n\
+                    <string data=\"a>b\">/quoted-gt.txt</string>\n\
+                    <string/>\n\
+                    <stringx>/not-an-entry.txt</stringx>\n\
+                    <string>/after.txt</string>\n\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["/attr.txt", "/spaced.txt", "/quoted-gt.txt", "/after.txt"])
+        );
+        assert_eq!(parsed.skipped, 1); // the empty <string/>
+    }
+
+    #[test]
     fn caps_and_dedupe() {
         let mut text = String::from("copy\n");
         for i in 0..(MAX_CLIPBOARD_PATHS + 5) {
