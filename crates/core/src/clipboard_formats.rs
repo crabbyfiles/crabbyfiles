@@ -1288,6 +1288,26 @@ mod tests {
     }
 
     #[test]
+    fn seeded_mac_plist_nested_containers_are_not_paths() {
+        // NSFilenamesPboardType is a plist array *of strings*: a
+        // nested <array>/<dict> inside the top array is not a
+        // filename entry, and its <string> children are not
+        // entries either. Harvesting them pastes files the sender
+        // never listed; stopping at the nested `</array>` also
+        // drops every real entry after it. Markup that is not an
+        // element at all (an XML comment) is likewise not an entry.
+        let text = "<plist version=\"1.0\"><array>\n\
+                    <string>/before.txt</string>\n\
+                    <array><string>/nested-array.txt</string></array>\n\
+                    <dict><key>note</key><string>/nested-dict.txt</string></dict>\n\
+                    <!-- <string>/comment.txt</string> -->\n\
+                    <string>/after.txt</string>\n\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(parsed.paths, paths(&["/before.txt", "/after.txt"]));
+    }
+
+    #[test]
     fn caps_and_dedupe() {
         let mut text = String::from("copy\n");
         for i in 0..(MAX_CLIPBOARD_PATHS + 5) {
