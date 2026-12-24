@@ -5061,3 +5061,40 @@ mod proof12_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_disabled_focus_profile_never_activates() {
+        const NOW: i64 = 1_700_000_000;
+        let mut s = NotificationsSettings::default();
+        let mut work = FocusProfile::new("work", "Work", FocusKind::Work);
+        work.enabled = false;
+        s.focus.profiles.push(work);
+        s.focus.manual_dnd_until_unix = Some(NOW + 600);
+        s.focus.manual_profile_id = Some("work".into());
+        let at = |s: &NotificationsSettings| {
+            s.active_focus(NOW, Weekday::Wednesday, TimeOfDay::new(10, 0).unwrap())
+                .map(|f| f.profile.id)
+        };
+        assert_ne!(
+            at(&s).as_deref(),
+            Some("work"),
+            "disabled profile activated via manual DND"
+        );
+        s.focus.manual_dnd_until_unix = None;
+        s.focus.manual_profile_id = None;
+        s.focus.active_session = Some(FocusSession {
+            profile_id: "work".into(),
+            started_unix: NOW - 60,
+            ends_unix: Some(NOW + 3600),
+        });
+        assert_ne!(
+            at(&s).as_deref(),
+            Some("work"),
+            "disabled profile activated via session"
+        );
+    }
+}

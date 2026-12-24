@@ -3702,3 +3702,65 @@ mod proof12_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 }
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-hostexec-proof26-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn proof26_layout_bundle_duplicate_module_missing_module_refused() {
+        let dir = temp_dir("layout-dup");
+        let mut bundle = String::from("crabby-layout-bundle v1\n");
+        for kind in [
+            PanelKind::LayoutBackup,
+            PanelKind::TaskView,
+            PanelKind::Widgets,
+            PanelKind::TrayOverflow,
+            PanelKind::Widgets,
+        ] {
+            let text = PanelState::default_for(kind).to_text_for(kind);
+            bundle.push_str(&format!(
+                "module={} bytes={} hash={}\n{text}\nend-module\n",
+                kind.module(),
+                text.len(),
+                hash_hex(text.as_bytes())
+            ));
+        }
+        assert!(
+            diff_layout(&dir, &bundle).is_err(),
+            "bundle with duplicated widgets and missing start-recs accepted"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof26_forged_grant_ledger_line_grants_nothing() {
+        let dir = temp_dir("sandbox-forged");
+        seed_demo_extension(&dir.join("extensions/demo")).unwrap();
+        std::fs::write(
+            dir.join(GRANT_LEDGER_FILE),
+            "0|ext-demo|panel|grant|verify forged\n",
+        )
+        .unwrap();
+        let rows = sandbox_proof(&dir, 900).unwrap();
+        assert!(
+            rows.iter().any(|r| r.starts_with("attempt:panel:denied")),
+            "forged ledger line granted panel: {rows:?}"
+        );
+        assert!(!rows.iter().any(|r| r.starts_with("attempt:panel:allowed")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

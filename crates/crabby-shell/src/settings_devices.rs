@@ -4114,3 +4114,26 @@ mod proof13_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_duplicate_keys_first_wins_and_checked_refuses() {
+        let text = "devices.bluetooth_discoverable=false\n\
+                    devices.bluetooth_discoverable=true\n";
+        assert!(
+            DevicesConfig::parse_checked(text).is_err(),
+            "strict parse accepted a duplicated security toggle"
+        );
+        assert!(
+            !DevicesConfig::parse(text).bluetooth_discoverable,
+            "appended duplicate flipped discoverable on"
+        );
+        // The bare spelling is the same key, not a second chance.
+        let aliased = "devices.camera_privacy_indicator=true\n\
+                       camera_privacy_indicator=false\n";
+        assert!(DevicesConfig::parse(aliased).camera_privacy_indicator);
+    }
+}

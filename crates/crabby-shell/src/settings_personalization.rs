@@ -6969,3 +6969,32 @@ mod proof13_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_folder_validation_keeps_prior_errors_and_rejects_empty() {
+        let mut errors = vec![ValidationError {
+            field: "wallpaper",
+            code: "bad_extension",
+            message: "earlier field".into(),
+        }];
+        validate_folder_path(&mut errors, "slideshow_folder", "~/Pictures/Wallpapers");
+        assert_eq!(
+            errors.len(),
+            1,
+            "folder validation erased a pre-existing bad_extension error"
+        );
+        assert_eq!(errors[0].field, "wallpaper");
+        for empty in ["", "~", "   "] {
+            let mut errors = Vec::new();
+            validate_folder_path(&mut errors, "slideshow_folder", empty);
+            assert!(
+                !errors.is_empty(),
+                "empty folder {empty:?} validated as a slideshow source"
+            );
+        }
+    }
+}

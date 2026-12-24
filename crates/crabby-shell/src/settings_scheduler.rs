@@ -1525,3 +1525,37 @@ mod proof23_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_argv_trailing_space_roundtrips_identically() {
+        let mut s = Scheduler {
+            tasks: Vec::new(),
+            enabled: true,
+        };
+        s.add(Task {
+            id: "backup".into(),
+            name: "Backup ".into(),
+            program: "crabby-backup".into(),
+            args: vec!["foo ".into(), " ".into(), "a b".into()],
+            trigger: Trigger::AtLogon,
+            enabled: true,
+            missed: MissedPolicy::Skip,
+            last_run: None,
+            last_result: None,
+        })
+        .unwrap();
+        let parsed = Scheduler::from_text(&s.to_text());
+        assert_eq!(parsed.dropped, 0, "round-trip counted drops");
+        assert_eq!(parsed.scheduler.tasks.len(), 1);
+        assert_eq!(
+            parsed.scheduler.tasks[0].args,
+            vec!["foo ".to_string(), " ".to_string(), "a b".to_string()],
+            "argv silently mutated by export/reload"
+        );
+        assert_eq!(parsed.scheduler.tasks[0].name, "Backup ");
+    }
+}

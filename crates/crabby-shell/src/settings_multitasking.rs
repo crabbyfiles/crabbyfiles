@@ -4309,3 +4309,35 @@ mod proof13_tests {
         assert!(rects.iter().all(|r| r.w >= 0 && r.h >= 0));
     }
 }
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_duplicate_per_action_never_upgrades_deny() {
+        let s = MultitaskingSettings::parse(
+            "agent.enabled=true\nagent.per_action=launch-app:deny,launch-app:allow\n",
+        );
+        assert_eq!(
+            s.agent.permission_for(AgentAction::LaunchApp),
+            Permission::Deny,
+            "sanitized() upgraded a duplicated Deny to Allow"
+        );
+        assert_eq!(
+            s.agent.decide(AgentAction::LaunchApp, AgentScope::OwnWindows),
+            Decision::Deny
+        );
+        // Forged in-memory twins resolve most-restrictive too.
+        let mut agent = AgentSettings::default();
+        agent.enabled = true;
+        agent.per_action = vec![
+            (AgentAction::LaunchApp, Permission::Allow),
+            (AgentAction::LaunchApp, Permission::Deny),
+        ];
+        assert_eq!(
+            agent.permission_for(AgentAction::LaunchApp),
+            Permission::Deny
+        );
+    }
+}

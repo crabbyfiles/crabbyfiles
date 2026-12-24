@@ -2895,3 +2895,30 @@ mod proof15_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_forged_user_state_cannot_inject_view_line() {
+        let mut st = UserState::default();
+        st.favourites.insert("sound\nview=large-icons".into());
+        st.recent.push_back("sound\nview=large-icons".into());
+        st.launch_counts
+            .insert("sound\nview=large-icons".into(), 3);
+        st.launch_counts.insert("sound".into(), u32::MAX);
+        let reloaded = UserState::deserialize(&st.serialize());
+        assert_eq!(
+            reloaded.view,
+            ViewMode::Category,
+            "forged favourite id injected a view= line on serialize"
+        );
+        assert!(reloaded.favourites.is_empty());
+        assert!(reloaded.recent.is_empty());
+        // A forged maxed count must not panic the next launch.
+        let mut st2 = reloaded;
+        assert!(st2.record_launch("sound").is_ok());
+        assert_eq!(st2.launch_counts["sound"], u32::MAX);
+    }
+}

@@ -3520,3 +3520,24 @@ mod proof15_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_ask_each_time_caps_agent_web_search_at_ask() {
+        let mut s = SearchSettings::default();
+        s.agent.enabled = true;
+        s.web.enabled = true;
+        s.web.share_query = QuerySharing::AskEachTime;
+        s.agent
+            .set_permission(AgentAction::WebSearch, Permission::Allow);
+        assert_eq!(
+            s.decide_agent_action(AgentAction::WebSearch, None)
+                .decision,
+            Decision::Ask,
+            "AskEachTime query sharing returned agent Allow with no consent"
+        );
+    }
+}

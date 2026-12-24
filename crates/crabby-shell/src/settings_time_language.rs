@@ -4892,3 +4892,42 @@ mod proof13_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_agent_cannot_silently_disable_offline_only_dictation() {
+        let mut s = TimeLanguageSettings::default();
+        assert!(s.speech.offline_only);
+        let mut audit = AuditLog::new();
+        let out = apply(
+            &mut s,
+            "speech.offline_only",
+            Action::Toggle,
+            Actor::Agent,
+            false,
+            1000,
+            &mut audit,
+        );
+        assert_eq!(
+            out.decision,
+            Decision::NeedsConfirmation,
+            "agent turned off offline-only dictation as low risk"
+        );
+        assert!(s.speech.offline_only, "offline_only flipped without confirmation");
+        // With confirmation the same toggle is allowed (not bricked).
+        let out = apply(
+            &mut s,
+            "speech.offline_only",
+            Action::Toggle,
+            Actor::Agent,
+            true,
+            1001,
+            &mut audit,
+        );
+        assert_eq!(out.decision, Decision::Allowed);
+        assert!(!s.speech.offline_only);
+    }
+}

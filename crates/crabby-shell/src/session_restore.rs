@@ -1813,3 +1813,19 @@ mod proof23_tests {
         assert_eq!(plan.total_stagger_ms(), u32::MAX);
     }
 }
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_depends_on_comma_roundtrips_identically() {
+        let mut w = SavedWindow::new("editor", 0, RelativeGeo::new(100, 100, 600, 700));
+        w.depends_on = vec!["a,b".into(), "vpn".into()];
+        let mut s = SavedSession::new(1000, true);
+        s.windows = vec![w];
+        let reloaded = SavedSession::from_text(&s.to_text())
+            .expect("own export must reload");
+        assert_eq!(reloaded, s, "comma in a depends-on id changed identity");
+    }
+}

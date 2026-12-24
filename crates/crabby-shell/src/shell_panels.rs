@@ -9619,3 +9619,22 @@ mod proof4_tests {
         assert!(!out.is_applied(), "{}", out.message);
     }
 }
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_clipboard_sensitive_flag_cannot_lie() {
+        let text = "panel=clipboard\n\
+                    entry=c1:text:24:false:false:0:password%3A hunter2\n";
+        assert!(
+            PanelState::parse_checked(PanelKind::Clipboard, text).is_err(),
+            "sensitive preview persisted by claiming sensitive=false"
+        );
+        // The honestly masked form still loads.
+        let masked = "panel=clipboard\n\
+                      entry=c1:text:24:false:true:0:<masked>\n";
+        assert!(PanelState::parse_checked(PanelKind::Clipboard, masked).is_ok());
+    }
+}

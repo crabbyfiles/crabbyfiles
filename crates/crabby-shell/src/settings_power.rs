@@ -6034,3 +6034,35 @@ mod proof11_tests {
         assert_eq!(b.charge_start_threshold_pct, None);
     }
 }
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, MockRunner};
+
+    #[test]
+    fn proof26_forged_session_plan_cannot_skip_typed_phrase() {
+        let mut plan = plan_session_action(SessionAction::Shutdown, 0, false, vec![], false);
+        plan.confirmation = ConfirmationRequirement::None;
+        assert!(
+            confirm_session_action(plan.clone(), None, false, None).is_err(),
+            "tampered confirmation field skipped the typed SHUTDOWN phrase"
+        );
+        // A directly forged ConfirmedPlan with the tampered field
+        // must not execute either.
+        let forged = ConfirmedPlan {
+            plan,
+            confirmed_at_unix: None,
+        };
+        let runner = MockRunner::new().on(&["systemctl", "poweroff"], CommandOutput::ok(""));
+        let out = forged.execute_with(&runner);
+        assert_eq!(out.status, ExecStatus::Refused);
+        assert!(runner.calls().is_empty());
+        // Commands that do not match the named action refuse too:
+        // a Lock plan carrying poweroff argv is incoherent.
+        let mut lock = plan_session_action(SessionAction::Lock, 0, false, vec![], false);
+        lock.commands =
+            plan_session_action(SessionAction::Shutdown, 0, false, vec![], false).commands;
+        assert!(confirm_session_action(lock, None, true, None).is_err());
+    }
+}

@@ -1565,3 +1565,33 @@ mod proof5_tests {
         assert_eq!(p.duplicates_removed, 0);
     }
 }
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_label_cap_and_combining_mark_query() {
+        assert_eq!(sanitize_label("a b", 2).as_deref(), Some("a"));
+        assert_eq!(sanitize_label("a", 0), None);
+        assert_eq!(sanitize_label("ab cd", 3).as_deref(), Some("ab"));
+        // A query that folds to empty must not prefix-match all.
+        let cands = [
+            Candidate::new(Source::Apps, "files", "Files"),
+            Candidate::new(Source::Files, "notes", "Notes"),
+        ];
+        let p = plan_federation(
+            "\u{301}",
+            &cands,
+            &PrivacyPolicy::default(),
+            Caps::default(),
+            0,
+        );
+        assert!(
+            p.flat.iter().all(|r| r.tier != Tier::Prefix),
+            "combining-mark-only query prefix-matched candidates: {:?}",
+            p.flat.iter().map(|r| &r.id).collect::<Vec<_>>()
+        );
+        assert!(p.flat.is_empty(), "fold-empty query is browse, not a match");
+    }
+}

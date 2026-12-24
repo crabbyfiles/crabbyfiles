@@ -2903,3 +2903,27 @@ mod proof23_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_email_delimiter_injection_refused() {
+        for bad in ["a;b@example.com", "a|b@example.com", "a=b@example.com"] {
+            assert!(
+                EmailAccount::new("Work", bad, EmailProvider::Gmail).is_err(),
+                "delimiter-bearing address {bad} accepted; export/reload destroys it"
+            );
+            assert!(validate_email_address(bad).is_err());
+        }
+        let mut s = AccountsSettings::default();
+        s.add_email_account(
+            EmailAccount::new("Work", "a@example.com", EmailProvider::Gmail).unwrap(),
+        )
+        .unwrap();
+        let reloaded = AccountsSettings::parse(&s.to_text());
+        assert_eq!(reloaded.email_accounts.len(), 1);
+        assert_eq!(reloaded.email_accounts[0].address, "a@example.com");
+    }
+}

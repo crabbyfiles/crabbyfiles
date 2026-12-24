@@ -4168,3 +4168,22 @@ mod proof6_tests {
             .is_ok());
     }
 }
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_approval_cannot_be_decided_before_requested() {
+        let text = "crabby-approvals\t1\n\
+                    pending\tr1\tagent\tfiles.delete\tDelete\tcritical\t10000\t13600\n";
+        let mut inbox = ApprovalInbox::deserialize(text);
+        assert_eq!(inbox.pending_count(), 1);
+        assert!(
+            inbox.decide("r1", true, 1000).is_err(),
+            "approval decided 9000s before it was requested"
+        );
+        assert_eq!(inbox.pending_count(), 1, "request must stay pending");
+        assert!(inbox.audit().is_empty(), "no audit entry for a refused decide");
+    }
+}

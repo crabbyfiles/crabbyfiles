@@ -3810,3 +3810,43 @@ mod proof11_tests {
         assert!(modes[0].preferred);
     }
 }
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    fn infos() -> Vec<MonitorInfo> {
+        ["eDP-1", "HDMI-A-1"]
+            .iter()
+            .map(|id| MonitorInfo {
+                id: MonitorId::new(id),
+                connector: ConnectorKind::from_connector_name(id),
+                connected: true,
+                display_name: None,
+                manufacturer: None,
+                modes: vec![DisplayMode::new(
+                    Resolution::new(1920, 1080),
+                    RefreshRate::from_hz(60),
+                )],
+                diagonal_inches: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn proof26_forged_monitor_position_refused_not_overflowing() {
+        let infos = infos();
+        let mut settings = DisplaySettings::from_detected(&infos);
+        settings.monitors[1].position_x = i32::MAX;
+        assert!(
+            settings.validate(&infos).is_err(),
+            "validate accepted/panicked on an i32::MAX monitor position"
+        );
+        // Geometry helpers must not overflow on forged state either.
+        assert!(settings.desktop_bounds().is_some());
+        settings.monitors[1].position_x = i32::MIN;
+        settings.monitors[1].position_y = i32::MAX;
+        assert!(settings.validate(&infos).is_err());
+        assert!(settings.desktop_bounds().is_some());
+    }
+}

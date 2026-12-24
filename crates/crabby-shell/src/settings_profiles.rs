@@ -1170,3 +1170,22 @@ mod proof21_tests {
         assert!(store.is_empty());
     }
 }
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_deserialize_padded_duplicate_key_cannot_flip_value() {
+        let text = "profile\tWork\t1\n\
+                    value\tpersonalization.theme\tdark\n\
+                    value\t personalization.theme\tlight\n";
+        let store = ProfileStore::deserialize(text);
+        let work = store.get("Work").expect("profile stored");
+        assert_eq!(
+            work.values.get("personalization.theme").map(String::as_str),
+            Some("dark"),
+            "padded duplicate key beat the canonical first value"
+        );
+    }
+}

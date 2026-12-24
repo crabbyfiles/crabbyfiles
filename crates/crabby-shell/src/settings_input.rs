@@ -2742,3 +2742,38 @@ mod proof13_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_unknown_target_app_bypasses_no_list() {
+        let mut a = AgentSettings {
+            enabled: true,
+            typing: Permission::Allow,
+            ..Default::default()
+        };
+        a.allowed_apps = vec!["crabbyfiles".into()];
+        assert_eq!(
+            a.authorize(&AgentRequest::new(AgentAction::TypeText))
+                .decision,
+            Permission::Deny,
+            "unknown app allowed despite a non-empty allowlist"
+        );
+        a.allowed_apps.clear();
+        a.blocked_apps = vec!["bank".into()];
+        assert_eq!(
+            a.authorize(&AgentRequest::new(AgentAction::TypeText))
+                .decision,
+            Permission::Deny,
+            "unknown app allowed despite a non-empty blocklist"
+        );
+        // A named, allowed app still works.
+        a.blocked_apps.clear();
+        a.allowed_apps = vec!["crabbyfiles".into()];
+        let mut req = AgentRequest::new(AgentAction::TypeText);
+        req.app = Some("crabbyfiles".into());
+        assert_eq!(a.authorize(&req).decision, Permission::Allow);
+    }
+}

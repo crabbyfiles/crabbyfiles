@@ -3372,3 +3372,41 @@ mod proof13_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_audit_off_never_allows_agent_actions() {
+        let mut policy = AgentPolicy::default();
+        policy.enabled = true;
+        policy.audit.enabled = false;
+        policy
+            .rules
+            .insert(AgentAction::UninstallApp, AgentRule::Allow);
+        assert_eq!(
+            policy.decide(AgentAction::UninstallApp, true),
+            AgentDecision::Denied,
+            "destructive action allowed with audit off"
+        );
+        assert_eq!(
+            policy.decide(AgentAction::ReadInventory, false),
+            AgentDecision::Denied,
+            "agent enabled with audit off must fail closed entirely"
+        );
+        let mut log = AuditLog::default();
+        assert_eq!(
+            authorize_and_audit(
+                &policy,
+                &mut log,
+                "agent",
+                AgentAction::UninstallApp,
+                "app",
+                true,
+                1000
+            ),
+            AgentDecision::Denied
+        );
+    }
+}

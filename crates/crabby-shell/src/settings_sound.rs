@@ -7252,3 +7252,27 @@ mod proof11_tests {
         assert_eq!(info.server_name, None);
     }
 }
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_duplicate_mic_grants_never_flip_deny_to_allow() {
+        let aliased = "micapp.01.app_id=org.example.chat\n\
+                       micapp.01.allowed=false\n\
+                       micapp.1.allowed=true\n";
+        assert!(
+            SoundSettings::from_config_text(aliased).is_err(),
+            "leading-zero index alias overwrote the mic deny"
+        );
+        let dup_app = "micapp.0.app_id=org.example.chat\n\
+                       micapp.0.allowed=false\n\
+                       micapp.1.app_id=org.example.chat\n\
+                       micapp.1.allowed=true\n";
+        assert!(
+            SoundSettings::from_config_text(dup_app).is_err(),
+            "duplicate mic app across indices flipped deny to allow"
+        );
+    }
+}

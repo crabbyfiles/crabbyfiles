@@ -2613,3 +2613,33 @@ mod proof23_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_inline_table_in_array_is_validated() {
+        let current = Config::new();
+        assert!(
+            import_preview(
+                &current,
+                "ext.example.items = [{ y = \"a\\u202E b\" }]\n"
+            )
+            .is_err(),
+            "bidi string inside an inline table in an array imported clean"
+        );
+        assert!(
+            import_preview(&current, "ext.example.items = [{ y = nan }]\n").is_err(),
+            "non-finite float inside an inline table in an array imported clean"
+        );
+        let long = format!(
+            "ext.example.items = [{{ y = \"{}\" }}]\n",
+            "y".repeat(MAX_VALUE_CHARS + 1)
+        );
+        assert!(
+            import_preview(&current, &long).is_err(),
+            "overlong string inside an inline table in an array imported clean"
+        );
+    }
+}
