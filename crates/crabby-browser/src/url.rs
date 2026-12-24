@@ -349,7 +349,10 @@ pub(crate) fn parse_aton_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
                 (part, 10)
             };
         if digits.is_empty() {
-            return None;
+            // WHATWG IPv4 number parser: a bare `0x` is 0
+            // (urlpattern's parse_ipv4 does the same), so
+            // `0x` is 0.0.0.0 and `127.0x` is 127.0.0.0.
+            return if radix == 16 { Some(0) } else { None };
         }
         u32::from_str_radix(digits, radix).ok()
     };
@@ -409,6 +412,24 @@ fn host_is_valid(host: &str) -> bool {
     }
     if host.parse::<std::net::Ipv4Addr>().is_ok() {
         return true;
+    }
+    // WHATWG ends-in-a-number: a last label that is a
+    // number (all decimal digits, or a `0x` hex form --
+    // a bare `0x` is the number 0) makes the whole host
+    // an IPv4 candidate, so `example.123` and
+    // `example.0x7f` fail instead of storing as domains
+    // with a numeric TLD (urlpattern already refuses
+    // them). Hosts reaching here are decoded, lowercased
+    // and root-dot-trimmed, and real IPv4/atons forms
+    // were canonicalized to dotted decimal above.
+    let last = host.rsplit('.').next().unwrap_or(host);
+    let ends_in_number = (!last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()))
+        || last
+            .strip_prefix("0x")
+            .or_else(|| last.strip_prefix("0X"))
+            .is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    if ends_in_number && parse_aton_ipv4(host).is_none() {
+        return false;
     }
     // Numeric-only hosts must be a real IPv4/atons form, never a
     // partial like 999.1.1.1 that some resolvers reinterpret.
@@ -2301,6 +2322,58 @@ mod tests {
                 ),
                 "{typed}"
             );
+        }
+    }
+
+    #[test]
+    fn host_ending_in_number_must_be_ipv4() {
+        // WHATWG ends-in-a-number: a host whose last label
+        // is a number (decimal, or a 0x hex form) is parsed
+        // as IPv4 or the URL fails -- it is never a domain
+        // with a numeric TLD. urlpattern's canonicalize_host
+        // already refuses these; parse_absolute must not
+        // mint an origin a WHATWG consumer rejects (or a
+        // resolver reinterprets as an address).
+        for bad in [
+            "https://example.123/a",
+            "https://example.123./a",
+            "https://example.1.2/a",
+            "https://example.0x7f/a",
+            "https://example.0X7F/a",
+            "https://example.0x/a",
+            "https://example.08/a",
+            "http://foo.999/",
+            "file://example.123/share",
+            // Percent/ideographic spellings decode first,
+            // so they cannot smuggle a numeric TLD past.
+            "https://example%2e123/a",
+            "https://example\u{3002}123/a",
+        ] {
+            assert!(parse_absolute(bad).is_none(), "{bad}");
+        }
+        assert!(matches!(
+            parse_address("https://example.123/a", SearchEngine::DuckDuckGo),
+            Address::Invalid { .. }
+        ));
+        // Empty hex digits are the IPv4 number 0 (WHATWG
+        // IPv4 number parser; urlpattern's parse_ipv4 does
+        // the same), so these canonicalize, not refuse.
+        assert_eq!(parse_absolute("http://0x/").unwrap().host, "0.0.0.0");
+        assert!(parse_absolute("http://0x/").unwrap().is_local());
+        assert_eq!(parse_absolute("http://127.0x/").unwrap().host, "127.0.0.0");
+        // Positive controls: a numeric label that is not
+        // last, or a last label that is not a number, is
+        // still an ordinary domain; real IPv4/atons forms
+        // still canonicalize.
+        for (raw, host) in [
+            ("https://123.example.com/a", "123.example.com"),
+            ("https://example.1a/a", "example.1a"),
+            ("https://example.0x1g/a", "example.0x1g"),
+            ("http://127.1/a", "127.0.0.1"),
+            ("http://0x7f000001/a", "127.0.0.1"),
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, host, "{raw}");
         }
     }
 }
