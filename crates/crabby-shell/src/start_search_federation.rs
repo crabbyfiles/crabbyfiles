@@ -127,6 +127,9 @@ fn is_stripped(c: char) -> bool {
 /// all whitespace runs to one space, cap length. Returns
 /// `None` when nothing printable remains.
 pub fn sanitize_label(raw: &str, max_chars: usize) -> Option<String> {
+    if max_chars == 0 {
+        return None;
+    }
     let mut out = String::new();
     let mut out_chars = 0usize;
     let mut pending_space = false;
@@ -138,6 +141,13 @@ pub fn sanitize_label(raw: &str, max_chars: usize) -> Option<String> {
         if is_stripped(c) {
             continue;
         }
+        // The cap is hard (proof26): a pending space plus this
+        // char must both fit, or the label ends before them —
+        // never one or two chars over max_chars.
+        let need = if pending_space { 2 } else { 1 };
+        if out_chars + need > max_chars {
+            break;
+        }
         if pending_space {
             out.push(' ');
             out_chars += 1;
@@ -145,9 +155,6 @@ pub fn sanitize_label(raw: &str, max_chars: usize) -> Option<String> {
         }
         out.push(c);
         out_chars += 1;
-        if out_chars >= max_chars {
-            break;
-        }
     }
     (!out.is_empty()).then_some(out)
 }
@@ -603,9 +610,17 @@ pub fn plan_federation(
 ) -> FederationPlan {
     let query = sanitize_query(raw_query);
     let caps = caps.clamped();
-    let browse = query.tokens.is_empty();
-    let query_fold = fold(&query.text);
-    let tokens_fold: Vec<String> = query.tokens.iter().map(|t| fold(t)).collect();
+    // Tokens that fold to empty (combining marks only, proof26)
+    // match nothing: drop them, and a query left with none is
+    // browse — not a prefix match against every title.
+    let tokens_fold: Vec<String> = query
+        .tokens
+        .iter()
+        .map(|t| fold(t))
+        .filter(|t| !t.is_empty())
+        .collect();
+    let browse = tokens_fold.is_empty();
+    let query_fold = tokens_fold.join(" ");
 
     let mut scored: Vec<Scored> = Vec::new();
     let mut invalid_skipped = 0usize;
@@ -1563,5 +1578,35 @@ mod proof5_tests {
         );
         assert_eq!(p.flat.len(), 2, "distinct targets collapsed: {:?}", p.flat);
         assert_eq!(p.duplicates_removed, 0);
+    }
+}
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_label_cap_and_combining_mark_query() {
+        assert_eq!(sanitize_label("a b", 2).as_deref(), Some("a"));
+        assert_eq!(sanitize_label("a", 0), None);
+        assert_eq!(sanitize_label("ab cd", 3).as_deref(), Some("ab"));
+        // A query that folds to empty must not prefix-match all.
+        let cands = [
+            Candidate::new(Source::Apps, "files", "Files"),
+            Candidate::new(Source::Files, "notes", "Notes"),
+        ];
+        let p = plan_federation(
+            "\u{301}",
+            &cands,
+            &PrivacyPolicy::default(),
+            Caps::default(),
+            0,
+        );
+        assert!(
+            p.flat.iter().all(|r| r.tier != Tier::Prefix),
+            "combining-mark-only query prefix-matched candidates: {:?}",
+            p.flat.iter().map(|r| &r.id).collect::<Vec<_>>()
+        );
+        assert!(p.flat.is_empty(), "fold-empty query is browse, not a match");
     }
 }

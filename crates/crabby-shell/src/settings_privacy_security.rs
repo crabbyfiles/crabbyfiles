@@ -1318,6 +1318,9 @@ impl PrivacySecuritySettings {
                     match (scope, area) {
                         (Some(s), Some(a)) if !s.covers(a) => Access::DeniedOutsideScope,
                         (None, _) => Access::AskFirst,
+                        // A scoped grant with no established area
+                        // is not an area-less allow (proof26).
+                        (Some(_), None) => Access::AskFirst,
                         _ => Access::Allowed,
                     }
                 } else {
@@ -1945,6 +1948,7 @@ impl PrivacySecuritySettings {
         match (scope, area) {
             (Some(s), Some(a)) if !s.covers(a) => Access::DeniedOutsideScope,
             (None, _) => Access::AskFirst,
+            (Some(_), None) => Access::AskFirst,
             _ => Access::Allowed,
         }
     }
@@ -4463,5 +4467,40 @@ mod proof12_tests {
             let out = redact_summary(text);
             assert!(!out.contains("hunter2"), "{text:?} leaked as {out:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_scoped_files_grant_needs_an_area() {
+        let mut s = PrivacySecuritySettings::default();
+        s.set_global(PermissionKind::Files, true);
+        s.set_app_permission(
+            "org.example.Files",
+            PermissionKind::Files,
+            Decision::Allow,
+            Some(FileScope::Documents),
+        )
+        .unwrap();
+        assert_eq!(
+            s.check_app(
+                "org.example.Files",
+                PermissionKind::Files,
+                Some("documents")
+            ),
+            Access::Allowed
+        );
+        assert_ne!(
+            s.check_app("org.example.Files", PermissionKind::Files, None),
+            Access::Allowed,
+            "Documents-scoped grant became an area-less allow"
+        );
+        assert_ne!(
+            s.check_app_at("org.example.Files", PermissionKind::Files, None, 0),
+            Access::Allowed
+        );
     }
 }

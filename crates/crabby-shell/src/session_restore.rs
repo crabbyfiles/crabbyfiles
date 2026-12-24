@@ -857,10 +857,13 @@ pub const SESSION_HEADER: &str = "crabby-session-restore\t1";
 pub const MAX_SESSION_TEXT_BYTES: usize = 512 * 1024;
 
 fn esc_field(s: &str) -> String {
+    // Commas escape too (proof26): depends_on joins with ',',
+    // so a comma-bearing id split into two on reload.
     s.replace('%', "%25")
         .replace('\t', "%09")
         .replace('\n', "%0A")
         .replace('\r', "%0D")
+        .replace(',', "%2C")
 }
 
 /// Only the escapes `esc_field` emits are canonical
@@ -877,6 +880,7 @@ fn unesc_field(s: &str) -> Option<String> {
                 Some("09") => '\t',
                 Some("0A") => '\n',
                 Some("0D") => '\r',
+                Some("2C") => ',',
                 _ => return None,
             };
             out.push(decoded);
@@ -1811,5 +1815,20 @@ mod proof23_tests {
             clean_shutdown: true,
         };
         assert_eq!(plan.total_stagger_ms(), u32::MAX);
+    }
+}
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_depends_on_comma_roundtrips_identically() {
+        let mut w = SavedWindow::new("editor", 0, RelativeGeo::new(100, 100, 600, 700));
+        w.depends_on = vec!["a,b".into(), "vpn".into()];
+        let mut s = SavedSession::new(1000, true);
+        s.windows = vec![w];
+        let reloaded = SavedSession::from_text(&s.to_text()).expect("own export must reload");
+        assert_eq!(reloaded, s, "comma in a depends-on id changed identity");
     }
 }

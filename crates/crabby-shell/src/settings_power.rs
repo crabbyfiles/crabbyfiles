@@ -1818,6 +1818,9 @@ pub enum ConfirmError {
     NotConfirmed,
     /// Inhibitors present and force not acknowledged.
     Inhibited { inhibitors: Vec<String> },
+    /// The plan's confirmation requirement or commands do not
+    /// match its named action (tampered/forged pub fields).
+    IncoherentPlan,
 }
 
 impl ConfirmError {
@@ -1830,6 +1833,7 @@ impl ConfirmError {
             Self::Inhibited { inhibitors } => {
                 format!("blocked by: {}", inhibitors.join(", "))
             }
+            Self::IncoherentPlan => "session plan does not match its action; refusing".into(),
         }
     }
 }
@@ -1857,12 +1861,27 @@ pub fn confirm_session_action(
     clicked: bool,
     confirmed_at_unix: Option<i64>,
 ) -> Result<ConfirmedPlan, ConfirmError> {
+    // Coherence first (proof26): the confirmation requirement is
+    // derived from the action, never trusted from the mutable
+    // field — a Shutdown plan edited to confirmation=None must
+    // not skip the typed phrase, and commands that do not match
+    // the named action refuse outright.
+    let canonical = plan_session_action(
+        plan.action,
+        plan.delay_secs,
+        plan.save_session,
+        plan.inhibitors.clone(),
+        plan.force,
+    );
+    if plan.confirmation != canonical.confirmation || plan.commands != canonical.commands {
+        return Err(ConfirmError::IncoherentPlan);
+    }
     if !plan.inhibitors.is_empty() && !plan.force {
         return Err(ConfirmError::Inhibited {
             inhibitors: plan.inhibitors.clone(),
         });
     }
-    match plan.confirmation {
+    match canonical.confirmation {
         ConfirmationRequirement::TypedPhrase(expected) => {
             if typed.map(str::trim) != Some(expected) {
                 return Err(ConfirmError::PhraseMismatch { expected });
@@ -4717,6 +4736,27 @@ impl ConfirmedPlan {
     /// acknowledgement) is the gate; delay handling stays with
     /// the UI countdown, which calls this when it reaches zero.
     pub fn execute_with(&self, runner: Runner<'_>) -> ExecOutcome {
+        // Re-derive coherence at execution (proof26): a directly
+        // forged ConfirmedPlan whose confirmation/commands were
+        // tampered with, or whose inhibitors were never
+        // acknowledged, runs nothing.
+        let canonical = plan_session_action(
+            self.plan.action,
+            self.plan.delay_secs,
+            self.plan.save_session,
+            self.plan.inhibitors.clone(),
+            self.plan.force,
+        );
+        if self.plan.confirmation != canonical.confirmation
+            || self.plan.commands != canonical.commands
+            || (!self.plan.inhibitors.is_empty() && !self.plan.force)
+        {
+            return ExecOutcome::new(
+                ExecStatus::Refused,
+                "session plan is incoherent; nothing ran".into(),
+                Vec::new(),
+            );
+        }
         execute_plan_with(&self.plan.commands, runner, true)
     }
 }
@@ -6032,5 +6072,37 @@ mod proof11_tests {
             ("charge_control_start_threshold", "101"),
         ]);
         assert_eq!(b.charge_start_threshold_pct, None);
+    }
+}
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, MockRunner};
+
+    #[test]
+    fn proof26_forged_session_plan_cannot_skip_typed_phrase() {
+        let mut plan = plan_session_action(SessionAction::Shutdown, 0, false, vec![], false);
+        plan.confirmation = ConfirmationRequirement::None;
+        assert!(
+            confirm_session_action(plan.clone(), None, false, None).is_err(),
+            "tampered confirmation field skipped the typed SHUTDOWN phrase"
+        );
+        // A directly forged ConfirmedPlan with the tampered field
+        // must not execute either.
+        let forged = ConfirmedPlan {
+            plan,
+            confirmed_at_unix: None,
+        };
+        let runner = MockRunner::new().on(&["systemctl", "poweroff"], CommandOutput::ok(""));
+        let out = forged.execute_with(&runner);
+        assert_eq!(out.status, ExecStatus::Refused);
+        assert!(runner.calls().is_empty());
+        // Commands that do not match the named action refuse too:
+        // a Lock plan carrying poweroff argv is incoherent.
+        let mut lock = plan_session_action(SessionAction::Lock, 0, false, vec![], false);
+        lock.commands =
+            plan_session_action(SessionAction::Shutdown, 0, false, vec![], false).commands;
+        assert!(confirm_session_action(lock, None, true, None).is_err());
     }
 }

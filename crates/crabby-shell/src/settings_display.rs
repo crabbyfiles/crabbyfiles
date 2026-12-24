@@ -830,6 +830,11 @@ impl MonitorSettings {
     /// never return an absurd size before `validate` runs.
     pub fn logical_size(&self) -> (u32, u32) {
         let r = self.orientation.apply(self.mode.resolution);
+        // A forged scale percent (0, or huge) must not divide by
+        // zero / saturate the size to u32::MAX (proof26):
+        // logical_size_from_physical goes through
+        // effective_percent(), which clamps for geometry while
+        // validate() still rejects the invalid scale itself.
         (
             self.scale.logical_size_from_physical(r.width).max(1),
             self.scale.logical_size_from_physical(r.height).max(1),
@@ -1281,6 +1286,8 @@ impl fmt::Display for DisplayError {
 impl std::error::Error for DisplayError {}
 
 fn rects_overlap(a: (i32, i32, u32, u32), b: (i32, i32, u32, u32)) -> bool {
+    // i64 arithmetic: forged positions/sizes must not overflow
+    // (proof26) in debug or wrap into a false "no overlap".
     let (ax, ay, aw, ah) = (
         i64::from(a.0),
         i64::from(a.1),
@@ -1338,6 +1345,18 @@ impl DisplaySettings {
             }
         }
         for m in &self.monitors {
+            // Positions are bounded (proof26): no real desktop is
+            // 100k logical pixels across, and unbounded values
+            // overflowed the overlap/bounds geometry.
+            if !(-100_000..=100_000).contains(&m.position_x)
+                || !(-100_000..=100_000).contains(&m.position_y)
+            {
+                return Err(DisplayError::InvalidPosition(
+                    m.id.clone(),
+                    m.position_x,
+                    m.position_y,
+                ));
+            }
             if !m.mode.resolution.is_valid() {
                 return Err(DisplayError::InvalidResolution(
                     m.id.clone(),
@@ -4452,5 +4471,45 @@ mod proof11_tests {
         assert!(modes.len() <= 256, "unbounded modes {}", modes.len());
         assert!(modes.iter().all(|m| m.resolution.is_valid()));
         assert!(modes[0].preferred);
+    }
+}
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    fn infos() -> Vec<MonitorInfo> {
+        ["eDP-1", "HDMI-A-1"]
+            .iter()
+            .map(|id| MonitorInfo {
+                id: MonitorId::new(id),
+                connector: ConnectorKind::from_connector_name(id),
+                connected: true,
+                display_name: None,
+                manufacturer: None,
+                modes: vec![DisplayMode::new(
+                    Resolution::new(1920, 1080),
+                    RefreshRate::from_hz(60),
+                )],
+                diagonal_inches: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn proof26_forged_monitor_position_refused_not_overflowing() {
+        let infos = infos();
+        let mut settings = DisplaySettings::from_detected(&infos);
+        settings.monitors[1].position_x = i32::MAX;
+        assert!(
+            settings.validate(&infos).is_err(),
+            "validate accepted/panicked on an i32::MAX monitor position"
+        );
+        // Geometry helpers must not overflow on forged state either.
+        assert!(settings.desktop_bounds().is_some());
+        settings.monitors[1].position_x = i32::MIN;
+        settings.monitors[1].position_y = i32::MAX;
+        assert!(settings.validate(&infos).is_err());
+        assert!(settings.desktop_bounds().is_some());
     }
 }

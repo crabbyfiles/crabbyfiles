@@ -2514,6 +2514,14 @@ fn validate_item(kind: PanelKind, item: &str) -> Result<String, String> {
                     "{name} entry refused: a sensitive entry must not persist its preview"
                 ));
             }
+            // Recompute sensitivity (proof26): the flag is part of
+            // the record being validated, so claiming
+            // sensitive=false must not persist a secret preview.
+            if parts[6] != "<masked>" && clipboard_sensitive(&unescape_preview(parts[6])) {
+                return Err(format!(
+                    "{name} entry refused: a sensitive entry must not persist its preview"
+                ));
+            }
             Ok(item.to_string())
         }
         PanelKind::Emoji => {
@@ -9617,5 +9625,24 @@ mod proof4_tests {
             true,
         );
         assert!(!out.is_applied(), "{}", out.message);
+    }
+}
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_clipboard_sensitive_flag_cannot_lie() {
+        let text = "panel=clipboard\n\
+                    entry=c1:text:24:false:false:0:password%3A hunter2\n";
+        assert!(
+            PanelState::parse_checked(PanelKind::Clipboard, text).is_err(),
+            "sensitive preview persisted by claiming sensitive=false"
+        );
+        // The honestly masked form still loads.
+        let masked = "panel=clipboard\n\
+                      entry=c1:text:24:false:true:0:<masked>\n";
+        assert!(PanelState::parse_checked(PanelKind::Clipboard, masked).is_ok());
     }
 }

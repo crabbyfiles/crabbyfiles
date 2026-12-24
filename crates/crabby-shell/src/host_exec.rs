@@ -965,7 +965,15 @@ fn parse_bundle(bundle: &str) -> Result<Vec<(PanelKind, String)>, String> {
             return Err("layout bundle refused: content outside a module section".into());
         }
     }
-    if current.is_some() || sections.len() != layout_kinds().len() {
+    // Set equality, not just count (proof26): a duplicated
+    // module plus a missing one is the right length and must
+    // still refuse — apply would write one surface twice and
+    // never touch the missing one while reporting success.
+    let kinds: Vec<PanelKind> = sections.iter().map(|(k, _)| *k).collect();
+    if current.is_some()
+        || kinds.len() != layout_kinds().len()
+        || layout_kinds().iter().any(|k| !kinds.contains(k))
+    {
         return Err("layout bundle refused: incomplete bundle".into());
     }
     Ok(sections)
@@ -2943,12 +2951,21 @@ pub fn sandbox_decision(
     ("allowed", "declared+granted+verified")
 }
 
-fn granted_capabilities(state_dir: &Path, ext_id: &str) -> Vec<String> {
+fn granted_capabilities(state_dir: &Path, ext_id: &str, verify_hash: &str) -> Vec<String> {
     let text = std::fs::read_to_string(state_dir.join(GRANT_LEDGER_FILE)).unwrap_or_default();
     let mut granted: Vec<String> = Vec::new();
     for line in text.lines() {
         let parts: Vec<&str> = line.split('|').collect();
-        if parts.len() >= 4 && parts[1] == ext_id {
+        // Only lines record_grant could have written count
+        // (proof26): exact shape, a real timestamp, and the
+        // verify-hash binding for the current verification. A
+        // forged `verify forged` line grants nothing, and a
+        // grant recorded against other code no longer applies.
+        if parts.len() == 5
+            && parts[0].parse::<i64>().is_ok()
+            && parts[1] == ext_id
+            && parts[4] == format!("verify {verify_hash}")
+        {
             match parts[3] {
                 "grant" => {
                     if !granted.iter().any(|c| c == parts[2]) {
@@ -2973,7 +2990,7 @@ pub fn sandbox_proof(state_dir: &Path, now: i64) -> Result<Vec<String>, String> 
     let state_dir = scoped_dir(state_dir)?;
     ensure_dir(&state_dir)?;
     let verify = verify_extension(&state_dir.join("extensions").join("demo"))?;
-    let granted = granted_capabilities(&state_dir, &verify.id);
+    let granted = granted_capabilities(&state_dir, &verify.id, &verify.verify_hash);
     let attempts = [
         "panel",
         "actions",
@@ -3719,5 +3736,67 @@ mod proof12_tests {
         let text = std::fs::read_to_string(dir.join(JOURNAL_FILE)).unwrap();
         assert_eq!(text.lines().count(), 1, "{text:?}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-hostexec-proof26-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn proof26_layout_bundle_duplicate_module_missing_module_refused() {
+        let dir = temp_dir("layout-dup");
+        let mut bundle = String::from("crabby-layout-bundle v1\n");
+        for kind in [
+            PanelKind::LayoutBackup,
+            PanelKind::TaskView,
+            PanelKind::Widgets,
+            PanelKind::TrayOverflow,
+            PanelKind::Widgets,
+        ] {
+            let text = PanelState::default_for(kind).to_text_for(kind);
+            bundle.push_str(&format!(
+                "module={} bytes={} hash={}\n{text}\nend-module\n",
+                kind.module(),
+                text.len(),
+                hash_hex(text.as_bytes())
+            ));
+        }
+        assert!(
+            diff_layout(&dir, &bundle).is_err(),
+            "bundle with duplicated widgets and missing start-recs accepted"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof26_forged_grant_ledger_line_grants_nothing() {
+        let dir = temp_dir("sandbox-forged");
+        seed_demo_extension(&dir.join("extensions/demo")).unwrap();
+        std::fs::write(
+            dir.join(GRANT_LEDGER_FILE),
+            "0|ext-demo|panel|grant|verify forged\n",
+        )
+        .unwrap();
+        let rows = sandbox_proof(&dir, 900).unwrap();
+        assert!(
+            rows.iter().any(|r| r.starts_with("attempt:panel:denied")),
+            "forged ledger line granted panel: {rows:?}"
+        );
+        assert!(!rows.iter().any(|r| r.starts_with("attempt:panel:allowed")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

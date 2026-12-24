@@ -484,7 +484,13 @@ impl ProfileStore {
                 }
                 ["value", k, v] => {
                     if let Some((_, _, values)) = &mut current {
-                        values.entry(unesc(k)).or_insert_with(|| unesc(v));
+                        // Canonicalise before first-wins (proof26,
+                        // as import already does): capture trims
+                        // keys, so a padded spelling sorted first
+                        // in the map and flipped the stored value.
+                        values
+                            .entry(unesc(k).trim().to_string())
+                            .or_insert_with(|| unesc(v));
                     }
                 }
                 _ => {}
@@ -1170,5 +1176,24 @@ mod proof21_tests {
             .capture("Work\u{202e}evil", &BTreeMap::new(), 1)
             .is_err());
         assert!(store.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_deserialize_padded_duplicate_key_cannot_flip_value() {
+        let text = "profile\tWork\t1\n\
+                    value\tpersonalization.theme\tdark\n\
+                    value\t personalization.theme\tlight\n";
+        let store = ProfileStore::deserialize(text);
+        let work = store.get("Work").expect("profile stored");
+        assert_eq!(
+            work.values.get("personalization.theme").map(String::as_str),
+            Some("dark"),
+            "padded duplicate key beat the canonical first value"
+        );
     }
 }

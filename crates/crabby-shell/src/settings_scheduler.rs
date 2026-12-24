@@ -950,15 +950,19 @@ fn trigger_from_text(s: &str) -> Option<Trigger> {
 }
 
 fn esc(s: &str) -> String {
+    // Spaces escape too (proof26): the parser trims each line, so
+    // a trailing-space argv/name silently mutated on reload.
     s.replace('%', "%25")
         .replace('\n', "%0A")
         .replace('\r', "%0D")
         .replace('\t', "%09")
         .replace('=', "%3D")
+        .replace(' ', "%20")
 }
 
 fn unesc(s: &str) -> String {
     s.replace("%3D", "=")
+        .replace("%20", " ")
         .replace("%09", "\t")
         .replace("%0D", "\r")
         .replace("%0A", "\n")
@@ -1523,5 +1527,39 @@ mod proof23_tests {
             s.due_tasks(now).is_empty(),
             "set_enabled touched only first twin"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_argv_trailing_space_roundtrips_identically() {
+        let mut s = Scheduler {
+            tasks: Vec::new(),
+            enabled: true,
+        };
+        s.add(Task {
+            id: "backup".into(),
+            name: "Backup ".into(),
+            program: "crabby-backup".into(),
+            args: vec!["foo ".into(), " ".into(), "a b".into()],
+            trigger: Trigger::AtLogon,
+            enabled: true,
+            missed: MissedPolicy::Skip,
+            last_run: None,
+            last_result: None,
+        })
+        .unwrap();
+        let parsed = Scheduler::from_text(&s.to_text());
+        assert_eq!(parsed.dropped, 0, "round-trip counted drops");
+        assert_eq!(parsed.scheduler.tasks.len(), 1);
+        assert_eq!(
+            parsed.scheduler.tasks[0].args,
+            vec!["foo ".to_string(), " ".to_string(), "a b".to_string()],
+            "argv silently mutated by export/reload"
+        );
+        assert_eq!(parsed.scheduler.tasks[0].name, "Backup ");
     }
 }

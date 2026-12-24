@@ -1775,7 +1775,8 @@ impl UserState {
         self.recent.retain(|id| id != applet_id);
         self.recent.push_front(applet_id.to_string());
         self.recent.truncate(MAX_RECENT);
-        *self.launch_counts.entry(applet_id.to_string()).or_insert(0) += 1;
+        let count = self.launch_counts.entry(applet_id.to_string()).or_insert(0);
+        *count = count.saturating_add(1);
         Ok(())
     }
 
@@ -1811,13 +1812,36 @@ impl UserState {
     pub fn serialize(&self) -> String {
         let mut out = String::from("# crabby control panel state v1\n");
         out.push_str(&format!("view={}\n", self.view.slug()));
-        for id in &self.favourites {
+        // Only catalogue ids are emitted (proof26): a forged
+        // pub-field id containing a newline injected whole store
+        // lines (e.g. view=) that deserialize then honored.
+        for id in self
+            .favourites
+            .iter()
+            .filter(|id| applet(id).is_some())
+            .take(MAX_FAVOURITES)
+        {
             out.push_str(&format!("favourite={id}\n"));
         }
-        for id in &self.recent {
+        let mut seen_recent: Vec<&str> = Vec::new();
+        for id in self
+            .recent
+            .iter()
+            .filter(|id| {
+                applet(id).is_some() && !seen_recent.contains(&id.as_str()) && {
+                    seen_recent.push(id.as_str());
+                    true
+                }
+            })
+            .take(MAX_RECENT)
+        {
             out.push_str(&format!("recent={id}\n"));
         }
-        for (id, n) in &self.launch_counts {
+        for (id, n) in self
+            .launch_counts
+            .iter()
+            .filter(|(id, _)| applet(id).is_some())
+        {
             out.push_str(&format!("count={id}:{n}\n"));
         }
         out
@@ -1862,8 +1886,12 @@ impl UserState {
                 }
                 "count" => {
                     if let Some((id, n)) = value.trim().rsplit_once(':') {
-                        if let Ok(n) = n.parse::<u32>() {
-                            st.launch_counts.insert(id.to_string(), n);
+                        if applet(id).is_some() {
+                            if let Ok(n) = n.parse::<u32>() {
+                                // First wins: an appended twin must
+                                // not rewrite the recorded count.
+                                st.launch_counts.entry(id.to_string()).or_insert(n);
+                            }
                         }
                     }
                 }
@@ -2893,5 +2921,31 @@ mod proof15_tests {
             "unknown recents crowded out sound: {:?}",
             st.recent
         );
+    }
+}
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_forged_user_state_cannot_inject_view_line() {
+        let mut st = UserState::default();
+        st.favourites.insert("sound\nview=large-icons".into());
+        st.recent.push_back("sound\nview=large-icons".into());
+        st.launch_counts.insert("sound\nview=large-icons".into(), 3);
+        st.launch_counts.insert("sound".into(), u32::MAX);
+        let reloaded = UserState::deserialize(&st.serialize());
+        assert_eq!(
+            reloaded.view,
+            ViewMode::Category,
+            "forged favourite id injected a view= line on serialize"
+        );
+        assert!(reloaded.favourites.is_empty());
+        assert!(reloaded.recent.is_empty());
+        // A forged maxed count must not panic the next launch.
+        let mut st2 = reloaded;
+        assert!(st2.record_launch("sound").is_ok());
+        assert_eq!(st2.launch_counts["sound"], u32::MAX);
     }
 }

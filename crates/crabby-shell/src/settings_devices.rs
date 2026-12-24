@@ -928,6 +928,7 @@ impl DevicesConfig {
     fn parse_inner(text: &str) -> (DevicesConfig, Vec<ConfigIssue>) {
         let mut c = DevicesConfig::default();
         let mut issues = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
@@ -941,6 +942,17 @@ impl DevicesConfig {
                 continue;
             };
             let key = k.trim().strip_prefix("devices.").unwrap_or(k.trim());
+            // First value wins (proof26): an appended duplicate —
+            // under either spelling — must not flip a toggle the
+            // file already declared; strict parse reports it.
+            if seen.iter().any(|s| s == key) {
+                issues.push(ConfigIssue {
+                    key: format!("devices.{key}"),
+                    message: "duplicate key; first value wins".into(),
+                });
+                continue;
+            }
+            seen.push(key.to_string());
             let v = v.trim().trim_matches('"');
             let mut bool_into = |slot: &mut bool| match v {
                 "true" => *slot = true,
@@ -4113,5 +4125,28 @@ mod proof13_tests {
         for raw in ["NaN", "inf", "-480", "4.8e2", "+480", "0480"] {
             assert_eq!(usb_speed_label(raw), None, "accepted {raw:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_duplicate_keys_first_wins_and_checked_refuses() {
+        let text = "devices.bluetooth_discoverable=false\n\
+                    devices.bluetooth_discoverable=true\n";
+        assert!(
+            DevicesConfig::parse_checked(text).is_err(),
+            "strict parse accepted a duplicated security toggle"
+        );
+        assert!(
+            !DevicesConfig::parse(text).bluetooth_discoverable,
+            "appended duplicate flipped discoverable on"
+        );
+        // The bare spelling is the same key, not a second chance.
+        let aliased = "devices.camera_privacy_indicator=true\n\
+                       camera_privacy_indicator=false\n";
+        assert!(DevicesConfig::parse(aliased).camera_privacy_indicator);
     }
 }

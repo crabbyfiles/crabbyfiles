@@ -1004,13 +1004,22 @@ impl AgentSettings {
         if req.actions_in_last_minute >= self.max_actions_per_minute.max(1) as u32 {
             return deny("agent action rate limit reached");
         }
-        if let Some(app) = &req.app {
-            if self.blocked_apps.iter().any(|a| a == app) {
-                return deny("target app is blocked for agent input");
+        match &req.app {
+            Some(app) => {
+                if self.blocked_apps.iter().any(|a| a == app) {
+                    return deny("target app is blocked for agent input");
+                }
+                if !self.allowed_apps.is_empty() && !self.allowed_apps.iter().any(|a| a == app) {
+                    return deny("target app is not on the agent allow list");
+                }
             }
-            if !self.allowed_apps.is_empty() && !self.allowed_apps.iter().any(|a| a == app) {
-                return deny("target app is not on the agent allow list");
+            // Unknown target + any app list configured: the lists
+            // cannot be checked, so fail closed (proof26) instead
+            // of skipping both checks.
+            None if !self.allowed_apps.is_empty() || !self.blocked_apps.is_empty() => {
+                return deny("target app is unknown; app allow/block lists cannot be checked");
             }
+            None => {}
         }
         if let Some(chord) = &req.chord {
             if chord.is_reserved() {
@@ -2740,5 +2749,40 @@ mod proof13_tests {
             TouchpadSettings::classify_swipe(3, 60.0, 0.0, f32::NAN),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_unknown_target_app_bypasses_no_list() {
+        let mut a = AgentSettings {
+            enabled: true,
+            typing: Permission::Allow,
+            ..Default::default()
+        };
+        a.allowed_apps = vec!["crabbyfiles".into()];
+        assert_eq!(
+            a.authorize(&AgentRequest::new(AgentAction::TypeText))
+                .decision,
+            Permission::Deny,
+            "unknown app allowed despite a non-empty allowlist"
+        );
+        a.allowed_apps.clear();
+        a.blocked_apps = vec!["bank".into()];
+        assert_eq!(
+            a.authorize(&AgentRequest::new(AgentAction::TypeText))
+                .decision,
+            Permission::Deny,
+            "unknown app allowed despite a non-empty blocklist"
+        );
+        // A named, allowed app still works.
+        a.blocked_apps.clear();
+        a.allowed_apps = vec!["crabbyfiles".into()];
+        let mut req = AgentRequest::new(AgentAction::TypeText);
+        req.app = Some("crabbyfiles".into());
+        assert_eq!(a.authorize(&req).decision, Permission::Allow);
     }
 }

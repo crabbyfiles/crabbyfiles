@@ -792,6 +792,13 @@ pub fn validate_email_address(address: &str) -> Result<(), String> {
     if address.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("Email address must not contain spaces".into());
     }
+    // The export format joins accounts with ';' and fields with
+    // '|' (proof26): a delimiter in the address is accepted here
+    // then silently destroyed on reload. None are valid unquoted
+    // local-part characters anyway.
+    if address.chars().any(|c| matches!(c, '|' | ';' | '=' | ',')) {
+        return Err("Email address must not contain | ; = or ,".into());
+    }
     let mut parts = address.split('@');
     let (local, domain) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
     if parts.next().is_some() || local.is_empty() || domain.is_empty() {
@@ -2901,5 +2908,29 @@ mod proof23_tests {
             s.add_email_account(bad).is_err(),
             "invalid email account accepted"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_email_delimiter_injection_refused() {
+        for bad in ["a;b@example.com", "a|b@example.com", "a=b@example.com"] {
+            assert!(
+                EmailAccount::new("Work", bad, EmailProvider::Gmail).is_err(),
+                "delimiter-bearing address {bad} accepted; export/reload destroys it"
+            );
+            assert!(validate_email_address(bad).is_err());
+        }
+        let mut s = AccountsSettings::default();
+        s.add_email_account(
+            EmailAccount::new("Work", "a@example.com", EmailProvider::Gmail).unwrap(),
+        )
+        .unwrap();
+        let reloaded = AccountsSettings::parse(&s.to_text());
+        assert_eq!(reloaded.email_accounts.len(), 1);
+        assert_eq!(reloaded.email_accounts[0].address, "a@example.com");
     }
 }

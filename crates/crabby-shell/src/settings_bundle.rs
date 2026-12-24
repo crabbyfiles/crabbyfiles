@@ -1017,6 +1017,16 @@ fn validate_import(text: &str) -> Result<Config, String> {
                     .iter()
                     .try_for_each(|v| validate_value(key, v, depth + 1))
             }
+            // Inline tables survive flattening as array elements
+            // (proof26): recurse with the same checks, or a bidi /
+            // non-finite / overlong leaf rides in unvalidated.
+            ConfigValue::Table(map) => {
+                if depth > 4 || map.len() > 1024 {
+                    return Err(format!("value for {key} is nested or long beyond limits"));
+                }
+                map.values()
+                    .try_for_each(|v| validate_value(key, v, depth + 1))
+            }
             _ => Ok(()),
         }
     }
@@ -2631,5 +2641,31 @@ mod proof23_tests {
         ] {
             assert!(is_bidi_or_zero_width(c), "{c:?} not treated as spoof");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_inline_table_in_array_is_validated() {
+        let current = Config::new();
+        assert!(
+            import_preview(&current, "ext.example.items = [{ y = \"a\\u202E b\" }]\n").is_err(),
+            "bidi string inside an inline table in an array imported clean"
+        );
+        assert!(
+            import_preview(&current, "ext.example.items = [{ y = nan }]\n").is_err(),
+            "non-finite float inside an inline table in an array imported clean"
+        );
+        let long = format!(
+            "ext.example.items = [{{ y = \"{}\" }}]\n",
+            "y".repeat(MAX_VALUE_CHARS + 1)
+        );
+        assert!(
+            import_preview(&current, &long).is_err(),
+            "overlong string inside an inline table in an array imported clean"
+        );
     }
 }

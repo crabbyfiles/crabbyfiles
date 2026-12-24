@@ -986,25 +986,32 @@ impl NotificationsSettings {
     ) -> Option<ActiveFocus> {
         if let Some(until) = self.focus.manual_dnd_until_unix {
             if now_unix < until {
-                let profile = self
+                let named = self
                     .focus
                     .manual_profile_id
                     .as_deref()
-                    .and_then(|id| self.focus.profile(id))
-                    .cloned()
-                    .unwrap_or_else(|| {
+                    .and_then(|id| self.focus.profile(id));
+                // A disabled profile never activates (proof26),
+                // on any path — disabling it must disable it.
+                if named.is_none_or(|p| p.enabled) {
+                    let profile = named.cloned().unwrap_or_else(|| {
                         FocusProfile::implicit_dnd(self.global.allow_critical_in_dnd)
                     });
-                return Some(ActiveFocus {
-                    profile,
-                    source: FocusSource::ManualDnd,
-                    ends_unix: Some(until),
-                });
+                    return Some(ActiveFocus {
+                        profile,
+                        source: FocusSource::ManualDnd,
+                        ends_unix: Some(until),
+                    });
+                }
             }
         }
         if let Some(session) = &self.focus.active_session {
             if session.is_active(now_unix) {
-                if let Some(profile) = self.focus.profile(&session.profile_id) {
+                if let Some(profile) = self
+                    .focus
+                    .profile(&session.profile_id)
+                    .filter(|p| p.enabled)
+                {
                     return Some(ActiveFocus {
                         profile: profile.clone(),
                         source: FocusSource::Session,
@@ -5058,6 +5065,43 @@ mod proof12_tests {
         assert!(
             !s.apps[0].show_on_lock_screen,
             "case-variant lock field discarded"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_disabled_focus_profile_never_activates() {
+        const NOW: i64 = 1_700_000_000;
+        let mut s = NotificationsSettings::default();
+        let mut work = FocusProfile::new("work", "Work", FocusKind::Work);
+        work.enabled = false;
+        s.focus.profiles.push(work);
+        s.focus.manual_dnd_until_unix = Some(NOW + 600);
+        s.focus.manual_profile_id = Some("work".into());
+        let at = |s: &NotificationsSettings| {
+            s.active_focus(NOW, Weekday::Wednesday, TimeOfDay::new(10, 0).unwrap())
+                .map(|f| f.profile.id)
+        };
+        assert_ne!(
+            at(&s).as_deref(),
+            Some("work"),
+            "disabled profile activated via manual DND"
+        );
+        s.focus.manual_dnd_until_unix = None;
+        s.focus.manual_profile_id = None;
+        s.focus.active_session = Some(FocusSession {
+            profile_id: "work".into(),
+            started_unix: NOW - 60,
+            ends_unix: Some(NOW + 3600),
+        });
+        assert_ne!(
+            at(&s).as_deref(),
+            Some("work"),
+            "disabled profile activated via session"
         );
     }
 }
