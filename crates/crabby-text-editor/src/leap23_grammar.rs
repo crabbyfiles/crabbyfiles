@@ -523,6 +523,15 @@ impl Grammar {
     }
     pub fn validate(&self) -> Result<()> {
         ensure(self.defined().contains(&self.0), "start has no productions")?;
+        // "$" is the LL(1) end marker and empty names are
+        // not terminals: as user terminals they made empty
+        // input falsely parse (proof26).
+        let bad_terminal = self
+            .1
+            .iter()
+            .flat_map(|p| &p.1)
+            .any(|s| is_t(s) && (s.name().is_empty() || s.name() == END_MARKER));
+        ensure(!bad_terminal, "terminal is empty or the end marker")?;
         ensure(self.1.len() <= MAX_PRODUCTIONS, "too many productions")?;
         ensure(self.all_symbols().len() <= MAX_SYMBOLS, "too many symbols")?;
         let ok = self.1.iter().all(|p| p.1.len() <= MAX_RHS_LEN);
@@ -585,10 +594,12 @@ impl Grammar {
             pos += 1;
             let g = out.get_or_insert_with(|| Grammar(lhs.clone(), Vec::new()));
             let mut alt: Vec<Symbol> = Vec::new();
+            let mut alt_epsilon = false;
             loop {
                 match toks.get(pos) {
                     Some(('|', _, _)) => {
                         pos += 1;
+                        alt_epsilon = false;
                         g.add(lhs.clone(), std::mem::take(&mut alt))?;
                     }
                     None | Some((';', _, _)) => {
@@ -602,6 +613,28 @@ impl Grammar {
                     }
                     Some((kind, text, tl)) => {
                         let (kind, text, tl) = (*kind, text.clone(), *tl);
+                        // Epsilon must be the sole symbol of
+                        // an alternative; beside other symbols
+                        // it was silently dropped (proof26).
+                        let epsilon = kind == 'e'
+                            || (kind == 'q' && text.is_empty())
+                            || (kind == 'i'
+                                && matches!(
+                                    text.as_str(),
+                                    "epsilon" | "EPSILON" | "empty" | "eps"
+                                ));
+                        if epsilon {
+                            ensure(
+                                alt.is_empty() && !alt_epsilon,
+                                &format!("line {tl}: epsilon must stand alone"),
+                            )?;
+                            alt_epsilon = true;
+                        } else {
+                            ensure(
+                                !alt_epsilon,
+                                &format!("line {tl}: epsilon must stand alone"),
+                            )?;
+                        }
                         match kind {
                             'e' => {}
                             'q' if text.is_empty() => {}

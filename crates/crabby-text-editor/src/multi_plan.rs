@@ -650,7 +650,7 @@ fn increment_one(
         return Err("selection contains no number".to_string());
     }
     s = i;
-    let negative = bytes[s] == b'-';
+    let mut negative = bytes[s] == b'-';
     if negative {
         if s + 1 >= e || !bytes[s + 1].is_ascii_digit() {
             return Err("selection contains no number".to_string());
@@ -675,6 +675,21 @@ fn increment_one(
         return Err("selection contains no number".to_string());
     }
     e = j;
+    // Include a preceding sign at a boundary (proof26:
+    // caret after '-' in "-5" incremented the magnitude
+    // to -6; "+5" selection of digits likewise). A sign
+    // glued to an identifier/number ("a-5", "5-3") is an
+    // operator, not part of the literal.
+    if !negative && s > 0 && matches!(bytes[s - 1], b'-' | b'+') {
+        let sign_at = s - 1;
+        let boundary = sign_at == 0
+            || !(bytes[sign_at - 1].is_ascii_alphanumeric()
+                || matches!(bytes[sign_at - 1], b'_' | b'.'));
+        if boundary {
+            negative = bytes[sign_at] == b'-';
+            s = sign_at;
+        }
+    }
     // Refuse when the digit run is only part of a larger
     // numeric literal: incrementing 1.5 / 1e3 / 1_000 by
     // editing its first run silently changes the value by
@@ -1025,7 +1040,25 @@ fn transform_case_budgeted(s: &str, transform: CaseTransform, budget: usize) -> 
         | CaseTransform::Title
         | CaseTransform::Sentence => {
             let mut word_start = true;
-            for (i, c) in s.chars().enumerate() {
+            // Greek final sigma is context-sensitive:
+            // char-by-char lowercase turned "ΟΣ" into "οσ"
+            // instead of "ος" (proof26).
+            let lower_ctx = |c: char, prev_alpha: bool, next_alpha: bool| -> char {
+                if c == 'Σ' && prev_alpha && !next_alpha {
+                    'ς'
+                } else {
+                    c
+                }
+            };
+            let mut prev_alpha = false;
+            let mut chars = s.chars().peekable();
+            let mut i = 0usize;
+            while let Some(c) = chars.next() {
+                let next_alpha = chars.peek().is_some_and(|n| n.is_alphabetic());
+                let c_lower = lower_ctx(c, prev_alpha, next_alpha);
+                prev_alpha = c.is_alphabetic();
+                let cur_i = i;
+                i += 1;
                 match transform {
                     CaseTransform::Upper => {
                         for m in c.to_uppercase() {
@@ -1033,7 +1066,7 @@ fn transform_case_budgeted(s: &str, transform: CaseTransform, budget: usize) -> 
                         }
                     }
                     CaseTransform::Lower => {
-                        for m in c.to_lowercase() {
+                        for m in c_lower.to_lowercase() {
                             push(&mut out, m)?;
                         }
                     }
@@ -1044,7 +1077,7 @@ fn transform_case_budgeted(s: &str, transform: CaseTransform, budget: usize) -> 
                                     push(&mut out, m)?;
                                 }
                             } else {
-                                for m in c.to_lowercase() {
+                                for m in c_lower.to_lowercase() {
                                     push(&mut out, m)?;
                                 }
                             }
@@ -1056,7 +1089,7 @@ fn transform_case_budgeted(s: &str, transform: CaseTransform, budget: usize) -> 
                     }
                     _ => {
                         // Sentence: lower all, upper first char.
-                        if i == 0 {
+                        if cur_i == 0 {
                             let mut lowered = c.to_lowercase();
                             if let Some(first) = lowered.next() {
                                 for m in first.to_uppercase() {
@@ -1067,7 +1100,7 @@ fn transform_case_budgeted(s: &str, transform: CaseTransform, budget: usize) -> 
                                 }
                             }
                         } else {
-                            for m in c.to_lowercase() {
+                            for m in c_lower.to_lowercase() {
                                 push(&mut out, m)?;
                             }
                         }

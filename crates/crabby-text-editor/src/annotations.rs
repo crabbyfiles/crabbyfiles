@@ -467,12 +467,39 @@ fn parse_tail(
     }
     let message = message.trim_end();
 
-    // due:YYYY-MM-DD inside the message.
+    // due:YYYY-MM-DD inside the message. Word boundary
+    // required ("overdue:" is not a due date, proof26) and
+    // trailing junk after the date invalidates it with a
+    // diagnostic instead of parsing a prefix.
     if due.is_none() {
-        if let Some(idx) = message.to_ascii_lowercase().find("due:") {
+        let lower = message.to_ascii_lowercase();
+        let mut search_from = 0usize;
+        while let Some(rel) = lower[search_from..].find("due:") {
+            let idx = search_from + rel;
+            let boundary = idx == 0
+                || !message[..idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !boundary {
+                search_from = idx + 4;
+                continue;
+            }
             let tail = message[idx + 4..].trim_start();
             let candidate: String = tail.chars().take(10).collect();
-            if let Some(date) = Date::parse(&candidate) {
+            let junk_after = tail[candidate.len()..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '-');
+            if junk_after {
+                diagnostics.push(AnnotationDiagnostic {
+                    line: line_no,
+                    message: format!(
+                        "{} due: date has trailing junk after {candidate}",
+                        kind.label()
+                    ),
+                });
+            } else if let Some(date) = Date::parse(&candidate) {
                 due = Some(date);
             } else if candidate.len() == 10 {
                 diagnostics.push(AnnotationDiagnostic {
@@ -480,6 +507,7 @@ fn parse_tail(
                     message: format!("{} due: date {candidate} is not a real date", kind.label()),
                 });
             }
+            break;
         }
     }
 

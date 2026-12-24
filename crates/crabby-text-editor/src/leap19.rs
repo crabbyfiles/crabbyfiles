@@ -2300,6 +2300,14 @@ pub fn parse_multipart(body: &[u8], boundary: &str) -> Res<Vec<MimePart>> {
     Ok(parts)
 }
 fn split_mime_part(segment: &[u8]) -> Res<(Vec<(String, String)>, &[u8])> {
+    // Leading blank line = zero headers; the blank line is
+    // not body content (proof26).
+    if let Some(rest) = segment.strip_prefix(b"\r\n") {
+        return Ok((Vec::new(), rest));
+    }
+    if let Some(rest) = segment.strip_prefix(b"\n") {
+        return Ok((Vec::new(), rest));
+    }
     // Find the blank line (CRLFCRLF or LFLF).
     let mut split: Option<(usize, usize)> = None;
     let mut i = 0usize;

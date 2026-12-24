@@ -410,6 +410,20 @@ pub fn apply_plan(text: &str, plan: &TypingPlan) -> Option<(String, usize, usize
     if start > end || end > text.len() {
         return None;
     }
+    // Kind must agree with the edit (proof26: a forged
+    // TypeOver plan deleted the document; TypeOver inserts
+    // nothing and leaves text unchanged by definition).
+    let kind_ok = match plan.kind {
+        PlanKind::TypeOver => start == end && plan.insert.is_empty(),
+        PlanKind::DeletePair | PlanKind::DeleteIndent => start < end && plan.insert.is_empty(),
+        PlanKind::PairInserted | PlanKind::EnterExpand | PlanKind::EnterIndent => {
+            start == end && !plan.insert.is_empty()
+        }
+        PlanKind::Plain | PlanKind::Surround => !plan.insert.is_empty(),
+    };
+    if !kind_ok {
+        return None;
+    }
     if !text.is_char_boundary(start) || !text.is_char_boundary(end) {
         return None;
     }

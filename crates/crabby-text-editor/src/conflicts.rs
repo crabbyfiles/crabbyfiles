@@ -484,6 +484,13 @@ pub fn resolve_conflict(
     let (mut lines, mut crlf, trailing) = split_lines(text);
     let flag = crlf.get(conflict.start_line).copied().unwrap_or(false);
     let flags = vec![flag; replacement.len()];
+    // Empty replacement for a conflict ending at EOF: the
+    // preceding line was terminated in the original and
+    // must keep its newline (proof26).
+    let trailing = trailing
+        || (replacement.is_empty()
+            && conflict.end_line + 1 == lines.len()
+            && conflict.start_line > 0);
     lines.splice(conflict.start_line..=conflict.end_line, replacement);
     crlf.splice(conflict.start_line..=conflict.end_line, flags);
     Ok(join_lines(&lines, &crlf, trailing))
@@ -528,6 +535,16 @@ pub fn resolve_all_conflicts(
     }
     out.extend_from_slice(&lines[cursor..]);
     out_crlf.extend_from_slice(&crlf[cursor..]);
+    // Same empty-replacement-at-EOF newline preservation
+    // as resolve_conflict (proof26).
+    let trailing = trailing
+        || (cursor == lines.len()
+            && !out.is_empty()
+            && report
+                .conflicts
+                .last()
+                .is_some_and(|c| c.end_line + 1 == lines.len() && c.start_line > 0)
+            && resolved_lines(report.conflicts.last().unwrap(), resolution)?.is_empty());
     Ok((
         join_lines(&out, &out_crlf, trailing),
         report.conflicts.len(),

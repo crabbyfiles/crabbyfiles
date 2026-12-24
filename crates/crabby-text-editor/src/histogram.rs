@@ -134,11 +134,22 @@ fn split_lines_capped(text: &str, cap: usize) -> (Vec<&str>, usize) {
     if text.is_empty() {
         return (Vec::new(), 0);
     }
-    let total = text.bytes().filter(|&b| b == b'\n').count() + usize::from(!text.ends_with('\n'));
+    let newlines = text.bytes().filter(|&b| b == b'\n').count();
+    let total = newlines + usize::from(!text.ends_with('\n'));
+    // Only a CR immediately before an LF is line ending; a
+    // final unterminated CR is content (proof26: "a\r" and
+    // "a" diffed as identical).
     let lines: Vec<&str> = text
         .split('\n')
         .take(total.min(cap))
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .enumerate()
+        .map(|(i, l)| {
+            if i < newlines {
+                l.strip_suffix('\r').unwrap_or(l)
+            } else {
+                l
+            }
+        })
         .collect();
     (lines, total)
 }
@@ -303,12 +314,20 @@ pub fn histogram_diff(old_text: &str, new_text: &str) -> HistogramDiff {
         // delete-all/insert-all made near-identical texts
         // score similarity 0.0 (proof11). Streaming line
         // iterators keep this allocation-free.
-        fn line<'a>(l: &'a str) -> &'a str {
-            l.strip_suffix('\r').unwrap_or(l)
+        fn line<'a>(l: &'a str, terminated: bool) -> &'a str {
+            if terminated {
+                l.strip_suffix('\r').unwrap_or(l)
+            } else {
+                l
+            }
         }
+        let old_nl = old_text.bytes().filter(|&b| b == b'\n').count();
+        let new_nl = new_text.bytes().filter(|&b| b == b'\n').count();
         let mut prefix = 0usize;
         for (a, b) in old_text.split('\n').zip(new_text.split('\n')) {
-            if line(a) != line(b) || prefix >= old_total.min(new_total) {
+            if line(a, prefix < old_nl) != line(b, prefix < new_nl)
+                || prefix >= old_total.min(new_total)
+            {
                 break;
             }
             prefix += 1;
@@ -320,7 +339,11 @@ pub fn histogram_diff(old_text: &str, new_text: &str) -> HistogramDiff {
         let old_tail = old_text.strip_suffix('\n').unwrap_or(old_text);
         let new_tail = new_text.strip_suffix('\n').unwrap_or(new_text);
         for (a, b) in old_tail.rsplit('\n').zip(new_tail.rsplit('\n')) {
-            if suffix >= max_suffix || line(a) != line(b) {
+            // Suffix segments are all LF-terminated except a
+            // lone final segment when there is no newline.
+            let a_term = old_nl > suffix;
+            let b_term = new_nl > suffix;
+            if suffix >= max_suffix || line(a, a_term) != line(b, b_term) {
                 break;
             }
             suffix += 1;
@@ -329,10 +352,22 @@ pub fn histogram_diff(old_text: &str, new_text: &str) -> HistogramDiff {
         stats.deleted = old_total - stats.equal;
         stats.inserted = new_total - stats.equal;
         stats.coarse_regions = 1;
+        // Trailing-newline difference is a real difference
+        // the line model cannot see (proof26).
+        let (mut old_lines, mut new_lines) = (old_total, new_total);
+        if old_text.ends_with('\n') != new_text.ends_with('\n') {
+            if new_text.ends_with('\n') {
+                stats.inserted += 1;
+                new_lines += 1;
+            } else {
+                stats.deleted += 1;
+                old_lines += 1;
+            }
+        }
         return HistogramDiff {
             ops,
-            old_lines: old_total,
-            new_lines: new_total,
+            old_lines,
+            new_lines,
             stats,
         };
     }
@@ -345,10 +380,24 @@ pub fn histogram_diff(old_text: &str, new_text: &str) -> HistogramDiff {
         }
     }
     stats.moves = detect_moves(&old, &new, &ops).len();
+    // Trailing-newline difference is a real difference the
+    // line model cannot see (proof26: "a" vs "a\n" scored
+    // similarity 1.0). Count it as one inserted/deleted
+    // phantom line in stats and totals.
+    let (mut old_lines, mut new_lines) = (old.len(), new.len());
+    if old_text.ends_with('\n') != new_text.ends_with('\n') {
+        if new_text.ends_with('\n') {
+            stats.inserted += 1;
+            new_lines += 1;
+        } else {
+            stats.deleted += 1;
+            old_lines += 1;
+        }
+    }
     HistogramDiff {
         ops,
-        old_lines: old.len(),
-        new_lines: new.len(),
+        old_lines,
+        new_lines,
         stats,
     }
 }

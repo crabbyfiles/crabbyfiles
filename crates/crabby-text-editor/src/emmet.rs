@@ -380,7 +380,10 @@ impl<'a> Parser<'a> {
             if !ok {
                 break;
             }
-            if is_tag && self.pos == start && !(b.is_ascii_alphabetic() || b == b'$') {
+            // A tag must start with a letter: "$" alone
+            // rendered <1></1> (proof26). Numbering may
+            // follow a letter (h$).
+            if is_tag && self.pos == start && !b.is_ascii_alphabetic() {
                 break;
             }
             self.pos += 1;
@@ -638,6 +641,15 @@ impl Renderer {
         let mut given: Vec<String> = Vec::new();
         for (name, value) in &el.attrs {
             let name = substitute(name, index);
+            // Duplicates can appear only after numbering
+            // substitution (data-$ vs data-1, proof26), and
+            // against id/class shorthand.
+            if given.iter().any(|g| g.eq_ignore_ascii_case(&name))
+                || (name.eq_ignore_ascii_case("id") && el.id.is_some())
+                || (name.eq_ignore_ascii_case("class") && !el.classes.is_empty())
+            {
+                return Err(err(0, format!("duplicate attribute '{name}'")));
+            }
             given.push(name.clone());
             match value {
                 Some(v) => {

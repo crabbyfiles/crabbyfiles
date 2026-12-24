@@ -251,6 +251,11 @@ pub fn fuzzy_rank(query: &str, candidates: &[String], limit: usize) -> Vec<(usiz
     let mut scored: Vec<(usize, FuzzyMatch, usize)> = Vec::new();
     for (i, cand) in candidates.iter().take(MAX_RANK_CANDIDATES).enumerate() {
         let cand_chars = cand.chars().take(MAX_CANDIDATE_CHARS + 1).count();
+        // Over-cap candidates do no DP; charging them
+        // starved later valid candidates (proof26).
+        if cand_chars > MAX_CANDIDATE_CHARS || query_chars > MAX_QUERY_CHARS {
+            continue;
+        }
         cells = cells.saturating_add(query_chars.saturating_mul(cand_chars));
         if cells > MAX_RANK_DP_CELLS {
             break;

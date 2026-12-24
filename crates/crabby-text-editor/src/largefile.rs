@@ -230,6 +230,9 @@ impl LineIndex {
     /// last line). Scans at most [`CHECKPOINT_EVERY`] lines
     /// from the nearest checkpoint.
     pub fn line_start(&self, bytes: &[u8], line: usize) -> usize {
+        // A longer mismatched buffer must not fabricate
+        // content past the indexed bytes (proof26).
+        let bytes = &bytes[..bytes.len().min(self.total_bytes)];
         let line = line.min(self.line_count.saturating_sub(1));
         let checkpoint = (line / CHECKPOINT_EVERY).min(self.checkpoints.len() - 1);
         let mut at = self.checkpoints[checkpoint].min(bytes.len());
@@ -250,6 +253,9 @@ impl LineIndex {
     /// CRLF's `\r`, matching `Document::line_range` on
     /// LF-normalised text.
     pub fn line_range(&self, bytes: &[u8], line: usize) -> (usize, usize) {
+        // A longer mismatched buffer must not fabricate
+        // content past the indexed bytes (proof26).
+        let bytes = &bytes[..bytes.len().min(self.total_bytes)];
         let start = self.line_start(bytes, line);
         let mut end = bytes[start..]
             .iter()
@@ -267,6 +273,9 @@ impl LineIndex {
     /// 0-based line containing byte `offset` (clamped). An
     /// offset on a `\n` belongs to the line it terminates.
     pub fn line_of_offset(&self, bytes: &[u8], offset: usize) -> usize {
+        // A longer mismatched buffer must not fabricate
+        // content past the indexed bytes (proof26).
+        let bytes = &bytes[..bytes.len().min(self.total_bytes)];
         let offset = offset.min(bytes.len());
         // Last checkpoint at or before offset.
         let checkpoint = self
@@ -291,6 +300,9 @@ impl LineIndex {
     /// `count` entries and the document end — the viewport
     /// extraction a lazy renderer needs.
     pub fn window(&self, bytes: &[u8], start: usize, count: usize) -> Vec<(usize, usize, usize)> {
+        // A longer mismatched buffer must not fabricate
+        // content past the indexed bytes (proof26).
+        let bytes = &bytes[..bytes.len().min(self.total_bytes)];
         let count = count.min(10_000);
         let mut out = Vec::with_capacity(count.min(self.line_count));
         let mut line = start.min(self.line_count);
