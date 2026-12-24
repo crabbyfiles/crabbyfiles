@@ -986,6 +986,77 @@ mod tests {
     }
 
     #[test]
+    fn chief1841_case_variant_kind_and_bool_round_trip() {
+        // Import already tolerates every neighbouring
+        // hand-edit framing (leading whitespace, whitespace
+        // around `=` and after the kind colon, BOM, lone
+        // CR), but the kind prefix and bool payload are
+        // matched case-sensitively: an editor that
+        // autocapitalizes (`Bool:True`, `STR:dark`) or a
+        // hand-written `TRUE` counted corrupt and the
+        // setting was lost — for the wrapper line, silently
+        // flipping back to the default. Kind/bool case is
+        // unambiguous framing: the str:/list: payload after
+        // the colon is data and stays byte-exact, and paths
+        // stay lowercase-only below.
+        let (settings, skipped) = ConfigEditorSettings::from_text_counted(
+            "config_editor.show_protected=False\n\
+             ui.theme=STR:Dark\n\
+             ui.recent=List:A|b\n\
+             ui.glass=Bool:True\n\
+             ui.muted=BOOL:FALSE\n\
+             ui.size=Num:5",
+        )
+        .unwrap();
+        assert_eq!(skipped, 0, "case-variant lines counted corrupt");
+        assert!(!settings.show_protected, "wrapper pref lost to case");
+        assert_eq!(
+            settings.tree.get("ui.theme"),
+            Some(&ConfigValue::Str("Dark".into())),
+            "str: payload case must stay exact"
+        );
+        assert_eq!(
+            settings.tree.get("ui.recent"),
+            Some(&ConfigValue::List(vec!["A".into(), "b".into()])),
+            "list: payload case must stay exact"
+        );
+        assert_eq!(
+            settings.tree.get("ui.glass"),
+            Some(&ConfigValue::Bool(true))
+        );
+        assert_eq!(
+            settings.tree.get("ui.muted"),
+            Some(&ConfigValue::Bool(false))
+        );
+        assert_eq!(settings.tree.get("ui.size"), Some(&ConfigValue::Number(5)));
+        // Case tolerance must not become a bypass: a
+        // case-variant duplicate still counts (first wins),
+        // case-variant protected/reserved lines still
+        // refuse, an uppercase path stays corrupt (paths
+        // are lowercase-only, so no protected-key alias),
+        // and near-miss kinds/payloads stay corrupt.
+        let (tree, skipped) = ConfigTree::import(
+            "ui.glass=bool:true\n\
+             ui.glass=Bool:False\n\
+             system.version=NUM:1\n\
+             config_editor.show_protected.x=Bool:True\n\
+             UI.theme=str:dark\n\
+             ui.a=bool:Truex\n\
+             ui.b=strue:dark\n\
+             ui.c=bool:yes",
+        )
+        .unwrap();
+        assert_eq!(
+            tree.get("ui.glass"),
+            Some(&ConfigValue::Bool(true)),
+            "case-variant duplicate overrode the first value"
+        );
+        assert_eq!(tree.get("system.version"), None);
+        assert_eq!(tree.entries.len(), 1);
+        assert_eq!(skipped, 7);
+    }
+
+    #[test]
     fn proof8_remove_protected_subtree_empty_still_refused() {
         let mut tree = ConfigTree::default();
         assert!(matches!(
