@@ -325,9 +325,14 @@ pub fn mean_velocity_from_flow23(flow_m3_s: f64, diameter_m: f64) -> Option<f64>
     if !nonnegative23(flow_m3_s, 1.0e12) || !positive23(diameter_m, 1.0e6) {
         return None;
     }
-    // Sequential division: the area pi d^2/4 is subnormal
-    // for tiny d and its rounding poisoned the quotient.
-    ok23(4.0 * flow_m3_s / std::f64::consts::PI / diameter_m / diameter_m)
+    // Scaled: sequential division still passed a
+    // subnormal flow through the subnormal grid at
+    // 4 Q / pi before the diameter factors restored
+    // range (proof 28).
+    ok23(scaled_prod_div23(
+        &[4.0, flow_m3_s],
+        &[std::f64::consts::PI, diameter_m, diameter_m],
+    ))
 }
 
 /// Volumetric flow from mean velocity in a circular pipe.
@@ -335,9 +340,12 @@ pub fn flow_from_velocity23(velocity_m_s: f64, diameter_m: f64) -> Option<f64> {
     if !nonnegative23(velocity_m_s, 1.0e6) || !positive23(diameter_m, 1.0e6) {
         return None;
     }
-    // Sequential multiplication, as in
-    // mean_velocity_from_flow23: no subnormal area.
-    ok23(std::f64::consts::PI / 4.0 * velocity_m_s * diameter_m * diameter_m)
+    // Scaled: pi/4 * v landed subnormal for subnormal
+    // v although d^2 restores range (proof 28).
+    ok23(scaled_prod_div23(
+        &[std::f64::consts::PI, velocity_m_s, diameter_m, diameter_m],
+        &[4.0],
+    ))
 }
 
 /// Hydraulic diameter of a rectangular duct, `2ab/(a+b)`.
@@ -375,10 +383,19 @@ pub fn residence_time23(volume_m3: f64, flow_m3_s: f64) -> Option<f64> {
 /// to fall to `fraction` of its start under clean inflow,
 /// `-(V/Q) ln(fraction)`, seconds.
 pub fn washout_time23(volume_m3: f64, flow_m3_s: f64, fraction: f64) -> Option<f64> {
-    if !positive23(fraction, 1.0) {
+    if !nonnegative23(volume_m3, 1.0e15)
+        || !positive23(flow_m3_s, 1.0e12)
+        || !positive23(fraction, 1.0)
+    {
         return None;
     }
-    ok23(-residence_time23(volume_m3, flow_m3_s)? * fraction.ln())
+    // Scaled directly, not via residence time: V/Q can
+    // overflow although -ln(fraction) restores the
+    // washout (proof 28).
+    ok23(scaled_prod_div23(
+        &[volume_m3, -fraction.ln()],
+        &[flow_m3_s],
+    ))
 }
 
 /// Torricelli efflux velocity under a head, `sqrt(2 g h)`.
@@ -386,7 +403,9 @@ pub fn torricelli_velocity23(head_m: f64) -> Option<f64> {
     if !nonnegative23(head_m, 1.0e6) {
         return None;
     }
-    ok23((2.0 * STANDARD_GRAVITY23 * head_m).sqrt())
+    // sqrt of sides: 2 g h landed subnormal although
+    // its root is normal (proof 28).
+    ok23((2.0 * STANDARD_GRAVITY23).sqrt() * head_m.sqrt())
 }
 
 /// Orifice flow `Cd A sqrt(2 g h)`, m^3/s.
@@ -394,7 +413,14 @@ pub fn orifice_flow23(discharge_coeff: f64, orifice_area_m2: f64, head_m: f64) -
     if !positive23(discharge_coeff, 1.0) || !positive23(orifice_area_m2, 1.0e9) {
         return None;
     }
-    ok23(discharge_coeff * orifice_area_m2 * torricelli_velocity23(head_m)?)
+    ok23(scaled_prod_div23(
+        &[
+            discharge_coeff,
+            orifice_area_m2,
+            torricelli_velocity23(head_m)?,
+        ],
+        &[],
+    ))
 }
 
 /// Time for a prismatic tank (cross-section `tank_area_m2`)
@@ -422,13 +448,17 @@ pub fn tank_drain_time23(
     // (h0-h1)/(sqrt(h0)+sqrt(h1)): the direct difference
     // cancels for close heads. Sequential division keeps
     // the denominator product from underflowing.
-    ok23(
-        2.0 * tank_area_m2 * (h0_m - h1_m)
-            / (h0_m.sqrt() + h1_m.sqrt())
-            / discharge_coeff
-            / orifice_area_m2
-            / (2.0 * STANDARD_GRAVITY23).sqrt(),
-    )
+    // Scaled: the numerator underflowed although the
+    // equally tiny denominator restores it (proof 28).
+    ok23(scaled_prod_div23(
+        &[2.0, tank_area_m2, h0_m - h1_m],
+        &[
+            h0_m.sqrt() + h1_m.sqrt(),
+            discharge_coeff,
+            orifice_area_m2,
+            (2.0 * STANDARD_GRAVITY23).sqrt(),
+        ],
+    ))
 }
 
 /// Head remaining after draining a prismatic tank for
@@ -449,8 +479,17 @@ pub fn tank_head_after23(
     {
         return None;
     }
-    let drop = discharge_coeff * orifice_area_m2 * (2.0 * STANDARD_GRAVITY23).sqrt() * elapsed_secs
-        / (2.0 * tank_area_m2);
+    // Scaled: Cd * a underflowed to a false zero drop
+    // although t / A restores it (proof 28).
+    let drop = scaled_prod_div23(
+        &[
+            discharge_coeff,
+            orifice_area_m2,
+            (2.0 * STANDARD_GRAVITY23).sqrt(),
+            elapsed_secs,
+        ],
+        &[2.0, tank_area_m2],
+    );
     let root = (h0_m.sqrt() - drop).max(0.0);
     ok23(root * root)
 }
@@ -490,7 +529,12 @@ pub fn pump_power23(
     {
         return None;
     }
-    ok23(density_kg_m3 * STANDARD_GRAVITY23 * flow_m3_s * head_m / efficiency)
+    // Scaled: rho g Q landed subnormal although
+    // H / eta restores range (proof 28).
+    ok23(scaled_prod_div23(
+        &[density_kg_m3, STANDARD_GRAVITY23, flow_m3_s, head_m],
+        &[efficiency],
+    ))
 }
 
 /// Head a pump of given shaft power can sustain at a flow.
@@ -507,7 +551,12 @@ pub fn pump_head_from_power23(
     {
         return None;
     }
-    ok23(power_w * efficiency / (density_kg_m3 * STANDARD_GRAVITY23 * flow_m3_s))
+    // Scaled: rho g Q underflowed to a false inf
+    // denominator (proof 28).
+    ok23(scaled_prod_div23(
+        &[power_w, efficiency],
+        &[density_kg_m3, STANDARD_GRAVITY23, flow_m3_s],
+    ))
 }
 
 /// Velocity head `v^2 / (2g)`, metres.
@@ -531,7 +580,9 @@ pub fn pitot_velocity23(delta_p_pa: f64, density_kg_m3: f64) -> Option<f64> {
     if !nonnegative23(delta_p_pa, 1.0e12) || !positive23(density_kg_m3, 1.0e6) {
         return None;
     }
-    ok23((2.0 * delta_p_pa / density_kg_m3).sqrt())
+    // sqrt of sides: 2 dp / rho over/underflowed
+    // although its root is representable (proof 28).
+    ok23((2.0 * delta_p_pa).sqrt() / density_kg_m3.sqrt())
 }
 
 /// Venturi flow from the throat pressure drop:
@@ -552,12 +603,22 @@ pub fn venturi_flow23(
     {
         return None;
     }
-    let beta2 = (throat_area_m2 / inlet_area_m2).powi(2);
-    ok23(
-        discharge_coeff
-            * throat_area_m2
-            * (2.0 * delta_p_pa / (density_kg_m3 * (1.0 - beta2))).sqrt(),
-    )
+    // Factored: 1 - (A2/A1)^2 cancels for a throat near
+    // the inlet; writing it as (A1-A2)(A1+A2)/A1^2
+    // leaves sqrt sides and a scaled product (proof 28).
+    ok23(scaled_prod_div23(
+        &[
+            discharge_coeff,
+            throat_area_m2,
+            inlet_area_m2,
+            (2.0 * delta_p_pa).sqrt(),
+        ],
+        &[
+            density_kg_m3.sqrt(),
+            (inlet_area_m2 - throat_area_m2).sqrt(),
+            (inlet_area_m2 + throat_area_m2).sqrt(),
+        ],
+    ))
 }
 
 /// Darcy-Weisbach head loss `f (L/D) v^2/(2g)`, metres.
@@ -573,7 +634,14 @@ pub fn darcy_head_loss23(
     {
         return None;
     }
-    ok23(friction_factor * (length_m / diameter_m) * velocity_head23(velocity_m_s)?)
+    velocity_head23(velocity_m_s)?;
+    // Scaled with v^2 expanded: L/D overflowed and v^2
+    // underflowed in the formed factors although the
+    // loss is representable (proof 28).
+    ok23(scaled_prod_div23(
+        &[friction_factor, length_m, velocity_m_s, velocity_m_s],
+        &[diameter_m, 2.0 * STANDARD_GRAVITY23],
+    ))
 }
 
 /// Darcy-Weisbach pressure drop, pascals.
@@ -584,14 +652,27 @@ pub fn darcy_pressure_drop23(
     velocity_m_s: f64,
     density_kg_m3: f64,
 ) -> Option<f64> {
-    if !positive23(density_kg_m3, 1.0e6) {
+    if !positive23(density_kg_m3, 1.0e6)
+        || !nonnegative23(friction_factor, 10.0)
+        || !nonnegative23(length_m, 1.0e9)
+        || !positive23(diameter_m, 1.0e6)
+        || !nonnegative23(velocity_m_s, 1.0e6)
+    {
         return None;
     }
-    ok23(
-        density_kg_m3
-            * STANDARD_GRAVITY23
-            * darcy_head_loss23(friction_factor, length_m, diameter_m, velocity_m_s)?,
-    )
+    // Scaled directly (g cancels), not via the head
+    // loss: that can overflow although rho brings the
+    // pressure drop back (proof 28).
+    ok23(scaled_prod_div23(
+        &[
+            density_kg_m3,
+            friction_factor,
+            length_m,
+            velocity_m_s,
+            velocity_m_s,
+        ],
+        &[2.0, diameter_m],
+    ))
 }
 
 /// Minor (fitting) head loss `K v^2/(2g)`, metres.
@@ -599,7 +680,14 @@ pub fn minor_loss23(loss_coeff: f64, velocity_m_s: f64) -> Option<f64> {
     if !nonnegative23(loss_coeff, 1.0e6) {
         return None;
     }
-    ok23(loss_coeff * velocity_head23(velocity_m_s)?)
+    velocity_head23(velocity_m_s)?;
+    // Scaled with v^2 expanded: the formed velocity
+    // head landed deep subnormal although K restores
+    // it (proof 28).
+    ok23(scaled_prod_div23(
+        &[loss_coeff, velocity_m_s, velocity_m_s],
+        &[2.0 * STANDARD_GRAVITY23],
+    ))
 }
 
 /// Laminar Darcy friction factor `64 / Re`.
@@ -691,10 +779,19 @@ pub fn hagen_poiseuille_flow23(
     {
         return None;
     }
-    ok23(
-        std::f64::consts::PI * diameter_m.powi(4) * delta_p_pa
-            / (128.0 * dynamic_viscosity_pa_s * length_m),
-    )
+    // Scaled with D^4 expanded: D^4 and mu L both
+    // underflowed to a 0/0 refusal (proof 28).
+    ok23(scaled_prod_div23(
+        &[
+            std::f64::consts::PI,
+            diameter_m,
+            diameter_m,
+            diameter_m,
+            diameter_m,
+            delta_p_pa,
+        ],
+        &[128.0, dynamic_viscosity_pa_s, length_m],
+    ))
 }
 
 /// Hagen-Poiseuille pressure drop at a given flow, pascals.
@@ -711,10 +808,16 @@ pub fn hagen_poiseuille_pressure_drop23(
     {
         return None;
     }
-    ok23(
-        128.0 * dynamic_viscosity_pa_s * length_m * flow_m3_s
-            / (std::f64::consts::PI * diameter_m.powi(4)),
-    )
+    ok23(scaled_prod_div23(
+        &[128.0, dynamic_viscosity_pa_s, length_m, flow_m3_s],
+        &[
+            std::f64::consts::PI,
+            diameter_m,
+            diameter_m,
+            diameter_m,
+            diameter_m,
+        ],
+    ))
 }
 
 /// Wall shear stress in a pipe from the pressure gradient,
@@ -726,7 +829,12 @@ pub fn pipe_wall_shear23(delta_p_pa: f64, diameter_m: f64, length_m: f64) -> Opt
     {
         return None;
     }
-    ok23(delta_p_pa * diameter_m / (4.0 * length_m))
+    // Scaled: dp D landed subnormal although 4 L
+    // restores range (proof 28).
+    ok23(scaled_prod_div23(
+        &[delta_p_pa, diameter_m],
+        &[4.0, length_m],
+    ))
 }
 
 /// Laminar entrance length, about `0.05 Re D`, metres.
@@ -755,10 +863,20 @@ pub fn manning_flow23(
     hydraulic_radius_m: f64,
     slope: f64,
 ) -> Option<f64> {
-    if !nonnegative23(area_m2, 1.0e12) {
+    if !positive23(manning_n, 10.0)
+        || !nonnegative23(area_m2, 1.0e12)
+        || !positive23(hydraulic_radius_m, 1.0e6)
+        || !nonnegative23(slope, 10.0)
+    {
         return None;
     }
-    ok23(area_m2 * manning_velocity23(manning_n, hydraulic_radius_m, slope)?)
+    // Scaled directly, not via the velocity: that can
+    // overflow although a tiny area restores the flow
+    // (proof 28).
+    ok23(scaled_prod_div23(
+        &[area_m2, hydraulic_radius_m.powf(2.0 / 3.0), slope.sqrt()],
+        &[manning_n],
+    ))
 }
 
 /// Hydraulic radius of a rectangular open channel of width
@@ -767,7 +885,12 @@ pub fn hydraulic_radius_rect_channel23(width_m: f64, depth_m: f64) -> Option<f64
     if !positive23(width_m, 1.0e6) || !positive23(depth_m, 1.0e6) {
         return None;
     }
-    ok23(width_m * depth_m / (width_m + 2.0 * depth_m))
+    // Scaled: b y underflowed although b + 2y is
+    // equally tiny (proof 28).
+    ok23(scaled_prod_div23(
+        &[width_m, depth_m],
+        &[width_m + 2.0 * depth_m],
+    ))
 }
 
 /// Chezy velocity `C sqrt(R S)`, m/s.
@@ -778,7 +901,12 @@ pub fn chezy_velocity23(chezy_c: f64, hydraulic_radius_m: f64, slope: f64) -> Op
     {
         return None;
     }
-    ok23(chezy_c * (hydraulic_radius_m * slope).sqrt())
+    // sqrt of sides: R S underflowed although its
+    // root is representable (proof 28).
+    ok23(scaled_prod_div23(
+        &[chezy_c, hydraulic_radius_m.sqrt(), slope.sqrt()],
+        &[],
+    ))
 }
 
 /// Critical depth in a rectangular channel for discharge
@@ -787,7 +915,10 @@ pub fn critical_depth_rect23(flow_per_width_m2_s: f64) -> Option<f64> {
     if !nonnegative23(flow_per_width_m2_s, 1.0e9) {
         return None;
     }
-    ok23((flow_per_width_m2_s * flow_per_width_m2_s / STANDARD_GRAVITY23).cbrt())
+    // (q^2/g)^(1/3) as (q/sqrt(g))^(2/3): q^2
+    // underflowed although the depth is representable
+    // (proof 28).
+    ok23((flow_per_width_m2_s / STANDARD_GRAVITY23.sqrt()).powf(2.0 / 3.0))
 }
 
 /// Froude number `v / sqrt(g depth)` for open-channel flow.
@@ -815,7 +946,12 @@ pub fn rect_weir_flow23(weir_coeff: f64, crest_length_m: f64, head_m: f64) -> Op
     {
         return None;
     }
-    ok23(weir_coeff * crest_length_m * head_m.powf(1.5))
+    // Scaled: Cw L landed subnormal although H^1.5
+    // restores range (proof 28).
+    ok23(scaled_prod_div23(
+        &[weir_coeff, crest_length_m, head_m.powf(1.5)],
+        &[],
+    ))
 }
 
 /// V-notch weir flow

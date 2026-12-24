@@ -119,7 +119,7 @@ mod tests {
         // Guard: zeta = 0.5 overshoots about 16.3%.
         close_rel(
             overshoot_fraction22(0.5).unwrap(),
-            0.163_033_534_039_549_2,
+            0.163_033_534_821_580_465,
             1.0e-12,
         );
     }
@@ -205,20 +205,16 @@ mod tests {
     #[test]
     fn proof28_tank_head_after_scaled() {
         use crate::leap23::tank_head_after23;
-        // Cd * a underflows to 0, so the drop read 0 and
-        // the tank never drained; the true drop is
-        // enormous (tiny tank, long elapsed) and the
-        // head is exactly 0.
-        assert_eq!(
-            tank_head_after23(
-                f64::MIN_POSITIVE,
-                f64::MIN_POSITIVE,
-                f64::MIN_POSITIVE,
-                1.0,
-                1.0e12,
-            )
-            .unwrap(),
-            0.0
+        // Cd * a landed subnormal although t / A brings
+        // the drop back to O(1); the grid-rounded drop
+        // left the head about 1e-4 low. (An earlier seed
+        // with Cd = a = A = MIN_POSITIVE was dropped:
+        // the caps bound the true drop to ~1e-296 there,
+        // so the tank genuinely does not drain.)
+        close_rel(
+            tank_head_after23(f64::MIN_POSITIVE, 1.0e-160, 1.234_567_89e-160, 4.0, 1.0e12).unwrap(),
+            0.595_034_501_999_975_73,
+            1.0e-12,
         );
     }
 
@@ -241,7 +237,7 @@ mod tests {
         // Guard: f (L/D) v^2/(2g) = 0.02*100*4/19.6133.
         close_rel(
             darcy_head_loss23(0.02, 100.0, 1.0, 2.0).unwrap(),
-            0.407_886_485_197_927_1,
+            0.407_886_485_191_171_321,
             1.0e-12,
         );
     }
