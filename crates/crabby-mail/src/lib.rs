@@ -763,8 +763,15 @@ pub fn is_valid_email(email: &str) -> bool {
 /// members are flattened. An unterminated `<` or domain literal
 /// (`@[...`) drops that entry and resyncs at the next
 /// comma/semicolon, so one broken entry cannot swallow the rest
-/// of the field.
+/// of the field. An unterminated comment or quote opened after
+/// a complete entry resyncs the same way, but only once it is
+/// known never to close: a separator inside a closed
+/// comment/quote is data, never a resync point.
 pub fn parse_address_list(raw: &str) -> Vec<Address> {
+    parse_address_list_inner(raw, 0)
+}
+
+fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
     // Bound the scan itself: a header value is already capped,
     // but this is also called on typed compose input.
     let raw: String = raw.chars().take(64 * 1024).collect();
@@ -802,6 +809,21 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
     // sets this, so its separators stay tag data. Reset at
     // every separator/group label, like `angle_closed`.
     let mut tag_after_mailbox = false;
+    // Resync point for a comment/quote opened after a
+    // complete entry (closed angle-addr, or a complete bare
+    // mailbox token): `(keep_entry, is_comment, entry, tail)`.
+    // A ','/';' inside a comment/quote can be legitimate
+    // data, so unlike '<'/tag resync this cannot fire at
+    // the separator itself; the tail is recorded and only
+    // used at end of field if the comment/quote never
+    // closed, so closed comment/quote data is never
+    // extracted. `keep_entry` preserves the broken entry's
+    // closed reading: a bare mailbox before a comment
+    // parses, while trailing comment/quote material after
+    // an angle-addr and a quote after a bare mailbox are
+    // refused. Cleared when the comment/quote closes and at
+    // every separator/group label, so it can never go stale.
+    let mut resync: Option<(bool, bool, String, String)> = None;
     let mut comment_depth = 0i32;
     let mut escaped = false;
     // Inside an RFC 5322 group (`Team: a@x, b@y;`): the label
@@ -811,7 +833,20 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
     // bool would leave an inner label (`Outer: Inner: a@x;`)
     // as data and lose the inner group's first member.
     let mut group_depth = 0i32;
+    // Whether the entry read so far is complete enough that
+    // a comment/quote opening now is trailing material, not
+    // part of the entry still being read.
+    fn entry_is_complete(cur: &str, angle_closed: bool) -> bool {
+        angle_closed
+            || cur
+                .split([' ', '\t'])
+                .rfind(|token| !token.is_empty())
+                .is_some_and(is_valid_email)
+    }
     for ch in raw.chars() {
+        if let Some((_, _, _, tail)) = &mut resync {
+            tail.push(ch);
+        }
         if comment_depth > 0 {
             // RFC 5322 comments `(like this)` carry no address;
             // drop them (nested, backslash-escaped) so a comment
@@ -828,6 +863,8 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
                     comment_depth -= 1;
                     if comment_depth == 0 {
                         cur.push(' ');
+                        // Closed: its separators were data.
+                        resync = None;
                     }
                 }
                 _ => escaped = false,
@@ -860,6 +897,16 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
             // ('[' only pushes outside quotes), so the
             // closing quote is never bracket-guarded away.
             '"' if bracket_stack.is_empty() => {
+                if in_quotes {
+                    // Closed: its separators were data.
+                    resync = None;
+                } else if entry_is_complete(&cur, angle_closed) {
+                    // Trailing quote after a complete entry:
+                    // record a resync point in case it never
+                    // closes. The entry itself is refused
+                    // either way, as closed.
+                    resync = Some((false, false, cur.clone(), String::new()));
+                }
                 in_quotes = !in_quotes;
                 cur.push(ch);
                 escaped = false;
@@ -883,7 +930,17 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
                 bracket_stack.pop();
                 cur.push(ch);
             }
-            '(' if !in_quotes && bracket_stack.is_empty() => comment_depth = 1,
+            '(' if !in_quotes && bracket_stack.is_empty() => {
+                if entry_is_complete(&cur, angle_closed) {
+                    // Trailing comment after a complete entry:
+                    // record a resync point in case it never
+                    // closes. A bare mailbox before it parses,
+                    // as with a closed comment; trailing
+                    // comment after an angle-addr is refused.
+                    resync = Some((!angle_closed, true, cur.clone(), String::new()));
+                }
+                comment_depth = 1;
+            }
             '<' if !in_quotes => {
                 depth = (depth + 1).min(8);
                 cur.push(ch);
@@ -914,6 +971,7 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
                     cur.clear();
                     angle_closed = false;
                     tag_after_mailbox = false;
+                    resync = None;
                     group_depth += 1;
                 } else {
                     cur.push(ch);
@@ -948,6 +1006,7 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
                 }
                 angle_closed = false;
                 tag_after_mailbox = false;
+                resync = None;
                 group_depth = (group_depth - 1).max(0);
                 if parts.len() >= MAX_ADDRESSES_PER_FIELD {
                     break;
@@ -979,6 +1038,7 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
                 }
                 angle_closed = false;
                 tag_after_mailbox = false;
+                resync = None;
                 if parts.len() >= MAX_ADDRESSES_PER_FIELD {
                     break;
                 }
@@ -997,11 +1057,53 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
     {
         parts.push(cur);
     }
-    parts
+    let mut addresses: Vec<Address> = parts
         .iter()
         .filter_map(|p| Address::parse(p))
         .take(MAX_ADDRESSES_PER_FIELD)
-        .collect()
+        .collect();
+    // Unterminated comment/quote after a complete entry: it
+    // never closed, so the first unescaped separator at its
+    // outer level was a list separator after all, not data.
+    // Resync there instead of losing every neighbour after
+    // it. No separator in the tail: still dropped whole.
+    // Depth-bounded so a field of nested unterminated tails
+    // cannot recurse without limit.
+    if (in_quotes || comment_depth > 0) && resync_depth < 8 {
+        if let Some((keep_entry, is_comment, entry, tail)) = resync {
+            let mut tail_depth = 1i32;
+            let mut tail_escaped = false;
+            let mut resync_at = None;
+            for (i, ch) in tail.char_indices() {
+                if tail_escaped {
+                    tail_escaped = false;
+                } else if ch == '\\' {
+                    tail_escaped = true;
+                } else if is_comment && ch == '(' {
+                    tail_depth += 1;
+                } else if is_comment && ch == ')' {
+                    tail_depth -= 1;
+                } else if (ch == ',' || ch == ';') && tail_depth == 1 {
+                    resync_at = Some(i + ch.len_utf8());
+                    break;
+                }
+            }
+            if let Some(at) = resync_at {
+                if keep_entry && addresses.len() < MAX_ADDRESSES_PER_FIELD {
+                    if let Some(address) = Address::parse(&entry) {
+                        addresses.push(address);
+                    }
+                }
+                for address in parse_address_list_inner(&tail[at..], resync_depth + 1) {
+                    if addresses.len() >= MAX_ADDRESSES_PER_FIELD {
+                        break;
+                    }
+                    addresses.push(address);
+                }
+            }
+        }
+    }
+    addresses
 }
 
 // ---------- accounts and folders ----------
@@ -11745,6 +11847,185 @@ mod address_list_corpus_912_tests {
         ];
         for (raw, expected) in cases {
             assert_eq!(emails(raw), *expected, "input {raw:?}");
+        }
+    }
+
+    /// Issue #912 follow-up: an unterminated comment or quote
+    /// opened after a complete entry must not swallow the
+    /// rest of the field. Unlike an unterminated '<' or tag,
+    /// a ','/';' inside a comment/quote can be legitimate
+    /// data, so resync is only sound once the comment/quote
+    /// is known never to close: addresses inside a closed
+    /// comment/quote are data and must never be extracted.
+    /// The broken entry keeps its existing reading (a bare
+    /// mailbox before a comment parses, as with a closed
+    /// comment; trailing comment/quote material after an
+    /// angle-addr, or a quote after a bare mailbox, is
+    /// refused, as closed); its neighbours survive. With no
+    /// complete entry before the opener, or no separator
+    /// inside the unterminated tail, the tail stays
+    /// untrusted exactly as the corpus above pins.
+    #[test]
+    fn issue912_unterminated_comment_or_quote_after_complete_entry_resyncs() {
+        let cases: &[(&str, &[&str])] = &[
+            // Unterminated comment after a bare mailbox: the
+            // mailbox and the neighbours after the separator
+            // inside the comment all survive.
+            (
+                "maya@example.com (tag, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "maya@example.com (tag; sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "x@w.com, maya@example.com (tag, sam@example.com, lee@example.com",
+                &[
+                    "x@w.com",
+                    "maya@example.com",
+                    "sam@example.com",
+                    "lee@example.com",
+                ],
+            ),
+            (
+                "Team: maya@example.com (tag; sam@example.com;",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "maya@[127.0.0.1] (tag, sam@example.com",
+                &["maya@[127.0.0.1]", "sam@example.com"],
+            ),
+            (
+                "\"a,b\"@example.com (tag, sam@example.com",
+                &["\"a,b\"@example.com", "sam@example.com"],
+            ),
+            // A second unterminated comment in the recovered
+            // tail resyncs the same way.
+            (
+                "maya@example.com (tag, sam@example.com (note, lee@example.com",
+                &["maya@example.com", "sam@example.com", "lee@example.com"],
+            ),
+            // Trailing comment/quote after an angle-addr and
+            // a quote after a bare mailbox keep their closed
+            // reading: that entry is refused, neighbours kept.
+            (
+                "Maya <maya@example.com> (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "Maya <maya@example.com> \"tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@example.com \"tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@example.com \"tag; sam@example.com",
+                &["sam@example.com"],
+            ),
+            // Junk before the mailbox: entry refused as
+            // closed, neighbour recovered.
+            (
+                "Maya maya@example.com (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // Closed comment/quote data is never extracted,
+            // however address-shaped it is.
+            (
+                "maya@example.com (see sam@example.com, lee@example.com), bob@example.com",
+                &["maya@example.com", "bob@example.com"],
+            ),
+            (
+                "maya@example.com \"tag, sam@example.com\", bob@example.com",
+                &["bob@example.com"],
+            ),
+            (
+                "maya@example.com (tag (inner, sam@example.com), lee@example.com), bob@example.com",
+                &["maya@example.com", "bob@example.com"],
+            ),
+            // Escaped separators are data; an escaped
+            // backslash does not escape the separator after it.
+            (
+                r"maya@example.com (tag\, still, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                r"maya@example.com (tag\\, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (r"maya@example.com (tag\, sam@example.com", &[]),
+            (r#"maya@example.com "tag\, sam@example.com"#, &[]),
+            (
+                r#"maya@example.com "tag\\, sam@example.com"#,
+                &["sam@example.com"],
+            ),
+            // A separator inside a nested comment is nested
+            // data; one at the outer level resyncs.
+            ("maya@example.com (tag (inner, sam@example.com", &[]),
+            (
+                "maya@example.com (tag (inner) , sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            // No complete entry before the opener: the
+            // unterminated tail stays untrusted (corpus rule).
+            ("(tag, sam@example.com", &[]),
+            ("Maya (tag, sam@example.com", &[]),
+            ("\"tag, sam@example.com", &[]),
+            ("Maya \"tag, sam@example.com", &[]),
+            // No separator inside the tail: dropped whole.
+            ("maya@example.com (tag", &[]),
+            ("maya@example.com \"tag", &[]),
+            // A closed comment/quote must not leave a stale
+            // resync point for a later unterminated tail.
+            (
+                "maya@example.com (tag), (unterminated, sam@example.com",
+                &["maya@example.com"],
+            ),
+            (
+                "maya@example.com \"tag\", \"unterminated, sam@example.com",
+                &[],
+            ),
+            // Plain entries and closed comments are unchanged.
+            (
+                "maya@example.com (Maya), sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "maya@example.com, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(emails(raw), *expected, "input {raw:?}");
+        }
+        // Seeded placement: however many completed entries
+        // precede it, the entries after the separator inside
+        // the unterminated comment survive.
+        let mut state: u64 = 0x9120_2026_1811;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..64 {
+            let before = (next() % 5) as usize;
+            let after = 1 + (next() % 5) as usize;
+            let mut raw = String::new();
+            let mut expected: Vec<String> = Vec::new();
+            for i in 0..before {
+                raw.push_str(&format!("pre{i}@example.com, "));
+                expected.push(format!("pre{i}@example.com"));
+            }
+            raw.push_str("maya@example.com (tag");
+            expected.push("maya@example.com".to_string());
+            for i in 0..after {
+                raw.push_str(&format!(", post{i}@example.com"));
+                expected.push(format!("post{i}@example.com"));
+            }
+            assert_eq!(emails(&raw), expected, "input {raw:?}");
         }
     }
 }
