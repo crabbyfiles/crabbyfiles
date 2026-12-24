@@ -1042,6 +1042,78 @@ fn expand_rrule2_capped(
             };
             let budget_exceeded = candidates_per_period > *work_budget;
             *work_budget = work_budget.saturating_sub(candidates_per_period);
+            // Every candidate in a period shares the
+            // period's local date and hour (and minute /
+            // second for the finer frequencies), so when
+            // those coarser BY filters already fail, no
+            // candidate can match: skip generating and
+            // civil-converting thousands of doomed
+            // candidates per period. Budget accounting and
+            // the until/budget exits below are unchanged,
+            // as is the stop-on-until outcome when the
+            // budget runs out mid-period (proof 26: the
+            // Feb-31 work-budget expansion took ~5 s of
+            // candidate churn in debug builds).
+            let skip_period = base
+                .checked_sub(offset_min as i64 * 60)
+                .and_then(|base_instant| {
+                    let c = checked_civil_from_unix(base_instant, offset_min)?;
+                    let date = CivilDate::new(c.year, c.month, c.day)?;
+                    let coarse_matches = (rule.by_month.is_empty()
+                        || rule.by_month.contains(&c.month))
+                        && month_day_matches2(date, &rule.by_month_day)
+                        && year_day_matches(date, &rule.by_year_day)
+                        && (rule.by_day.is_empty()
+                            || rule
+                                .by_day
+                                .iter()
+                                .any(|bd| bd.ordinal.is_none() && bd.weekday == c.weekday))
+                        && (rule.by_hour.is_empty() || rule.by_hour.contains(&c.hour))
+                        && (rule.freq == Rrule2Freq::Hourly
+                            || rule.by_minute.is_empty()
+                            || rule.by_minute.contains(&c.minute))
+                        && (rule.freq != Rrule2Freq::Secondly
+                            || rule.by_second.is_empty()
+                            || rule.by_second.contains(&c.second));
+                    if coarse_matches {
+                        return None;
+                    }
+                    if budget_exceeded {
+                        // The unskipped loop would stop (and
+                        // return what it has) if a candidate
+                        // past DTSTART also passes UNTIL;
+                        // only skip when that cannot happen.
+                        let max_within = match rule.freq {
+                            Rrule2Freq::Hourly => {
+                                minutes.iter().max().copied().unwrap_or(0) * 60
+                                    + seconds.iter().max().copied().unwrap_or(0)
+                            }
+                            Rrule2Freq::Minutely => seconds.iter().max().copied().unwrap_or(0),
+                            _ => 0,
+                        };
+                        let max_instant = base_instant.checked_add(max_within)?;
+                        if rule
+                            .until_unix
+                            .is_some_and(|u| max_instant > dtstart_unix && max_instant > u)
+                        {
+                            return None;
+                        }
+                    }
+                    Some(())
+                })
+                .is_some();
+            if skip_period {
+                if rule
+                    .until_unix
+                    .is_some_and(|u| base - offset_min as i64 * 60 > u)
+                {
+                    break;
+                }
+                if budget_exceeded {
+                    return None;
+                }
+                continue;
+            }
             // base is local-as-UTC; convert candidates back.
             let mut instants: Vec<i64> = Vec::new();
             for &minute in &minutes {
