@@ -1412,6 +1412,27 @@ mod tests {
     }
 
     #[test]
+    fn seeded_mac_plist_non_element_markup_is_not_entries() {
+        // Comments and processing instructions are not elements
+        // anywhere in the scan (the sibling #1093 left for a later
+        // pass): a fake <array> spelled inside one before the real
+        // top array must not become the entry list, <string>
+        // markup inside a PI at array level is not an entry, and
+        // a PI inside a <string> contributes nothing (its content
+        // must not end the entry early or leak into the path).
+        let text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                    <!-- <array><string>/comment-array.txt</string></array> -->\n\
+                    <?note <array><string>/pi-array.txt</string></array> ?>\n\
+                    <plist version=\"1.0\"><array>\n\
+                    <?note > <string>/pi-entry.txt</string> ?>\n\
+                    <string>/tmp/a<?pi > </string> ?>b.txt</string>\n\
+                    <string>/real.txt</string>\n\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(parsed.paths, paths(&["/tmp/ab.txt", "/real.txt"]));
+    }
+
+    #[test]
     fn caps_and_dedupe() {
         let mut text = String::from("copy\n");
         for i in 0..(MAX_CLIPBOARD_PATHS + 5) {
