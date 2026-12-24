@@ -422,6 +422,14 @@ impl ConfigTree {
             }
             let ok = (|| {
                 let (path, value) = line.split_once('=')?;
+                // Whitespace around `=` is framing, as with
+                // the leading line whitespace above: valid
+                // paths contain none, and a typed value must
+                // start with its kind prefix, so trimming here
+                // cannot eat str:/list: data (that starts
+                // after the colon and stays exact).
+                let path = path.trim_end();
+                let value = value.trim_start();
                 // Duplicate keys: first wins, later copies are
                 // counted skipped instead of silently
                 // overriding the earlier value.
@@ -521,7 +529,10 @@ impl ConfigEditorSettings {
         let mut seen_wrapper = false;
         let mut rest = Vec::new();
         for line in config_lines(text) {
-            match line.trim().split_once('=') {
+            // Same `=` framing as ConfigTree::import: a space
+            // before it must not make the wrapper line fall
+            // through to the tree and flip the pref to default.
+            match line.trim().split_once('=').map(|(k, v)| (k.trim_end(), v)) {
                 Some(("config_editor.show_protected", v)) => match v.trim() {
                     "true" | "false" if !seen_wrapper => {
                         seen_wrapper = true;
