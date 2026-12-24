@@ -133,17 +133,17 @@ mod tests {
     #[test]
     fn proof27_cockcroft_female_factor_before_overflow() {
         use crate::leap22::cockcroft_gault22;
-        // Base = 139*22/(72*MIN_POSITIVE) = 1.91e308
+        // Base = 139*2.2/(72*MIN_POSITIVE) = 1.91e308
         // overflows, but the female 0.85 factor brings
         // the estimate to 1.62e308.
         let mp = f64::MIN_POSITIVE;
         close_rel(
-            cockcroft_gault22(1.0, 22.0, mp, true).unwrap(),
-            1.622_5e308,
-            1.0e-3,
+            cockcroft_gault22(1.0, 2.2, mp, true).unwrap(),
+            1.622_480_474_113_756_2e308,
+            1.0e-12,
         );
         // Guard: male at the same inputs truly overflows.
-        assert_eq!(cockcroft_gault22(1.0, 22.0, mp, false), None);
+        assert_eq!(cockcroft_gault22(1.0, 2.2, mp, false), None);
     }
 
     #[test]
@@ -178,7 +178,7 @@ mod tests {
         // K*(t-dead)/tau is 1e-315.
         close_rel(
             fopdt_step22(1.0e12, 0.0, 1.0e7, 1.0e-320).unwrap(),
-            1.0e-315,
+            9.999_888_671_826_83e-316,
             1.0e-12,
         );
         // Guard: ordinary step.
@@ -361,7 +361,7 @@ mod tests {
         // count delay*rate/1000 is 1e-314.
         close_rel(
             samples_for_delay22(1.0e-320, 1.0e9).unwrap(),
-            1.0e-314,
+            9.999_888_671_826_83e-315,
             1.0e-9,
         );
     }
@@ -378,14 +378,14 @@ mod tests {
         let mp = f64::MIN_POSITIVE;
         close_rel(
             delay_margin_secs22(1.0e-320, mp).unwrap(),
-            1.0e-320 * std::f64::consts::PI / 180.0 / mp,
+            7.843_828_711_077_19e-15,
             1.0e-9,
         );
         // 360*freq lands subnormal before delay scales
         // it back: 360 * 1e-320 * 1e9 = 3.6e-309.
         close_rel(
             phase_lag_delay_deg22(1.0e9, 1.0e-320).unwrap(),
-            3.6e-309,
+            3.599_959_921_857_658_8e-309,
             1.0e-9,
         );
     }
