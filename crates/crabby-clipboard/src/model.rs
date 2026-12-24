@@ -3251,6 +3251,18 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
         "_reference",
         "birth-date",
         "social-security",
+        // Round-27 labels / shapes: glued financial
+        // labels with no -id/-number suffix, and
+        // `enter X when asked` / `enter X to unlock`
+        // with no credential noun.
+        "when asked",
+        "to unlock",
+        "sort-code",
+        "sort_code",
+        "national-insurance",
+        "national_insurance",
+        "bank-account",
+        "bank_account",
     ];
     let gated = match ctx {
         Some(ctx) => ctx.contains_any(GATE),
@@ -3640,6 +3652,50 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                 && matches!(word(i + 3), "log" | "sign")
                 && word(i + 4) == "in"
                 && i + 5 == tokens.len()
+            {
+                return true;
+            }
+            // Round-27 verb forms: `password is needed:
+            // X` / `password is required: X` (colon
+            // required, so `password is needed for login`
+            // stays prose), `password required is X`,
+            // `enter/type/use X to unlock`, `enter/type X
+            // when asked`, `sign/log in via X`. Same value
+            // guard, plus an identity-provider guard on
+            // the via form so `sign in via microsoft`
+            // stays visible.
+            if matches!(word(i), "password" | "passphrase" | "pin")
+                && ((word(i + 1) == "is"
+                    && matches!(word(i + 2), "needed" | "required")
+                    && lower.get(i + 2).is_some_and(|t| t.ends_with(':'))
+                    && value_ok(i + 3))
+                    || (word(i + 1) == "required" && word(i + 2) == "is" && value_ok(i + 3)))
+            {
+                return true;
+            }
+            if matches!(word(i), "enter" | "type" | "use")
+                && value_ok(i + 1)
+                && ((word(i + 2) == "to" && word(i + 3) == "unlock" && i + 4 == tokens.len())
+                    || (word(i + 2) == "when" && word(i + 3) == "asked" && i + 4 == tokens.len()))
+            {
+                return true;
+            }
+            if matches!(word(i), "log" | "sign")
+                && word(i + 1) == "in"
+                && word(i + 2) == "via"
+                && value_ok(i + 3)
+                && !matches!(
+                    word(i + 3),
+                    "google"
+                        | "microsoft"
+                        | "facebook"
+                        | "apple"
+                        | "github"
+                        | "gitlab"
+                        | "okta"
+                        | "sso"
+                )
+                && i + 4 == tokens.len()
             {
                 return true;
             }
@@ -4289,6 +4345,23 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                         | "case_number"
                         | "frequent-flyer-number"
                         | "frequent_flyer_number"
+                        // Round-27 glued identifier labels.
+                        | "member-id"
+                        | "member_id"
+                        | "claim-number"
+                        | "claim_number"
+                        | "account-number"
+                        | "account_number"
+                        | "policy-number"
+                        | "policy_number"
+                        | "ticket-number"
+                        | "ticket_number"
+                        | "confirmation-number"
+                        | "confirmation_number"
+                        | "employee-id"
+                        | "employee_id"
+                        | "bank-account"
+                        | "bank_account"
                 ) =>
                 {
                     Some((1, 3))
@@ -4309,9 +4382,29 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                 _ if matches!(word(i), "safe-combination" | "safe_combination") => {
                     Some((1, 1))
                 }
-                _ if matches!(word(i), "social-security" | "social_security") => {
+                _ if matches!(
+                    word(i),
+                    "social-security" | "social_security" | "tax-id" | "tax_id"
+                ) => {
                     Some((1, 7))
                 }
+                // Round-27 glued financial labels, same
+                // value kinds as their space-separated
+                // forms.
+                _ if matches!(word(i), "sort-code" | "sort_code") => Some((1, 2)),
+                _ if matches!(word(i), "routing-number" | "routing_number") => {
+                    Some((1, 4))
+                }
+                _ if matches!(word(i), "passport-number" | "passport_number") => {
+                    Some((1, 5))
+                }
+                _ if matches!(
+                    word(i),
+                    "national-insurance" | "national_insurance"
+                ) => {
+                    Some((1, 6))
+                }
+                _ if matches!(word(i), "card-number" | "card_number") => Some((1, 8)),
                 _ => None,
             };
             // `public key is ...` names public material
@@ -8554,6 +8647,13 @@ fn decoded_looks_sensitive(bytes: &[u8]) -> bool {
                         "salasana",
                         "lozinka",
                         "kata sandi",
+                        // Round-26/27 verb forms with no
+                        // credential noun (`enter X when
+                        // prompted/asked`, `enter X to
+                        // unlock`).
+                        "when prompted",
+                        "when asked",
+                        "to unlock",
                     ],
                 ) && has_secret_phrase_or_cli(&normalize_for_detection(text), None))
         }

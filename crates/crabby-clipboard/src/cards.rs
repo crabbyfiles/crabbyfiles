@@ -667,6 +667,11 @@ pub fn parse_vcard(text: &str) -> Result<VCard, String> {
     for line in &lines {
         let upper = line.trim().to_ascii_uppercase();
         if upper == "BEGIN:VCARD" {
+            if seen_begin && !seen_end {
+                // A nested envelope inside the card must
+                // not be silently absorbed (proof27).
+                card.warnings.push("nested BEGIN:VCARD ignored".into());
+            }
             if seen_end {
                 // A second card in one payload must not
                 // vanish silently; only the first is kept.
@@ -678,6 +683,7 @@ pub fn parse_vcard(text: &str) -> Result<VCard, String> {
         }
         if upper == "END:VCARD" {
             if seen_end {
+                card.warnings.push("duplicate END:VCARD ignored".into());
                 continue;
             }
             seen_end = true;
@@ -821,7 +827,8 @@ pub fn parse_vcard(text: &str) -> Result<VCard, String> {
             // carry must not vanish into other_properties
             // without a word (proof25, as DURATION in
             // proof24).
-            "BDAY" | "ANNIVERSARY" | "ADR" | "GEO" | "PHOTO" | "KEY" => {
+            "BDAY" | "ANNIVERSARY" | "ADR" | "GEO" | "PHOTO" | "KEY" | "NICKNAME" | "TZ"
+            | "ROLE" | "IMPP" => {
                 card.warnings
                     .push(format!("{} property not modelled", prop.name));
                 card.other_properties += 1;
@@ -1423,7 +1430,9 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
                 break;
             }
             "BEGIN:VEVENT" => {
-                if in_calendar && closed_event {
+                if in_event {
+                    event.warnings.push("nested BEGIN:VEVENT ignored".into());
+                } else if in_calendar && closed_event {
                     // Only the first VEVENT is modelled; a
                     // second must not vanish silently.
                     event
@@ -1436,6 +1445,9 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
                 continue;
             }
             "END:VEVENT" => {
+                if closed_event && !in_event {
+                    event.warnings.push("duplicate END:VEVENT ignored".into());
+                }
                 if in_event {
                     closed_event = true;
                 }
@@ -1452,6 +1464,28 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
                     } else {
                         calendar_version = Some(version.trim().to_string());
                     }
+                } else if upper == "BEGIN:VTIMEZONE" {
+                    // The zone definition floating times
+                    // rely on must not vanish silently
+                    // (proof27).
+                    event
+                        .warnings
+                        .push("VTIMEZONE component not modelled".into());
+                    event.other_properties += 1;
+                } else if upper.starts_with("METHOD:")
+                    || upper.starts_with("METHOD;")
+                    || upper.starts_with("CALSCALE:")
+                    || upper.starts_with("CALSCALE;")
+                {
+                    // Calendar-level semantics render
+                    // would silently drop (proof27).
+                    let name = upper
+                        .split([':', ';'])
+                        .next()
+                        .unwrap_or_default()
+                        .to_string();
+                    event.warnings.push(format!("{name} property not modelled"));
+                    event.other_properties += 1;
                 }
             }
             continue;
@@ -1489,6 +1523,15 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
                 // date-time: a floating/date-only stamp is
                 // not the instant it claims (proof25).
                 let stamp = parse_card_datetime(&prop.value)?;
+                if prop.param("TZID").is_some() {
+                    // DTSTAMP must be UTC; a TZID naming a
+                    // zone the model does not carry is
+                    // discarded silently, as on DTSTART
+                    // (proof24/27).
+                    event
+                        .warnings
+                        .push("DTSTAMP TZID parameter not modelled (stamp kept as UTC)".into());
+                }
                 // A VALUE parameter contradicting the
                 // stamp shape discards the declared type
                 // silently, as on DTSTART (proof25/26).
@@ -1579,7 +1622,32 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
             // as DURATION in proof24).
             "EXDATE" | "RDATE" | "RECURRENCE-ID" | "TRANSP" | "CLASS" | "ATTENDEE"
             | "ORGANIZER" | "GEO" | "URL" | "PRIORITY" | "SEQUENCE" | "CREATED"
-            | "LAST-MODIFIED" => {
+            | "LAST-MODIFIED" | "CATEGORIES" | "RESOURCES" | "CONTACTS" | "COMMENT" | "ATTACH"
+            | "RELATED-TO" | "PERCENT-COMPLETE" => {
+                // A VALUE parameter contradicting the
+                // shape on the date-valued unmodelled
+                // properties is a second, distinct loss
+                // beyond the property itself (proof27,
+                // as DTSTART in proof25).
+                if matches!(prop.name.as_str(), "EXDATE" | "RDATE" | "RECURRENCE-ID") {
+                    if let Some(declared) = prop.param("VALUE") {
+                        let declared = declared.trim().to_ascii_uppercase();
+                        let first = prop.value.split(',').next().unwrap_or_default().trim();
+                        if let Ok(parsed) = parse_card_datetime(first) {
+                            let matches_shape = match declared.as_str() {
+                                "DATE" => parsed.date_only,
+                                "DATE-TIME" => !parsed.date_only,
+                                _ => false,
+                            };
+                            if !matches_shape {
+                                event.warnings.push(format!(
+                                    "{} VALUE parameter does not match the value shape",
+                                    prop.name
+                                ));
+                            }
+                        }
+                    }
+                }
                 event
                     .warnings
                     .push(format!("{} property not modelled", prop.name));
