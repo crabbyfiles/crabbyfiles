@@ -82,9 +82,12 @@ impl ConfigValue {
     fn from_text(text: &str) -> Option<ConfigValue> {
         let (kind, rest) = text.split_once(':')?;
         match kind {
+            // str:/list: are exact to end of line; num:/bool:
+            // have no whitespace-bearing form, so hand-edited
+            // trailing space stays tolerated there.
             "str" => Some(ConfigValue::Str(unesc(rest))),
-            "num" => rest.parse().ok().map(ConfigValue::Number),
-            "bool" => match rest {
+            "num" => rest.trim_end().parse().ok().map(ConfigValue::Number),
+            "bool" => match rest.trim_end() {
                 "true" => Some(ConfigValue::Bool(true)),
                 "false" => Some(ConfigValue::Bool(false)),
                 _ => None,
@@ -380,7 +383,11 @@ impl ConfigTree {
         let mut tree = ConfigTree::default();
         let mut skipped = 0usize;
         for line in text.lines() {
-            let line = line.trim();
+            // Leading whitespace only: trailing whitespace is
+            // part of a str:/list: value (validate_value
+            // accepts it, esc emits it literally), so trimming
+            // it here silently changed values at skipped == 0.
+            let line = line.trim_start();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
