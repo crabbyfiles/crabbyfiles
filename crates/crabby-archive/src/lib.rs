@@ -169,6 +169,8 @@ mod proof25;
 #[cfg(test)]
 mod proof26;
 #[cfg(test)]
+mod proof27;
+#[cfg(test)]
 mod proof3;
 #[cfg(test)]
 mod proof4;
@@ -725,16 +727,36 @@ pub(crate) fn cab_shape_warnings(data: &[u8]) -> Vec<String> {
         let c_folders = u16at(26).unwrap_or(0) as usize;
         let c_files = u16at(28).unwrap_or(0) as usize;
         // Folder records follow the header plus any
-        // prev/next names (reserved-area cabinets, flag
-        // 0x0004, keep their own layout and are skipped).
-        if flags & 0x0004 != 0 {
-            warnings.push(
-                "cabinet reserved-area flag set; reserved header/folder/data areas are not judged here"
-                    .to_string(),
-            );
-        }
+        // prev/next names. Reserved-area cabinets (flag
+        // 0x0004) carry cbCFHeader/cbCFFolder/cbCFData
+        // after the header, a reserved header area, and
+        // reserved tails on folder/data records; the walk
+        // judges that layout too instead of skipping it.
+        let (mut folder_stride, mut data_reserve) = (8usize, 0usize);
         let mut folder_at = 36usize;
-        let mut layout_ok = flags & 0x0004 == 0;
+        let mut layout_ok = true;
+        if flags & 0x0004 != 0 {
+            match (u16at(36), data.get(38), data.get(39)) {
+                (Some(cb_header), Some(&cb_folder), Some(&cb_data)) => {
+                    folder_stride = 8 + cb_folder as usize;
+                    data_reserve = cb_data as usize;
+                    folder_at = 40 + cb_header as usize;
+                    if folder_at > data.len() || folder_at > coff_files.max(36) && coff_files > 0 {
+                        warnings.push(format!(
+                            "cabinet reserved-area layout runs past the file records (reserved header area of {cb_header} byte(s) does not fit)"
+                        ));
+                        layout_ok = false;
+                    }
+                }
+                _ => {
+                    warnings.push(
+                        "cabinet reserved-area layout is truncated: no reserved-area sizes follow the header"
+                            .to_string(),
+                    );
+                    layout_ok = false;
+                }
+            }
+        }
         if layout_ok {
             for flag in [0x0001u16, 0x0002] {
                 if flags & flag != 0 {
@@ -776,10 +798,10 @@ pub(crate) fn cab_shape_warnings(data: &[u8]) -> Vec<String> {
         }
         if layout_ok && coff_files >= folder_at && coff_files <= data.len() {
             let folder_bytes = coff_files - folder_at;
-            if folder_bytes % 8 != 0 || folder_bytes / 8 != c_folders {
+            if folder_bytes % folder_stride != 0 || folder_bytes / folder_stride != c_folders {
                 warnings.push(format!(
                     "cabinet folder count {c_folders} does not match the {} folder record(s) present",
-                    folder_bytes / 8
+                    folder_bytes / folder_stride
                 ));
             }
             // Folder stream extents + CFDATA checksums.
@@ -787,7 +809,7 @@ pub(crate) fn cab_shape_warnings(data: &[u8]) -> Vec<String> {
             let mut data_starts: Vec<usize> = Vec::new();
             let mut data_ends: Vec<usize> = Vec::new();
             for i in 0..c_folders.min(1024) {
-                let at = folder_at + i * 8;
+                let at = folder_at + i * folder_stride;
                 let (Some(coff), Some(blocks)) = (u32at(at), u16at(at + 4)) else {
                     break;
                 };
@@ -865,7 +887,10 @@ pub(crate) fn cab_shape_warnings(data: &[u8]) -> Vec<String> {
                             "cabinet compressed block cbData {cb_data} far exceeds cbUncomp {cb_uncomp} (compressed block size lie)"
                         ));
                     }
-                    if kind == 1 && data.get(at + 8..at + 10) != Some(b"CK".as_slice()) {
+                    if kind == 1
+                        && data.get(at + 8 + data_reserve..at + 10 + data_reserve)
+                            != Some(b"CK".as_slice())
+                    {
                         warnings
                             .push("cabinet MSZIP data block lacks the CK signature".to_string());
                     }
@@ -874,7 +899,7 @@ pub(crate) fn cab_shape_warnings(data: &[u8]) -> Vec<String> {
                         // Cabinet checksum: XOR of LE u32
                         // words from cbData through the data,
                         // final partial word zero-padded.
-                        let end = (at + 8 + cb_data as usize).min(data.len());
+                        let end = (at + 8 + data_reserve + cb_data as usize).min(data.len());
                         let mut sum = 0u32;
                         let mut word_at = at + 4;
                         while word_at < end {
@@ -890,7 +915,7 @@ pub(crate) fn cab_shape_warnings(data: &[u8]) -> Vec<String> {
                             );
                         }
                     }
-                    at += 8 + cb_data as usize;
+                    at += 8 + data_reserve + cb_data as usize;
                     if at > data.len() {
                         break;
                     }
@@ -2288,14 +2313,72 @@ pub(crate) fn xz_shape_warnings(data: &[u8]) -> Vec<String> {
             warnings.push("truncated xz stream: no valid index/footer ends the stream".to_string());
         }
     }
-    // Block header of the first stream: size indicator,
+    // Block headers of every block: size indicator,
     // flags (compressed/uncompressed size present, filter
     // count), filter ids/props, zero padding, CRC32. An
     // unknown filter or a CRC lie was silent at probe time
-    // and only refused at decode.
-    if streams >= 1 && data.len() > 12 && data[12] != 0 {
-        let header_size = (data[12] as usize + 1) * 4;
-        if let Some(header) = data.get(12..12 + header_size) {
+    // and only refused at decode. Block starts come from
+    // each stream header and, for the last stream, from
+    // its index records' unpadded sizes: judging only the
+    // first block left later blocks unexamined.
+    let mut block_starts: Vec<usize> = magic_positions.iter().map(|pos| pos + 12).collect();
+    if streams >= 1 && data.len() >= 32 {
+        let at = data.len() - 12;
+        if &data[at + 10..at + 12] == b"YZ"
+            && crate::strict::crc32(&data[at + 4..at + 10])
+                == u32::from_le_bytes(data[at..at + 4].try_into().unwrap())
+        {
+            let backward = u32::from_le_bytes(data[at + 4..at + 8].try_into().unwrap()) as usize;
+            let index_size = (backward + 1) * 4;
+            if let Some(start) = at.checked_sub(index_size).filter(|&st| st >= 12) {
+                if data[start] == 0
+                    && crate::strict::crc32(&data[start..at - 4])
+                        == u32::from_le_bytes(data[at - 4..at].try_into().unwrap())
+                {
+                    let mut pos = start + 1;
+                    let read_vli = |pos: &mut usize| -> Option<u64> {
+                        let mut value: u64 = 0;
+                        let mut shift = 0u32;
+                        loop {
+                            let byte = *data.get(*pos)?;
+                            *pos += 1;
+                            if shift >= 63 {
+                                return None;
+                            }
+                            value |= ((byte & 0x7f) as u64) << shift;
+                            shift += 7;
+                            if byte & 0x80 == 0 {
+                                return Some(value);
+                            }
+                        }
+                    };
+                    if let Some(records) = read_vli(&mut pos) {
+                        let stream_start = magic_positions.last().copied().unwrap_or(0);
+                        let mut block_at = stream_start + 12;
+                        for _ in 0..records.min(1024) {
+                            if !block_starts.contains(&block_at) {
+                                block_starts.push(block_at);
+                            }
+                            let Some(unpadded) = read_vli(&mut pos) else {
+                                break;
+                            };
+                            if read_vli(&mut pos).is_none() {
+                                break;
+                            }
+                            block_at = block_at
+                                .saturating_add(unpadded.div_ceil(4).saturating_mul(4) as usize);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for block_start in block_starts {
+        if data.get(block_start).is_none_or(|&b| b == 0) {
+            continue;
+        }
+        let header_size = (data[block_start] as usize + 1) * 4;
+        if let Some(header) = data.get(block_start..block_start + header_size) {
             if header_size >= 8 {
                 let stored = u32::from_le_bytes(header[header_size - 4..].try_into().unwrap());
                 if crate::strict::crc32(&header[..header_size - 4]) != stored {
@@ -2540,6 +2623,12 @@ pub(crate) fn xz_shape_warnings(data: &[u8]) -> Vec<String> {
                         if pos < at - 4 && data[pos..at - 4].iter().any(|&b| b != 0) {
                             warnings.push("xz index padding is non-zero".to_string());
                         }
+                        if pos + 3 < at - 4 {
+                            warnings.push(format!(
+                                "xz index padding is {} byte(s), more than the 0-3 bytes to the 4-byte boundary",
+                                at - 4 - pos
+                            ));
+                        }
                         // Cumulative over concatenated
                         // streams, not only this index.
                         let cumulative =
@@ -2773,7 +2862,26 @@ fn sevenzip_streams_walk(
                 let bytes = count.div_ceil(8);
                 let vector = next_header.get(*at..at.checked_add(bytes as usize)?)?;
                 *at += bytes as usize;
-                vector.iter().map(|b| b.count_ones() as u64).sum()
+                // Bits past `count` are padding, not CRCs:
+                // counting them misaligned every reader
+                // that masks them (and vice versa).
+                let mut defined = 0u64;
+                for (i, byte) in vector.iter().enumerate() {
+                    let valid = (count - i as u64 * 8).min(8);
+                    let mask = if valid == 8 {
+                        0xff
+                    } else {
+                        0xffu8 << (8 - valid)
+                    };
+                    if byte & !mask != 0 {
+                        warnings.push(
+                            "7z streamsinfo CRC bit vector sets padding bits past the item count"
+                                .to_string(),
+                        );
+                    }
+                    defined += (byte & mask).count_ones() as u64;
+                }
+                defined
             }
             _ => {
                 warnings.push("7z streamsinfo CRC AllAreDefined byte is not 0 or 1".to_string());
@@ -2811,6 +2919,7 @@ fn sevenzip_streams_walk(
     ];
     let mut pack: Option<(u64, u64, Vec<u64>)> = None;
     let mut folder_packed: Vec<u64> = Vec::new();
+    let mut folder_unpacks: Vec<u64> = Vec::new();
     let mut folder_unpack_total: u64 = 0;
     let mut folder_count: u64 = 0;
     let mut substreams: Vec<u64> = Vec::new();
@@ -2893,12 +3002,19 @@ fn sevenzip_streams_walk(
                     return None;
                 }
                 let mut sizes: Vec<u64> = Vec::new();
+                let mut seen_props: Vec<u8> = Vec::new();
                 loop {
                     let Some(&prop) = next_header.get(at) else {
                         warnings.push("7z packinfo is truncated: no end marker".to_string());
                         return None;
                     };
                     at += 1;
+                    if prop != 0x00 && seen_props.contains(&prop) {
+                        warnings.push(format!(
+                            "7z packinfo repeats duplicate packinfo property id {prop:#04x}"
+                        ));
+                    }
+                    seen_props.push(prop);
                     match prop {
                         0x00 => break,
                         0x09 => {
@@ -3048,6 +3164,7 @@ fn sevenzip_streams_walk(
                         folder_unpack = read7z(next_header, &mut at)?;
                     }
                     folder_unpack_total = folder_unpack_total.saturating_add(folder_unpack);
+                    folder_unpacks.push(folder_unpack);
                 }
                 if next_header.get(at) == Some(&0x0a) {
                     at += 1;
@@ -3060,18 +3177,45 @@ fn sevenzip_streams_walk(
                 at += 1;
             }
             _ => {
-                // SubStreamsInfo properties.
+                // SubStreamsInfo properties, in the defined
+                // order kNumUnpackStream, kSize, kCRC, each
+                // at most once: the size/CRC counts are
+                // judged against the substream counts, so a
+                // repeat or reordering splits readers.
                 if substreams.is_empty() {
                     substreams = vec![1; folder_count as usize];
                 }
+                let mut seen_rank = 0u8;
                 loop {
                     let Some(&prop) = next_header.get(at) else {
                         warnings.push("7z substreamsinfo is truncated: no end marker".to_string());
                         return None;
                     };
                     at += 1;
-                    match prop {
+                    let rank = match prop {
                         0x00 => break,
+                        0x0d => 1,
+                        0x09 => 2,
+                        0x0a => 3,
+                        _ => {
+                            warnings.push(format!(
+                                "7z substreamsinfo carries unknown property id {prop:#04x}"
+                            ));
+                            return None;
+                        }
+                    };
+                    if rank == seen_rank {
+                        warnings.push(format!(
+                            "7z substreamsinfo repeats duplicate substreamsinfo property id {prop:#04x}"
+                        ));
+                    } else if rank < seen_rank {
+                        warnings.push(
+                            "7z substreamsinfo property order is out of order (not num-unpack-stream, size, crc)"
+                                .to_string(),
+                        );
+                    }
+                    seen_rank = seen_rank.max(rank);
+                    match prop {
                         0x0d => {
                             for slot in substreams.iter_mut() {
                                 *slot = read7z(next_header, &mut at)?;
@@ -3085,21 +3229,27 @@ fn sevenzip_streams_walk(
                             }
                         }
                         0x09 => {
-                            for &count in &substreams {
+                            // Sizes of all but the last
+                            // substream per folder; they
+                            // must tile inside the folder's
+                            // unpack size.
+                            for (folder, &count) in substreams.iter().enumerate() {
+                                let mut sum: u64 = 0;
                                 for _ in 1..count {
-                                    let _size = read7z(next_header, &mut at)?;
+                                    sum = sum.saturating_add(read7z(next_header, &mut at)?);
+                                }
+                                if let Some(&unpack) = folder_unpacks.get(folder) {
+                                    if sum > unpack {
+                                        warnings.push(format!(
+                                            "7z substream sizes for folder {folder} sum to {sum}, past its {unpack}-byte unpack size"
+                                        ));
+                                    }
                                 }
                             }
                         }
-                        0x0a => {
+                        _ => {
                             let total: u64 = substreams.iter().sum();
                             skip_crcs(next_header, &mut at, total, warnings)?;
-                        }
-                        _ => {
-                            warnings.push(format!(
-                                "7z substreamsinfo carries unknown property id {prop:#04x}"
-                            ));
-                            return None;
                         }
                     }
                 }
@@ -3259,6 +3409,7 @@ pub(crate) fn sevenzip_shape_warnings(data: &[u8]) -> Vec<String> {
                                     }
                                     Some(files) => {
                                         let mut seen_props: Vec<u8> = Vec::new();
+                                        let mut empty_streams: Option<u64> = None;
                                         for _ in 0..64 {
                                             let Some(&prop) = next_header.get(at) else {
                                                 break;
@@ -3413,47 +3564,200 @@ pub(crate) fn sevenzip_shape_warnings(data: &[u8]) -> Vec<String> {
                                             }
                                             // Fixed-shape properties:
                                             // bit vectors are
-                                            // ceil(NumFiles/8);
-                                            // all-defined time /
-                                            // attribute vectors
-                                            // are 1 + 8n / 1 + 4n.
+                                            // ceil(count/8) with zero
+                                            // padding bits; defined-
+                                            // vector properties are
+                                            // AllAreDefined + optional
+                                            // bit vector + External +
+                                            // one element per defined
+                                            // file.
                                             let payload = next_header
                                                 .get(at..at.saturating_add(size as usize))
                                                 .unwrap_or(&[]);
-                                            if prop == 0x0e && size != files.div_ceil(8) {
-                                                warnings.push(format!(
-                                                    "7z filesinfo EmptyStream bit vector is {size} byte(s) for {files} file(s) (property size lie)"
+                                            fn bit_count(
+                                                vector: &[u8],
+                                                count: u64,
+                                                warnings: &mut Vec<String>,
+                                                label: &str,
+                                            ) -> u64 {
+                                                let mut defined = 0u64;
+                                                for (i, byte) in vector.iter().enumerate() {
+                                                    let valid =
+                                                        count.saturating_sub(i as u64 * 8).min(8);
+                                                    let mask = if valid == 8 {
+                                                        0xff
+                                                    } else if valid == 0 {
+                                                        0
+                                                    } else {
+                                                        0xffu8 << (8 - valid)
+                                                    };
+                                                    if byte & !mask != 0 {
+                                                        warnings.push(format!(
+                                                            "7z filesinfo {label} bit vector sets padding bits past the item count"
+                                                        ));
+                                                    }
+                                                    defined += (byte & mask).count_ones() as u64;
+                                                }
+                                                defined
+                                            }
+                                            if prop == 0x17 {
+                                                warnings.push(
+                                                    "7z filesinfo carries an EncodedHeader property (not a filesinfo property)"
+                                                        .to_string(),
+                                                );
+                                            }
+                                            if prop == 0x19 && payload.iter().any(|&b| b != 0) {
+                                                warnings.push(
+                                                    "7z filesinfo Dummy property payload is non-zero (hidden header bytes)"
+                                                        .to_string(),
+                                                );
+                                            }
+                                            if prop == 0x16 {
+                                                // kComment: External
+                                                // byte, then UTF-16.
+                                                match payload.first() {
+                                                    Some(&0) if size % 2 == 0 => {
+                                                        warnings.push(
+                                                            "7z filesinfo comment property is not whole UTF-16 code units"
+                                                                .to_string(),
+                                                        );
+                                                    }
+                                                    Some(&0) => {
+                                                        let units: Vec<u16> = payload[1..]
+                                                            .chunks_exact(2)
+                                                            .map(|c| {
+                                                                u16::from_le_bytes([c[0], c[1]])
+                                                            })
+                                                            .collect();
+                                                        let mut i = 0;
+                                                        let mut surrogate = false;
+                                                        while i < units.len() {
+                                                            let u = units[i];
+                                                            if (0xd800..0xdc00).contains(&u) {
+                                                                if units.get(i + 1).is_some_and(
+                                                                    |n| {
+                                                                        (0xdc00..0xe000)
+                                                                            .contains(n)
+                                                                    },
+                                                                ) {
+                                                                    i += 1;
+                                                                } else {
+                                                                    surrogate = true;
+                                                                }
+                                                            } else if (0xdc00..0xe000)
+                                                                .contains(&u)
+                                                            {
+                                                                surrogate = true;
+                                                            }
+                                                            i += 1;
+                                                        }
+                                                        if surrogate {
+                                                            warnings.push(
+                                                                "7z filesinfo comment property carries an unpaired UTF-16 surrogate"
+                                                                    .to_string(),
+                                                            );
+                                                        }
+                                                    }
+                                                    Some(&1) => warnings.push(
+                                                        "7z filesinfo comment property is external (comment outside the header)"
+                                                            .to_string(),
+                                                    ),
+                                                    _ => warnings.push(
+                                                        "7z filesinfo comment property external byte is not 0 or 1"
+                                                            .to_string(),
+                                                    ),
+                                                }
+                                            }
+                                            if prop == 0x0e {
+                                                if size != files.div_ceil(8) {
+                                                    warnings.push(format!(
+                                                        "7z filesinfo EmptyStream bit vector is {size} byte(s) for {files} file(s) (property size lie)"
+                                                    ));
+                                                }
+                                                empty_streams = Some(bit_count(
+                                                    payload,
+                                                    files,
+                                                    &mut warnings,
+                                                    "EmptyStream",
                                                 ));
                                             }
-                                            if matches!(prop, 0x0f | 0x10)
-                                                && size > files.div_ceil(8)
-                                            {
-                                                warnings.push(format!(
-                                                    "7z filesinfo empty/anti bit vector is {size} byte(s) for {files} file(s) (property size lie)"
-                                                ));
+                                            if matches!(prop, 0x0f | 0x10) {
+                                                let label =
+                                                    if prop == 0x0f { "EmptyFile" } else { "Anti" };
+                                                match empty_streams {
+                                                    None => warnings.push(format!(
+                                                        "7z filesinfo {label} property has no EmptyStream property before it (emptyfile set is undefined)"
+                                                    )),
+                                                    Some(empty) => {
+                                                        if size != empty.div_ceil(8) {
+                                                            warnings.push(format!(
+                                                                "7z filesinfo {} bit vector is {size} byte(s) for {empty} empty stream(s) (property size lie)",
+                                                                label.to_lowercase()
+                                                            ));
+                                                        }
+                                                        bit_count(
+                                                            payload,
+                                                            empty,
+                                                            &mut warnings,
+                                                            label,
+                                                        );
+                                                    }
+                                                }
                                             }
-                                            if matches!(prop, 0x12 | 0x13 | 0x14)
-                                                && payload.first() == Some(&1)
-                                                && payload.get(1) == Some(&0)
-                                                && size != 2 + 8 * files
-                                            {
-                                                let label = match prop {
-                                                    0x12 => "CTime",
-                                                    0x13 => "ATime",
-                                                    _ => "MTime",
+                                            if matches!(prop, 0x12 | 0x13 | 0x14 | 0x15 | 0x18) {
+                                                let (label, elem) = match prop {
+                                                    0x12 => ("CTime time", 8u64),
+                                                    0x13 => ("ATime time", 8),
+                                                    0x14 => ("MTime time", 8),
+                                                    0x15 => ("WinAttrib attribute", 4),
+                                                    _ => ("StartPos", 8),
                                                 };
-                                                warnings.push(format!(
-                                                    "7z filesinfo {label} time property size {size} does not hold {files} timestamp(s)"
-                                                ));
-                                            }
-                                            if prop == 0x15
-                                                && payload.first() == Some(&1)
-                                                && payload.get(1) == Some(&0)
-                                                && size != 2 + 4 * files
-                                            {
-                                                warnings.push(format!(
-                                                    "7z filesinfo WinAttrib attribute property size {size} does not hold {files} attribute(s)"
-                                                ));
+                                                let expected = match payload.first() {
+                                                    Some(&1) => {
+                                                        if payload.get(1).is_some_and(|&b| b != 0) {
+                                                            warnings.push(format!(
+                                                                "7z filesinfo {label} property is external (values outside the header)"
+                                                            ));
+                                                            None
+                                                        } else {
+                                                            Some(2 + elem * files)
+                                                        }
+                                                    }
+                                                    Some(&0) => {
+                                                        let vector_len = files.div_ceil(8);
+                                                        let vector = payload
+                                                            .get(1..1 + vector_len as usize)
+                                                            .unwrap_or(&[]);
+                                                        let defined = bit_count(
+                                                            vector,
+                                                            files,
+                                                            &mut warnings,
+                                                            label,
+                                                        );
+                                                        if payload
+                                                            .get(1 + vector_len as usize)
+                                                            .is_some_and(|&b| b != 0)
+                                                        {
+                                                            warnings.push(format!(
+                                                                "7z filesinfo {label} property is external (values outside the header)"
+                                                            ));
+                                                            None
+                                                        } else {
+                                                            Some(2 + vector_len + elem * defined)
+                                                        }
+                                                    }
+                                                    _ => {
+                                                        warnings.push(format!(
+                                                            "7z filesinfo {label} property AllAreDefined byte is not 0 or 1"
+                                                        ));
+                                                        None
+                                                    }
+                                                };
+                                                if expected.is_some_and(|e| e != size) {
+                                                    warnings.push(format!(
+                                                        "7z filesinfo {label} property size {size} does not hold the declared value(s) for {files} file(s)"
+                                                    ));
+                                                }
                                             }
                                             at = at.saturating_add(size as usize);
                                             if at > next_header.len() {
@@ -3936,6 +4240,16 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                     warnings.push("RAR archive carries a duplicate main header".to_string());
                 }
                 saw_main = true;
+                if size != 13 {
+                    warnings.push(format!(
+                        "RAR main header size {size} is not the 13-byte main header shape (header fill)"
+                    ));
+                }
+                if flags & !0x01ff != 0 {
+                    warnings.push(format!(
+                        "RAR main header flags {flags:#06x} set reserved bits"
+                    ));
+                }
                 if size >= 13
                     && data
                         .get(at + 7..at + 13)
@@ -4000,6 +4314,99 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                 if name_size == 0 {
                     warnings.push("RAR file header name is empty".to_string());
                 }
+                // DOS date/time in the fixed fields.
+                let dos = u32::from_le_bytes(data[f + 13..f + 17].try_into().unwrap());
+                if dos != 0 {
+                    let (time, date) = (dos & 0xffff, dos >> 16);
+                    let month = (date >> 5) & 0x0f;
+                    let day = date & 0x1f;
+                    let year = 1980 + (date >> 9);
+                    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+                    let days_in_month = match month {
+                        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+                        4 | 6 | 9 | 11 => 30,
+                        2 if leap => 29,
+                        2 => 28,
+                        _ => 0,
+                    };
+                    if !(1..=12).contains(&month)
+                        || day == 0
+                        || day > days_in_month
+                        || time >> 11 > 23
+                        || (time >> 5) & 0x3f > 59
+                        || time & 0x1f > 29
+                    {
+                        warnings.push("RAR file header DOS date/time is out of range".to_string());
+                    }
+                }
+                // Header fill accounting: after the name
+                // come only the optional 8-byte salt and
+                // the optional ext-time record. Anything
+                // else is unaccounted header bytes.
+                if name_at.saturating_add(name_size) <= at + size {
+                    let name_bytes = &data[name_at..name_at + name_size];
+                    if flags & 0x0200 != 0
+                        && !name_bytes
+                            .iter()
+                            .position(|&b| b == 0)
+                            .is_some_and(|pos| pos > 0 && pos + 1 < name_bytes.len())
+                    {
+                        warnings.push(
+                            "RAR unicode name carries no NUL separator between its plain and encoded spellings"
+                                .to_string(),
+                        );
+                    }
+                    let mut tail = name_at + name_size;
+                    if flags & 0x0400 != 0 {
+                        if tail + 8 > at + size {
+                            warnings.push(
+                                "RAR file header salt is truncated (fewer than 8 salt bytes)"
+                                    .to_string(),
+                            );
+                            tail = at + size;
+                        } else {
+                            tail += 8;
+                        }
+                    }
+                    if flags & 0x1000 != 0 && tail < at + size {
+                        if tail + 2 > at + size {
+                            warnings
+                                .push("RAR file header ext-time record is truncated".to_string());
+                            tail = at + size;
+                        } else {
+                            let ext_flags =
+                                u16::from_le_bytes(data[tail..tail + 2].try_into().unwrap());
+                            tail += 2;
+                            // Four nibbles (mtime, atime,
+                            // ctime, arctime): bit 3 present,
+                            // low bits the remainder byte
+                            // count; non-mtime records carry
+                            // their own 4-byte DOS time.
+                            for i in 0..4 {
+                                let nibble = (ext_flags >> (12 - 4 * i)) & 0x0f;
+                                if nibble & 0x08 != 0 {
+                                    tail += if i == 0 { 0 } else { 4 };
+                                    tail += (nibble & 0x03) as usize;
+                                }
+                            }
+                            if tail > at + size {
+                                warnings.push(
+                                    "RAR file header ext-time record runs past the header end"
+                                        .to_string(),
+                                );
+                                tail = at + size;
+                            }
+                        }
+                    } else if flags & 0x1000 != 0 {
+                        warnings.push("RAR file header ext-time record is missing".to_string());
+                    }
+                    if tail < at + size {
+                        warnings.push(format!(
+                            "RAR file header fill: {} unaccounted byte(s) after the file name (header tail)",
+                            at + size - tail
+                        ));
+                    }
+                }
                 let pack_size = u32::from_le_bytes(data[f..f + 4].try_into().unwrap()) as u64;
                 let unpacked_size =
                     u32::from_le_bytes(data[f + 4..f + 8].try_into().unwrap()) as u64;
@@ -4026,6 +4433,11 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                         "RAR stored file pack size {pack_size} does not equal unpacked size {unpacked_size} (store method size lie)"
                     ));
                 }
+            }
+            if header_type == 0x7b && size != 7 {
+                warnings.push(format!(
+                    "RAR end block size {size} is not the 7-byte end header shape (header fill)"
+                ));
             }
             if header_type == 0x7b && flags & 0x0001 != 0 {
                 warnings.push(
@@ -4730,6 +5142,139 @@ pub(crate) fn iso_shape_warnings(data: &[u8]) -> Vec<String> {
             ));
         }
     }
+    // Type-L path table walk: records of
+    // len_di, ext-attr len, extent, parent index, name,
+    // and a padding byte after odd-length names must tile
+    // the declared path table size exactly.
+    if path_loc > 0 && path_table_size > 0 {
+        let table_start = (path_loc as usize).saturating_mul(SECTOR);
+        if let Some(table) =
+            data.get(table_start..table_start.saturating_add(path_table_size as usize))
+        {
+            let mut pos = 0usize;
+            let mut records = 0u64;
+            while pos < table.len() {
+                let name_len = table[pos] as usize;
+                let record_len = 8 + name_len + usize::from(name_len % 2 == 1);
+                if name_len == 0 || pos + record_len > table.len() {
+                    warnings.push(format!(
+                        "ISO path table record at byte {pos} does not tile the declared path table size"
+                    ));
+                    break;
+                }
+                let extent = u32::from_le_bytes(table[pos + 2..pos + 6].try_into().unwrap()) as u64;
+                let parent = u16::from_le_bytes(table[pos + 6..pos + 8].try_into().unwrap()) as u64;
+                records += 1;
+                if parent == 0 || parent > records {
+                    warnings.push(format!(
+                        "ISO path table parent index {parent} names no earlier path table record"
+                    ));
+                }
+                if volume_blocks > 0 && (extent == 0 || extent >= volume_blocks) {
+                    warnings.push(format!(
+                        "ISO path table extent {extent} is outside the declared volume"
+                    ));
+                }
+                if name_len % 2 == 1 && table[pos + 8 + name_len] != 0 {
+                    warnings.push(
+                        "ISO path table padding byte after an odd-length name is non-zero"
+                            .to_string(),
+                    );
+                }
+                pos += record_len;
+                if records > 1_000_000 {
+                    break;
+                }
+            }
+            if pos != table.len() && records > 0 && pos < table.len() {
+                // The tiling warning above already names it.
+            }
+        } else if path_loc < volume_blocks.max(1) {
+            warnings.push(
+                "ISO path table runs past the end of the image (truncated path table)".to_string(),
+            );
+        }
+    }
+    // Root directory record walk: "." and ".." first,
+    // then records tiling each block of the root extent;
+    // a zero length byte ends a block and the rest of
+    // that block is zero padding.
+    if data[at + 156] == 34 {
+        let root = at + 156;
+        let extent = u32::from_le_bytes(data[root + 2..root + 6].try_into().unwrap()) as usize;
+        let length = u32::from_le_bytes(data[root + 10..root + 14].try_into().unwrap()) as usize;
+        let dir_start = extent.saturating_mul(SECTOR);
+        if let Some(dir) = data.get(dir_start..dir_start.saturating_add(length.min(64 * SECTOR))) {
+            let mut pos = 0usize;
+            let mut index = 0usize;
+            while pos < dir.len() {
+                let block_end = (pos / SECTOR + 1) * SECTOR;
+                let record_len = dir[pos] as usize;
+                if record_len == 0 {
+                    if dir[pos..block_end.min(dir.len())].iter().any(|&b| b != 0) {
+                        warnings.push(
+                            "ISO directory padding after the last record in a block is non-zero (hidden bytes)"
+                                .to_string(),
+                        );
+                    }
+                    pos = block_end;
+                    continue;
+                }
+                if record_len < 34
+                    || record_len % 2 == 1
+                    || pos + record_len > block_end.min(dir.len())
+                {
+                    warnings.push(format!(
+                        "ISO directory record length {record_len} does not tile its directory block"
+                    ));
+                    break;
+                }
+                let record = &dir[pos..pos + record_len];
+                let name_len = record[32] as usize;
+                if name_len == 0 || 33 + name_len > record_len {
+                    warnings.push(
+                        "ISO directory record name length does not fit the record".to_string(),
+                    );
+                }
+                let rec_extent = u32::from_le_bytes(record[2..6].try_into().unwrap()) as u64;
+                let rec_extent_be = u32::from_be_bytes(record[6..10].try_into().unwrap()) as u64;
+                if rec_extent != rec_extent_be {
+                    warnings.push(
+                        "ISO directory record extent little/big-endian fields disagree".to_string(),
+                    );
+                }
+                if volume_blocks > 0 && rec_extent >= volume_blocks {
+                    warnings.push(format!(
+                        "ISO directory record extent {rec_extent} is outside the declared volume"
+                    ));
+                }
+                if record[25] & 0x60 != 0 {
+                    warnings
+                        .push("ISO directory record flags set reserved file flag bits".to_string());
+                }
+                if index == 0 && !(name_len == 1 && record[33] == 0) {
+                    warnings.push(
+                        "ISO directory record set does not open with the \".\" record".to_string(),
+                    );
+                }
+                if index == 1 && !(name_len == 1 && record[33] == 1) {
+                    warnings.push(
+                        "ISO directory record set lacks the \"..\" dot-dot record".to_string(),
+                    );
+                }
+                index += 1;
+                pos += record_len;
+                if index > 1_000_000 {
+                    break;
+                }
+            }
+            if index < 2 && length > 0 {
+                warnings.push(
+                    "ISO directory record set lacks the \".\"/\"..\" dot records".to_string(),
+                );
+            }
+        }
+    }
     if data[at + 881] != 1 {
         warnings.push(format!(
             "ISO file structure version {} is not 1",
@@ -5138,7 +5683,9 @@ pub fn classify_link_target(entry_name: &str, link_kind: Option<&str>, target: &
                 matches!(
                     scheme.to_ascii_lowercase().as_str(),
                     "file" | "data" | "javascript" | "vbscript" | "blob" | "about" | "chrome"
-                        | "res" | "ms-msdt" | "search-ms"
+                        | "res" | "ms-msdt" | "search-ms" | "ftp" | "ssh" | "smb" | "nfs" | "afp"
+                        | "dav" | "davs" | "sftp" | "telnet" | "ldap" | "ldaps" | "urn" | "magnet"
+                        | "view-source" | "jar" | "feed" | "dict" | "gopher" | "news" | "nntp"
                 )
             })
         || (target.starts_with('%')
@@ -6202,7 +6749,8 @@ impl PreparedQuery {
                 "dir" => entry.is_dir && !entry.is_refused_kind(),
                 "file" => !entry.is_dir && !entry.is_refused_kind(),
                 "link" => {
-                    entry.special.is_none()
+                    (!entry.is_dir || entry.is_link)
+                        && entry.special.is_none()
                         && (entry.is_link
                             || entry.link_kind.is_some()
                             || entry.link_target.is_some())
@@ -6210,7 +6758,8 @@ impl PreparedQuery {
                 // Kind spellings judged whole: a forged
                 // "not-a-symlink" kind is not a symlink.
                 "symlink" => {
-                    entry.special.is_none()
+                    (!entry.is_dir || entry.is_link)
+                        && entry.special.is_none()
                         && entry.link_kind.as_deref().is_some_and(|k| {
                             let k: String = k
                                 .chars()
@@ -6221,7 +6770,8 @@ impl PreparedQuery {
                         })
                 }
                 "hardlink" => {
-                    entry.special.is_none()
+                    (!entry.is_dir || entry.is_link)
+                        && entry.special.is_none()
                         && entry.link_kind.as_deref().is_some_and(|k| {
                             let k: String = k
                                 .chars()
@@ -6235,7 +6785,13 @@ impl PreparedQuery {
                     !entry.is_dir && !entry.is_refused_kind() && entry.encryption != Encryption::No
                 }
                 "empty" => !entry.is_dir && !entry.is_refused_kind() && entry.size == 0,
-                _ => !entry.is_dir && entry.special.is_some(),
+                _ => {
+                    !entry.is_dir
+                        && !entry.is_link
+                        && entry.link_kind.is_none()
+                        && entry.link_target.is_none()
+                        && entry.special.is_some()
+                }
             },
             QueryToken::Size(op, threshold, remainder) => {
                 // A file filter like type:file/ext:: refused
@@ -9764,6 +10320,20 @@ pub fn converted_name(display_name: &str, spec: CreateSpec) -> String {
             ".pkg",
             ".apex",
             ".msu",
+            ".pk3",
+            ".pk4",
+            ".vpk",
+            ".chm",
+            ".ddeb",
+            ".eopkg",
+            ".oxps",
+            ".cba",
+            ".azw3",
+            ".kfx",
+            ".ibooks",
+            ".wad",
+            ".rpf",
+            ".pck",
         ] {
             if lower.ends_with(ext) && stem.len() > ext.len() {
                 next = Some(&stem[..stem.len() - ext.len()]);
@@ -9816,7 +10386,8 @@ pub fn converted_name(display_name: &str, spec: CreateSpec) -> String {
     // tool that receives the converted path.
     let stem = stem
         .trim_start_matches([
-            '.', ' ', '-', '+', '~', '#', '@', '$', '%', '=', '!', '&', ';',
+            '.', ' ', '-', '+', '~', '#', '@', '$', '%', '=', '!', '&', ';', '(', '[', '{', '\'',
+            '`',
         ])
         .trim_end_matches(['.', ' ']);
     let stem = if stem.is_empty() { "archive" } else { stem };

@@ -317,7 +317,9 @@ fn rar4_block21(header_type: u8, flags: u16, extra: &[u8], corrupt_crc: bool) ->
 
 #[test]
 fn proof21_rar4_header_crc_truncation_unknown() {
-    let main = rar4_block21(0x73, 0, &[0; 14], false);
+    // 13-byte main header shape (7 common + 6 reserved);
+    // proof27 judges larger main headers as header fill.
+    let main = rar4_block21(0x73, 0, &[0; 6], false);
     let end = rar4_block21(0x7b, 0, &[], false);
     let mut good = b"Rar!\x1a\x07\x00".to_vec();
     good.extend_from_slice(&main);

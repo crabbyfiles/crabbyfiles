@@ -26,13 +26,13 @@ pub struct SplitVolume {
     pub base_name: String,
 }
 
-const ARCHIVE_EXTS: [&str; 67] = [
+const ARCHIVE_EXTS: [&str; 72] = [
     "zip", "7z", "rar", "tar", "gz", "xz", "bz2", "zst", "zstd", "tgz", "cbz", "cbr", "iso", "deb",
     "cpio", "cab", "rpm", "lz4", "ar", "jar", "war", "ear", "apk", "epub", "txz", "tbz2", "tbz",
     "tlz", "dmg", "img", "whl", "nupkg", "crate", "gem", "msi", "xar", "wim", "ova", "br", "docx",
     "zipx", "ipa", "tzst", "tlz4", "zpaq", "ace", "arj", "lzh", "vhdx", "vmdk", "snupkg", "appx",
     "msix", "xapk", "egg", "conda", "snap", "pkg", "esd", "squashfs", "box", "lzma", "lzo", "apex",
-    "capex", "msu", "xbps",
+    "capex", "msu", "xbps", "pk3", "pk4", "vpk", "chm", "ddeb",
 ];
 
 pub(crate) fn has_archive_ext(name: &str) -> bool {
@@ -84,6 +84,10 @@ pub fn detect_split_volume(file_name: &str) -> Option<SplitVolume> {
             '\u{00b2}' => '2',
             '\u{00b3}' => '3',
             '\u{2074}'..='\u{2079}' => char::from_u32(c as u32 - 0x2074 + '4' as u32).unwrap_or(c),
+            '\u{24ea}' => '0',
+            '\u{2460}'..='\u{2468}' => char::from_u32(c as u32 - 0x2460 + '1' as u32).unwrap_or(c),
+            '\u{2474}'..='\u{247c}' => char::from_u32(c as u32 - 0x2474 + '1' as u32).unwrap_or(c),
+            '\u{24f5}'..='\u{24fd}' => char::from_u32(c as u32 - 0x24f5 + '1' as u32).unwrap_or(c),
             '\u{00a0}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}' => ' ',
             _ => c,
         })
@@ -2520,8 +2524,11 @@ pub fn probe_archive(file_name: &str, data: &[u8]) -> ArchiveProbe {
     // named, as strict audit names truncated signatures.
     for (magic, label, min_len) in [
         (&[0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c][..], "7z", 32usize),
-        (b"Rar!\x1a\x07\x00", "RAR", 32),
-        (b"Rar!\x1a\x07\x01\x00", "RAR", 32),
+        // Empty RAR4 is signature+main+end = 27 bytes;
+        // empty RAR5 is 24. A 32-byte floor called both
+        // truncated.
+        (b"Rar!\x1a\x07\x00", "RAR", 27),
+        (b"Rar!\x1a\x07\x01\x00", "RAR", 24),
         (&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00][..], "xz", 32),
         (&[0x28, 0xb5, 0x2f, 0xfd][..], "zstd", 18),
         (b"MSCF", "CAB", 36),

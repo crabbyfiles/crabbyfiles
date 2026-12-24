@@ -1257,6 +1257,15 @@ pub(crate) fn compatibility_fold_char(c: char, out: &mut String) -> bool {
             out.push(')');
             return true;
         }
+        '\u{2488}'..='\u{249b}' => {
+            out.push_str(&(cp - 0x2488 + 1).to_string());
+            out.push('.');
+            return true;
+        }
+        '\u{24f5}'..='\u{24fe}' => {
+            out.push_str(&(cp - 0x24f5 + 1).to_string());
+            return true;
+        }
         '\u{24ea}' => Some("0"),
         '\u{2460}'..='\u{2473}' => {
             out.push_str(&(cp - 0x2460 + 1).to_string());
@@ -1312,6 +1321,25 @@ pub(crate) fn compatibility_fold_char(c: char, out: &mut String) -> bool {
         '\u{33d1}' => Some("ln"),
         '\u{33d6}' => Some("mol"),
         '\u{33d7}' => Some("ph"),
+        // Remaining square-unit spellings render as the
+        // plain unit abbreviation.
+        '\u{3385}' => Some("kb"),
+        '\u{3386}' => Some("mb"),
+        '\u{3387}' => Some("gb"),
+        '\u{3390}' => Some("hz"),
+        '\u{3396}' => Some("ml"),
+        '\u{33a2}' => Some("km2"),
+        '\u{33c4}' => Some("cc"),
+        '\u{33c5}' => Some("cd"),
+        '\u{33c8}' => Some("db"),
+        '\u{33ca}' => Some("ha"),
+        '\u{33cb}' => Some("hp"),
+        '\u{33cc}' => Some("in"),
+        '\u{33d2}' => Some("log"),
+        '\u{33d3}' => Some("lx"),
+        '\u{33db}' => Some("sr"),
+        '\u{33dc}' => Some("sv"),
+        '\u{33dd}' => Some("wb"),
         '\u{00bc}' => Some("1/4"),
         '\u{00bd}' => Some("1/2"),
         '\u{00be}' => Some("3/4"),
@@ -2141,6 +2169,20 @@ pub fn looks_like_nested_archive(name: &str) -> bool {
         ".adf",
         ".d64",
         ".xbps",
+        ".pk3",
+        ".pk4",
+        ".vpk",
+        ".wad",
+        ".rpf",
+        ".pck",
+        ".ddeb",
+        ".eopkg",
+        ".chm",
+        ".oxps",
+        ".cba",
+        ".azw3",
+        ".kfx",
+        ".ibooks",
     ];
     if EXTS.iter().any(|e| lower.ends_with(e)) {
         return true;
@@ -2741,6 +2783,12 @@ pub(crate) fn windows_hostile_name(name: &str) -> bool {
                         | "$rmmetadata"
                         | "$txflog"
                         | "$txf"
+                        | ".fseventsd"
+                        | ".spotlight-v100"
+                        | ".trashes"
+                        | ".temporaryitems"
+                        | ".appledouble"
+                        | ".documentrevisions-v100"
                 )
                 // NTFS metadata files and Windows setup
                 // planting directories at the root.
@@ -2776,6 +2824,21 @@ pub(crate) fn windows_hostile_name(name: &str) -> bool {
                             | "recovery"
                             | "boot"
                             | "efi"
+                            | "windows"
+                            | "windows.old"
+                            | "program files"
+                            | "program files (x86)"
+                            | "programdata"
+                            | "users"
+                            | "perflogs"
+                            | "$sysreset"
+                            | "$getcurrent"
+                            | "$windows.~ws"
+                            | "windows10upgrade"
+                            | "onedrivetemp"
+                            | "bootnxt"
+                            | "dumpstack.log"
+                            | "dumpstack.log.tmp"
                     ))
                 || mixed_homoglyph
                 || comp.len() > 255
