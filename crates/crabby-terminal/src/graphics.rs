@@ -978,10 +978,21 @@ pub fn parse_kitty(payload: &[u8]) -> Result<KittyCommand, GraphicsError> {
                 'p' => cmd.placement_id = Some(num(u32::MAX / 2)?),
                 'c' => cmd.cols = Some(num(MAX_PLACEMENT_CELLS)?),
                 'r' => cmd.rows = Some(num(MAX_PLACEMENT_CELLS)?),
-                'X' => cmd.x_offset = num(100_000)?,
-                'Y' => cmd.y_offset = num(100_000)?,
-                'x' => cmd.x_offset = num(100_000)?, // delete-by-cell x
-                'y' => cmd.y_offset = num(100_000)?,
+                // x=/X= and y=/Y= are distinct protocol
+                // operands sharing one field here; carrying
+                // both silently last-won (proof27).
+                'X' | 'x' => {
+                    if seen_keys.contains(&'X') && seen_keys.contains(&'x') {
+                        return Err(GraphicsError::Malformed("kitty x= and X= both present"));
+                    }
+                    cmd.x_offset = num(100_000)?;
+                }
+                'Y' | 'y' => {
+                    if seen_keys.contains(&'Y') && seen_keys.contains(&'y') {
+                        return Err(GraphicsError::Malformed("kitty y= and Y= both present"));
+                    }
+                    cmd.y_offset = num(100_000)?;
+                }
                 'z' => {
                     // Canonical decimal: no `+5`, `05`, `-0`.
                     let digits = value.strip_prefix('-').unwrap_or(value);
@@ -1183,6 +1194,16 @@ fn validate_kitty_operands(
             ));
         }
         return Ok(());
+    }
+    // Placement operands only mean something on display
+    // actions; elsewhere they parsed as ready intent the
+    // planner would silently drop (proof27).
+    if !matches!(cmd.action, KittyAction::TransmitDisplay | KittyAction::Put)
+        && (cmd.cols.is_some() || cmd.rows.is_some() || cmd.placement_id.is_some())
+    {
+        return Err(GraphicsError::Malformed(
+            "kitty placement operands on a non-display action",
+        ));
     }
     if cmd.delete.is_some() && cmd.action != KittyAction::Delete {
         return Err(GraphicsError::Malformed(

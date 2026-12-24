@@ -346,7 +346,7 @@ pub const MAX_CLOSED_TABS: usize = 16;
 /// One closed tab awaiting possible reopen: the caller's
 /// respawn snapshot plus the index it occupied, so reopening
 /// puts it back where it was (clamped to the current strip).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ClosedTab<S> {
     pub snapshot: S,
     pub index: usize,
@@ -394,6 +394,16 @@ impl<S> ClosedTabs<S> {
     }
     pub fn clear(&mut self) {
         self.stack.clear();
+    }
+}
+
+// Debug carries the index only: the snapshot holds
+// cwd/title (proof27).
+impl<S> std::fmt::Debug for ClosedTab<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClosedTab")
+            .field("index", &self.index)
+            .finish_non_exhaustive()
     }
 }
 

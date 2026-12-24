@@ -696,7 +696,7 @@ impl FunctionalKey {
 }
 
 /// One key event to report (or one decoded from the wire).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct KeyReport {
     /// Unicode codepoint of the unshifted key, or a functional
     /// codepoint (see [`FunctionalKey`]).
@@ -1037,6 +1037,21 @@ fn parse_param(raw: &[u8]) -> Option<u32> {
         }
     }
     Some(value)
+}
+
+// Debug carries lengths only: associated text is what the
+// user typed, possibly a password (proof27).
+impl std::fmt::Debug for KeyReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyReport")
+            .field("codepoint", &self.codepoint)
+            .field("shifted", &self.shifted)
+            .field("base_layout", &self.base_layout)
+            .field("mods", &self.mods)
+            .field("event", &self.event)
+            .field("text_len", &self.text.as_ref().map(|t| t.len()))
+            .finish()
+    }
 }
 
 #[cfg(test)]

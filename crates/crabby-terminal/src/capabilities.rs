@@ -219,7 +219,7 @@ impl Support {
 /// A capability set: one [`Support`] per [`Feature`], plus the
 /// identity facts that explain it (terminal name/version, colour
 /// depth) for display and diagnostics.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Capabilities {
     support: Vec<(Feature, Support)>,
     /// Terminal program name (`TERM_PROGRAM` / XTVERSION),
@@ -868,6 +868,25 @@ pub fn mode_sequence(feature: Feature, enable: bool) -> Option<String> {
     feature
         .dec_mode()
         .map(|mode| format!("\x1b[?{}{}", mode, if enable { 'h' } else { 'l' }))
+}
+
+// Debug carries presence/lengths only (proof27).
+impl std::fmt::Debug for Capabilities {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Capabilities")
+            .field("support", &self.support.len())
+            .field(
+                "terminal_name_len",
+                &self.terminal_name.as_ref().map(|s| s.len()),
+            )
+            .field("term_len", &self.term.as_ref().map(|s| s.len()))
+            .field(
+                "terminal_version_len",
+                &self.terminal_version.as_ref().map(|s| s.len()),
+            )
+            .field("color_depth_bits", &self.color_depth_bits)
+            .finish()
+    }
 }
 
 #[cfg(test)]

@@ -356,7 +356,13 @@ impl ModeState {
                     // so DECRPM never reports a state no
                     // terminal could honour.
                     const GROUPS: &[&[u32]] =
-                        &[&[1000, 1002, 1003], &[1006, 1016], &[47, 1047, 1049]];
+                        // Mouse encodings are one exclusive
+                        // group incl. 1005/1015 (proof27).
+                        &[
+                            &[1000, 1002, 1003],
+                            &[1005, 1006, 1015, 1016],
+                            &[47, 1047, 1049],
+                        ];
                     for group in GROUPS {
                         if group.contains(&id.number) {
                             for &sibling in *group {

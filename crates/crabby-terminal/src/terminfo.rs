@@ -65,7 +65,7 @@ pub const MAX_PARAMS: usize = 9;
 
 /// One capability value. `Cancelled` is the `cap@` form: it
 /// deletes an inherited capability rather than merely omitting it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum CapValue {
     Bool,
     Num(i64),
@@ -85,7 +85,7 @@ impl CapValue {
 }
 
 /// A parsed terminfo entry (source form).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Entry {
     /// Primary name first, then aliases.
     pub names: Vec<String>,
@@ -137,7 +137,7 @@ impl Entry {
 /// Parse outcome: entry plus non-fatal findings. Hostile or
 /// sloppy entries still parse what is unambiguous; everything
 /// dropped is counted in `issues`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ParseReport {
     pub entry: Entry,
     pub issues: Vec<String>,
@@ -650,6 +650,14 @@ pub struct FeatureVerdict {
 pub fn negotiate(entry: &Entry) -> Vec<FeatureVerdict> {
     let colors = entry.colors();
     let has_str = |name: &str| entry.str_cap(name).is_some_and(|b| !b.is_empty());
+    // Ms claims OSC 52 only in its recognised shape
+    // (ESC ] 52 ; %p1%s ; %p2%s terminator): any non-empty
+    // value claimed clipboard support (proof27).
+    let ms_is_osc52 = entry.str_cap("Ms").is_some_and(|b| {
+        b.starts_with(b"\x1b]52;")
+            && b.windows(5).any(|w| w == b"%p2%s")
+            && (b.ends_with(&[0x07]) || b.ends_with(b"\x1b\\"))
+    });
     let verdict = |feature, supported, evidence| FeatureVerdict {
         feature,
         supported,
@@ -667,7 +675,7 @@ pub fn negotiate(entry: &Entry) -> Vec<FeatureVerdict> {
         verdict(Feature::Undercurl, has_str("Smulx"), "Smulx"),
         verdict(Feature::Dim, has_str("dim"), "dim"),
         verdict(Feature::Hyperlinks, false, "not in terminfo"),
-        verdict(Feature::ClipboardOsc52, has_str("Ms"), "Ms"),
+        verdict(Feature::ClipboardOsc52, ms_is_osc52, "Ms"),
         verdict(
             Feature::BracketedPaste,
             has_str("BE") && has_str("BD"),
@@ -699,7 +707,9 @@ pub fn negotiate(entry: &Entry) -> Vec<FeatureVerdict> {
 
 /// Expand a terminfo parameterized string (bounded `tparm`
 /// subset): `%p1`..`%p9` push, `%i` increment first two params,
-/// `%d`/`%2d`/`%02d`/`%x`/`%c`/`%s` output, `%{n}` constant,
+/// `%d`/`%2d`/`%02d`/`%x`/`%c` output (`%s` refused: the
+/// parameter model is i64-only and cannot supply strings),
+/// `%{n}` constant,
 /// `%'c'` char constant, `%+ %- %* %/ %m` arithmetic, `%%`
 /// literal. Conditionals (`%?`), variables (`%P`/`%g`) and
 /// anything else are refused with the offset — a half-expanded
@@ -812,6 +822,12 @@ pub fn expand(format: &[u8], params: &[i64]) -> Result<Vec<u8>, String> {
                     b'o' => format!("{value:o}"),
                     _ => {
                         let byte = u8::try_from(value).map_err(|_| "char out of range")?;
+                        // %c must not mint raw controls
+                        // (NUL/ESC/DEL) into the sequence
+                        // (proof27).
+                        if byte < 0x20 || byte == 0x7f {
+                            return Err("control character via %c".into());
+                        }
                         push_out(&mut out, &[byte])?;
                         i += 2;
                         continue;
@@ -915,6 +931,38 @@ pub fn summary(report: &ParseReport, term: &str) -> String {
         report.issues.len(),
         chain.join(" > ")
     )
+}
+
+// Debug carries counts/lengths only: capability strings
+// are escape sequences (proof27).
+impl std::fmt::Debug for CapValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CapValue::Bool => f.write_str("Bool"),
+            CapValue::Num(n) => f.debug_tuple("Num").field(n).finish(),
+            CapValue::Str(bytes) => f.debug_struct("Str").field("len", &bytes.len()).finish(),
+            CapValue::Cancelled => f.write_str("Cancelled"),
+        }
+    }
+}
+impl std::fmt::Debug for Entry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Entry")
+            .field("names", &self.names.len())
+            .field("description_len", &self.description.len())
+            .field("caps", &self.caps.len())
+            .field("uses", &self.uses.len())
+            .finish()
+    }
+}
+impl std::fmt::Debug for ParseReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParseReport")
+            .field("entry", &self.entry)
+            .field("issues", &self.issues.len())
+            .field("padding_stripped", &self.padding_stripped)
+            .finish()
+    }
 }
 
 #[cfg(test)]

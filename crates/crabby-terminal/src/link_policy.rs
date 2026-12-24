@@ -93,6 +93,8 @@ pub enum Risk {
     TokenLikeParameter,
     /// Host has no dot and is not localhost (intranet-ish).
     DotlessHost,
+    /// Host is localhost / *.localhost (loopback service).
+    LocalhostHost,
     /// URI too long / unparseable.
     Malformed,
 }
@@ -115,6 +117,7 @@ impl Risk {
             Risk::MailtoWithHeaders => "mailto-with-headers",
             Risk::TokenLikeParameter => "token-like-parameter",
             Risk::DotlessHost => "dotless-host",
+            Risk::LocalhostHost => "localhost-host",
             Risk::Malformed => "malformed",
         }
     }
@@ -145,6 +148,7 @@ impl Risk {
             Risk::MailtoWithHeaders => "the mail link pre-fills message headers",
             Risk::TokenLikeParameter => "the link carries a token-like parameter",
             Risk::DotlessHost => "the host has no domain suffix",
+            Risk::LocalhostHost => "the host is this machine (localhost)",
             Risk::Malformed => "the link could not be parsed safely",
         }
     }
@@ -382,6 +386,9 @@ fn derived_risks(parsed: &ParsedUri) -> Vec<Risk> {
             }
             if !host.contains('.') && host != "localhost" {
                 risks.push(Risk::DotlessHost);
+            }
+            if scheme != "file" && (host == "localhost" || host.ends_with(".localhost")) {
+                risks.push(Risk::LocalhostHost);
             }
         }
     }
@@ -829,6 +836,21 @@ fn default_port(scheme: &str) -> Option<u16> {
 }
 
 const EXECUTABLE_EXTS: &[&str] = &[
+    // Script/macro forms (proof27).
+    "py",
+    "pyw",
+    "pl",
+    "rb",
+    "php",
+    "bash",
+    "zsh",
+    "fish",
+    "ksh",
+    "csh",
+    "tcsh",
+    "docm",
+    "xlsm",
+    "pptm",
     "exe",
     "msi",
     "bat",
@@ -1068,6 +1090,9 @@ pub fn plan_link_open(uri: &str, visible: &str) -> LinkPlan {
             }
             if !host.contains('.') && host != "localhost" {
                 push(Risk::DotlessHost, &mut risks);
+            }
+            if scheme != "file" && (host == "localhost" || host.ends_with(".localhost")) {
+                push(Risk::LocalhostHost, &mut risks);
             }
         }
     }

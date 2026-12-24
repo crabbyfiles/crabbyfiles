@@ -355,7 +355,7 @@ pub fn expand_tabs(text: &str, tab_stop: usize, ambiguous: Ambiguous) -> String 
 /// One wrapped row: the text plus whether it soft-wraps into the
 /// next row (the distinction reflow needs to rejoin logical
 /// lines, and copy needs to avoid inserting phantom newlines).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct WrappedRow {
     pub text: String,
     pub soft_wrap: bool,
@@ -754,6 +754,17 @@ fn is_ambiguous(cp: u32) -> bool {
         | 0x3000 | 0x302E..=0x3037 | 0x303E..=0x303F | 0x309B..=0x309C
         | 0xFFFD
     )
+}
+
+// Debug carries length only: row text is screen content
+// (proof27).
+impl std::fmt::Debug for WrappedRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WrappedRow")
+            .field("text_len", &self.text.len())
+            .field("soft_wrap", &self.soft_wrap)
+            .finish()
+    }
 }
 
 #[cfg(test)]

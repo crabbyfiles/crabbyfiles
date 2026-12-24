@@ -608,90 +608,136 @@ impl ReviewBuffer {
         self.follow_tail = false;
         let steps = delta.unsigned_abs().min(100_000) as usize;
         let forward = delta > 0;
-        for _ in 0..steps {
-            let progressed = match unit {
-                Unit::Character => self.step_char(forward),
-                Unit::Word => self.step_word(forward),
-                Unit::Line => self.step_line(forward, 1),
-                Unit::Page => self.step_line(forward, self.page_lines),
-                Unit::Block => self.step_block(forward),
-            };
-            if !progressed {
-                break;
+        // Character/word movement is computed directly over
+        // visited lines (each line counted/spanned once):
+        // stepping one unit at a time rescanned the whole
+        // line per step, so steps x line-length work for one
+        // call (proof27).
+        match unit {
+            Unit::Character => self.move_chars(steps, forward),
+            Unit::Word => self.move_words(steps, forward),
+            Unit::Line | Unit::Page | Unit::Block => {
+                for _ in 0..steps {
+                    let progressed = match unit {
+                        Unit::Line => self.step_line(forward, 1),
+                        Unit::Page => self.step_line(forward, self.page_lines),
+                        _ => self.step_block(forward),
+                    };
+                    if !progressed {
+                        break;
+                    }
+                }
             }
         }
         self.clamp_col();
         self.outcome(before, unit)
     }
 
-    fn step_char(&mut self, forward: bool) -> bool {
-        let len = self.current_line().map(|l| l.chars().count()).unwrap_or(0);
+    fn move_chars(&mut self, steps: usize, forward: bool) {
+        let Some(mut idx) = self.index_of(self.pos.line) else {
+            return;
+        };
+        let mut col = self.pos.col;
+        let mut remaining = steps;
         if forward {
-            if self.pos.col < len {
-                self.pos.col += 1;
-                true
-            } else if self.step_line(true, 1) {
-                self.pos.col = 0;
-                true
-            } else {
-                false
+            loop {
+                let len = self.lines[idx].chars().count();
+                col = col.min(len);
+                let room = len - col;
+                if remaining <= room {
+                    col += remaining;
+                    break;
+                }
+                // Consume the rest of this line plus the wrap
+                // step onto the next line's column 0.
+                remaining -= room + 1;
+                if idx + 1 >= self.lines.len() {
+                    col = len;
+                    break;
+                }
+                idx += 1;
+                col = 0;
+                if remaining == 0 {
+                    break;
+                }
             }
-        } else if self.pos.col > 0 {
-            self.pos.col -= 1;
-            true
-        } else if self.step_line(false, 1) {
-            self.pos.col = self.current_line().map(|l| l.chars().count()).unwrap_or(0);
-            true
         } else {
-            false
+            loop {
+                let len = self.lines[idx].chars().count();
+                col = col.min(len);
+                if remaining <= col {
+                    col -= remaining;
+                    break;
+                }
+                remaining -= col + 1;
+                if idx == 0 {
+                    col = 0;
+                    break;
+                }
+                idx -= 1;
+                col = self.lines[idx].chars().count();
+                if remaining == 0 {
+                    break;
+                }
+            }
         }
+        self.pos.line = self.first_id.saturating_add(idx as u64);
+        self.pos.col = col;
     }
 
-    fn step_word(&mut self, forward: bool) -> bool {
-        // Scan line by line for the next word start (forward)
-        // or previous word start (backward).
-        loop {
-            let Some(spans) = self.current_line().map(word_spans) else {
-                return false;
-            };
-            if forward {
-                if let Some(&(s, _)) = spans.iter().find(|&&(s, _)| s > self.pos.col) {
-                    self.pos.col = s;
-                    return true;
+    fn move_words(&mut self, steps: usize, forward: bool) {
+        let Some(start_idx) = self.index_of(self.pos.line) else {
+            return;
+        };
+        let mut remaining = steps;
+        if forward {
+            let mut idx = start_idx;
+            let mut col = self.pos.col;
+            loop {
+                let spans = word_spans(&self.lines[idx]);
+                let starts: Vec<usize> = spans
+                    .iter()
+                    .map(|&(s, _)| s)
+                    .filter(|&s| s > col || (idx != start_idx && s >= col))
+                    .collect();
+                if remaining <= starts.len() {
+                    self.pos.line = self.first_id.saturating_add(idx as u64);
+                    self.pos.col = starts[remaining - 1];
+                    return;
                 }
-                if !self.step_line(true, 1) {
-                    return false;
+                remaining -= starts.len();
+                if idx + 1 >= self.lines.len() {
+                    // A failing forward step lands on the last
+                    // line at column 0 (step_word semantics).
+                    self.pos.line = self.first_id.saturating_add((self.lines.len() - 1) as u64);
+                    self.pos.col = 0;
+                    return;
                 }
-                self.pos.col = 0;
-                // Re-check this line from col 0: a word starting
-                // at 0 is > -1 but not > 0, handle explicitly.
-                if let Some(&(s, _)) = self
-                    .current_line()
-                    .map(word_spans)
-                    .as_deref()
-                    .and_then(|s| s.first())
-                {
-                    self.pos.col = s;
-                    return true;
+                idx += 1;
+                col = 0;
+            }
+        } else {
+            let mut idx = start_idx;
+            let mut col = self.pos.col;
+            loop {
+                let spans = word_spans(&self.lines[idx]);
+                let starts: Vec<usize> =
+                    spans.iter().map(|&(s, _)| s).filter(|&s| s < col).collect();
+                if remaining <= starts.len() {
+                    self.pos.line = self.first_id.saturating_add(idx as u64);
+                    self.pos.col = starts[starts.len() - remaining];
+                    return;
                 }
-            } else {
-                if let Some(&(s, _)) = spans.iter().rev().find(|&&(s, _)| s < self.pos.col) {
-                    self.pos.col = s;
-                    return true;
+                remaining -= starts.len();
+                if idx == 0 {
+                    // A failing backward step lands on the
+                    // first line at its end (step_word).
+                    self.pos.line = self.first_id;
+                    self.pos.col = self.lines[0].chars().count();
+                    return;
                 }
-                if !self.step_line(false, 1) {
-                    return false;
-                }
-                self.pos.col = self.current_line().map(|l| l.chars().count()).unwrap_or(0);
-                if let Some(&(s, _)) = self
-                    .current_line()
-                    .map(word_spans)
-                    .as_deref()
-                    .and_then(|s| s.last())
-                {
-                    self.pos.col = s;
-                    return true;
-                }
+                idx -= 1;
+                col = usize::MAX;
             }
         }
     }

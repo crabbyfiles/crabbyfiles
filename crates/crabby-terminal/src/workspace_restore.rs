@@ -385,48 +385,57 @@ pub struct SessionDiff {
 }
 
 pub fn diff_sessions(current: &SessionState, saved: &SessionState) -> SessionDiff {
-    // Multiset comparison on (profile, cwd): duplicates
-    // count. Sort/merge over references — the old
-    // position+remove pool was O(n·m), so a forged
-    // oversized session hung the confirm-before-restore
-    // path quadratically.
-    // Tab identity includes title/custom flag (proof22):
-    // a retitle or reorder silently changed which shell
-    // is active. Title compared bounded (titles are
-    // capped at restore; chief-call).
-    fn key(t: &TabState) -> (bool, &PathBuf, String, bool, usize) {
+    // Multiset comparison on (profile, cwd, title):
+    // duplicates count, counts stay exact past MAX_TABS
+    // (proof8). Work per tab is bounded (proof27): keys
+    // hash/compare only a capped cwd/title prefix plus
+    // lengths, and distinct keys are capped — the old
+    // sort compared whole forged cwds O(n log n) times.
+    // Tabs differing only past the prefix compare equal
+    // here (chief-call).
+    fn key(t: &TabState) -> (bool, String, usize, String, bool, usize) {
         (
             matches!(t.profile, ProfileKind::PowerShell),
-            &t.cwd,
+            t.cwd.to_string_lossy().chars().take(256).collect(),
+            t.cwd.as_os_str().len(),
             t.title.chars().take(128).collect(),
             t.custom_title,
             t.title.len(),
         )
     }
-    let mut pool: Vec<_> = current.tabs.iter().map(key).collect();
-    let mut want: Vec<_> = saved.tabs.iter().map(key).collect();
-    pool.sort();
-    want.sort();
-    let mut kept = 0usize;
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < pool.len() && j < want.len() {
-        match pool[i].cmp(&want[j]) {
-            std::cmp::Ordering::Equal => {
-                kept += 1;
-                i += 1;
-                j += 1;
-            }
-            std::cmp::Ordering::Less => i += 1,
-            std::cmp::Ordering::Greater => j += 1,
+    const MAX_DISTINCT_KEYS: usize = 8192;
+    let mut counts: std::collections::HashMap<_, (usize, usize)> = std::collections::HashMap::new();
+    let (mut overflow_cur, mut overflow_saved) = (0usize, 0usize);
+    for t in &current.tabs {
+        let k = key(t);
+        if let Some(entry) = counts.get_mut(&k) {
+            entry.0 += 1;
+        } else if counts.len() < MAX_DISTINCT_KEYS {
+            counts.insert(k, (1, 0));
+        } else {
+            overflow_cur += 1;
         }
     }
+    for t in &saved.tabs {
+        let k = key(t);
+        if let Some(entry) = counts.get_mut(&k) {
+            entry.1 += 1;
+        } else if counts.len() < MAX_DISTINCT_KEYS {
+            counts.insert(k, (0, 1));
+        } else {
+            overflow_saved += 1;
+        }
+    }
+    let kept: usize = counts
+        .values()
+        .map(|(cur, saved)| (*cur).min(*saved))
+        .sum::<usize>()
+        + overflow_cur.min(overflow_saved);
     SessionDiff {
         tabs_kept: kept,
         tabs_added: saved.tabs.len() - kept,
         tabs_removed: current.tabs.len() - kept,
         theme_changes: current.theme != saved.theme,
-        // Effective (clamped) sizes: NaN diff arithmetic
-        // used to hide a corrupt saved size entirely.
         font_changes: (crate::persistence::clamp_font_size(current.font_size)
             - crate::persistence::clamp_font_size(saved.font_size))
         .abs()
@@ -435,7 +444,7 @@ pub fn diff_sessions(current: &SessionState, saved: &SessionState) -> SessionDif
             (None, None) => false,
             (Some(a), Some(b)) => {
                 a.secondary.profile != b.secondary.profile
-                    || a.secondary.cwd != b.secondary.cwd
+                    || key(&a.secondary) != key(&b.secondary)
                     || a.layout.orientation != b.layout.orientation
                     || a.layout.focus != b.layout.focus
                     || a.layout.ratio != b.layout.ratio

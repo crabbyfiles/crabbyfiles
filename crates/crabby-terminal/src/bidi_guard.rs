@@ -239,6 +239,10 @@ pub enum FindingKind {
     InvisibleCharacter,
     /// One token mixes two strong scripts (homoglyph shape).
     MixedScriptToken,
+    /// One token is written entirely in non-Latin lookalikes
+    /// whose skeleton is a Latin word (whole-script
+    /// confusable, proof27): no script mixing to detect.
+    WholeScriptConfusable,
     /// Strong L and strong R/AL in the same text (normal for
     /// multilingual prose; informational for labels).
     MixedDirection,
@@ -251,7 +255,8 @@ impl FindingKind {
             FindingKind::UnterminatedEmbedding
             | FindingKind::UnmatchedTerminator
             | FindingKind::InvisibleCharacter
-            | FindingKind::MixedScriptToken => Severity::Warning,
+            | FindingKind::MixedScriptToken
+            | FindingKind::WholeScriptConfusable => Severity::Warning,
             FindingKind::MixedDirection => Severity::Info,
         }
     }
@@ -263,6 +268,7 @@ impl FindingKind {
             FindingKind::ExcessiveNesting => "excessive bidi nesting",
             FindingKind::InvisibleCharacter => "invisible character",
             FindingKind::MixedScriptToken => "mixed-script token",
+            FindingKind::WholeScriptConfusable => "whole-script confusable token",
             FindingKind::MixedDirection => "mixed direction",
         }
     }
@@ -445,7 +451,57 @@ pub fn analyze(text: &str) -> BidiReport {
     for (start, _token) in mixed_script_tokens(text) {
         push_finding(&mut report, FindingKind::MixedScriptToken, start);
     }
+    for start in whole_script_confusable_tokens(text) {
+        push_finding(&mut report, FindingKind::WholeScriptConfusable, start);
+    }
     report
+}
+
+/// Char indices of tokens (maximal alphanumeric runs, at
+/// least two letters) written entirely in non-Latin
+/// lookalikes: every letter skeleton-folds to a different
+/// ASCII letter, so the token reads as a Latin word it is
+/// not. Ordinary non-Latin prose contains letters with no
+/// Latin lookalike and is not flagged.
+fn whole_script_confusable_tokens(text: &str) -> Vec<usize> {
+    if overlong(text) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut token_start = 0usize;
+    let mut letters = 0usize;
+    let mut all_lookalike = true;
+    let flush = |out: &mut Vec<usize>, start: usize, letters: usize, ok: bool| {
+        if ok && letters >= 2 && out.len() < MAX_FINDINGS {
+            out.push(start);
+        }
+    };
+    for (index, c) in text.chars().enumerate() {
+        if index >= MAX_ANALYZE_CHARS {
+            break;
+        }
+        if c.is_alphanumeric() {
+            if letters == 0 && all_lookalike {
+                token_start = index;
+            }
+            if c.is_alphabetic() {
+                letters += 1;
+                let folded = skeleton(&c.to_string());
+                let lookalike = !c.is_ascii()
+                    && folded.len() == 1
+                    && folded.bytes().all(|b| b.is_ascii_alphabetic());
+                if !lookalike {
+                    all_lookalike = false;
+                }
+            }
+        } else {
+            flush(&mut out, token_start, letters, all_lookalike);
+            letters = 0;
+            all_lookalike = true;
+        }
+    }
+    flush(&mut out, token_start, letters, all_lookalike);
+    out
 }
 
 /// Tokens (maximal alphanumeric runs) that mix two or more

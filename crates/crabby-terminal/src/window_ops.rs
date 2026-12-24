@@ -266,7 +266,7 @@ fn title_which(value: u32) -> Option<TitleWhich> {
 
 /// Geometry + titles the planner reasons about. Supplied by
 /// the window layer; this module never queries the OS.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct WindowGeometry {
     pub x: u32,
     pub y: u32,
@@ -645,7 +645,7 @@ pub fn sanitize_title(title: &str) -> String {
 /// one side must not destroy the saved other side, so
 /// `CSI 23;2 t` followed by `CSI 23;1 t` restores both
 /// (proof24; paired entries discarded the unpopped side).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct TitleStack {
     titles: Vec<String>,
     labels: Vec<String>,
@@ -666,11 +666,33 @@ impl TitleStack {
     /// caller keeps its current title rather than losing
     /// the bottom of the stack silently.
     pub fn push(&mut self, title: &str, icon_label: &str) -> Result<(), &'static str> {
-        if self.is_full() {
+        self.push_which(TitleWhich::Both, title, icon_label)
+    }
+
+    /// Selective push (`CSI 22;1/2 t`, proof27): only the
+    /// named side is saved, so a later selective pop of
+    /// the other side cannot resurrect a value that was
+    /// never pushed. Fullness is judged per selected side;
+    /// `Both` fails atomically if either side is full.
+    pub fn push_which(
+        &mut self,
+        which: TitleWhich,
+        title: &str,
+        icon_label: &str,
+    ) -> Result<(), &'static str> {
+        let want_title = matches!(which, TitleWhich::Both | TitleWhich::WindowTitle);
+        let want_label = matches!(which, TitleWhich::Both | TitleWhich::IconLabel);
+        if (want_title && self.titles.len() >= MAX_TITLE_STACK)
+            || (want_label && self.labels.len() >= MAX_TITLE_STACK)
+        {
             return Err("title stack full");
         }
-        self.titles.push(sanitize_title(title));
-        self.labels.push(sanitize_title(icon_label));
+        if want_title {
+            self.titles.push(sanitize_title(title));
+        }
+        if want_label {
+            self.labels.push(sanitize_title(icon_label));
+        }
         Ok(())
     }
 
@@ -704,6 +726,27 @@ impl TitleStack {
     pub fn clear(&mut self) {
         self.titles.clear();
         self.labels.clear();
+    }
+}
+
+// Debug carries lengths/counts only: titles are program
+// output (proof27).
+impl std::fmt::Debug for WindowGeometry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WindowGeometry")
+            .field("cols", &self.cols)
+            .field("rows", &self.rows)
+            .field("title_len", &self.title.len())
+            .field("icon_label_len", &self.icon_label.len())
+            .finish_non_exhaustive()
+    }
+}
+impl std::fmt::Debug for TitleStack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TitleStack")
+            .field("titles", &self.titles.len())
+            .field("labels", &self.labels.len())
+            .finish()
     }
 }
 

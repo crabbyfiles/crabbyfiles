@@ -43,7 +43,7 @@ pub const MAX_PLANNED_ROWS: usize = 1_000_000;
 pub const MAX_DIM: usize = 1024;
 
 /// One old grid row with exact wrap metadata.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct GridRow {
     pub text: String,
     /// True when this row continues on the next (soft wrap).
@@ -78,7 +78,7 @@ pub enum TrailingPolicy {
 }
 
 /// One new row plus where it came from.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PlannedRow {
     pub text: String,
     pub soft_wrap: bool,
@@ -90,7 +90,7 @@ pub struct PlannedRow {
     pub old_row: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ReflowPlan {
     pub rows: Vec<PlannedRow>,
     pub new_cols: usize,
@@ -477,6 +477,39 @@ pub fn estimate_rows(lines: usize, avg_cells: usize, new_cols: usize) -> usize {
     let cols = new_cols.clamp(1, MAX_DIM);
     let per_line = avg_cells.max(1).div_ceil(cols);
     lines.min(MAX_ROWS).saturating_mul(per_line)
+}
+
+// Debug carries lengths/counts only: row text is screen
+// content (proof27).
+impl std::fmt::Debug for GridRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GridRow")
+            .field("text_len", &self.text.len())
+            .field("soft_wrap", &self.soft_wrap)
+            .finish()
+    }
+}
+impl std::fmt::Debug for PlannedRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlannedRow")
+            .field("text_len", &self.text.len())
+            .field("soft_wrap", &self.soft_wrap)
+            .field("logical_line", &self.logical_line)
+            .field("logical_offset", &self.logical_offset)
+            .field("old_row", &self.old_row)
+            .finish()
+    }
+}
+impl std::fmt::Debug for ReflowPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReflowPlan")
+            .field("rows", &self.rows.len())
+            .field("new_cols", &self.new_cols)
+            .field("new_rows", &self.new_rows)
+            .field("screen_start", &self.screen_start)
+            .field("logical_lines", &self.logical_lines)
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(test)]

@@ -366,6 +366,11 @@ pub fn command_finished(
             Politeness::Assertive,
         ),
     };
+    // A secret-bearing command is never spoken verbatim
+    // (proof27): generic label only.
+    if crate::command_analytics::contains_secret_marker(command) {
+        return (format!("Command{suffix}"), politeness);
+    }
     let stripped = bounded_strip(command);
     let name_budget = MAX_ANNOUNCE_CHARS.saturating_sub(suffix.chars().count());
     let name = sanitize_host_text(&stripped, name_budget);

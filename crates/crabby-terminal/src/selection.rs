@@ -356,7 +356,10 @@ impl Selection {
     /// Returns the row text and how many chars were
     /// examined to produce it (bounded counting: a huge
     /// line with a small selection was counted whole,
-    /// proof 17).
+    /// proof 17). Single pass (proof27): counting then
+    /// `skip()` rescanned the prefix, so examined work was
+    /// twice the charged budget; ASCII lines slice by byte
+    /// (char index == byte index) without a char scan.
     fn extract_row(
         &self,
         line: Option<&String>,
@@ -366,6 +369,35 @@ impl Selection {
         let Some(line) = line else {
             return (String::new(), 0);
         };
+        // Collect chars in [from, from+collect) and count
+        // chars up to count_cap, in one pass.
+        fn scan(line: &str, from: usize, collect: usize, count_cap: usize) -> (String, usize) {
+            if line.is_ascii() {
+                let examined = line.len().min(count_cap);
+                let start = from.min(line.len());
+                let end = from.saturating_add(collect).min(line.len());
+                let row = if end > start {
+                    line[start..end].to_string()
+                } else {
+                    String::new()
+                };
+                return (row, examined);
+            }
+            let mut row = String::new();
+            let mut examined = 0usize;
+            for (idx, c) in line.chars().enumerate() {
+                if idx >= count_cap && idx >= from.saturating_add(collect) {
+                    break;
+                }
+                if idx < count_cap {
+                    examined = idx + 1;
+                }
+                if idx >= from && idx < from.saturating_add(collect) {
+                    row.push(c);
+                }
+            }
+            (row, examined)
+        }
         if self.is_block() {
             let (_, _, first_col, last_col) = self.block_rect();
             let width = (last_col - first_col).saturating_add(1);
@@ -374,19 +406,11 @@ impl Selection {
             }
             let take = width.min(MAX_EXTRACT_COLS);
             // Charge the real skip (proof 18), but only what
-            // iteration actually reaches (proof21): a short
-            // row at a huge first_col was charged first_col
-            // examined chars although skip() stops at the
-            // line end. Counting is capped at the budget.
-            let examined = line
-                .chars()
-                .take(
-                    first_col
-                        .saturating_add(take)
-                        .min(MAX_EXTRACT_EXAMINED_CHARS + 1),
-                )
-                .count();
-            let row: String = line.chars().skip(first_col).take(take).collect();
+            // iteration actually reaches (proof21).
+            let count_cap = first_col
+                .saturating_add(take)
+                .min(MAX_EXTRACT_EXAMINED_CHARS + 1);
+            let (row, examined) = scan(line, first_col, take, count_cap);
             return (row.trim_end().to_string(), examined);
         }
         let (start, end) = self.range();
@@ -403,14 +427,12 @@ impl Selection {
             .saturating_add(MAX_EXTRACT_COLS)
             .saturating_add(1)
             .min(to_want.max(from_want));
-        let char_len = line.chars().take(count_cap).count();
+        let collect = to_want.saturating_sub(from_want).min(MAX_EXTRACT_COLS);
+        let (row, char_len) = scan(line, from_want, collect, count_cap);
         let from = from_want.min(char_len);
-        let to = to_want.min(char_len);
         if char_len.saturating_sub(from) > MAX_EXTRACT_COLS {
             *truncated = true;
         }
-        let take = to.saturating_sub(from).min(MAX_EXTRACT_COLS);
-        let row: String = line.chars().skip(from).take(take).collect();
         (row.trim_end().to_string(), char_len)
     }
 }

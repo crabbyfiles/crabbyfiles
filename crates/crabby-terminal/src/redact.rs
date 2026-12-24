@@ -110,7 +110,7 @@ pub struct Redaction {
 }
 
 /// Result of [`redact`]: cleaned text plus counts-only report.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RedactionReport {
     pub text: String,
     pub redactions: Vec<Redaction>,
@@ -780,6 +780,96 @@ fn skip_value_ws(chars: &[char], mut at: usize) -> usize {
 /// unterminated quote runs to end of input — over-redact
 /// rather than leak.
 fn value_span_quoted(chars: &[char], at: usize) -> Option<(usize, usize)> {
+    // YAML anchor/tag before the value (`name: &a value`,
+    // `name: !!str value`): the anchor is not the secret
+    // (proof27).
+    if at < chars.len() && (chars[at] == '&' || chars[at] == '!') {
+        let mut i = at;
+        while i < chars.len() && !chars[i].is_whitespace() {
+            i += 1;
+        }
+        let next = skip_value_ws(chars, i);
+        if next > i && next < chars.len() {
+            return value_span_quoted(chars, next);
+        }
+    }
+    // YAML block scalar (`name: |` / `name: >-`): the value
+    // is the following indented block (proof27).
+    if at < chars.len() && (chars[at] == '|' || chars[at] == '>') {
+        let mut i = at + 1;
+        while i < chars.len() && matches!(chars[i], '+' | '-' | '0'..='9') {
+            i += 1;
+        }
+        // Optional comment to end of line.
+        while i < chars.len() && chars[i] != '\n' {
+            if !matches!(chars[i], ' ' | '\t' | '#') && chars[i] != '\r' {
+                // Not a block-scalar header after all; fall
+                // through to the plain span below.
+                i = usize::MAX;
+                break;
+            }
+            i += 1;
+        }
+        if i != usize::MAX && i < chars.len() {
+            // Span the indented (or blank) lines that follow.
+            let mut start: Option<usize> = None;
+            let mut end = i;
+            let mut line_start = i + 1;
+            while line_start < chars.len() {
+                let mut line_end = line_start;
+                while line_end < chars.len() && chars[line_end] != '\n' {
+                    line_end += 1;
+                }
+                let line = &chars[line_start..line_end];
+                let indented = line.first().is_some_and(|c| *c == ' ' || *c == '\t');
+                let blank = line.iter().all(|c| c.is_whitespace());
+                if !indented && !blank {
+                    break;
+                }
+                if !blank {
+                    if start.is_none() {
+                        let first = line.iter().position(|c| !c.is_whitespace()).unwrap_or(0);
+                        start = Some(line_start + first);
+                    }
+                    end = line_end;
+                    while end > line_start && chars[end - 1].is_whitespace() {
+                        end -= 1;
+                    }
+                }
+                line_start = line_end + 1;
+            }
+            if let Some(start) = start {
+                if end - start >= MIN_SECRET_CHARS {
+                    return Some((start, end));
+                }
+            }
+            return None;
+        }
+    }
+    // TOML triple-quoted value: one span (proof27).
+    if at + 2 < chars.len()
+        && (chars[at] == '"' || chars[at] == '\'')
+        && chars[at + 1] == chars[at]
+        && chars[at + 2] == chars[at]
+    {
+        let quote = chars[at];
+        let start = at + 3;
+        let mut end = start;
+        while end + 2 < chars.len()
+            && !(chars[end] == quote && chars[end + 1] == quote && chars[end + 2] == quote)
+        {
+            end += 1;
+        }
+        let close = if end + 2 < chars.len() {
+            end
+        } else {
+            chars.len()
+        };
+        if close - start >= MIN_SECRET_CHARS {
+            return Some((start, close));
+        }
+        return None;
+    }
     // JSON array value: {"api_key": ["..."]} — the secret
     // is the quoted element, not the bracket (proof23).
     if at < chars.len() && chars[at] == '[' {
@@ -938,6 +1028,21 @@ pub fn summary(report: &RedactionReport) -> String {
 /// pre-share warning badge).
 pub fn scan_counts(input: &str) -> Vec<(&'static str, usize)> {
     redact(input).by_kind
+}
+
+// Debug carries counts only: the text is the user's
+// content even after redaction (proof27).
+impl std::fmt::Debug for RedactionReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RedactionReport")
+            .field("text_len", &self.text.len())
+            .field("redactions", &self.redactions.len())
+            .field("by_kind", &self.by_kind.len())
+            .field("input_chars", &self.input_chars)
+            .field("truncated", &self.truncated)
+            .field("stripped_controls", &self.stripped_controls)
+            .finish()
+    }
 }
 
 #[cfg(test)]

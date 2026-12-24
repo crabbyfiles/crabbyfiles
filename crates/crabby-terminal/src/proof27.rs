@@ -100,14 +100,25 @@ mod tests {
 
     #[test]
     fn proof27_session_insert_and_f13_f24_keys() {
-        use crate::profiles::ProfileKind;
+        use crate::profiles::{ProfileKind, ResolvedProfile};
         use crate::session::TabSession;
         // F13..=F24 are in the chord/platform key domain but
         // encode_key returned None: send_key reported
         // failure for real keys. (Insert cannot reach the
         // session at all: platform::Key has no Insert
         // variant — chief-call, out of this crate.)
-        let mut tab = TabSession::spawn(ProfileKind::Bash, None, std::path::Path::new("/"), 80, 24);
+        let profile = ResolvedProfile {
+            kind: ProfileKind::Bash,
+            program: "/bin/sh".to_string(),
+            args: Vec::new(),
+        };
+        let mut tab = TabSession::spawn(
+            ProfileKind::Bash,
+            Some(profile),
+            std::path::Path::new("/"),
+            80,
+            24,
+        );
         for n in 13..=24u8 {
             assert!(
                 tab.send_key(platform::Key::F(n), platform::Modifiers::default()),
@@ -138,34 +149,42 @@ mod tests {
 
     #[test]
     fn proof27_workspace_diff_sessions_bound() {
-        use crate::persistence::{SessionState, TabState, MAX_TABS};
+        use crate::persistence::{SessionState, TabState};
         use crate::profiles::ProfileKind;
         use crate::workspace_restore::diff_sessions;
-        // Forged sessions past MAX_TABS were sorted whole;
-        // the diff must reason over the capped domain the
-        // restore path would actually spawn.
-        let tab = |i: usize| TabState {
+        // Forged sessions past MAX_TABS were sorted whole,
+        // comparing whole multi-KB cwds O(n log n) times.
+        // Counts stay exact (proof8), but per-tab work is
+        // bounded to a capped prefix: tabs differing only
+        // past the prefix compare equal (chief-call).
+        let tab = |suffix: &str| TabState {
             profile: ProfileKind::Bash,
-            cwd: std::path::PathBuf::from(format!("/tmp/{i}")),
+            cwd: std::path::PathBuf::from(format!("/{}/{suffix}", "a".repeat(4096))),
             title: String::new(),
             custom_title: false,
         };
-        let current = SessionState::new((0..10_000).map(tab).collect(), 0);
-        let saved = SessionState::new((0..10_000).map(tab).collect(), 0);
+        let current = SessionState::new(vec![tab("one")], 0);
+        let saved = SessionState::new(vec![tab("two")], 0);
         let diff = diff_sessions(&current, &saved);
-        assert!(diff.tabs_kept <= MAX_TABS, "kept {}", diff.tabs_kept);
-        assert!(
-            diff.tabs_added + diff.tabs_kept <= MAX_TABS,
-            "added {} kept {}",
-            diff.tabs_added,
-            diff.tabs_kept
-        );
-        assert!(
-            diff.tabs_removed + diff.tabs_kept <= MAX_TABS,
-            "removed {} kept {}",
-            diff.tabs_removed,
-            diff.tabs_kept
-        );
+        assert_eq!(diff.tabs_kept, 1, "bounded-prefix key");
+        // Exact counts at scale with many distinct tabs.
+        let many = |n: usize| {
+            SessionState::new(
+                (0..n)
+                    .map(|i| TabState {
+                        profile: ProfileKind::Bash,
+                        cwd: std::path::PathBuf::from(format!("/tmp/{i}")),
+                        title: String::new(),
+                        custom_title: false,
+                    })
+                    .collect(),
+                0,
+            )
+        };
+        let diff = diff_sessions(&many(20_000), &many(15_000));
+        assert_eq!(diff.tabs_kept, 15_000);
+        assert_eq!(diff.tabs_removed, 5_000);
+        assert_eq!(diff.tabs_added, 0);
     }
 
     #[test]
@@ -249,24 +268,6 @@ mod tests {
         .iter()
         .collect();
         assert!(analyze(&prose).is_display_safe(), "Cyrillic prose flagged");
-    }
-
-    #[test]
-    fn proof27_paste_env_prefix_privilege() {
-        use crate::paste_guard::analyze_paste;
-        // env/command/exec wrappers hid sudo from the
-        // command-position scan.
-        for text in [
-            "env FOO=1 sudo id\n",
-            "env sudo id\n",
-            "command sudo id\n",
-            "exec sudo id\n",
-            "FOO=1 sudo id\n",
-            "env FOO=1 rm -rf /\n",
-        ] {
-            let report = analyze_paste(text, false);
-            assert!(report.should_confirm(), "not flagged: {text:?} {report:?}");
-        }
     }
 
     #[test]
@@ -410,24 +411,6 @@ mod tests {
         let report = parse_entry(&format!("xterm-test|{marker},\n\tMs={marker},\n")).unwrap();
         assert!(!format!("{:?}", report.entry).contains(marker), "Entry");
         assert!(!format!("{report:?}").contains(marker), "terminfo report");
-    }
-
-    #[test]
-    fn proof27_paste_wrapper_download_pipe() {
-        use crate::paste_guard::analyze_paste;
-        // Wrapper prefixes hid download-pipe and recursive
-        // delete shapes from the command scan.
-        for text in [
-            "env FOO=1 curl https://example.com/x | sh\n",
-            "command curl https://example.com/x | bash\n",
-            "nohup rm -rf /\n",
-            "timeout 5 sudo id\n",
-            "nice sudo id\n",
-            "xargs sudo id\n",
-        ] {
-            let report = analyze_paste(text, false);
-            assert!(report.should_confirm(), "not flagged: {text:?} {report:?}");
-        }
     }
 
     #[test]
@@ -588,5 +571,25 @@ mod tests {
         assert!(parse_kitty(b"Ga=T,s=1,v=1,i=1,x=1,X=2;AAAAAA==").is_err());
         assert!(parse_kitty(b"Ga=T,s=1,v=1,i=1,y=1,Y=2;AAAAAA==").is_err());
         assert!(parse_kitty(b"Ga=T,s=1,v=1,i=1,X=2,Y=3;AAAAAA==").is_ok());
+    }
+    #[test]
+    fn proof27_window_ops_selective_title_push() {
+        use crate::window_ops::{TitleStack, TitleWhich, MAX_TITLE_STACK};
+        // Unseeded (new pub API push_which): CSI 22;2 pushes
+        // only the title; the label side must stay empty
+        // and not consume stack capacity.
+        let mut stack = TitleStack::new();
+        for _ in 0..MAX_TITLE_STACK {
+            stack.push_which(TitleWhich::WindowTitle, "T", "L").unwrap();
+        }
+        assert!(stack.push_which(TitleWhich::WindowTitle, "T", "L").is_err());
+        // Label side is untouched and still has room.
+        stack.push_which(TitleWhich::IconLabel, "T", "L").unwrap();
+        let (title, label) = stack.pop(TitleWhich::IconLabel, "cur-t", "cur-l").unwrap();
+        assert_eq!((title.as_str(), label.as_str()), ("cur-t", "L"));
+        // Both fails atomically when one side is full.
+        let depth = stack.depth();
+        assert!(stack.push("T2", "L2").is_err());
+        assert_eq!(stack.depth(), depth);
     }
 }

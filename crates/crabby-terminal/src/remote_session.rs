@@ -56,7 +56,7 @@ pub const SUSPENDED_AFTER_MS: u64 = 60_000;
 /// Eternal Terminal server port. Fields are public for
 /// inspection, so [`plan_session`] revalidates before
 /// putting any of them in argv.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RemoteTarget {
     pub user: Option<String>,
     pub host: String,
@@ -237,7 +237,7 @@ impl Prediction {
 
 /// Link/session facts the caller knows; planning is a pure
 /// function of these plus the target.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LinkFacts {
     pub udp_allowed: bool,
     pub roaming_needed: bool,
@@ -268,7 +268,7 @@ impl Default for LinkFacts {
 }
 
 /// A planned (never executed) remote session.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SessionPlan {
     pub transport: Transport,
     /// Exact argv a host would run. Data only.
@@ -758,6 +758,40 @@ pub fn summary(plan: &SessionPlan) -> String {
         out.push_str(&format!("; +{} more warning(s)", plan.warnings.len() - 8));
     }
     out
+}
+
+// Debug carries lengths/counts only: hosts, argv and env
+// are user/connection data (proof27).
+impl std::fmt::Debug for RemoteTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteTarget")
+            .field("has_user", &self.user.is_some())
+            .field("host_len", &self.host.len())
+            .field("port", &self.port)
+            .finish()
+    }
+}
+impl std::fmt::Debug for SessionPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionPlan")
+            .field("transport", &self.transport)
+            .field("argv", &self.argv.len())
+            .field("env", &self.env.len())
+            .field("network_notes", &self.network_notes.len())
+            .field("warnings", &self.warnings.len())
+            .field("rejected", &self.rejected.len())
+            .finish()
+    }
+}
+impl std::fmt::Debug for LinkFacts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinkFacts")
+            .field("udp_allowed", &self.udp_allowed)
+            .field("roaming_needed", &self.roaming_needed)
+            .field("has_mux_session", &self.mux_session.is_some())
+            .field("term_len", &self.term.len())
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(test)]
