@@ -231,6 +231,17 @@ impl ConsolidationBook {
     }
 
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
+        // Transactional: run on a candidate clone and swap
+        // in only on success, so a record refused by
+        // book-level validation leaves the book unchanged
+        // instead of sticking the pushed row.
+        let mut candidate = self.clone();
+        let lines = candidate.apply_record_candidate(spec)?;
+        *self = candidate;
+        Ok(lines)
+    }
+
+    fn apply_record_candidate(&mut self, spec: &str) -> Result<Vec<String>, String> {
         let row = SourceRow::parse_spec(spec)?;
         let line = self.record(row)?;
         self.validate()?;
