@@ -928,6 +928,7 @@ impl DevicesConfig {
     fn parse_inner(text: &str) -> (DevicesConfig, Vec<ConfigIssue>) {
         let mut c = DevicesConfig::default();
         let mut issues = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
@@ -941,6 +942,17 @@ impl DevicesConfig {
                 continue;
             };
             let key = k.trim().strip_prefix("devices.").unwrap_or(k.trim());
+            // First value wins (proof26): an appended duplicate —
+            // under either spelling — must not flip a toggle the
+            // file already declared; strict parse reports it.
+            if seen.iter().any(|s| s == key) {
+                issues.push(ConfigIssue {
+                    key: format!("devices.{key}"),
+                    message: "duplicate key; first value wins".into(),
+                });
+                continue;
+            }
+            seen.push(key.to_string());
             let v = v.trim().trim_matches('"');
             let mut bool_into = |slot: &mut bool| match v {
                 "true" => *slot = true,
@@ -1115,9 +1127,28 @@ pub fn uevent_get<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a st
         .map(|(_, v)| v.as_str())
 }
 
-/// USB `speed` file is Mbit/s as a float string ("480", "5000").
+/// USB `speed` file is Mbit/s as a decimal string ("1.5", "480",
+/// "5000"). Only the canonical sysfs form is accepted: unsigned
+/// decimal digits with an optional fraction, no sign, exponent,
+/// leading zeros, or non-finite spellings (`NaN`, `inf`) — a
+/// forged speed file must not render as a real link rate.
 pub fn usb_speed_label(raw: &str) -> Option<String> {
-    let mbps: f64 = raw.trim().parse().ok()?;
+    let t = raw.trim();
+    let (int, frac) = match t.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (t, None),
+    };
+    let canonical = !int.is_empty()
+        && int.bytes().all(|b| b.is_ascii_digit())
+        && (int.len() == 1 || !int.starts_with('0'))
+        && frac.is_none_or(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()));
+    if !canonical {
+        return None;
+    }
+    let mbps: f64 = t.parse().ok()?;
+    if !mbps.is_finite() || !(0.0..=1_000_000.0).contains(&mbps) {
+        return None;
+    }
     if mbps >= 1000.0 {
         Some(format!("{:.0} Gbit/s", mbps / 1000.0))
     } else if mbps >= 100.0 {
@@ -4057,6 +4088,7 @@ mod tests {
         .is_err());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn eject_resolves_usb_block_device_from_sysfs() {
         use crate::settings_backends::{CommandOutput, MockRunner};
@@ -4082,5 +4114,39 @@ mod tests {
         assert_eq!(out.status, EffectStatus::Refused);
         assert!(runner.calls().is_empty());
         std::fs::remove_dir_all(&root).ok();
+    }
+}
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_usb_speed_refuses_non_finite_negative_and_scientific() {
+        for raw in ["NaN", "inf", "-480", "4.8e2", "+480", "0480"] {
+            assert_eq!(usb_speed_label(raw), None, "accepted {raw:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_duplicate_keys_first_wins_and_checked_refuses() {
+        let text = "devices.bluetooth_discoverable=false\n\
+                    devices.bluetooth_discoverable=true\n";
+        assert!(
+            DevicesConfig::parse_checked(text).is_err(),
+            "strict parse accepted a duplicated security toggle"
+        );
+        assert!(
+            !DevicesConfig::parse(text).bluetooth_discoverable,
+            "appended duplicate flipped discoverable on"
+        );
+        // The bare spelling is the same key, not a second chance.
+        let aliased = "devices.camera_privacy_indicator=true\n\
+                       camera_privacy_indicator=false\n";
+        assert!(DevicesConfig::parse(aliased).camera_privacy_indicator);
     }
 }

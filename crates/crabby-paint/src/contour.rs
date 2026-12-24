@@ -52,14 +52,29 @@ pub struct Contour {
 impl Contour {
     /// Polyline length (closing segment included when closed).
     pub fn length(&self) -> f32 {
-        let mut total = 0.0f32;
+        // f64 accumulation (proof25): huge finite points
+        // overflowed f32 segment differences to inf. A
+        // length past f32, or any non-finite point, is NaN
+        // rather than an infinite/partial length.
+        if self
+            .points
+            .iter()
+            .any(|p| !p.0.is_finite() || !p.1.is_finite())
+        {
+            return f32::NAN;
+        }
+        let mut total = 0.0f64;
         for pair in self.points.windows(2) {
-            total += dist(pair[0], pair[1]);
+            total += dist(pair[0], pair[1]) as f64;
         }
         if self.closed && self.points.len() > 2 {
-            total += dist(self.points[self.points.len() - 1], self.points[0]);
+            total += dist(self.points[self.points.len() - 1], self.points[0]) as f64;
         }
-        total
+        if total > f32::MAX as f64 {
+            f32::NAN
+        } else {
+            total as f32
+        }
     }
 
     /// Signed enclosed area (shoelace); 0 for open contours.
@@ -73,38 +88,58 @@ impl Contour {
 
     /// Vertex centroid (mean of points), if any.
     pub fn centroid(&self) -> Option<(f32, f32)> {
-        if self.points.is_empty() {
+        if self.points.is_empty()
+            || self
+                .points
+                .iter()
+                .any(|p| !p.0.is_finite() || !p.1.is_finite())
+        {
             return None;
         }
-        let n = self.points.len() as f32;
+        // f64 sums: two points at 3e38 overflowed the f32
+        // sum to an infinite centroid (proof25).
+        let n = self.points.len() as f64;
         Some((
-            self.points.iter().map(|p| p.0).sum::<f32>() / n,
-            self.points.iter().map(|p| p.1).sum::<f32>() / n,
+            (self.points.iter().map(|p| p.0 as f64).sum::<f64>() / n) as f32,
+            (self.points.iter().map(|p| p.1 as f64).sum::<f64>() / n) as f32,
         ))
     }
 }
 
 fn dist(a: (f32, f32), b: (f32, f32)) -> f32 {
-    (a.0 - b.0).hypot(a.1 - b.1)
+    ((a.0 as f64 - b.0 as f64).hypot(a.1 as f64 - b.1 as f64)) as f32
 }
 
 /// Shoelace signed area of a polygon.
 pub fn polygon_signed_area(points: &[(f32, f32)]) -> f32 {
+    // A non-finite vertex voids the polygon (proof25):
+    // skipping its edges reported the area of a different
+    // polygon. An area past f32 is NaN, not inf.
+    if points.iter().any(|p| !p.0.is_finite() || !p.1.is_finite()) {
+        return f32::NAN;
+    }
     let mut sum = 0.0f64;
     for i in 0..points.len() {
         let (x0, y0) = points[i];
         let (x1, y1) = points[(i + 1) % points.len()];
-        if x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() {
-            sum += x0 as f64 * y1 as f64 - x1 as f64 * y0 as f64;
-        }
+        sum += x0 as f64 * y1 as f64 - x1 as f64 * y0 as f64;
     }
-    (sum * 0.5) as f32
+    let area = sum * 0.5;
+    if area.abs() > f32::MAX as f64 {
+        f32::NAN
+    } else {
+        area as f32
+    }
 }
 
 /// Even-odd point-in-polygon test (ray casting). Non-finite
 /// input is outside.
 pub fn point_in_polygon(point: (f32, f32), polygon: &[(f32, f32)]) -> bool {
-    if !point.0.is_finite() || !point.1.is_finite() || polygon.len() < 3 {
+    if !point.0.is_finite()
+        || !point.1.is_finite()
+        || polygon.len() < 3
+        || polygon.iter().any(|p| !p.0.is_finite() || !p.1.is_finite())
+    {
         return false;
     }
     let mut inside = false;
@@ -112,14 +147,10 @@ pub fn point_in_polygon(point: (f32, f32), polygon: &[(f32, f32)]) -> bool {
     for i in 0..polygon.len() {
         let (xi, yi) = polygon[i];
         let (xj, yj) = polygon[j];
-        if xi.is_finite()
-            && yi.is_finite()
-            && xj.is_finite()
-            && yj.is_finite()
-            && (yi > point.1) != (yj > point.1)
-        {
-            let x_cross = xi + (point.1 - yi) / (yj - yi) * (xj - xi);
-            if point.0 < x_cross {
+        if (yi > point.1) != (yj > point.1) {
+            let x_cross = xi as f64
+                + (point.1 as f64 - yi as f64) / (yj as f64 - yi as f64) * (xj as f64 - xi as f64);
+            if (point.0 as f64) < x_cross {
                 inside = !inside;
             }
         }
@@ -265,13 +296,17 @@ fn chain_segments(segments: &[Segment]) -> Vec<Contour> {
         used[start] = true;
         let mut points = vec![segments[start].0, segments[start].1];
         // Grow from the tail, then from the head, until no
-        // unused segment touches either end.
+        // unused segment touches either end. Head growth
+        // collects into a side vec reversed once at the
+        // end: insert(0) per point was quadratic memmove
+        // near the segment cap (proof round 7).
+        let mut head: Vec<(f32, f32)> = Vec::new();
         for grow_tail in [true, false] {
             loop {
                 let end = if grow_tail {
                     *points.last().unwrap()
                 } else {
-                    points[0]
+                    *head.last().unwrap_or(&points[0])
                 };
                 let next = by_endpoint
                     .get(&key(end))
@@ -283,9 +318,14 @@ fn chain_segments(segments: &[Segment]) -> Vec<Contour> {
                 if grow_tail {
                     points.push(far);
                 } else {
-                    points.insert(0, far);
+                    head.push(far);
                 }
             }
+        }
+        if !head.is_empty() {
+            head.reverse();
+            head.extend(points);
+            points = head;
         }
         let closed = points.len() > 2 && key(points[0]) == key(*points.last().unwrap());
         if closed {
@@ -319,10 +359,13 @@ pub fn luma_field(canvas: &Canvas) -> Option<Vec<f32>> {
             .pixels
             .iter()
             .map(|px| {
+                // Alpha-weighted: invisible stored RGB draws
+                // no contour.
+                let a = ((px >> 24) & 0xff) as f32 / 255.0;
                 let r = ((px >> 16) & 0xff) as f32;
                 let g = ((px >> 8) & 0xff) as f32;
                 let b = (px & 0xff) as f32;
-                (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+                (0.299 * r + 0.587 * g + 0.114 * b) / 255.0 * a
             })
             .collect(),
     )
@@ -330,6 +373,9 @@ pub fn luma_field(canvas: &Canvas) -> Option<Vec<f32>> {
 
 /// Iso-contours of a canvas's luma at `iso` (`0.0..=1.0`).
 pub fn canvas_contours(canvas: &Canvas, iso: f32) -> Option<Vec<Contour>> {
+    if !(0.0..=1.0).contains(&iso) {
+        return None;
+    }
     let field = luma_field(canvas)?;
     marching_squares(&field, canvas.width as usize, canvas.height as usize, iso)
 }
@@ -388,7 +434,7 @@ pub fn contour_report(contours: &[Contour]) -> ContourReport {
 pub enum JoinStyle {
     /// Extend offset edges to their intersection, falling
     /// back to bevel past `miter_limit` (ratio of miter
-    /// length to offset distance; clamped `1.0..=10.0`).
+    /// length to offset distance; `1.0..=10.0`).
     Miter(f32),
     /// Cut the corner with a straight segment.
     Bevel,
@@ -415,21 +461,33 @@ pub fn polygon_offset(
         || !distance.is_finite()
         || distance.abs() > MAX_OFFSET_DISTANCE
         || polygon.iter().any(|p| !p.0.is_finite() || !p.1.is_finite())
+        || matches!(join, JoinStyle::Miter(limit) if !(1.0..=10.0).contains(&limit))
     {
         return None;
     }
-    if distance == 0.0 {
-        return Some(polygon.to_vec());
-    }
     // Normalise to CCW (positive signed area, y-up) so the
     // outward normal of edge (dx, dy) is (dy, -dx).
+    // Validation runs before the distance-0 shortcut:
+    // degenerate polygons returned Some verbatim (proof16).
+    // Area in f64: f32 shoelace overflowed to inf/NaN at
+    // huge finite coordinates and passed the check.
     let mut pts: Vec<(f32, f32)> = polygon.to_vec();
-    let area = polygon_signed_area(&pts);
-    if area.abs() < 1e-9 {
+    let area: f64 = (0..pts.len())
+        .map(|i| {
+            let (x0, y0) = pts[i];
+            let (x1, y1) = pts[(i + 1) % pts.len()];
+            x0 as f64 * y1 as f64 - x1 as f64 * y0 as f64
+        })
+        .sum::<f64>()
+        * 0.5;
+    if !area.is_finite() || area.abs() < 1e-9 {
         return None;
     }
     if area < 0.0 {
         pts.reverse();
+    }
+    if distance == 0.0 {
+        return Some(pts);
     }
     let n = pts.len();
     // Edge directions and outward normals.
@@ -438,22 +496,19 @@ pub fn polygon_offset(
     for i in 0..n {
         let a = pts[i];
         let b = pts[(i + 1) % n];
-        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        // Edge diffs in f64: f32 subtraction overflowed at
+        // +-3e38 coordinates, yielding NaN directions and
+        // a Some(NaN polygon) (proof16).
+        let (dx, dy) = (b.0 as f64 - a.0 as f64, b.1 as f64 - a.1 as f64);
         let len = dx.hypot(dy);
-        if len < 1e-9 {
+        if !(len >= 1e-9) || !len.is_finite() {
             return None; // duplicate consecutive points
         }
-        dirs.push((dx / len, dy / len));
-        normals.push((dy / len, -dx / len));
+        dirs.push(((dx / len) as f32, (dy / len) as f32));
+        normals.push(((dy / len) as f32, (-dx / len) as f32));
     }
     let miter_limit = match join {
-        JoinStyle::Miter(limit) => {
-            if limit.is_finite() {
-                limit.clamp(1.0, 10.0)
-            } else {
-                4.0
-            }
-        }
+        JoinStyle::Miter(limit) => limit,
         _ => 4.0,
     };
     let mut out: Vec<(f32, f32)> = Vec::with_capacity(n * 2);
@@ -529,6 +584,9 @@ pub fn polygon_offset(
         if out.len() > MAX_OFFSET_POINTS * 8 {
             return None;
         }
+    }
+    if out.iter().any(|p| !p.0.is_finite() || !p.1.is_finite()) {
+        return None;
     }
     Some(out)
 }
