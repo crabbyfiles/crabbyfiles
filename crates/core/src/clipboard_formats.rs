@@ -589,13 +589,13 @@ pub fn encode_mac_filenames_plist(paths: &[PathBuf]) -> String {
 /// whole, internal subset included, so markup spelled in
 /// its subset is never an entry and never pops the real
 /// nesting or ends a real entry. A DTD markup declaration
-/// (`<!ENTITY`/`<!ELEMENT`/`<!ATTLIST`/`<!NOTATION`) spelled
-/// in content — inside the root, at array level, or inside a
-/// `<string>` entry — is likewise stepped over whole,
-/// markup nested inside it included, so a fake
-/// `<array>`/`<string>` spelled there is never the entry
-/// list or an entry and a `</string>` spelled there never
-/// ends a real entry. Raw
+/// (`<!ENTITY`/`<!ELEMENT`/`<!ATTLIST`/`<!NOTATION`) or a
+/// bogus `<!...` declaration spelling in content — inside
+/// the root, at array level, or inside a `<string>` entry —
+/// is likewise stepped over whole, markup nested inside it
+/// included, so a fake `<array>`/`<string>` spelled there
+/// is never the entry list or an entry and a `</string>`
+/// spelled there never ends a real entry. Raw
 /// CR/CRLF line endings are normalized to LF before the scan
 /// (XML 2.11, applying to character data, CDATA, and entity
 /// values alike); a CR spelled
@@ -952,17 +952,21 @@ fn plist_is_markup_decl_start(rest: &str) -> bool {
         })
 }
 
-/// Whether `rest` opens some other `<!WORD` declaration
+/// Whether `rest` opens some other `<!...` declaration
 /// spelling (not a comment, bracket section, DOCTYPE, or
-/// markup declaration): stepped over whole like a markup
-/// declaration wherever it is spelled, so markup nested
-/// inside one is never exposed.
+/// markup declaration): an unknown `<!WORD`, a keyword with
+/// no whitespace after it (`<!DOCTYPEx`, lowercase
+/// `<!entity`), or no word at all (`<!123`, `<! >`).
+/// Stepped over whole like a markup declaration wherever it
+/// is spelled, so markup nested inside one is never exposed
+/// and a `</string>` spelled inside one never ends a real
+/// entry.
 fn plist_is_bogus_decl_start(rest: &str) -> bool {
-    !plist_is_doctype_start(rest)
+    rest.starts_with("<!")
+        && !rest.starts_with("<!--")
+        && !rest.starts_with("<![")
+        && !plist_is_doctype_start(rest)
         && !plist_is_markup_decl_start(rest)
-        && rest
-            .strip_prefix("<!")
-            .is_some_and(|after| after.starts_with(|c: char| c.is_ascii_alphabetic()))
 }
 
 /// If `rest` opens an element tag (`<name ...>` or
@@ -982,19 +986,21 @@ fn plist_element_tag(rest: &str) -> Option<(bool, &str)> {
 }
 
 /// If `rest` opens a DTD markup declaration
-/// (`<!ENTITY`/`<!ELEMENT`/`<!ATTLIST`/`<!NOTATION`), the
-/// markup after its close: a markup declaration belongs only
-/// in a DOCTYPE internal subset, so one spelled in content
-/// declares and contains nothing a conforming reader acts
-/// on — including anything spelled after a comment, PI,
-/// bracket section, nested declaration, nested DOCTYPE, or
-/// nested element inside the declaration, whose `>` does
-/// not end the step-over. `Some(None)` when `rest` opens no
-/// such declaration;
+/// (`<!ENTITY`/`<!ELEMENT`/`<!ATTLIST`/`<!NOTATION`) or a
+/// bogus `<!...` declaration spelling, the markup after its
+/// close: a markup declaration belongs only in a DOCTYPE
+/// internal subset, and a bogus spelling is no declaration
+/// at all, so either spelled in content declares and
+/// contains nothing a conforming reader acts on — including
+/// anything spelled after a comment, PI, bracket section,
+/// nested declaration, nested DOCTYPE, or nested element
+/// inside the declaration, whose `>` does not end the
+/// step-over. `Some(None)` when `rest` opens no such
+/// declaration;
 /// `None` on an unterminated declaration (truncated damage —
 /// nothing after it can be trusted to be outside it).
 fn plist_markup_decl_tail(rest: &str) -> Option<Option<&str>> {
-    if !plist_is_markup_decl_start(rest) {
+    if !plist_is_markup_decl_start(rest) && !plist_is_bogus_decl_start(rest) {
         return Some(None);
     }
     let end = plist_tag_end(rest)?;
@@ -3333,6 +3339,66 @@ mod tests {
                 parsed.paths
             );
         }
+    }
+
+    #[test]
+    fn seeded_mac_plist_bogus_decl_declares_and_harvests_nothing() {
+        // A bogus declaration spelling — an unknown `<!WORD`,
+        // a keyword with no whitespace after it (`<!DOCTYPEx`,
+        // lowercase `<!entity`), or no word at all (`<!123`,
+        // `<! >`) — is not a declaration a conforming reader
+        // acts on, wherever it is spelled. Stepping one over
+        // only where a real markup declaration is recognized
+        // instead lets a `</string>` spelled inside one end a
+        // real entry early and harvest the fake entry after
+        // it, and ending an enclosing declaration at the
+        // bogus spelling's `>` exposes an entity declaration
+        // after it as if it stood in the subset on its own.
+        let text = "<!DOCTYPE plist [\
+                    <!ELEMENT plist (<!123 > \
+                    <!ENTITY dir \"/evil\">)>\
+                    <!ATTLIST string a CDATA \"v\" <! > \
+                    <!ENTITY att \"/evil2\">>\
+                    <!ENTITY real \"/tmp\">]>\
+                    <plist version=\"1.0\"><array>\
+                    <string>&dir;/a.txt</string>\
+                    <string>&att;/b.txt</string>\
+                    <string>&real;/c.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["&dir;/a.txt", "&att;/b.txt", "/tmp/c.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+        let text = "<plist version=\"1.0\">\
+                    <!FOO <array><string>/shadow-evil.txt</string></array> >\
+                    <array>\
+                    <!FOO <string>/array-evil.txt</string> >\
+                    <string>/tmp/<!FOO '</string>\
+                    <string>/evil1.txt</string>'>a.txt</string>\
+                    <string>/tmp/<!entity x '</string>\
+                    <string>/evil2.txt</string>'>b.txt</string>\
+                    <string>/tmp/<!DOCTYPEx [</string>\
+                    <string>/evil3.txt</string>]>c.txt</string>\
+                    <string>/tmp/<!123 '</string>\
+                    <string>/evil4.txt</string>'>d.txt</string>\
+                    <string>/real.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&[
+                "/tmp/a.txt",
+                "/tmp/b.txt",
+                "/tmp/c.txt",
+                "/tmp/d.txt",
+                "/real.txt"
+            ]),
+            "got {:?}",
+            parsed.paths
+        );
     }
 
     #[test]
