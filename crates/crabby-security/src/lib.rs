@@ -615,24 +615,38 @@ impl Check {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Score {
-    /// 0..=100 over the checks we could actually verify.
+    /// 0..=100 over the checks we could actually verify. The
+    /// value alone never mints a grade or a healthy verdict:
+    /// `grade()` / `healthy()` also require completeness (see
+    /// `missing_categories`), so one Protected check scoring 100
+    /// over itself is not a Strong, healthy system.
     pub value: u32,
     pub protected: usize,
     pub attention: usize,
     pub at_risk: usize,
     pub unverified: usize,
     pub total: usize,
+    /// Expected categories (of [`Category::ALL`]) with no check
+    /// at all in the scored set. A missing category is an
+    /// unexamined part of the system, not a passing one.
+    pub missing_categories: usize,
 }
 
 impl Score {
     pub fn grade(&self) -> &'static str {
-        if self.total == 0 || self.unverified > self.total / 2 {
-            // More than half unverified: a letter grade would be a lie.
+        if self.total == 0
+            || self.unverified > self.total / 2
+            || self.missing_categories > Category::ALL.len() / 2
+        {
+            // More than half unverified or unexamined: a letter
+            // grade would be a lie.
             return "Incomplete";
         }
-        // Any unverified check caps the grade below Strong/Good:
-        // 1 protected + 1 unknown is not a strong system.
-        if self.unverified > 0 {
+        // Any unverified check, any missing category, or any
+        // verified AtRisk finding caps the grade below
+        // Strong/Good: 1 protected + 1 unknown (or 8 protected
+        // + 1 at risk) is not a strong system.
+        if self.unverified > 0 || self.missing_categories > 0 || self.at_risk > 0 {
             return match self.value.min(100) {
                 55..=100 => "Fair",
                 35..=54 => "Weak",
@@ -647,17 +661,39 @@ impl Score {
             _ => "At risk",
         }
     }
+    /// Healthy only when the picture is complete (every expected
+    /// category present) and every check verified Protected.
+    pub fn healthy(&self) -> bool {
+        self.total > 0
+            && self.missing_categories == 0
+            && self.attention == 0
+            && self.at_risk == 0
+            && self.unverified == 0
+            && self.protected == self.total
+    }
     pub fn summary(&self) -> String {
-        format!(
+        let base = format!(
             "{} of {} checks verified protected, {} need attention, {} at risk, {} not verified",
             self.protected, self.total, self.attention, self.at_risk, self.unverified
-        )
+        );
+        if self.missing_categories > 0 {
+            format!(
+                "{base}, {} of {} categories not checked",
+                self.missing_categories,
+                Category::ALL.len()
+            )
+        } else {
+            base
+        }
     }
 }
 
 /// Weighted score. Unknown / not-available checks are excluded from
 /// the denominator (we do not punish or reward what we cannot see),
 /// but they are counted and can force an "Incomplete" grade.
+/// Categories with no check at all are counted in
+/// `missing_categories` and likewise cap the grade and bar a
+/// healthy verdict: an incomplete report must not mint Strong.
 pub fn score_checks(checks: &[Check]) -> Score {
     // Duplicate (id, category) rows are one check, worst status
     // wins: repeating a Protected row must not dilute an AtRisk
@@ -688,6 +724,10 @@ pub fn score_checks(checks: &[Check]) -> Score {
         at_risk: 0,
         unverified: 0,
         total: deduped.len(),
+        missing_categories: Category::ALL
+            .iter()
+            .filter(|cat| !deduped.iter().any(|c| c.category == **cat))
+            .count(),
     };
     for c in deduped {
         match c.status {
@@ -798,6 +838,28 @@ pub fn hostname() -> String {
 // Read-only, unprivileged, best-effort. A probe that cannot verify
 // returns Unknown with the reason — that is a feature, not a failure.
 
+/// Effective uid of this process (unix). Trust decisions key
+/// off this, never off `$HOME`'s owner: `HOME` is
+/// caller-controlled environment, so pointing it at an
+/// attacker-owned directory must not make that directory (or a
+/// binary in it) trusted.
+#[cfg(unix)]
+fn effective_uid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid is a plain libc getter with no
+    // preconditions and cannot fail.
+    unsafe { geteuid() }
+}
+
+/// A PATH directory or tool binary is trusted only when owned
+/// by root or by the effective user running this process.
+#[cfg(unix)]
+fn trusted_owner(uid: u32, euid: u32) -> bool {
+    uid == 0 || uid == euid
+}
+
 pub fn find_in_path(name: &str) -> Option<PathBuf> {
     // Bare program names only, absolute PATH entries only: an
     // empty/relative entry means "current directory", which is
@@ -819,12 +881,9 @@ pub fn find_in_path(name: &str) -> Option<PathBuf> {
             let Ok(md) = std::fs::metadata(&dir) else {
                 continue;
             };
-            let home_uid = std::env::var_os("HOME")
-                .and_then(|h| std::fs::metadata(h).ok())
-                .map(|m| m.uid());
             if !md.is_dir()
                 || md.permissions().mode() & 0o022 != 0
-                || !(md.uid() == 0 || Some(md.uid()) == home_uid)
+                || !trusted_owner(md.uid(), effective_uid())
             {
                 continue;
             }
@@ -847,12 +906,17 @@ pub fn find_in_path(name: &str) -> Option<PathBuf> {
 fn is_executable(p: &Path) -> bool {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        // Not group/other-writable: a binary another local user
-        // can replace must not be trusted as a security tool.
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // Owned by root/euid and not group/other-writable: a
+        // binary another local user owns or can replace must
+        // not be trusted as a security tool, even in a trusted
+        // directory. `metadata` follows symlinks, so a link to
+        // a trusted target still works while a link to an
+        // other-owned target is judged by the target.
         std::fs::metadata(p)
             .map(|m| {
                 m.is_file()
+                    && trusted_owner(m.uid(), effective_uid())
                     && m.permissions().mode() & 0o111 != 0
                     && m.permissions().mode() & 0o022 == 0
             })
@@ -1777,6 +1841,25 @@ pub fn clamav_freshness_check(age_days: Option<u64>, evidence: &str) -> Check {
     }
 }
 
+/// Could this file actually be a ClamAV signature database?
+/// A freshly `touch`ed empty `~/.clamav/daily.cvd` must not win
+/// freshness over a real (stale) database: real databases are
+/// megabytes, and `.cvd` files carry a `ClamAV-VDB:` header.
+/// `.cld` is the uncompressed tar-like form with no such
+/// header, so size is the only cheap plausibility signal for
+/// it. Anything else is not a database we recognise.
+fn is_plausible_signature_db(name: &str, size: u64, header: &[u8]) -> bool {
+    const MIN_SIGNATURE_DB_BYTES: u64 = 1024;
+    if size < MIN_SIGNATURE_DB_BYTES {
+        return false;
+    }
+    if name.ends_with(".cvd") {
+        header.starts_with(b"ClamAV-VDB:")
+    } else {
+        name.ends_with(".cld")
+    }
+}
+
 fn probe_clamav_freshness(engine: &ScanEngine) -> Check {
     if !engine.is_available() {
         return clamav_freshness_check(
@@ -1789,8 +1872,13 @@ fn probe_clamav_freshness(engine: &ScanEngine) -> Check {
         PathBuf::from("/usr/local/share/clamav"),
         PathBuf::from("/opt/homebrew/share/clamav"),
     ];
-    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-        dirs.push(PathBuf::from(home).join(".clamav"));
+    // Absolute HOME only: a relative HOME would probe a
+    // cwd-relative `.clamav` a planted directory can satisfy.
+    if let Some(home) = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|h| h.is_absolute())
+    {
+        dirs.push(home.join(".clamav"));
     }
     // Daily database decides freshness when present: a fresh
     // bytecode/main file must not mask a stale daily database
@@ -1807,6 +1895,26 @@ fn probe_clamav_freshness(engine: &ScanEngine) -> Check {
             let path = dir.join(name);
             if let Ok(m) = std::fs::metadata(&path) {
                 if !m.is_file() {
+                    continue;
+                }
+                // Plausibility before freshness: an empty/tiny
+                // or headerless file is not a signature
+                // database, however new its mtime is.
+                let mut header = [0u8; 16];
+                let header_len = std::fs::File::open(&path)
+                    .and_then(|mut f| {
+                        let mut filled = 0;
+                        while filled < header.len() {
+                            let n = f.read(&mut header[filled..])?;
+                            if n == 0 {
+                                break;
+                            }
+                            filled += n;
+                        }
+                        Ok(filled)
+                    })
+                    .unwrap_or(0);
+                if !is_plausible_signature_db(name, m.len(), &header[..header_len]) {
                     continue;
                 }
                 if let Ok(mtime) = m.modified() {
@@ -2087,18 +2195,34 @@ pub struct FileHash {
     pub sha256: String,
 }
 
+/// Largest file `hash_file` (and therefore scan/quarantine
+/// verification built on it) will hash. No scan-size cap
+/// existed before; hashing is streamed, so this bounds time
+/// spent on a hostile or accidental giant file, not memory.
+pub const MAX_HASH_FILE_BYTES: u64 = 512 * 1024 * 1024;
+
 /// Streamed SHA-256 (foundation's audited implementation). A hash
 /// identifies a file exactly; it says nothing about safety.
+/// Regular files up to [`MAX_HASH_FILE_BYTES`] only.
 pub fn hash_file(path: &Path) -> Result<FileHash, String> {
     // Regular files only: hashing a FIFO/device would hang or
     // stream forever, and a directory is a caller error. The
-    // opened handle is re-checked so a swap between stat and
-    // open cannot change the file type under us.
+    // opened handle is re-checked (fstat) so a swap between
+    // stat and open cannot change the file type under us, and
+    // O_NONBLOCK means a FIFO swapped in after the stat cannot
+    // block the open itself waiting for a writer.
     // Symlinks are refused, not followed: restore/verify hash
     // the stored path, and hashing through a swapped-in link
     // would vouch for the link target's bytes while the later
     // move/delete acts on the link path. O_NOFOLLOW closes the
     // stat-to-open swap race on unix.
+    let oversize = |size: u64| {
+        format!(
+            "{} is {size} bytes, larger than the {} MiB hash limit; refusing to hash it",
+            path.display(),
+            MAX_HASH_FILE_BYTES / (1024 * 1024)
+        )
+    };
     let md = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if md.file_type().is_symlink() || !md.is_file() {
         return Err(format!(
@@ -2106,23 +2230,36 @@ pub fn hash_file(path: &Path) -> Result<FileHash, String> {
             path.display()
         ));
     }
+    if md.len() > MAX_HASH_FILE_BYTES {
+        return Err(oversize(md.len()));
+    }
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
+    // custom_flags replaces rather than accumulates, so
+    // O_NOFOLLOW and O_NONBLOCK go in as one value.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0o400_000); // O_NOFOLLOW
+        opts.custom_flags(0o400_000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
     }
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x0100); // O_NOFOLLOW
+        opts.custom_flags(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK
     }
     let mut f = opts
         .open(path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    if !f.metadata().map(|m| m.is_file()).unwrap_or(false) {
+    // fstat the opened handle, not the path: this is the file
+    // whose bytes will actually be hashed.
+    let opened = f
+        .metadata()
+        .map_err(|e| format!("{}: cannot inspect opened file: {e}", path.display()))?;
+    if !opened.is_file() {
         return Err(format!("{} is not a regular file", path.display()));
+    }
+    if opened.len() > MAX_HASH_FILE_BYTES {
+        return Err(oversize(opened.len()));
     }
     let mut hasher = foundation::crypto::Sha256::new();
     let mut buf = [0u8; 64 * 1024];
@@ -2132,8 +2269,14 @@ pub fn hash_file(path: &Path) -> Result<FileHash, String> {
         if n == 0 {
             break;
         }
-        hasher.update(&buf[..n]);
         size = size.saturating_add(n as u64);
+        // A file growing past the cap while being read (or a
+        // sparse size that understated the stream) is refused
+        // rather than hashed without bound.
+        if size > MAX_HASH_FILE_BYTES {
+            return Err(oversize(size));
+        }
+        hasher.update(&buf[..n]);
     }
     Ok(FileHash {
         path: path.to_path_buf(),
@@ -4314,18 +4457,15 @@ pub fn api_list_checks(report: &ProtectionReport) -> String {
 }
 
 /// `security.health` payload: one-line health for agent/bus
-/// consumers. `healthy` is only true when every check that could
-/// be verified is protected AND nothing is unverified — an
-/// incomplete picture is reported as such, never as healthy.
+/// consumers. `healthy` is only true when every expected
+/// category is present and every check verified protected — an
+/// incomplete picture (missing categories included) is reported
+/// as such, never as healthy.
 pub fn api_health(report: &ProtectionReport) -> String {
     // Recompute: a public score field disagreeing with the
     // checks must not mint healthy=true over a flagged check.
     let s = &score_checks(&report.checks);
-    let healthy = s.attention == 0
-        && s.at_risk == 0
-        && s.unverified == 0
-        && s.total > 0
-        && s.protected == s.total;
+    let healthy = s.healthy();
     let worst = report
         .checks
         .iter()
@@ -4333,9 +4473,9 @@ pub fn api_health(report: &ProtectionReport) -> String {
         .min_by_key(|st| st.severity())
         .unwrap_or(Status::NotAvailable);
     format!(
-        "{{\"healthy\":{},\"grade\":{},\"score\":{},\"worst_status\":{},\"protected\":{},\"attention\":{},\"at_risk\":{},\"unverified\":{},\"total\":{},\"summary\":{}}}",
+        "{{\"healthy\":{},\"grade\":{},\"score\":{},\"worst_status\":{},\"protected\":{},\"attention\":{},\"at_risk\":{},\"unverified\":{},\"total\":{},\"missing_categories\":{},\"summary\":{}}}",
         healthy, js(s.grade()), s.value, js(worst.label()),
-        s.protected, s.attention, s.at_risk, s.unverified, s.total, js(&s.summary()),
+        s.protected, s.attention, s.at_risk, s.unverified, s.total, s.missing_categories, js(&s.summary()),
     )
 }
 
@@ -5173,9 +5313,66 @@ mod tests {
         let s = score_checks(&checks);
         assert_eq!(s.value, 50);
         assert_eq!(s.grade(), "Incomplete"); // 2/3 unverified
-        let strong = score_checks(&[check(Category::Firewall, Status::Protected)]);
-        assert_eq!(strong.grade(), "Strong");
+                                             // One Protected check is not a Strong system: the other
+                                             // eight categories were never examined.
+        let single = score_checks(&[check(Category::Firewall, Status::Protected)]);
+        assert_eq!(single.grade(), "Incomplete");
+        assert!(!single.healthy());
         assert_eq!(score_checks(&[]).grade(), "Incomplete");
+    }
+
+    #[test]
+    fn incomplete_report_cannot_mint_strong_or_healthy() {
+        // Single Protected check: value is 100 over itself, but
+        // grade/healthy must reflect the missing categories.
+        let single =
+            ProtectionReport::from_checks(vec![check(Category::Firewall, Status::Protected)]);
+        assert_eq!(single.score.value, 100);
+        assert_eq!(single.score.missing_categories, Category::ALL.len() - 1);
+        assert_ne!(single.score.grade(), "Strong");
+        assert_ne!(single.score.grade(), "Good");
+        assert!(!single.score.healthy());
+        let health = api_health(&single);
+        assert!(health.contains("\"healthy\":false"), "{health}");
+        assert!(health.contains("\"missing_categories\":8"), "{health}");
+
+        // Nearly complete (one category missing) is capped
+        // below Strong/Good and is not healthy either.
+        let partial: Vec<Check> = Category::ALL[..Category::ALL.len() - 1]
+            .iter()
+            .map(|cat| check(*cat, Status::Protected))
+            .collect();
+        let s = score_checks(&partial);
+        assert_eq!(s.missing_categories, 1);
+        assert_eq!(s.grade(), "Fair");
+        assert!(!s.healthy());
+
+        // Full category coverage, all Protected: Strong and
+        // healthy remain reachable (probe_all emits every
+        // category, so real reports are unaffected).
+        let full: Vec<Check> = Category::ALL
+            .iter()
+            .map(|cat| check(*cat, Status::Protected))
+            .collect();
+        let report = ProtectionReport::from_checks(full);
+        assert_eq!(report.score.missing_categories, 0);
+        assert_eq!(report.score.grade(), "Strong");
+        assert!(report.score.healthy());
+        assert!(api_health(&report).contains("\"healthy\":true"));
+
+        // A verified AtRisk finding caps the grade below
+        // Strong/Good even when everything else is Protected
+        // and coverage is complete.
+        let mut with_risk: Vec<Check> = Category::ALL
+            .iter()
+            .map(|cat| check(*cat, Status::Protected))
+            .collect();
+        with_risk[0] = check(Category::Firewall, Status::AtRisk);
+        let s = score_checks(&with_risk);
+        assert_eq!(s.at_risk, 1);
+        assert_ne!(s.grade(), "Strong");
+        assert_ne!(s.grade(), "Good");
+        assert!(!s.healthy());
     }
 
     #[test]
@@ -5274,6 +5471,65 @@ mod tests {
         assert!(hash_file(&link).is_err());
         assert!(scan_file(&link, &ScanEngine::Unavailable).is_err());
         assert!(hash_file(&target).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hash_file_refuses_fifo_and_oversize_without_hanging() {
+        let dir = std::env::temp_dir().join(format!("crabby-sec-hashfifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A FIFO with no writer: opening it for reading would
+        // block forever without the regular-file refusal (and
+        // O_NONBLOCK covers a FIFO swapped in after the stat).
+        let fifo = dir.join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed: {status}");
+        assert!(hash_file(&fifo).is_err());
+        // Sparse file one byte past the cap: refused by size,
+        // without reading half a gigabyte.
+        let big = dir.join("big.bin");
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(MAX_HASH_FILE_BYTES + 1).unwrap();
+        drop(f);
+        let err = hash_file(&big).unwrap_err();
+        assert!(err.contains("hash limit"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executable_trust_requires_root_or_euid_owner() {
+        // The trust predicate itself: only root/euid count,
+        // never an arbitrary (e.g. $HOME-owning) uid.
+        assert!(trusted_owner(0, 1000));
+        assert!(trusted_owner(1000, 1000));
+        assert!(!trusted_owner(1001, 1000));
+        assert!(!trusted_owner(1000, 0));
+
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("crabby-sec-exetrust-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tool = dir.join("tool");
+        std::fs::write(&tool, b"#!/bin/sh\n").unwrap();
+        // Owned by the test process's euid, mode 0755: trusted.
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_executable(&tool));
+        // Symlink to a trusted target still works (metadata
+        // follows the link).
+        let link = dir.join("tool-link");
+        std::os::unix::fs::symlink(&tool, &link).unwrap();
+        assert!(is_executable(&link));
+        // Group/world-writable: replaceable by others, refused
+        // through the link as well as directly.
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(!is_executable(&tool));
+        assert!(!is_executable(&link));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5827,6 +6083,9 @@ mod tests {
             assert!(!c.evidence.is_empty(), "{} has no evidence", c.id);
             assert!(!c.detail.is_empty());
         }
+        // Every expected category is probed, so the
+        // completeness cap never penalises a real report.
+        assert_eq!(report.score.missing_categories, 0);
         // No engine -> malware check can never claim Protected.
         let scan = report
             .checks
@@ -5910,6 +6169,43 @@ mod tests {
     }
 
     #[test]
+    fn clamav_signature_db_plausibility() {
+        // A touched empty/tiny daily.cvd is not a database,
+        // however fresh its mtime would be.
+        assert!(!is_plausible_signature_db("daily.cvd", 0, b""));
+        assert!(!is_plausible_signature_db(
+            "daily.cvd",
+            100,
+            b"ClamAV-VDB:fake"
+        ));
+        assert!(!is_plausible_signature_db("daily.cld", 0, b""));
+        // Big enough but no CVD header: not a .cvd database.
+        assert!(!is_plausible_signature_db(
+            "daily.cvd",
+            1_000_000,
+            b"not a clamav header"
+        ));
+        assert!(!is_plausible_signature_db("main.cvd", 1_000_000, b""));
+        // Real shapes pass: .cvd with header, .cld by size.
+        assert!(is_plausible_signature_db(
+            "daily.cvd",
+            1_000_000,
+            b"ClamAV-VDB:12:..."
+        ));
+        assert!(is_plausible_signature_db(
+            "daily.cld",
+            1_000_000,
+            b"daily.ndb\0..."
+        ));
+        // Unrecognised names never count.
+        assert!(!is_plausible_signature_db(
+            "bytecode.cvd.bak",
+            1_000_000,
+            b"ClamAV-VDB:12:..."
+        ));
+    }
+
+    #[test]
     fn health_and_recommendations_api() {
         let report = ProtectionReport::from_checks(vec![
             Check::new(
@@ -5938,7 +6234,9 @@ mod tests {
         let recs = api_recommendations(&report);
         assert!(recs.contains("Set up a backup."), "{recs}");
         assert!(recs.contains("\"category\":\"backup\""), "{recs}");
-        let all_ok = ProtectionReport::from_checks(vec![Check::new(
+        // Healthy requires every category present and
+        // Protected; a single Protected check is incomplete.
+        let single_ok = ProtectionReport::from_checks(vec![Check::new(
             "a",
             Category::Firewall,
             "FW",
@@ -5947,6 +6245,13 @@ mod tests {
             "e",
             None,
         )]);
+        assert!(api_health(&single_ok).contains("\"healthy\":false"));
+        let all_ok = ProtectionReport::from_checks(
+            Category::ALL
+                .iter()
+                .map(|cat| Check::new("a", *cat, "t", Status::Protected, "d", "e", None))
+                .collect(),
+        );
         assert!(api_health(&all_ok).contains("\"healthy\":true"));
     }
 }
@@ -6576,6 +6881,7 @@ mod proof87_tests {
             at_risk: 0,
             unverified: 0,
             total: 1,
+            missing_categories: 0,
         };
         assert!(api_health(&report).contains("\"healthy\":false"));
         // Expired grants are not live grants in the count either.

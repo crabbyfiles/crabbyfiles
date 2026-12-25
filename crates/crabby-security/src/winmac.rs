@@ -177,16 +177,19 @@ pub fn check_from_netsh_profiles(text: &str) -> Check {
             ]
     };
     if !conflict && exact_profiles && known.len() == states.len() && known.iter().all(|on| *on) {
+        // Profiles on is not verified filtering: individual
+        // rules and the default inbound/outbound policy were
+        // not inspected, so this caps at Attention.
         Check::new(
             "firewall",
             Category::Firewall,
             "Firewall (Windows Defender)",
-            Status::Protected,
+            Status::Attention,
             format!(
-                "All firewall profiles are on ({summary}). Individual rules were not inspected."
+                "All firewall profiles are on ({summary}). Individual rules and default policy were not inspected, so filtering is not verified here."
             ),
             "netsh advfirewall show allprofiles: State ON for every profile",
-            None,
+            Some("Review inbound rules and default policy in Windows Security > Firewall & network protection.".into()),
         )
     } else if known.iter().any(|on| *on) || known.len() != states.len() {
         Check::new(
@@ -228,83 +231,126 @@ pub fn check_from_defender_status(text: &str) -> Check {
     let service = truthy(field(&fields, "AMServiceEnabled"));
     // Canonical decimal only: "+0"/"0001"/"1.0" is not
     // Format-List output and must not verify as fresh.
-    let sig_age = field(&fields, "AntivirusSignatureAge").and_then(|v| {
+    let canonical_u64 = |v: &str| {
         (!v.is_empty()
             && v.bytes().all(|b| b.is_ascii_digit())
             && (v.len() == 1 || !v.starts_with('0')))
         .then(|| v.parse::<u64>().ok())
         .flatten()
-    });
+    };
+    let sig_age = field(&fields, "AntivirusSignatureAge").and_then(canonical_u64);
+    let quick_scan_present = fields
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("QuickScanAge"));
+    let quick_scan_age = field(&fields, "QuickScanAge").and_then(canonical_u64);
     let sig_updated_raw = field(&fields, "AntivirusSignatureLastUpdated").unwrap_or("");
     let sig_updated = crate::sanitize_display(sig_updated_raw, 64);
-    if av.is_none() && rt.is_none() && service.is_none() {
-        return Check::new(
-            "malware-scan",
-            Category::MalwareScan,
-            "Malware protection (Microsoft Defender)",
-            Status::Unknown,
-            "Defender status could not be read (Get-MpComputerStatus returned no recognised fields; another antivirus may be registered instead).",
-            "powershell Get-MpComputerStatus",
-            Some("Check Windows Security > Virus & threat protection.".into()),
-        );
-    }
     let evidence = format!(
-        "Get-MpComputerStatus: AntivirusEnabled={:?} RealTimeProtectionEnabled={:?} signatures {}",
+        "Get-MpComputerStatus: AntivirusEnabled={:?} RealTimeProtectionEnabled={:?} AMServiceEnabled={:?} QuickScanAge={:?} signatures {}",
         av,
         rt,
+        service,
+        quick_scan_age,
         if sig_updated.is_empty() {
             "unknown".into()
         } else {
             format!("updated {sig_updated}")
         }
     );
-    if av == Some(true) && rt == Some(true) && service == Some(true) {
-        if sig_age.is_none() {
-            Check::new(
-                "malware-scan",
-                Category::MalwareScan,
-                "Malware protection (Microsoft Defender)",
-                Status::Attention,
-                "Defender antivirus and real-time protection are on, but signature age could not be read, so freshness is not verified.",
-                evidence,
-                Some("Update Defender signatures in Windows Security.".into()),
-            )
-        } else if sig_age.map(|d| d > 7).unwrap_or(false) {
-            Check::new(
-                "malware-scan",
-                Category::MalwareScan,
-                "Malware protection (Microsoft Defender)",
-                Status::Attention,
-                format!(
-                    "Defender antivirus and real-time protection are on, but signatures are {} day(s) old.",
-                    sig_age.unwrap_or(0)
-                ),
-                evidence,
-                Some("Update Defender signatures in Windows Security.".into()),
-            )
-        } else {
-            Check::new(
-                "malware-scan",
-                Category::MalwareScan,
-                "Malware protection (Microsoft Defender)",
-                Status::Protected,
-                "Defender antivirus and real-time protection report on. That is Defender's own status, not a guarantee the system is clean.",
-                evidence,
-                None,
-            )
-        }
-    } else {
-        Check::new(
+    // A required field that is missing or unparseable is
+    // unverified, not "reports OFF": only an explicit false is
+    // a verified bad state. (Duplicate conflicting fields read
+    // as None via `field`, so they land here too.)
+    let required = [
+        ("AntivirusEnabled", av),
+        ("RealTimeProtectionEnabled", rt),
+        ("AMServiceEnabled", service),
+    ];
+    let off: Vec<&str> = required
+        .iter()
+        .filter(|(_, v)| *v == Some(false))
+        .map(|(name, _)| *name)
+        .collect();
+    if !off.is_empty() {
+        return Check::new(
             "malware-scan",
             Category::MalwareScan,
             "Malware protection (Microsoft Defender)",
             Status::AtRisk,
-            "Defender antivirus or real-time protection reports OFF.",
+            format!("Defender reports OFF: {}.", off.join(", ")),
             evidence,
             Some(
                 "Turn on real-time protection in Windows Security > Virus & threat protection."
                     .into(),
             ),
+        );
+    }
+    let unreadable: Vec<&str> = required
+        .iter()
+        .filter(|(_, v)| v.is_none())
+        .map(|(name, _)| *name)
+        .collect();
+    if !unreadable.is_empty() {
+        return Check::new(
+            "malware-scan",
+            Category::MalwareScan,
+            "Malware protection (Microsoft Defender)",
+            Status::Unknown,
+            format!(
+                "Defender status could not be fully read ({} missing or unparseable; another antivirus may be registered instead), so malware protection is not verified.",
+                unreadable.join(", ")
+            ),
+            evidence,
+            Some("Check Windows Security > Virus & threat protection.".into()),
+        );
+    }
+    // All required fields report on. Freshness still caps the
+    // verdict: stale/unreadable signatures, or a quick scan
+    // that is stale, never-run (Defender's huge sentinel), or
+    // present but unparseable.
+    let mut reasons: Vec<String> = Vec::new();
+    match sig_age {
+        None => {
+            reasons.push("signature age could not be read, so freshness is not verified".into())
+        }
+        Some(d) if d > 7 => reasons.push(format!("signatures are {d} day(s) old")),
+        Some(_) => {}
+    }
+    match quick_scan_age {
+        // 4294967295 (u32::MAX) is Defender's never-scanned
+        // sentinel; any implausibly huge age means the same.
+        Some(d) if d > 3650 => {
+            reasons.push("no completed quick scan is on record (QuickScanAge sentinel)".into())
+        }
+        Some(d) if d > 30 => reasons.push(format!("the last quick scan was {d} day(s) ago")),
+        Some(_) => {}
+        None if quick_scan_present => {
+            reasons.push("QuickScanAge could not be read, so scan recency is not verified".into())
+        }
+        None => {}
+    }
+    if reasons.is_empty() {
+        Check::new(
+            "malware-scan",
+            Category::MalwareScan,
+            "Malware protection (Microsoft Defender)",
+            Status::Protected,
+            "Defender antivirus and real-time protection report on. That is Defender's own status, not a guarantee the system is clean.",
+            evidence,
+            None,
+        )
+    } else {
+        Check::new(
+            "malware-scan",
+            Category::MalwareScan,
+            "Malware protection (Microsoft Defender)",
+            Status::Attention,
+            format!(
+                "Defender antivirus and real-time protection are on, but {}.",
+                reasons.join("; ")
+            ),
+            evidence,
+            Some("Update Defender signatures and run a quick scan in Windows Security.".into()),
         )
     }
 }
@@ -557,14 +603,16 @@ pub fn check_from_hotfix(text: &str, now_unix: u64) -> Check {
         Some(epoch) => {
             let days = ((now_unix as i64 - epoch).max(0)) / 86_400;
             if days <= 45 {
+                // Recency only: pending updates were not
+                // checked, so this caps at Attention.
                 Check::new(
                     "updates",
                     Category::Updates,
                     "System updates (Windows Update)",
-                    Status::Protected,
-                    format!("Most recent installed hotfix is {days} day(s) old. Pending updates were not counted."),
+                    Status::Attention,
+                    format!("Most recent installed hotfix is {days} day(s) old. Pending updates were not checked, so being up to date is not verified here."),
                     "powershell Get-HotFix: latest InstalledOn",
-                    None,
+                    Some("Check Settings > Windows Update for pending updates.".into()),
                 )
             } else {
                 Check::new(
@@ -646,18 +694,21 @@ pub fn check_from_socketfilterfw(text: &str) -> Check {
     let on = !malformed_state && (matches!(state_value, Some(1 | 2)) || phrase_on);
     let off = !malformed_state && (state_value == Some(0) || phrase_off);
     if on && !off {
+        // Global state on is not verified filtering: per-app
+        // rules and pf were not inspected, so this caps at
+        // Attention (including block-all state 2).
         Check::new(
             "firewall",
             Category::Firewall,
             "Firewall (macOS Application Firewall)",
-            Status::Protected,
+            Status::Attention,
             if state_value == Some(2) {
-                "Application Firewall is on and blocking all incoming connections. pf rules were not inspected here."
+                "Application Firewall is on and blocking all incoming connections. pf rules were not inspected here, so filtering is not verified here."
             } else {
-                "Application Firewall is on. Per-app rules and pf were not inspected here."
+                "Application Firewall is on. Per-app rules and pf were not inspected here, so filtering is not verified here."
             },
             "socketfilterfw --getglobalstate",
-            None,
+            Some("Review per-app firewall rules in System Settings > Network > Firewall.".into()),
         )
     } else if off && !on {
         Check::new(
@@ -896,14 +947,17 @@ pub fn check_from_softwareupdate_history(text: &str, now_unix: u64) -> Check {
         Some(epoch) => {
             let days = ((now_unix as i64 - epoch).max(0)) / 86_400;
             if days <= 45 {
+                // Recency only: pending updates were not
+                // checked (that needs a network query), so
+                // this caps at Attention.
                 Check::new(
                     "updates",
                     Category::Updates,
                     "System updates (macOS)",
-                    Status::Protected,
-                    format!("Most recent installed update is {days} day(s) old. Pending updates were not checked (that needs a network query)."),
+                    Status::Attention,
+                    format!("Most recent installed update is {days} day(s) old. Pending updates were not checked (that needs a network query), so being up to date is not verified here."),
                     "softwareupdate --history: latest install date",
-                    None,
+                    Some("Check System Settings > General > Software Update for pending updates.".into()),
                 )
             } else {
                 Check::new(
@@ -1107,7 +1161,8 @@ mod tests {
     #[test]
     fn netsh_firewall_fixture() {
         let on = "Domain Profile Settings:\nState                                 ON\n\nPrivate Profile Settings:\nState                                 ON\n\nPublic Profile Settings:\nState                                 ON\n";
-        assert_eq!(check_from_netsh_profiles(on).status, Status::Protected);
+        // Profiles on, rules/policy uninspected: Attention, not Protected.
+        assert_eq!(check_from_netsh_profiles(on).status, Status::Attention);
         let mixed = on.replace(
             "Public Profile Settings:\nState                                 ON",
             "Public Profile Settings:\nState                                 OFF",
@@ -1136,6 +1191,50 @@ AntivirusSignatureLastUpdated : 12/14/2026 8:00:00 AM
         );
         assert_eq!(check_from_defender_status(&off).status, Status::AtRisk);
         assert_eq!(check_from_defender_status("").status, Status::Unknown);
+        // A missing required field is unverified, not
+        // "reports OFF": Unknown, never AtRisk.
+        let missing_rt = good.replace("RealTimeProtectionEnabled     : True\n", "");
+        let c = check_from_defender_status(&missing_rt);
+        assert_eq!(c.status, Status::Unknown);
+        assert!(
+            c.detail.contains("RealTimeProtectionEnabled"),
+            "{}",
+            c.detail
+        );
+        let missing_service = good.replace("AMServiceEnabled              : True\n", "");
+        assert_eq!(
+            check_from_defender_status(&missing_service).status,
+            Status::Unknown
+        );
+        // Unparseable required field likewise.
+        let garbled = good.replace(
+            "AntivirusEnabled              : True",
+            "AntivirusEnabled              : maybe",
+        );
+        assert_eq!(check_from_defender_status(&garbled).status, Status::Unknown);
+        // Explicit OFF still wins over a missing field.
+        let off_and_missing = off.replace("AMServiceEnabled              : True\n", "");
+        assert_eq!(
+            check_from_defender_status(&off_and_missing).status,
+            Status::AtRisk
+        );
+        // QuickScanAge: recent keeps Protected; stale (>30d),
+        // never-scanned sentinel, and present-but-unparseable
+        // cap at Attention.
+        let scanned = format!("{good}QuickScanAge                  : 3\n");
+        assert_eq!(
+            check_from_defender_status(&scanned).status,
+            Status::Protected
+        );
+        for age in ["31", "4294967295", "never"] {
+            let text = format!("{good}QuickScanAge                  : {age}\n");
+            let c = check_from_defender_status(&text);
+            assert_eq!(c.status, Status::Attention, "{age}: {}", c.detail);
+        }
+        let stale_scan = format!("{good}QuickScanAge                  : 45\n");
+        assert!(check_from_defender_status(&stale_scan)
+            .detail
+            .contains("45 day(s) ago"));
     }
 
     #[test]
@@ -1158,7 +1257,8 @@ AntivirusSignatureLastUpdated : 12/14/2026 8:00:00 AM
     fn hotfix_recency_fixture() {
         let now = (days_from_civil(2026, 12, 15) * 86_400) as u64;
         let recent = r#"[{"HotFixID":"KB1","InstalledOn":"2026-12-01T00:00:00"}]"#;
-        assert_eq!(check_from_hotfix(recent, now).status, Status::Protected);
+        // Recency only, pending unchecked: Attention, not Protected.
+        assert_eq!(check_from_hotfix(recent, now).status, Status::Attention);
         let old = r#"[{"HotFixID":"KB1","InstalledOn":"2026-08-01T00:00:00"}]"#;
         assert_eq!(check_from_hotfix(old, now).status, Status::Attention);
         assert_eq!(check_from_hotfix("[]", now).status, Status::Unknown);
@@ -1166,9 +1266,14 @@ AntivirusSignatureLastUpdated : 12/14/2026 8:00:00 AM
 
     #[test]
     fn macos_checks_fixture() {
+        // On, but per-app rules/pf uninspected: Attention.
         assert_eq!(
             check_from_socketfilterfw("Firewall is enabled. (State = 1)").status,
-            Status::Protected
+            Status::Attention
+        );
+        assert_eq!(
+            check_from_socketfilterfw("Firewall is enabled. (State = 2)").status,
+            Status::Attention
         );
         assert_eq!(
             check_from_socketfilterfw("Firewall is disabled. (State = 0)").status,
@@ -1206,9 +1311,10 @@ Display Name                                       Version    Date
 macOS Sonoma 14.7.1                                14.7.1     12/01/2026
 XProtectPlistConfigData                            1.0        11/20/2026
 ";
+        // Recency only, pending unchecked: Attention.
         assert_eq!(
             check_from_softwareupdate_history(history, now).status,
-            Status::Protected
+            Status::Attention
         );
         let stale = history
             .replace("12/01/2026", "01/01/2026")
@@ -1233,7 +1339,7 @@ mod hostile_tests {
         let text = "Domain Profile Settings:\nState ON\nPrivate Profile Settings:\nState ON\n";
         assert_ne!(check_from_netsh_profiles(text).status, Status::Protected);
         let full = "Domain Profile Settings:\nState ON\nPrivate Profile Settings:\nState ON\nPublic Profile Settings:\nState ON\n";
-        assert_eq!(check_from_netsh_profiles(full).status, Status::Protected);
+        assert_eq!(check_from_netsh_profiles(full).status, Status::Attention);
     }
 
     #[test]
@@ -1267,7 +1373,9 @@ mod hostile_tests {
     #[test]
     fn defender_duplicate_field_not_protected() {
         let text = "AntivirusEnabled : True\nAntivirusEnabled : False\nRealTimeProtectionEnabled : True\nAMServiceEnabled : True\nAntivirusSignatureAge : 1\n";
-        assert_ne!(check_from_defender_status(text).status, Status::Protected);
+        // Conflicting duplicates are unreadable: Unknown, not
+        // Protected and not a verified OFF either.
+        assert_eq!(check_from_defender_status(text).status, Status::Unknown);
     }
 
     #[test]
@@ -1313,9 +1421,10 @@ mod hostile_tests {
                 "{text}"
             );
         }
+        // Valid on-state caps at Attention (rules uninspected).
         assert_eq!(
             check_from_socketfilterfw("Firewall is enabled. (State = 1)").status,
-            Status::Protected
+            Status::Attention
         );
     }
     #[test]
@@ -1331,7 +1440,8 @@ mod hostile_tests {
             let status =
                 check_from_softwareupdate_history(&format!("Update 1.0 {token}"), now).status;
             if token == "12/01/2026" {
-                assert_eq!(status, Status::Protected);
+                // Recent install, pending unchecked: Attention.
+                assert_eq!(status, Status::Attention);
             } else {
                 assert_ne!(status, Status::Protected, "{token}");
             }

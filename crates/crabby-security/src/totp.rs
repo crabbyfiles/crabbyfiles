@@ -32,7 +32,9 @@
 //! counter behind it — and deleting the file denies service
 //! (by design) until re-enrollment. A stale `.lock` directory
 //! left by a crashed verifier also denies service until an
-//! operator confirms no verifier is running and removes it.
+//! operator confirms no verifier is running and removes it
+//! (recursively: it holds an owner-token file, see
+//! `ReplayLock`).
 
 use foundation::crypto::{hmac_sha1, hmac_sha256, sha256, sha512};
 
@@ -119,6 +121,19 @@ pub fn hmac_sha512(key: &[u8], data: &[u8]) -> [u8; 64] {
 pub const MAX_SECRET_LEN: usize = 256;
 pub const MAX_VERIFY_WINDOW: u64 = 10;
 pub const MAX_URI_LEN: usize = 4096;
+/// Longest period accepted for a *new* enrollment
+/// ([`TotpAccount::new`] and therefore otpauth parsing): a
+/// longer period makes one code valid for many minutes,
+/// widening the guessing/replay window for no usability gain
+/// (30s is the norm, 60s the common variant).
+pub const MAX_ENROLL_PERIOD_SECS: u64 = 120;
+/// Longest period an already-stored/enrolled entry may carry
+/// and still verify. Entries enrolled before the enrollment
+/// cap above (up to the old 3600s limit) must not be locked
+/// out by it; only the crate-private stored-entry constructor
+/// and the verify/generate paths use this bound, never a new
+/// enrollment.
+pub(crate) const MAX_STORED_PERIOD_SECS: u64 = 3600;
 
 fn validate_digits(digits: u32) -> TotpResult<()> {
     if !(6..=8).contains(&digits) {
@@ -189,9 +204,12 @@ pub fn totp_at(
     digits: u32,
     algorithm: TotpAlgorithm,
 ) -> TotpResult<String> {
-    if period_secs == 0 || period_secs > 3600 {
+    // Generation keeps the stored-entry bound so a legacy
+    // long-period entry can still produce/verify its code;
+    // enrolling such a period is refused in `TotpAccount::new`.
+    if period_secs == 0 || period_secs > MAX_STORED_PERIOD_SECS {
         return Err(TotpError::Validation(format!(
-            "period must be 1..=3600 seconds, got {period_secs}"
+            "period must be 1..={MAX_STORED_PERIOD_SECS} seconds, got {period_secs}"
         )));
     }
     hotp(
@@ -440,6 +458,9 @@ pub enum VerifyOutcome {
 }
 
 impl TotpAccount {
+    /// Enroll a new account. Periods over
+    /// [`MAX_ENROLL_PERIOD_SECS`] are refused: an hour-long
+    /// code is a long-lived credential, not a one-time code.
     pub fn new(
         issuer: &str,
         account: &str,
@@ -447,6 +468,51 @@ impl TotpAccount {
         algorithm: TotpAlgorithm,
         digits: u32,
         period_secs: u64,
+    ) -> TotpResult<Self> {
+        Self::with_period_cap(
+            issuer,
+            account,
+            secret,
+            algorithm,
+            digits,
+            period_secs,
+            MAX_ENROLL_PERIOD_SECS,
+        )
+    }
+
+    /// Load an already-stored entry for verification. This is
+    /// the *only* constructor that accepts a legacy period up
+    /// to [`MAX_STORED_PERIOD_SECS`], so entries enrolled
+    /// before the enrollment cap still verify; it must never
+    /// be used to enroll a new account (enrollment entry
+    /// points re-check the cap explicitly).
+    pub(crate) fn from_stored(
+        issuer: &str,
+        account: &str,
+        secret: Vec<u8>,
+        algorithm: TotpAlgorithm,
+        digits: u32,
+        period_secs: u64,
+    ) -> TotpResult<Self> {
+        Self::with_period_cap(
+            issuer,
+            account,
+            secret,
+            algorithm,
+            digits,
+            period_secs,
+            MAX_STORED_PERIOD_SECS,
+        )
+    }
+
+    fn with_period_cap(
+        issuer: &str,
+        account: &str,
+        secret: Vec<u8>,
+        algorithm: TotpAlgorithm,
+        digits: u32,
+        period_secs: u64,
+        max_period_secs: u64,
     ) -> TotpResult<Self> {
         validate_digits(digits)?;
         for (what, value) in [("issuer", issuer), ("account", account)] {
@@ -477,10 +543,10 @@ impl TotpAccount {
                 "secret must be 80..=2048 bits; refusing weak/oversized enrollment".into(),
             ));
         }
-        if period_secs == 0 || period_secs > 3600 {
-            return Err(TotpError::Validation(
-                "period must be 1..=3600 seconds".into(),
-            ));
+        if period_secs == 0 || period_secs > max_period_secs {
+            return Err(TotpError::Validation(format!(
+                "period must be 1..={max_period_secs} seconds"
+            )));
         }
         Ok(Self {
             issuer: issuer.to_string(),
@@ -495,7 +561,10 @@ impl TotpAccount {
 
     /// Parse an `otpauth://totp/...` URI (the QR-code payload
     /// shape). `algorithm=SHA1` (the otpauth default) is supported
-    /// via HMAC-SHA-1; see the module docs.
+    /// via HMAC-SHA-1; see the module docs. Parsing is a new
+    /// enrollment, so a period over [`MAX_ENROLL_PERIOD_SECS`]
+    /// is refused here even though a stored legacy entry with
+    /// such a period still verifies.
     pub fn from_otpauth_uri(uri: &str) -> TotpResult<Self> {
         if uri.len() > MAX_URI_LEN || uri.contains('#') {
             return Err(TotpError::InvalidUri(
@@ -693,15 +762,17 @@ impl TotpAccount {
         }
         if validate_digits(self.digits).is_err()
             || self.period_secs == 0
-            || self.period_secs > 3600
+            || self.period_secs > MAX_STORED_PERIOD_SECS
             || !(10..=MAX_SECRET_LEN).contains(&self.secret.len())
         {
             return VerifyOutcome::Rejected;
         }
         // An unbounded window is a CPU denial of service and a
         // guessing oracle; clamp counters and total drift
-        // (window * period) so a long period cannot make one
-        // code valid for hours.
+        // (window * period <= 300s). New enrollments cap the
+        // period at MAX_ENROLL_PERIOD_SECS, and a legacy stored
+        // period over 300s gets a zero window, so drift
+        // tolerance never extends a long-lived code further.
         let window = window
             .min(MAX_VERIFY_WINDOW)
             .min(300 / self.period_secs.max(1));
@@ -968,6 +1039,87 @@ fn hex_decode_32(text: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+// ------------------------------------------------------------ lock ownership
+//
+// Both verifier locks (here and `crate::totp_verify`) are
+// atomically created directories. A bare directory has no
+// owner: if an operator removes a lock they believe is stale
+// while its verifier is still running, a second verifier can
+// acquire a fresh directory at the same path, and the first
+// verifier's unconditional `remove_dir` on drop would then
+// delete the *second* verifier's lock, reopening the race
+// the lock exists to close. So acquisition writes a unique
+// owner token (pid + 128 bits from the OS random source, the
+// same `foundation::tls::fill_random` the vault uses) into
+// an `owner` file inside the directory, and drop removes
+// the directory only if that file still holds our token. A
+// replaced/missing/unreadable token leaves the directory in
+// place (fail closed: a stale lock an operator must clear,
+// never another verifier's lock deleted under it).
+
+pub(crate) const LOCK_OWNER_FILE: &str = "owner";
+
+/// Claim a just-created lock directory: mint and record the
+/// owner token. On failure, removes only what this call
+/// created (the owner file if we created it, then the empty
+/// directory); a file someone else planted in the directory
+/// is left alone and keeps the lock held.
+pub(crate) fn claim_lock_dir(dir: &std::path::Path) -> Result<String, String> {
+    use std::io::Write;
+    let mut random = [0u8; 16];
+    if let Err(e) = foundation::tls::fill_random(&mut random) {
+        let _ = std::fs::remove_dir(dir);
+        return Err(format!("cannot mint lock owner token: {e}"));
+    }
+    let token = format!("{}-{}", std::process::id(), hex_encode(&random));
+    let owner_path = dir.join(LOCK_OWNER_FILE);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(&owner_path) {
+        Ok(mut file) => match file.write_all(token.as_bytes()) {
+            Ok(()) => Ok(token),
+            Err(e) => {
+                drop(file);
+                let _ = std::fs::remove_file(&owner_path);
+                let _ = std::fs::remove_dir(dir);
+                Err(format!("cannot write lock owner token: {e}"))
+            }
+        },
+        Err(e) => {
+            // Not our file (or no file): remove_dir only
+            // succeeds if the directory is still empty.
+            let _ = std::fs::remove_dir(dir);
+            Err(format!("cannot create lock owner file: {e}"))
+        }
+    }
+}
+
+/// Remove a lock directory on drop, but only while it is
+/// still ours: the owner file must hold exactly our token.
+/// Anything else (another verifier re-acquired the path, an
+/// operator is mid-cleanup, the token is unreadable) leaves
+/// the directory untouched.
+pub(crate) fn release_lock_dir(dir: &std::path::Path, token: &str) {
+    use std::io::Read;
+    let owner_path = dir.join(LOCK_OWNER_FILE);
+    let mut buf = Vec::new();
+    let read = std::fs::File::open(&owner_path).and_then(|file| {
+        // Bounded: a replaced owner file must not make drop
+        // read an unbounded file; one byte past our token
+        // already proves it is not ours.
+        file.take(token.len() as u64 + 1).read_to_end(&mut buf)
+    });
+    if read.is_ok() && buf == token.as_bytes() {
+        let _ = std::fs::remove_file(&owner_path);
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
 /// Cross-process verifier lock: an atomically created
 /// `<state>.lock` directory. Two verifiers racing the same
 /// code must not both read the old counter and both accept;
@@ -977,6 +1129,7 @@ fn hex_decode_32(text: &str) -> Option<[u8; 32]> {
 /// because expiring a live verifier's lock reopens the race.
 struct ReplayLock {
     dir: std::path::PathBuf,
+    token: String,
 }
 
 impl ReplayLock {
@@ -987,7 +1140,10 @@ impl ReplayLock {
         let dir = std::path::PathBuf::from(lock_os);
         for _ in 0..100 {
             match std::fs::create_dir(&dir) {
-                Ok(()) => return Ok(Self { dir }),
+                Ok(()) => {
+                    let token = claim_lock_dir(&dir).map_err(TotpError::ReplayState)?;
+                    return Ok(Self { dir, token });
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
@@ -1008,7 +1164,7 @@ impl ReplayLock {
 
 impl Drop for ReplayLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir(&self.dir);
+        release_lock_dir(&self.dir, &self.token);
     }
 }
 
@@ -1657,5 +1813,131 @@ mod proof111_tests {
                 "account {c:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod period_and_lock_tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-totp-period-lock-{name}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn enrollment_period_capped_at_120_but_stored_legacy_still_verifies() {
+        let secret = vec![7u8; 20];
+        // New enrollment: 30s and the 120s cap itself are fine,
+        // anything over the cap (including the old 3600s
+        // maximum) is refused.
+        for period in [30, MAX_ENROLL_PERIOD_SECS] {
+            assert!(
+                TotpAccount::new(
+                    "Bank",
+                    "alice",
+                    secret.clone(),
+                    TotpAlgorithm::Sha256,
+                    6,
+                    period
+                )
+                .is_ok(),
+                "period {period} must enroll"
+            );
+        }
+        for period in [MAX_ENROLL_PERIOD_SECS + 1, 3600] {
+            assert!(
+                TotpAccount::new(
+                    "Bank",
+                    "alice",
+                    secret.clone(),
+                    TotpAlgorithm::Sha256,
+                    6,
+                    period
+                )
+                .is_err(),
+                "period {period} must not enroll"
+            );
+        }
+        // Otpauth parsing is a new enrollment: same cap.
+        let b32 = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        assert!(TotpAccount::from_otpauth_uri(&format!(
+            "otpauth://totp/Bank:alice?secret={b32}&issuer=Bank&period=30"
+        ))
+        .is_ok());
+        assert!(TotpAccount::from_otpauth_uri(&format!(
+            "otpauth://totp/Bank:alice?secret={b32}&issuer=Bank&period=3600"
+        ))
+        .is_err());
+        // A stored legacy entry at the old maximum still loads
+        // through the stored-entry constructor and verifies
+        // (with the drift window clamped to zero at that
+        // period); only new enrollment is capped.
+        let mut legacy = TotpAccount::from_stored(
+            "Bank",
+            "alice",
+            secret.clone(),
+            TotpAlgorithm::Sha256,
+            6,
+            3600,
+        )
+        .unwrap();
+        let code = totp_at(&secret, 3600, 3600, 6, TotpAlgorithm::Sha256).unwrap();
+        assert_eq!(
+            legacy.verify(&code, 3600, 1),
+            VerifyOutcome::Accepted { counter: 1 }
+        );
+        assert!(TotpAccount::from_stored(
+            "Bank",
+            "alice",
+            secret,
+            TotpAlgorithm::Sha256,
+            6,
+            MAX_STORED_PERIOD_SECS + 1,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn replay_lock_drop_removes_only_its_own_lock() {
+        let dir = temp_dir("replay-lock");
+        let path = dir.join("replay.state");
+        // Normal drop: our lock directory (and token) is gone.
+        {
+            let _lock = ReplayLock::acquire(&path).unwrap();
+            assert!(dir.join("replay.state.lock").is_dir());
+        }
+        assert!(!dir.join("replay.state.lock").exists());
+        // Another verifier's lock at the same path (operator
+        // cleared ours, they re-acquired): replacing the owner
+        // token must make our drop leave their directory.
+        let lock = ReplayLock::acquire(&path).unwrap();
+        let lock_dir = dir.join("replay.state.lock");
+        std::fs::write(lock_dir.join(LOCK_OWNER_FILE), "999999-other-verifier").unwrap();
+        drop(lock);
+        assert!(
+            lock_dir.is_dir(),
+            "drop deleted another verifier's lock directory"
+        );
+        assert_eq!(
+            std::fs::read_to_string(lock_dir.join(LOCK_OWNER_FILE)).unwrap(),
+            "999999-other-verifier"
+        );
+        // A missing token is also not ours to remove.
+        std::fs::remove_file(lock_dir.join(LOCK_OWNER_FILE)).unwrap();
+        let lock = ReplayLock {
+            dir: lock_dir.clone(),
+            token: "12345-ours".to_string(),
+        };
+        drop(lock);
+        assert!(lock_dir.is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

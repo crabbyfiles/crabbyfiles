@@ -12,9 +12,13 @@
 //!   Legacy vaults sealed with PBKDF2-HMAC-SHA256 (RFC 8018, over
 //!   RustCrypto `hmac`+`sha2` via `foundation`, 600,000 iterations
 //!   by default) still unlock, are flagged by `needs_rehash`, and
-//!   migrate to Argon2id via `migrate_to_argon2id` /
-//!   `change_password` without a format break for old readers of
-//!   old files (new Argon2id files are format version 2).
+//!   migrate to Argon2id automatically on unlock-for-editing
+//!   ([`unlock_vault_file`], under the session lock, fail-closed
+//!   if the re-seal cannot be saved), or explicitly via
+//!   `migrate_to_argon2id` / `change_password`, without a format
+//!   break for old readers of old files (new Argon2id files are
+//!   format version 2). Read-only byte unlocks do not persist a
+//!   migration; only the unlock-for-editing path re-seals.
 //! - Encryption: ChaCha20-Poly1305 AEAD (RFC 8439) via
 //!   `foundation::crypto::chacha20_poly1305_*` (RustCrypto
 //!   `chacha20poly1305`, NCC Group audited). Fresh random 96-bit
@@ -231,7 +235,7 @@ impl KdfParams {
     pub fn label(&self) -> String {
         match self {
             KdfParams::Pbkdf2 { iterations } => {
-                format!("PBKDF2-HMAC-SHA256, {iterations} iterations (legacy, migrates to Argon2id on unlock)")
+                format!("PBKDF2-HMAC-SHA256, {iterations} iterations (legacy, migrates to Argon2id on unlock for editing)")
             }
             KdfParams::Argon2id(p) => format!(
                 "Argon2id, {} KiB memory, t={}, p={}",
@@ -341,6 +345,11 @@ fn wipe_string(s: &mut String) {
 pub const MAX_MASTER_PASSWORD_LEN: usize = 4096;
 pub const MIN_MASTER_PASSWORD_LEN: usize = 8;
 
+/// Length bounds only. This is the check the private
+/// constructor applies; it is deliberately *not* applied on
+/// unlock, so a legacy vault sealed under a weak password
+/// still opens (and can then be re-keyed via
+/// `change_password`, which does enforce strength).
 fn validate_master_password(password: &[u8]) -> VaultResult<()> {
     if password.len() < MIN_MASTER_PASSWORD_LEN {
         return Err(VaultError::Validation(format!(
@@ -351,6 +360,40 @@ fn validate_master_password(password: &[u8]) -> VaultResult<()> {
         return Err(VaultError::Validation(
             "master password is oversized".into(),
         ));
+    }
+    Ok(())
+}
+
+/// Strength gate for a *new* master password: every public
+/// create path and `change_password` run this, unlock never
+/// does. Common / very-weak passwords (strength estimate
+/// score <= 1, e.g. "password") are refused outright rather
+/// than sealed under Argon2id and called ready — the KDF
+/// slows guessing, it does not rescue a password on every
+/// wordlist. The estimate is a heuristic (see
+/// [`estimate_strength`]); the error says so instead of
+/// claiming a proof about the password.
+fn validate_new_master_password(password: &[u8]) -> VaultResult<()> {
+    validate_master_password(password)?;
+    // Non-UTF-8 passwords are scored on a lossy copy (wiped
+    // after) so appending a stray byte to a common password
+    // cannot bypass the gate.
+    let mut lossy: Option<String> = None;
+    let text = match std::str::from_utf8(password) {
+        Ok(text) => text,
+        Err(_) => {
+            lossy = Some(String::from_utf8_lossy(password).into_owned());
+            lossy.as_deref().unwrap_or_default()
+        }
+    };
+    let score = estimate_strength(text).score;
+    if let Some(mut copy) = lossy {
+        wipe_string(&mut copy);
+    }
+    if score <= 1 {
+        return Err(VaultError::Validation(format!(
+            "master password is too weak or common (strength estimate {score}/4); use a longer passphrase that is not a common password"
+        )));
     }
     Ok(())
 }
@@ -837,6 +880,22 @@ impl VaultEntry {
     }
 }
 
+/// Dropping an entry wipes its secret-bearing fields
+/// (secret, notes, TOTP secret) before the allocations are
+/// freed, so no caller has to remember an explicit wipe for
+/// clones, rollback copies, removed entries, or import
+/// reports. Explicit `wipe_secrets` calls remain where the
+/// entry itself lives on (lock/update/remove) or where the
+/// wipe must happen before a replacement is assigned.
+/// Title/username/url are not wiped here: summaries and
+/// search treat them as display data (see module docs for
+/// the best-effort in-memory hygiene limits).
+impl Drop for VaultEntry {
+    fn drop(&mut self) {
+        self.wipe_secrets();
+    }
+}
+
 // Never print secrets in debug output.
 impl std::fmt::Debug for VaultEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1031,7 +1090,25 @@ fn serialize_entries(entries: &[VaultEntry], next_id: u64) -> Vec<u8> {
     } else {
         PLAINTEXT_VERSION
     };
-    let mut out = Vec::new();
+    // Exact capacity up front: growing by reallocation would
+    // copy the plaintext (secrets included) through a series
+    // of freed, unwiped buffers. Saturating arithmetic: the
+    // seal path bounds the total before calling, and a
+    // saturated capacity here only ever over-allocates.
+    let mut plain_len: usize = 1 + 8 + 4;
+    for e in entries {
+        plain_len = plain_len.saturating_add(8 + 1 + 1 + 8 + 8 + 1);
+        for field in [&e.title, &e.username, &e.secret, &e.url, &e.notes] {
+            plain_len = plain_len.saturating_add(4 + field.len());
+        }
+        if let Some(totp) = &e.totp_secret_base32 {
+            plain_len = plain_len.saturating_add(4 + totp.len());
+            if version == PLAINTEXT_VERSION_TOTP_PARAMS {
+                plain_len = plain_len.saturating_add(TOTP_PARAMS_BLOCK_LEN);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(plain_len);
     out.push(version);
     out.extend_from_slice(&next_id.to_be_bytes());
     out.extend_from_slice(&(entries.len() as u32).to_be_bytes());
@@ -1269,7 +1346,11 @@ impl Drop for UnlockedVault {
 
 impl UnlockedVault {
     /// Create a fresh empty vault: Argon2id at the OWASP defaults.
+    /// Common/very-weak master passwords are refused (see
+    /// `validate_new_master_password`); unlock never re-checks
+    /// strength, so legacy vaults still open.
     pub fn create(password: &[u8], rng: &mut dyn RandomSource, now_unix: u64) -> VaultResult<Self> {
+        validate_new_master_password(password)?;
         Self::create_with_kdf(
             password,
             KdfParams::Argon2id(Argon2Params::DEFAULT),
@@ -1293,6 +1374,7 @@ impl UnlockedVault {
                 "iterations must be {MIN_PBKDF2_ITERATIONS}..={MAX_ITERATIONS}                  (KDF policy floor)"
             )));
         }
+        validate_new_master_password(password)?;
         Self::create_with_kdf(password, KdfParams::Pbkdf2 { iterations }, rng, now_unix)
     }
 
@@ -1313,13 +1395,17 @@ impl UnlockedVault {
                 VaultError::Malformed(m) => VaultError::Validation(m),
                 other => other,
             })?;
+        validate_new_master_password(password)?;
         Self::create_with_kdf(password, KdfParams::Argon2id(params), rng, now_unix)
     }
 
     /// Private constructor. Public create paths enforce the
-    /// KDF policy floors before calling this; only this
-    /// module's tests use it directly, for fast below-floor
-    /// fixtures that the public paths must refuse.
+    /// KDF policy floors and the master-password strength gate
+    /// before calling this; only this module's tests use it
+    /// directly, for fast below-floor fixtures (including
+    /// legacy weak-password vaults) that the public create
+    /// paths must refuse but unlock must still open. This
+    /// constructor itself checks length only.
     fn create_with_kdf(
         password: &[u8],
         kdf: KdfParams,
@@ -1525,7 +1611,7 @@ impl UnlockedVault {
         rng: &mut dyn RandomSource,
         now_unix: u64,
     ) -> VaultResult<()> {
-        validate_master_password(new_password)?;
+        validate_new_master_password(new_password)?;
         let params = match self.kdf {
             KdfParams::Argon2id(p) => p.raised_to_default(),
             KdfParams::Pbkdf2 { .. } => Argon2Params::DEFAULT,
@@ -2406,6 +2492,20 @@ pub fn load_sealed(path: &Path) -> VaultResult<Vec<u8>> {
 /// locked/dropped and save edits via the `_locked` paths; a
 /// second process attempting the same fails closed after
 /// [`VAULT_LOCK_TIMEOUT`] instead of racing the first.
+///
+/// A legacy vault that [`UnlockedVault::needs_rehash`] (in
+/// practice any PBKDF2 vault at/above the policy floor) is
+/// migrated to Argon2id here, under the session lock, and
+/// re-sealed to disk before this returns — that is what the
+/// KDF label's "migrates on unlock for editing" claims, and
+/// this is the path that makes it true. Migration or save
+/// failure fails closed: the error returns, the unlocked
+/// copy is dropped/wiped, and the on-disk vault is left as
+/// it was (modulo the post-rename directory-sync ambiguity
+/// the save path already documents), so a retry unlocks
+/// whichever complete vault is actually on disk. Read-only
+/// byte unlocks ([`UnlockedVault::unlock`]) never persist a
+/// migration.
 pub fn unlock_vault_file(
     path: &Path,
     password: &[u8],
@@ -2422,7 +2522,19 @@ pub(crate) fn unlock_vault_file_with_timeout(
 ) -> VaultResult<(UnlockedVault, VaultLock)> {
     let lock = acquire_vault_lock_with_timeout(path, timeout)?;
     let sealed = load_sealed(path)?;
-    let vault = UnlockedVault::unlock(&sealed, password, now_unix)?;
+    let mut vault = UnlockedVault::unlock(&sealed, password, now_unix)?;
+    if vault.needs_rehash() {
+        // Real migration, not a label: re-key to Argon2id at
+        // today's defaults (same master password, verified
+        // against the current key inside migrate) and persist
+        // under the session lock before handing the vault
+        // out. Any failure returns the error with the vault
+        // dropped/wiped and the lock released — never an
+        // unlocked legacy vault silently left unmigrated.
+        let mut rng = OsRandom;
+        vault.migrate_to_argon2id(password, &mut rng, now_unix)?;
+        vault.save_to_file_locked(path, &lock, &mut rng)?;
+    }
     Ok((vault, lock))
 }
 
@@ -2451,9 +2563,10 @@ pub(crate) fn create_vault_file_with_timeout(
     now_unix: u64,
     timeout: std::time::Duration,
 ) -> VaultResult<(UnlockedVault, VaultLock)> {
-    // Refuse a bad password before creating the parent
-    // directory or lock file as a side effect.
-    validate_master_password(password)?;
+    // Refuse a bad (including common/very-weak) password
+    // before creating the parent directory or lock file as
+    // a side effect.
+    validate_new_master_password(password)?;
     let lock = acquire_vault_lock_with_timeout(path, timeout)?;
     if std::fs::symlink_metadata(path).is_ok() {
         return Err(VaultError::Io(format!(
@@ -2855,6 +2968,12 @@ pub struct CsvImportReport {
     pub skipped_rows: usize,
 }
 
+fn wipe_csv_fields(fields: &mut [String]) {
+    for field in fields.iter_mut() {
+        wipe_string(field);
+    }
+}
+
 /// Split one CSV record, honoring double-quoted fields with `""`
 /// escapes. Deliberately small: import is a migration path, not a
 /// spreadsheet engine. Multi-line quoted fields are not supported
@@ -2864,6 +2983,9 @@ fn split_csv_line(line: &str) -> Option<Vec<String>> {
     // start of a field and close immediately before a comma or
     // end of line. Unterminated/misplaced quotes are a malformed
     // row, not something to guess at with passwords inside.
+    // A malformed row may already hold a parsed password in
+    // `fields`/`cur`, so every refusal wipes both before
+    // dropping them instead of leaving the secret in freed heap.
     let mut fields = Vec::new();
     let mut cur = String::new();
     let mut chars = line.chars().peekable();
@@ -2884,17 +3006,24 @@ fn split_csv_line(line: &str) -> Option<Vec<String>> {
                 in_quotes = true;
                 field_started = true;
             }
-            '"' => return None,
+            '"' => {
+                wipe_string(&mut cur);
+                wipe_csv_fields(&mut fields);
+                return None;
+            }
             ',' if !in_quotes => {
                 fields.push(std::mem::take(&mut cur));
                 field_started = false;
                 quoted_closed = false;
                 if fields.len() > 64 {
+                    wipe_csv_fields(&mut fields);
                     return None;
                 }
             }
             _ => {
                 if quoted_closed {
+                    wipe_string(&mut cur);
+                    wipe_csv_fields(&mut fields);
                     return None;
                 }
                 field_started = true;
@@ -2902,21 +3031,42 @@ fn split_csv_line(line: &str) -> Option<Vec<String>> {
             }
         }
         if cur.len() > MAX_FIELD_LEN {
+            wipe_string(&mut cur);
+            wipe_csv_fields(&mut fields);
             return None;
         }
     }
     if in_quotes {
+        wipe_string(&mut cur);
+        wipe_csv_fields(&mut fields);
         return None;
     }
     fields.push(cur);
     Some(fields)
 }
 
+/// The only header names CSV import understands, grouped by
+/// the entry field they feed. This is an allowlist, not a
+/// denylist: any other non-empty column refuses the import
+/// (see `import_csv`), because a column we cannot carry —
+/// TOTP seed, mnemonic, passphrase, CVV, IBAN, private key,
+/// or anything a future exporter invents — must never be
+/// silently dropped while the user believes it migrated.
+const CSV_FIELD_ALIASES: &[&[&str]] = &[
+    &["name", "title", "account"],
+    &["password", "pass", "secret"],
+    &["username", "user", "login", "email"],
+    &["url", "website", "site", "web site"],
+    &["notes", "note", "comments"],
+];
+
 /// Import the common browser/password-manager CSV shape. Header
-/// names are matched case-insensitively (`name`/`title`,
-/// `username`/`login`, `password`, `url`/`website`, `notes`/`note`).
-/// Rows without a title or password are skipped and counted.
-/// There is intentionally no matching plaintext export.
+/// names are matched case-insensitively against
+/// [`CSV_FIELD_ALIASES`]; a non-empty header column outside
+/// that allowlist refuses the whole import and is named in
+/// the error. Rows without a title or password are skipped
+/// and counted. There is intentionally no matching plaintext
+/// export.
 pub fn import_csv(text: &str, now_unix: u64) -> VaultResult<CsvImportReport> {
     if text.len() > MAX_VAULT_FILE_LEN {
         return Err(VaultError::Validation("CSV import is oversized".into()));
@@ -2929,8 +3079,12 @@ pub fn import_csv(text: &str, now_unix: u64) -> VaultResult<CsvImportReport> {
         .ok_or_else(|| VaultError::Validation("CSV is empty".into()))?;
     let columns: Vec<String> = split_csv_line(header)
         .ok_or_else(|| VaultError::Validation("CSV header is malformed".into()))?
-        .iter()
-        .map(|c| c.trim().to_lowercase())
+        .into_iter()
+        .map(|mut c| {
+            let column = c.trim().to_lowercase();
+            wipe_string(&mut c);
+            column
+        })
         .collect();
     // Duplicate columns make field selection ambiguous (which
     // "password" column wins?) — refuse the file.
@@ -2944,13 +3098,7 @@ pub fn import_csv(text: &str, now_unix: u64) -> VaultResult<CsvImportReport> {
     // Alias duplicates (password+secret, name+title, ...) are
     // ambiguous: silently taking the first imports the wrong
     // credential. Reject any logical field claimed twice.
-    for aliases in [
-        &["name", "title", "account"][..],
-        &["password", "pass", "secret"][..],
-        &["username", "user", "login", "email"][..],
-        &["url", "website", "site", "web site"][..],
-        &["notes", "note", "comments"][..],
-    ] {
+    for aliases in CSV_FIELD_ALIASES {
         if columns
             .iter()
             .filter(|c| aliases.contains(&c.as_str()))
@@ -2992,73 +3140,45 @@ pub fn import_csv(text: &str, now_unix: u64) -> VaultResult<CsvImportReport> {
             unterminated_pending = true;
         }
     }
-    // Credential columns we cannot import must not be silently
-    // dropped: a user whose TOTP secrets vanished in migration
-    // believes 2FA moved when it did not. Refuse the file so
-    // they can re-export or enroll explicitly.
-    if columns.iter().any(|c| {
-        // Normalize separators/case so "totp secret",
-        // "2fa_secret", "authenticator-key" cannot slip past
-        // an exact-name list and vanish silently.
-        let norm: String = c
-            .chars()
-            .map(|ch| if ch.is_alphanumeric() { ch } else { '_' })
-            .collect();
-        let tokens: Vec<&str> = norm.split('_').filter(|t| !t.is_empty()).collect();
-        tokens.iter().any(|t| {
-            matches!(
-                *t,
-                "totp"
-                    | "otp"
-                    | "2fa"
-                    | "mfa"
-                    | "authenticator"
-                    | "seed"
-                    | "passkey"
-                    | "api"
-                    | "token"
-                    | "ssh"
-                    | "credit"
-                    | "card"
-                    | "ssn"
-                    | "pin"
-                    | "key"
-                    | "certificate"
-                    | "cert"
-                    | "recovery"
-            )
-        }) || matches!(
-            norm.as_str(),
-            "one_time_password"
-                | "recovery_codes"
-                | "recovery_code"
-                | "backup_codes"
-                | "backup_code"
-                | "private_key"
-                | "seed_phrase"
-        )
-    }) {
-        return Err(VaultError::Validation(
-            "CSV contains a TOTP/OTP column this import cannot carry; refusing to silently drop it"
-                .into(),
-        ));
+    // Allowlist, not denylist: a non-empty column outside
+    // the known aliases is data this import cannot carry.
+    // Refuse the file and name the column so the user can
+    // re-export without it or enroll it explicitly, instead
+    // of silently dropping a TOTP seed / mnemonic / CVV /
+    // private key (or the next exporter's invention) while
+    // the import reports success. Empty columns (a trailing
+    // comma in the header) carry nothing and are tolerated.
+    // The name is Debug-formatted: it is file-controlled
+    // text and must not inject control characters into logs.
+    for column in &columns {
+        if !column.is_empty()
+            && !CSV_FIELD_ALIASES
+                .iter()
+                .any(|aliases| aliases.contains(&column.as_str()))
+        {
+            return Err(VaultError::Validation(format!(
+                "CSV contains an unsupported column {column:?} this import cannot carry; refusing to silently drop it"
+            )));
+        }
     }
     let find = |names: &[&str]| columns.iter().position(|c| names.contains(&c.as_str()));
-    let title_col = find(&["name", "title", "account"])
+    let title_col = find(CSV_FIELD_ALIASES[0])
         .ok_or_else(|| VaultError::Validation("CSV has no name/title column".into()))?;
-    let password_col = find(&["password", "pass", "secret"])
+    let password_col = find(CSV_FIELD_ALIASES[1])
         .ok_or_else(|| VaultError::Validation("CSV has no password column".into()))?;
-    let username_col = find(&["username", "user", "login", "email"]);
-    let url_col = find(&["url", "website", "site", "web site"]);
-    let notes_col = find(&["notes", "note", "comments"]);
+    let username_col = find(CSV_FIELD_ALIASES[2]);
+    let url_col = find(CSV_FIELD_ALIASES[3]);
+    let notes_col = find(CSV_FIELD_ALIASES[4]);
     let get = |fields: &[String], col: Option<usize>| -> String {
         col.and_then(|i| fields.get(i))
             .map(|s| s.trim().to_string())
             .unwrap_or_default()
     };
     let mut report = CsvImportReport::default();
-    let mut seen_identities: std::collections::HashSet<(String, String, String)> =
-        std::collections::HashSet::new();
+    // Identity digests, not the identities themselves: the
+    // set lives for the whole import and must not become a
+    // second retained copy of every title/username/url.
+    let mut seen_identities: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
     for line in lines {
         if report.entries.len() + report.skipped_rows >= MAX_ENTRIES {
             return Err(VaultError::Validation(
@@ -3072,34 +3192,38 @@ pub fn import_csv(text: &str, now_unix: u64) -> VaultResult<CsvImportReport> {
         if fields.len() != columns.len() {
             // Extra/missing fields shift which value is the
             // password; never import a truncated guess.
-            for f in fields.iter_mut() {
-                wipe_string(f);
-            }
+            wipe_csv_fields(&mut fields);
             report.skipped_rows += 1;
             continue;
         }
-        let title = get(&fields, Some(title_col));
+        // Every intermediate below is a copy of imported
+        // plaintext; each one is wiped as soon as the entry
+        // holds its own copy (or the row is skipped), never
+        // dropped into freed heap unwiped.
+        let mut title = get(&fields, Some(title_col));
         // Passwords are never trimmed: leading/trailing spaces
         // can be part of the secret, and silently altering it
         // locks the user out of the imported account.
-        let secret = fields.get(password_col).cloned().unwrap_or_default();
+        let mut secret = fields.get(password_col).cloned().unwrap_or_default();
         if title.is_empty() || secret.is_empty() {
-            for f in fields.iter_mut() {
-                wipe_string(f);
-            }
+            wipe_string(&mut title);
+            wipe_string(&mut secret);
+            wipe_csv_fields(&mut fields);
             report.skipped_rows += 1;
             continue;
         }
-        let mut entry =
-            VaultEntry::new_login(&title, &get(&fields, username_col), &secret, now_unix);
+        let mut username = get(&fields, username_col);
+        let mut entry = VaultEntry::new_login(&title, &username, &secret, now_unix);
+        wipe_string(&mut title);
+        wipe_string(&mut username);
+        wipe_string(&mut secret);
+        // Moved, not copied: no second copy of url/notes.
         entry.url = get(&fields, url_col);
         entry.notes = get(&fields, notes_col);
         // The entry holds its own copies; wipe the parsed
         // field strings (which include the password) instead
         // of dropping them into freed heap unwiped.
-        for f in fields.iter_mut() {
-            wipe_string(f);
-        }
+        wipe_csv_fields(&mut fields);
         if entry.validate().is_err() {
             entry.wipe_secrets();
             report.skipped_rows += 1;
@@ -3108,11 +3232,15 @@ pub fn import_csv(text: &str, now_unix: u64) -> VaultResult<CsvImportReport> {
         // A second row for the same title+username+url is an
         // ambiguous twin (which password is current?); skip
         // and count it instead of importing both silently.
-        let identity = (
-            entry.title.to_lowercase(),
-            entry.username.to_lowercase(),
-            entry.url.to_lowercase(),
-        );
+        let mut identity_src = Vec::new();
+        for part in [&entry.title, &entry.username, &entry.url] {
+            let mut lowered = part.to_lowercase();
+            identity_src.extend_from_slice(lowered.as_bytes());
+            wipe_string(&mut lowered);
+            identity_src.push(0);
+        }
+        let identity = foundation::crypto::sha256(&identity_src);
+        wipe(&mut identity_src);
         if !seen_identities.insert(identity) {
             entry.wipe_secrets();
             report.skipped_rows += 1;
@@ -3136,6 +3264,100 @@ mod tests {
             1000
         )
         .is_err());
+    }
+
+    #[test]
+    fn csv_unknown_column_refused_by_name_not_silently_dropped() {
+        // Allowlist: columns this import cannot carry refuse
+        // the whole file and are named, including the shapes a
+        // denylist missed (mnemonic/passphrase/cvv/iban/private).
+        for col in ["mnemonic", "passphrase", "cvv", "iban", "private", "totp"] {
+            let csv = format!("name,username,password,{col}\nBank,user,pw,fixture\n");
+            let err = import_csv(&csv, 100).unwrap_err().to_string();
+            assert!(err.contains(col), "column {col} not named: {err}");
+        }
+        // Known aliases and an empty (trailing-comma) column
+        // still import.
+        assert!(import_csv("name,username,password,\nBank,user,pw,\n", 100).is_ok());
+        assert!(import_csv(
+            "account,email,secret,website,comments\nBank,u,pw,,note\n",
+            100
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn weak_master_password_rejected_on_create_and_change_not_unlock() {
+        let mut rng = SeqRandom(31);
+        // "password" is long enough but common/very weak.
+        let err = UnlockedVault::create(b"password", &mut rng, 0)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("too weak or common"), "{err}");
+        assert!(UnlockedVault::create(b"Password123", &mut rng, 0).is_err());
+        // Change to a weak password is refused the same way,
+        // and the vault keeps its old key.
+        let mut vault = UnlockedVault::create(b"master passphrase", &mut rng, 0).unwrap();
+        assert!(vault.change_password(b"password", &mut rng, 0).is_err());
+        // A legacy vault already sealed under a weak password
+        // still unlocks: strength gates new passwords only.
+        let mut legacy = UnlockedVault::create_with_kdf(
+            b"password",
+            KdfParams::Pbkdf2 { iterations: 1_000 },
+            &mut rng,
+            0,
+        )
+        .unwrap();
+        legacy
+            .add(VaultEntry::new_login("Mail", "u", "hunter2!", 0), 0)
+            .unwrap();
+        let sealed = legacy.seal(&mut rng).unwrap();
+        let reopened = unlock_fixture(&sealed, b"password", 0).unwrap();
+        assert_eq!(reopened.entries().len(), 1);
+    }
+
+    #[test]
+    fn legacy_pbkdf2_vault_migrates_to_argon2id_on_unlock_for_editing() {
+        let dir = vault_test_dir("migrate-on-unlock");
+        let path = dir.join("vault.crabvault");
+        let mut rng = SeqRandom(41);
+        let mut legacy = UnlockedVault::create_with_iterations(
+            b"master passphrase",
+            MIN_PBKDF2_ITERATIONS,
+            &mut rng,
+            100,
+        )
+        .unwrap();
+        legacy
+            .add(VaultEntry::new_login("Mail", "u", "hunter2!", 100), 100)
+            .unwrap();
+        let sealed = legacy.seal(&mut rng).unwrap();
+        assert!(parse_header(&sealed).unwrap().needs_rehash());
+        std::fs::write(&path, &sealed).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        // Unlock-for-editing migrates and persists before
+        // returning: neither the returned vault nor the file
+        // on disk is still PBKDF2.
+        let (vault, lock) = unlock_vault_file(&path, b"master passphrase", 200).unwrap();
+        assert!(!vault.needs_rehash());
+        assert!(matches!(vault.kdf(), KdfParams::Argon2id(_)));
+        assert_eq!(vault.entries().len(), 1);
+        assert_eq!(vault.entries()[0].secret, "hunter2!");
+        let on_disk = std::fs::read(&path).unwrap();
+        let header = parse_header(&on_disk).unwrap();
+        assert_eq!(header.kdf_id, KDF_ARGON2ID);
+        assert!(!header.needs_rehash());
+        drop(lock);
+        drop(vault);
+        // And the migrated file unlocks with the same password.
+        let (reopened, lock2) = unlock_vault_file(&path, b"master passphrase", 300).unwrap();
+        assert_eq!(reopened.entries().len(), 1);
+        drop(lock2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3421,9 +3643,13 @@ mod tests {
             p_cost: 1,
         };
         let mut rng = SeqRandom(5);
-        let mut vault =
-            UnlockedVault::create_with_kdf(b"master pw", KdfParams::Argon2id(small), &mut rng, 100)
-                .unwrap();
+        let mut vault = UnlockedVault::create_with_kdf(
+            b"master passphrase",
+            KdfParams::Argon2id(small),
+            &mut rng,
+            100,
+        )
+        .unwrap();
         vault
             .add(
                 VaultEntry::new_login("Mail", "u@example.com", "hunter2!", 100),
@@ -3436,7 +3662,7 @@ mod tests {
         assert_eq!(header.kdf_id, KDF_ARGON2ID);
         assert_eq!(header.header_len, HEADER_LEN_V2);
         assert!(header.kdf_label().contains("Argon2id"));
-        let unlocked = unlock_fixture(&sealed, b"master pw", 0).unwrap();
+        let unlocked = unlock_fixture(&sealed, b"master passphrase", 0).unwrap();
         assert_eq!(unlocked.entries()[0].secret, "hunter2!");
         assert_eq!(
             unlock_fixture(&sealed, b"wrong", 0).unwrap_err(),
@@ -3446,7 +3672,7 @@ mod tests {
         let mut weakened = sealed.clone();
         weakened[14] ^= 1;
         assert_eq!(
-            unlock_fixture(&weakened, b"master pw", 0).unwrap_err(),
+            unlock_fixture(&weakened, b"master passphrase", 0).unwrap_err(),
             VaultError::WrongPasswordOrCorrupt
         );
         // Tamper m_cost beyond the cap: refused as malformed
@@ -3462,7 +3688,7 @@ mod tests {
         let last = tampered.len() - 1;
         tampered[last] ^= 1;
         assert_eq!(
-            unlock_fixture(&tampered, b"master pw", 0).unwrap_err(),
+            unlock_fixture(&tampered, b"master passphrase", 0).unwrap_err(),
             VaultError::WrongPasswordOrCorrupt
         );
     }
@@ -3505,7 +3731,7 @@ mod tests {
     #[test]
     fn create_defaults_to_argon2id_and_ct_eq() {
         let mut rng = SeqRandom(1);
-        let vault = UnlockedVault::create(b"master pw", &mut rng, 0).unwrap();
+        let vault = UnlockedVault::create(b"master passphrase", &mut rng, 0).unwrap();
         assert_eq!(vault.kdf(), KdfParams::Argon2id(Argon2Params::DEFAULT));
         assert!(!vault.needs_rehash());
         assert!(ct_eq(b"same secret", b"same secret"));
@@ -3667,7 +3893,7 @@ mod tests {
     #[test]
     fn save_and_load_sealed_file() {
         let mut setup_rng = SeqRandom(5);
-        let mut vault = UnlockedVault::create(b"master pw", &mut setup_rng, 100).unwrap();
+        let mut vault = UnlockedVault::create(b"master passphrase", &mut setup_rng, 100).unwrap();
         let mut rng = SeqRandom(5);
         let sealed = vault.seal(&mut rng).unwrap();
         let dir = std::env::temp_dir().join(format!("crabby-vault-test-{}", std::process::id()));
@@ -3688,7 +3914,7 @@ mod tests {
     #[test]
     fn save_sealed_planted_temp_symlink_not_followed() {
         let mut setup_rng = SeqRandom(7);
-        let mut vault = UnlockedVault::create(b"master pw", &mut setup_rng, 100).unwrap();
+        let mut vault = UnlockedVault::create(b"master passphrase", &mut setup_rng, 100).unwrap();
         let mut rng = SeqRandom(7);
         let sealed = vault.seal(&mut rng).unwrap();
         let dir =
@@ -3714,14 +3940,16 @@ mod tests {
         // Create: below-floor PBKDF2 / Argon2id refused, not clamped.
         assert!(matches!(
             UnlockedVault::create_with_iterations(
-                b"master pw",
+                b"master passphrase",
                 MIN_PBKDF2_ITERATIONS - 1,
                 &mut rng,
                 0
             ),
             Err(VaultError::Validation(_))
         ));
-        assert!(UnlockedVault::create_with_iterations(b"master pw", 1, &mut rng, 0).is_err());
+        assert!(
+            UnlockedVault::create_with_iterations(b"master passphrase", 1, &mut rng, 0).is_err()
+        );
         for weak in [
             Argon2Params {
                 m_cost_kib: 8,
@@ -3745,7 +3973,8 @@ mod tests {
             },
         ] {
             assert!(
-                UnlockedVault::create_with_argon2_params(b"master pw", weak, &mut rng, 0).is_err(),
+                UnlockedVault::create_with_argon2_params(b"master passphrase", weak, &mut rng, 0)
+                    .is_err(),
                 "weak params {weak:?} must be refused at create"
             );
         }
@@ -3785,27 +4014,35 @@ mod tests {
             t_cost: 3,
             p_cost: 1,
         };
-        let mut small_vault =
-            UnlockedVault::create_with_kdf(b"master pw", KdfParams::Argon2id(small), &mut rng, 0)
-                .unwrap();
+        let mut small_vault = UnlockedVault::create_with_kdf(
+            b"master passphrase",
+            KdfParams::Argon2id(small),
+            &mut rng,
+            0,
+        )
+        .unwrap();
         let small_sealed = small_vault.seal(&mut rng).unwrap();
         assert!(matches!(
-            UnlockedVault::unlock(&small_sealed, b"master pw", 0),
+            UnlockedVault::unlock(&small_sealed, b"master passphrase", 0),
             Err(VaultError::Malformed(_))
         ));
         // At-floor legacy PBKDF2 still unlocks (and migrates):
         // the floor is a floor, not a format break.
-        let mut legacy =
-            UnlockedVault::create_with_iterations(b"master pw", MIN_PBKDF2_ITERATIONS, &mut rng, 0)
-                .unwrap();
+        let mut legacy = UnlockedVault::create_with_iterations(
+            b"master passphrase",
+            MIN_PBKDF2_ITERATIONS,
+            &mut rng,
+            0,
+        )
+        .unwrap();
         legacy
             .add(VaultEntry::new_login("Mail", "u", "hunter2!", 0), 0)
             .unwrap();
         let legacy_sealed = legacy.seal(&mut rng).unwrap();
-        let mut reopened = UnlockedVault::unlock(&legacy_sealed, b"master pw", 0).unwrap();
+        let mut reopened = UnlockedVault::unlock(&legacy_sealed, b"master passphrase", 0).unwrap();
         assert!(reopened.needs_rehash());
         assert!(reopened
-            .migrate_to_argon2id(b"master pw", &mut rng, 0)
+            .migrate_to_argon2id(b"master passphrase", &mut rng, 0)
             .unwrap());
         assert!(!reopened.needs_rehash());
         // Salt policy: short salt / empty password refused by
@@ -3974,7 +4211,7 @@ mod tests {
 
     fn sealed_fixture() -> Vec<u8> {
         let mut rng = SeqRandom(5);
-        let mut vault = UnlockedVault::create(b"master pw", &mut rng, 100).unwrap();
+        let mut vault = UnlockedVault::create(b"master passphrase", &mut rng, 100).unwrap();
         vault
             .add(VaultEntry::new_login("Mail", "u", "hunter2!", 100), 100)
             .unwrap();
@@ -4077,7 +4314,8 @@ mod tests {
         let dir = vault_test_dir("session");
         let path = dir.join("vault.crabvault");
         let mut rng = SeqRandom(9);
-        let (mut vault, lock) = create_vault_file(&path, b"master pw", &mut rng, 100).unwrap();
+        let (mut vault, lock) =
+            create_vault_file(&path, b"master passphrase", &mut rng, 100).unwrap();
         // Add-entry save under the session lock.
         let id = vault
             .add_entry_and_save_locked(
@@ -4090,28 +4328,36 @@ mod tests {
             .unwrap();
         // A second unlock-for-edit while the session is held
         // fails closed instead of racing the first.
-        let err =
-            unlock_vault_file_with_timeout(&path, b"master pw", 100, std::time::Duration::ZERO)
-                .unwrap_err()
-                .to_string();
+        let err = unlock_vault_file_with_timeout(
+            &path,
+            b"master passphrase",
+            100,
+            std::time::Duration::ZERO,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("locked by another process"), "{err}");
         // Read-only snapshot still works under the session lock.
         assert!(load_sealed(&path).is_ok());
         // Create over an existing vault is refused.
-        assert!(create_vault_file(&path, b"master pw", &mut rng, 100).is_err());
+        assert!(create_vault_file(&path, b"master passphrase", &mut rng, 100).is_err());
         drop(lock);
         vault.lock();
         // After release, unlock sees the saved entry.
-        let (reopened, lock2) = unlock_vault_file(&path, b"master pw", 200).unwrap();
+        let (reopened, lock2) = unlock_vault_file(&path, b"master passphrase", 200).unwrap();
         assert_eq!(reopened.entries().len(), 1);
         assert_eq!(reopened.entries()[0].id, id);
         drop(lock2);
         // Wrong password: error, and the lock is released with
         // the failed attempt (next unlock is not blocked).
         assert!(unlock_vault_file(&path, b"wrong password", 200).is_err());
-        let (_v, lock3) =
-            unlock_vault_file_with_timeout(&path, b"master pw", 200, std::time::Duration::ZERO)
-                .unwrap();
+        let (_v, lock3) = unlock_vault_file_with_timeout(
+            &path,
+            b"master passphrase",
+            200,
+            std::time::Duration::ZERO,
+        )
+        .unwrap();
         drop(lock3);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4216,7 +4462,7 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         let lock = acquire_vault_lock(&path).unwrap();
         let mut rng = SeqRandom(3);
-        let mut vault = UnlockedVault::create(b"master pw", &mut rng, 100).unwrap();
+        let mut vault = UnlockedVault::create(b"master passphrase", &mut rng, 100).unwrap();
         let err = vault
             .add_entry_and_save_locked(
                 VaultEntry::new_login("Mail", "u", "hunter2!", 100),
@@ -4344,14 +4590,14 @@ mod tests {
         // Migration on an already-current vault still verifies
         // the password: Ok(false) must not bless a wrong one.
         let mut rng = SeqRandom(21);
-        let mut current = UnlockedVault::create(b"master pw", &mut rng, 0).unwrap();
+        let mut current = UnlockedVault::create(b"master passphrase", &mut rng, 0).unwrap();
         assert!(!current.needs_rehash());
         assert_eq!(
             current.migrate_to_argon2id(b"wrong", &mut rng, 0),
             Err(VaultError::WrongPasswordOrCorrupt)
         );
         assert!(!current
-            .migrate_to_argon2id(b"master pw", &mut rng, 0)
+            .migrate_to_argon2id(b"master passphrase", &mut rng, 0)
             .unwrap());
     }
 
