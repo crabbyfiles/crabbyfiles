@@ -6,6 +6,27 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief cycle 2026-12-25 08:41 EST: parser/transaction hardening
+
+- Core: malformed plist external entity identifiers (illegal
+  `PUBLIC` public-identifier characters, non-XML characters in
+  system literals) no longer bind their name against a later
+  valid declaration.
+- Browser: late-block modifier/subscript Latin letter host
+  spellings (U+2C7C, U+2C7D, U+A7F1-U+A7F4, U+107A5) canonicalize
+  to their plain ASCII letters; non-ASCII neighbours stay
+  distinct.
+- Mail: CFWS around the `@` of an addr-spec parses as one
+  mailbox (`maya @ example.com`, comments included); a comment
+  glued directly to `@` stays refused (#912 corpus, stays open).
+- Office: the pdf-options and tracked-changes books gain the
+  canonical hardened credential/format validation; honest
+  "password policy" metadata round-trips again.
+- Settings editor: fullwidth list separator (U+FF5C) and
+  fullwidth/small escape percent (U+FF05/U+FE6A) import like
+  `|`/`%`, with variant characters in data percent-encoded on
+  export so round-trips stay byte-exact.
+
 ### Chief cycle 2026-12-25 08:11 EST: parser/transaction hardening
 
 - Core: malformed plist entity values (bare `&`/`%`, illegal
