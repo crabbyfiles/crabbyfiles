@@ -43,10 +43,18 @@ fn sanitize_excerpt(text: &str, max_chars: usize) -> String {
 
 /// Cap/sanitise every warning a snapshot carries, whoever produced it.
 fn bounded_warnings(warnings: Vec<String>) -> Vec<String> {
-    warnings
+    // Count cap too, with a truncation marker: length-only
+    // bounding let a hostile producer flood the snapshot.
+    let total = warnings.len();
+    let mut out: Vec<String> = warnings
         .into_iter()
+        .take(64)
         .map(|w| sanitize_excerpt(&w, 300))
-        .collect()
+        .collect();
+    if total > 64 {
+        out.push(format!("…[truncated: showing 64 of {total} warnings]"));
+    }
+    out
 }
 
 // ---------- netsh parsers ----------
@@ -274,6 +282,13 @@ fn parse_netsh_rules_detailed(text: &str) -> (Vec<Rule>, Vec<String>) {
                  cap_warned: &mut bool,
                  warnings: &mut Vec<String>| {
         if !block.contains("Rule Name:") {
+            // A poisoned block with no readable Rule Name (the
+            // name line itself was oversized) is still a dropped
+            // record: count it, never silently vanish it. Garbage
+            // preamble material likewise marks the list partial.
+            if poisoned || !block.trim().is_empty() {
+                *poisoned_blocks += 1;
+            }
             return;
         }
         if poisoned {
@@ -301,7 +316,7 @@ fn parse_netsh_rules_detailed(text: &str) -> (Vec<Rule>, Vec<String>) {
         // record is data (and rejected by the record parser), not
         // a new record boundary.
         if line.starts_with("Rule Name:") {
-            if block.contains("Rule Name:") {
+            if block.contains("Rule Name:") || block_poisoned || !block.trim().is_empty() {
                 flush(
                     &block,
                     block_poisoned,
@@ -408,10 +423,16 @@ pub fn snapshot_from_netsh(profiles_text: &str, rules_text: Option<&str>) -> Sna
             .then_some(first)
     };
     if profiles.is_empty() {
-        warnings.push(
-            "netsh answered but no profile sections were understood (localized Windows output is not parsed yet)"
-                .into(),
-        );
+        if profiles_text.len() > MAX_BACKEND_TEXT_BYTES {
+            warnings.push(format!(
+                "netsh profile output exceeds the {MAX_BACKEND_TEXT_BYTES}-byte parse cap; profile state refused (partial)"
+            ));
+        } else {
+            warnings.push(
+                "netsh answered but no profile sections were understood (localized Windows output is not parsed yet)"
+                    .into(),
+            );
+        }
     } else if !complete {
         warnings.push(
             "netsh profile dump is partial (Domain, Private and Public with known state are required); firewall enabled state is unknown and rules on OFF/unknown profiles are shown disabled"
@@ -426,12 +447,25 @@ pub fn snapshot_from_netsh(profiles_text: &str, rules_text: Option<&str>) -> Sna
     let detail = if profiles.is_empty() {
         "Read from netsh advfirewall (profile state not understood)".to_string()
     } else {
+        let mut home_seen = 0usize;
         let parts: Vec<String> = profiles
             .iter()
             .map(|p| {
+                // Domain and Private both model as Home; label
+                // them distinctly so OFF/ON is attributable.
+                let label = if p.profile == Profile::Home {
+                    home_seen += 1;
+                    if home_seen == 1 {
+                        "Domain"
+                    } else {
+                        "Private"
+                    }
+                } else {
+                    p.profile.label()
+                };
                 format!(
                     "{} {}",
-                    p.profile.label(),
+                    label,
                     match p.state_on {
                         Some(true) => "ON",
                         Some(false) => "OFF",
@@ -616,6 +650,12 @@ fn parse_socketfilterfw_apps_detailed(text: &str) -> (Vec<Rule>, Vec<String>) {
                 // skipped, as is a path with no app name.
                 let name = app.rsplit('/').next().unwrap_or("");
                 if name.is_empty()
+                    || name == ".."
+                    || name == "."
+                    || app.contains("/./")
+                    || app.contains("/../")
+                    || app.ends_with("/..")
+                    || app.ends_with("/.")
                     || app.ends_with(' ')
                     || app
                         .chars()
@@ -745,9 +785,22 @@ pub fn parse_pfctl_info(text: &str) -> Option<bool> {
     if rest.starts_with(' ') || rest.chars().any(|c| c.is_whitespace() && c != ' ') {
         return None;
     }
+    // Tail grammar: only pfctl's own duration/status words and
+    // digits/colons; arbitrary junk or format chars after the
+    // verdict are not the tool's line.
+    let tail_ok = |tail: &str| {
+        tail.is_empty()
+            || tail.split(' ').all(|w| {
+                w.is_empty()
+                    || w.chars().all(|c| {
+                        c.is_ascii_alphanumeric() || matches!(c, ':' | '.' | '-' | '(' | ')')
+                    })
+            })
+    };
     let word = |w: &str| {
-        rest.strip_prefix(w)
-            .is_some_and(|tail| tail.is_empty() || tail.starts_with(' '))
+        rest.strip_prefix(w).is_some_and(|tail| {
+            tail.is_empty() || (tail.starts_with(' ') && tail_ok(tail.trim_start_matches(' ')))
+        })
     };
     if word("Enabled") {
         Some(true)
@@ -819,9 +872,17 @@ pub fn snapshot_from_macos(
     if !available && warnings.is_empty() {
         warnings.push("Neither socketfilterfw nor pfctl could be understood".into());
     }
+    let block_all = global_state.is_some_and(|t| t.contains("(State = 2)"));
+    if block_all {
+        warnings.push(
+            "macOS Application Firewall is in block-all-incoming mode (State = 2), stricter than ordinary ON"
+                .into(),
+        );
+    }
     let detail = format!(
         "macOS Application Firewall {} / pf {} via socketfilterfw+pfctl (unverified on hardware)",
         match app_fw {
+            Some(true) if block_all => "ON (block all incoming)",
             Some(true) => "ON",
             Some(false) => "OFF",
             None => "unknown",
@@ -868,26 +929,29 @@ fn run_capture(prog: &str, args: &[&str]) -> Result<String, String> {
             "{prog} output exceeded the capture cap; refusing a partial ruleset"
         ));
     }
-    // Strict UTF-8: lossy decoding would repair invalid bytes
-    // into replacement characters a parser might then read as a
-    // verdict the tool never printed.
-    let stdout = String::from_utf8(out.stdout)
-        .map_err(|_| format!("{prog} output was not valid UTF-8; refusing to parse it"))?;
-    if out.status.success() {
-        Ok(stdout)
-    } else {
+    if !out.status.success() {
+        // Status first: a failing tool with invalid stdout is a
+        // tool failure, not a UTF-8 refusal masking it.
         let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout_lossy = String::from_utf8_lossy(&out.stdout);
         let msg = if stderr.trim().is_empty() {
-            stdout.trim()
+            stdout_lossy.trim()
         } else {
             stderr.trim()
         };
-        Err(format!(
-            "{prog} {} failed: {}",
+        let msg = if msg.is_empty() { "no output" } else { msg };
+        return Err(format!(
+            "{prog} {} failed ({}): {}",
             args.join(" "),
+            out.status,
             sanitize_excerpt(msg.lines().next().unwrap_or("").trim(), 200)
-        ))
+        ));
     }
+    // Strict UTF-8: lossy decoding would repair invalid bytes
+    // into replacement characters a parser might then read as a
+    // verdict the tool never printed.
+    String::from_utf8(out.stdout)
+        .map_err(|_| format!("{prog} output was not valid UTF-8; refusing to parse it"))
 }
 
 /// `netsh.exe` pinned under a validated SystemRoot, mirroring the
@@ -901,8 +965,8 @@ fn validated_netsh_path(system_root: Option<&str>) -> String {
         let b = r.as_bytes();
         b.len() == 10
             && b[0].is_ascii_alphabetic()
-            && &r[1..3] == ":\\"
-            && r[3..].eq_ignore_ascii_case("windows")
+            && &b[1..3] == b":\\"
+            && b[3..].eq_ignore_ascii_case(b"windows")
     });
     let root = if valid {
         system_root.unwrap()
@@ -926,6 +990,7 @@ pub(crate) fn detect_windows() -> Snapshot {
             };
             let mut snap = snapshot_from_netsh(&profiles, rules.as_deref());
             snap.warnings.append(&mut warnings);
+            snap.warnings = bounded_warnings(snap.warnings);
             snap
         }
         Err(e) => Snapshot {
@@ -941,7 +1006,7 @@ pub(crate) fn detect_windows() -> Snapshot {
                 privileged: crate::is_privileged(),
             },
             rules: Vec::new(),
-            warnings: vec![e],
+            warnings: bounded_warnings(vec![e]),
         },
     }
 }
@@ -1069,6 +1134,7 @@ Protocol:                             UDP
 LocalPort:                            Any
 RemotePort:                           53
 Edge traversal:                       No
+Program:                              Any
 Action:                               Allow
 
 Rule Name:                            Crabby: SSH
@@ -1081,6 +1147,7 @@ RemoteIP:                             192.168.1.0/24
 Protocol:                             TCP
 LocalPort:                            22
 RemotePort:                           Any
+Program:                              Any
 Action:                               Allow
 
 Rule Name:                            Crabby: SSH
@@ -1092,6 +1159,9 @@ LocalIP:                              Any
 RemoteIP:                             Any
 Protocol:                             TCP
 LocalPort:                            2222
+RemotePort:                           Any
+RemoteIP:                             Any
+Program:                              Any
 Action:                               Block
 Ok.
 ";
@@ -1390,7 +1460,7 @@ mod proof74_tests {
         let snap = snapshot_from_netsh(
             "Domain Profile Settings:\nState OFF\nPrivate Profile Settings:\nState OFF\nPublic Profile Settings:\nState OFF\n",
             Some(
-                "Rule Name: Web\nEnabled: Yes\nDirection: In\nProfiles: Public\nAction: Allow\nProtocol: TCP\nLocalPort: 80\n",
+                "Rule Name: Web\nEnabled: Yes\nDirection: In\nProfiles: Public\nAction: Allow\nProtocol: TCP\nLocalIP: Any\nLocalPort: 80\nRemotePort: Any\nRemoteIP: Any\nProgram: Any\n",
             ),
         );
         assert_eq!(snap.status.enabled, Some(false));
@@ -1553,7 +1623,7 @@ Firewall Policy                       BlockInbound,AllowOutbound
 
     fn netsh_rule(name: &str, profiles: &str) -> String {
         format!(
-            "Rule Name: {name}\nEnabled: Yes\nDirection: In\nProfiles: {profiles}\nProtocol: TCP\nLocalPort: 80\nAction: Allow\n"
+            "Rule Name: {name}\nEnabled: Yes\nDirection: In\nProfiles: {profiles}\nProtocol: TCP\nLocalIP: Any\nLocalPort: 80\nRemotePort: Any\nRemoteIP: Any\nProgram: Any\nAction: Allow\n"
         )
     }
 
@@ -1783,5 +1853,39 @@ State ON
             );
         }
         assert_eq!(validated_netsh_path(None), r"C:\Windows\System32\netsh.exe");
+    }
+}
+
+#[cfg(test)]
+mod firewall4_winmac_tests {
+    use super::*;
+
+    #[test]
+    fn oversized_rule_name_record_counted_partial() {
+        let big = format!("Rule Name: {}\nEnabled: Yes\n", "x".repeat(20_000));
+        let good = "Rule Name: Web\nEnabled: Yes\nDirection: In\nProfiles: Public\nProtocol: TCP\nLocalIP: Any\nLocalPort: 80\nRemotePort: Any\nRemoteIP: Any\nProgram: Any\nAction: Allow\n";
+        let (rules, warnings) = parse_netsh_rules_detailed(&format!("{big}\n{good}"));
+        assert_eq!(rules.len(), 1);
+        assert!(
+            warnings.iter().any(|w| w.contains("partial")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn validated_netsh_path_non_ascii_no_panic() {
+        assert_eq!(
+            validated_netsh_path(Some("C:\u{e9}123456")),
+            r"C:\Windows\System32\netsh.exe"
+        );
+    }
+
+    #[test]
+    fn pfctl_junk_tail_refused() {
+        assert_eq!(parse_pfctl_info("Status: Enabled \u{202e}junk!"), None);
+        assert_eq!(
+            parse_pfctl_info("Status: Enabled for 3 days 04:12:33"),
+            Some(true)
+        );
     }
 }
