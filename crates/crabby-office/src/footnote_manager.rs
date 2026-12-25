@@ -199,6 +199,17 @@ impl FootnoteManagerBook {
         })
     }
     pub fn record_entry(&mut self, spec: &str) -> Result<String, String> {
+        // Clone-and-commit: a directly-constructed
+        // invalid/credential-bearing book refuses
+        // whole-book validation and stays unchanged.
+        let mut candidate = self.clone();
+        let out = candidate.record_entry_candidate(spec)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(out)
+    }
+
+    fn record_entry_candidate(&mut self, spec: &str) -> Result<String, String> {
         let entry = FootnoteEntry::parse_spec(spec)?;
         if self.entries.len() >= MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} notes; refusing"));
@@ -231,7 +242,7 @@ impl FootnoteManagerBook {
             book.page_count = num(header, "footnote page count")?;
         }
         for part in entries.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record_entry(part.trim())?;
+            book.record_entry_candidate(part.trim())?;
         }
         book.validate()?;
         Ok(book)
@@ -244,6 +255,7 @@ impl FootnoteManagerBook {
         // instead of sticking the pushed/updated entry.
         let mut candidate = self.clone();
         let lines = candidate.apply_record_candidate(spec)?;
+        candidate.validate()?;
         *self = candidate;
         Ok(lines)
     }
@@ -295,7 +307,7 @@ impl FootnoteManagerBook {
                 "Recorded editor model only: the source document is unchanged.".into(),
             ]);
         }
-        let line = self.record_entry(spec)?;
+        let line = self.record_entry_candidate(spec)?;
         self.validate()?;
         Ok(vec![
             format!("Recorded {line} in document {:?}.", self.document),
@@ -445,7 +457,7 @@ impl FootnoteManagerBook {
                 let book = book
                     .as_mut()
                     .ok_or("footnote entry before the book record")?;
-                book.record_entry(&unesc(rest)?)?;
+                book.record_entry_candidate(&unesc(rest)?)?;
             } else {
                 return Err(format!("footnote file has an unknown record {line:?}"));
             }
@@ -647,6 +659,27 @@ mod tests {
             assert!(load_footnote_manager(&dir).is_err());
             assert!(save_footnote_manager(&dir, &book).is_err());
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn seed_invalid_book_refuses_direct_record_and_save() {
+        // Directly-constructed invalid book (padded header):
+        // a fresh valid record must refuse whole-book and
+        // leave the book byte-identical, and save must refuse.
+        let mut book = FootnoteManagerBook::demo();
+        book.document = " Annual Report ".into();
+        let snapshot = book.clone();
+        assert!(book
+            .record_entry("fn9|footnote|3|1|Fresh note|active")
+            .is_err());
+        assert_eq!(book, snapshot);
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-office-footnote_manager-seed-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(save_footnote_manager(&dir, &book).is_err());
+        assert!(!footnote_manager_path(&dir).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

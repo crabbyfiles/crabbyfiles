@@ -308,13 +308,24 @@ impl ReadabilityBook {
             snapshots: Vec::new(),
         };
         for part in snapshots.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record(Snapshot::parse_spec(part.trim())?)?;
+            book.record_candidate(Snapshot::parse_spec(part.trim())?)?;
         }
         book.validate()?;
         Ok(book)
     }
 
     pub fn record(&mut self, snap: Snapshot) -> Result<String, String> {
+        // Clone-and-commit: a directly-constructed
+        // invalid/credential-bearing book refuses
+        // whole-book validation and stays unchanged.
+        let mut candidate = self.clone();
+        let out = candidate.record_candidate(snap)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(out)
+    }
+
+    fn record_candidate(&mut self, snap: Snapshot) -> Result<String, String> {
         snap.validate()?;
         if self
             .snapshots
@@ -339,6 +350,7 @@ impl ReadabilityBook {
     pub fn apply_record_text(&mut self, label: &str, text: &str) -> Result<Vec<String>, String> {
         let mut candidate = self.clone();
         let lines = candidate.apply_record_text_candidate(label, text)?;
+        candidate.validate()?;
         *self = candidate;
         Ok(lines)
     }
@@ -355,7 +367,7 @@ impl ReadabilityBook {
             sentences: analysis.sentences,
             grade_x10: (analysis.grade * 10.0).round() as i64,
         };
-        let line = self.record(snap)?;
+        let line = self.record_candidate(snap)?;
         self.validate()?;
         Ok(vec![
             format!("Recorded snapshot {line} for {:?}.", self.document),
@@ -507,7 +519,7 @@ impl ReadabilityBook {
                 if parts.len() != 4 {
                     return Err(format!("readability record {line:?} is malformed"));
                 }
-                book.record(Snapshot {
+                book.record_candidate(Snapshot {
                     label: unesc(parts[0])?,
                     words: parse_u64(parts[1], "snapshot words", MAX_GOAL_WORDS)?,
                     sentences: parse_u64(parts[2], "snapshot sentences", MAX_GOAL_WORDS)?,
@@ -711,5 +723,26 @@ mod tests {
             .apply_record_text("draft-3", "Short clear text. It reads well.")
             .is_err());
         assert_eq!(book, snapshot);
+    }
+    #[test]
+    fn seed_invalid_book_refuses_direct_record_and_save() {
+        // Directly-constructed invalid book (padded header):
+        // a fresh valid record must refuse whole-book and
+        // leave the book byte-identical, and save must refuse.
+        let mut book = ReadabilityBook::demo();
+        book.document = " field-report ".into();
+        let snapshot = book.clone();
+        assert!(book
+            .record(Snapshot::parse_spec("draft-3:900:50:88").unwrap())
+            .is_err());
+        assert_eq!(book, snapshot);
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-office-readability-seed-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(save_readability(&dir, &book).is_err());
+        assert!(!readability_path(&dir).exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

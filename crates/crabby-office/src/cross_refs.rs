@@ -251,6 +251,17 @@ impl CrossRefsBook {
     /// the audit (it may be recorded before its target);
     /// a duplicate target id refuses.
     pub fn record_entry(&mut self, spec: &str) -> Result<String, String> {
+        // Clone-and-commit: a directly-constructed
+        // invalid/credential-bearing book refuses
+        // whole-book validation and stays unchanged.
+        let mut candidate = self.clone();
+        let out = candidate.record_entry_candidate(spec)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(out)
+    }
+
+    fn record_entry_candidate(&mut self, spec: &str) -> Result<String, String> {
         if self.targets.len() + self.refs.len() >= MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} entries; refusing"));
         }
@@ -298,10 +309,10 @@ impl CrossRefsBook {
             ..CrossRefsBook::default()
         };
         for part in targets.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record_entry(&format!("target|{}", part.trim()))?;
+            book.record_entry_candidate(&format!("target|{}", part.trim()))?;
         }
         for part in refs.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record_entry(&format!("ref|{}", part.trim()))?;
+            book.record_entry_candidate(&format!("ref|{}", part.trim()))?;
         }
         book.validate()?;
         Ok(book)
@@ -313,11 +324,12 @@ impl CrossRefsBook {
         // instead of sticking the pushed entry.
         let mut candidate = self.clone();
         let lines = candidate.apply_record_candidate(spec)?;
+        candidate.validate()?;
         *self = candidate;
         Ok(lines)
     }
     fn apply_record_candidate(&mut self, spec: &str) -> Result<Vec<String>, String> {
-        let line = self.record_entry(spec)?;
+        let line = self.record_entry_candidate(spec)?;
         self.validate()?;
         Ok(vec![
             format!("Recorded {line} in document {:?}.", self.document),
@@ -480,7 +492,7 @@ impl CrossRefsBook {
                 let book = book
                     .as_mut()
                     .ok_or("cross-refs entry before the book record")?;
-                book.record_entry(&unesc(rest)?)?;
+                book.record_entry_candidate(&unesc(rest)?)?;
             } else {
                 return Err(format!("cross-refs file has an unknown record {line:?}"));
             }
@@ -698,6 +710,27 @@ mod tests {
             assert!(load_cross_refs(&dir).is_err());
             assert!(save_cross_refs(&dir, &book).is_err());
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn seed_invalid_book_refuses_direct_record_and_save() {
+        // Directly-constructed invalid book (padded header):
+        // a fresh valid record must refuse whole-book and
+        // leave the book byte-identical, and save must refuse.
+        let mut book = CrossRefsBook::demo();
+        book.document = " Annual Report ".into();
+        let snapshot = book.clone();
+        assert!(book
+            .record_entry("target|fig-fresh|figure|Fresh|3")
+            .is_err());
+        assert_eq!(book, snapshot);
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-office-cross_refs-seed-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(save_cross_refs(&dir, &book).is_err());
+        assert!(!cross_refs_path(&dir).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

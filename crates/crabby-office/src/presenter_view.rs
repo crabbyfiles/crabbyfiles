@@ -244,6 +244,17 @@ impl PresenterViewBook {
         })
     }
     pub fn record_entry(&mut self, spec: &str) -> Result<String, String> {
+        // Clone-and-commit: a directly-constructed
+        // invalid/credential-bearing book refuses
+        // whole-book validation and stays unchanged.
+        let mut candidate = self.clone();
+        let out = candidate.record_entry_candidate(spec)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(out)
+    }
+
+    fn record_entry_candidate(&mut self, spec: &str) -> Result<String, String> {
         let entry = PresenterSlide::parse_spec(spec)?;
         if self.entries.len() >= MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} presenter slides; refusing"));
@@ -272,7 +283,7 @@ impl PresenterViewBook {
             book.slide_count = num(header, "presenter slide count")?;
         }
         for part in entries.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record_entry(part.trim())?;
+            book.record_entry_candidate(part.trim())?;
         }
         book.validate()?;
         Ok(book)
@@ -286,6 +297,7 @@ impl PresenterViewBook {
         // instead of sticking the pushed/updated entry.
         let mut candidate = self.clone();
         let lines = candidate.apply_record_candidate(spec)?;
+        candidate.validate()?;
         *self = candidate;
         Ok(lines)
     }
@@ -322,7 +334,7 @@ impl PresenterViewBook {
                 ]);
             }
         }
-        let line = self.record_entry(spec)?;
+        let line = self.record_entry_candidate(spec)?;
         self.validate()?;
         Ok(vec![
             format!("Recorded {line} in deck {:?}.", self.deck),
@@ -480,7 +492,7 @@ impl PresenterViewBook {
                 let book = book
                     .as_mut()
                     .ok_or("presenter_view entry before the book record")?;
-                book.record_entry(&unesc(rest)?)?;
+                book.record_entry_candidate(&unesc(rest)?)?;
             } else {
                 return Err(format!(
                     "presenter_view file has an unknown record {line:?}"
@@ -693,6 +705,25 @@ mod tests {
             assert!(load_presenter_view(&dir).is_err());
             assert!(save_presenter_view(&dir, &book).is_err());
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn seed_invalid_book_refuses_direct_record_and_save() {
+        // Directly-constructed invalid book (padded header):
+        // a fresh valid record must refuse whole-book and
+        // leave the book byte-identical, and save must refuse.
+        let mut book = PresenterViewBook::demo();
+        book.deck = " Q1 Review ".into();
+        let snapshot = book.clone();
+        assert!(book.record_entry("3|50|1|60|50|ready").is_err());
+        assert_eq!(book, snapshot);
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-office-presenter_view-seed-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(save_presenter_view(&dir, &book).is_err());
+        assert!(!presenter_view_path(&dir).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

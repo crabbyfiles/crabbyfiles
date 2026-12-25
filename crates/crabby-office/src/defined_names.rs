@@ -243,13 +243,24 @@ impl DefinedNamesBook {
             entries: Vec::new(),
         };
         for part in entries.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record(NameEntry::parse_spec(part.trim())?)?;
+            book.record_candidate(NameEntry::parse_spec(part.trim())?)?;
         }
         book.validate()?;
         Ok(book)
     }
 
     pub fn record(&mut self, entry: NameEntry) -> Result<String, String> {
+        // Clone-and-commit: a directly-constructed
+        // invalid/credential-bearing book refuses
+        // whole-book validation and stays unchanged.
+        let mut candidate = self.clone();
+        let out = candidate.record_candidate(entry)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(out)
+    }
+
+    fn record_candidate(&mut self, entry: NameEntry) -> Result<String, String> {
         entry.validate()?;
         if self.entries.len() >= MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} defined names; refusing"));
@@ -278,13 +289,14 @@ impl DefinedNamesBook {
         // instead of sticking the pushed entry.
         let mut candidate = self.clone();
         let lines = candidate.apply_record_candidate(spec)?;
+        candidate.validate()?;
         *self = candidate;
         Ok(lines)
     }
 
     fn apply_record_candidate(&mut self, spec: &str) -> Result<Vec<String>, String> {
         let entry = NameEntry::parse_spec(spec)?;
-        let line = self.record(entry)?;
+        let line = self.record_candidate(entry)?;
         self.validate()?;
         Ok(vec![
             format!("Recorded {line} in workbook {:?}.", self.workbook),
@@ -297,6 +309,14 @@ impl DefinedNamesBook {
     /// unless the caller names it with `force:` prefix in
     /// the spec, so the approver sees the exact target.
     pub fn apply_delete(&mut self, spec: &str) -> Result<Vec<String>, String> {
+        let mut candidate = self.clone();
+        let out = candidate.apply_delete_candidate(spec)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(out)
+    }
+
+    fn apply_delete_candidate(&mut self, spec: &str) -> Result<Vec<String>, String> {
         let (force, name) = match spec.trim().strip_prefix("force:") {
             Some(rest) => (true, rest.trim()),
             None => (false, spec.trim()),
@@ -441,7 +461,7 @@ impl DefinedNamesBook {
                 if parts.len() != 6 {
                     return Err(format!("defined names record {line:?} is malformed"));
                 }
-                book.record(NameEntry {
+                book.record_candidate(NameEntry {
                     name: unesc(parts[0])?,
                     sheet: unesc(parts[1])?,
                     reference: unesc(parts[2])?,
@@ -670,6 +690,29 @@ mod tests {
             assert!(load_defined_names(&dir).is_err());
             assert!(save_defined_names(&dir, &book).is_err());
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn seed_invalid_book_refuses_direct_record_and_save() {
+        // Directly-constructed invalid book (padded header):
+        // a fresh valid record must refuse whole-book and
+        // leave the book byte-identical, and save must refuse.
+        let mut book = DefinedNamesBook::demo();
+        book.workbook = " Sales 2026 ".into();
+        let snapshot = book.clone();
+        assert!(book
+            .record(NameEntry::parse_spec("Fresh|Sales|E1|workbook|0|").unwrap())
+            .is_err());
+        assert_eq!(book, snapshot);
+        assert!(book.apply_delete("OldPromo").is_err());
+        assert_eq!(book, snapshot);
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-office-defined_names-seed-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(save_defined_names(&dir, &book).is_err());
+        assert!(!defined_names_path(&dir).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -188,7 +188,7 @@ impl ConsolidationBook {
             rows: Vec::new(),
         };
         for part in rows.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record(SourceRow::parse_spec(part.trim())?)?;
+            book.record_candidate(SourceRow::parse_spec(part.trim())?)?;
         }
         book.validate()?;
         Ok(book)
@@ -205,6 +205,17 @@ impl ConsolidationBook {
     }
 
     pub fn record(&mut self, row: SourceRow) -> Result<String, String> {
+        // Clone-and-commit: a directly-constructed
+        // invalid/credential-bearing book refuses
+        // whole-book validation and stays unchanged.
+        let mut candidate = self.clone();
+        let out = candidate.record_candidate(row)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(out)
+    }
+
+    fn record_candidate(&mut self, row: SourceRow) -> Result<String, String> {
         row.validate()?;
         if self.rows.len() >= MAX_ROWS {
             return Err(format!("already {MAX_ROWS} rows; refusing"));
@@ -237,13 +248,14 @@ impl ConsolidationBook {
         // instead of sticking the pushed row.
         let mut candidate = self.clone();
         let lines = candidate.apply_record_candidate(spec)?;
+        candidate.validate()?;
         *self = candidate;
         Ok(lines)
     }
 
     fn apply_record_candidate(&mut self, spec: &str) -> Result<Vec<String>, String> {
         let row = SourceRow::parse_spec(spec)?;
-        let line = self.record(row)?;
+        let line = self.record_candidate(row)?;
         self.validate()?;
         Ok(vec![
             format!("Recorded {line} for target {:?}.", self.target),
@@ -413,7 +425,7 @@ impl ConsolidationBook {
                 if parts.len() != 3 {
                     return Err(format!("consolidation record {line:?} is malformed"));
                 }
-                book.record(SourceRow {
+                book.record_candidate(SourceRow {
                     source: unesc(parts[0])?,
                     label: unesc(parts[1])?,
                     value: parts[2]
@@ -661,5 +673,30 @@ mod tests {
         let before = book.clone();
         assert!(book.apply_record("S0|Costs|5").is_err());
         assert_eq!(book, before);
+    }
+    #[test]
+    fn seed_invalid_book_refuses_direct_record_and_save() {
+        // Directly-constructed invalid book (padded header):
+        // a fresh valid record must refuse whole-book and
+        // leave the book byte-identical, and save must refuse.
+        let mut book = ConsolidationBook::demo();
+        book.target = " Q1 Summary ".into();
+        let snapshot = book.clone();
+        assert!(book
+            .record(SourceRow {
+                source: "East".into(),
+                label: "Revenue".into(),
+                value: 100.0
+            })
+            .is_err());
+        assert_eq!(book, snapshot);
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-office-consolidation-seed-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(save_consolidation(&dir, &book).is_err());
+        assert!(!consolidation_path(&dir).exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

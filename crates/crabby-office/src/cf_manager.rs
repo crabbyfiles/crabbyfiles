@@ -313,6 +313,17 @@ impl CfManagerBook {
         self.rules.iter().map(|r| r.spec()).collect()
     }
     pub fn record_entry(&mut self, spec: &str) -> Result<String, String> {
+        // Clone-and-commit: a directly-constructed
+        // invalid/credential-bearing book refuses
+        // whole-book validation and stays unchanged.
+        let mut candidate = self.clone();
+        let out = candidate.record_entry_candidate(spec)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(out)
+    }
+
+    fn record_entry_candidate(&mut self, spec: &str) -> Result<String, String> {
         let rule = CfRule::parse_spec(spec)?;
         if self.rules.len() >= MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} rules; refusing"));
@@ -350,7 +361,7 @@ impl CfManagerBook {
             }
         }
         for part in rules.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record_entry(part.trim())?;
+            book.record_entry_candidate(part.trim())?;
         }
         book.validate()?;
         Ok(book)
@@ -370,6 +381,7 @@ impl CfManagerBook {
         // reordered priority, or flipped stop flag.
         let mut candidate = self.clone();
         let lines = candidate.apply_record_candidate(spec)?;
+        candidate.validate()?;
         *self = candidate;
         Ok(lines)
     }
@@ -422,7 +434,7 @@ impl CfManagerBook {
                 "Manager model only: no cell was formatted.".into(),
             ]);
         }
-        let line = self.record_entry(spec)?;
+        let line = self.record_entry_candidate(spec)?;
         self.validate()?;
         Ok(vec![
             format!("Recorded {line} in sheet {:?}.", self.sheet),
@@ -590,7 +602,7 @@ impl CfManagerBook {
                 let book = book
                     .as_mut()
                     .ok_or("cf-manager entry before the book record")?;
-                book.record_entry(&unesc(rest)?)?;
+                book.record_entry_candidate(&unesc(rest)?)?;
             } else {
                 return Err(format!("cf-manager file has an unknown record {line:?}"));
             }
@@ -774,5 +786,26 @@ mod tests {
             "pre-existing duplicate refuses at book validation"
         );
         assert_eq!(book, before, "refused toggle-stop must not stick");
+    }
+    #[test]
+    fn seed_invalid_book_refuses_direct_record_and_save() {
+        // Directly-constructed invalid book (padded header):
+        // a fresh valid record must refuse whole-book and
+        // leave the book byte-identical, and save must refuse.
+        let mut book = CfManagerBook::demo();
+        book.workbook = " Budget ".into();
+        let snapshot = book.clone();
+        assert!(book
+            .record_entry("Fresh|A1:B2|greater|5|0|9|no|red-fill")
+            .is_err());
+        assert_eq!(book, snapshot);
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-office-cf_manager-seed-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(save_cf_manager(&dir, &book).is_err());
+        assert!(!cf_manager_path(&dir).exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

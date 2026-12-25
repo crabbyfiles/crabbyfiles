@@ -160,13 +160,24 @@ impl HandoutsBook {
             book.footer = parts[3].trim().into();
         }
         for part in slides.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record(HandoutSlide::parse_spec(part.trim())?)?;
+            book.record_candidate(HandoutSlide::parse_spec(part.trim())?)?;
         }
         book.validate()?;
         Ok(book)
     }
 
     pub fn record(&mut self, slide: HandoutSlide) -> Result<String, String> {
+        // Clone-and-commit: a directly-constructed
+        // invalid/credential-bearing book refuses
+        // whole-book validation and stays unchanged.
+        let mut candidate = self.clone();
+        let out = candidate.record_candidate(slide)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(out)
+    }
+
+    fn record_candidate(&mut self, slide: HandoutSlide) -> Result<String, String> {
         slide.validate()?;
         if self.slides.len() >= MAX_SLIDES {
             return Err(format!("already {MAX_SLIDES} slides; refusing"));
@@ -188,12 +199,13 @@ impl HandoutsBook {
         // instead of sticking the pushed slide.
         let mut candidate = self.clone();
         let lines = candidate.apply_record_candidate(spec)?;
+        candidate.validate()?;
         *self = candidate;
         Ok(lines)
     }
     fn apply_record_candidate(&mut self, spec: &str) -> Result<Vec<String>, String> {
         let slide = HandoutSlide::parse_spec(spec)?;
-        let line = self.record(slide)?;
+        let line = self.record_candidate(slide)?;
         self.validate()?;
         Ok(vec![
             format!("Recorded {line} in deck {:?}.", self.deck),
@@ -345,7 +357,7 @@ impl HandoutsBook {
                 if parts.len() != 2 {
                     return Err(format!("handouts record {line:?} is malformed"));
                 }
-                book.record(HandoutSlide {
+                book.record_candidate(HandoutSlide {
                     title: unesc(parts[0])?,
                     notes_words: parts[1]
                         .parse()
@@ -575,6 +587,30 @@ mod tests {
             assert!(load_handouts(&dir).is_err());
             assert!(save_handouts(&dir, &book).is_err());
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn seed_invalid_book_refuses_direct_record_and_save() {
+        // Directly-constructed invalid book (padded header):
+        // a fresh valid record must refuse whole-book and
+        // leave the book byte-identical, and save must refuse.
+        let mut book = HandoutsBook::demo();
+        book.deck = " Q1 Review ".into();
+        let snapshot = book.clone();
+        assert!(book
+            .record(HandoutSlide {
+                title: "Fresh".into(),
+                notes_words: 10
+            })
+            .is_err());
+        assert_eq!(book, snapshot);
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-office-handouts-seed-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(save_handouts(&dir, &book).is_err());
+        assert!(!handouts_path(&dir).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

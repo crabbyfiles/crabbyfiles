@@ -374,6 +374,17 @@ impl DvManagerBook {
         })
     }
     pub fn record_entry(&mut self, spec: &str) -> Result<String, String> {
+        // Clone-and-commit: a directly-constructed
+        // invalid/credential-bearing book refuses
+        // whole-book validation and stays unchanged.
+        let mut candidate = self.clone();
+        let out = candidate.record_entry_candidate(spec)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(out)
+    }
+
+    fn record_entry_candidate(&mut self, spec: &str) -> Result<String, String> {
         let entry = DvManagerRule::parse_spec(spec)?;
         if self.entries.len() >= MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} dv rules; refusing"));
@@ -396,7 +407,7 @@ impl DvManagerBook {
             entries: Vec::new(),
         };
         for part in entries.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record_entry(part.trim())?;
+            book.record_entry_candidate(part.trim())?;
         }
         book.validate()?;
         Ok(book)
@@ -411,6 +422,7 @@ impl DvManagerBook {
         // rule or the updated priority/prompt/alert.
         let mut candidate = self.clone();
         let lines = candidate.apply_record_candidate(spec)?;
+        candidate.validate()?;
         *self = candidate;
         Ok(lines)
     }
@@ -447,7 +459,7 @@ impl DvManagerBook {
                 ]);
             }
         }
-        let line = self.record_entry(spec)?;
+        let line = self.record_entry_candidate(spec)?;
         self.validate()?;
         Ok(vec![
             format!("Recorded {line} on sheet {:?}.", self.sheet),
@@ -616,7 +628,7 @@ impl DvManagerBook {
                 let book = book
                     .as_mut()
                     .ok_or("dv_manager entry before the book record")?;
-                book.record_entry(&unesc(rest)?)?;
+                book.record_entry_candidate(&unesc(rest)?)?;
             } else {
                 return Err(format!("dv_manager file has an unknown record {line:?}"));
             }
@@ -817,5 +829,26 @@ mod tests {
             "padded sheet refuses at book validation"
         );
         assert_eq!(book, before, "refused alert change must not stick");
+    }
+    #[test]
+    fn seed_invalid_book_refuses_direct_record_and_save() {
+        // Directly-constructed invalid book (padded header):
+        // a fresh valid record must refuse whole-book and
+        // leave the book byte-identical, and save must refuse.
+        let mut book = DvManagerBook::demo();
+        book.sheet = " Budget ".into();
+        let snapshot = book.clone();
+        assert!(book
+            .record_entry("fresh|E2:E9|whole|>=1|1|yes|stop|no")
+            .is_err());
+        assert_eq!(book, snapshot);
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-office-dv_manager-seed-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(save_dv_manager(&dir, &book).is_err());
+        assert!(!dv_manager_path(&dir).exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

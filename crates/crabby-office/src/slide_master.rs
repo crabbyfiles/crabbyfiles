@@ -237,12 +237,23 @@ impl SlideMasterBook {
             book.body_font = parts[5].trim().into();
         }
         for part in layouts.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record(MasterLayout::parse_spec(part.trim())?)?;
+            book.record_candidate(MasterLayout::parse_spec(part.trim())?)?;
         }
         book.validate()?;
         Ok(book)
     }
     pub fn record(&mut self, layout: MasterLayout) -> Result<String, String> {
+        // Clone-and-commit: a directly-constructed
+        // invalid/credential-bearing book refuses
+        // whole-book validation and stays unchanged.
+        let mut candidate = self.clone();
+        let out = candidate.record_candidate(layout)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(out)
+    }
+
+    fn record_candidate(&mut self, layout: MasterLayout) -> Result<String, String> {
         layout.validate()?;
         if self.layouts.len() >= MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} layouts; refusing"));
@@ -264,12 +275,13 @@ impl SlideMasterBook {
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
         let mut candidate = self.clone();
         let lines = candidate.apply_record_candidate(spec)?;
+        candidate.validate()?;
         *self = candidate;
         Ok(lines)
     }
 
     fn apply_record_candidate(&mut self, spec: &str) -> Result<Vec<String>, String> {
-        let line = self.record(MasterLayout::parse_spec(spec)?)?;
+        let line = self.record_candidate(MasterLayout::parse_spec(spec)?)?;
         self.validate()?;
         Ok(vec![
             format!("Recorded {line} in deck {:?}.", self.deck),
@@ -453,7 +465,7 @@ impl SlideMasterBook {
                 if parts.len() != 4 {
                     return Err(format!("slide master record {line:?} is malformed"));
                 }
-                book.record(MasterLayout {
+                book.record_candidate(MasterLayout {
                     name: unesc(parts[0])?,
                     kind: parts[1].into(),
                     placeholders: if parts[2] == "-" {
@@ -669,5 +681,26 @@ mod tests {
             .apply_record("Caption|caption|title,image,slide-number|2")
             .is_err());
         assert_eq!(book, snapshot);
+    }
+    #[test]
+    fn seed_invalid_book_refuses_direct_record_and_save() {
+        // Directly-constructed invalid book (padded header):
+        // a fresh valid record must refuse whole-book and
+        // leave the book byte-identical, and save must refuse.
+        let mut book = SlideMasterBook::demo();
+        book.deck = " Q1 Review ".into();
+        let snapshot = book.clone();
+        assert!(book
+            .record(MasterLayout::parse_spec("Fresh|blank|-|0").unwrap())
+            .is_err());
+        assert_eq!(book, snapshot);
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-office-slide_master-seed-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(save_slide_master(&dir, &book).is_err());
+        assert!(!slide_master_path(&dir).exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

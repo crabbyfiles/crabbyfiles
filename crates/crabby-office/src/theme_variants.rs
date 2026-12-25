@@ -294,6 +294,17 @@ impl ThemeVariantsBook {
         self.variants.iter().map(|v| v.spec()).collect()
     }
     pub fn record_entry(&mut self, spec: &str) -> Result<String, String> {
+        // Clone-and-commit: a directly-constructed
+        // invalid/credential-bearing book refuses
+        // whole-book validation and stays unchanged.
+        let mut candidate = self.clone();
+        let out = candidate.record_entry_candidate(spec)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(out)
+    }
+
+    fn record_entry_candidate(&mut self, spec: &str) -> Result<String, String> {
         let variant = ThemeVariant::parse_spec(spec)?;
         if self.variants.len() >= MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} variants; refusing"));
@@ -338,7 +349,7 @@ impl ThemeVariantsBook {
             }
         }
         for part in variants.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record_entry(part.trim())?;
+            book.record_entry_candidate(part.trim())?;
         }
         book.validate()?;
         Ok(book)
@@ -350,6 +361,7 @@ impl ThemeVariantsBook {
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
         let mut candidate = self.clone();
         let lines = candidate.apply_record_candidate(spec)?;
+        candidate.validate()?;
         *self = candidate;
         Ok(lines)
     }
@@ -380,7 +392,7 @@ impl ThemeVariantsBook {
                 "Editor model only: nothing was rendered or exported.".into(),
             ]);
         }
-        let line = self.record_entry(spec)?;
+        let line = self.record_entry_candidate(spec)?;
         self.validate()?;
         Ok(vec![
             format!("Recorded {line} for document {:?}.", self.document),
@@ -537,7 +549,7 @@ impl ThemeVariantsBook {
                 let book = book
                     .as_mut()
                     .ok_or("theme-variants entry before the book record")?;
-                book.record_entry(&unesc(rest)?)?;
+                book.record_entry_candidate(&unesc(rest)?)?;
             } else {
                 return Err(format!(
                     "theme-variants file has an unknown record {line:?}"
@@ -724,5 +736,26 @@ mod tests {
         assert_eq!(book, snapshot);
         assert!(book.apply_record("apply:Crabby Dark").is_err());
         assert_eq!(book, snapshot);
+    }
+    #[test]
+    fn seed_invalid_book_refuses_direct_record_and_save() {
+        // Directly-constructed invalid book (padded header):
+        // a fresh valid record must refuse whole-book and
+        // leave the book byte-identical, and save must refuse.
+        let mut book = ThemeVariantsBook::demo();
+        book.document = " Q1 Review ".into();
+        let snapshot = book.clone();
+        assert!(book
+            .record_entry("Fresh|light|#FFFFFF|#1A1A1A|#C2410C|Sans|Sans|subtle")
+            .is_err());
+        assert_eq!(book, snapshot);
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-office-theme_variants-seed-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(save_theme_variants(&dir, &book).is_err());
+        assert!(!theme_variants_path(&dir).exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -234,6 +234,17 @@ impl WriterSectionsBook {
         })
     }
     pub fn record_entry(&mut self, spec: &str) -> Result<String, String> {
+        // Clone-and-commit: a directly-constructed
+        // invalid/credential-bearing book refuses
+        // whole-book validation and stays unchanged.
+        let mut candidate = self.clone();
+        let out = candidate.record_entry_candidate(spec)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(out)
+    }
+
+    fn record_entry_candidate(&mut self, spec: &str) -> Result<String, String> {
         let entry = WriterSection::parse_spec(spec)?;
         if self.entries.len() >= MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} sections; refusing"));
@@ -266,7 +277,7 @@ impl WriterSectionsBook {
             book.page_count = num(header, "section page count")?;
         }
         for part in entries.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record_entry(part.trim())?;
+            book.record_entry_candidate(part.trim())?;
         }
         book.validate()?;
         Ok(book)
@@ -279,6 +290,7 @@ impl WriterSectionsBook {
         // book unchanged instead of sticking the pushed/updated entry.
         let mut candidate = self.clone();
         let lines = candidate.apply_record_candidate(spec)?;
+        candidate.validate()?;
         *self = candidate;
         Ok(lines)
     }
@@ -324,7 +336,7 @@ impl WriterSectionsBook {
                 "Recorded editor model only: the source document is unchanged.".into(),
             ]);
         }
-        let line = self.record_entry(spec)?;
+        let line = self.record_entry_candidate(spec)?;
         self.validate()?;
         Ok(vec![
             format!("Recorded {line} in document {:?}.", self.document),
@@ -487,7 +499,7 @@ impl WriterSectionsBook {
                 let book = book
                     .as_mut()
                     .ok_or("writer section entry before the book record")?;
-                book.record_entry(&unesc(rest)?)?;
+                book.record_entry_candidate(&unesc(rest)?)?;
             } else {
                 return Err(format!(
                     "writer section file has an unknown record {line:?}"
@@ -704,5 +716,26 @@ mod tests {
                 .footer_text,
             "Page"
         );
+    }
+    #[test]
+    fn seed_invalid_book_refuses_direct_record_and_save() {
+        // Directly-constructed invalid book (padded header):
+        // a fresh valid record must refuse whole-book and
+        // leave the book byte-identical, and save must refuse.
+        let mut book = WriterSectionsBook::demo();
+        book.document = " Annual Report ".into();
+        let snapshot = book.clone();
+        assert!(book
+            .record_entry("Fresh|15|16|portrait|A4|-|-|hidden|1")
+            .is_err());
+        assert_eq!(book, snapshot);
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-office-writer_sections-seed-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(save_writer_sections(&dir, &book).is_err());
+        assert!(!writer_sections_path(&dir).exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
