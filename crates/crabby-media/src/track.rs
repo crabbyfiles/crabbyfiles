@@ -50324,4 +50324,332 @@ mod proof223b_tests {
             "PNG eXIf palette SampleFormat agreement cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof329_png_exif_sample_bound_agreement() {
+        // MinSampleValue and SMinSampleValue state
+        // the one minimum sample value per sample
+        // (the SHORT and DOUBLE forms of it), and
+        // MaxSampleValue and SMaxSampleValue the one
+        // maximum, so a stated pair naming different
+        // values for a sample states two minima (or
+        // maxima) for it. Either form alone, equal
+        // forms, and a minimum beside the other
+        // form's maximum state as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        // IFD0 entries (tag-sorted by the caller),
+        // external values laid out after the IFD.
+        let main_entries = |entries: &[(u16, u16, Vec<u8>)]| {
+            let mut at = 8 + 2 + 12 * entries.len() + 4;
+            let mut built = Vec::new();
+            let mut extra = Vec::new();
+            for (tag, ty, value) in entries {
+                let unit = match *ty {
+                    3 => 2,
+                    12 => 8,
+                    _ => 4,
+                };
+                let count = value.len() as u32 / unit;
+                if value.len() <= 4 {
+                    let mut field = [0u8; 4];
+                    field[..value.len()].copy_from_slice(value);
+                    built.push(entry(*tag, *ty, count, field));
+                } else {
+                    built.push(entry(*tag, *ty, count, (at as u32).to_le_bytes()));
+                    extra.extend_from_slice(value);
+                    at += value.len();
+                    if at % 2 != 0 {
+                        extra.push(0);
+                        at += 1;
+                    }
+                }
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(built.len() as u16).to_le_bytes());
+            for e in &built {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&extra);
+            rgb(d)
+        };
+        let sh = |tag: u16, values: &[u16]| {
+            let mut d = Vec::new();
+            for v in values {
+                d.extend_from_slice(&v.to_le_bytes());
+            }
+            (tag, 3u16, d)
+        };
+        let db = |tag: u16, values: &[f64]| {
+            let mut d = Vec::new();
+            for v in values {
+                d.extend_from_slice(&v.to_le_bytes());
+            }
+            (tag, 12u16, d)
+        };
+        for (entries, label) in [
+            (vec![sh(0x0118, &[10])], "pin: Min alone"),
+            (vec![db(0x0154, &[0.0])], "pin: SMin alone"),
+            (vec![sh(0x0119, &[255])], "pin: Max alone"),
+            (vec![db(0x0155, &[254.0])], "pin: SMax alone"),
+            (
+                vec![sh(0x0118, &[10]), db(0x0154, &[10.0])],
+                "pin: Min and SMin agree",
+            ),
+            (
+                vec![sh(0x0119, &[255]), db(0x0155, &[255.0])],
+                "pin: Max and SMax agree",
+            ),
+            (
+                vec![
+                    sh(0x0118, &[0, 16]),
+                    sh(0x0119, &[255, 235]),
+                    db(0x0154, &[0.0, 16.0]),
+                    db(0x0155, &[255.0, 235.0]),
+                ],
+                "pin: both bound forms agree per sample",
+            ),
+            (
+                vec![sh(0x0118, &[10]), db(0x0155, &[254.0])],
+                "pin: Min beside a differing SMax",
+            ),
+            (
+                vec![sh(0x0119, &[255]), db(0x0154, &[0.0])],
+                "pin: Max beside a differing SMin",
+            ),
+        ] {
+            add(&main_entries(&entries), true, label);
+        }
+        for (entries, label) in [
+            (
+                vec![sh(0x0118, &[10]), db(0x0154, &[0.0])],
+                "Min above SMin",
+            ),
+            (
+                vec![sh(0x0118, &[0]), db(0x0154, &[0.5])],
+                "Min below a fractional SMin",
+            ),
+            (
+                vec![sh(0x0118, &[0]), db(0x0154, &[-1.0])],
+                "Min above a negative SMin",
+            ),
+            (
+                vec![sh(0x0119, &[255]), db(0x0155, &[254.0])],
+                "Max above SMax",
+            ),
+            (
+                vec![sh(0x0119, &[255]), db(0x0155, &[256.0])],
+                "Max below SMax",
+            ),
+            (
+                vec![sh(0x0118, &[0, 10]), db(0x0154, &[0.0, 0.0])],
+                "second sample Min and SMin differ",
+            ),
+            (
+                vec![sh(0x0119, &[255, 235]), db(0x0155, &[255.0, 255.0])],
+                "second sample Max and SMax differ",
+            ),
+        ] {
+            add(&main_entries(&entries), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf sample bound agreement cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof329_png_exif_extra_samples_alpha_agreement() {
+        // ExtraSamples describes each sample past
+        // the photometric components: 0 unspecified,
+        // 1 associated (premultiplied) alpha, or 2
+        // unassociated alpha. A pixel states one
+        // alpha sample, of one of those kinds, so
+        // two alpha values -- the same kind twice,
+        // or associated beside unassociated -- state
+        // a second alpha the image does not hold.
+        // One alpha beside unspecified extra
+        // samples, unspecified samples alone, and
+        // no ExtraSamples state as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let sh = |value: u16| {
+            let mut field = [0u8; 4];
+            field[..2].copy_from_slice(&value.to_le_bytes());
+            field
+        };
+        // IFD0 states PhotometricInterpretation,
+        // SamplesPerPixel, then ExtraSamples, in
+        // tag order; more than two extra samples
+        // state external after the IFD.
+        let exif = |photo: Option<u16>, spp: Option<u16>, extra: Option<&[u16]>| {
+            let count = usize::from(photo.is_some())
+                + usize::from(spp.is_some())
+                + usize::from(extra.is_some());
+            let external = 8 + 2 + 12 * count + 4;
+            let mut built = Vec::new();
+            let mut tail = Vec::new();
+            if let Some(photo) = photo {
+                built.push(entry(0x0106, 3, 1, sh(photo)));
+            }
+            if let Some(spp) = spp {
+                built.push(entry(0x0115, 3, 1, sh(spp)));
+            }
+            if let Some(extra) = extra {
+                let bytes: Vec<u8> = extra.iter().flat_map(|v| v.to_le_bytes()).collect();
+                if bytes.len() <= 4 {
+                    let mut field = [0u8; 4];
+                    field[..bytes.len()].copy_from_slice(&bytes);
+                    built.push(entry(0x0152, 3, extra.len() as u32, field));
+                } else {
+                    built.push(entry(
+                        0x0152,
+                        3,
+                        extra.len() as u32,
+                        (external as u32).to_le_bytes(),
+                    ));
+                    tail.extend_from_slice(&bytes);
+                }
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(built.len() as u16).to_le_bytes());
+            for e in &built {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&tail);
+            rgb(d)
+        };
+        for (png, label) in [
+            (
+                exif(Some(2), Some(4), Some(&[1])),
+                "pin: associated alpha beside RGB",
+            ),
+            (
+                exif(Some(2), Some(4), Some(&[2])),
+                "pin: unassociated alpha beside RGB",
+            ),
+            (
+                exif(Some(2), Some(5), Some(&[1, 0])),
+                "pin: associated alpha, unspecified extra",
+            ),
+            (
+                exif(Some(2), Some(5), Some(&[0, 2])),
+                "pin: unspecified extra, unassociated alpha",
+            ),
+            (
+                exif(Some(2), Some(5), Some(&[0, 0])),
+                "pin: two unspecified extra samples",
+            ),
+            (
+                exif(Some(2), Some(6), Some(&[0, 0, 0])),
+                "pin: three unspecified extra samples",
+            ),
+            (exif(None, None, Some(&[1])), "pin: associated alpha alone"),
+            (exif(None, None, Some(&[0, 0])), "pin: unspecified alone"),
+            (exif(Some(2), Some(3), None), "pin: no ExtraSamples stated"),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (
+                exif(Some(2), Some(5), Some(&[1, 1])),
+                "two associated alpha samples",
+            ),
+            (
+                exif(Some(2), Some(5), Some(&[2, 2])),
+                "two unassociated alpha samples",
+            ),
+            (
+                exif(Some(2), Some(5), Some(&[1, 2])),
+                "associated beside unassociated alpha",
+            ),
+            (
+                exif(Some(2), Some(5), Some(&[2, 1])),
+                "unassociated beside associated alpha",
+            ),
+            (
+                exif(Some(2), Some(6), Some(&[0, 1, 2])),
+                "both alpha kinds past an unspecified sample",
+            ),
+            (
+                exif(Some(2), Some(6), Some(&[1, 0, 1])),
+                "associated alpha stated twice",
+            ),
+            (exif(None, None, Some(&[1, 2])), "both alpha kinds alone"),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf ExtraSamples alpha agreement cases wrong: {bad:?}"
+        );
+    }
 }
