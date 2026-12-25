@@ -675,6 +675,46 @@ fn parse_display_phrase(raw: &str, group_label: bool) -> Option<Vec<(String, boo
     Some(words)
 }
 
+/// Decode one atom phrase word only when it is exactly
+/// one RFC 2047 encoded-word. Within a phrase an
+/// encoded-word MUST be separated from any adjacent word,
+/// text, or special by linear-white-space (RFC 2047
+/// section 5), so material glued to it
+/// (`Maya=?UTF-8?Q?_Chen?=`, `[=?UTF-8?Q?EXTERNAL?=]`,
+/// two encoded-words with no separator) makes the whole
+/// atom word literal text, never a decoded substring.
+/// A malformed encoded-word likewise stays literal. The
+/// `?` count pins the shape: charset, encoding, and
+/// encoded-text carry no raw `?`, so a single
+/// encoded-word holds exactly four.
+fn decode_phrase_encoded_word(word: &str) -> Option<String> {
+    if !word.starts_with("=?") || !word.ends_with("?=") || word.matches('?').count() != 4 {
+        return None;
+    }
+    let decoded = decode_header_value(word);
+    (decoded != word).then_some(decoded)
+}
+
+/// Decode a run of atom phrase words: a word that is
+/// exactly one encoded-word decodes, every other word
+/// stays literal, and the separator between two adjacent
+/// decoded encoded-words is dropped (RFC 2047) while
+/// every other separator is kept -- including beside a
+/// malformed encoded-word, which is literal text.
+fn decode_phrase_atom_run(run: &[&str]) -> String {
+    let mut out = String::new();
+    let mut prev_decoded = false;
+    for (i, word) in run.iter().enumerate() {
+        let decoded = decode_phrase_encoded_word(word);
+        if i > 0 && !(prev_decoded && decoded.is_some()) {
+            out.push(' ');
+        }
+        prev_decoded = decoded.is_some();
+        out.push_str(decoded.as_deref().unwrap_or(word));
+    }
+    out
+}
+
 impl Address {
     pub fn new(name: Option<&str>, email: &str) -> Self {
         Self {
@@ -766,21 +806,26 @@ impl Address {
             // (`Chen, Maya`, `Ops: Team`, `<evil@x>`) are
             // name data and can never act as list separators,
             // group labels, or mailboxes. Only atom words
-            // decode: an encoded-word MUST NOT appear within
-            // a quoted-string (RFC 2047 section 5), so a
-            // quoted `"=?UTF-8?Q?Maya?="` is literal name
-            // text. Atom runs decode as one joined string so
-            // adjacent encoded-words still join without the
-            // separator between them; a quoted word breaks
-            // the run. Sanitizing after decoding also keeps
-            // decoded control characters (an encoded CRLF)
-            // out of the stored name.
+            // decode, and only an atom word that is exactly
+            // one encoded-word: an encoded-word MUST NOT
+            // appear within a quoted-string and, within a
+            // phrase, MUST be separated from adjacent word,
+            // text, or special by linear-white-space (RFC
+            // 2047 section 5), so a quoted
+            // `"=?UTF-8?Q?Maya?="` and a glued
+            // `Maya=?UTF-8?Q?_Chen?=` are both literal name
+            // text. Adjacent separated encoded-words still
+            // join without the separator between them; a
+            // quoted word breaks the run. Sanitizing after
+            // decoding also keeps decoded control
+            // characters (an encoded CRLF) out of the
+            // stored name.
             let mut segments: Vec<String> = Vec::new();
             let mut atom_run: Vec<&str> = Vec::new();
             for (word, quoted) in &words {
                 if *quoted {
                     if !atom_run.is_empty() {
-                        segments.push(decode_header_value(&atom_run.join(" ")));
+                        segments.push(decode_phrase_atom_run(&atom_run));
                         atom_run.clear();
                     }
                     segments.push(word.clone());
@@ -789,7 +834,7 @@ impl Address {
                 }
             }
             if !atom_run.is_empty() {
-                segments.push(decode_header_value(&atom_run.join(" ")));
+                segments.push(decode_phrase_atom_run(&atom_run));
             }
             let name = sanitize_display_text(&segments.join(" "), 200);
             return Some(Address {
@@ -13842,6 +13887,173 @@ mod address_list_corpus_912_tests {
                 "To",
                 "\"Chen, Maya\" <maya@example.com>, sam@example.com",
                 &[("maya@example.com", "Chen, Maya"), ("sam@example.com", "")],
+            ),
+        ];
+        let failures: Vec<(&str, &str, Vec<(String, String)>, &[(&str, &str)])> = cases
+            .iter()
+            .filter_map(|(field, value, expected)| {
+                let parsed = parse_mime_message(&format!("{field}: {value}\r\n\r\nbody\r\n"));
+                let got: Vec<(String, String)> = match *field {
+                    "From" => parsed.from.into_iter().collect(),
+                    "Cc" => parsed.cc,
+                    _ => parsed.to,
+                }
+                .into_iter()
+                .map(|a| (a.email, a.name.unwrap_or_default()))
+                .collect();
+                let expected_owned: Vec<(String, String)> = expected
+                    .iter()
+                    .map(|(email, name)| (email.to_string(), name.to_string()))
+                    .collect();
+                (got != expected_owned).then_some((*field, *value, got, *expected))
+            })
+            .collect();
+        assert!(
+            failures.is_empty(),
+            "{} of {} seed cases failed: {failures:?}",
+            failures.len(),
+            cases.len()
+        );
+    }
+
+    /// Issue #912 follow-up: RFC 2047 section 5 says an
+    /// encoded-word within a phrase MUST be separated from
+    /// any adjacent word, text, or special by
+    /// linear-white-space, and the phrase grammar is
+    /// `1*(encoded-word / word)` -- an encoded-word is a
+    /// whole phrase word, never a substring of one. So
+    /// `Maya=?UTF-8?Q?_Chen?=` is one literal atom word,
+    /// not `Maya Chen`, and two encoded-words glued with
+    /// no separator are literal too. Decoding the joined
+    /// atom run as unstructured text (the previous slice)
+    /// decoded those substrings anyway, displaying a name
+    /// no compliant reader would show -- the same spoofing
+    /// gap as the quoted-string case, one spelling over.
+    /// Decode only an atom word that is exactly one
+    /// encoded-word; glued material stays literal. Pins:
+    /// a separated encoded-word still decodes, adjacent
+    /// separated encoded-words still join without the
+    /// separator, and a malformed encoded-word beside a
+    /// valid one keeps both its literal text and the
+    /// separator between them.
+    #[test]
+    fn issue912_encoded_word_glued_to_phrase_word_stays_literal() {
+        // (field, header value, [(email, display name)])
+        let cases: &[(&str, &str, &[(&str, &str)])] = &[
+            // Glued prefix / suffix text: one literal word.
+            (
+                "From",
+                "Maya=?UTF-8?Q?_Chen?= <maya@example.com>",
+                &[("maya@example.com", "Maya=?UTF-8?Q?_Chen?=")],
+            ),
+            (
+                "From",
+                "=?UTF-8?Q?Maya_?=Chen <maya@example.com>",
+                &[("maya@example.com", "=?UTF-8?Q?Maya_?=Chen")],
+            ),
+            (
+                "To",
+                "Dr.=?UTF-8?Q?_Maya?= <maya@example.com>, sam@example.com",
+                &[
+                    ("maya@example.com", "Dr.=?UTF-8?Q?_Maya?="),
+                    ("sam@example.com", ""),
+                ],
+            ),
+            (
+                "To",
+                "=?UTF-8?Q?Maya?=. <maya@example.com>, sam@example.com",
+                &[
+                    ("maya@example.com", "=?UTF-8?Q?Maya?=."),
+                    ("sam@example.com", ""),
+                ],
+            ),
+            // Two encoded-words with no separator between
+            // them are not a pair of phrase words.
+            (
+                "From",
+                "=?UTF-8?Q?Chen?==?UTF-8?Q?Maya?= <maya@example.com>",
+                &[("maya@example.com", "=?UTF-8?Q?Chen?==?UTF-8?Q?Maya?=")],
+            ),
+            // Glued inside a bracket display tag, and
+            // B-encoding glued to a prefix.
+            (
+                "To",
+                "[=?UTF-8?Q?EXTERNAL?=] Maya <maya@example.com>, sam@example.com",
+                &[
+                    ("maya@example.com", "[=?UTF-8?Q?EXTERNAL?=] Maya"),
+                    ("sam@example.com", ""),
+                ],
+            ),
+            (
+                "From",
+                "x=?UTF-8?B?TWF5YQ==?= <maya@example.com>",
+                &[("maya@example.com", "x=?UTF-8?B?TWF5YQ==?=")],
+            ),
+            // Neighbours and group membership survive; a
+            // glued word beside a quoted phrase stays
+            // literal while the quoted word reads normally.
+            (
+                "To",
+                "Team: Maya=?UTF-8?Q?_Chen?= <maya@example.com>, sam@example.com; lee@example.com",
+                &[
+                    ("maya@example.com", "Maya=?UTF-8?Q?_Chen?="),
+                    ("sam@example.com", ""),
+                    ("lee@example.com", ""),
+                ],
+            ),
+            (
+                "Cc",
+                "Maya=?UTF-8?Q?_Chen?= \"Dr.\" <maya@example.com>",
+                &[("maya@example.com", "Maya=?UTF-8?Q?_Chen?= Dr.")],
+            ),
+            // Pins: separated encoded-words decode, adjacent
+            // separated ones join without the separator, a
+            // tag beside a separated encoded-word is kept,
+            // and a malformed encoded-word beside a valid
+            // one stays literal with its separator.
+            (
+                "From",
+                "=?UTF-8?Q?Maya_Chen?= <maya@example.com>",
+                &[("maya@example.com", "Maya Chen")],
+            ),
+            (
+                "To",
+                "Maya =?UTF-8?Q?Chen?= <maya@example.com>, sam@example.com",
+                &[("maya@example.com", "Maya Chen"), ("sam@example.com", "")],
+            ),
+            (
+                "To",
+                "=?UTF-8?Q?Chen=2C?= =?UTF-8?Q?_Maya?= <maya@example.com>, sam@example.com",
+                &[("maya@example.com", "Chen, Maya"), ("sam@example.com", "")],
+            ),
+            (
+                "To",
+                "[EXTERNAL] =?UTF-8?Q?Maya?= <maya@example.com>, sam@example.com",
+                &[
+                    ("maya@example.com", "[EXTERNAL] Maya"),
+                    ("sam@example.com", ""),
+                ],
+            ),
+            (
+                "To",
+                "=?UTF-8?Q?Chen=ZZ?= =?UTF-8?Q?Maya?= <maya@example.com>, sam@example.com",
+                &[
+                    ("maya@example.com", "=?UTF-8?Q?Chen=ZZ?= Maya"),
+                    ("sam@example.com", ""),
+                ],
+            ),
+            (
+                "To",
+                "=?UTF-8?Q?Chen?= =?UTF-8?Q?Maya=ZZ?= <maya@example.com>, sam@example.com",
+                &[
+                    ("maya@example.com", "Chen =?UTF-8?Q?Maya=ZZ?="),
+                    ("sam@example.com", ""),
+                ],
+            ),
+            (
+                "From",
+                "\"=?UTF-8?Q?Maya_Chen?=\" <maya@example.com>",
+                &[("maya@example.com", "=?UTF-8?Q?Maya_Chen?=")],
             ),
         ];
         let failures: Vec<(&str, &str, Vec<(String, String)>, &[(&str, &str)])> = cases
