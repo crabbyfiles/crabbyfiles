@@ -337,7 +337,14 @@ impl SparklinesBook {
         Ok(book)
     }
     /// Record one entry, or a step: `state:<cell>:<state>` or `values:<cell>:<dot-values>`.
+    /// Transactional: a refused record leaves the book unchanged.
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
+        let mut candidate = self.clone();
+        let lines = candidate.apply_record_candidate(spec)?;
+        *self = candidate;
+        Ok(lines)
+    }
+    fn apply_record_candidate(&mut self, spec: &str) -> Result<Vec<String>, String> {
         let spec = spec.trim();
         for (prefix, what) in [("state:", "state"), ("values:", "values")] {
             if let Some(rest) = spec.strip_prefix(prefix) {
@@ -652,9 +659,7 @@ mod tests {
         let mut book = SparklinesBook::demo();
         book.sheet = " Budget ".into();
         let before = book.clone();
-        assert!(book
-            .apply_record("B8|line|B9:G9|1.2.3|yes|active")
-            .is_err());
+        assert!(book.apply_record("B8|line|B9:G9|1.2.3|yes|active").is_err());
         assert_eq!(book, before, "refused record_entry left entry stuck");
 
         let mut book = SparklinesBook::demo();
