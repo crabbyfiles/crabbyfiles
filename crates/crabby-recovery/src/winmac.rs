@@ -127,296 +127,477 @@ fn is_guid(s: &str) -> bool {
 /// Note: System Restore points are ClientAccessible shadow copies;
 /// vssadmin does not expose the restore-point description, so the
 /// label is the creation time + volume, not an invented name.
-pub fn parse_vssadmin_shadows(text: &str) -> Vec<RestorePoint> {
-    let mut points = Vec::new();
-    let mut creation: Option<String> = None;
-    let mut creation_conflict = false;
-    let mut shadow_id: Option<String> = None;
-    let mut original_volume: Option<String> = None;
-    let mut seen_volume = false;
-    let mut kind = SnapshotKind::Unknown;
-    let mut seen_type = false;
-    // GUID dedup set: scanning `points` per flush made a
-    // hostile 65k-line listing quadratic in the point cap.
-    let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-    // Set-level evidence: the declared "Contained <n>" count
-    // must match the Shadow Copy ID lines in that set, or the
-    // set's creation time verifies none of its copies (a
-    // truncated or padded listing is inconsistent evidence).
-    let mut set_expected: Option<u32> = None;
-    let mut set_count_conflict = false;
-    let mut set_copies = 0usize;
-    let mut set_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut set_bad_id = false;
-    let mut set_indices: Vec<usize> = Vec::new();
-    fn finalize_set(
-        points: &mut [RestorePoint],
-        indices: &[usize],
-        expected: Option<u32>,
-        copies: usize,
-        conflict: bool,
-    ) {
-        if conflict || expected.map(|e| e as usize != copies).unwrap_or(false) {
-            for &i in indices {
-                points[i].verified = false;
+/// State for one `vssadmin list shadows` parse. A point is
+/// `verified` only on a complete, canonical set block: a valid
+/// set header GUID, a `Contained <n>` line whose count matches
+/// the distinct copies listed, and per copy the full field
+/// sequence vssadmin prints (original volume in exact
+/// `(C:)\\?\Volume{GUID}\` form, shadow-copy volume, matching
+/// originating/service machines, the Microsoft provider,
+/// `Type: ClientAccessible`, and persistent client-accessible
+/// attributes) with a sane creation time. Anything less is
+/// listed unverified; duplicate shadow or set GUIDs poison
+/// the earlier point too, not just the repeat.
+struct VssParser {
+    points: Vec<RestorePoint>,
+    seen_id_index: std::collections::HashMap<String, usize>,
+    set_guid_indices: std::collections::HashMap<String, Vec<usize>>,
+    truncated: bool,
+    // Current set.
+    set_started: bool,
+    set_guid: Option<String>,
+    set_header_valid: bool,
+    set_poison: bool,
+    set_expected: Option<u32>,
+    set_copies: usize,
+    set_ids: std::collections::HashSet<String>,
+    set_indices: Vec<usize>,
+    contained_seen: bool,
+    creation: Option<String>,
+    creation_conflict: bool,
+    // Current copy.
+    copy_started: bool,
+    copy_poison: bool,
+    last_field: i32,
+    shadow_id: Option<String>,
+    original_volume: Option<String>,
+    shadow_volume_ok: bool,
+    originating: Option<String>,
+    service: Option<String>,
+    provider_ok: bool,
+    kind: SnapshotKind,
+    attributes_ok: bool,
+}
+
+impl VssParser {
+    fn new() -> Self {
+        Self {
+            points: Vec::new(),
+            seen_id_index: std::collections::HashMap::new(),
+            set_guid_indices: std::collections::HashMap::new(),
+            truncated: false,
+            set_started: false,
+            set_guid: None,
+            set_header_valid: false,
+            set_poison: false,
+            set_expected: None,
+            set_copies: 0,
+            set_ids: std::collections::HashSet::new(),
+            set_indices: Vec::new(),
+            contained_seen: false,
+            creation: None,
+            creation_conflict: false,
+            copy_started: false,
+            copy_poison: false,
+            last_field: -1,
+            shadow_id: None,
+            original_volume: None,
+            shadow_volume_ok: false,
+            originating: None,
+            service: None,
+            provider_ok: false,
+            kind: SnapshotKind::Unknown,
+            attributes_ok: false,
+        }
+    }
+
+    fn reset_copy(&mut self) {
+        self.copy_started = false;
+        self.copy_poison = false;
+        self.last_field = -1;
+        self.shadow_id = None;
+        self.original_volume = None;
+        self.shadow_volume_ok = false;
+        self.originating = None;
+        self.service = None;
+        self.provider_ok = false;
+        self.kind = SnapshotKind::Unknown;
+        self.attributes_ok = false;
+    }
+
+    fn reset_set(&mut self) {
+        self.set_started = false;
+        self.set_guid = None;
+        self.set_header_valid = false;
+        self.set_poison = false;
+        self.set_expected = None;
+        self.set_copies = 0;
+        self.set_ids.clear();
+        self.set_indices.clear();
+        self.contained_seen = false;
+        self.creation = None;
+        self.creation_conflict = false;
+        self.reset_copy();
+    }
+
+    /// Record a copy field in vssadmin's printed order;
+    /// a duplicate or out-of-order field poisons the copy.
+    fn field(&mut self, order: i32) -> bool {
+        let accepted = self.copy_started && order > self.last_field;
+        if !accepted {
+            // Duplicate/out-of-order: poison, and the first
+            // value stands — a repeat must not overwrite the
+            // volume/type already read.
+            self.copy_poison = true;
+            return false;
+        }
+        self.last_field = order;
+        true
+    }
+
+    fn flush_copy(&mut self) {
+        if !self.copy_started {
+            return;
+        }
+        let Some(id) = self.shadow_id.clone().filter(|id| is_guid(id)) else {
+            self.reset_copy();
+            return;
+        };
+        let key = id.to_ascii_lowercase();
+        if self.seen_id_index.contains_key(&key) {
+            // Duplicate GUID: the earlier point is poisoned
+            // too — the listing contradicts itself about which
+            // copy this identity is.
+            let first = self.seen_id_index[&key];
+            self.points[first].verified = false;
+            self.reset_copy();
+            return;
+        }
+        if self.points.len() >= MAX_PARSED_POINTS {
+            self.truncated = true;
+            self.reset_copy();
+            return;
+        }
+        let created_label: String =
+            sanitize_text(self.creation.as_deref().unwrap_or("unknown time"))
+                .chars()
+                .take(64)
+                .collect();
+        let created_unix = self.creation.as_deref().and_then(parse_vss_creation_time);
+        let machines_match = match (&self.originating, &self.service) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => false,
+        };
+        let verified = self.set_header_valid
+            && !self.set_poison
+            && !self.copy_poison
+            && self.contained_seen
+            && !self.creation_conflict
+            && self.kind == SnapshotKind::System
+            && self.original_volume.is_some()
+            && self.shadow_volume_ok
+            && self.provider_ok
+            && self.attributes_ok
+            && machines_match
+            && created_unix
+                .map(|t| sane_point_time(t, now_unix()))
+                .unwrap_or(false);
+        self.seen_id_index.insert(key, self.points.len());
+        self.set_indices.push(self.points.len());
+        self.points.push(RestorePoint {
+            id: format!("windows-restore:{id}"),
+            provider_id: "windows-restore".into(),
+            label: match &self.original_volume {
+                Some(v) => format!("Shadow copy of {v} — {created_label}"),
+                None => format!("Shadow copy — {created_label}"),
+            },
+            created_unix,
+            created_label,
+            kind: self.kind,
+            size_bytes: None,
+            description: "Read from vssadmin list shadows. Restore-point descriptions are not exposed by vssadmin; WinRE/System Restore is authoritative for applying.".into(),
+            verified,
+            tags: vec!["vss".into()],
+        });
+        self.reset_copy();
+    }
+
+    fn finalize_set(&mut self) {
+        self.flush_copy();
+        let count_ok = self
+            .set_expected
+            .map(|e| e as usize == self.set_copies)
+            .unwrap_or(false);
+        if !self.set_header_valid || self.set_poison || !count_ok || self.creation_conflict {
+            for &i in &self.set_indices {
+                self.points[i].verified = false;
+            }
+        }
+        if let Some(guid) = self.set_guid.take() {
+            self.set_guid_indices
+                .entry(guid)
+                .or_default()
+                .extend(self.set_indices.iter().copied());
+        }
+    }
+
+    fn start_set(&mut self, guid: Option<String>) {
+        if self.set_started {
+            self.finalize_set();
+        }
+        self.reset_set();
+        self.set_started = true;
+        match guid {
+            Some(guid) if is_guid(&guid) => {
+                let key = guid.to_ascii_lowercase();
+                if let Some(previous) = self.set_guid_indices.get(&key) {
+                    // A repeated set GUID contradicts the
+                    // earlier set's identity: poison both.
+                    for &i in previous {
+                        self.points[i].verified = false;
+                    }
+                    self.set_poison = true;
+                }
+                self.set_guid = Some(key);
+                self.set_header_valid = true;
+            }
+            _ => {
+                self.set_poison = true;
             }
         }
     }
-    let flush = |points: &mut Vec<RestorePoint>,
-                 seen_ids: &mut std::collections::HashSet<String>,
-                 creation: &Option<String>,
-                 shadow_id: &Option<String>,
-                 original_volume: &Option<String>,
-                 kind: SnapshotKind|
-     -> Option<usize> {
-        // Garbage lines are not points: only a GUID-shaped
-        // Shadow Copy ID counts, and verified additionally
-        // needs a parseable, sane creation time.
-        if points.len() >= MAX_PARSED_POINTS {
-            return None;
-        }
-        if let Some(id) = shadow_id.as_ref().filter(|id| is_guid(id)) {
-            if !seen_ids.insert(id.to_ascii_lowercase()) {
-                return None;
-            }
-            let created_label: String =
-                sanitize_text(creation.as_deref().unwrap_or("unknown time"))
-                    .chars()
-                    .take(64)
-                    .collect();
-            let created_unix = creation.as_deref().and_then(parse_vss_creation_time);
-            // Only ClientAccessible shadows are System Restore
-            // points; other shadow types verify nothing here.
-            // No parsed Original Volume: a shadow of an unknown
-            // (possibly data) volume is not a proven System
-            // Restore point for the OS volume.
-            let verified = kind == SnapshotKind::System
-                && original_volume.is_some()
-                && created_unix
-                    .map(|t| sane_point_time(t, now_unix()))
-                    .unwrap_or(false);
-            points.push(RestorePoint {
-                id: format!("windows-restore:{id}"),
-                provider_id: "windows-restore".into(),
-                label: match original_volume {
-                    Some(v) => format!("Shadow copy of {v} — {created_label}"),
-                    None => format!("Shadow copy — {created_label}"),
-                },
-                created_unix,
-                created_label,
-                kind,
-                size_bytes: None,
-                description: "Read from vssadmin list shadows. Restore-point descriptions are not exposed by vssadmin; WinRE/System Restore is authoritative for applying.".into(),
-                verified,
-                tags: vec!["vss".into()],
-            });
-            return Some(points.len() - 1);
-        }
-        None
+}
+
+fn parse_braced_guid(rest: &str) -> Option<String> {
+    let inner = rest.trim().strip_prefix('{')?.strip_suffix('}')?;
+    is_guid(inner).then(|| inner.to_string())
+}
+
+/// Exact `(C:)\\?\Volume{GUID}\` original-volume shape.
+fn parse_original_volume(rest: &str) -> Option<String> {
+    let rest = rest.trim();
+    let b = rest.as_bytes();
+    if b.len() < 4 || b[0] != b'(' || !b[1].is_ascii_alphabetic() || b[2] != b':' || b[3] != b')' {
+        return None;
+    }
+    let tail = &rest[4..];
+    let guid = tail
+        .strip_prefix(r"\\?\Volume{")
+        .and_then(|t| t.strip_suffix(r"}\"))?;
+    is_guid(guid).then(|| rest[1..3].to_string())
+}
+
+fn shadow_volume_ok(rest: &str) -> bool {
+    let rest = rest.trim();
+    let Some(num) = rest
+        .to_ascii_lowercase()
+        .strip_prefix(r"\\?\globalroot\device\harddiskvolumeshadowcopy")
+        .map(str::to_string)
+    else {
+        return false;
     };
-    for line in text.lines().take(65_536) {
-        let line = line.trim();
-        // Only the real set header carries the creation time; a
-        // stray "creation time:" inside another field must not
-        // flush/relabel the copy being read.
-        // A new set header ends the previous set: flush its
-        // copy and clear its creation time, or a set whose
-        // creation line is missing inherits the previous
-        // set's time and verifies with the wrong date.
-        if line.starts_with("Contents of shadow copy set ID:") {
-            if shadow_id.is_some() || set_copies > 0 {
-                if let Some(i) = flush(
-                    &mut points,
-                    &mut seen_ids,
-                    &creation,
-                    &shadow_id,
-                    &original_volume,
-                    kind,
-                ) {
-                    set_indices.push(i);
-                }
-                finalize_set(
-                    &mut points,
-                    &set_indices,
-                    set_expected,
-                    set_copies,
-                    set_count_conflict || set_bad_id,
-                );
-                shadow_id = None;
-                original_volume = None;
-                seen_volume = false;
-                kind = SnapshotKind::Unknown;
-                seen_type = false;
-            }
-            creation = None;
-            creation_conflict = false;
-            set_expected = None;
-            set_count_conflict = false;
-            set_copies = 0;
-            set_ids.clear();
-            set_bad_id = false;
-            set_indices.clear();
+    !num.is_empty()
+        && num.len() <= 6
+        && !num.starts_with('0')
+        && num.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn machine_name_ok(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 63
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+        && !value.starts_with(['-', '.'])
+        && !value.ends_with(['-', '.'])
+}
+
+fn attributes_ok(rest: &str) -> bool {
+    const KNOWN: [&str; 12] = [
+        "Persistent",
+        "Client-accessible",
+        "No auto release",
+        "Differential",
+        "Exposed locally",
+        "Exposed remotely",
+        "No writers",
+        "Transportable",
+        "Autorecovered",
+        "Plex",
+        "Partial",
+        "Hardware assisted",
+    ];
+    let tokens: Vec<&str> = rest.trim().split(", ").collect();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    tokens.iter().all(|t| KNOWN.contains(t) && seen.insert(t))
+        && seen.contains("Persistent")
+        && seen.contains("Client-accessible")
+        && seen.contains("No auto release")
+}
+
+pub fn parse_vssadmin_shadows(text: &str) -> Vec<RestorePoint> {
+    let mut parser = VssParser::new();
+    if text.contains('\0') {
+        // Embedded NUL: the output was truncated or is not
+        // tool text at all; nothing in it verifies.
+        parser.truncated = true;
+    }
+    for (n, raw_line) in text.lines().enumerate() {
+        if n >= 65_536 {
+            // Past the scan cap the inventory is partial: a
+            // duplicate or contradiction could hide there, so
+            // nothing already read stays verified.
+            parser.truncated = true;
+            break;
+        }
+        let line = raw_line.trim();
+        if line.is_empty() {
             continue;
         }
-        let creation_rest = line
+        if let Some(rest) = line.strip_prefix("Contents of shadow copy set ID:") {
+            parser.start_set(parse_braced_guid(rest));
+            continue;
+        }
+        // "Contained <n> shadow copies at creation time: <t>":
+        // n is a plain positive count, not free text.
+        let contained = line
             .strip_prefix("Contained ")
-            .and_then(|r| r.split_once(" shadow copies at creation time:"))
-            .filter(|(count, _)| {
-                // "Contained <n> shadow copies": n is a plain
-                // positive count, not free text.
-                !count.is_empty()
-                    && !(count.len() > 1 && count.starts_with('0'))
-                    && count.len() <= 6
-                    && count.bytes().all(|b| b.is_ascii_digit())
-                    && count.parse::<u32>().map(|n| n >= 1).unwrap_or(false)
-            })
-            .map(|(count, rest)| (count.parse::<u32>().unwrap_or(0), rest));
-        if let Some((declared, rest)) = creation_rest {
-            // A new set's creation time arrives before its Shadow
-            // Copy ID; flush the previous copy with ITS time first.
-            if shadow_id.is_some() || set_copies > 0 {
-                if let Some(i) = flush(
-                    &mut points,
-                    &mut seen_ids,
-                    &creation,
-                    &shadow_id,
-                    &original_volume,
-                    kind,
-                ) {
-                    set_indices.push(i);
-                }
-                finalize_set(
-                    &mut points,
-                    &set_indices,
-                    set_expected,
-                    set_copies,
-                    set_count_conflict || set_bad_id,
-                );
-                shadow_id = None;
-                original_volume = None;
-                seen_volume = false;
-                kind = SnapshotKind::Unknown;
-                seen_type = false;
-                creation = None;
-                creation_conflict = false;
-                set_expected = None;
-                set_count_conflict = false;
-                set_copies = 0;
-                set_ids.clear();
-                set_bad_id = false;
-                set_indices.clear();
+            .and_then(|r| r.split_once(" shadow copies at creation time:"));
+        if let Some((count, rest)) = contained {
+            let declared = (!count.is_empty()
+                && !(count.len() > 1 && count.starts_with('0'))
+                && count.len() <= 6
+                && count.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| count.parse::<u32>().ok())
+            .flatten()
+            .filter(|n| *n >= 1);
+            if parser.copy_started || parser.set_copies > 0 {
+                // A creation line after copies began is a new
+                // set without its header: listed, never verified.
+                parser.finalize_set();
+                parser.reset_set();
+                parser.set_started = true;
+                parser.set_poison = true;
             }
-            // A repeated header declaring a different count is
-            // conflicting set evidence.
-            match set_expected {
-                None => set_expected = Some(declared),
-                Some(prev) if prev != declared => set_count_conflict = true,
-                _ => {}
+            if !parser.set_started {
+                parser.set_started = true;
+                parser.set_poison = true;
             }
-            let value = rest.trim().to_string();
-            if creation_conflict {
-                // Stays cleared: conflicting headers verify nothing.
-            } else if let Some(prev) = &creation {
-                if *prev != value {
-                    creation = None;
-                    creation_conflict = true;
-                }
+            if parser.contained_seen {
+                // Repeated creation header: conflicting set
+                // evidence, the time verifies nothing.
+                parser.set_poison = true;
+                parser.creation = None;
+                parser.creation_conflict = true;
             } else {
-                creation = Some(value);
+                parser.contained_seen = true;
+                match declared {
+                    Some(n) => {
+                        parser.set_expected = Some(n);
+                        parser.creation = Some(rest.trim().to_string());
+                    }
+                    None => {
+                        parser.set_poison = true;
+                    }
+                }
             }
-        } else if let Some(rest) = line.strip_prefix("Shadow Copy ID:") {
-            // A new shadow copy in the same set: flush the previous.
-            if let Some(i) = flush(
-                &mut points,
-                &mut seen_ids,
-                &creation,
-                &shadow_id,
-                &original_volume,
-                kind,
-            ) {
-                set_indices.push(i);
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("Shadow Copy ID:") {
+            parser.flush_copy();
+            if !parser.set_started {
+                parser.set_started = true;
+                parser.set_poison = true;
             }
-            let raw = rest.trim();
-            shadow_id = raw
-                .strip_prefix('{')
-                .and_then(|r| r.strip_suffix('}'))
-                .map(str::to_string);
+            parser.copy_started = true;
+            parser.last_field = 0;
+            parser.shadow_id = parse_braced_guid(rest);
             // Declared set count must be satisfied by distinct
             // valid GUIDs: duplicate/invalid ID lines are
             // inconsistent set evidence, not copies.
-            match shadow_id.as_deref().filter(|id| is_guid(id)) {
-                Some(id) if set_ids.insert(id.to_ascii_lowercase()) => set_copies += 1,
-                _ => set_bad_id = true,
+            match parser.shadow_id.clone() {
+                Some(id) if parser.set_ids.insert(id.to_ascii_lowercase()) => {
+                    parser.set_copies += 1;
+                    if parser
+                        .set_guid
+                        .as_deref()
+                        .is_some_and(|g| g.eq_ignore_ascii_case(&id))
+                    {
+                        parser.copy_poison = true;
+                    }
+                }
+                _ => parser.set_poison = true,
             }
-            original_volume = None;
-            seen_volume = false;
-            kind = SnapshotKind::Unknown;
-            seen_type = false;
-        } else if let Some(rest) = line.strip_prefix("Original Volume:") {
-            // "(C:)\\?\Volume{...}\" -> "C:". A second,
-            // different volume for one copy is ambiguous: clear
-            // it instead of letting the last line win.
-            let rest = rest.trim();
-            // Exact "(C:)\\..." shape: trim_start_matches('(')
-            // repaired "((C:)" and a missing ')' into volume C:.
-            let b = rest.as_bytes();
-            let parsed = if b.len() >= 4
-                && b[0] == b'('
-                && b[1].is_ascii_alphabetic()
-                && b[2] == b':'
-                && b[3] == b')'
-                && (b.len() == 4 || b[4] == b'\\')
-            {
-                Some(rest[1..3].to_string())
-            } else {
-                None
-            };
-            if seen_volume && original_volume != parsed {
-                original_volume = None;
-            } else if !seen_volume {
-                original_volume = parsed;
+            continue;
+        }
+        // Per-copy fields, in printed order.
+        let field = [
+            ("Original Volume:", 1),
+            ("Shadow Copy Volume:", 2),
+            ("Originating Machine:", 3),
+            ("Service Machine:", 4),
+            ("Provider:", 5),
+            ("Type:", 6),
+            ("Attributes:", 7),
+        ]
+        .iter()
+        .find_map(|(prefix, order)| line.strip_prefix(prefix).map(|rest| (*order, rest)));
+        if let Some((order, rest)) = field {
+            if !parser.field(order) {
+                continue;
             }
-            seen_volume = true;
-        } else if let Some(rest) = line.strip_prefix("Type:") {
-            // Same rule for Type: a conflicting duplicate must
-            // not upgrade a non-restore shadow to verified.
-            let parsed = if rest.trim().eq_ignore_ascii_case("ClientAccessible") {
-                SnapshotKind::System
-            } else {
-                SnapshotKind::Unknown
-            };
-            if seen_type && kind != parsed {
-                kind = SnapshotKind::Unknown;
-            } else if !seen_type {
-                kind = parsed;
+            match order {
+                1 => {
+                    parser.original_volume = parse_original_volume(rest);
+                    if parser.original_volume.is_none() {
+                        parser.copy_poison = true;
+                    }
+                }
+                2 => parser.shadow_volume_ok = shadow_volume_ok(rest),
+                3 => {
+                    let v = rest.trim();
+                    parser.originating = machine_name_ok(v).then(|| v.to_string());
+                }
+                4 => {
+                    let v = rest.trim();
+                    parser.service = machine_name_ok(v).then(|| v.to_string());
+                }
+                5 => {
+                    parser.provider_ok =
+                        rest.trim() == "'Microsoft Software Shadow Copy provider 1.0'";
+                }
+                6 => {
+                    parser.kind = if rest.trim().eq_ignore_ascii_case("ClientAccessible") {
+                        SnapshotKind::System
+                    } else {
+                        SnapshotKind::Unknown
+                    };
+                }
+                _ => parser.attributes_ok = attributes_ok(rest),
             }
-            seen_type = true;
+            continue;
+        }
+        // Unknown non-empty line: banner text before the first
+        // set is ignored; inside a set it is evidence this is
+        // not the canonical listing it claims to be.
+        if parser.set_started {
+            parser.set_poison = true;
+            if parser.copy_started {
+                parser.copy_poison = true;
+            }
         }
     }
-    if let Some(i) = flush(
-        &mut points,
-        &mut seen_ids,
-        &creation,
-        &shadow_id,
-        &original_volume,
-        kind,
-    ) {
-        set_indices.push(i);
+    if parser.set_started {
+        parser.finalize_set();
+    } else {
+        parser.flush_copy();
     }
-    finalize_set(
-        &mut points,
-        &set_indices,
-        set_expected,
-        set_copies,
-        set_count_conflict || set_bad_id,
-    );
-    points
+    if parser.truncated {
+        for point in &mut parser.points {
+            point.verified = false;
+        }
+    }
+    parser.points
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ReagentcInfo {
     pub winre_enabled: Option<bool>,
     pub winre_location: Option<String>,
+    /// Output exceeded the scan cap (or carried a NUL): the
+    /// fields are unknown, not a clean enabled/disabled read
+    /// from a truncated prefix.
+    pub partial: bool,
 }
 
 /// Parse `reagentc /info`:
@@ -429,7 +610,14 @@ pub fn parse_reagentc_info(text: &str) -> ReagentcInfo {
     let mut info = ReagentcInfo::default();
     let mut seen_status = false;
     let mut seen_location = false;
-    for line in text.lines().take(4096) {
+    if text.contains('\0') {
+        info.partial = true;
+    }
+    for (n, line) in text.lines().enumerate() {
+        if n >= 4096 {
+            info.partial = true;
+            break;
+        }
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("Windows RE status:") {
             let v = rest.trim().to_ascii_lowercase();
@@ -440,6 +628,7 @@ pub fn parse_reagentc_info(text: &str) -> ReagentcInfo {
             };
             if seen_status && info.winre_enabled != parsed {
                 info.winre_enabled = None;
+                info.partial = true;
             } else if !seen_status {
                 info.winre_enabled = parsed;
             }
@@ -501,11 +690,17 @@ pub fn parse_reagentc_info(text: &str) -> ReagentcInfo {
             };
             if seen_location && info.winre_location != parsed {
                 info.winre_location = None;
+                info.partial = true;
             } else if !seen_location {
                 info.winre_location = parsed;
             }
             seen_location = true;
         }
+    }
+    if info.partial {
+        // Truncated/conflicting output proves neither state.
+        info.winre_enabled = None;
+        info.winre_location = None;
     }
     info
 }
@@ -519,6 +714,10 @@ pub struct TmDestination {
     pub mount_point: Option<String>,
     pub id: Option<String>,
     pub configured: bool,
+    /// Output was truncated, or the no-destination sentinel
+    /// appeared beside other content: destination state is
+    /// unknown, not a clean "none configured".
+    pub partial: bool,
 }
 
 /// Parse `tmutil destinationinfo`:
@@ -531,19 +730,38 @@ pub struct TmDestination {
 /// ```
 /// or "No destinations configured".
 pub fn parse_tmutil_destinationinfo(text: &str) -> TmDestination {
+    // The no-destination sentinel is a whole-output verdict:
+    // tmutil prints it alone. The same line beside a
+    // destination block is conflicting evidence (partial /
+    // unknown), never a clean "none configured" that erases
+    // the block — nor may a block erase the sentinel.
+    let whole = text.trim();
+    if whole.eq_ignore_ascii_case("No destinations configured.")
+        || whole.eq_ignore_ascii_case("No destinations configured")
+    {
+        return TmDestination::default();
+    }
+    let mut partial = text.contains('\0');
     // tmutil prints one banner-separated block per destination.
     // Fields are never assembled across blocks: complementary
     // partial blocks are not one destination. The first
     // complete coherent block is reported whole.
     let mut blocks: Vec<Vec<&str>> = vec![Vec::new()];
-    for line in text.lines().take(4096) {
+    for (n, line) in text.lines().enumerate() {
+        if n >= 4096 {
+            // Truncated inventory: a later block could
+            // contradict the first, so nothing is configured
+            // on a prefix read.
+            partial = true;
+            break;
+        }
         let trimmed = line.trim();
         if trimmed.eq_ignore_ascii_case("No destinations configured.")
             || trimmed.eq_ignore_ascii_case("No destinations configured")
         {
-            return TmDestination::default();
-        }
-        if trimmed.len() >= 3 && trimmed.bytes().all(|b| b == b'=') {
+            partial = true;
+            blocks.last_mut().unwrap().push(line);
+        } else if trimmed.len() >= 20 && trimmed.bytes().all(|b| b == b'=') {
             blocks.push(Vec::new());
         } else {
             blocks.last_mut().unwrap().push(line);
@@ -551,7 +769,11 @@ pub fn parse_tmutil_destinationinfo(text: &str) -> TmDestination {
     }
     let mut first: Option<TmDestination> = None;
     for block in &blocks {
-        let dest = parse_tm_destination_block(block);
+        let mut dest = parse_tm_destination_block(block);
+        if partial {
+            dest.configured = false;
+            dest.partial = true;
+        }
         if dest.configured {
             return dest;
         }
@@ -559,29 +781,70 @@ pub fn parse_tmutil_destinationinfo(text: &str) -> TmDestination {
             && (dest.name.is_some()
                 || dest.kind.is_some()
                 || dest.mount_point.is_some()
-                || dest.id.is_some())
+                || dest.id.is_some()
+                || dest.partial)
         {
             first = Some(dest);
         }
     }
-    first.unwrap_or_default()
+    let mut dest = first.unwrap_or_default();
+    if partial {
+        dest.configured = false;
+        dest.partial = true;
+    }
+    dest
 }
 
 fn parse_tm_destination_block(lines: &[&str]) -> TmDestination {
     let mut dest = TmDestination::default();
     let mut ambiguous = false;
+    let mut last_field = -1i32;
+    let mut url_seen = false;
     for line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
         let Some((key, value)) = line.split_once(':') else {
+            // A non-field line inside a block is not tmutil's
+            // layout; it poisons the block it sits in.
+            ambiguous = true;
             continue;
         };
         let value = value.trim();
-        let slot = match key.trim() {
-            "Name" => &mut dest.name,
-            "Kind" => &mut dest.kind,
-            "Mount Point" => &mut dest.mount_point,
-            "ID" => &mut dest.id,
-            _ => continue,
+        // Fields in tmutil's printed order; a duplicate or
+        // out-of-order field is conflicting evidence.
+        let (order, slot) = match key.trim() {
+            "Name" => (0, &mut dest.name),
+            "Kind" => (1, &mut dest.kind),
+            "URL" => {
+                url_seen = true;
+                if value.is_empty()
+                    || value.len() > 512
+                    || !(value.starts_with("smb://") || value.starts_with("afp://"))
+                    || value
+                        .chars()
+                        .any(|c| c.is_control() || c == ' ' || crate::is_format_char(c))
+                {
+                    ambiguous = true;
+                }
+                if last_field >= 2 {
+                    ambiguous = true;
+                }
+                last_field = 2;
+                continue;
+            }
+            "Mount Point" => (3, &mut dest.mount_point),
+            "ID" => (4, &mut dest.id),
+            _ => {
+                ambiguous = true;
+                continue;
+            }
         };
+        if order <= last_field {
+            ambiguous = true;
+            continue;
+        }
+        last_field = order;
         // An invalid value for a known key is conflicting
         // evidence, not a line to skip: skipping it left a
         // complete block configured beside its own duplicate.
@@ -594,23 +857,29 @@ fn parse_tm_destination_block(lines: &[&str]) -> TmDestination {
             ambiguous = true;
             continue;
         }
-        if slot.is_some() && slot.as_deref() != Some(value) {
-            ambiguous = true;
-        } else {
-            *slot = Some(value.to_string());
-        }
+        *slot = Some(value.to_string());
     }
-    // Configured needs the whole identity tmutil prints: name,
-    // a known Kind, a /Volumes mount point and a GUID-shaped
-    // ID, with no conflicting duplicate block. A partial block
-    // assembled from stray lines is not a destination.
+    if url_seen && dest.kind.as_deref() == Some("Local") {
+        ambiguous = true;
+    }
+    // Configured needs the whole identity tmutil prints: a
+    // volume name, an exact Kind, a /Volumes mount point and
+    // a GUID-shaped ID, in order, with nothing else in the
+    // block. A partial block assembled from stray lines is
+    // not a destination.
     dest.configured = !ambiguous
-        && dest.name.is_some()
         && dest
-            .kind
+            .name
             .as_deref()
-            .map(|k| k.eq_ignore_ascii_case("Local") || k.eq_ignore_ascii_case("Network"))
+            .map(|n| {
+                !n.contains('/')
+                    && n != "."
+                    && n != ".."
+                    && !n.ends_with(['.', ' '])
+                    && !n.starts_with(' ')
+            })
             .unwrap_or(false)
+        && matches!(dest.kind.as_deref(), Some("Local") | Some("Network"))
         && dest
             .mount_point
             .as_deref()
@@ -618,12 +887,22 @@ fn parse_tm_destination_block(lines: &[&str]) -> TmDestination {
                 m.starts_with("/Volumes/")
                     && m.len() > "/Volumes/".len()
                     && !m.ends_with('/')
-                    && m.split('/')
-                        .skip(1)
-                        .all(|part| !part.is_empty() && part != "." && part != "..")
+                    && m.split('/').skip(1).all(|part| {
+                        !part.is_empty()
+                            && part != "."
+                            && part != ".."
+                            && part.len() <= 255
+                            && !part.ends_with(['.', ' '])
+                            && !part.starts_with(' ')
+                    })
             })
             .unwrap_or(false)
         && dest.id.as_deref().map(is_guid).unwrap_or(false);
+    dest.partial = ambiguous
+        && (dest.name.is_some()
+            || dest.kind.is_some()
+            || dest.mount_point.is_some()
+            || dest.id.is_some());
     dest
 }
 
@@ -644,45 +923,34 @@ pub(crate) fn parse_tmutil_listbackups_for(
     let mut points = Vec::new();
     // Bounded scan like every sibling parser: unbounded junk
     // lines must not be scanned (with per-line dedup work)
-    // hunting for points. Points past the cap are dropped —
-    // fewer claimed backups, never invented ones.
+    // hunting for points. Past the caps the inventory is
+    // partial, so nothing read stays verified — a truncated
+    // listing must not present as a complete, clean one.
+    let mut truncated = text.contains('\0');
     let mut seen_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for line in text.lines().take(65_536) {
-        if points.len() >= MAX_PARSED_POINTS {
+    for (n, line) in text.lines().enumerate() {
+        if n >= 65_536 {
+            truncated = true;
             break;
         }
         let path = line.trim();
         if path.is_empty() || path.len() > 1024 {
             continue;
         }
-        // Garbage lines are not backups: an absolute Time Machine
-        // path (Backups.backupdb tree or .backup leaf) whose leaf
-        // is a real timestamp, with no traversal/control chars.
-        // Time Machine destinations mount under /Volumes; a
-        // timestamped .backup tree elsewhere (e.g. /tmp) is not
-        // a backup, however well-formed its leaf looks.
-        if mount_point
-            .map(|m| !path.starts_with(&format!("{m}/")))
-            .unwrap_or(false)
-        {
-            continue;
+        if points.len() >= MAX_PARSED_POINTS {
+            truncated = true;
+            break;
         }
-        if !path.starts_with("/Volumes/")
-            || path
-                .chars()
-                .any(|c| c.is_control() || crate::is_format_char(c))
-            || path
-                .split('/')
-                .skip(1)
-                .any(|part| part.is_empty() || part == ".." || part == ".")
-        {
+        // Exact Time Machine layouts only, bound to the
+        // destination mount when known:
+        //   <mount>/<stamp>.backup                     (APFS)
+        //   <mount>/Backups.backupdb/<machine>/<stamp> (legacy)
+        // A timestamped leaf at any other depth, under a
+        // hidden volume, or outside /Volumes is not a backup,
+        // however well-formed its leaf looks.
+        let Some(stamp) = tm_backup_stamp(path, mount_point) else {
             continue;
-        }
-        let leaf = path.rsplit('/').next().unwrap_or(path);
-        let is_backup_leaf = leaf.ends_with(".backup");
-        if !is_backup_leaf && !path.split('/').any(|part| part == "Backups.backupdb") {
-            continue;
-        }
+        };
         // APFS/Time Machine volumes are case- and
         // normalization-insensitive by default: a case- or
         // accent-variant spelling is the same backup, not a
@@ -691,7 +959,6 @@ pub(crate) fn parse_tmutil_listbackups_for(
         if seen_paths.contains(&alias_key) {
             continue;
         }
-        let stamp = leaf.strip_suffix(".backup").unwrap_or(leaf);
         // YYYY-MM-DD-HHMMSS, exact widths, ASCII digits only
         // (byte-length slicing of multibyte input would panic).
         let created_unix = (|| {
@@ -737,13 +1004,75 @@ pub(crate) fn parse_tmutil_listbackups_for(
             tags: vec!["time-machine".into()],
         });
     }
+    if truncated {
+        for point in &mut points {
+            point.verified = false;
+        }
+    }
     points
+}
+
+/// The timestamp leaf of a path in exact Time Machine layout
+/// (see above), or `None` for any other shape.
+fn tm_backup_stamp<'a>(path: &'a str, mount_point: Option<&str>) -> Option<&'a str> {
+    if path
+        .chars()
+        .any(|c| c.is_control() || crate::is_format_char(c))
+    {
+        return None;
+    }
+    let component_ok = |part: &str| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && part.len() <= 255
+            && !part.ends_with(['.', ' '])
+            && !part.starts_with(' ')
+    };
+    // Components below the destination mount (or below
+    // /Volumes/<volume> when no mount is known).
+    let rest: Vec<&str> = match mount_point {
+        Some(mount) => path
+            .strip_prefix(mount)?
+            .strip_prefix('/')?
+            .split('/')
+            .collect(),
+        None => {
+            let parts: Vec<&str> = path.split('/').collect();
+            if parts.len() < 4 || parts[0] != "" || parts[1] != "Volumes" {
+                return None;
+            }
+            // A hidden volume (/.timemachine internals) is
+            // not a destination mount tmutil reports.
+            if parts[2].starts_with('.') || !component_ok(parts[2]) {
+                return None;
+            }
+            parts[3..].to_vec()
+        }
+    };
+    if !rest.iter().all(|part| component_ok(part)) {
+        return None;
+    }
+    match rest.as_slice() {
+        // APFS: <stamp>.backup directly under the mount.
+        [leaf] => leaf.strip_suffix(".backup"),
+        // Legacy: Backups.backupdb/<machine>/<stamp>[.backup].
+        ["Backups.backupdb", machine, leaf]
+            if *machine != "Backups.backupdb" && !machine.starts_with('.') =>
+        {
+            Some(leaf.strip_suffix(".backup").unwrap_or(leaf))
+        }
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TmStatus {
     pub running: Option<bool>,
     pub percent: Option<f64>,
+    /// Output was truncated or self-contradictory: status is
+    /// unknown, not a clean idle read from a prefix.
+    pub partial: bool,
 }
 
 /// Parse `tmutil status` (old-style plist dict):
@@ -759,7 +1088,14 @@ pub fn parse_tmutil_status(text: &str) -> TmStatus {
     let mut status = TmStatus::default();
     let mut seen_running = false;
     let mut seen_percent = false;
-    for line in text.lines().take(4096) {
+    if text.contains('\0') {
+        status.partial = true;
+    }
+    for (n, line) in text.lines().enumerate() {
+        if n >= 4096 {
+            status.partial = true;
+            break;
+        }
         // Exactly one ';' terminator, as tmutil prints:
         // trim_end_matches(';') repaired ";;", and a missing
         // terminator was accepted. A malformed terminator
@@ -788,6 +1124,7 @@ pub fn parse_tmutil_status(text: &str) -> TmStatus {
                     };
                     if seen_running && status.running != parsed {
                         status.running = None;
+                        status.partial = true;
                     } else if !seen_running {
                         status.running = parsed;
                     }
@@ -804,6 +1141,7 @@ pub fn parse_tmutil_status(text: &str) -> TmStatus {
                     };
                     if seen_percent && status.percent != parsed {
                         status.percent = None;
+                        status.partial = true;
                     } else if !seen_percent {
                         status.percent = parsed;
                     }
@@ -812,6 +1150,11 @@ pub fn parse_tmutil_status(text: &str) -> TmStatus {
                 _ => {}
             }
         }
+    }
+    if status.partial {
+        // Truncated/conflicting output: unknown, not idle.
+        status.running = None;
+        status.percent = None;
     }
     status
 }
@@ -967,7 +1310,15 @@ fn looks_like_permission_denied(msg: &str) -> bool {
 #[cfg(windows)]
 pub(crate) fn detect_windows_restore(points: &mut Vec<RestorePoint>) -> Provider {
     let (winre, winre_err) = match run_capture(r"C:\Windows\System32\reagentc.exe", &["/info"]) {
-        Ok((t, _)) => (parse_reagentc_info(&t), String::new()),
+        Ok((t, truncated)) => {
+            let mut info = parse_reagentc_info(&t);
+            if truncated {
+                info.partial = true;
+                info.winre_enabled = None;
+                info.winre_location = None;
+            }
+            (info, String::new())
+        }
         Err(e) => (
             ReagentcInfo::default(),
             format!(" WinRE status could not be read ({e})."),
@@ -978,7 +1329,11 @@ pub(crate) fn detect_windows_restore(points: &mut Vec<RestorePoint>) -> Provider
         Some(true) => " WinRE is enabled (reagentc /info).",
         Some(false) => " WinRE is DISABLED (reagentc /info) — recovery boot may not work.",
         None => {
-            winre_note_owned = winre_err.clone();
+            winre_note_owned = if winre_err.is_empty() && winre.partial {
+                " WinRE status is unknown (reagentc output was partial or conflicting).".into()
+            } else {
+                winre_err.clone()
+            };
             &winre_note_owned
         }
     };
@@ -1028,7 +1383,14 @@ pub(crate) fn detect_windows_restore(points: &mut Vec<RestorePoint>) -> Provider
 #[cfg(target_os = "macos")]
 pub(crate) fn detect_time_machine(points: &mut Vec<RestorePoint>) -> Provider {
     let dest = match run_capture("/usr/bin/tmutil", &["destinationinfo"]) {
-        Ok((t, _)) => parse_tmutil_destinationinfo(&t),
+        Ok((t, truncated)) => {
+            let mut dest = parse_tmutil_destinationinfo(&t);
+            if truncated {
+                dest.partial = true;
+                dest.configured = false;
+            }
+            dest
+        }
         Err(e) => {
             // A tool failure is not "no destination configured".
             return Provider {
@@ -1050,13 +1412,31 @@ pub(crate) fn detect_time_machine(points: &mut Vec<RestorePoint>) -> Provider {
         return Provider {
             kind: ProviderKind::TimeMachine,
             status: ProviderStatus::NotConfigured,
-            detail: "No Time Machine destination is configured (tmutil destinationinfo). No backups are claimed.".into(),
+            detail: if dest.partial {
+                "Time Machine destination state is unknown (tmutil destinationinfo output was partial or conflicting); no backups are claimed.".into()
+            } else {
+                "No Time Machine destination is configured (tmutil destinationinfo). No backups are claimed.".into()
+            },
             executable: Some("/usr/bin/tmutil".into()),
             store_path: None,
         };
     }
     let (status, status_err) = match run_capture("/usr/bin/tmutil", &["status"]) {
-        Ok((t, _)) => (parse_tmutil_status(&t), String::new()),
+        Ok((t, truncated)) => {
+            let mut status = parse_tmutil_status(&t);
+            if truncated {
+                status.partial = true;
+                status.running = None;
+                status.percent = None;
+            }
+            let note = if status.partial {
+                " Backup status is unknown (tmutil status output was partial or conflicting)."
+                    .into()
+            } else {
+                String::new()
+            };
+            (status, note)
+        }
         Err(e) => (
             TmStatus::default(),
             format!(" Backup status could not be read ({e})."),
@@ -1557,5 +1937,180 @@ mod recovery2_tests {
         let pts = parse_tmutil_listbackups_for(text, Some("/Volumes/Backup"));
         assert_eq!(pts.len(), 1);
         assert!(pts[0].id.contains("/Volumes/Backup/"));
+    }
+}
+
+#[cfg(test)]
+mod resume2_tests {
+    use super::*;
+
+    fn complete_set(set: &str, copy: &str) -> String {
+        format!(
+            "Contents of shadow copy set ID: {{{set}}}\n\
+             Contained 1 shadow copies at creation time: 12/15/2026 10:00:00 AM\n\
+             Shadow Copy ID: {{{copy}}}\n\
+             Original Volume: (C:)\\\\?\\Volume{{99999999-8888-7777-6666-555555555555}}\\\n\
+             Shadow Copy Volume: \\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy1\n\
+             Originating Machine: DESKTOP-1\n\
+             Service Machine: DESKTOP-1\n\
+             Provider: 'Microsoft Software Shadow Copy provider 1.0'\n\
+             Type: ClientAccessible\n\
+             Attributes: Persistent, Client-accessible, No auto release, Differential\n"
+        )
+    }
+
+    const SET: &str = "11111111-2222-3333-4444-555555555555";
+    const COPY: &str = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE";
+
+    #[test]
+    fn vss_verified_needs_complete_canonical_set() {
+        let pts = parse_vssadmin_shadows(&complete_set(SET, COPY));
+        assert_eq!(pts.len(), 1);
+        assert!(pts[0].verified, "{pts:?}");
+        // Each weakening of the evidence unverifies the point.
+        let good = complete_set(SET, COPY);
+        for bad in [
+            // No set header at all.
+            good.replacen(
+                &format!("Contents of shadow copy set ID: {{{SET}}}\n"),
+                "",
+                1,
+            ),
+            // Malformed set GUID.
+            good.replace(SET, "not-a-guid"),
+            // Wrong provider.
+            good.replace(
+                "Microsoft Software Shadow Copy provider 1.0",
+                "Some Other Provider 9.9",
+            ),
+            // Attributes without Persistent / with junk token.
+            good.replace("Persistent, Client-accessible", "Client-accessible"),
+            good.replace("Differential", "Differential, Banana"),
+            // Original volume not the exact device form.
+            good.replace(
+                r"(C:)\\?\Volume{99999999-8888-7777-6666-555555555555}\",
+                "(C:)",
+            ),
+            // Shadow volume not a shadow-copy device.
+            good.replace("HarddiskVolumeShadowCopy1", "HarddiskVolume1"),
+            // Machines disagree.
+            good.replace("Service Machine: DESKTOP-1", "Service Machine: OTHER-PC"),
+            // Unknown line inside the set.
+            format!("{good}Surprise: yes\n"),
+            // Duplicate field.
+            format!("{good}Type: ClientAccessible\n"),
+        ] {
+            let pts = parse_vssadmin_shadows(&bad);
+            assert_eq!(pts.len(), 1, "{bad}");
+            assert!(!pts[0].verified, "{bad}");
+        }
+    }
+
+    #[test]
+    fn vss_duplicate_guids_poison_the_earlier_point() {
+        // Same shadow GUID in a second complete set: the first
+        // point must not stay verified.
+        let text = format!(
+            "{}{}",
+            complete_set(SET, COPY),
+            complete_set("22222222-3333-4444-5555-666666666666", COPY)
+        );
+        let pts = parse_vssadmin_shadows(&text);
+        assert_eq!(pts.len(), 1);
+        assert!(!pts[0].verified, "{pts:?}");
+        // Same set GUID reused for a different copy poisons both.
+        let text = format!(
+            "{}{}",
+            complete_set(SET, COPY),
+            complete_set(SET, "BBBBBBBB-CCCC-DDDD-EEEE-FFFFFFFFFFFF")
+        );
+        let pts = parse_vssadmin_shadows(&text);
+        assert_eq!(pts.len(), 2);
+        assert!(pts.iter().all(|p| !p.verified), "{pts:?}");
+    }
+
+    #[test]
+    fn tm_sentinel_is_whole_output_only() {
+        let clean = parse_tmutil_destinationinfo("No destinations configured.\n");
+        assert!(!clean.configured && !clean.partial);
+        let block = "====================================================\nName : Backup\nKind : Local\nMount Point : /Volumes/Backup\nID : 12345678-1234-1234-1234-1234567890AB\n";
+        assert!(parse_tmutil_destinationinfo(block).configured);
+        // Sentinel beside a block: conflicting, unknown.
+        for text in [
+            format!("No destinations configured.\n{block}"),
+            format!("{block}No destinations configured.\n"),
+        ] {
+            let dest = parse_tmutil_destinationinfo(&text);
+            assert!(!dest.configured && dest.partial, "{text}");
+        }
+        // Layout strictness: order, unknown lines, exact Kind.
+        for bad in [
+            "Kind : Local\nName : Backup\nMount Point : /Volumes/Backup\nID : 12345678-1234-1234-1234-1234567890AB\n",
+            "Name : Backup\nKind : Local\nSurprise : yes\nMount Point : /Volumes/Backup\nID : 12345678-1234-1234-1234-1234567890AB\n",
+            "Name : Backup\nKind : local\nMount Point : /Volumes/Backup\nID : 12345678-1234-1234-1234-1234567890AB\n",
+            "Name : Backup\nName : Backup\nKind : Local\nMount Point : /Volumes/Backup\nID : 12345678-1234-1234-1234-1234567890AB\n",
+        ] {
+            assert!(!parse_tmutil_destinationinfo(bad).configured, "{bad}");
+        }
+    }
+
+    #[test]
+    fn tm_backup_layout_is_exact() {
+        for good in [
+            "/Volumes/Backup/2026-12-15-101500.backup\n",
+            "/Volumes/Backup/Backups.backupdb/MyMac/2026-12-15-101500\n",
+            "/Volumes/Backup/Backups.backupdb/MyMac/2026-12-15-101500.backup\n",
+        ] {
+            assert_eq!(parse_tmutil_listbackups(good).len(), 1, "{good}");
+        }
+        for bad in [
+            // Wrong depths / extra nesting.
+            "/Volumes/Backup/Sub/2026-12-15-101500.backup\n",
+            "/Volumes/Backup/Backups.backupdb/MyMac/Sub/2026-12-15-101500\n",
+            "/Volumes/Backup/Backups.backupdb/2026-12-15-101500\n",
+            "/Volumes/Backup/MyMac/2026-12-15-101500\n",
+            // Hidden internal volume.
+            "/Volumes/.timemachine/2026-12-15-101500.backup\n",
+            // APFS leaf without the .backup suffix at top level.
+            "/Volumes/Backup/2026-12-15-101500\n",
+        ] {
+            assert!(parse_tmutil_listbackups(bad).is_empty(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn parser_truncation_is_partial_not_clean_absence() {
+        // reagentc: valid prefix, then past the scan cap.
+        let mut text = "Windows RE status: Enabled\nWindows RE location: C:\\Recovery\\WindowsRE\n"
+            .to_string();
+        text.push_str(&"junk\n".repeat(5000));
+        let info = parse_reagentc_info(&text);
+        assert!(info.partial);
+        assert_eq!(info.winre_enabled, None);
+        assert_eq!(info.winre_location, None);
+        // tmutil status likewise: unknown, not idle.
+        let mut text = "{\n    Running = 0;\n}\n".to_string();
+        text.push_str(&"junk\n".repeat(5000));
+        let status = parse_tmutil_status(&text);
+        assert!(status.partial);
+        assert_eq!(status.running, None);
+        // destinationinfo: complete block, then past the cap.
+        let mut text = "Name : Backup\nKind : Local\nMount Point : /Volumes/Backup\nID : 12345678-1234-1234-1234-1234567890AB\n".to_string();
+        text.push_str(&"junk\n".repeat(5000));
+        let dest = parse_tmutil_destinationinfo(&text);
+        assert!(!dest.configured && dest.partial);
+        // VSS: complete set, then past the scan cap — the
+        // point stays listed but unverified.
+        let mut text = complete_set(SET, COPY);
+        text.push_str(&"\n".repeat(70_000));
+        let pts = parse_vssadmin_shadows(&text);
+        assert_eq!(pts.len(), 1);
+        assert!(!pts[0].verified, "{pts:?}");
+        // listbackups: backup, then past the scan cap.
+        let mut text = "/Volumes/Backup/2026-12-15-101500.backup\n".to_string();
+        text.push_str(&"junk\n".repeat(70_000));
+        let pts = parse_tmutil_listbackups(&text);
+        assert_eq!(pts.len(), 1);
+        assert!(!pts[0].verified, "{pts:?}");
     }
 }
