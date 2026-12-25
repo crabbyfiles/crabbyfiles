@@ -618,6 +618,32 @@ mod tests {
         .is_err());
     }
     #[test]
+    fn refused_transition_record_on_padded_deck_leaves_book_unchanged() {
+        // Seeded: book-level validation refuses (padded deck)
+        // only after record_entry has pushed the new entry.
+        let mut book = SlideTransitionsBook::demo();
+        book.deck = " Q1 Review ".into();
+        let before = book.clone();
+        assert!(book.apply_record("3|wipe|500|on-click|0|none|no").is_err());
+        assert_eq!(book, before, "refused record must not stick");
+    }
+    #[test]
+    fn refused_transition_retime_on_padded_deck_leaves_book_unchanged() {
+        let mut book = SlideTransitionsBook::demo();
+        book.deck = " Q1 Review ".into();
+        let before = book.clone();
+        assert!(book.apply_record("retime:1:900").is_err());
+        assert_eq!(book, before, "refused retime must not stick");
+    }
+    #[test]
+    fn refused_transition_advance_on_padded_deck_leaves_book_unchanged() {
+        let mut book = SlideTransitionsBook::demo();
+        book.deck = " Q1 Review ".into();
+        let before = book.clone();
+        assert!(book.apply_record("advance:1:after:3000").is_err());
+        assert_eq!(book, before, "refused advance must not stick");
+    }
+    #[test]
     fn encode_decode_corrupt_and_persistence_0600() {
         let book = SlideTransitionsBook::demo();
         assert_eq!(SlideTransitionsBook::decode(&book.encode()).unwrap(), book);
