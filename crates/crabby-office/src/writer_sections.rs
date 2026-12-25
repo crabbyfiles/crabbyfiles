@@ -272,7 +272,17 @@ impl WriterSectionsBook {
         Ok(book)
     }
     /// Record one entry, or a named step (see module docs).
+    /// Transactional: a refused record leaves the book unchanged.
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
+        // Run on a candidate clone and swap in only on success, so a
+        // record or step refused by book-level validation leaves the
+        // book unchanged instead of sticking the pushed/updated entry.
+        let mut candidate = self.clone();
+        let lines = candidate.apply_record_candidate(spec)?;
+        *self = candidate;
+        Ok(lines)
+    }
+    fn apply_record_candidate(&mut self, spec: &str) -> Result<Vec<String>, String> {
         let spec = spec.trim();
         if let Some(rest) = spec.strip_prefix("set-header:") {
             let Some((name, text)) = rest.split_once(':') else {
@@ -654,5 +664,45 @@ mod tests {
             assert!(save_writer_sections(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn apply_record_refusal_leaves_book_unchanged() {
+        // Padded document makes whole-book validate() refuse after the
+        // entry/step mutation; a refused apply_record must not stick.
+        let mut book = WriterSectionsBook::demo();
+        book.document = " Annual Report ".into();
+        let before = book.clone();
+        assert!(book
+            .apply_record("Extra|15|16|portrait|A4|H|F|continue|1")
+            .is_err());
+        assert_eq!(book, before, "refused record_entry left entry stuck");
+
+        let mut book = WriterSectionsBook::demo();
+        book.document = " Annual Report ".into();
+        let before = book.clone();
+        assert!(book.apply_record("set-header:Front:New Header").is_err());
+        assert_eq!(book, before, "refused set-header left Front mutated");
+        assert_eq!(
+            book.entries
+                .iter()
+                .find(|e| e.name == "Front")
+                .unwrap()
+                .header_text,
+            "-"
+        );
+
+        let mut book = WriterSectionsBook::demo();
+        book.document = " Annual Report ".into();
+        let before = book.clone();
+        assert!(book.apply_record("set-footer:Body:New Footer").is_err());
+        assert_eq!(book, before, "refused set-footer left Body mutated");
+        assert_eq!(
+            book.entries
+                .iter()
+                .find(|e| e.name == "Body")
+                .unwrap()
+                .footer_text,
+            "Page"
+        );
     }
 }

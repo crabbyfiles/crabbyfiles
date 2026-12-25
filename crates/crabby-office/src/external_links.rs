@@ -176,6 +176,29 @@ impl Default for ExternalLinks {
 }
 
 impl ExternalLinks {
+    pub fn validate(&self) -> Result<(), String> {
+        valid_label(&self.document, "document name")?;
+        if self.links.len() > MAX_LINKS {
+            return Err(format!(
+                "external links already record {MAX_LINKS} links; refusing"
+            ));
+        }
+        for (i, link) in self.links.iter().enumerate() {
+            valid_label(&link.name, "name")?;
+            valid_target(&link.target)?;
+            if self.links[..i]
+                .iter()
+                .any(|l| l.name.eq_ignore_ascii_case(&link.name))
+            {
+                return Err(format!(
+                    "external links already record {:?}; refusing a duplicate",
+                    link.name
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn new(document: &str) -> Result<ExternalLinks, String> {
         valid_label(document, "document name")?;
         Ok(ExternalLinks {
@@ -217,6 +240,14 @@ impl ExternalLinks {
     }
 
     pub fn record(&mut self, link: ExternalLink) -> Result<String, String> {
+        let mut candidate = self.clone();
+        let out = candidate.record_candidate(link)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(out)
+    }
+
+    fn record_candidate(&mut self, link: ExternalLink) -> Result<String, String> {
         valid_label(&link.name, "name")?;
         valid_target(&link.target)?;
         if self
@@ -287,6 +318,14 @@ impl ExternalLinks {
     }
 
     pub fn apply_break(&mut self, name: &str) -> Result<Vec<String>, String> {
+        let mut candidate = self.clone();
+        let out = candidate.apply_break_candidate(name)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(out)
+    }
+
+    fn apply_break_candidate(&mut self, name: &str) -> Result<Vec<String>, String> {
         let mut lines = self.break_plan(name)?;
         let link = self.links.iter_mut().find(|l| l.name == name).unwrap();
         link.state = LinkState::Broken;
@@ -323,6 +362,18 @@ impl ExternalLinks {
     }
 
     pub fn apply_update(&mut self, name: &str, new_target: &str) -> Result<Vec<String>, String> {
+        let mut candidate = self.clone();
+        let out = candidate.apply_update_candidate(name, new_target)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(out)
+    }
+
+    fn apply_update_candidate(
+        &mut self,
+        name: &str,
+        new_target: &str,
+    ) -> Result<Vec<String>, String> {
         let mut lines = self.update_plan(name, new_target)?;
         let link = self.links.iter_mut().find(|l| l.name == name).unwrap();
         link.target = new_target.to_string();
@@ -419,7 +470,10 @@ impl ExternalLinks {
                 ));
             }
         }
-        links.ok_or_else(|| "external links file has no document record".into())
+        let links =
+            links.ok_or_else(|| "external links file has no document record".to_string())?;
+        links.validate()?;
+        Ok(links)
     }
 }
 
@@ -488,6 +542,7 @@ pub fn load_external_links(dir: &Path) -> Result<Option<ExternalLinks>, String> 
 }
 
 pub fn save_external_links(dir: &Path, links: &ExternalLinks) -> Result<PathBuf, String> {
+    links.validate()?;
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = external_links_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -622,6 +677,36 @@ mod tests {
             assert!(load_external_links(&dir).is_err());
             assert!(save_external_links(&dir, &links).is_err());
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seed_invalid_book_refuses_mutation_and_save_unchanged() {
+        let mut links = ExternalLinks::demo();
+        links.document = " Quarterly report ".into();
+        links.links.push(ExternalLink {
+            name: "budget WORKBOOK".into(),
+            kind: LinkKind::Data,
+            target: "https://example.invalid/x?token=abc".into(),
+            state: LinkState::Linked,
+        });
+        let snapshot = links.clone();
+        assert!(links.apply_break("Budget workbook").is_err());
+        assert_eq!(links, snapshot);
+        assert!(links
+            .record(ExternalLink {
+                name: "Fresh".into(),
+                kind: LinkKind::Data,
+                target: "shared/fresh.csv".into(),
+                state: LinkState::Linked,
+            })
+            .is_err());
+        assert_eq!(links, snapshot);
+        let dir =
+            std::env::temp_dir().join(format!("crabby-office-links-seed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(save_external_links(&dir, &links).is_err());
+        assert!(!external_links_path(&dir).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

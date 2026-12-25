@@ -280,6 +280,16 @@ impl PresenterViewBook {
     /// Record one slide, or `rehearse:<slide>:<sec>`,
     /// `timer:<slide>:<sec>`, `state:<slide>:<state>`.
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
+        // Transactional: run on a candidate clone and swap
+        // in only on success, so a record or step refused by
+        // book-level validation leaves the book unchanged
+        // instead of sticking the pushed/updated entry.
+        let mut candidate = self.clone();
+        let lines = candidate.apply_record_candidate(spec)?;
+        *self = candidate;
+        Ok(lines)
+    }
+    fn apply_record_candidate(&mut self, spec: &str) -> Result<Vec<String>, String> {
         let spec = spec.trim();
         for (prefix, what) in [
             ("rehearse:", "rehearsal"),
@@ -592,6 +602,63 @@ mod tests {
         assert!(PresenterViewBook::parse_spec("D", "3", "1|0|2|30|0|ready").is_err());
         assert!(PresenterViewBook::parse_spec("D", "3", "1|10|2|30|0|skip").is_err());
         assert!(PresenterViewBook::parse_spec("D", "0", "").is_err());
+    }
+
+    #[test]
+    fn refused_presenter_record_on_padded_deck_leaves_book_unchanged() {
+        let mut book = PresenterViewBook::demo();
+        book.deck = " Q1 Review ".into();
+        let before = book.clone();
+        assert!(book.apply_record("3|25|4|30|0|ready").is_err());
+        assert_eq!(book, before, "refused record must not stick");
+    }
+    #[test]
+    fn refused_presenter_record_on_excess_slide_count_leaves_book_unchanged() {
+        let mut book = PresenterViewBook::demo();
+        book.slide_count = MAX_SLIDE + 1;
+        let before = book.clone();
+        assert!(book.apply_record("3|25|4|30|0|ready").is_err());
+        assert_eq!(book, before, "refused record must not stick");
+    }
+    #[test]
+    fn refused_presenter_record_on_secret_deck_leaves_book_unchanged() {
+        let mut book = PresenterViewBook::demo();
+        book.deck = "password=<redacted>".into();
+        let before = book.clone();
+        assert!(book.apply_record("3|25|4|30|0|ready").is_err());
+        assert_eq!(book, before, "refused record must not stick");
+    }
+    #[test]
+    fn refused_presenter_record_on_invalid_existing_entry_leaves_book_unchanged() {
+        let mut book = PresenterViewBook::demo();
+        book.entries[0].state = "bogus".into();
+        let before = book.clone();
+        assert!(book.apply_record("3|25|4|30|0|ready").is_err());
+        assert_eq!(book, before, "refused record must not stick");
+    }
+    #[test]
+    fn refused_presenter_rehearse_step_on_padded_deck_leaves_book_unchanged() {
+        let mut book = PresenterViewBook::demo();
+        book.deck = " Q1 Review ".into();
+        let before = book.clone();
+        assert!(book.apply_record("rehearse:1:99").is_err());
+        assert_eq!(book, before, "refused rehearse step must not stick");
+    }
+    #[test]
+    fn refused_presenter_timer_step_on_excess_slide_count_leaves_book_unchanged() {
+        let mut book = PresenterViewBook::demo();
+        book.slide_count = MAX_SLIDE + 1;
+        let before = book.clone();
+        assert!(book.apply_record("timer:1:99").is_err());
+        assert_eq!(book, before, "refused timer step must not stick");
+    }
+    #[test]
+    fn refused_presenter_state_step_on_invalid_existing_entry_leaves_book_unchanged() {
+        let mut book = PresenterViewBook::demo();
+        book.entries[0].state = "bogus".into();
+        let before = book.clone();
+        assert!(book.apply_record("state:4:needs-notes").is_err());
+        assert_eq!(book, before, "refused state step must not stick");
     }
 
     #[test]

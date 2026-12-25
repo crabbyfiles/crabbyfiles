@@ -231,6 +231,17 @@ impl ConsolidationBook {
     }
 
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
+        // Transactional: run on a candidate clone and swap
+        // in only on success, so a record refused by
+        // book-level validation leaves the book unchanged
+        // instead of sticking the pushed row.
+        let mut candidate = self.clone();
+        let lines = candidate.apply_record_candidate(spec)?;
+        *self = candidate;
+        Ok(lines)
+    }
+
+    fn apply_record_candidate(&mut self, spec: &str) -> Result<Vec<String>, String> {
         let row = SourceRow::parse_spec(spec)?;
         let line = self.record(row)?;
         self.validate()?;
@@ -607,5 +618,48 @@ mod tests {
             assert!(save_consolidation(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refused_record_on_padded_target_leaves_book_unchanged() {
+        let mut book = ConsolidationBook::demo();
+        book.target = " Q1 Summary".into();
+        let before = book.clone();
+        assert!(book.apply_record("East|Revenue|10").is_err());
+        assert_eq!(book, before);
+    }
+
+    #[test]
+    fn refused_record_on_duplicate_book_leaves_book_unchanged() {
+        let mut book = ConsolidationBook::demo();
+        let duplicate = book.rows[0].clone();
+        book.rows.push(duplicate);
+        let before = book.clone();
+        assert!(book.apply_record("East|Revenue|10").is_err());
+        assert_eq!(book, before);
+    }
+
+    #[test]
+    fn refused_record_on_invalid_existing_row_leaves_book_unchanged() {
+        let mut book = ConsolidationBook::demo();
+        book.rows[0].value = 2e15;
+        let before = book.clone();
+        assert!(book.apply_record("East|Revenue|10").is_err());
+        assert_eq!(book, before);
+    }
+
+    #[test]
+    fn refused_record_on_over_source_book_leaves_book_unchanged() {
+        let mut book = ConsolidationBook::default();
+        for i in 0..=MAX_SOURCES {
+            book.rows.push(SourceRow {
+                source: format!("S{i}"),
+                label: "Revenue".into(),
+                value: 1.0,
+            });
+        }
+        let before = book.clone();
+        assert!(book.apply_record("S0|Costs|5").is_err());
+        assert_eq!(book, before);
     }
 }

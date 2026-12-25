@@ -262,6 +262,13 @@ impl SlideMasterBook {
         Ok(line)
     }
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
+        let mut candidate = self.clone();
+        let lines = candidate.apply_record_candidate(spec)?;
+        *self = candidate;
+        Ok(lines)
+    }
+
+    fn apply_record_candidate(&mut self, spec: &str) -> Result<Vec<String>, String> {
         let line = self.record(MasterLayout::parse_spec(spec)?)?;
         self.validate()?;
         Ok(vec![
@@ -652,5 +659,15 @@ mod tests {
             assert!(save_slide_master(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn refused_apply_record_leaves_book_unchanged() {
+        let mut book = SlideMasterBook::demo();
+        book.deck = " Q1 Review ".into();
+        let snapshot = book.clone();
+        assert!(book
+            .apply_record("Caption|caption|title,image,slide-number|2")
+            .is_err());
+        assert_eq!(book, snapshot);
     }
 }

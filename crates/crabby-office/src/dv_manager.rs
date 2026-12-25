@@ -404,6 +404,18 @@ impl DvManagerBook {
     /// Record one rule, or `reorder:<id>:<priority>`,
     /// `prompt:<id>:<yes|no>`, `alert:<id>:<style>`.
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
+        // Transactional: run on a candidate clone and swap
+        // in only on success, so a record/reorder/prompt/
+        // alert refused by book-level validation leaves the
+        // book unchanged instead of sticking the pushed
+        // rule or the updated priority/prompt/alert.
+        let mut candidate = self.clone();
+        let lines = candidate.apply_record_candidate(spec)?;
+        *self = candidate;
+        Ok(lines)
+    }
+
+    fn apply_record_candidate(&mut self, spec: &str) -> Result<Vec<String>, String> {
         let spec = spec.trim();
         for (prefix, what) in [
             ("reorder:", "priority"),
@@ -758,5 +770,52 @@ mod tests {
             assert!(save_dv_manager(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refused_record_on_invalid_sheet_leaves_book_unchanged() {
+        let mut book = DvManagerBook::demo();
+        book.sheet = " Budget".into();
+        let before = book.clone();
+        assert!(
+            book.apply_record("extra|E2:E9|whole|>=1|9|yes|stop|no")
+                .is_err(),
+            "padded sheet refuses at book validation"
+        );
+        assert_eq!(book, before, "refused record must not stick");
+    }
+    #[test]
+    fn refused_reorder_on_bad_supplied_values_leaves_book_unchanged() {
+        let mut book = DvManagerBook::demo();
+        book.values = "B2=1,B2=2".into();
+        let before = book.clone();
+        assert!(
+            book.apply_record("reorder:qty:9").is_err(),
+            "duplicate supplied cell refuses at book validation"
+        );
+        assert_eq!(book, before, "refused reorder must not stick");
+    }
+    #[test]
+    fn refused_prompt_on_duplicate_book_leaves_book_unchanged() {
+        let mut book = DvManagerBook::demo();
+        let dup = book.entries[0].clone();
+        book.entries.push(dup);
+        let before = book.clone();
+        assert!(
+            book.apply_record("prompt:colour:yes").is_err(),
+            "pre-existing duplicate refuses at book validation"
+        );
+        assert_eq!(book, before, "refused prompt change must not stick");
+    }
+    #[test]
+    fn refused_alert_on_invalid_sheet_leaves_book_unchanged() {
+        let mut book = DvManagerBook::demo();
+        book.sheet = "Budget ".into();
+        let before = book.clone();
+        assert!(
+            book.apply_record("alert:colour:stop").is_err(),
+            "padded sheet refuses at book validation"
+        );
+        assert_eq!(book, before, "refused alert change must not stick");
     }
 }
