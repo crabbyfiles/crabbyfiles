@@ -418,7 +418,7 @@ fn modifier_letter_ascii(c: char) -> Option<char> {
 /// forms that map to plain ASCII alphanumerics (circled
 /// digits U+2460..=U+2473 and U+24EA, circled numbers
 /// 21..=50 at U+3251..=U+325F and U+32B1..=U+32BF,
-/// circled letters
+/// segmented digits U+1FBF0..=U+1FBF9, circled letters
 /// U+24B6..=U+24E9, squared capitals U+1F130..=U+1F149,
 /// superscript/subscript digits and the ASCII letters of
 /// that block), and the mathematical alphanumeric
@@ -502,6 +502,12 @@ fn decode_host_spelling(host: &str) -> Option<String> {
             }
             '\u{32b1}'..='\u{32bf}' => {
                 mapped.push_str(&(c as u32 - 0x32b1 + 36).to_string());
+            }
+            // Segmented digits (seven-segment display
+            // forms; the neighbours U+1FBEF and U+1FBFA
+            // map to no digit and stay unmapped).
+            '\u{1fbf0}'..='\u{1fbf9}' => {
+                mapped.push(char::from_u32(c as u32 - 0x1fbf0 + '0' as u32).unwrap_or(c))
             }
             // Circled capitals, circled smalls, squared capitals.
             '\u{24b6}'..='\u{24cf}' => {
@@ -2956,6 +2962,75 @@ mod tests {
             "https://example.\u{3251}/a",
             "https://example.\u{32bf}/a",
             "https://example.123\u{3251}/a",
+        ] {
+            assert!(parse_absolute(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn segmented_digit_host_spellings_canonicalize() {
+        // Segmented digits (U+1FBF0..=U+1FBF9, the
+        // seven-segment display forms) are another digit
+        // style UTS46 maps to plain ASCII in
+        // domain-to-ASCII, like the circled, super/
+        // subscript, and mathematical digits above, so
+        // they are the same host as the ASCII spelling,
+        // never a distinct origin -- and segmented
+        // loopback is loopback, not a public domain.
+        // (Verified against Node's WHATWG URL parser,
+        // codepoint by codepoint: every one of the ten
+        // maps to its digit; the neighbours U+1FBEF and
+        // U+1FBFA stay distinct in Node and refused
+        // here.)
+        for offset in 0..=9u32 {
+            let c = char::from_u32(0x1fbf0 + offset).unwrap();
+            let raw = format!("https://{c}.example.com/a");
+            let u = parse_absolute(&raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, format!("{offset}.example.com"), "{raw}");
+            assert!(!u.is_local(), "{raw}");
+        }
+        // Percent-encoded UTF-8 forms decode, then map
+        // (both ends of the block).
+        for (raw, host) in [
+            ("https://%f0%9f%af%b0.example.com/a", "0.example.com"),
+            ("https://%f0%9f%af%b9.example.com/a", "9.example.com"),
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, host, "{raw}");
+        }
+        // Mapping happens before IPv4 parsing, so a
+        // segmented octet is that octet -- including the
+        // inet_aton two-part form -- and loopback
+        // spelled with them classifies local in every
+        // entry point.
+        for (raw, host) in [
+            (
+                "http://\u{1fbf1}\u{1fbf2}\u{1fbf7}.\u{1fbf0}.\u{1fbf0}.\u{1fbf1}/app",
+                "127.0.0.1",
+            ),
+            ("http://127.0.0.\u{1fbf1}/app", "127.0.0.1"),
+            ("http://127.\u{1fbf1}/app", "127.0.0.1"),
+            ("http://\u{1fbf1}.1/app", "1.0.0.1"),
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, host, "{raw}");
+        }
+        assert!(parse_absolute("http://127.0.0.\u{1fbf1}/app")
+            .unwrap()
+            .is_local());
+        assert!(is_local_host("127.0.0.\u{1fbf1}"));
+        // Mapping also happens before the
+        // ends-in-a-number rule, so a segmented-digit
+        // TLD cannot smuggle a numeric-ending host past
+        // it: `example.1` is an invalid URL in Node, and
+        // so is this spelling.
+        for bad in [
+            "https://example.\u{1fbf1}/a",
+            "https://example.123\u{1fbf1}/a",
+            // Neighbours of the block map to no digit
+            // and stay refused, never a distinct host.
+            "https://\u{1fbef}.example.com/a",
+            "https://\u{1fbfa}.example.com/a",
         ] {
             assert!(parse_absolute(bad).is_none(), "{bad}");
         }
