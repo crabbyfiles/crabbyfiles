@@ -175,6 +175,10 @@ pub struct StoreState {
     /// accepted. A fetched manifest older than this is a rollback
     /// replay and is refused even if its signature verifies.
     pub last_seen_manifest_epoch: Option<i64>,
+    /// SHA-256 hex of the accepted manifest at that epoch:
+    /// a different manifest stamped the same second is a
+    /// replay variant, refused across restarts too.
+    pub last_seen_manifest_digest: Option<String>,
     pub installed: BTreeMap<String, Version>,
     pub history: BTreeMap<String, VersionHistory>,
     /// Per-app pin: offers beyond this version are held
@@ -202,6 +206,7 @@ impl Default for StoreState {
         Self {
             channel: Channel::Stable,
             last_seen_manifest_epoch: None,
+            last_seen_manifest_digest: None,
             installed: BTreeMap::new(),
             history: BTreeMap::new(),
             pinned: BTreeMap::new(),
@@ -320,6 +325,9 @@ impl StoreState {
         let mut s = format!("{HEADER_V2}\nchannel: {}\n", self.channel.name());
         if let Some(epoch) = self.last_seen_manifest_epoch {
             s.push_str(&format!("last-seen-manifest-epoch: {epoch}\n"));
+        }
+        if let Some(digest) = &self.last_seen_manifest_digest {
+            s.push_str(&format!("last-seen-manifest-digest: {digest}\n"));
         }
         for (id, version) in &self.installed {
             s.push_str(&format!("installed: {id}|{}\n", version.raw));
@@ -447,6 +455,18 @@ impl StoreState {
                     return Err(bad("bad epoch"));
                 }
                 state.last_seen_manifest_epoch = Some(epoch);
+            } else if let Some(v) = line.strip_prefix("last-seen-manifest-digest: ") {
+                if state.last_seen_manifest_digest.is_some() {
+                    return Err(bad("duplicate last-seen-manifest-digest"));
+                }
+                if v.len() != 64
+                    || !v
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return Err(bad("bad manifest digest"));
+                }
+                state.last_seen_manifest_digest = Some(v.to_string());
             } else if let Some(v) = line.strip_prefix("installed: ") {
                 let (id, version) = v
                     .split_once('|')
@@ -628,7 +648,7 @@ impl StoreState {
     ) {
         // Only real timestamps journal: a caller without a clock
         // (epoch <= 0) records state, not a fake activity time.
-        if epoch <= 0 {
+        if epoch <= 0 || epoch > MAX_STATE_EPOCH {
             return;
         }
         self.journal.push(JournalEntry {
@@ -907,7 +927,9 @@ impl StoreState {
     /// 1..=90 days so a stray click cannot hold updates for
     /// years). Returns the hold expiry.
     pub fn hold_updates(&mut self, now_unix: i64, days: i64) -> i64 {
-        let until = now_unix.saturating_add(days.clamp(1, 90) * 86_400);
+        let until = now_unix
+            .saturating_add(days.clamp(1, 90) * 86_400)
+            .clamp(0, MAX_STATE_EPOCH);
         self.hold_until_unix = Some(until);
         self.push_journal(now_unix, JournalKind::HoldSet, "", None, None);
         until
@@ -957,11 +979,42 @@ impl StoreState {
         if !(0..=MAX_STATE_EPOCH).contains(&generated_at_epoch) {
             return;
         }
+        if self
+            .last_seen_manifest_epoch
+            .is_some_and(|last| generated_at_epoch > last)
+        {
+            // Clock advanced past the digested manifest: the
+            // old digest no longer names the accepted one.
+            self.last_seen_manifest_digest = None;
+        }
         self.last_seen_manifest_epoch = Some(
             self.last_seen_manifest_epoch
                 .map(|last| last.max(generated_at_epoch))
                 .unwrap_or(generated_at_epoch),
         );
+    }
+
+    /// Advance the anti-rollback clock and bind it to the
+    /// accepted manifest's digest (64 lowercase hex).
+    pub fn note_accepted_manifest_digest(&mut self, epoch: i64, digest: &str) {
+        if !(0..=MAX_STATE_EPOCH).contains(&epoch)
+            || digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return;
+        }
+        match self.last_seen_manifest_epoch {
+            Some(last) if epoch < last => {}
+            Some(last) if epoch == last => {
+                self.last_seen_manifest_digest = Some(digest.to_string());
+            }
+            _ => {
+                self.last_seen_manifest_epoch = Some(epoch);
+                self.last_seen_manifest_digest = Some(digest.to_string());
+            }
+        }
     }
 
     /// Natural rollback target for an installed app, if history

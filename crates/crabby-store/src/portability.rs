@@ -240,6 +240,12 @@ pub fn apply_import(
         current.last_seen_manifest_epoch,
         incoming.last_seen_manifest_epoch,
     );
+    // Digest follows the winning epoch; on a tie the local
+    // accepted digest wins (an imported same-second variant
+    // must not rebind the anti-rollback clock).
+    if incoming.last_seen_manifest_epoch > current.last_seen_manifest_epoch {
+        out.last_seen_manifest_digest = incoming.last_seen_manifest_digest.clone();
+    }
     match policy {
         ImportPolicy::Replace => {
             out.channel = incoming.channel.clone();

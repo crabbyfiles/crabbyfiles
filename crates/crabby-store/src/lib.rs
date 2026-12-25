@@ -1439,6 +1439,15 @@ impl Store {
                 self.rolling_back.remove(app_id);
             }
         }
+        // Failure from Queued: the pure transition cannot know
+        // the replaced version (Queued carries only the target),
+        // so stamp the remembered one or dismiss/retry would
+        // lose a real install and admit a downgrade.
+        if let InstallState::Failed { installed, .. } = &mut next {
+            if installed.is_none() {
+                *installed = self.updating_from.get(app_id).cloned();
+            }
+        }
         // Stamp the remembered replaced-version onto busy states.
         if let InstallState::Downloading { updating_from, .. } = &mut next {
             if updating_from.is_none() {
@@ -3034,7 +3043,23 @@ pub fn merge_remote_catalog(base: &Catalog, manifest: &Manifest, source_label: &
                 .to_string(),
             highlights: vec![entry.release_notes.clone()],
         });
-        if let Some(app) = apps.iter_mut().find(|a| a.id == entry.app_id) {
+        // App identity is case-insensitive: a case-variant
+        // manifest entry is the same app, never a second
+        // catalog entry whose fresh state bypasses the
+        // installed record's downgrade protection. An
+        // ambiguous catalog (case-variant duplicates) merges
+        // into neither.
+        let matches = apps
+            .iter()
+            .filter(|a| a.id.eq_ignore_ascii_case(&entry.app_id))
+            .count();
+        if matches > 1 {
+            continue;
+        }
+        if let Some(app) = apps
+            .iter_mut()
+            .find(|a| a.id.eq_ignore_ascii_case(&entry.app_id))
+        {
             let newer = app.version.as_ref().is_none_or(|v| entry.version >= *v);
             if newer {
                 app.version = Some(entry.version.clone());

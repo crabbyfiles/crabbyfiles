@@ -147,6 +147,53 @@ pub struct DownloadQueue {
     pub entries: Vec<QueueEntry>,
 }
 
+/// Credential-shaped free text must never persist in a
+/// failure reason (echoed in labels, saved to disk). One
+/// shared check for `fail`, decode, and therefore save.
+fn credential_shaped(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if [
+        "password=",
+        "password:",
+        "token=",
+        "token:",
+        "secret=",
+        "secret:",
+        "api_key=",
+        "api-key=",
+        "api-key:",
+        "apikey=",
+        "private key",
+        "bearer ",
+        "basic ",
+        "authorization:",
+        "authorization=",
+        "sig=",
+        "signature=",
+        "x-amz-",
+        "access_token",
+        "refresh_token",
+        "client_secret",
+        "passwd=",
+        "pwd=",
+    ]
+    .iter()
+    .any(|m| lower.contains(m))
+    {
+        return true;
+    }
+    // URL userinfo or any query string: signed URLs carry
+    // their credential there.
+    if let Some(pos) = lower.find("://") {
+        let rest = &lower[pos + 3..];
+        let authority = rest.split('/').next().unwrap_or("");
+        if authority.contains('@') || rest.contains('?') {
+            return true;
+        }
+    }
+    false
+}
+
 fn valid_version(version: &str) -> bool {
     // Canonical manifest version only: "..", "+", "01.0.0"
     // are not versions a verified manifest can carry.
@@ -186,6 +233,17 @@ impl DownloadQueue {
         if !(-100..=100).contains(&priority) {
             return Err("queue priority must be -100..=100".into());
         }
+        // Duplicate validation before any eviction: a refused
+        // enqueue must not delete terminal history.
+        if self
+            .entries
+            .iter()
+            .any(|e| e.app_id.eq_ignore_ascii_case(app_id) && !e.state.is_terminal())
+        {
+            return Err(format!(
+                "{app_id} already has a non-terminal queue entry; cancel or finish it first"
+            ));
+        }
         if self.entries.len() >= MAX_QUEUE_ENTRIES {
             // Terminal entries must not brick the queue forever:
             // drop the oldest finished records to make room.
@@ -201,19 +259,6 @@ impl DownloadQueue {
                     }
                 }
             }
-        }
-        // App ids become directory names, so duplicates are
-        // case-insensitive (matching decode): `Com.Example.App`
-        // must not queue a second download beside
-        // `com.example.app`.
-        if self
-            .entries
-            .iter()
-            .any(|e| e.app_id.eq_ignore_ascii_case(app_id) && !e.state.is_terminal())
-        {
-            return Err(format!(
-                "{app_id} already has a non-terminal queue entry; cancel or finish it first"
-            ));
         }
         let entry = QueueEntry {
             app_id: app_id.to_string(),
@@ -386,18 +431,7 @@ impl DownloadQueue {
         }
         // Persisted and echoed back: never store credential-
         // shaped failure text.
-        let lower = reason.to_ascii_lowercase();
-        if [
-            "password=",
-            "token=",
-            "secret=",
-            "api_key=",
-            "private key",
-            "bearer ",
-        ]
-        .iter()
-        .any(|m| lower.contains(m))
-        {
+        if credential_shaped(reason) {
             return Err("failure reason carries credential-shaped material; refusing".into());
         }
         let entry = self.entry_mut(app_id)?;
@@ -660,6 +694,7 @@ impl DownloadQueue {
                     .last_error
                     .chars()
                     .any(|c| c.is_control() || crate::is_format_char(c))
+                || credential_shaped(&entry.last_error)
                 || !combo_ok
             {
                 return Err(format!("queue record {line:?} is invalid"));

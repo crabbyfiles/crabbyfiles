@@ -585,7 +585,16 @@ pub fn resolve_install(
             (Some(entry), Some(have)) => entry.revocation(have),
             _ => None,
         };
+        // Below the signed security floor is not satisfied
+        // either: the plan must move to the offered build
+        // (or block naming the floor), never proceed on a
+        // build the publisher declared unsafe.
+        let below_floor = match (offered_e, installed_v) {
+            (Some(entry), Some(have)) => entry.below_security_floor(have),
+            _ => false,
+        };
         let satisfied_by_installed = installed_revoked.is_none()
+            && !below_floor
             && installed_v.is_some_and(|v| min.as_ref().is_none_or(|m| v >= m));
         if satisfied_by_installed && !is_requested {
             // A dependency already present at a good version is
@@ -648,6 +657,18 @@ pub fn resolve_install(
                         format!(
                             "{app} offered v{} is not newer than installed {inst} (no downgrade/reinstall)",
                             entry.version
+                        ),
+                    );
+                } else if below_floor {
+                    blocker(
+                        &mut plan,
+                        format!(
+                            "{app} v{inst} is below the signed security floor {}, and no newer clean build is offered",
+                            entry
+                                .security_floor
+                                .as_ref()
+                                .map(|f| f.raw.as_str())
+                                .unwrap_or("?")
                         ),
                     );
                 } else if let Some(revoked) = installed_revoked {
@@ -776,6 +797,8 @@ pub fn resolve_install_full(
             version: e.version.clone(),
             size_bytes: e.size_bytes,
             revoked: e.revocation(&e.version).is_some(),
+            revoked_versions: e.revoked.iter().map(|r| r.version.clone()).collect(),
+            security_floor: e.security_floor.clone(),
             conflicts_with: e.conflicts_with.clone(),
         })
         .collect();

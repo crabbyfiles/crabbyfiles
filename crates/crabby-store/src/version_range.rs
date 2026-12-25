@@ -1094,6 +1094,12 @@ pub struct OfferedApp {
     pub version: Version,
     pub size_bytes: u64,
     pub revoked: bool,
+    /// Every signed-revoked version, not just the offered
+    /// one: an installed revoked build is never satisfied.
+    pub revoked_versions: Vec<Version>,
+    /// Signed security floor: an installed build below it
+    /// is never satisfied.
+    pub security_floor: Option<Version>,
     pub conflicts_with: Vec<String>,
 }
 
@@ -1259,13 +1265,20 @@ pub fn plan_optional(
         }
         if let Some(version) = installed_map.get(app) {
             if explicit || range.matches(version) {
-                // A revoked installed build is never "satisfied".
-                if let Some(offer) = offered_map.get(app) {
-                    if offer.revoked && offer.version == **version {
-                        return Err(format!("{app} {} is revoked", offer.version.raw));
-                    }
+                // A revoked or below-floor installed build is
+                // never "satisfied": fall through to the
+                // offered build (clean update) or its refusal.
+                let unsafe_installed = offered_map.get(app).is_some_and(|offer| {
+                    (offer.revoked && offer.version == **version)
+                        || offer.revoked_versions.iter().any(|r| r == *version)
+                        || offer
+                            .security_floor
+                            .as_ref()
+                            .is_some_and(|floor| *version < floor)
+                });
+                if !unsafe_installed {
+                    return Ok(((*version).clone(), InclusionAction::AlreadySatisfied, 0));
                 }
-                return Ok(((*version).clone(), InclusionAction::AlreadySatisfied, 0));
             }
         }
         let Some(offer) = offered_map.get(app) else {
@@ -1694,6 +1707,8 @@ pub fn offered_from_manifest(manifest: &Manifest) -> Vec<OfferedApp> {
             version: entry.version.clone(),
             size_bytes: entry.size_bytes,
             revoked: entry.offered_revoked(),
+            revoked_versions: entry.revoked.iter().map(|r| r.version.clone()).collect(),
+            security_floor: entry.security_floor.clone(),
             conflicts_with: entry.conflicts_with.clone(),
         })
         .collect()
@@ -1778,6 +1793,8 @@ mod tests {
             version: v(version),
             size_bytes: bytes,
             revoked: false,
+            revoked_versions: vec![],
+            security_floor: None,
             conflicts_with: vec![],
         }
     }

@@ -128,6 +128,30 @@ impl BundleDepthEntry {
         if self.pending != "-" {
             valid_text(&self.pending, "bundle depth pending", 96)?;
         }
+        // Pending residue must match the state: active/updated
+        // carry none, gift-pending carries no cents, update/
+        // refund pending carry a positive amount.
+        match self.state.as_str() {
+            "active" | "updated" if self.pending != "-" || self.pending_cents != 0 => {
+                return Err(format!(
+                    "bundle depth {:?} is {} with pending residue; refusing",
+                    self.bundle_id, self.state
+                ));
+            }
+            "gift-pending" if self.pending_cents != 0 => {
+                return Err(format!(
+                    "bundle depth {:?} is gift-pending with pending cents; refusing",
+                    self.bundle_id
+                ));
+            }
+            "update-pending" | "partially-refunded" if self.pending_cents == 0 => {
+                return Err(format!(
+                    "bundle depth {:?} is {} with no pending amount; refusing",
+                    self.bundle_id, self.state
+                ));
+            }
+            _ => {}
+        }
         match self.state.as_str() {
             "update-pending" | "gift-pending" if self.pending == "-" => {
                 return Err(format!(
@@ -485,6 +509,16 @@ impl BundleDepthBook {
                 format!("Gift recorded: {line}; recipient {recipient:?} in the model."),
                 note.into(),
             ]);
+        }
+        // A new bundle starts active; born gifted/refunded/
+        // pending would bypass the lifecycle steps
+        // (persisted history still decodes via parse_spec).
+        let entry = BundleDepthEntry::parse_spec(spec)?;
+        if entry.state != "active" {
+            return Err(format!(
+                "bundle {:?} is new; record it active first (refusing born-{})",
+                entry.bundle_id, entry.state
+            ));
         }
         let line = self.record_entry(spec)?;
         self.validate()?;

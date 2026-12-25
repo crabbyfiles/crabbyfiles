@@ -12750,10 +12750,129 @@ fn print_once() {
 // ------------------------------------------------------------- remote CLI
 
 fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    // A flag-like next token is never a value: `--member
+    // --confirm` must not treat the confirmation as the
+    // member label (run_cli refuses it outright as well).
     args.windows(2)
-        .find(|w| w[0] == flag)
+        .find(|w| w[0] == flag && !w[1].starts_with("--"))
         .map(|w| w[1].as_str())
 }
+
+/// Flags that consume the next argv token as their value.
+const VALUE_FLAGS: &[&str] = &[
+    "--addon-own",
+    "--addon-plan",
+    "--addon-record",
+    "--addons-quote",
+    "--alt",
+    "--app-id",
+    "--apply-delta",
+    "--author",
+    "--base-dir",
+    "--base-file",
+    "--body",
+    "--bundle-depth-record",
+    "--bundle-plan",
+    "--bundle-quote",
+    "--bundle-record",
+    "--cache-dir",
+    "--category",
+    "--channel",
+    "--check-remote",
+    "--collection",
+    "--compat-check",
+    "--compat-device",
+    "--compat-require",
+    "--currency",
+    "--decision",
+    "--delta-url",
+    "--denomination",
+    "--detail-media",
+    "--detail-permission",
+    "--detail-plan",
+    "--detail-privacy",
+    "--dev-verif-record",
+    "--dl-hist-record",
+    "--download",
+    "--download-queue-apply",
+    "--edition",
+    "--editorial-add",
+    "--editorial-plan",
+    "--editorial-record",
+    "--editorial-transition",
+    "--facets-filter",
+    "--facets-record",
+    "--family-record",
+    "--free-disk-bytes",
+    "--from-version",
+    "--generate-signing-key",
+    "--gift-plan",
+    "--gift-validate",
+    "--grant-record",
+    "--grants-as-of",
+    "--home",
+    "--import-state",
+    "--install-dir",
+    "--install-staged",
+    "--installed-version",
+    "--kind",
+    "--label",
+    "--make-delta",
+    "--manifest-file",
+    "--manifest-url",
+    "--max-manifest-age-days",
+    "--member",
+    "--members",
+    "--name",
+    "--new-notes",
+    "--notes-app",
+    "--notes-record",
+    "--now",
+    "--old-notes",
+    "--out",
+    "--owned",
+    "--owner",
+    "--parental-profile",
+    "--parental-rating",
+    "--policy",
+    "--policy-file",
+    "--preorder-cancel",
+    "--preorder-offer",
+    "--preorder-plan",
+    "--preorder-reserve",
+    "--preorder-transition",
+    "--price-alert",
+    "--price-cents",
+    "--price-record",
+    "--pubkey",
+    "--pubkey-from-seed-file",
+    "--purpose",
+    "--ratings-hist-record",
+    "--region-record",
+    "--response-record",
+    "--review-moderate",
+    "--review-submit",
+    "--seed-file",
+    "--sharing-plan",
+    "--sharing-record",
+    "--sign-manifest",
+    "--sizes",
+    "--source",
+    "--stage-dir",
+    "--stars",
+    "--state",
+    "--storage-measure",
+    "--storage-record",
+    "--subs-record",
+    "--target-cents",
+    "--title",
+    "--to-version",
+    "--today",
+    "--upd-sched-record",
+    "--use",
+    "--version",
+    "--wishlist-toggle",
+];
 
 fn installed_set(args: &[String]) -> Result<Vec<(String, Version)>, String> {
     // Real persisted installs only; the GUI preview seed is never
@@ -13266,6 +13385,29 @@ fn format_offline_bundle(plan: &OfflineBundlePlan) -> Vec<String> {
 fn run_cli(args: &[String]) -> Option<i32> {
     let has = |flag: &str| args.iter().any(|a| a == flag);
     let result: Result<(), String> = (|| {
+        // Value flags must have a non-flag value, and
+        // record/plan singletons given twice refuse instead
+        // of silently applying the first.
+        for (i, arg) in args.iter().enumerate() {
+            if VALUE_FLAGS.contains(&arg.as_str()) {
+                match args.get(i + 1) {
+                    Some(v) if !v.starts_with("--") => {}
+                    _ => return Err(format!("{arg} needs a value")),
+                }
+            }
+        }
+        for flag in VALUE_FLAGS {
+            if (flag.ends_with("-record")
+                || flag.ends_with("-plan")
+                || matches!(
+                    *flag,
+                    "--member" | "--owner" | "--state" | "--price-alert" | "--owned"
+                ))
+                && args.iter().filter(|a| a == flag).count() > 1
+            {
+                return Err(format!("{flag} given more than once"));
+            }
+        }
         // Single-value flags given twice are ambiguous; refuse
         // instead of silently taking the first (--installed is
         // the documented repeatable exception).

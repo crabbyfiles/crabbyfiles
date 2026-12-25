@@ -92,13 +92,6 @@ fn bounded(value: u64, max: u64, what: &str) -> Result<(), String> {
         Ok(())
     }
 }
-fn yes_no(value: &str, what: &str) -> Result<bool, String> {
-    match value {
-        "yes" => Ok(true),
-        "no" => Ok(false),
-        _ => Err(format!("{what} {value:?} wants yes|no; refusing")),
-    }
-}
 
 pub const CHECKS: [&str; 6] = ["identity", "tax", "payout", "signing", "support", "privacy"];
 pub const STATES: [&str; 5] = ["missing", "submitted", "verified", "rejected", "expired"];
@@ -257,6 +250,42 @@ impl DeveloperVerificationBook {
     }
     /// Record one entry, or a step: `state:<check>:<state>` with legal transitions.
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
+        // Evidence step: `evidence:<check>:<label>` records
+        // evidence and submits, so a missing check is not a
+        // dead end (missing must carry "-" until then).
+        if let Some(rest) = spec.strip_prefix("evidence:") {
+            let (check, label) = rest
+                .split_once(':')
+                .ok_or_else(|| "evidence step wants evidence:<check>:<label>".to_string())?;
+            let snapshot = self.clone();
+            let entry = self
+                .entries
+                .iter_mut()
+                .find(|e| e.check == check)
+                .ok_or_else(|| format!("no verification check {check} recorded; refusing"))?;
+            if !matches!(entry.state.as_str(), "missing" | "rejected" | "expired") {
+                return Err(format!(
+                    "verification check {check} is {}; evidence step needs missing/rejected/expired",
+                    entry.state
+                ));
+            }
+            entry.evidence = label.into();
+            entry.state = "submitted".into();
+            if let Err(e) = self.validate() {
+                *self = snapshot;
+                return Err(e);
+            }
+            let line = self
+                .entries
+                .iter()
+                .find(|e| e.check == check)
+                .map(|e| e.line())
+                .unwrap_or_default();
+            return Ok(vec![
+                format!("Updated {line} for developer {:?}.", self.developer),
+                "Recorded developer-verification plan only: nothing was submitted or verified by a server.".into(),
+            ]);
+        }
         if let Some(rest) = spec.strip_prefix("state:") {
             let (check, value) = rest
                 .rsplit_once(':')
@@ -302,8 +331,29 @@ impl DeveloperVerificationBook {
             self.validate()?;
             return Ok(vec![format!("Updated {line} for developer {:?}.", self.developer), "Recorded developer-verification plan only: nothing was submitted or verified by a server.".into()]);
         }
-        let line = self.record_entry(spec)?;
-        self.validate()?;
+        // A new check starts missing or submitted; born
+        // verified/rejected/expired would bypass the
+        // transition + expiry gates (persisted history
+        // still decodes via parse_spec).
+        let entry = VerificationCheck::parse_spec(spec)?;
+        if !matches!(entry.state.as_str(), "missing" | "submitted") {
+            return Err(format!(
+                "verification check {} is new; record it missing/submitted first (refusing born-{})",
+                entry.check, entry.state
+            ));
+        }
+        let snapshot = self.clone();
+        let line = match self.record_entry(spec) {
+            Ok(line) => line,
+            Err(e) => {
+                *self = snapshot;
+                return Err(e);
+            }
+        };
+        if let Err(e) = self.validate() {
+            *self = snapshot;
+            return Err(e);
+        }
         Ok(vec![format!("Recorded {line} in {:?}.", self.developer), "Recorded developer-verification plan only: nothing was submitted or verified by a server.".into()])
     }
     pub fn ordered(&self) -> Vec<&VerificationCheck> {
