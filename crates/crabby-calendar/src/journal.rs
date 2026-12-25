@@ -360,7 +360,18 @@ fn format_ics_datetime(dt: DateTime, all_day: bool) -> String {
 
 fn unfold(text: &str) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
-    for raw in text.lines() {
+    // Bound total work: hostile documents cannot allocate a
+    // line vector proportional to an unbounded input.
+    for raw in text.lines().take(200_000) {
+        let raw = if raw.len() > 65_536 {
+            let mut end = 65_536;
+            while !raw.is_char_boundary(end) {
+                end -= 1;
+            }
+            &raw[..end]
+        } else {
+            raw
+        };
         if (raw.starts_with(' ') || raw.starts_with('\t')) && !lines.is_empty() {
             let last = lines.last_mut().unwrap();
             if last.len() < MAX_JOURNAL_TEXT * 2 {

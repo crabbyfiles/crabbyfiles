@@ -145,6 +145,16 @@ pub fn bidi_class(c: char) -> BidiClass {
         | '\u{06d6}'..='\u{06dc}'
         | '\u{20d0}'..='\u{20f0}'
         | '\u{fe20}'..='\u{fe2f}' => NSM,
+        // Canonical invisible-format set is BN (proof9):
+        // deprecated formats, tags, Egyptian controls and
+        // noncharacters defaulted to strong L and set the
+        // paragraph direction. Before the script arms:
+        // U+08E2 sits inside the Arabic block range below.
+        _ if crate::unicode_audit::is_invisible_format(c)
+            && !matches!(c, '\u{200e}' | '\u{200f}' | '\u{061c}') =>
+        {
+            BN
+        }
         // Hebrew letters and punctuation block.
         '\u{05d0}'..='\u{05ea}'
         | '\u{05f0}'..='\u{05f2}'
@@ -168,8 +178,6 @@ pub fn bidi_class(c: char) -> BidiClass {
         | '\u{0750}'..='\u{077f}'
         | '\u{08a0}'..='\u{08ff}'
         | '\u{fe70}'..='\u{fefc}' => AL,
-        // Zero-width / soft hyphen / word joiner: BN.
-        '\u{00ad}' | '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}' => BN,
         // ASCII + general punctuation/symbols: neutral ON.
         '!'..='/'
         | ':'..='@'
@@ -246,6 +254,9 @@ pub struct BidiReport {
     pub formatting_removed: usize,
     pub overflow_embeddings: usize,
     pub base_rtl: bool,
+    /// Input exceeded [`MAX_BIDI_CHARS`]; counts/layout cover
+    /// only the capped prefix.
+    pub truncated: bool,
 }
 
 impl BidiReport {
@@ -257,7 +268,7 @@ impl BidiReport {
             self.max_level,
             self.runs,
             if self.base_rtl { "rtl" } else { "ltr" }
-        )
+        ) + if self.truncated { " (truncated)" } else { "" }
     }
 }
 
@@ -309,12 +320,15 @@ pub fn resolve_levels(
     text: &str,
     base: Option<BaseDirection>,
 ) -> (Vec<(BidiClass, u8)>, BidiReport) {
-    let chars: Vec<char> = text.chars().take(MAX_BIDI_CHARS).collect();
+    let mut chars: Vec<char> = text.chars().take(MAX_BIDI_CHARS + 1).collect();
+    let truncated = chars.len() > MAX_BIDI_CHARS;
+    chars.truncate(MAX_BIDI_CHARS);
     let base_dir = base.unwrap_or_else(|| paragraph_direction(text));
     let base_level = base_dir.level();
     let mut report = BidiReport {
         chars: chars.len(),
         base_rtl: base_dir == BaseDirection::Rtl,
+        truncated,
         ..Default::default()
     };
 
@@ -370,6 +384,10 @@ pub fn resolve_levels(
     }];
     let mut overflow = 0usize; // overflow embeddings/isolates (X6a-ish)
     let mut overflow_isolate = 0usize;
+    // Cumulative overflow count for the report: matching
+    // PDFs/PDIs decrement the live counters, which erased
+    // the fact overflow ever happened (proof26).
+    let mut overflow_total = 0usize;
     for i in 0..chars.len() {
         let top = *stack.last().unwrap_or(&StackEntry {
             level: base_level,
@@ -392,7 +410,10 @@ pub fn resolve_levels(
                             isolate: false,
                         });
                     }
-                    _ => overflow = overflow.saturating_add(1),
+                    _ => {
+                        overflow = overflow.saturating_add(1);
+                        overflow_total = overflow_total.saturating_add(1);
+                    }
                 }
             }
             BidiClass::LRI | BidiClass::RLI | BidiClass::FSI => {
@@ -413,7 +434,10 @@ pub fn resolve_levels(
                             isolate: true,
                         });
                     }
-                    _ => overflow_isolate = overflow_isolate.saturating_add(1),
+                    _ => {
+                        overflow_isolate = overflow_isolate.saturating_add(1);
+                        overflow_total = overflow_total.saturating_add(1);
+                    }
                 }
             }
             BidiClass::PDI => {
@@ -455,7 +479,7 @@ pub fn resolve_levels(
             }
         }
     }
-    report.overflow_embeddings = overflow + overflow_isolate;
+    report.overflow_embeddings = overflow_total;
 
     // Weak resolution W1-W7 (single pass approximations in rule
     // order, over the whole paragraph; level runs are not split
@@ -602,14 +626,16 @@ pub fn resolve_levels(
         if class.is_formatting() || *class == BidiClass::B {
             continue;
         }
+        // Implicit resolution must not exceed MAX_LEVEL
+        // (proof26: explicit 125 + implicit 1 = 126).
         if *level % 2 == 0 {
             match class {
-                BidiClass::R => *level = level.saturating_add(1),
-                BidiClass::EN | BidiClass::AN => *level = level.saturating_add(2),
+                BidiClass::R => *level = level.saturating_add(1).min(MAX_LEVEL),
+                BidiClass::EN | BidiClass::AN => *level = level.saturating_add(2).min(MAX_LEVEL),
                 _ => {}
             }
         } else if matches!(class, BidiClass::L | BidiClass::EN | BidiClass::AN) {
-            *level = level.saturating_add(1);
+            *level = level.saturating_add(1).min(MAX_LEVEL);
         }
     }
     // L1 subset: trailing whitespace / segment separators reset
@@ -628,6 +654,11 @@ pub fn resolve_levels(
         .iter()
         .filter(|&&c| bidi_class(c).is_formatting())
         .count();
+    report.runs = levels
+        .windows(2)
+        .filter(|w| (w[0] % 2) != (w[1] % 2))
+        .count()
+        + usize::from(!levels.is_empty());
     (classes.into_iter().zip(levels).collect(), report)
 }
 
@@ -638,8 +669,11 @@ pub fn visual_order(text: &str, base: Option<BaseDirection>) -> (Vec<VisualChar>
     let chars: Vec<char> = text.chars().take(MAX_BIDI_CHARS).collect();
     let (resolved, mut report) = resolve_levels(text, base);
     let mut items: Vec<VisualChar> = Vec::new();
-    for (i, (&ch, &(class, level))) in chars.iter().zip(resolved.iter()).enumerate() {
-        if class.is_formatting() && bidi_class(ch).is_formatting() {
+    for (i, (&ch, &(_class, level))) in chars.iter().zip(resolved.iter()).enumerate() {
+        // An override rewrites BN to L in resolved classes, so
+        // requiring both let a word joiner survive while
+        // formatting_removed counted it removed (proof13).
+        if bidi_class(ch).is_formatting() {
             continue;
         }
         items.push(VisualChar {
@@ -845,5 +879,50 @@ mod tests {
         assert!(r.rtl_chars >= 3);
         assert!(!r.base_rtl);
         assert!(r.summary().contains("chars"));
+    }
+    #[test]
+    fn proof7_bidi_truncation_reported() {
+        let text = "a".repeat(MAX_BIDI_CHARS + 10);
+        let (_, report) = resolve_levels(&text, None);
+        assert!(report.truncated);
+        assert!(report.runs >= 1);
+        let (_, report) = visual_order(&text, None);
+        assert!(report.truncated);
+        let (_, report) = resolve_levels("abc", None);
+        assert!(!report.truncated);
+    }
+    #[test]
+    fn proof9_format_chars_are_not_strong_l() {
+        for c in [
+            '\u{206a}',
+            '\u{e0041}',
+            '\u{13430}',
+            '\u{fdd0}',
+            '\u{2061}',
+            '\u{fff9}',
+        ] {
+            assert_eq!(bidi_class(c), BidiClass::BN, "U+{:04X}", c as u32);
+            let text = format!("{c}\u{5d0}");
+            assert_eq!(
+                paragraph_direction(&text),
+                BaseDirection::Rtl,
+                "U+{:04X}",
+                c as u32
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_override_does_not_resurrect_word_joiner() {
+        // LRO rewrites BN to L in resolved classes; the joiner was
+        // retained while formatting_removed counted it as removed.
+        let (items, report) = visual_order("\u{202d}\u{2060}a", None);
+        assert_eq!(report.formatting_removed, 2);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(visual_string("\u{202d}\u{2060}a", None), "a");
     }
 }

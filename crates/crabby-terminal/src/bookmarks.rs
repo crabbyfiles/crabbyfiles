@@ -28,12 +28,22 @@ pub const MAX_BOOKMARKS: usize = 256;
 pub const MAX_LABEL_CHARS: usize = 80;
 
 /// One pinned line.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Bookmark {
     /// Absolute line (0 = oldest retained scrollback line).
     pub line: usize,
     /// Optional user label, sanitized; empty = unlabelled.
     pub label: String,
+}
+
+// Label length only (proof26).
+impl std::fmt::Debug for Bookmark {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Bookmark")
+            .field("line", &self.line)
+            .field("label_len", &self.label.len())
+            .finish()
+    }
 }
 
 /// Sanitize a label for display: strip controls, bidi
@@ -42,17 +52,15 @@ pub struct Bookmark {
 pub fn sanitize_label(label: &str) -> String {
     let mut out = String::new();
     let mut last_space = true; // also trims leading space
-    for c in label.chars() {
-        if out.chars().count() >= MAX_LABEL_CHARS {
+                               // Bounded examined input (proof14 late audit).
+    for c in label.chars().take(4096) {
+        // Build a little past the cap so the cluster-safe
+        // truncation below can drop a whole flag/ZWJ
+        // cluster instead of keeping half of it (proof22).
+        if out.chars().count() >= MAX_LABEL_CHARS + 16 {
             break;
         }
-        let hidden = c.is_control()
-            || matches!(c,
-                '\u{200b}'..='\u{200f}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{feff}');
+        let hidden = c.is_control() || crate::proof3::is_spoof_format(c);
         if hidden {
             continue;
         }
@@ -66,12 +74,21 @@ pub fn sanitize_label(label: &str) -> String {
         out.push(c);
         last_space = false;
     }
-    out.trim_end().to_string()
+    crate::width::truncate_chars_cluster_safe(out.trim_end(), MAX_LABEL_CHARS).to_string()
 }
 
 /// A tab's bookmarks, kept sorted by line with at most one
 /// bookmark per line.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+// Debug carries counts/lengths only (proof28).
+impl std::fmt::Debug for BookmarkSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BookmarkSet")
+            .field("marks", &self.marks.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct BookmarkSet {
     marks: Vec<Bookmark>,
 }
