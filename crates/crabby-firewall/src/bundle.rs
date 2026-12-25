@@ -218,6 +218,14 @@ mod fdio {
         Ok(cur)
     }
 
+    fn egid() -> u32 {
+        extern "C" {
+            fn getegid() -> u32;
+        }
+        // SAFETY: plain libc getter.
+        unsafe { getegid() }
+    }
+
     fn same_identity(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
         a.dev() == b.dev()
             && a.ino() == b.ino()
@@ -256,9 +264,11 @@ mod fdio {
         // swapped by another account; do not trust its bytes.
         {
             let meta = dir.metadata().map_err(|e| e.to_string())?;
-            if meta.mode() & 0o002 != 0 && meta.mode() & 0o1000 == 0 {
+            if (meta.mode() & 0o002 != 0 || (meta.mode() & 0o020 != 0 && meta.gid() != egid()))
+                && meta.mode() & 0o1000 == 0
+            {
                 return Err(format!(
-                    "{}: parent directory is world-writable; refusing to trust the file",
+                    "{}: parent directory is group/world-writable; refusing to trust the file",
                     path.display()
                 ));
             }
@@ -274,6 +284,27 @@ mod fdio {
         let meta = handle.metadata().map_err(|e| e.to_string())?;
         if !meta.is_file() {
             return Err(format!("{} is not a regular file", path.display()));
+        }
+        // Group/world-writable or other-owned prefs/audit bytes
+        // could have been planted by another account.
+        if meta.mode() & 0o002 != 0 || (meta.mode() & 0o020 != 0 && meta.gid() != egid()) {
+            return Err(format!(
+                "{} is group/world-writable; refusing to trust it",
+                path.display()
+            ));
+        }
+        {
+            extern "C" {
+                fn geteuid() -> u32;
+            }
+            // SAFETY: plain libc getter.
+            let euid = unsafe { geteuid() };
+            if euid != 0 && meta.uid() != euid {
+                return Err(format!(
+                    "{} is owned by another user; refusing to trust it",
+                    path.display()
+                ));
+            }
         }
         let mut buf = Vec::new();
         (&handle)
@@ -327,6 +358,25 @@ mod fdio {
                 path.display()
             ));
         }
+        if meta.mode() & 0o007 != 0 || (meta.mode() & 0o070 != 0 && meta.gid() != egid()) {
+            return Err(format!(
+                "{} is group/world-accessible; refusing to overwrite it (expected 0600)",
+                path.display()
+            ));
+        }
+        {
+            extern "C" {
+                fn geteuid() -> u32;
+            }
+            // SAFETY: plain libc getter.
+            let euid = unsafe { geteuid() };
+            if euid != 0 && meta.uid() != euid {
+                return Err(format!(
+                    "{} is owned by another user; not overwritten",
+                    path.display()
+                ));
+            }
+        }
         Ok(Some((meta.dev(), meta.ino())))
     }
 
@@ -345,9 +395,11 @@ mod fdio {
         // see) and plant temp names: refuse to persist there.
         {
             let meta = dir.metadata().map_err(|e| e.to_string())?;
-            if meta.mode() & 0o002 != 0 && meta.mode() & 0o1000 == 0 {
+            if (meta.mode() & 0o002 != 0 || (meta.mode() & 0o020 != 0 && meta.gid() != egid()))
+                && meta.mode() & 0o1000 == 0
+            {
                 return Err(format!(
-                    "{}: parent directory is world-writable; refusing to save audit/preferences there",
+                    "{}: parent directory is group/world-writable; refusing to save audit/preferences there",
                     path.display()
                 ));
             }
@@ -1033,10 +1085,20 @@ impl Prefs {
         config_file("CRABBY_FW_PREFS", "prefs.txt")
     }
     pub fn load() -> Prefs {
-        Self::path()
-            .and_then(|p| read_text_bounded(&p, 64 * 1024).ok())
-            .map(|s| Prefs::from_text(&s))
-            .unwrap_or_default()
+        Self::load_checked().unwrap_or_default()
+    }
+    /// Load distinguishing absent (defaults) from unreadable/
+    /// oversized/symlinked (error the caller must surface and
+    /// must not blindly overwrite).
+    pub fn load_checked() -> Result<Prefs, String> {
+        let Some(path) = Self::path() else {
+            return Ok(Prefs::default());
+        };
+        match read_text_bounded(&path, 64 * 1024) {
+            Ok(s) => Ok(Prefs::from_text(&s)),
+            Err(e) if e.ends_with(": not found") => Ok(Prefs::default()),
+            Err(e) => Err(e),
+        }
     }
     /// Atomic save (unique tmp + fsync + rename, 0600 on Unix);
     /// never touches firewall state.
@@ -1058,17 +1120,19 @@ fn config_file(env_key: &str, name: &str) -> Option<PathBuf> {
         let p = PathBuf::from(p);
         return p.is_absolute().then_some(p);
     }
-    let base = std::env::var("XDG_CONFIG_HOME")
-        .ok()
+    // Present-but-invalid XDG_CONFIG_HOME (relative/non-UTF8)
+    // is an error state, never a silent HOME fallback.
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        let xdg = PathBuf::from(xdg);
+        if !xdg.is_absolute() {
+            return None;
+        }
+        return Some(xdg.join("crabby-firewall").join(name));
+    }
+    let base = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .map(|h| h.join(".config"))
-        })?;
+        .map(|h| h.join(".config"))?;
     Some(base.join("crabby-firewall").join(name))
 }
 
@@ -1462,6 +1526,128 @@ pub fn save_audit_checkpoint(
 /// recomputed entry hashes): a tampered, reordered, or mid-log-
 /// truncated file is refused instead of silently trusted. Tail
 /// truncation still needs an externally anchored head hash.
+/// Preflight audit persistence BEFORE executing a mutation:
+/// parent must exist-or-be-creatable under a trusted (not
+/// group/world-writable, no symlinked component) chain, an
+/// existing log must verify and be an ancestor of `entries`,
+/// and the proposed log must round-trip. Mirrors save checks
+/// without writing.
+pub fn audit_preflight(
+    path: &Path,
+    entries: &[AuditEntry],
+    dropped: u64,
+    anchor_seq: u64,
+    anchor_hash: &str,
+) -> Result<(), String> {
+    // Parent chain trust (path-based view; fdio re-checks at
+    // save time in the pinned directory).
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let mut cur = PathBuf::new();
+        for comp in parent.components() {
+            cur.push(comp.as_os_str());
+            if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                if meta.file_type().is_symlink() {
+                    // macOS canonical prefixes are the one exception
+                    // fdio also allows.
+                    #[cfg(target_os = "macos")]
+                    if matches!(cur.to_str(), Some("/tmp" | "/var" | "/etc")) {
+                        continue;
+                    }
+                    return Err(format!(
+                        "audit parent component {} is a symlink; changes are disabled",
+                        cur.display()
+                    ));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt as _;
+                    let mode = meta.mode();
+                    let foreign_group = {
+                        extern "C" {
+                            fn getegid() -> u32;
+                        }
+                        // SAFETY: plain libc getter.
+                        meta.gid() != unsafe { getegid() }
+                    };
+                    if meta.is_dir()
+                        && (mode & 0o002 != 0 || (mode & 0o020 != 0 && foreign_group))
+                        && mode & 0o1000 == 0
+                    {
+                        // Root-owned system ancestors (/ , /home)
+                        // with group write are still replaceable by
+                        // the group; only the final parent is
+                        // strictly required private, ancestors must
+                        // not be world-writable.
+                        if cur == parent || mode & 0o002 != 0 {
+                            return Err(format!(
+                                "audit parent {} is group/world-writable; changes are disabled",
+                                cur.display()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        // Writability probe without creating the log: nearest
+        // existing ancestor must be a directory.
+        let mut probe = parent;
+        loop {
+            match std::fs::metadata(probe) {
+                Ok(m) if m.is_dir() => break,
+                Ok(_) => {
+                    return Err(format!(
+                        "audit parent {} is not a directory; changes are disabled",
+                        probe.display()
+                    ))
+                }
+                Err(_) => match probe.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => probe = p,
+                    _ => break,
+                },
+            }
+        }
+    }
+    // Proposed log round-trip (same guard as save).
+    if entries.len() > crate::AUDIT_CAP {
+        return Err("audit log exceeds the entry cap; changes are disabled".into());
+    }
+    let proposed = audit_to_text_checkpoint(entries, dropped, anchor_seq, anchor_hash);
+    verify_audit_text(&proposed)
+        .map_err(|e| format!("audit log would not verify ({e}); changes are disabled"))?;
+    // Existing log must verify and not diverge/be newer.
+    match read_text_bounded(path, 16 * 1024 * 1024) {
+        Ok(raw) => {
+            let (existing, _, e_anchor_seq, e_anchor_hash) =
+                verify_audit_text(&raw).map_err(|e| {
+                    format!("existing audit log does not verify ({e}); changes are disabled")
+                })?;
+            let existing_tip = existing.last().map(|e| e.seq).unwrap_or(e_anchor_seq);
+            let proposed_tip = entries.last().map(|e| e.seq).unwrap_or(anchor_seq);
+            if existing_tip != proposed_tip
+                || e_anchor_seq != anchor_seq
+                || e_anchor_hash != anchor_hash
+                || existing != entries
+            {
+                return Err(
+                    "audit log on disk diverges from this session (another instance wrote it); changes are disabled until restart"
+                        .into(),
+                );
+            }
+            Ok(())
+        }
+        Err(e) if e.ends_with(": not found") => {
+            if entries.is_empty() && anchor_seq == 0 {
+                Ok(())
+            } else {
+                Err("audit log vanished since startup; changes are disabled".into())
+            }
+        }
+        Err(e) => Err(format!(
+            "audit log cannot be read ({e}); changes are disabled"
+        )),
+    }
+}
+
 pub fn load_audit(path: &Path) -> Result<Vec<AuditEntry>, String> {
     Ok(load_audit_checkpoint(path)?.0)
 }
@@ -1590,9 +1776,31 @@ pub fn parse_log(text: &str) -> Vec<LogEvent> {
         }
         // Duplicate fields with different values are conflicting
         // evidence: the field is unknown, never first-wins.
+        // Field tokens are only the contiguous KEY=VALUE run
+        // after the verdict: `note SRC=1.2.3.4` in a comment
+        // must not supply direction/source.
+        let field_tokens: Vec<&str> = {
+            let toks: Vec<&str> = line.split(' ').filter(|w| !w.is_empty()).collect();
+            let start = toks
+                .iter()
+                .position(|w| w.contains('=') && !w.starts_with('='))
+                .unwrap_or(toks.len());
+            let mut end = start;
+            while end < toks.len()
+                && toks[end].contains('=')
+                && toks[end]
+                    .split('=')
+                    .next()
+                    .is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphabetic()))
+            {
+                end += 1;
+            }
+            toks[start..end].to_vec()
+        };
         let field = |k: &str| -> Option<String> {
             let mut found: Option<String> = None;
-            for w in line.split(' ').filter(|w| !w.is_empty()) {
+            for w in &field_tokens {
+                let w = *w;
                 // Field keys match case-insensitively (values keep
                 // their original case); a lowercase src= must not
                 // count as an event with unknown source.
@@ -1628,7 +1836,7 @@ pub fn parse_log(text: &str) -> Vec<LogEvent> {
         // duplicate/overlong IN= makes field() unknown, but the
         // token was still there and plain-shape direction must
         // not be fabricated over conflicting interface evidence.
-        let has_iface = line.split(' ').any(|w| {
+        let has_iface = field_tokens.iter().any(|w| {
             w.get(..3).is_some_and(|h| h.eq_ignore_ascii_case("IN="))
                 || w.get(..4).is_some_and(|h| h.eq_ignore_ascii_case("OUT="))
         });
@@ -1650,14 +1858,19 @@ pub fn parse_log(text: &str) -> Vec<LogEvent> {
         // cannot inject terminal escapes or disguise itself,
         // and cap it at 1024 bytes on a char boundary.
         let mut raw = String::new();
+        let mut raw_truncated = false;
         for c in line.chars() {
-            if c.is_control() || crate::has_identity_format_char(&c.to_string()) {
+            if c.is_control() || crate::is_identity_format_char(c) {
                 continue;
             }
-            if raw.len() + c.len_utf8() > 1024 {
+            if raw.len() + c.len_utf8() > 1000 {
+                raw_truncated = true;
                 break;
             }
             raw.push(c);
+        }
+        if raw_truncated {
+            raw.push_str("…[truncated]");
         }
         // Address/proto fields are validated, not copied on
         // trust: a hostname/garbage/empty value is unknown.
@@ -1711,7 +1924,15 @@ pub fn log_summary(events: &[LogEvent]) -> String {
         .iter()
         .filter(|e| e.action == "BLOCK" || e.action == "DENY")
         .count();
-    format!("{} events, {} blocked/denied", events.len(), blocked)
+    if events.len() >= MAX_LOG_EVENTS {
+        format!(
+            "at least {} events (capped), {} blocked/denied in shown set",
+            events.len(),
+            blocked
+        )
+    } else {
+        format!("{} events, {} blocked/denied", events.len(), blocked)
+    }
 }
 
 // ------------------------------------------------------------- a11y model
@@ -1748,13 +1969,39 @@ pub fn a11y_tree(snap: &Snapshot, locale: Locale, selected: Option<&str>) -> Vec
         A11yNode {
             role: "button",
             label: t(locale, "delete_rule").into(),
-            state: if selected.is_some() {
+            state: if selected.is_some()
+                && snap.status.available
+                && !snap.status.detail.starts_with("Demo data")
+            {
                 "enabled".into()
             } else {
-                "disabled: no rule selected".into()
+                "disabled".into()
             },
         },
     ];
+    if snap.status.detail.starts_with("Demo data")
+        || snap.rules.iter().any(|r| r.id.starts_with("demo:"))
+    {
+        v.push(A11yNode {
+            role: "alert",
+            label: t(locale, "demo").into(),
+            state: String::new(),
+        });
+    }
+    for w in snap.warnings.iter().take(20) {
+        v.push(A11yNode {
+            role: "alert",
+            label: clean_text(w, 300),
+            state: "warning".into(),
+        });
+    }
+    if snap.warnings.len() > 20 {
+        v.push(A11yNode {
+            role: "alert",
+            label: format!("{} more warnings not shown", snap.warnings.len() - 20),
+            state: "truncated".into(),
+        });
+    }
     if !snap.status.available {
         v.push(A11yNode {
             role: "alert",
@@ -1766,13 +2013,26 @@ pub fn a11y_tree(snap: &Snapshot, locale: Locale, selected: Option<&str>) -> Vec
         v.push(A11yNode {
             role: "row",
             label: rule_a11y_label(r, locale),
-            state: if Some(r.id.as_str()) == selected {
-                "selected".into()
-            } else if r.enabled {
-                "enabled".into()
-            } else {
-                "disabled".into()
-            },
+            state: format!(
+                "{}{}",
+                if Some(r.id.as_str()) == selected {
+                    "selected, "
+                } else {
+                    ""
+                },
+                if r.enabled { "enabled" } else { "disabled" }
+            ),
+        });
+    }
+    if snap.rules.len() > crate::analysis::MAX_ANALYZE_RULES {
+        v.push(A11yNode {
+            role: "alert",
+            label: format!(
+                "showing {} of {} rules",
+                crate::analysis::MAX_ANALYZE_RULES,
+                snap.rules.len()
+            ),
+            state: "truncated".into(),
         });
     }
     v
@@ -1813,7 +2073,18 @@ fn json_escape_local(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 || crate::is_identity_format_char(c) => {
+                if (c as u32) <= 0xffff {
+                    out.push_str(&format!("\\u{:04x}", c as u32))
+                } else {
+                    let v = c as u32 - 0x10000;
+                    out.push_str(&format!(
+                        "\\u{:04x}\\u{:04x}",
+                        0xd800 + (v >> 10),
+                        0xdc00 + (v & 0x3ff)
+                    ))
+                }
+            }
             c => out.push(c),
         }
     }
@@ -1836,10 +2107,13 @@ pub fn health_json(snap: &Snapshot) -> String {
         .filter(|r| r.enabled && r.action == Action::Block)
         .count();
     let other = enabled - allow - block;
-    format!("{{\"backend\":\"{}\",\"available\":{},\"enabled\":{},\"rules\":{},\"enabled_rules\":{},\"allow\":{},\"block\":{},\"other\":{},\"warnings\":{},\"captured_at\":{},\"privileged\":{}}}",
+    let demo = snap.status.detail.starts_with("Demo data")
+        || snap.rules.iter().any(|r| r.id.starts_with("demo:"));
+    let partial = !snap.warnings.is_empty();
+    format!("{{\"backend\":\"{}\",\"available\":{},\"enabled\":{},\"demo\":{},\"partial\":{},\"rules\":{},\"enabled_rules\":{},\"allow\":{},\"block\":{},\"other\":{},\"warnings\":{},\"captured_at\":{},\"privileged\":{}}}",
         json_escape_local(snap.status.backend.label()), snap.status.available,
         snap.status.enabled.map(|b| b.to_string()).unwrap_or_else(|| "null".into()),
-        snap.rules.len(), enabled, allow, block, other, snap.warnings.len(),
+        demo, partial, snap.rules.len(), enabled, allow, block, other, snap.warnings.len(),
         snap.captured_at, snap.status.privileged)
 }
 
@@ -1882,13 +2156,21 @@ pub fn analyze(snap: &Snapshot) -> Vec<String> {
     }
     for r in snap.rules.iter().take(crate::analysis::MAX_ANALYZE_RULES) {
         for w in r.warnings() {
-            out.push(format!("{}: {w}", clean_text(&r.name, 128)));
+            out.push(format!(
+                "{}: {}",
+                clean_text(&r.name, 128),
+                clean_text(&w, 300)
+            ));
         }
     }
     // Duplicate/shadowed/conflicting rules are exposure-relevant:
     // analysis must not report a clean set while they exist.
     for f in crate::analysis::analyze_rules(&snap.rules) {
-        out.push(format!("{}: {}", f.kind.label(), f.message));
+        out.push(format!(
+            "{}: {}",
+            f.kind.label(),
+            clean_text(&f.message, 512)
+        ));
     }
     if snap.rules.len() > crate::analysis::MAX_ANALYZE_RULES {
         out.push(format!(
@@ -1958,7 +2240,7 @@ mod tests {
         let tree = a11y_tree(&snap, Locale::Es, snap.rules.first().map(|r| r.id.as_str()));
         assert!(tree
             .iter()
-            .any(|n| n.role == "row" && n.state == "selected"));
+            .any(|n| n.role == "row" && n.state.starts_with("selected")));
         assert!(health_json(&snap).contains("\"rules\":"));
         assert!(export_rules_json(&snap).contains("rules"));
         let _ = analyze(&snap);

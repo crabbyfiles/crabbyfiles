@@ -106,6 +106,20 @@ impl Text {
     ) {
         self.draw(p, s, cx - self.width(s, size) / 2.0, baseline, size, color);
     }
+    fn fit_tail(&self, s: &str, size: f32, max: f32) -> String {
+        // Input fields: the typed tail must stay visible.
+        if self.width(s, size) <= max {
+            return s.into();
+        }
+        let mut out = String::new();
+        for ch in s.chars().rev() {
+            if self.width(&out, size) + self.width("…", size) > max {
+                break;
+            }
+            out.insert(0, ch);
+        }
+        format!("…{out}")
+    }
     fn fit(&self, s: &str, size: f32, max: f32) -> String {
         if self.width(s, size) <= max {
             return s.into();
@@ -126,7 +140,18 @@ impl Text {
         // Break over-wide tokens (long paths/names) so exact
         // command text is never clipped invisibly in dialogs.
         let mut words: Vec<String> = Vec::new();
-        for word in s.split_whitespace() {
+        let mut truncated = false;
+        // Preserve whitespace evidence visibly: tabs/newlines in
+        // an exact command must not collapse silently.
+        let visible = s
+            .replace('\t', "\\t")
+            .replace('\r', "\\r")
+            .replace('\n', "\\n");
+        for word in visible.split(' ') {
+            if word.is_empty() {
+                words.push("␣".into());
+                continue;
+            }
             if self.width(word, size) <= max {
                 words.push(word.to_string());
             } else {
@@ -137,6 +162,7 @@ impl Text {
                     }
                     chunk.push(ch);
                     if words.len() > 512 {
+                        truncated = true;
                         break;
                     }
                 }
@@ -145,6 +171,7 @@ impl Text {
                 }
             }
             if words.len() > 512 {
+                truncated = true;
                 break;
             }
         }
@@ -164,6 +191,9 @@ impl Text {
         }
         if !cur.is_empty() {
             lines.push(cur);
+        }
+        if truncated {
+            lines.push("…[truncated — text too long to show in full]".into());
         }
         lines
     }
@@ -406,7 +436,9 @@ impl App {
             self.scroll = n.saturating_sub(1);
         }
         if let Some(id) = &self.selected {
-            if self.snap.get(id).is_none() {
+            // Selected must be visible under current query/filter:
+            // Delete must never target a hidden rule.
+            if !self.visible().iter().any(|r| &r.id == id) {
                 self.selected = None;
             }
         }
@@ -426,19 +458,64 @@ impl App {
         }
     }
     fn snapshot_fingerprint(snap: &Snapshot) -> String {
-        let mut f = format!(
-            "{:?}|{:?}|{}|",
-            snap.status.backend, snap.status.enabled, snap.status.available
-        );
+        // Length-prefixed every security-relevant field: crafted
+        // separators in ids/names cannot collide, and name/
+        // profile/protocol/number/handle/raw/warnings/defaults
+        // changes cancel a stale confirmation.
+        fn push(f: &mut String, v: &str) {
+            f.push_str(&v.len().to_string());
+            f.push(':');
+            f.push_str(v);
+            f.push(';');
+        }
+        let mut f = String::new();
+        push(&mut f, &format!("{:?}", snap.status.backend));
+        push(&mut f, &format!("{:?}", snap.status.enabled));
+        push(&mut f, &snap.status.available.to_string());
+        push(&mut f, &format!("{:?}", snap.status.profile));
+        push(&mut f, &format!("{:?}", snap.status.default_inbound));
+        push(&mut f, &format!("{:?}", snap.status.default_outbound));
+        push(&mut f, &snap.status.detail);
+        push(&mut f, &snap.status.privileged.to_string());
+        for w in &snap.warnings {
+            push(&mut f, w);
+        }
+        push(&mut f, "rules");
         for r in &snap.rules {
-            f.push_str(&format!(
-                "{}={:?}/{:?}/{:?}/{:?}/{:?}/{:?};",
-                r.id, r.action, r.direction, r.ports, r.app, r.remote, r.enabled
-            ));
+            push(&mut f, &r.id);
+            push(&mut f, &r.name);
+            push(&mut f, &format!("{:?}", r.action));
+            push(&mut f, &format!("{:?}", r.direction));
+            push(&mut f, &format!("{:?}", r.protocol));
+            push(&mut f, &format!("{:?}", r.ports));
+            push(&mut f, r.app.as_deref().unwrap_or(""));
+            push(&mut f, r.remote.as_deref().unwrap_or(""));
+            push(&mut f, &format!("{:?}", r.profile));
+            push(&mut f, &format!("{:?}", r.backend));
+            push(&mut f, &format!("{:?}", r.handle));
+            push(&mut f, &format!("{:?}", r.number));
+            push(&mut f, &r.enabled.to_string());
+            push(&mut f, &r.raw);
         }
         f
     }
     fn open_confirm(&mut self, title: String, plan: PlannedCommand) {
+        // Blind confirmation refusal: if summary/command/
+        // warnings cannot fit the fixed dialog, do not offer
+        // Confirm at all.
+        let total: usize = plan.summary().chars().count()
+            + plan.display().chars().count()
+            + plan
+                .warnings()
+                .iter()
+                .map(|w| w.chars().count())
+                .sum::<usize>();
+        if total > 2400 || plan.warnings().len() > 12 {
+            self.status =
+                "Confirmation refused: command/warnings too long to show in full; nothing was changed"
+                    .into();
+            return;
+        }
         let fingerprint = Self::snapshot_fingerprint(&self.snap);
         self.dialog = Some(Dialog::Confirm {
             title,
@@ -544,6 +621,12 @@ impl App {
             self.status = "Select a rule first".into();
             return;
         };
+        if !self.visible().iter().any(|r| r.id == rule.id) {
+            self.status =
+                "Selected rule is not visible under the current filter; nothing deleted".into();
+            self.selected = None;
+            return;
+        }
         // Recheck availability/identity at request time: the
         // rule must belong to the backend the snapshot reports.
         if rule.backend != self.snap.status.backend {
@@ -696,8 +779,16 @@ impl App {
                         return;
                     }
                 }
-                if path.exists() && bundle::load_audit_checkpoint(&path).is_err() {
-                    self.status = "Audit log no longer verifies — nothing was changed".into();
+                let (anchor_seq, anchor_hash) = self.audit.audit_anchor();
+                if let Err(e) = bundle::audit_preflight(
+                    &path,
+                    self.audit.audit_log(),
+                    self.audit.audit_dropped(),
+                    anchor_seq,
+                    anchor_hash,
+                ) {
+                    self.audit_block = Some(clean(&e));
+                    self.status = format!("{} — nothing was changed", clean(&e));
                     return;
                 }
             }
@@ -736,7 +827,13 @@ impl App {
             Err(e) => e,
         };
         if let Some(e) = audit_save_error {
-            self.status = format!("{} (audit log NOT saved: {e})", self.status);
+            // Block further mutations: executing without a
+            // persistable audit trail must not repeat.
+            self.audit_block = Some(format!(
+                "Audit log NOT saved ({}); further changes are disabled until restart",
+                clean(&e)
+            ));
+            self.status = format!("{} (audit log NOT saved: {})", self.status, clean(&e));
         }
         self.refresh();
     }
@@ -970,9 +1067,10 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         )
     } else {
         format!(
-            "{} · {}{}{}",
+            "{} · {} · captured {}s ago{}{}",
             app.snap.status.backend.label(),
             clean(&app.snap.status.detail),
+            crabby_firewall::now_unix_secs().saturating_sub(app.snap.captured_at),
             issue_note,
             warn_note
         )
@@ -1021,7 +1119,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     } else {
         text.draw(
             &mut p,
-            &text.fit(&app.query, 14.0, s.width() - 52.0),
+            &text.fit_tail(&clean(&app.query), 14.0, s.width() - 52.0),
             s.x() + 38.0,
             s.center().y + 5.0,
             14.0,
@@ -1306,7 +1404,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Rule]
         );
         text.draw(
             p,
-            &text.fit(&rule.target_label(), 13.0, cols.target_w),
+            &text.fit(&clean(&rule.target_label()), 13.0, cols.target_w),
             cols.target_x,
             base,
             13.0,
@@ -1323,7 +1421,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Rule]
         let remote = rule.remote.as_deref().unwrap_or("Anywhere");
         text.draw(
             p,
-            &text.fit(remote, 13.0, cols.remote_w),
+            &text.fit(&clean(remote), 13.0, cols.remote_w),
             cols.remote_x,
             base,
             13.0,
@@ -1338,9 +1436,13 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Rule]
     if l.rows_area.height() - used_h > 36.0 {
         let inbound = vis
             .iter()
-            .filter(|r| r.direction.label() == "Inbound")
+            .filter(|r| r.direction == Direction::Inbound)
             .count();
-        let outbound = vis.len() - inbound;
+        let outbound = vis
+            .iter()
+            .filter(|r| r.direction == Direction::Outbound)
+            .count();
+        let other_dir = vis.len() - inbound - outbound;
         let sy = l.table.bottom() - 46.0;
         p.line(
             Point::new(l.table.x() + 12.0, sy - 18.0),
@@ -1351,8 +1453,14 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Rule]
         text.draw(
             p,
             &format!(
-                "{} inbound  ·  {} outbound  ·  changes ask for root/admin before anything runs",
-                inbound, outbound
+                "{} inbound  ·  {} outbound{}  ·  changes ask for root/admin before anything runs",
+                inbound,
+                outbound,
+                if other_dir > 0 {
+                    format!("  ·  {other_dir} other")
+                } else {
+                    String::new()
+                }
             ),
             l.table.x() + 16.0,
             sy,
@@ -1427,7 +1535,7 @@ fn draw_empty(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             t.text,
         );
         let mut y = cy + 90.0;
-        for line in text.wrap(&app.snap.status.detail, 13.0, 640.0) {
+        for line in text.wrap(&clean(&app.snap.status.detail), 13.0, 640.0) {
             text.draw_center(p, &line, cx, y, 13.0, t.text_muted);
             y += 20.0;
         }
@@ -1436,7 +1544,7 @@ fn draw_empty(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             if warn == &app.snap.status.detail {
                 continue;
             }
-            for line in text.wrap(warn, 12.0, 640.0) {
+            for line in text.wrap(&clean(warn), 12.0, 640.0) {
                 text.draw_center(p, &line, cx, y, 12.0, t.text_faint);
                 y += 18.0;
             }
@@ -1485,7 +1593,18 @@ fn draw_empty(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             t.text_muted,
         );
     } else {
-        text.draw_center(p, "No rules match your search", cx, cy + 40.0, 16.0, t.text);
+        text.draw_center(
+            p,
+            if app.query.is_empty() {
+                "No rules in this profile"
+            } else {
+                "No rules match your search"
+            },
+            cx,
+            cy + 40.0,
+            16.0,
+            t.text,
+        );
         text.draw_center(
             p,
             "Try a port number, an action like \"block\", or clear the search.",
@@ -1509,10 +1628,10 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             };
             format!(
                 "{} · {} {} · {}",
-                r.name,
+                clean(&r.name),
                 r.action.label(),
                 r.direction.label().to_ascii_lowercase(),
-                raw
+                clean(&raw)
             )
         }
         None => "Select a rule to see its exact backend line.".to_string(),
@@ -1674,7 +1793,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
             );
             text.draw(p, title, d.x() + 72.0, d.y() + 50.0, 19.0, t.text);
             let mut y = d.y() + 88.0;
-            for line in text.wrap(plan.summary(), 14.0, d.width() - 56.0) {
+            for line in text.wrap(&clean(plan.summary()), 14.0, d.width() - 56.0) {
                 text.draw(p, &line, d.x() + 28.0, y, 14.0, t.text);
                 y += 21.0;
             }
@@ -1688,7 +1807,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
                 t.text_muted,
             );
             y += 10.0;
-            let cmd_lines = text.wrap(&plan.display(), 13.0, d.width() - 80.0);
+            let cmd_lines = text.wrap(&clean(&plan.display()), 13.0, d.width() - 80.0);
             let box_h = cmd_lines.len() as f32 * 20.0 + 20.0;
             let code = Rect::new(d.x() + 28.0, y, d.width() - 56.0, box_h);
             p.rounded_rect(
@@ -1713,7 +1832,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
             }
             y += box_h + 26.0;
             for warn in plan.warnings() {
-                for line in text.wrap(warn, 13.0, d.width() - 56.0) {
+                for line in text.wrap(&clean(warn), 13.0, d.width() - 56.0) {
                     text.draw(p, &line, d.x() + 28.0, y, 13.0, AMBER);
                     y += 19.0;
                 }
@@ -1843,7 +1962,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
                 } else {
                     text.draw(
                         p,
-                        &text.fit(values[i], 14.0, f.width() - 28.0),
+                        &text.fit_tail(values[i], 14.0, f.width() - 28.0),
                         f.x() + 14.0,
                         f.center().y + 5.0,
                         14.0,
@@ -1919,8 +2038,12 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
                 );
             }
             if !form.error.is_empty() {
-                let lines = text.wrap(&form.error, 12.0, d.width() - 56.0);
-                for (i, line) in lines.iter().take(2).enumerate() {
+                let mut lines = text.wrap(&clean(&form.error), 12.0, d.width() - 56.0);
+                if lines.len() > 2 {
+                    lines.truncate(2);
+                    lines[1].push_str(" …[truncated]");
+                }
+                for (i, line) in lines.iter().enumerate() {
                     text.draw(
                         p,
                         line,
@@ -2025,6 +2148,13 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         if l.profile_btns[i].contains(pt) {
             app.profile_filter = *prof;
             app.scroll = 0;
+            if app
+                .selected
+                .as_ref()
+                .is_some_and(|id| !app.visible().iter().any(|r| &r.id == id))
+            {
+                app.selected = app.visible().first().map(|r| r.id.clone());
+            }
             app.save_prefs();
             return;
         }
@@ -2042,10 +2172,14 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         return;
     }
     if l.rows_area.contains(pt) {
-        let idx = app.scroll + ((y - l.rows_area.y() - 4.0) / row_h()).floor().max(0.0) as usize;
-        let vis = app.visible();
-        if let Some(rule) = vis.get(idx) {
-            app.selected = Some(rule.id.clone());
+        let row = ((y - l.rows_area.y() - 4.0) / row_h()).floor();
+        let page = visible_count(&l);
+        if row >= 0.0 && (row as usize) < page {
+            let idx = app.scroll + row as usize;
+            let vis = app.visible();
+            if let Some(rule) = vis.get(idx) {
+                app.selected = Some(rule.id.clone());
+            }
         }
     }
 }
@@ -2125,11 +2259,18 @@ fn print_once(snap: &Snapshot, json: bool) {
             ));
         }
         if out.warnings.len() > MAX_ONCE_WARNINGS {
-            let shown = MAX_ONCE_WARNINGS - 1;
+            // Reserve slots for BOTH truncation markers so the
+            // rules-truncation notice is never evicted.
+            let rules_marker = (total_rules > MAX_ONCE_RULES)
+                .then(|| format!("truncated: showing {MAX_ONCE_RULES} of {total_rules} rules"));
+            let shown = MAX_ONCE_WARNINGS - 1 - usize::from(rules_marker.is_some());
             out.warnings.truncate(shown);
-            let total = total_warnings + usize::from(total_rules > MAX_ONCE_RULES);
-            out.warnings
-                .push(format!("truncated: showing {shown} of {total} warnings"));
+            out.warnings.push(format!(
+                "truncated: showing {shown} of {total_warnings} warnings"
+            ));
+            if let Some(m) = rules_marker {
+                out.warnings.push(m);
+            }
         }
         for r in &mut out.rules {
             r.id = clean(&r.id);
@@ -2280,6 +2421,18 @@ fn main() {
     if args.log.is_some() && !args.once {
         fail("--log only works with --once");
     }
+    // Recognised env vars validated in every mode, including
+    // --once: present-but-invalid must not be silently ignored.
+    if let Some(v) = env_string("CRABBY_FW_THEME") {
+        if parse_theme(&v).is_none() {
+            fail("CRABBY_FW_THEME must be light, dark or glass");
+        }
+    }
+    if let Some(v) = env_string("CRABBY_FW_LOCALE") {
+        if bundle::Locale::parse(&v).is_none() {
+            fail("CRABBY_FW_LOCALE is not a recognised locale");
+        }
+    }
     if args.once {
         let snap = detect_snapshot();
         // Read the log first: printing a seemingly complete
@@ -2330,10 +2483,13 @@ fn main() {
         return;
     }
     // Demo/render runs are hermetic: real prefs never leak into them.
-    let prefs = if demo || render_path.is_some() {
-        bundle::Prefs::default()
+    let (prefs, prefs_load_error) = if demo || render_path.is_some() {
+        (bundle::Prefs::default(), None)
     } else {
-        bundle::Prefs::load()
+        match bundle::Prefs::load_checked() {
+            Ok(p) => (p, None),
+            Err(e) => (bundle::Prefs::default(), Some(e)),
+        }
     };
     let theme_env = env_string("CRABBY_FW_THEME");
     if let Some(v) = &theme_env {
@@ -2359,6 +2515,12 @@ fn main() {
         })
         .unwrap_or(ThemeChoice::Glass);
     let mut app = App::new(theme_from(choice), demo);
+    if let Some(e) = &prefs_load_error {
+        app.status = format!(
+            "Preferences not loaded ({}); defaults shown, file left unchanged",
+            clean(e)
+        );
+    }
     app.locale = args.locale.unwrap_or_else(|| {
         if let Some(v) = &locale_env {
             bundle::Locale::parse(v).unwrap_or(bundle::Locale::En)
@@ -2601,6 +2763,32 @@ fn main() {
 fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
     if a == b {
         return true;
+    }
+    // Lexical normalization catches `dir/../audit` aliases of
+    // not-yet-existing files; canonical parent catches symlinked
+    // parent aliases.
+    fn normalized(p: &std::path::Path) -> std::path::PathBuf {
+        let mut out = std::path::PathBuf::new();
+        for c in p.components() {
+            match c {
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                std::path::Component::CurDir => {}
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    }
+    if normalized(a) == normalized(b) {
+        return true;
+    }
+    if let (Some(pa), Some(pb)) = (a.parent(), b.parent()) {
+        if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(pa), std::fs::canonicalize(pb)) {
+            if ca == cb && a.file_name() == b.file_name() {
+                return true;
+            }
+        }
     }
     if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         if ca == cb {

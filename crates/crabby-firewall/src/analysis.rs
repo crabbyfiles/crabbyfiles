@@ -33,9 +33,10 @@ pub fn parse_port_spec(spec: &str) -> Result<(u16, u16), String> {
     }
     // Outer padding is UI leniency; internal whitespace/format
     // chars ("8000 - 8010") are not a canonical port spec.
-    if spec.chars().any(|c| {
-        c.is_whitespace() || c.is_control() || crate::has_identity_format_char(&c.to_string())
-    }) {
+    if spec
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || crate::is_identity_format_char(c))
+    {
         return Err("port spec contains whitespace or format characters".into());
     }
     let parse_one = |s: &str| -> Result<u16, String> {
@@ -305,33 +306,31 @@ fn scope_covers(a: &Rule, b: &Rule) -> bool {
     }
 }
 
-fn scope_overlaps(a: &Rule, b: &Rule) -> bool {
-    // ICMP has no ports: an Any+ports rule and an Icmp rule match
-    // disjoint packet sets, whatever the port scope says.
-    if (a.protocol == Protocol::Icmp && b.ports.is_some())
-        || (b.protocol == Protocol::Icmp && a.ports.is_some())
-    {
-        return false;
-    }
-    match (&a.app, &b.app) {
-        (Some(x), Some(y)) => same_app(a, b, x, y),
-        (None, None) => match (a.ports, b.ports) {
-            (Some((a1, a2)), Some((b1, b2))) => a1 <= b2 && b1 <= a2,
-            _ => true,
-        },
-        // App-vs-port: the app may own sockets on those ports, so
-        // the scopes can collide (coverage is never claimed, but
-        // a conflict must not read clean).
-        _ => true,
-    }
-}
-
 /// A rule whose scope fields are mutually coherent and
 /// representable. Incoherent rules (port 0, backwards range,
 /// app+port, ICMP ports, invalid remote, no backend) match no
 /// well-defined packet set, so they neither cover nor are covered.
+/// Backend-expressibility: a rule the named backend cannot
+/// express matches no well-defined packet set on that plane
+/// (Windows Forward/Limit/Log, Mac Limit/Log/outbound-app/
+/// remote-scope, Linux app scope, iptables IPv6 remote).
+pub(crate) fn backend_coherent(r: &Rule) -> bool {
+    match r.backend {
+        Backend::None => false,
+        Backend::WindowsDefender => {
+            !matches!(r.action, Action::Limit | Action::Log) && r.direction != Direction::Forward
+        }
+        Backend::MacPf => {
+            !matches!(r.action, Action::Limit | Action::Log)
+                && r.direction == Direction::Inbound
+                && r.remote.is_none()
+        }
+        Backend::Ufw | Backend::Nftables | Backend::Iptables => r.app.is_none(),
+    }
+}
+
 fn coherent_rule(r: &Rule) -> bool {
-    r.backend != Backend::None
+    backend_coherent(r)
         && !(r.app.is_some() && r.ports.is_some())
         && r.ports.is_none_or(|(a, b)| a >= 1 && a <= b)
         && !(r.protocol == Protocol::Icmp && r.ports.is_some())
@@ -455,11 +454,7 @@ fn sanitize_name_for_message(name: &str) -> String {
     let mut out = String::new();
     let mut chars = name.chars();
     for c in chars.by_ref().take(MAX) {
-        if c.is_control()
-            || c == '\''
-            || c == '\\'
-            || crate::has_identity_format_char(&c.to_string())
-        {
+        if c.is_control() || c == '\'' || c == '\\' || crate::is_identity_format_char(c) {
             out.push_str(&format!("\\u{{{:x}}}", c as u32));
         } else {
             out.push(c);
@@ -492,6 +487,51 @@ pub fn analyze_rules(rules: &[Rule]) -> Vec<RuleFinding> {
         .collect();
     // Coherence precomputed once per rule, not once per pair.
     let coherent: Vec<bool> = rules.iter().map(coherent_rule).collect();
+    // App identity interned once per rule: pairwise string
+    // compares of 4096-byte app paths were quadratic in bytes.
+    let app_ids: Vec<Option<usize>> = {
+        let mut map: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        rules
+            .iter()
+            .map(|r| {
+                r.app.as_ref().map(|app| {
+                    let key = if r.backend == Backend::WindowsDefender {
+                        app.to_ascii_lowercase()
+                    } else {
+                        app.clone()
+                    };
+                    let next = map.len();
+                    *map.entry(key).or_insert(next)
+                })
+            })
+            .collect()
+    };
+    let scope_covers_id = |a: &Rule, ai: usize, b: &Rule, bi: usize| -> bool {
+        match (app_ids[ai], app_ids[bi]) {
+            (Some(x), Some(y)) => x == y,
+            (None, None) => match (a.ports, b.ports) {
+                (Some((a1, a2)), Some((b1, b2))) => a1 <= b1 && b2 <= a2,
+                (None, _) => true,
+                (Some(_), None) => false,
+            },
+            _ => false,
+        }
+    };
+    let scope_overlaps_id = |a: &Rule, ai: usize, b: &Rule, bi: usize| -> bool {
+        if (a.protocol == Protocol::Icmp && b.ports.is_some())
+            || (b.protocol == Protocol::Icmp && a.ports.is_some())
+        {
+            return false;
+        }
+        match (app_ids[ai], app_ids[bi]) {
+            (Some(x), Some(y)) => x == y,
+            (None, None) => match (a.ports, b.ports) {
+                (Some((a1, a2)), Some((b1, b2))) => a1 <= b2 && b1 <= a2,
+                _ => true,
+            },
+            _ => true,
+        }
+    };
     let first_match_plane = |b: Backend| !matches!(b, Backend::WindowsDefender | Backend::MacPf);
     let mut findings = Vec::new();
     for (j, later) in rules.iter().enumerate() {
@@ -514,7 +554,18 @@ pub fn analyze_rules(rules: &[Rule]) -> Vec<RuleFinding> {
             // NOT make the later copy removable when an opposite
             // rule between them overlaps the later scope (Block /
             // Allow / Block: removing the last Block opens it).
-            let pf_intervening_opposite = earlier.backend == Backend::MacPf
+            // Cover candidate first: the pf intervening scan is
+            // O(n) per pair and must not run for pairs that do
+            // not even cover (that made analysis cubic).
+            let cover_candidate = earlier.action != Action::Limit
+                && earlier.backend == later.backend
+                && earlier.direction == later.direction
+                && profile_covers(earlier.profile, later.profile)
+                && protocol_covers(earlier.protocol, later.protocol)
+                && scope_covers_id(earlier, i, later, j)
+                && contains_parsed(parsed[i], parsed[j]);
+            let pf_intervening_opposite = cover_candidate
+                && earlier.backend == Backend::MacPf
                 && earlier.action == later.action
                 && rules[i + 1..j].iter().enumerate().any(|(k, mid)| {
                     let mi = i + 1 + k;
@@ -526,21 +577,13 @@ pub fn analyze_rules(rules: &[Rule]) -> Vec<RuleFinding> {
                         && mid.action != later.action
                         && profile_overlaps(mid.profile, later.profile)
                         && protocol_overlaps(mid.protocol, later.protocol)
-                        && scope_overlaps(mid, later)
+                        && scope_overlaps_id(mid, mi, later, j)
                         && (contains_parsed(parsed[mi], parsed[j])
                             || contains_parsed(parsed[j], parsed[mi]))
                 });
             let order_decides = (earlier.action == later.action && !pf_intervening_opposite)
                 || first_match_plane(earlier.backend);
-            if order_decides
-                && earlier.action != Action::Limit
-                && earlier.backend == later.backend
-                && earlier.direction == later.direction
-                && profile_covers(earlier.profile, later.profile)
-                && protocol_covers(earlier.protocol, later.protocol)
-                && scope_covers(earlier, later)
-                && contains_parsed(parsed[i], parsed[j])
-            {
+            if order_decides && cover_candidate {
                 let kind = if earlier.action == later.action {
                     if same_scope(earlier, later) {
                         FindingKind::Duplicate
@@ -583,7 +626,7 @@ pub fn analyze_rules(rules: &[Rule]) -> Vec<RuleFinding> {
                 && earlier.direction == later.direction
                 && profile_overlaps(earlier.profile, later.profile)
                 && protocol_overlaps(earlier.protocol, later.protocol)
-                && scope_overlaps(earlier, later)
+                && scope_overlaps_id(earlier, i, later, j)
                 && (contains_parsed(parsed[i], parsed[j]) || contains_parsed(parsed[j], parsed[i]))
             {
                 conflict = Some(RuleFinding {
@@ -712,6 +755,9 @@ pub fn effective_rule<'a>(rules: &'a [Rule], packet: &Packet) -> Option<&'a Rule
         Protocol::Tcp | Protocol::Udp if packet.port.is_none() => return None,
         _ => {}
     }
+    if rules.len() > MAX_ANALYZE_RULES {
+        return None; // verdict over an unbounded list is not claimed
+    }
     // A mixed-backend list is two enforcement planes; there is no
     // single verdict across them. App rules count: they are part
     // of their plane even though a packet cannot confirm them.
@@ -727,9 +773,6 @@ pub fn effective_rule<'a>(rules: &'a [Rule], packet: &Packet) -> Option<&'a Rule
         }
     }
     let backend = plane?;
-    if rules.len() > MAX_ANALYZE_RULES {
-        return None; // verdict over an unbounded list is not claimed
-    }
     let states: Vec<MatchState> = rules.iter().map(|r| match_state(r, packet)).collect();
     match backend {
         Backend::WindowsDefender => {
@@ -756,10 +799,21 @@ pub fn effective_rule<'a>(rules: &'a [Rule], packet: &Packet) -> Option<&'a Rule
                 .map(|(r, _)| r)
         }
         Backend::MacPf => {
-            // Last match wins; a possible match after the last
-            // definite one leaves the verdict unknown.
+            // Two layers share this backend: Application Firewall
+            // per-app rules (Possible: packet has no app identity)
+            // and pf port rules (Definite). An app Block anywhere
+            // overrides a pf Allow for that app, so a definite
+            // Allow with any opposite Possible is unknown; a
+            // definite Block decides regardless. A same-action
+            // Possible does not change the verdict.
             let last_definite = states.iter().rposition(|st| *st == MatchState::Definite)?;
-            if states[last_definite + 1..].contains(&MatchState::Possible) {
+            let verdict = rules[last_definite].action;
+            if verdict == Action::Allow
+                && rules
+                    .iter()
+                    .zip(&states)
+                    .any(|(r, st)| *st == MatchState::Possible && r.action != verdict)
+            {
                 return None;
             }
             Some(&rules[last_definite])
@@ -858,6 +912,9 @@ impl<'a> JsonReader<'a> {
                                 .get(self.pos..self.pos + 4)
                                 .ok_or("short \\u escape")?;
                             let hex = std::str::from_utf8(hex).map_err(|_| "bad \\u escape")?;
+                            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                                return Err("bad \\u escape".into());
+                            }
                             let code =
                                 u32::from_str_radix(hex, 16).map_err(|_| "bad \\u escape")?;
                             self.pos += 4;
@@ -873,6 +930,9 @@ impl<'a> JsonReader<'a> {
                                     .ok_or("short \\u escape")?;
                                 let hex2 =
                                     std::str::from_utf8(hex2).map_err(|_| "bad \\u escape")?;
+                                if !hex2.bytes().all(|b| b.is_ascii_hexdigit()) {
+                                    return Err("bad \\u escape".into());
+                                }
                                 let low =
                                     u32::from_str_radix(hex2, 16).map_err(|_| "bad \\u escape")?;
                                 if !(0xDC00..0xE000).contains(&low) {
@@ -951,7 +1011,7 @@ fn error_excerpt(s: &str) -> String {
     let mut out = String::from("'");
     let mut chars = s.chars();
     for c in chars.by_ref().take(MAX) {
-        if c.is_control() || c == '\'' || crate::has_identity_format_char(&c.to_string()) {
+        if c.is_control() || c == '\'' || c == '\\' || crate::is_identity_format_char(c) {
             out.push_str(&format!("\\u{{{:x}}}", c as u32));
         } else {
             out.push(c);
@@ -1226,21 +1286,19 @@ pub fn rule_from_json(text: &str) -> Result<Rule, String> {
         number: None,
         raw: String::new(),
     };
-    rule.validate().map_err(|errs| errs.join("; "))?;
+    rule.validate().map_err(|errs| {
+        // Bounded/sanitised: validate messages must not echo an
+        // unbounded hostile field into the import error.
+        errs.iter()
+            .take(8)
+            .map(|e| crate::sanitize_untrusted(e, 128))
+            .collect::<Vec<_>>()
+            .join("; ")
+    })?;
     // Backend coherence: a template the named backend cannot
     // express (Windows Limit/Log/Forward, ufw app scope) must
     // not import as if analysis could treat it as real.
-    let incoherent = match rule.backend {
-        Backend::WindowsDefender => {
-            matches!(rule.action, Action::Limit | Action::Log)
-                || rule.direction == Direction::Forward
-        }
-        Backend::MacPf => {
-            matches!(rule.action, Action::Limit)
-                || (rule.app.is_some() && rule.direction != Direction::Inbound)
-        }
-        _ => false,
-    };
+    let incoherent = !backend_coherent(&rule);
     if incoherent {
         return Err(format!(
             "{} rules cannot express this action/direction/app combination",
@@ -1519,7 +1577,7 @@ mod tests {
         let bad = format!("{{\"name\":\"x\",\"action\":\"Allow\",\"direction\":\"Inbound\",\"protocol\":\"Any\",\"app\":\"/bin/a{}b\"}}", '\u{1}');
         assert!(rule_from_json(&bad).is_err());
         assert!(rule_from_json(r#"{"id":"a\nb","name":"x","action":"Allow","direction":"Inbound","protocol":"TCP","ports":[80,80]}"#).is_err());
-        let r = rule_from_json(r#"{"id":"i","name":"x","enabled":true,"action":"Allow","direction":"Inbound","protocol":"Any","ports":null,"app":"/bin/\ud83d\ude00","remote":null,"profile":"All profiles","backend":"ufw"}"#).unwrap();
+        let r = rule_from_json(r#"{"id":"i","name":"x","enabled":true,"action":"Allow","direction":"Inbound","protocol":"Any","ports":null,"app":"/bin/\ud83d\ude00","remote":null,"profile":"All profiles","backend":"macOS pf"}"#).unwrap();
         assert_eq!(r.app.as_deref(), Some("/bin/\u{1f600}"));
     }
 }
@@ -1722,8 +1780,9 @@ mod proof126_tests {
             } else {
                 ("[80,80]", "null")
             };
+            let backend = if proto == "ICMP" { "macOS pf" } else { "ufw" };
             format!(
-                "{{\"id\":\"x\",\"name\":\"x\",\"enabled\":true,\"action\":\"Allow\",\"direction\":\"Inbound\",\"protocol\":\"{proto}\",\"ports\":{ports},\"app\":{app},\"remote\":null,\"profile\":\"All profiles\",\"backend\":\"ufw\"}}"
+                "{{\"id\":\"x\",\"name\":\"x\",\"enabled\":true,\"action\":\"Allow\",\"direction\":\"Inbound\",\"protocol\":\"{proto}\",\"ports\":{ports},\"app\":{app},\"remote\":null,\"profile\":\"All profiles\",\"backend\":\"{backend}\"}}"
             )
         };
         for bad in [" tcp ", "tcp", "both", "all", "TCP/UDP", "icmpv6"] {
@@ -1868,10 +1927,21 @@ mod backend_semantics_tests {
             Direction::Inbound,
             "/usr/bin/browser",
             Profile::All,
-            Backend::Ufw,
+            Backend::MacPf,
         );
-        let block = rule("block-https", Action::Block, Backend::Ufw, (443, 443));
-        assert!(effective_rule(&[app.clone(), block.clone()], &pkt(443)).is_none());
+        let block = rule("block-https", Action::Block, Backend::MacPf, (443, 443));
+        // ALF Allow cannot override a definite pf Block.
+        assert_eq!(
+            effective_rule(&[app.clone(), block.clone()], &pkt(443))
+                .unwrap()
+                .name,
+            "block-https"
+        );
+        // ALF Block makes a definite pf Allow unknown.
+        let mut app_block = app.clone();
+        app_block.action = Action::Block;
+        let allow = rule("allow-https", Action::Allow, Backend::MacPf, (443, 443));
+        assert!(effective_rule(&[app_block, allow], &pkt(443)).is_none());
         // An app rule that cannot match known fields does not block.
         let mut outbound_app = app.clone();
         outbound_app.direction = Direction::Outbound;
@@ -1918,7 +1988,12 @@ mod backend_semantics_tests {
         let mut mac_app = app;
         mac_app.backend = Backend::MacPf;
         let mac_block = rule("block-https", Action::Block, Backend::MacPf, (443, 443));
-        assert!(effective_rule(&[mac_block.clone(), mac_app.clone()], &pkt(443)).is_none());
+        assert_eq!(
+            effective_rule(&[mac_block.clone(), mac_app.clone()], &pkt(443))
+                .unwrap()
+                .name,
+            "block-https"
+        );
         assert_eq!(
             effective_rule(&[mac_app, mac_block], &pkt(443))
                 .unwrap()
