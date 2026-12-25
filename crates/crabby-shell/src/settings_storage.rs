@@ -580,6 +580,11 @@ impl TempKind {
 /// (not ours to clean). `home` enables the per-user locations.
 pub fn classify_temp_path(path: &Path, home: Option<&Path>) -> Option<TempKind> {
     let p = path.to_string_lossy().replace('\\', "/");
+    // Parent traversal is never a temp location (proof29):
+    // `/tmp/../home/...` must not classify as regenerable.
+    if p.split('/').any(|seg| seg == "..") {
+        return None;
+    }
     let under = |root: &str| p == root || p.starts_with(&format!("{root}/"));
     if under("/var/cache/apt") || under("/var/cache/pacman") || under("/var/cache/dnf") {
         return Some(TempKind::PackageCache);
@@ -1850,7 +1855,9 @@ impl StorageSettings {
 
     /// Plain `key=value` text (same style as ShellConfig). Unknown
     /// keys and invalid values are ignored/fall back, never fatal.
-    /// Day counts: `0` or `never` means never.
+    /// Day counts: `0` or `never` means never. Duplicate keys:
+    /// first value wins (proof29), so an appended duplicate cannot
+    /// flip agent permissions, audit, sense, or save locations.
     pub fn parse(text: &str, home: &Path) -> StorageSettings {
         let mut s = StorageSettings::defaults_for_home(home);
         let days = |v: &str| -> Option<Option<u32>> {
@@ -1864,6 +1871,7 @@ impl StorageSettings {
             "false" | "no" | "off" => Some(false),
             _ => None,
         };
+        let mut seen_keys: Vec<&str> = Vec::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -1873,6 +1881,10 @@ impl StorageSettings {
                 continue;
             };
             let (k, v) = (k.trim(), v.trim());
+            if seen_keys.contains(&k) {
+                continue;
+            }
+            seen_keys.push(k);
             match k {
                 "storage_sense.enabled" => {
                     if let Some(b) = boolean(v) {

@@ -1108,10 +1108,18 @@ impl Default for AgentSettings {
 
 impl AgentSettings {
     pub fn permission_for(&self, action: AgentAction) -> Permission {
+        // Forged duplicate entries resolve most-restrictive
+        // (proof29): a twin must never upgrade a Deny.
+        let rank = |p: Permission| match p {
+            Permission::Deny => 0,
+            Permission::Ask => 1,
+            Permission::Allow => 2,
+        };
         self.permissions
             .iter()
-            .find(|p| p.action == action)
+            .filter(|p| p.action == action)
             .map(|p| p.permission)
+            .min_by_key(|p| rank(*p))
             .unwrap_or_else(|| action.default_permission())
     }
 
@@ -1124,13 +1132,13 @@ impl AgentSettings {
         } else {
             permission
         };
-        match self.permissions.iter_mut().find(|p| p.action == action) {
-            Some(p) => p.permission = stored,
-            None => self.permissions.push(AgentPermission {
-                action,
-                permission: stored,
-            }),
-        }
+        // Replace every twin, not just the first, so a stale
+        // duplicate cannot resurrect afterwards (proof29).
+        self.permissions.retain(|p| p.action != action);
+        self.permissions.push(AgentPermission {
+            action,
+            permission: stored,
+        });
         stored
     }
 }
@@ -1315,6 +1323,17 @@ impl SearchSettings {
             && (!self.web.enabled || self.web.share_query == QuerySharing::Never)
         {
             return deny("Web search is off or queries may not be shared");
+        }
+        // A file action with no path cannot be checked against
+        // exclusions / index roots: fail closed (proof29) instead
+        // of skipping both boundary checks.
+        if path.is_none()
+            && !matches!(
+                action,
+                AgentAction::SearchFiles | AgentAction::WebSearch | AgentAction::RunCommand
+            )
+        {
+            return deny("Path is unknown; exclusion and index-root boundaries cannot be checked");
         }
         if let Some(path) = path {
             if self.file_search.respect_exclusions
@@ -1859,14 +1878,21 @@ impl SearchSettings {
         self.file_search.snippet_chars = self.file_search.snippet_chars.clamp(20, 1000);
 
         // Rebuild permissions in canonical order, defaults filled.
+        // Duplicate twins resolve most-restrictive (proof29).
         let old = std::mem::take(&mut self.agent.permissions);
+        let rank = |p: Permission| match p {
+            Permission::Deny => 0,
+            Permission::Ask => 1,
+            Permission::Allow => 2,
+        };
         self.agent.permissions = AgentAction::ALL
             .iter()
             .map(|&action| {
                 let permission = old
                     .iter()
-                    .find(|p| p.action == action)
+                    .filter(|p| p.action == action)
                     .map(|p| p.permission)
+                    .min_by_key(|p| rank(*p))
                     .unwrap_or_else(|| action.default_permission());
                 AgentPermission {
                     action,
@@ -2305,15 +2331,19 @@ impl SearchSettings {
     /// Parse persisted text. Unknown keys and invalid values fall
     /// back to defaults; the result is sanitized, so a hand-edited
     /// file can never produce an unsafe configuration. Duplicate
-    /// restrictive keys (agent permissions, secret redaction, and
-    /// the agent guard booleans) only ever tighten: a repeated
+    /// scalar keys: first value wins (proof29), so a repeated
     /// line appended later cannot weaken an earlier restriction.
+    /// Repeatable keys (`index.root`, `index.exclusion`,
+    /// `agent.permission`) accumulate per identity, with duplicate
+    /// permissions only ever tightening.
     pub fn parse(text: &str) -> Self {
         let mut c = SearchSettings::default();
         let mut roots: Vec<IndexRoot> = Vec::new();
         let mut exclusions: Vec<Exclusion> = Vec::new();
         let mut saw_roots = false;
         let mut saw_exclusions = false;
+        // Scalar keys already seen; first value wins (proof29).
+        let mut seen_keys: Vec<&str> = Vec::new();
         // Restrictive keys already set explicitly in this text;
         // repeats may only tighten them (see parse docs).
         let mut seen_permissions: Vec<AgentAction> = Vec::new();
@@ -2330,6 +2360,12 @@ impl SearchSettings {
                 continue;
             };
             let (k, v) = (k.trim(), v.trim());
+            if !matches!(k, "index.root" | "index.exclusion" | "agent.permission") {
+                if seen_keys.contains(&k) {
+                    continue;
+                }
+                seen_keys.push(k);
+            }
             let b = |slot: &mut bool| {
                 if let Some(x) = parse_bool(v) {
                     *slot = x;
@@ -3695,7 +3731,8 @@ mod proof29_tests {
         }
         // Pathless-by-design actions keep their normal decision.
         assert_eq!(
-            s.decide_agent_action(AgentAction::SearchFiles, None).decision,
+            s.decide_agent_action(AgentAction::SearchFiles, None)
+                .decision,
             Decision::Allow
         );
     }

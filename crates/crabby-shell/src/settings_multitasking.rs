@@ -1374,11 +1374,29 @@ pub struct AuditEntry {
 }
 
 /// Replace path-like tokens (`/home/...`, `~/...`) with `[path]`.
+/// Prefixed forms count too (proof29): `path=/home/...`,
+/// `file:///home/...`, `~user/...`, and drive paths like
+/// `C:\Users\...` must not survive verbatim.
 pub fn redact_paths(text: &str) -> String {
+    fn is_path_token(core: &str) -> bool {
+        let bytes = core.as_bytes();
+        let drive = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'/' | b'\\');
+        (core.starts_with('/') && core.len() > 1)
+            || core.starts_with('~') && core.contains('/')
+            || drive
+            || core.contains("=/")
+            || core.contains("=~")
+            || core.contains("file://")
+            || core.contains(":~/")
+            || (core.contains(":/") && !core.contains("://"))
+    }
     text.split_whitespace()
         .map(|tok| {
             let core = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | ','));
-            if (core.starts_with('/') && core.len() > 1) || core.starts_with("~/") {
+            if is_path_token(core) {
                 "[path]"
             } else {
                 tok
@@ -2026,7 +2044,9 @@ impl MultitaskingSettings {
     }
 
     /// Parse the text form over the defaults, then sanitize. Unknown
-    /// keys and unparseable values are ignored.
+    /// keys and unparseable values are ignored. Duplicate keys:
+    /// first value wins (proof29, as proof28 update config), so an
+    /// appended duplicate cannot flip agent/audit guards.
     pub fn parse(text: &str) -> Self {
         let mut s = MultitaskingSettings::default();
         let bool_of = |v: &str| match v {
@@ -2034,6 +2054,7 @@ impl MultitaskingSettings {
             "false" => Some(false),
             _ => None,
         };
+        let mut seen_keys: Vec<&str> = Vec::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -2043,6 +2064,10 @@ impl MultitaskingSettings {
                 continue;
             };
             let (k, v) = (k.trim(), v.trim());
+            if seen_keys.contains(&k) {
+                continue;
+            }
+            seen_keys.push(k);
             match k {
                 "snap.enabled" => {
                     if let Some(b) = bool_of(v) {

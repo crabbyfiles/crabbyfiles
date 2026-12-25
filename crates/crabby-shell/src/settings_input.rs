@@ -1021,6 +1021,11 @@ impl AgentSettings {
             }
             None => {}
         }
+        // A KeyChord request with no chord cannot be checked
+        // against reserved/blocked chords: fail closed (proof29).
+        if req.action == AgentAction::KeyChord && req.chord.is_none() {
+            return deny("chord is unknown; reserved/blocked chords cannot be checked");
+        }
         if let Some(chord) = &req.chord {
             if chord.is_reserved() {
                 return deny("chord is reserved by the system");
@@ -1702,10 +1707,13 @@ impl InputSettings {
 
     /// Parse flat config text over the defaults. Returns the
     /// sanitized settings plus one warning per ignored line/value;
-    /// never fails.
+    /// never fails. Duplicate keys: first value wins with a
+    /// warning (proof29), so an appended duplicate cannot flip
+    /// agent permissions, guards, or restriction lists.
     pub fn from_config_text(text: &str) -> (Self, Vec<String>) {
         let mut s = InputSettings::default();
         let mut warnings: Vec<String> = Vec::new();
+        let mut seen_keys: Vec<&str> = Vec::new();
         for (idx, raw) in text.lines().enumerate() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -1716,6 +1724,14 @@ impl InputSettings {
                 continue;
             };
             let (key, value) = (key.trim(), value.trim());
+            if seen_keys.contains(&key) {
+                warnings.push(format!(
+                    "line {}: duplicate key {key}; first value kept",
+                    idx + 1
+                ));
+                continue;
+            }
+            seen_keys.push(key);
             if !s.apply_config_value(key, value) {
                 warnings.push(format!("line {}: ignored {key}={value}", idx + 1));
             }
