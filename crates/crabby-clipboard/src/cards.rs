@@ -832,7 +832,8 @@ pub fn parse_vcard(text: &str) -> Result<VCard, String> {
             | "LOGO" | "SOUND" | "CATEGORIES" | "REV" | "UID" | "PRODID" | "FBURL"
             | "CALADRURI" | "CALURI" | "XML" | "EXPERTISE" | "HOBBY" | "INTEREST"
             | "ORG-DIRECTORY" | "CONTACT-URI" | "PRONOUNS" | "SOCIALPROFILE" | "CREATED"
-            | "GRAMGENDER" | "BIRTHPLACE" | "DEATHDATE" | "DEATHPLACE" | "LANGUAGE" | "CLASS" => {
+            | "GRAMGENDER" | "BIRTHPLACE" | "DEATHDATE" | "DEATHPLACE" | "LANGUAGE" | "CLASS"
+            | "MAILER" | "SORT-STRING" | "LABEL" | "PROFILE" => {
                 card.warnings
                     .push(format!("{} property not modelled", prop.name));
                 card.other_properties += 1;
@@ -1475,6 +1476,8 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
                         | "BEGIN:VJOURNAL"
                         | "BEGIN:VFREEBUSY"
                         | "BEGIN:VAVAILABILITY"
+                        | "BEGIN:VLOCATION"
+                        | "BEGIN:VRESOURCE"
                 ) {
                     // The zone definition floating times
                     // rely on, and whole sibling
@@ -1522,6 +1525,8 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
                     || upper.starts_with("CATEGORIES;")
                     || upper.starts_with("CALENDAR-ADDRESS:")
                     || upper.starts_with("CALENDAR-ADDRESS;")
+                    || upper.starts_with("CREATED:")
+                    || upper.starts_with("CREATED;")
                 {
                     // Calendar-level semantics render
                     // would silently drop (proof27).
@@ -1672,7 +1677,7 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
             | "RELATED-TO" | "PERCENT-COMPLETE" | "CONTACT" | "REQUEST-STATUS" | "COLOR"
             | "IMAGE" | "CONFERENCE" | "STYLED-DESCRIPTION" | "STRUCTURED-DATA"
             | "ACKNOWLEDGED" | "PROXIMITY" | "PARTICIPANT" | "LOCATION-TYPE"
-            | "VIRTUAL-LOCATION" => {
+            | "VIRTUAL-LOCATION" | "LINK" | "REFID" => {
                 // A TZID parameter naming a zone the
                 // model does not carry on the date-valued
                 // unmodelled properties is a second,
