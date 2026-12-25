@@ -2363,6 +2363,41 @@ mod tests {
     }
 
     #[test]
+    fn seeded_mac_plist_conditional_sections_outside_doctype_are_not_markup() {
+        // Conditional sections (`<![IGNORE[ ... ]]>`,
+        // `<![INCLUDE[ ... ]]>`) exist only in an external DTD
+        // subset; spelled in the prolog or in content they are
+        // not markup a conforming reader acts on, and an IGNORE
+        // section's contents are excluded even where the section
+        // is legal. Stepping over one only inside a DOCTYPE
+        // subset (the previous pass) leaves the main scans to
+        // end the bogus tag at the first `>` inside the section,
+        // so a fake `<plist>`/`<array>` spelled there becomes
+        // the entry list and drops the real entries, and a fake
+        // `<string>` at array level is harvested as a file the
+        // sender never listed. The section must be stepped over
+        // whole wherever it is spelled, nested sections
+        // included, with the real entries after it still read.
+        let text = "<![IGNORE[ > <plist version=\"1.0\">\
+                    <array><string>/prolog-evil.txt</string></array></plist> ]]>\
+                    <plist version=\"1.0\"><array>\
+                    <string>/real.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(parsed.paths, paths(&["/real.txt"]), "got {:?}", parsed.paths);
+        let text = "<plist version=\"1.0\">\
+                    <![IGNORE[ > <array><string>/shadow-evil.txt</string></array> ]]>\
+                    <array>\
+                    <![INCLUDE[ > <string>/array-evil.txt</string> ]]>\
+                    <![IGNORE[ <![IGNORE[ > ]]> \
+                    <string>/nested-evil.txt</string> ]]>\
+                    <string>/real.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(parsed.paths, paths(&["/real.txt"]), "got {:?}", parsed.paths);
+    }
+
+    #[test]
     fn mac_plist_entity_expansion_is_bounded() {
         // Nested entities must not amplify a tiny payload into
         // unbounded work or memory (billion-laughs shape): an
