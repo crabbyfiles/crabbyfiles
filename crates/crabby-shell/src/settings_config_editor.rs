@@ -504,14 +504,16 @@ impl ConfigTree {
                 // start with its kind prefix, so trimming here
                 // cannot eat str:/list: data (that starts
                 // after the colon and stays exact).
-                // The path's segment separator in fullwidth/
-                // small form (U+FF0E/U+FE52, CJK input like
-                // the other framing) folds to `.` before the
-                // duplicate/protected/reserved checks, so it
-                // gains no alias past them; path letters stay
-                // strict. Only the path side folds — a dot
-                // variant in the str:/list: payload is data.
-                let path = fold_path_dots(path.trim_end());
+                // The path's punctuation in fullwidth/small
+                // form (segment separator U+FF0E/U+FE52,
+                // hyphen-minus U+FF0D/U+FE63, low line
+                // U+FF3F; CJK input like the other framing)
+                // folds to ASCII before the duplicate/
+                // protected/reserved checks, so it gains no
+                // alias past them; path letters stay strict.
+                // Only the path side folds — a variant in
+                // the str:/list: payload is data.
+                let path = fold_path_punctuation(path.trim_end());
                 let value = value.trim_start();
                 // Duplicate keys: first wins, later copies are
                 // counted skipped instead of silently
@@ -554,29 +556,35 @@ fn split_kind_colon(text: &str) -> Option<(&str, &str)> {
     split_first_separator(text, &[':', '\u{ff1a}', '\u{fe55}'])
 }
 
+/// Fold the path punctuation's fullwidth/small forms to
+/// ASCII: segment separator U+FF0E/U+FE52 to `.`,
+/// hyphen-minus U+FF0D/U+FE63 to `-`, low line U+FF3F to
+/// `_` — every punctuation character a valid segment may
+/// carry. Only ever applied to the path side of an import
+/// line, before duplicate/protected/reserved checks: a
+/// valid path contains none of the variants, so folding
+/// cannot merge distinct keys or plant an alias, and path
+/// letters/digits keep their strict ASCII forms.
+/// Near-misses with no fullwidth/small decomposition to
+/// the ASCII form (U+3002, U+2010, U+2212, U+FE4D/U+FE4F)
+/// stay corrupt.
+fn fold_path_punctuation(path: &str) -> String {
+    path.chars()
+        .map(|c| match c {
+            '\u{ff0e}' | '\u{fe52}' => '.',
+            '\u{ff0d}' | '\u{fe63}' => '-',
+            '\u{ff3f}' => '_',
+            _ => c,
+        })
+        .collect()
+}
+
 /// Fold fullwidth ASCII letters (U+FF21..=U+FF3A,
 /// U+FF41..=U+FF5A) to ASCII. Only ever applied to the
 /// kind token, which is framing and never data: paths
 /// stay lowercase-ASCII-only (no protected-key alias) and
 /// scalar payloads keep their strict forms (fullwidth
 /// digits/`ｔｒｕｅ` stay corrupt).
-/// Fold the path segment separator's fullwidth/small
-/// forms (U+FF0E/U+FE52) to `.`. Only ever applied to the
-/// path side of an import line, before duplicate/
-/// protected/reserved checks: a valid path contains
-/// neither variant, so folding cannot merge distinct
-/// keys or plant an alias, and path letters/digits keep
-/// their strict ASCII forms. The ideographic full stop
-/// U+3002 has no decomposition to `.` and stays corrupt.
-fn fold_path_dots(path: &str) -> String {
-    path.chars()
-        .map(|c| match c {
-            '\u{ff0e}' | '\u{fe52}' => '.',
-            _ => c,
-        })
-        .collect()
-}
-
 fn fold_fullwidth_letters(text: &str) -> String {
     text.chars()
         .map(|c| match c {
@@ -710,11 +718,15 @@ impl ConfigEditorSettings {
             // Same `=` framing as ConfigTree::import: a space
             // before it must not make the wrapper line fall
             // through to the tree and flip the pref to default.
-            // Same path-dot folding as ConfigTree::import,
-            // or a wrapper line typed with a fullwidth/small
-            // segment separator falls through to the tree
-            // (where it counts reserved) and flips the pref.
-            match split_key_value(line.trim()).map(|(k, v)| (fold_path_dots(k.trim_end()), v)) {
+            // Same path-punctuation folding as
+            // ConfigTree::import, or a wrapper line typed
+            // with a fullwidth/small segment separator or
+            // low line (its key carries two underscores)
+            // falls through to the tree (where it counts
+            // reserved) and flips the pref.
+            match split_key_value(line.trim())
+                .map(|(k, v)| (fold_path_punctuation(k.trim_end()), v))
+            {
                 // Bool case folds here exactly as in
                 // ConfigValue::from_text, or `=False` would
                 // flip the pref back to its default. The
@@ -2464,6 +2476,90 @@ mod tests {
         assert_eq!(skipped, 7);
         let (settings, skipped) = ConfigEditorSettings::from_text_counted(
             "config_editor\u{fe52}show_protected=false\n\
+             config_editor.show_protected=true",
+        )
+        .unwrap();
+        assert!(!settings.show_protected, "duplicate wrapper flipped pref");
+        assert_eq!(skipped, 1);
+    }
+
+    #[test]
+    fn chief0811_path_punctuation_variant_round_trip() {
+        // The path's segment separator folds its fullwidth/
+        // small forms (U+FF0E/U+FE52), but the other two
+        // punctuation characters a valid segment may carry
+        // were missed: the fullwidth low line U+FF3F for
+        // `_` and the fullwidth/small hyphen-minus
+        // U+FF0D/U+FE63 for `-` (the same pair already
+        // folded as a number sign), typed/pasted with CJK
+        // input like the other framing. Such a line counted
+        // corrupt and the setting was lost — on the wrapper
+        // line, whose own key carries two underscores,
+        // silently flipping the pref back to its default.
+        // A valid path contains none of the three variants,
+        // so folding only them in the path (before the
+        // duplicate/protected/reserved checks) is
+        // unambiguous, while path letters/digits stay
+        // strict as pinned and the str:/list: payload after
+        // the separator stays byte-exact, variants included.
+        let (settings, skipped) = ConfigEditorSettings::from_text_counted(
+            "config\u{ff3f}editor.show\u{ff3f}protected=false\n\
+             ui.dark\u{ff0d}mode=str:dark\u{ff0d}blue\u{ff3f}x\n\
+             ui.font\u{fe63}size=num:5\n\
+             ui.recent\u{ff3f}list=list:a\u{ff3f}b|c\u{ff0d}d",
+        )
+        .unwrap();
+        assert_eq!(skipped, 0, "path-punctuation-variant lines counted corrupt");
+        assert!(
+            !settings.show_protected,
+            "wrapper pref lost to path underscore"
+        );
+        assert_eq!(
+            settings.tree.get("ui.dark-mode"),
+            Some(&ConfigValue::Str("dark\u{ff0d}blue\u{ff3f}x".into())),
+            "str: payload variants must stay exact"
+        );
+        assert_eq!(
+            settings.tree.get("ui.font-size"),
+            Some(&ConfigValue::Number(5))
+        );
+        assert_eq!(
+            settings.tree.get("ui.recent_list"),
+            Some(&ConfigValue::List(vec![
+                "a\u{ff3f}b".into(),
+                "c\u{ff0d}d".into()
+            ])),
+            "list: payload variants must stay exact"
+        );
+        // Tolerance must not become a bypass: a variant
+        // duplicate still counts (first wins), a reserved
+        // child in variant form still refuses (folding
+        // happens before that check, so no alias is
+        // planted), a duplicate wrapper still counts, and
+        // near-misses with no fullwidth/small decomposition
+        // to `-`/`_` — the typographic hyphen U+2010, the
+        // minus sign U+2212 (a number sign, not a path
+        // hyphen), and the dashed/wavy low lines
+        // U+FE4D/U+FE4F — stay corrupt.
+        let (tree, skipped) = ConfigTree::import(
+            "ui.dark-mode=str:dark\n\
+             ui.dark\u{ff0d}mode=str:light\n\
+             config\u{ff3f}editor.show\u{ff3f}protected.x=bool:true\n\
+             ui.dark\u{2010}mode2=bool:true\n\
+             ui.font\u{2212}size=num:5\n\
+             ui.recent\u{fe4d}list=list:a\n\
+             ui.recent\u{fe4f}list2=list:a",
+        )
+        .unwrap();
+        assert_eq!(
+            tree.get("ui.dark-mode"),
+            Some(&ConfigValue::Str("dark".into())),
+            "variant duplicate overrode the first value"
+        );
+        assert_eq!(tree.entries.len(), 1);
+        assert_eq!(skipped, 6);
+        let (settings, skipped) = ConfigEditorSettings::from_text_counted(
+            "config\u{ff3f}editor.show\u{ff3f}protected=false\n\
              config_editor.show_protected=true",
         )
         .unwrap();
