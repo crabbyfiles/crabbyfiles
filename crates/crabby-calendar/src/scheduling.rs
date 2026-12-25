@@ -783,7 +783,10 @@ fn split_property(line: &str) -> Result<PropertyParts, String> {
 fn parse_utc_stamp(value: &str) -> Result<DateTime, String> {
     let bytes = value.as_bytes();
     let bad = || format!("expected UTC DATE-TIME YYYYMMDDTHHMMSSZ, got: {value}");
-    if bytes.len() != 16 || bytes[8] != b'T' || bytes[15] != b'Z' {
+    // Non-ASCII input can still be 16 bytes (e.g. an 'é' in a
+    // digit slot); reject it before the fixed-offset slices
+    // below, which would split inside the multi-byte char.
+    if bytes.len() != 16 || !value.is_ascii() || bytes[8] != b'T' || bytes[15] != b'Z' {
         return Err(bad());
     }
     let num = |from: usize, len: usize| -> Result<u32, String> {
@@ -2354,5 +2357,16 @@ mod tests {
         };
         assert_eq!(earliest(&before), dt(2026, 10, 26, 13, 0));
         assert_eq!(earliest(&after), dt(2026, 11, 2, 14, 0));
+    }
+
+    #[test]
+    fn parse_utc_stamp_rejects_non_ascii() {
+        // 16 bytes with a multi-byte 'é' in a digit slot: the
+        // fixed-offset slices must not split inside it.
+        assert!(parse_utc_stamp("20260101T000é0Z").is_err());
+        assert_eq!(
+            parse_utc_stamp("20260101T000000Z").unwrap(),
+            dt(2026, 1, 1, 0, 0)
+        );
     }
 }

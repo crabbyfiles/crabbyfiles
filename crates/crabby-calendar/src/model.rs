@@ -487,7 +487,10 @@ impl WeekdayRule {
     }
     pub fn parse_ics(s: &str) -> Option<WeekdayRule> {
         let s = s.trim();
-        if s.len() < 2 {
+        // ICS weekday codes are ASCII; rejecting non-ASCII up
+        // front keeps the split below on a char boundary
+        // ("éa" would otherwise split inside the 'é').
+        if s.len() < 2 || !s.is_ascii() {
             return None;
         }
         let (num, code) = s.split_at(s.len() - 2);
@@ -1097,11 +1100,16 @@ impl Event {
 
     /// All occurrence starts of the series (before EXDATE removal is
     /// NOT applied here; see [`Event::occurrences_between`]) generated
-    /// in chronological order, stopping at COUNT/UNTIL or once starts
-    /// pass `hard_stop`. DTSTART is always first.
+    /// in chronological order, stopping at COUNT/UNTIL; no start
+    /// after `hard_stop` is returned. DTSTART is first when it
+    /// falls within the horizon.
     fn series_starts(&self, hard_stop: DateTime) -> Vec<DateTime> {
         let Some(rule) = &self.recurrence else {
-            return vec![self.start];
+            return if self.start <= hard_stop {
+                vec![self.start]
+            } else {
+                Vec::new()
+            };
         };
         let mut out: Vec<DateTime> = Vec::new();
         let mut seen: BTreeSet<DateTime> = BTreeSet::new();
@@ -1115,6 +1123,13 @@ impl Event {
          -> bool {
             if dt < self.start {
                 return true; // before DTSTART: not part of the set
+            }
+            if dt > hard_stop {
+                // Candidates arrive chronologically, so nothing
+                // later can qualify either. The start past the
+                // horizon is not emitted (and does not consume
+                // COUNT): callers get no start after `hard_stop`.
+                return false;
             }
             if let Some(until) = rule.until {
                 if dt > until {
@@ -1131,7 +1146,7 @@ impl Event {
                 }
             }
             out.push(dt);
-            dt <= hard_stop && out.len() < MAX_OCCURRENCES_PER_EVENT_QUERY
+            out.len() < MAX_OCCURRENCES_PER_EVENT_QUERY
         };
 
         if !push(self.start, &mut out, &mut seen, &mut generated) {
@@ -1671,8 +1686,14 @@ fn week_one_start(year: i32, wkst: Weekday) -> Date {
 /// -1 in a 52-week year) yield each day once.
 fn week_no_candidate_dates(rule: &RecurrenceRule, year: i32) -> Vec<Date> {
     let wkst = rule.week_start.unwrap_or(Weekday::Mon);
+    // Week count needs next year's week 1; at i32::MAX that year
+    // is unrepresentable, so yield no candidates for the period
+    // instead of overflowing (debug panic / release wrap).
+    let Some(next_year) = year.checked_add(1) else {
+        return Vec::new();
+    };
     let first = week_one_start(year, wkst);
-    let weeks_in_year = (week_one_start(year + 1, wkst).to_days() - first.to_days()) / 7;
+    let weeks_in_year = (week_one_start(next_year, wkst).to_days() - first.to_days()) / 7;
     let mut dates: BTreeSet<Date> = BTreeSet::new();
     for &wn in &rule.by_week_no {
         let week = if wn > 0 {
@@ -2005,42 +2026,43 @@ fn month_candidate_dates(rule: &RecurrenceRule, dtstart: Date, year: i32, month:
         .collect()
 }
 
-/// BYMONTH / BYMONTHDAY / BYDAY filters for DAILY and WEEKLY rules
-/// (monthly/yearly candidate generation already applied them).
+/// Limiting BYxxx filters applied after per-period candidate
+/// generation, per the RFC 5545 section 3.3.10 expand/limit
+/// table: BYMONTH limits MONTHLY (it expands YEARLY, whose
+/// candidate generation already applied it, as do the
+/// BYWEEKNO/BYYEARDAY paths); BYMONTHDAY limits WEEKLY and
+/// DAILY (it expands MONTHLY/YEARLY in candidate generation);
+/// BYDAY limits DAILY (it expands WEEKLY/MONTHLY/YEARLY).
 fn date_matches_filters(rule: &RecurrenceRule, date: Date, _dtstart: Date) -> bool {
-    match rule.freq {
-        Frequency::Monthly | Frequency::Yearly => true,
-        // Sub-daily candidate generation applies its own
-        // date/time limits (see `series_starts`).
-        Frequency::Secondly | Frequency::Minutely | Frequency::Hourly => true,
-        Frequency::Daily | Frequency::Weekly => {
-            if !rule.by_month.is_empty() && !rule.by_month.contains(&(date.month as u8)) {
-                return false;
-            }
-            if rule.freq == Frequency::Daily {
-                if !rule.by_weekday.is_empty()
-                    && !rule.by_weekday.iter().any(|w| w.weekday == date.weekday())
-                {
-                    return false;
-                }
-                if !rule.by_month_day.is_empty() {
-                    let dim = days_in_month(date.year, date.month) as i32;
-                    let ok = rule.by_month_day.iter().any(|&md| {
-                        let d = if md > 0 {
-                            md as i32
-                        } else {
-                            dim + md as i32 + 1
-                        };
-                        d == date.day as i32
-                    });
-                    if !ok {
-                        return false;
-                    }
-                }
-            }
-            true
+    // Sub-daily candidate generation applies its own date/time
+    // limits (see `series_starts`).
+    if rule.freq.is_sub_daily() || rule.freq == Frequency::Yearly {
+        return true;
+    }
+    if !rule.by_month.is_empty() && !rule.by_month.contains(&(date.month as u8)) {
+        return false;
+    }
+    if matches!(rule.freq, Frequency::Daily | Frequency::Weekly) && !rule.by_month_day.is_empty() {
+        let dim = days_in_month(date.year, date.month) as i32;
+        let ok = rule.by_month_day.iter().any(|&md| {
+            let d = if md > 0 {
+                md as i32
+            } else {
+                dim + md as i32 + 1
+            };
+            d == date.day as i32
+        });
+        if !ok {
+            return false;
         }
     }
+    if rule.freq == Frequency::Daily
+        && !rule.by_weekday.is_empty()
+        && !rule.by_weekday.iter().any(|w| w.weekday == date.weekday())
+    {
+        return false;
+    }
+    true
 }
 
 /// One concrete instance of an event in a queried range.
@@ -4458,6 +4480,171 @@ mod tests {
                 "2026-12-04 09:00",
                 "2026-12-05 09:00"
             ]
+        );
+    }
+
+    #[test]
+    fn weekday_rule_parse_ics_rejects_non_ascii() {
+        // "éa" is 3 bytes; splitting off the last 2 would land
+        // inside the 'é' and panic.
+        assert_eq!(WeekdayRule::parse_ics("éa"), None);
+        assert_eq!(WeekdayRule::parse_ics("éMO"), None);
+        assert_eq!(WeekdayRule::parse_ics("1é"), None);
+        assert_eq!(
+            WeekdayRule::parse_ics("-1FR"),
+            Some(WeekdayRule::nth(-1, Weekday::Fri))
+        );
+        assert_eq!(
+            WeekdayRule::parse_ics("MO"),
+            Some(WeekdayRule::every(Weekday::Mon))
+        );
+    }
+
+    #[test]
+    fn bymonth_limits_monthly_and_bymonthday_limits_weekly() {
+        // RFC 5545 table: BYMONTH limits MONTHLY, so only the
+        // January and July periods produce occurrences.
+        let mut e = Event::new(
+            "1",
+            "c",
+            "Semiannual",
+            dt(2026, 1, 15, 9, 0),
+            dt(2026, 1, 15, 10, 0),
+        );
+        let mut r = RecurrenceRule::new(Frequency::Monthly);
+        r.by_month = vec![1, 7];
+        r.count = Some(4);
+        e.recurrence = Some(r);
+        assert_eq!(
+            starts(&e, dt(2026, 1, 1, 0, 0), dt(2028, 1, 1, 0, 0)),
+            vec![
+                "2026-01-15 09:00",
+                "2026-07-15 09:00",
+                "2027-01-15 09:00",
+                "2027-07-15 09:00"
+            ]
+        );
+        // BYMONTHDAY limits WEEKLY: Mondays that fall on the
+        // 15th only (2026-06-15 is a Monday).
+        let mut e = Event::new(
+            "2",
+            "c",
+            "Monday the 15th",
+            dt(2026, 6, 15, 9, 0),
+            dt(2026, 6, 15, 10, 0),
+        );
+        let mut r = RecurrenceRule::new(Frequency::Weekly);
+        r.by_weekday = vec![WeekdayRule::every(Weekday::Mon)];
+        r.by_month_day = vec![15];
+        r.count = Some(4);
+        e.recurrence = Some(r);
+        assert_eq!(
+            starts(&e, dt(2026, 6, 1, 0, 0), dt(2028, 1, 1, 0, 0)),
+            vec![
+                "2026-06-15 09:00",
+                "2027-02-15 09:00",
+                "2027-03-15 09:00",
+                "2027-11-15 09:00"
+            ]
+        );
+        // YEARLY still expands BYMONTH and DAILY still limits
+        // by it; neither regresses.
+        let mut e = Event::new(
+            "3",
+            "c",
+            "Semiannual yearly",
+            dt(2026, 1, 15, 9, 0),
+            dt(2026, 1, 15, 10, 0),
+        );
+        let mut r = RecurrenceRule::new(Frequency::Yearly);
+        r.by_month = vec![1, 7];
+        r.count = Some(4);
+        e.recurrence = Some(r);
+        assert_eq!(
+            starts(&e, dt(2026, 1, 1, 0, 0), dt(2028, 1, 1, 0, 0)),
+            vec![
+                "2026-01-15 09:00",
+                "2026-07-15 09:00",
+                "2027-01-15 09:00",
+                "2027-07-15 09:00"
+            ]
+        );
+        let mut e = Event::new(
+            "4",
+            "c",
+            "January daily",
+            dt(2026, 1, 30, 9, 0),
+            dt(2026, 1, 30, 10, 0),
+        );
+        let mut r = RecurrenceRule::new(Frequency::Daily);
+        r.by_month = vec![1];
+        r.count = Some(3);
+        e.recurrence = Some(r);
+        assert_eq!(
+            starts(&e, dt(2026, 1, 1, 0, 0), dt(2027, 2, 1, 0, 0)),
+            vec!["2026-01-30 09:00", "2026-01-31 09:00", "2027-01-01 09:00"]
+        );
+    }
+
+    #[test]
+    fn generated_starts_until_never_overshoots_hard_stop() {
+        let mut e = Event::new(
+            "1",
+            "c",
+            "Daily",
+            dt(2026, 12, 1, 9, 0),
+            dt(2026, 12, 1, 10, 0),
+        );
+        e.recurrence = Some(RecurrenceRule::new(Frequency::Daily));
+        let iso = |v: Vec<DateTime>| v.iter().map(|s| s.iso()).collect::<Vec<_>>();
+        // One minute before the Dec 3 start: it is not emitted.
+        assert_eq!(
+            iso(e.generated_starts_until(dt(2026, 12, 3, 8, 59))),
+            vec!["2026-12-01 09:00", "2026-12-02 09:00"]
+        );
+        // Exactly at a start: that start is included.
+        assert_eq!(
+            iso(e.generated_starts_until(dt(2026, 12, 3, 9, 0))),
+            vec!["2026-12-01 09:00", "2026-12-02 09:00", "2026-12-03 09:00"]
+        );
+        // Before DTSTART: nothing, not even DTSTART itself.
+        assert!(e.generated_starts_until(dt(2026, 11, 30, 9, 0)).is_empty());
+        // Non-recurring events obey the same bound.
+        let once = Event::new(
+            "2",
+            "c",
+            "Once",
+            dt(2026, 12, 1, 9, 0),
+            dt(2026, 12, 1, 10, 0),
+        );
+        assert!(once
+            .generated_starts_until(dt(2026, 11, 30, 9, 0))
+            .is_empty());
+        assert_eq!(
+            iso(once.generated_starts_until(dt(2026, 12, 1, 9, 0))),
+            vec!["2026-12-01 09:00"]
+        );
+    }
+
+    #[test]
+    fn yearly_byweekno_at_max_year_does_not_overflow() {
+        // Week counting needs week 1 of year + 1; at i32::MAX
+        // that must yield no candidates, not panic or wrap.
+        // DTSTART itself is still the first occurrence.
+        let mut e = Event::new(
+            "1",
+            "c",
+            "Far future",
+            dt(i32::MAX, 1, 4, 9, 0),
+            dt(i32::MAX, 1, 4, 10, 0),
+        );
+        let mut r = RecurrenceRule::new(Frequency::Yearly);
+        r.by_week_no = vec![1];
+        r.count = Some(2);
+        e.recurrence = Some(r);
+        assert_eq!(
+            e.generated_starts_until(dt(i32::MAX, 12, 31, 0, 0)),
+            vec![dt(i32::MAX, 1, 4, 9, 0)]
         );
     }
 }

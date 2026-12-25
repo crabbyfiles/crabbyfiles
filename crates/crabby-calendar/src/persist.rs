@@ -301,6 +301,70 @@ fn tz_kind_name(kind: TzKind) -> &'static str {
     }
 }
 
+/// Every zone an event's stored records reference by id: its own
+/// zone, its RECURRENCE-ID zone (when it has one — the
+/// `recurrence-id` record is only written then), and absolute
+/// reminder zones. `VTIMEZONE` definitions must be collected
+/// from all of them: an override whose series zone is UTC but
+/// whose RECURRENCE-ID zone is definition-carrying otherwise
+/// saves a `vtimezone`-kind record with no definition, which
+/// the loader then refuses.
+fn event_zones(event: &Event) -> Vec<&TimeZone> {
+    let mut zones = vec![&event.timezone];
+    if event.recurrence_id.is_some() {
+        zones.push(&event.recurrence_id_timezone);
+    }
+    for reminder in &event.reminders {
+        if let ReminderTrigger::Absolute { timezone, .. } = &reminder.trigger {
+            zones.push(timezone);
+        }
+    }
+    zones
+}
+
+/// Refuse a save the store format cannot represent honestly:
+/// the format holds one `vtimezone` record per TZID and zones
+/// reference it by id alone (the loader rejects a duplicate
+/// record), so two *distinct* definitions sharing a TZID would
+/// silently drop one and reload the other zone with the wrong
+/// rules. A `vtimezone`-kind zone with no definition (or one
+/// whose TZID differs from the zone id the loader looks up)
+/// would likewise save a store the loader refuses. Erroring
+/// before anything is written keeps the previous store intact.
+fn check_vtimezone_definitions(store: &CalendarStore) -> Result<()> {
+    let mut seen: Vec<&VTimeZone> = Vec::new();
+    for event in &store.events {
+        for zone in event_zones(event) {
+            if zone.kind != TzKind::VTimeZoneDefined {
+                continue;
+            }
+            let Some(definition) = zone.vtimezone.as_deref() else {
+                return Err(fmt_err(format!(
+                    "timezone {:?} is vtimezone-defined but carries no definition; refusing to save a store that would not reload",
+                    zone.id
+                )));
+            };
+            if definition.tzid != zone.id {
+                return Err(fmt_err(format!(
+                    "timezone {:?} carries a VTIMEZONE definition for {:?}; refusing to save a store that would not reload",
+                    zone.id, definition.tzid
+                )));
+            }
+            match seen.iter().find(|d| d.tzid == definition.tzid) {
+                Some(previous) if *previous != definition => {
+                    return Err(fmt_err(format!(
+                        "conflicting VTIMEZONE definitions for {:?}: the store format holds one definition per TZID; refusing to save and drop one",
+                        definition.tzid
+                    )));
+                }
+                Some(_) => {}
+                None => seen.push(definition),
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn serialize_store(store: &CalendarStore) -> String {
     serialize_store_with_meta(store, &StoreMeta::default())
 }
@@ -434,18 +498,16 @@ pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> Str
             ));
         }
     }
-    // VTIMEZONE definitions once per TZID (events and absolute
-    // reminders reference them by zone id + kind "vtimezone").
+    // VTIMEZONE definitions once per TZID (events, RECURRENCE-ID
+    // zones and absolute reminders reference them by zone id +
+    // kind "vtimezone"; see `event_zones`). Distinct definitions
+    // sharing a TZID cannot both be held — `save_store*` refuses
+    // such a store up front (`check_vtimezone_definitions`)
+    // rather than letting this first-wins dedup drop one.
     let mut definitions: Vec<&VTimeZone> = Vec::new();
     for event in &store.events {
-        let mut zones = vec![&event.timezone];
-        for reminder in &event.reminders {
-            if let ReminderTrigger::Absolute { timezone, .. } = &reminder.trigger {
-                zones.push(timezone);
-            }
-        }
-        for zone in zones {
-            if let Some(definition) = &zone.vtimezone {
+        for zone in event_zones(event) {
+            if let Some(definition) = zone.vtimezone.as_deref() {
                 if !definitions.iter().any(|d| d.tzid == definition.tzid) {
                     definitions.push(definition);
                 }
@@ -1314,6 +1376,7 @@ fn write_store_atomic(path: &Path, text: &str) -> Result<()> {
 /// Atomic save: unique `create_new` temp beside `path`,
 /// fsync, rename over `path` (see [`write_store_atomic`]).
 pub fn save_store(store: &CalendarStore, path: &Path) -> Result<()> {
+    check_vtimezone_definitions(store)?;
     write_store_atomic(path, &serialize_store(store))
 }
 
@@ -1322,6 +1385,7 @@ pub fn load_store(path: &Path) -> Result<CalendarStore> {
 }
 
 pub fn save_store_with_meta(store: &CalendarStore, meta: &StoreMeta, path: &Path) -> Result<()> {
+    check_vtimezone_definitions(store)?;
     write_store_atomic(path, &serialize_store_with_meta(store, meta))
 }
 
@@ -2018,6 +2082,118 @@ mod tests {
             .join("\n");
         let err = deserialize_store(&orphaned).unwrap_err();
         assert!(err.to_string().contains("no vtimezone record"), "{err}");
+    }
+
+    #[test]
+    fn recurrence_id_vtimezone_definition_survives_store_roundtrip() {
+        use crate::vtimezone::{Observance, ObservanceKind, VTimeZone};
+        // Only the RECURRENCE-ID zone carries the definition
+        // (the event zone is floating): the definition record
+        // must still be written, or the saved store fails to
+        // reload with "no vtimezone record".
+        let definition = VTimeZone::new(
+            "Custom/Zone",
+            vec![Observance::new(
+                ObservanceKind::Standard,
+                dt(1970, 1, 1, 0, 0),
+                -5 * 3600,
+                -5 * 3600,
+            )],
+        );
+        let mut store = CalendarStore::new();
+        store.add_calendar(crate::model::Calendar::new("c", "Cal", "#2563EB"));
+        let mut event = crate::model::Event::new(
+            "ev-1#override",
+            "c",
+            "Moved",
+            dt(2026, 12, 21, 11, 0),
+            dt(2026, 12, 21, 12, 0),
+        );
+        event.uid = "ev-1".into();
+        event.recurrence_id = Some(dt(2026, 12, 21, 9, 0));
+        event.recurrence_id_timezone = TimeZone::vtimezone_defined(definition);
+        store.add_event(event);
+
+        let text = serialize_store(&store);
+        assert!(text.contains("vtimezone\tCustom/Zone\t"), "{text}");
+        assert_eq!(deserialize_store(&text).unwrap(), store);
+
+        let dir = test_dir("rid-vtimezone");
+        let path = dir.join("store.crabby");
+        save_store(&store, &path).unwrap();
+        let back = load_store(&path).unwrap();
+        assert_eq!(back, store);
+        assert_eq!(
+            back.events[0].recurrence_id_timezone.kind,
+            TzKind::VTimeZoneDefined
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_refuses_unrepresentable_vtimezone_definitions() {
+        use crate::vtimezone::{Observance, ObservanceKind, VTimeZone};
+        let definition = |offset_hours: i32| {
+            VTimeZone::new(
+                "Custom/Zone",
+                vec![Observance::new(
+                    ObservanceKind::Standard,
+                    dt(1970, 1, 1, 0, 0),
+                    offset_hours * 3600,
+                    offset_hours * 3600,
+                )],
+            )
+        };
+        let mut store = CalendarStore::new();
+        store.add_calendar(crate::model::Calendar::new("c", "Cal", "#2563EB"));
+        let mut first = crate::model::Event::new(
+            "ev-1",
+            "c",
+            "First",
+            dt(2026, 12, 21, 9, 0),
+            dt(2026, 12, 21, 10, 0),
+        );
+        first.timezone = TimeZone::vtimezone_defined(definition(-5));
+        store.add_event(first);
+        // A second, distinct definition under the same TZID,
+        // referenced only by a RECURRENCE-ID zone. The format
+        // holds one definition per TZID, so saving must error
+        // honestly instead of dropping one definition.
+        let mut second = crate::model::Event::new(
+            "ev-2#override",
+            "c",
+            "Second",
+            dt(2026, 12, 21, 11, 0),
+            dt(2026, 12, 21, 12, 0),
+        );
+        second.uid = "ev-2".into();
+        second.recurrence_id = Some(dt(2026, 12, 21, 9, 0));
+        second.recurrence_id_timezone = TimeZone::vtimezone_defined(definition(-3));
+        store.add_event(second);
+
+        let dir = test_dir("conflicting-vtimezone");
+        let path = dir.join("store.crabby");
+        let err = save_store(&store, &path).unwrap_err().to_string();
+        assert!(
+            err.contains("conflicting VTIMEZONE definitions") && err.contains("Custom/Zone"),
+            "{err}"
+        );
+        assert!(!path.exists(), "refused save wrote nothing");
+        assert!(save_store_with_meta(&store, &StoreMeta::default(), &path).is_err());
+        assert!(!path.exists(), "refused save wrote nothing");
+
+        // The identical definition referenced twice is fine:
+        // one record serves both zones.
+        store.events[1].recurrence_id_timezone = TimeZone::vtimezone_defined(definition(-5));
+        save_store(&store, &path).unwrap();
+        assert_eq!(load_store(&path).unwrap(), store);
+
+        // A vtimezone-kind zone carrying no definition would
+        // save a store the loader refuses; refuse the save.
+        store.events[0].timezone.vtimezone = None;
+        let err = save_store(&store, &path).unwrap_err().to_string();
+        assert!(err.contains("carries no definition"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
