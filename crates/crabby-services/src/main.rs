@@ -1298,6 +1298,11 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             + ((y - l.table.y() - header_h() - 4.0) / row_h())
                 .floor()
                 .max(0.0) as usize;
+        // Blank strip below the last drawn row must not select
+        // the first (invisible) row of the next page.
+        if idx >= app.scroll + page_size(&l) {
+            return;
+        }
         let vis = app.visible();
         if let Some(svc) = vis.get(idx) {
             let id = svc.id.clone();

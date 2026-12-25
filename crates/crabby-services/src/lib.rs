@@ -307,8 +307,8 @@ pub fn parse_systemctl_list_units(text: &str) -> Vec<Service> {
             }
         }
         if fields.len() < 4
-            || !fields[0].contains('.')
-            || validate_service_id(fields[0]).is_err()
+            || !fields[0].ends_with(".service")
+            || validate_for_backend(Backend::Systemd, fields[0]).is_err()
             || (bullet && fields[2] != "failed" && fields[3] != "failed")
         {
             continue;
@@ -388,9 +388,13 @@ pub fn parse_unit_files(text: &str) -> HashMap<String, Startup> {
             let preset = it.next();
             let shape_ok = it.next().is_none()
                 && preset.is_none_or(|p| matches!(p, "enabled" | "disabled" | "-"));
+            // Alias rows name another unit: listing them mints a
+            // second, stopped-looking row whose actions hit the
+            // canonical service. Skip them whole.
             if shape_ok
-                && unit.contains('.')
-                && validate_service_id(unit).is_ok()
+                && state != "alias"
+                && unit.ends_with(".service")
+                && validate_for_backend(Backend::Systemd, unit).is_ok()
                 && map.len() < 8192
             {
                 // A duplicate line poisons the unit: first-wins
@@ -1065,6 +1069,36 @@ pub fn validate_service_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Backend grammar on top of the generic id check. Systemd
+/// control must name a `.service` unit exactly: a hostile or
+/// garbled listing row for `poweroff.target`/`home.mount`/
+/// `system.slice` must never become a startable "service", and a
+/// suffixless name must not silently alias `name.service`.
+/// Bare templates (`foo@.service`) are not runnable instances.
+pub fn validate_for_backend(backend: Backend, id: &str) -> Result<(), String> {
+    validate_service_id(id)?;
+    match backend {
+        Backend::Systemd => {
+            if !id.ends_with(".service")
+                || id.ends_with("@.service")
+                || id.contains(':')
+                || id.contains('\\')
+            {
+                return Err(format!(
+                    "refusing non-service systemd unit {id:?}: only *.service units are controllable"
+                ));
+            }
+        }
+        Backend::SysVInit => {
+            if id.contains(['.', '@', ':', '\\']) {
+                return Err(format!("refusing suspicious SysV service name {id:?}"));
+            }
+        }
+        Backend::WindowsScm | Backend::Launchd => {}
+    }
+    Ok(())
+}
+
 /// Map a failed control command to an honest, actionable message.
 /// Privilege failures are named as such; nothing is retried with sudo.
 pub fn describe_action_error(action: Action, id: &str, stderr: &str) -> String {
@@ -1108,7 +1142,7 @@ pub fn describe_action_error(action: Action, id: &str, stderr: &str) -> String {
 /// SysV are real; Windows goes through the SCM FFI and macOS through
 /// `launchctl` (both unverified on hardware yet, errors verbatim).
 pub fn run_action(backend: Backend, action: Action, id: &str) -> Result<String, String> {
-    validate_service_id(id)?;
+    validate_for_backend(backend, id)?;
     #[cfg(target_os = "linux")]
     {
         let (program, args): (&str, Vec<&str>) = match backend {
@@ -1276,6 +1310,7 @@ pub fn demo_services() -> Vec<Service> {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingAction {
+    pub backend: Backend,
     pub action: Action,
     pub service_id: String,
     pub command: String,
@@ -1313,9 +1348,19 @@ impl ConfirmationGate {
 
     /// Arm an action. Returns the pending confirmation to show.
     pub fn request(&mut self, svc: &Service, action: Action) -> Result<PendingAction, String> {
-        validate_service_id(&svc.id)?;
+        // Never silently replace an armed confirmation: the dialog
+        // on screen describes the old pending action, and confirm
+        // must execute exactly what was shown.
+        if self.pending.is_some() {
+            return Err(
+                "another action is already awaiting confirmation; confirm or cancel it first"
+                    .into(),
+            );
+        }
+        validate_for_backend(svc.backend, &svc.id)?;
         action.availability(svc)?;
         let pending = PendingAction {
+            backend: svc.backend,
             action,
             service_id: svc.id.clone(),
             command: action.command_preview(svc.backend, &svc.id),
@@ -1394,6 +1439,22 @@ impl ConfirmationGate {
     }
 
     pub fn confirm(&mut self, backend: Backend) -> Result<String, String> {
+        // The backend is part of what was confirmed: executing the
+        // previewed command through a different backend would hit
+        // a different target than the dialog described.
+        if let Some(p) = &self.pending {
+            if p.backend != backend {
+                let msg = format!(
+                    "backend changed since confirmation was armed ({} -> {}); not executed",
+                    p.backend.label(),
+                    backend.label()
+                );
+                let (action, id) = (p.action, p.service_id.clone());
+                self.pending = None;
+                self.record_refusal(action, &id, &msg);
+                return Err(msg);
+            }
+        }
         self.confirm_with(|action, id| run_action(backend, action, id))
     }
 }
@@ -2231,8 +2292,22 @@ pub(crate) fn run_bounded_cmd<S: AsRef<std::ffi::OsStr>>(
             }
         }
     };
-    let (stdout, t1) = out_thread.and_then(|t| t.join().ok()).unwrap_or_default();
-    let (stderr, t2) = err_thread.and_then(|t| t.join().ok()).unwrap_or_default();
+    // Bounded join: a grandchild inheriting the pipes (daemonised
+    // helper) must not hang the caller past the deadline. A held
+    // pipe reports truncated, never empty-success.
+    fn join_bounded(t: Option<std::thread::JoinHandle<(Vec<u8>, bool)>>) -> (Vec<u8>, bool) {
+        let Some(t) = t else {
+            return (Vec::new(), false);
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(t.join().unwrap_or_else(|_| (Vec::new(), true)));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap_or_else(|_| (Vec::new(), true))
+    }
+    let (stdout, t1) = join_bounded(out_thread);
+    let (stderr, t2) = join_bounded(err_thread);
     Ok(BoundedOutput {
         stdout,
         stderr,
@@ -3015,7 +3090,8 @@ mod proof29_tests {
             "foo.service linked -\nbar.service alias -\nbaz.service enabled enabled\n",
         );
         assert!(!files["foo.service"].is_enabled(), "{files:?}");
-        assert!(!files["bar.service"].is_enabled(), "{files:?}");
+        // Alias rows are skipped whole (phantom stopped row).
+        assert!(!files.contains_key("bar.service"), "{files:?}");
         assert!(files["baz.service"].is_enabled());
     }
 
@@ -3055,7 +3131,8 @@ mod proof29_tests {
             },
         );
         assert!(api.get("foo.service").is_err());
-        assert!(api.get("foo.service.backup").is_ok());
+        // Non-.service units are not listed as services at all.
+        assert!(api.get("foo.service.backup").is_err());
 
         // Duplicate exact ids are ambiguous, never first-wins.
         let mut a = Service::new("a.service", Backend::Systemd);
@@ -3350,5 +3427,49 @@ mod proof166_tests {
         );
         assert_eq!(d.id, "sshd.service");
         assert_eq!(d.exec_start, "/usr/sbin/sshd -D");
+    }
+}
+
+#[cfg(test)]
+mod resume1_guard_tests {
+    use super::*;
+    #[test]
+    fn systemd_control_requires_service_units() {
+        for bad in [
+            "poweroff.target",
+            "reboot.target",
+            "home.mount",
+            "system.slice",
+            "dbus.socket",
+            "cron",
+            "autovt@.service",
+        ] {
+            assert!(
+                validate_for_backend(Backend::Systemd, bad).is_err(),
+                "{bad}"
+            );
+            assert!(run_action(Backend::Systemd, Action::Start, bad).is_err());
+        }
+        assert!(validate_for_backend(Backend::Systemd, "cron.service").is_ok());
+        assert!(validate_for_backend(Backend::Systemd, "getty@tty1.service").is_ok());
+        let svcs = parse_systemctl_list_units(
+            "poweroff.target loaded inactive dead Power Off\ncron.service loaded active running Cron\n",
+        );
+        assert_eq!(svcs.len(), 1);
+        assert_eq!(svcs[0].id, "cron.service");
+        let files = parse_unit_files("syslog.service alias -\ncron.service enabled enabled\n");
+        assert!(!files.contains_key("syslog.service"), "{files:?}");
+    }
+    #[test]
+    fn gate_refuses_overwrite_and_backend_swap() {
+        let svcs = parse_systemctl_list_units(
+            "cron.service loaded active running Cron\nssh.service loaded active running SSH\n",
+        );
+        let mut gate = ConfirmationGate::new();
+        gate.request(&svcs[0], Action::Stop).unwrap();
+        assert!(gate.request(&svcs[1], Action::Stop).is_err());
+        assert_eq!(gate.pending.as_ref().unwrap().service_id, "cron.service");
+        assert!(gate.confirm(Backend::SysVInit).is_err());
+        assert!(gate.pending.is_none());
     }
 }
