@@ -45776,4 +45776,329 @@ mod proof223b_tests {
             "PNG eXIf FNumber ApertureValue agreement cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof318_png_exif_shutter_speed_exposure_time_agreement() {
+        // ExposureTime and ShutterSpeedValue state
+        // the one exposure time the image was shot
+        // at, ExposureTime in seconds and
+        // ShutterSpeedValue in APEX units,
+        // Tv = -log2(ExposureTime), so a stated
+        // pair more than a full stop apart (a whole
+        // APEX unit) states two exposure times for
+        // one shot. Either alone, the exact pairs,
+        // a nominal shutter speed beside its
+        // rounded APEX value, a pair within that
+        // stop, a zero ShutterSpeedValue beside a
+        // one-second exposure (zero APEX is one
+        // second, not unknown), and a negative
+        // value beside a longer exposure state as
+        // before; the rounding a camera states
+        // inside the stop is not pinned here.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        // IFD0 states only the Exif pointer (at 26);
+        // the Exif entries state in tag order
+        // (ExposureTime, then ShutterSpeedValue),
+        // their rationals external after the Exif
+        // IFD.
+        let exif = |exposure: Option<(u32, u32)>, shutter: Option<(i32, i32)>| {
+            let count = usize::from(exposure.is_some()) + usize::from(shutter.is_some());
+            let external = 26 + 2 + 12 * count + 4;
+            let mut built = Vec::new();
+            let mut rationals = Vec::new();
+            if let Some((num, den)) = exposure {
+                built.push(entry(
+                    0x829A,
+                    5,
+                    1,
+                    ((external + rationals.len()) as u32).to_le_bytes(),
+                ));
+                rationals.extend_from_slice(&num.to_le_bytes());
+                rationals.extend_from_slice(&den.to_le_bytes());
+            }
+            if let Some((num, den)) = shutter {
+                built.push(entry(
+                    0x9201,
+                    10,
+                    1,
+                    ((external + rationals.len()) as u32).to_le_bytes(),
+                ));
+                rationals.extend_from_slice(&num.to_le_bytes());
+                rationals.extend_from_slice(&den.to_le_bytes());
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&1u16.to_le_bytes());
+            d.extend_from_slice(&entry(0x8769, 4, 1, 26u32.to_le_bytes()));
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&(built.len() as u16).to_le_bytes());
+            for e in &built {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&rationals);
+            rgb(d)
+        };
+        for (png, label) in [
+            (exif(Some((1, 125)), None), "pin: ExposureTime alone"),
+            (exif(None, Some((7, 1))), "pin: ShutterSpeedValue alone"),
+            (
+                exif(Some((1, 128)), Some((7, 1))),
+                "pin: 1/128 beside its exact APEX value",
+            ),
+            (
+                exif(Some((1, 125)), Some((697, 100))),
+                "pin: 1/125 beside its APEX value",
+            ),
+            (
+                exif(Some((1, 125)), Some((7, 1))),
+                "pin: 1/125 beside its rounded APEX value",
+            ),
+            (
+                exif(Some((1, 1)), Some((0, 1))),
+                "pin: one second beside zero APEX value",
+            ),
+            (
+                exif(Some((2, 1)), Some((-1, 1))),
+                "pin: two seconds beside its negative APEX value",
+            ),
+            (
+                exif(Some((30, 1)), Some((-491, 100))),
+                "pin: thirty seconds beside its APEX value",
+            ),
+            (
+                exif(Some((1, 128)), Some((8, 1))),
+                "pin: a full stop apart, not past it",
+            ),
+            (
+                exif(Some((1, 128)), Some((6, 1))),
+                "pin: a full stop the other way",
+            ),
+            (
+                exif(Some((1, 125)), Some((15, 2))),
+                "pin: within a stop above",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (
+                exif(Some((1, 125)), Some((2, 1))),
+                "1/125 beside the APEX value of 1/4",
+            ),
+            (
+                exif(Some((1, 4)), Some((7, 1))),
+                "1/4 beside the APEX value of 1/128",
+            ),
+            (
+                exif(Some((1, 60)), Some((0, 1))),
+                "1/60 beside the APEX value of one second",
+            ),
+            (
+                exif(Some((2, 1)), Some((7, 1))),
+                "two seconds beside the APEX value of 1/128",
+            ),
+            (
+                exif(Some((30, 1)), Some((5, 1))),
+                "thirty seconds beside the APEX value of 1/32",
+            ),
+            (
+                exif(Some((1, 128)), Some((81, 10))),
+                "just past a stop above 1/128",
+            ),
+            (
+                exif(Some((1, 128)), Some((59, 10))),
+                "just past a stop below 1/128",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf ExposureTime ShutterSpeedValue agreement cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof318_png_exif_fnumber_max_aperture_agreement() {
+        // MaxApertureValue states the smallest
+        // F-number of the lens in APEX units and
+        // FNumber the F-number the image was shot
+        // at, so an FNumber more than a full stop
+        // wider than that smallest F-number
+        // (2 * log2(F-number) more than a whole
+        // APEX unit below the stated maximum)
+        // states shooting wider than the lens the
+        // other tag describes can reach. Either
+        // alone, wide open at the maximum, stopped
+        // down from it, a nominal F-number beside
+        // its rounded maximum, a full stop wider
+        // but not past it, and a zero (unknown)
+        // MaxApertureValue state as before; the
+        // rounding a camera states inside the stop
+        // is not pinned here.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        // IFD0 states only the Exif pointer (at 26);
+        // the Exif entries state in tag order
+        // (FNumber, then MaxApertureValue), their
+        // rationals external after the Exif IFD.
+        let exif = |fnumber: Option<(u32, u32)>, widest: Option<(u32, u32)>| {
+            let count = usize::from(fnumber.is_some()) + usize::from(widest.is_some());
+            let external = 26 + 2 + 12 * count + 4;
+            let mut built = Vec::new();
+            let mut rationals = Vec::new();
+            for (tag, value) in [(0x829D, fnumber), (0x9205, widest)] {
+                if let Some((num, den)) = value {
+                    built.push(entry(
+                        tag,
+                        5,
+                        1,
+                        ((external + rationals.len()) as u32).to_le_bytes(),
+                    ));
+                    rationals.extend_from_slice(&num.to_le_bytes());
+                    rationals.extend_from_slice(&den.to_le_bytes());
+                }
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&1u16.to_le_bytes());
+            d.extend_from_slice(&entry(0x8769, 4, 1, 26u32.to_le_bytes()));
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&(built.len() as u16).to_le_bytes());
+            for e in &built {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&rationals);
+            rgb(d)
+        };
+        for (png, label) in [
+            (exif(Some((28, 10)), None), "pin: FNumber alone"),
+            (exif(None, Some((3, 1))), "pin: MaxApertureValue alone"),
+            (
+                exif(Some((4, 1)), Some((4, 1))),
+                "pin: f/4 wide open at its maximum",
+            ),
+            (
+                exif(Some((8, 1)), Some((4, 1))),
+                "pin: f/8 stopped down from an f/4 maximum",
+            ),
+            (
+                exif(Some((28, 10)), Some((3, 1))),
+                "pin: f/2.8 beside its rounded maximum",
+            ),
+            (
+                exif(Some((2, 1)), Some((3, 1))),
+                "pin: a full stop wider than the maximum, not past it",
+            ),
+            (
+                exif(Some((28, 10)), Some((7, 2))),
+                "pin: within a stop wider than the maximum",
+            ),
+            (
+                exif(Some((16, 1)), Some((2, 1))),
+                "pin: f/16 far stopped down from an f/2 maximum",
+            ),
+            (
+                exif(Some((28, 10)), Some((0, 1))),
+                "pin: zero MaxApertureValue unknown",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (
+                exif(Some((2, 1)), Some((6, 1))),
+                "f/2 beside the maximum of an f/8 lens",
+            ),
+            (
+                exif(Some((28, 10)), Some((5, 1))),
+                "f/2.8 beside the maximum of an f/5.6 lens",
+            ),
+            (
+                exif(Some((1, 1)), Some((4, 1))),
+                "f/1 beside the maximum of an f/4 lens",
+            ),
+            (
+                exif(Some((2, 1)), Some((31, 10))),
+                "just past a stop wider than the maximum",
+            ),
+            (
+                exif(Some((4, 1)), Some((51, 10))),
+                "just past a stop wider at f/4",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf FNumber MaxApertureValue agreement cases wrong: {bad:?}"
+        );
+    }
 }
