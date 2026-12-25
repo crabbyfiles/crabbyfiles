@@ -75,6 +75,19 @@ pub fn default_path_from(
                     .all(|part| !part.is_empty() && part != "." && part != "..")
         }
     };
+    // One trailing slash on an otherwise clean base is
+    // ordinary spelling, not a detour.
+    let trim_base = |p: PathBuf| {
+        let text = p.to_string_lossy();
+        if text.len() > 1 && text.ends_with('/') {
+            PathBuf::from(text.trim_end_matches('/'))
+        } else {
+            p
+        }
+    };
+    let xdg_config_home = xdg_config_home.map(trim_base);
+    let home = home.map(trim_base);
+    let appdata = appdata.map(trim_base);
     let dir = match os {
         "windows" => appdata.filter(|p| usable(p))?.join("Crabby"),
         "macos" => home
@@ -132,6 +145,13 @@ fn read_bounded(path: &Path) -> Result<String, PrefsLoadStatus> {
     let file = options.open(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             PrefsLoadStatus::Missing
+        } else if std::fs::symlink_metadata(path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            // O_NOFOLLOW on a symlink is ELOOP: that is the
+            // documented UntrustedFile case, not a bare IO error.
+            PrefsLoadStatus::UntrustedFile
         } else {
             PrefsLoadStatus::IoError(e.to_string())
         }
@@ -305,7 +325,17 @@ fn cleanup_stale_temps(dir: &Path, file_name: &str, max_age: std::time::Duration
     };
     for entry in entries.take(256) {
         let Ok(entry) = entry else { continue };
-        if !entry.file_name().to_string_lossy().starts_with(&prefix) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(suffix) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        // Exact temp shape only: 32 hex (urandom) or 16 hex
+        // (fallback). A prefix-matching user file survives.
+        if !matches!(suffix.len(), 16 | 32)
+            || !suffix
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
             continue;
         }
         let path = entry.path();
@@ -363,7 +393,25 @@ pub(crate) fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     };
     check_parent_components(parent)?;
     let existed = std::fs::symlink_metadata(parent).is_ok();
-    std::fs::create_dir_all(parent)?;
+    if !existed {
+        // Create ancestors normally, then the final dir with
+        // mode 0700 atomically: create_dir_all + chmod left a
+        // umask-dependent world-writable window.
+        if let Some(grand) = parent.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(grand)?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            match std::fs::DirBuilder::new().mode(0o700).create(parent) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        #[cfg(not(unix))]
+        std::fs::create_dir_all(parent)?;
+    }
     // Re-check after creation: a component swapped for a
     // symlink between the preflight and mkdir must not
     // redirect the temp+rename either.
@@ -380,13 +428,25 @@ pub(crate) fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let md = std::fs::symlink_metadata(parent)?;
-        let tighten = !existed
-            || (md.uid() == crate::discover::euid()
-                && md.mode() & 0o022 != 0
-                && parent != Path::new(".")
-                && parent != Path::new("/"));
+        // Tighten any owned designated prefs dir with group/
+        // other bits (readable 0755 included), via an
+        // O_NOFOLLOW fd so a swapped-in symlink's target is
+        // never chmodded. Never the cwd or filesystem root.
+        let tighten = md.uid() == crate::discover::euid()
+            && md.mode() & 0o077 != 0
+            && parent != Path::new(".")
+            && parent != Path::new("/");
         if tighten && !md.file_type().is_symlink() {
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+            use std::os::unix::fs::OpenOptionsExt;
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let flags = 0o400000 | 0o200000; // O_NOFOLLOW|O_DIRECTORY
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let flags = 0x0100 | 0x100000;
+            let dir_file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(flags)
+                .open(parent)?;
+            dir_file.set_permissions(std::fs::Permissions::from_mode(0o700))?;
         }
     }
     #[cfg(not(unix))]
@@ -1133,13 +1193,7 @@ mod proof70_tests {
             let prefs = GreeterPrefs::deserialize(&format!("crabby-greeter\t1\nuser\t{bad}\n"));
             assert_eq!(prefs.last_user, None, "{bad:?}");
         }
-        for bad in [
-            "/",
-            "//etc",
-            "/tmp/../etc",
-            "/home/\u{202e}evil",
-            "/home/u/",
-        ] {
+        for bad in ["/", "//etc", "/tmp/../etc", "/home/\u{202e}evil"] {
             assert_eq!(
                 default_path_from(
                     Some(PathBuf::from(bad)),
@@ -1151,6 +1205,11 @@ mod proof70_tests {
                 "{bad:?}"
             );
         }
+        // One trailing slash is ordinary spelling (login4).
+        assert_eq!(
+            default_path_from(Some(PathBuf::from("/home/u/.config/")), None, None, "linux"),
+            Some(PathBuf::from("/home/u/.config/crabby/login-prefs.txt"))
+        );
         assert_eq!(
             default_path_from(
                 None,
@@ -1501,7 +1560,7 @@ mod login3_tests {
         assert!(a.chars().all(|c| c.is_ascii_hexdigit()) && a.len() >= 16);
         // Stale own temp removed; symlink and fresh/other-mode
         // files with the same shape are not.
-        let stale = base.join(".login-prefs.txt.tmp-deadbeef");
+        let stale = base.join(".login-prefs.txt.tmp-deadbeefdeadbeef");
         std::fs::write(&stale, "old").unwrap();
         std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o600)).unwrap();
         let victim = base.join("victim.txt");
@@ -1511,8 +1570,11 @@ mod login3_tests {
         let loose = base.join(".login-prefs.txt.tmp-loose");
         std::fs::write(&loose, "keep").unwrap();
         std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let keep = base.join(".login-prefs.txt.tmp-keepme");
+        std::fs::write(&keep, "user file").unwrap();
         cleanup_stale_temps(&base, "login-prefs.txt", std::time::Duration::ZERO);
         assert!(!stale.exists(), "stale temp kept");
+        assert!(keep.exists(), "prefix-matching user file was deleted");
         assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
         assert!(loose.exists(), "non-owner-only file removed");
