@@ -576,9 +576,7 @@ impl App {
                     self.status = format!("Unknown permission field {b}.");
                     return;
                 }
-                if self.center.permission(a).is_none()
-                    && self.center.permissions.len() >= crabby_notifications::model::MAX_PERMISSIONS
-                {
+                if !self.center.can_store_permission(a) {
                     self.status = "Permission table is full; cannot add that app.".into();
                     return;
                 }
