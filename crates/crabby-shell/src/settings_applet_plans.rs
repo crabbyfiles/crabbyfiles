@@ -98,7 +98,16 @@ impl MemberMedia {
 }
 
 fn valid_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= MAX_PLAN_ID_LEN && id.chars().all(|c| !c.is_control())
+    // Same strict shape as valid_display_id (proof28):
+    // whitespace-only, space-bearing, or option-like ids are
+    // not identities, and a padded twin must not read as a
+    // distinct member/profile.
+    !id.is_empty()
+        && id.len() <= MAX_PLAN_ID_LEN
+        && !id.starts_with(['.', '-'])
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 // ------------------------------------------------------------ storage spaces
@@ -373,6 +382,11 @@ pub fn plan_storage_pool(request: &PoolPlanRequest) -> Result<StoragePoolPlan, V
             have: members.len(),
             max: MAX_POOL_MEMBERS,
         });
+        // Bounded refusal (proof18): validating a hostile
+        // inventory member-by-member is quadratic work and
+        // unbounded refusal allocation — exactly what the
+        // cap exists to prevent.
+        return Err(refusals);
     }
 
     let mut seen: Vec<&str> = Vec::new();
@@ -707,18 +721,42 @@ pub fn plan_optimize(drives: &[OptimizeDriveInput]) -> Result<OptimizePlan, Vec<
             have: drives.len(),
             max: MAX_OPTIMIZE_DRIVES,
         });
+        // Bounded refusal (proof27, mirroring the pool
+        // planner's proof18 cap): past the cap, per-drive
+        // validation is quadratic duplicate scanning and
+        // unbounded refusal allocation — exactly what the
+        // cap exists to prevent. The cap refusal alone is
+        // the answer for an oversize inventory.
+        return Err(refusals);
     }
 
     let mut seen_mounts: Vec<String> = Vec::new();
     for drive in drives {
         let mount = drive.mount.trim();
-        if mount.is_empty() || mount.len() > MAX_MOUNT_LEN || mount.chars().any(|c| c.is_control())
+        // Mounts are absolute paths with no parent component
+        // (proof28, mirroring the color planner's profile
+        // paths): relative, option-like, or `..`-escaping
+        // mounts are not actionable TRIM targets.
+        if mount.is_empty()
+            || mount.len() > MAX_MOUNT_LEN
+            || mount.chars().any(|c| c.is_control())
+            || !mount.starts_with('/')
+            || mount.split('/').any(|component| component == "..")
         {
             refusals.push(OptimizeRefusal::InvalidMount {
                 mount: drive.mount.clone(),
             });
         }
-        if seen_mounts.iter().any(|m| m == mount) {
+        // Canonically identical mounts are duplicates:
+        // `/` vs `//`, `/mnt/a` vs `/mnt/a/`.
+        let canonical_mount = {
+            let parts: Vec<&str> = mount
+                .split('/')
+                .filter(|c| !c.is_empty() && *c != ".")
+                .collect();
+            format!("/{}", parts.join("/"))
+        };
+        if seen_mounts.iter().any(|m| m == &canonical_mount) {
             let refusal = OptimizeRefusal::DuplicateMount {
                 mount: mount.to_string(),
             };
@@ -726,7 +764,7 @@ pub fn plan_optimize(drives: &[OptimizeDriveInput]) -> Result<OptimizePlan, Vec<
                 refusals.push(refusal);
             }
         } else {
-            seen_mounts.push(mount.to_string());
+            seen_mounts.push(canonical_mount);
         }
         let filesystem = drive.filesystem.trim();
         if filesystem.is_empty()
@@ -1016,6 +1054,23 @@ pub fn plan_color_assignments(request: &ColorPlanRequest) -> Result<ColorPlan, V
             have: request.assignments.len(),
             max: MAX_COLOR_ASSIGNMENTS,
         });
+    }
+    if refusals.iter().any(|r| {
+        matches!(
+            r,
+            ColorRefusal::TooManyDisplays { .. }
+                | ColorRefusal::TooManyProfiles { .. }
+                | ColorRefusal::TooManyAssignments { .. }
+        )
+    }) {
+        // Bounded refusal (proof27, mirroring the pool
+        // planner's proof18 cap): any oversize dimension
+        // stops per-item validation, whose duplicate and
+        // lookup scans are quadratic in a hostile inventory
+        // and whose refusals would be unbounded. Only the
+        // cap refusals (plus NoAssignments) are reported;
+        // in-cap requests keep every per-item refusal below.
+        return Err(refusals);
     }
 
     let mut seen_displays: Vec<&str> = Vec::new();
@@ -1813,5 +1868,181 @@ mod tests {
             profile_id: "srgb".into(),
         };
         assert!(refusal.to_string().contains("srgb"));
+    }
+}
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_pool_plan_refusals_bounded_for_hostile_inventory() {
+        let members: Vec<PoolMember> = (0..10_000)
+            .map(|i| PoolMember {
+                id: format!("disk{i}"),
+                size_bytes: 1_000_000,
+                media: MemberMedia::Ssd,
+                is_system: true,
+                is_boot: false,
+                has_data: false,
+            })
+            .collect();
+        let request = PoolPlanRequest {
+            members,
+            resiliency: PoolResiliency::Simple,
+            acknowledge_data_erasure: true,
+        };
+        let refusals = plan_storage_pool(&request).unwrap_err();
+        assert!(
+            refusals.len() <= MAX_POOL_MEMBERS + 1,
+            "{} refusals for hostile inventory",
+            refusals.len()
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof27_tests {
+    use super::*;
+
+    #[test]
+    fn proof27_oversize_optimize_inventory_refusals_bounded() {
+        // Past the cap, per-drive processing must stop: a hostile
+        // inventory must not manufacture unbounded refusals (or
+        // quadratic duplicate scans).
+        let drives: Vec<OptimizeDriveInput> = (0..10_000)
+            .map(|_| OptimizeDriveInput {
+                mount: String::new(),
+                filesystem: " ".into(),
+                media: MemberMedia::Ssd,
+                size_bytes: 0,
+                free_bytes: 0,
+            })
+            .collect();
+        let refusals = plan_optimize(&drives).unwrap_err();
+        assert_eq!(
+            refusals.len(),
+            1,
+            "{} refusals for hostile inventory",
+            refusals.len()
+        );
+        assert!(matches!(refusals[0], OptimizeRefusal::TooManyDrives { .. }));
+    }
+
+    #[test]
+    fn proof27_oversize_color_inventory_refusals_bounded() {
+        // Each dimension oversize on its own: only the cap
+        // refusals (plus NoAssignments) may be reported.
+        let displays: Vec<DisplayInput> = (0..10_000)
+            .map(|_| DisplayInput {
+                id: String::new(),
+                name: String::new(),
+            })
+            .collect();
+        let refusals = plan_color_assignments(&ColorPlanRequest {
+            displays,
+            profiles: Vec::new(),
+            assignments: Vec::new(),
+        })
+        .unwrap_err();
+        assert!(
+            refusals.len() <= 4,
+            "{} refusals for hostile displays",
+            refusals.len()
+        );
+
+        let profiles: Vec<IccProfileInput> = (0..10_000)
+            .map(|_| IccProfileInput {
+                id: String::new(),
+                path: "/x.icc".into(),
+                size_bytes: 4096,
+                valid_header: true,
+            })
+            .collect();
+        let refusals = plan_color_assignments(&ColorPlanRequest {
+            displays: Vec::new(),
+            profiles,
+            assignments: Vec::new(),
+        })
+        .unwrap_err();
+        assert!(
+            refusals.len() <= 4,
+            "{} refusals for hostile profiles",
+            refusals.len()
+        );
+
+        let assignments: Vec<ColorAssignmentInput> = (0..10_000)
+            .map(|i| ColorAssignmentInput {
+                display_id: format!("DP-{i}"),
+                profile_id: "srgb".into(),
+            })
+            .collect();
+        let refusals = plan_color_assignments(&ColorPlanRequest {
+            displays: Vec::new(),
+            profiles: Vec::new(),
+            assignments,
+        })
+        .unwrap_err();
+        assert!(
+            refusals.len() <= 4,
+            "{} refusals for hostile assignments",
+            refusals.len()
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof28_tests {
+    use super::*;
+
+    fn drive(mount: &str) -> OptimizeDriveInput {
+        OptimizeDriveInput {
+            mount: mount.into(),
+            filesystem: "ext4".into(),
+            media: MemberMedia::Ssd,
+            size_bytes: 100,
+            free_bytes: 50,
+        }
+    }
+
+    #[test]
+    fn proof28_optimize_refuses_relative_or_parent_mounts_and_canonical_duplicates() {
+        for mount in ["--recursive", "relative/path", "../etc", "/mnt/../etc"] {
+            let out = plan_optimize(&[drive(mount)]);
+            assert!(out.is_err(), "mount {mount:?} planned actionable: {out:?}");
+        }
+        // Canonically identical mounts are duplicates.
+        for pair in [("/", "//"), ("/mnt/a", "/mnt/a/")] {
+            let out = plan_optimize(&[drive(pair.0), drive(pair.1)]);
+            assert!(out.is_err(), "duplicate mounts {pair:?} planned: {out:?}");
+        }
+        assert!(plan_optimize(&[drive("/mnt/a")]).is_ok());
+    }
+
+    #[test]
+    fn proof28_pool_and_profile_ids_refuse_whitespace_and_option_like() {
+        let member = |id: &str| PoolMember {
+            id: id.into(),
+            size_bytes: 1 << 30,
+            media: MemberMedia::Ssd,
+            is_system: false,
+            is_boot: false,
+            has_data: false,
+        };
+        for id in ["   ", "--force", "disk a", " disk-a "] {
+            let out = plan_storage_pool(&PoolPlanRequest {
+                members: vec![member(id)],
+                resiliency: PoolResiliency::Simple,
+                acknowledge_data_erasure: false,
+            });
+            assert!(out.is_err(), "pool member id {id:?} accepted: {out:?}");
+        }
+        // Whitespace-padded twin is a duplicate, not a second disk.
+        let out = plan_storage_pool(&PoolPlanRequest {
+            members: vec![member("disk-a"), member(" disk-a ")],
+            resiliency: PoolResiliency::Simple,
+            acknowledge_data_erasure: false,
+        });
+        assert!(out.is_err(), "padded duplicate member accepted: {out:?}");
     }
 }

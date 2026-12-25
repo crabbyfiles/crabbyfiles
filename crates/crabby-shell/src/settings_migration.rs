@@ -286,11 +286,19 @@ fn strip_checksum(text: &str) -> Result<(&str, bool), String> {
         return Ok((text, false));
     };
     let body = &text[..pos + 1];
-    let claimed = text[pos + "\nchecksum\t".len()..].trim();
-    if claimed.len() != 16 || !claimed.chars().all(|c| c.is_ascii_hexdigit()) {
+    // Canonical spelling only (proof25): lower-case hex and
+    // exactly one trailing newline, no padding.
+    let claimed = text[pos + "\nchecksum\t".len()..]
+        .strip_suffix('\n')
+        .unwrap_or("");
+    if claimed.len() != 16
+        || !claimed
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+    {
         return Err("malformed bundle checksum".into());
     }
-    if checksum_hex(body) != claimed.to_ascii_lowercase() {
+    if checksum_hex(body) != claimed {
         return Err(
             "bundle checksum mismatch: the file is corrupt or was modified after export".into(),
         );
@@ -321,6 +329,15 @@ fn esc_value(s: &str) -> String {
 /// `f<float>`, `a[<item>,...]`. Tables are not leaf values and
 /// are never encoded.
 pub fn encode_value(value: &ConfigValue) -> Option<String> {
+    encode_value_depth(value, 0)
+}
+
+fn encode_value_depth(value: &ConfigValue, depth: usize) -> Option<String> {
+    // Bounded nesting (proof25), matching the decoder: a
+    // forged deeply-nested value must not recurse unbounded.
+    if depth > 4 {
+        return None;
+    }
     Some(match value {
         ConfigValue::String(s) => format!("s{}", esc_value(s)),
         ConfigValue::Integer(i) => format!("i{i}"),
@@ -332,9 +349,12 @@ pub fn encode_value(value: &ConfigValue) -> Option<String> {
             format!("f{f:?}")
         }
         ConfigValue::Array(items) => {
+            if items.len() > 1024 {
+                return None;
+            }
             let mut parts = Vec::with_capacity(items.len());
             for item in items {
-                parts.push(encode_value(item)?);
+                parts.push(encode_value_depth(item, depth + 1)?);
             }
             format!("a[{}]", parts.join(","))
         }
@@ -459,7 +479,13 @@ pub fn decode_value(text: &str) -> Option<ConfigValue> {
         pos: 0,
     };
     let value = parser.parse(0)?;
-    (parser.pos == parser.chars.len()).then_some(value)
+    if parser.pos != parser.chars.len() {
+        return None;
+    }
+    // Canonical spelling only (proof25): signed/leading-zero
+    // numbers, loose floats and lower-case escapes are not
+    // what the encoder writes and must not be repaired.
+    (encode_value(&value).as_deref() == Some(text)).then_some(value)
 }
 
 pub fn value_type_name(value: &ConfigValue) -> &'static str {
@@ -539,9 +565,17 @@ fn validate_entry_semantics(key: &str, value: &ConfigValue) -> Result<(), String
     validate_value_shape(key, value, 0)?;
     let mut probe = Config::new();
     probe.set(key, value.clone());
-    settings_bundle::import_preview(&Config::new(), &probe.serialize())
-        .map(|_| ())
-        .map_err(|e| format!("{key}: {e}"))
+    let preview = settings_bundle::import_preview(&Config::new(), &probe.serialize())
+        .map_err(|e| format!("{key}: {e}"))?;
+    // import_preview reports sensitive / credentialed-URL
+    // entries as refused, not as an error; treating Ok as
+    // valid let a proxy URL with credentials migrate.
+    if preview.refused.iter().any(|k| k == key) {
+        return Err(format!(
+            "{key}: sensitive or credential-bearing values never migrate"
+        ));
+    }
+    Ok(())
 }
 
 /// A profile name must be a display name, never a path. Rejects
@@ -558,8 +592,17 @@ pub fn validate_profile_name(name: &str) -> Result<String, String> {
     if trimmed != name {
         return Err("profile name has leading or trailing whitespace".into());
     }
-    if trimmed.chars().any(|c| c.is_control())
-        || trimmed.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || (c.is_whitespace() && c != ' ')
+            || matches!(c,
+                '\u{00ad}' | '\u{061c}' | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{feff}' | '\u{fe00}'..='\u{fe0f}'
+                | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+    }) || trimmed.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
         || trimmed.contains("..")
         || trimmed.starts_with(['.', '-'])
         || trimmed.ends_with(['.', ' '])
@@ -746,7 +789,7 @@ pub fn export_bundle(
                 continue;
             }
         }
-        if is_sensitive_key(&key) {
+        if is_sensitive_key(&key) || settings_bundle::config_value_has_url_credentials(&value) {
             excluded_sensitive += 1;
             continue;
         }
@@ -809,7 +852,9 @@ pub fn export_bundle(
             let values: BTreeMap<String, String> = profile
                 .values
                 .iter()
-                .filter(|(k, _)| !is_sensitive_key(k))
+                .filter(|(k, v)| {
+                    !is_sensitive_key(k) && !settings_bundle::value_has_url_credentials(v)
+                })
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             bundle_profiles.push(BundleProfile {
@@ -933,7 +978,9 @@ pub fn parse_bundle(text: &str) -> Result<ParsedBundle, String> {
     let mut profiles: Vec<BundleProfile> = Vec::new();
     let mut profile_slugs: BTreeSet<String> = BTreeSet::new();
     let mut created_unix: i64 = 0;
+    let mut seen_created = false;
     let mut source = String::new();
+    let mut seen_source = false;
     let mut meta_version: Option<u32> = None;
 
     let refuse = |refused: &mut Vec<Refusal>, subject: &str, reason: String| {
@@ -971,16 +1018,30 @@ pub fn parse_bundle(text: &str) -> Result<ParsedBundle, String> {
                 }
             }
             ["meta", "created", v] => {
-                created_unix = v.parse::<i64>().unwrap_or(0);
-                if created_unix < 0 {
-                    created_unix = 0;
-                    warnings.push("bundle creation time was negative and ignored".into());
+                // First wins: an appended duplicate meta line
+                // must not rewrite bundle provenance.
+                if seen_created {
+                    warnings.push("duplicate bundle meta created ignored".into());
+                } else {
+                    seen_created = true;
+                    created_unix = v.parse::<i64>().unwrap_or(0);
+                    if created_unix < 0 {
+                        created_unix = 0;
+                        warnings.push("bundle creation time was negative and ignored".into());
+                    }
                 }
             }
-            ["meta", "source", v] => match unesc(v).and_then(|s| validate_source_label(&s).ok()) {
-                Some(s) => source = s,
-                None => warnings.push("bundle source label was invalid and ignored".into()),
-            },
+            ["meta", "source", v] => {
+                if seen_source {
+                    warnings.push("duplicate bundle meta source ignored".into());
+                } else {
+                    seen_source = true;
+                    match unesc(v).and_then(|s| validate_source_label(&s).ok()) {
+                        Some(s) => source = s,
+                        None => warnings.push("bundle source label was invalid and ignored".into()),
+                    }
+                }
+            }
             ["meta", other, ..] => {
                 warnings.push(format!("unknown bundle meta field {other:?} ignored"));
             }
@@ -1141,10 +1202,10 @@ pub fn parse_bundle(text: &str) -> Result<ParsedBundle, String> {
                     );
                     continue;
                 };
-                let Some(profile) = profiles
-                    .iter_mut()
-                    .find(|p| profile_slug(&p.name) == profile_slug(&name))
-                else {
+                // Exact name only: a slug-colliding spelling
+                // ("My Profile!") must not attribute values
+                // to a different profile declaration.
+                let Some(profile) = profiles.iter_mut().find(|p| p.name == name) else {
                     refuse(
                         &mut refused,
                         &key,
@@ -1636,11 +1697,29 @@ impl RollbackSnapshot {
         let mut prior = self.prior.clone();
         prior.sort_by(|a, b| a.0.cmp(&b.0));
         for (key, value) in &prior {
+            // Sensitive / credential-bearing / unencodable
+            // prior values are never written in clear and
+            // never silently dropped: a `withheld` marker
+            // makes deserialize refuse the token loudly
+            // instead of undoing only part of the import.
+            let withheld = is_sensitive_key(key)
+                || value
+                    .as_ref()
+                    .is_some_and(settings_bundle::config_value_has_url_credentials);
             match value {
-                Some(value) => {
-                    if let Some(encoded) = encode_value(value) {
+                Some(value) if !withheld => match encode_value(value) {
+                    Some(encoded) => {
                         body.push_str(&format!("prior\t{}\t{}\n", esc(key), encoded));
                     }
+                    None => {
+                        body.push_str(&format!("withheld\t{}\n", esc(key)));
+                    }
+                },
+                Some(_) => {
+                    body.push_str(&format!("withheld\t{}\n", esc(key)));
+                }
+                None if withheld => {
+                    body.push_str(&format!("withheld\t{}\n", esc(key)));
                 }
                 None => body.push_str(&format!("absent\t{}\n", esc(key))),
             }
@@ -1666,6 +1745,8 @@ impl RollbackSnapshot {
             prior: Vec::new(),
         };
         let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut seen_created = false;
+        let mut seen_label = false;
         for (index, raw_line) in body.lines().enumerate() {
             if index > MAX_BUNDLE_LINES || raw_line.len() > MAX_LINE_BYTES {
                 return Err("rollback snapshot exceeds size limits".into());
@@ -1677,12 +1758,26 @@ impl RollbackSnapshot {
             let parts: Vec<&str> = line.split('\t').collect();
             match parts.as_slice() {
                 ["meta", "created", v] => {
+                    if seen_created {
+                        return Err("rollback snapshot repeats meta created".into());
+                    }
+                    seen_created = true;
                     snapshot.created_unix = v.parse::<i64>().unwrap_or(0).max(0);
                 }
                 ["meta", "label", v] => {
+                    if seen_label {
+                        return Err("rollback snapshot repeats meta label".into());
+                    }
+                    seen_label = true;
                     snapshot.label = unesc(v)
                         .and_then(|s| validate_source_label(&s).ok())
                         .unwrap_or_default();
+                }
+                ["withheld", raw_key] => {
+                    let key = unesc(raw_key).unwrap_or_else(|| raw_key.to_string());
+                    return Err(format!(
+                        "rollback snapshot withholds {key} (sensitive or unencodable);                          refusing a partial undo token"
+                    ));
                 }
                 ["prior", raw_key, raw_value] => {
                     let key = unesc(raw_key).ok_or("snapshot key has invalid escaping")?;
@@ -1693,6 +1788,11 @@ impl RollbackSnapshot {
                     let value = decode_value(raw_value)
                         .ok_or_else(|| format!("snapshot value for {key} is invalid"))?;
                     validate_value_shape(&key, &value, 0)?;
+                    // Semantic gate too: a snapshot must not
+                    // restore a value import would refuse
+                    // (out-of-range core value, credentialed
+                    // URL) just because it parses.
+                    validate_entry_semantics(&key, &value)?;
                     if !seen.insert(key.clone()) {
                         return Err(format!("snapshot repeats key {key}"));
                     }
@@ -1718,7 +1818,7 @@ impl RollbackSnapshot {
                 _ => {
                     return Err(format!(
                         "unknown snapshot line: {}",
-                        &line[..line.len().min(60)]
+                        line.chars().take(60).collect::<String>()
                     ))
                 }
             }
@@ -1743,6 +1843,7 @@ pub fn apply_plan(
             plan.conflicts.len()
         ));
     }
+    let mut planned: BTreeSet<&str> = BTreeSet::new();
     for action in &plan.actions {
         if action.kind == ActionKind::Skip {
             continue;
@@ -1751,8 +1852,24 @@ pub fn apply_plan(
         if is_sensitive_key(&action.key) {
             return Err(format!("plan touches sensitive key {}", action.key));
         }
-        if let Some(value) = &action.new {
-            validate_entry_semantics(&action.key, value)?;
+        // Contradictory duplicate actions must not resolve
+        // last-wins, and a Set with no value (or a Delete
+        // carrying one) is not an honest action to count,
+        // snapshot, or report as applied.
+        if !planned.insert(action.key.as_str()) {
+            return Err(format!("plan repeats key {}", action.key));
+        }
+        match (action.kind, &action.new) {
+            (ActionKind::Set, Some(value)) => {
+                validate_entry_semantics(&action.key, value)?;
+            }
+            (ActionKind::Set, None) => {
+                return Err(format!("plan sets {} with no value", action.key));
+            }
+            (ActionKind::Delete, Some(_)) => {
+                return Err(format!("plan deletes {} but carries a value", action.key));
+            }
+            _ => {}
         }
     }
     let mut out = current.clone();
@@ -1792,10 +1909,17 @@ pub fn apply_plan(
 /// (re-adding deleted keys, removing added ones). Keys the
 /// import never touched are left exactly as they are now.
 pub fn rollback(current: &Config, snapshot: &RollbackSnapshot) -> Result<Config, String> {
-    for (key, _) in &snapshot.prior {
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for (key, prior) in &snapshot.prior {
         validate_key(key)?;
         if is_sensitive_key(key) {
             return Err(format!("snapshot touches sensitive key {key}"));
+        }
+        if !seen.insert(key.as_str()) {
+            return Err(format!("snapshot repeats key {key}"));
+        }
+        if let Some(value) = prior {
+            validate_entry_semantics(key, value)?;
         }
     }
     let mut out = current.clone();
@@ -2613,5 +2737,193 @@ mod tests {
             Some(MergePolicy::FailOnConflict)
         );
         assert_eq!(MergePolicy::from_id("yolo"), None);
+    }
+
+    #[test]
+    fn proof4_url_credentials_never_migrate() {
+        // Non-sensitive key, credential-bearing value: export
+        // excludes it and a crafted bundle entry is refused.
+        let c = cfg(&[(
+            "network.proxy",
+            ConfigValue::String("http://user:pass@host:8080".into()),
+        )]);
+        let report = export_bundle(&c, None, &ExportOptions::default()).unwrap();
+        assert!(!report.text.contains("pass@host"), "{}", report.text);
+        assert_eq!(report.included_entries, 0);
+        assert_eq!(report.excluded_sensitive, 1);
+        let body = format!(
+            "{BUNDLE_HEADER}\nmeta\tversion\t2\npage\tnetwork\n\
+             entry\tnetwork\tnetwork.proxy\tshttp://user:pass@host:8080\n"
+        );
+        let parsed = parse_bundle(&with_checksum(body)).unwrap();
+        assert!(parsed.bundle.entries.is_empty());
+        assert_eq!(parsed.refused.len(), 1);
+        // Profile values likewise.
+        let body = format!(
+            "{BUNDLE_HEADER}\nmeta\tversion\t2\nprofile\tWork\t1\n\
+             pvalue\tWork\tnetwork.proxy\thttp://user:pass@host:8080\n"
+        );
+        let parsed = parse_bundle(&with_checksum(body)).unwrap();
+        assert!(parsed.bundle.profiles[0].values.is_empty());
+        assert_eq!(parsed.refused.len(), 1);
+    }
+
+    #[test]
+    fn proof4_pvalue_must_name_profile_exactly() {
+        // Slug-colliding spelling must not attribute values
+        // to a different profile declaration.
+        let body = format!(
+            "{BUNDLE_HEADER}\nmeta\tversion\t2\nprofile\tMy Profile\t1\n\
+             pvalue\tMy Profile!\tpersonalization.theme\tdark\n"
+        );
+        let parsed = parse_bundle(&with_checksum(body)).unwrap();
+        assert!(parsed.bundle.profiles[0].values.is_empty());
+        assert_eq!(parsed.refused.len(), 1);
+    }
+
+    #[test]
+    fn proof4_apply_plan_refuses_duplicate_and_empty_actions() {
+        let action = |kind, new| PlanAction {
+            key: "personalization.theme".into(),
+            page: SettingsPage::Personalization,
+            kind,
+            old: None,
+            new,
+            reason: "test".into(),
+        };
+        let plan = |actions| MigrationPlan {
+            actions,
+            conflicts: Vec::new(),
+            refused: Vec::new(),
+            warnings: Vec::new(),
+            unchanged: 0,
+            per_page: BTreeMap::new(),
+            blocked: false,
+            requires_confirmation: false,
+        };
+        // Contradictory duplicate actions: last-wins is not
+        // an honest apply.
+        let dup = plan(vec![
+            action(ActionKind::Set, Some(ConfigValue::String("dark".into()))),
+            action(ActionKind::Delete, None),
+        ]);
+        assert!(apply_plan(&Config::new(), &dup, 1, "t").is_err());
+        // A Set with no value changes nothing but would be
+        // counted and snapshotted as touched.
+        let empty = plan(vec![action(ActionKind::Set, None)]);
+        assert!(apply_plan(&Config::new(), &empty, 1, "t").is_err());
+        let delete_with_value = plan(vec![action(
+            ActionKind::Delete,
+            Some(ConfigValue::String("dark".into())),
+        )]);
+        assert!(apply_plan(&Config::new(), &delete_with_value, 1, "t").is_err());
+    }
+
+    #[test]
+    fn proof4_rollback_refuses_duplicate_and_invalid_prior() {
+        let dup = RollbackSnapshot {
+            created_unix: 1,
+            label: String::new(),
+            prior: vec![
+                (
+                    "personalization.theme".into(),
+                    Some(ConfigValue::String("dark".into())),
+                ),
+                (
+                    "personalization.theme".into(),
+                    Some(ConfigValue::String("light".into())),
+                ),
+            ],
+        };
+        assert!(rollback(&Config::new(), &dup).is_err());
+        let invalid = RollbackSnapshot {
+            created_unix: 1,
+            label: String::new(),
+            prior: vec![(
+                "display.brightness_pct".into(),
+                Some(ConfigValue::Integer(99_999)),
+            )],
+        };
+        assert!(rollback(&Config::new(), &invalid).is_err());
+        let creds = RollbackSnapshot {
+            created_unix: 1,
+            label: String::new(),
+            prior: vec![(
+                "network.proxy".into(),
+                Some(ConfigValue::String("http://user:pass@host".into())),
+            )],
+        };
+        assert!(rollback(&Config::new(), &creds).is_err());
+    }
+
+    #[test]
+    fn proof4_snapshot_serialize_never_leaks_or_silently_drops() {
+        let snap = RollbackSnapshot {
+            created_unix: 1,
+            label: String::new(),
+            prior: vec![
+                (
+                    "account.password".into(),
+                    Some(ConfigValue::String("hunter2".into())),
+                ),
+                (
+                    "network.proxy".into(),
+                    Some(ConfigValue::String("http://user:pass@host".into())),
+                ),
+            ],
+        };
+        let text = snap.serialize();
+        assert!(
+            !text.contains("hunter2") && !text.contains("pass@host"),
+            "{text}"
+        );
+        // Withheld entries make the persisted token refuse
+        // loudly on load instead of undoing only part.
+        assert!(RollbackSnapshot::deserialize(&text).is_err());
+    }
+
+    #[test]
+    fn proof4_snapshot_unknown_multibyte_line_no_panic() {
+        let body = format!(
+            "# Crabby Settings rollback v1\n{}\n",
+            format!("{}{}", "x".repeat(59), "\u{00e9}".repeat(10))
+        );
+        let text = with_checksum(body);
+        assert!(RollbackSnapshot::deserialize(&text).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    #[test]
+    fn proof25_value_codec_canonical_and_bounded() {
+        for bad in [
+            "i+7", "i007", "i-0", "f+1.5", "f.5", "f1.", "f1", "s%0a", "s\ta",
+        ] {
+            assert_eq!(decode_value(bad), None, "{bad:?}");
+        }
+        assert_eq!(decode_value("i-7"), Some(ConfigValue::Integer(-7)));
+        assert_eq!(decode_value("f1.5"), Some(ConfigValue::Float(1.5)));
+        // Deeply nested forged value: encode refuses instead of recursing.
+        let mut deep = ConfigValue::Integer(1);
+        for _ in 0..64 {
+            deep = ConfigValue::Array(vec![deep]);
+        }
+        assert_eq!(encode_value(&deep), None);
+        let shallow = ConfigValue::Array(vec![ConfigValue::Array(vec![ConfigValue::Integer(1)])]);
+        assert!(encode_value(&shallow).is_some());
+        // Checksum spelling is canonical lower-case, no trailing padding.
+        let text = with_checksum("body\n".to_string());
+        let upper = text
+            .to_uppercase()
+            .replace("BODY", "body")
+            .replace("CHECKSUM", "checksum");
+        assert!(strip_checksum(&upper).is_err(), "{upper:?}");
+        assert!(strip_checksum(&format!("{} \n", text.trim_end())).is_err());
+        // Profile names: bidi / NBSP spoofing refused.
+        assert!(validate_profile_name("a\u{202e}b").is_err());
+        assert!(validate_profile_name("a\u{a0}b").is_err());
+        assert!(validate_profile_name("Work").is_ok());
     }
 }

@@ -986,25 +986,32 @@ impl NotificationsSettings {
     ) -> Option<ActiveFocus> {
         if let Some(until) = self.focus.manual_dnd_until_unix {
             if now_unix < until {
-                let profile = self
+                let named = self
                     .focus
                     .manual_profile_id
                     .as_deref()
-                    .and_then(|id| self.focus.profile(id))
-                    .cloned()
-                    .unwrap_or_else(|| {
+                    .and_then(|id| self.focus.profile(id));
+                // A disabled profile never activates (proof26),
+                // on any path — disabling it must disable it.
+                if named.is_none_or(|p| p.enabled) {
+                    let profile = named.cloned().unwrap_or_else(|| {
                         FocusProfile::implicit_dnd(self.global.allow_critical_in_dnd)
                     });
-                return Some(ActiveFocus {
-                    profile,
-                    source: FocusSource::ManualDnd,
-                    ends_unix: Some(until),
-                });
+                    return Some(ActiveFocus {
+                        profile,
+                        source: FocusSource::ManualDnd,
+                        ends_unix: Some(until),
+                    });
+                }
             }
         }
         if let Some(session) = &self.focus.active_session {
             if session.is_active(now_unix) {
-                if let Some(profile) = self.focus.profile(&session.profile_id) {
+                if let Some(profile) = self
+                    .focus
+                    .profile(&session.profile_id)
+                    .filter(|p| p.enabled)
+                {
                     return Some(ActiveFocus {
                         profile: profile.clone(),
                         source: FocusSource::Session,
@@ -1881,7 +1888,21 @@ impl NotificationsSettings {
                 ));
                 continue;
             };
-            let key = key.trim().to_string();
+            // Dynamic ids are case-insensitive identities:
+            // canonicalize the whole dynamic key so
+            // `app.Foo.enabled=false` cannot be accepted as
+            // known and then discarded when the lowercase
+            // record is built (and case-alias duplicates are
+            // caught as duplicates).
+            let raw_key = key.trim();
+            let key = if ["app.", "focus.", "schedule."]
+                .iter()
+                .any(|p| raw_key.to_ascii_lowercase().starts_with(p))
+            {
+                raw_key.to_ascii_lowercase()
+            } else {
+                raw_key.to_string()
+            };
             let Some(value) = unescape_value(value.trim()) else {
                 errors.push(ConfigError::new(key, "invalid backslash escape in value"));
                 continue;
@@ -5027,6 +5048,60 @@ mod bridge_tests {
         );
         assert!(
             play_notification_sound_with(&runner, BridgePlatform::MacOs, &decision(true)).applied()
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_app_id_case_variant_restrictive_fields_apply() {
+        let text = "version=1\napp.Foo.enabled=false\napp.Foo.show_on_lock_screen=false\napp.foo.lock_preview=always\n";
+        let s = NotificationsSettings::from_config_text(text).unwrap();
+        assert_eq!(s.apps.len(), 1);
+        assert!(!s.apps[0].enabled, "case-variant enabled=false discarded");
+        assert!(
+            !s.apps[0].show_on_lock_screen,
+            "case-variant lock field discarded"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_disabled_focus_profile_never_activates() {
+        const NOW: i64 = 1_700_000_000;
+        let mut s = NotificationsSettings::default();
+        let mut work = FocusProfile::new("work", "Work", FocusKind::Work);
+        work.enabled = false;
+        s.focus.profiles.push(work);
+        s.focus.manual_dnd_until_unix = Some(NOW + 600);
+        s.focus.manual_profile_id = Some("work".into());
+        let at = |s: &NotificationsSettings| {
+            s.active_focus(NOW, Weekday::Wednesday, TimeOfDay::new(10, 0).unwrap())
+                .map(|f| f.profile.id)
+        };
+        assert_ne!(
+            at(&s).as_deref(),
+            Some("work"),
+            "disabled profile activated via manual DND"
+        );
+        s.focus.manual_dnd_until_unix = None;
+        s.focus.manual_profile_id = None;
+        s.focus.active_session = Some(FocusSession {
+            profile_id: "work".into(),
+            started_unix: NOW - 60,
+            ends_unix: Some(NOW + 3600),
+        });
+        assert_ne!(
+            at(&s).as_deref(),
+            Some("work"),
+            "disabled profile activated via session"
         );
     }
 }
