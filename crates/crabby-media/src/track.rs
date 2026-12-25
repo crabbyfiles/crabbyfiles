@@ -51066,4 +51066,429 @@ mod proof223b_tests {
             "PNG eXIf PageNumber multi-page agreement cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof331_png_exif_sample_bound_cross_ordering_agreement() {
+        // MinSampleValue/SMinSampleValue state the
+        // minimum sample value per sample and
+        // MaxSampleValue/SMaxSampleValue the
+        // maximum (proof329: the two forms of one
+        // bound agree), so a stated minimum in
+        // either form never lies above a stated
+        // maximum in the other form either: that
+        // states a minimum above the maximum for
+        // the sample. Either bound alone, equal
+        // cross-form bounds, and a minimum below
+        // the other form's maximum state as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        // IFD0 entries (tag-sorted by the caller),
+        // external values laid out after the IFD.
+        let main_entries = |entries: &[(u16, u16, Vec<u8>)]| {
+            let mut at = 8 + 2 + 12 * entries.len() + 4;
+            let mut built = Vec::new();
+            let mut extra = Vec::new();
+            for (tag, ty, value) in entries {
+                let unit = match *ty {
+                    3 => 2,
+                    12 => 8,
+                    _ => 4,
+                };
+                let count = value.len() as u32 / unit;
+                if value.len() <= 4 {
+                    let mut field = [0u8; 4];
+                    field[..value.len()].copy_from_slice(value);
+                    built.push(entry(*tag, *ty, count, field));
+                } else {
+                    built.push(entry(*tag, *ty, count, (at as u32).to_le_bytes()));
+                    extra.extend_from_slice(value);
+                    at += value.len();
+                    if at % 2 != 0 {
+                        extra.push(0);
+                        at += 1;
+                    }
+                }
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(built.len() as u16).to_le_bytes());
+            for e in &built {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&extra);
+            rgb(d)
+        };
+        let sh = |tag: u16, values: &[u16]| {
+            let mut d = Vec::new();
+            for v in values {
+                d.extend_from_slice(&v.to_le_bytes());
+            }
+            (tag, 3u16, d)
+        };
+        let db = |tag: u16, values: &[f64]| {
+            let mut d = Vec::new();
+            for v in values {
+                d.extend_from_slice(&v.to_le_bytes());
+            }
+            (tag, 12u16, d)
+        };
+        for (entries, label) in [
+            (vec![sh(0x0118, &[10])], "pin: Min alone"),
+            (vec![db(0x0155, &[5.0])], "pin: SMax alone"),
+            (vec![sh(0x0119, &[5])], "pin: Max alone"),
+            (vec![db(0x0154, &[10.0])], "pin: SMin alone"),
+            (
+                vec![sh(0x0118, &[10]), db(0x0155, &[10.0])],
+                "pin: Min equals SMax",
+            ),
+            (
+                vec![sh(0x0119, &[10]), db(0x0154, &[10.0])],
+                "pin: SMin equals Max",
+            ),
+            (
+                vec![sh(0x0118, &[10]), db(0x0155, &[254.0])],
+                "pin: Min below SMax",
+            ),
+            (
+                vec![sh(0x0119, &[255]), db(0x0154, &[0.0])],
+                "pin: SMin below Max",
+            ),
+            (
+                vec![sh(0x0118, &[0, 16]), db(0x0155, &[255.0, 235.0])],
+                "pin: Min below SMax per sample",
+            ),
+            (
+                vec![sh(0x0119, &[255, 235]), db(0x0154, &[0.0, 16.0])],
+                "pin: SMin below Max per sample",
+            ),
+        ] {
+            add(&main_entries(&entries), true, label);
+        }
+        for (entries, label) in [
+            (
+                vec![sh(0x0118, &[10]), db(0x0155, &[5.0])],
+                "Min above SMax",
+            ),
+            (
+                vec![sh(0x0118, &[10]), db(0x0155, &[9.5])],
+                "Min above a fractional SMax",
+            ),
+            (
+                vec![sh(0x0119, &[5]), db(0x0154, &[10.0])],
+                "SMin above Max",
+            ),
+            (
+                vec![sh(0x0119, &[10]), db(0x0154, &[10.5])],
+                "fractional SMin above Max",
+            ),
+            (
+                vec![sh(0x0118, &[0, 20]), db(0x0155, &[255.0, 10.0])],
+                "second sample Min above SMax",
+            ),
+            (
+                vec![sh(0x0119, &[255, 10]), db(0x0154, &[0.0, 20.0])],
+                "second sample SMin above Max",
+            ),
+        ] {
+            add(&main_entries(&entries), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf sample bound cross ordering cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof331_png_exif_double_bound_integer_format_agreement() {
+        // SMin/SMaxSampleValue state the minimum
+        // and maximum sample value per sample, so
+        // beside a stated integer SampleFormat
+        // (1 unsigned, 2 signed) a stated bound is
+        // a value such a sample holds: a finite
+        // integer, never negative for an unsigned
+        // sample, and inside the stated
+        // BitsPerSample range when a depth states.
+        // Either side alone, bounds at the range
+        // ends, and fractional or out-of-range
+        // bounds beside a floating-point, undefined,
+        // or complex format state as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        // IFD0 entries (tag-sorted by the caller),
+        // external values laid out after the IFD.
+        let main_entries = |entries: &[(u16, u16, Vec<u8>)]| {
+            let mut at = 8 + 2 + 12 * entries.len() + 4;
+            let mut built = Vec::new();
+            let mut extra = Vec::new();
+            for (tag, ty, value) in entries {
+                let unit = match *ty {
+                    3 => 2,
+                    12 => 8,
+                    _ => 4,
+                };
+                let count = value.len() as u32 / unit;
+                if value.len() <= 4 {
+                    let mut field = [0u8; 4];
+                    field[..value.len()].copy_from_slice(value);
+                    built.push(entry(*tag, *ty, count, field));
+                } else {
+                    built.push(entry(*tag, *ty, count, (at as u32).to_le_bytes()));
+                    extra.extend_from_slice(value);
+                    at += value.len();
+                    if at % 2 != 0 {
+                        extra.push(0);
+                        at += 1;
+                    }
+                }
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(built.len() as u16).to_le_bytes());
+            for e in &built {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&extra);
+            rgb(d)
+        };
+        let sh = |tag: u16, values: &[u16]| {
+            let mut d = Vec::new();
+            for v in values {
+                d.extend_from_slice(&v.to_le_bytes());
+            }
+            (tag, 3u16, d)
+        };
+        let db = |tag: u16, values: &[f64]| {
+            let mut d = Vec::new();
+            for v in values {
+                d.extend_from_slice(&v.to_le_bytes());
+            }
+            (tag, 12u16, d)
+        };
+        for (entries, label) in [
+            (vec![sh(0x0153, &[1])], "pin: unsigned format alone"),
+            (vec![db(0x0154, &[-1.0])], "pin: negative SMin alone"),
+            (
+                vec![
+                    sh(0x0102, &[8]),
+                    sh(0x0153, &[1]),
+                    db(0x0154, &[0.0]),
+                    db(0x0155, &[255.0]),
+                ],
+                "pin: unsigned 8-bit bounds at range ends",
+            ),
+            (
+                vec![sh(0x0153, &[1]), db(0x0154, &[0.0]), db(0x0155, &[65535.0])],
+                "pin: unsigned bounds, no depth stated",
+            ),
+            (
+                vec![
+                    sh(0x0102, &[8]),
+                    sh(0x0153, &[2]),
+                    db(0x0154, &[-128.0]),
+                    db(0x0155, &[127.0]),
+                ],
+                "pin: signed 8-bit bounds at range ends",
+            ),
+            (
+                vec![
+                    sh(0x0102, &[16]),
+                    sh(0x0153, &[2]),
+                    db(0x0154, &[-32768.0]),
+                    db(0x0155, &[32767.0]),
+                ],
+                "pin: signed 16-bit bounds at range ends",
+            ),
+            (
+                vec![
+                    sh(0x0153, &[2]),
+                    db(0x0154, &[-1000.0]),
+                    db(0x0155, &[1000.0]),
+                ],
+                "pin: signed bounds, no depth stated",
+            ),
+            (
+                vec![
+                    sh(0x0102, &[32]),
+                    sh(0x0153, &[1]),
+                    db(0x0155, &[4294967295.0]),
+                ],
+                "pin: unsigned 32-bit SMax at range end",
+            ),
+            (
+                vec![
+                    sh(0x0102, &[32]),
+                    sh(0x0153, &[3]),
+                    db(0x0154, &[-0.5]),
+                    db(0x0155, &[2.5]),
+                ],
+                "pin: fractional bounds, float format",
+            ),
+            (
+                vec![
+                    sh(0x0102, &[8]),
+                    sh(0x0153, &[4]),
+                    db(0x0154, &[-1.0]),
+                    db(0x0155, &[300.0]),
+                ],
+                "pin: out-of-range bounds, undefined format",
+            ),
+            (
+                vec![sh(0x0102, &[16]), sh(0x0153, &[5]), db(0x0154, &[-0.5])],
+                "pin: fractional bound, complex-integer format",
+            ),
+            (
+                vec![sh(0x0102, &[32]), sh(0x0153, &[6]), db(0x0154, &[-0.5])],
+                "pin: fractional bound, complex-float format",
+            ),
+            (
+                vec![
+                    sh(0x0102, &[8, 32]),
+                    sh(0x0153, &[1, 3]),
+                    db(0x0154, &[0.0, -0.5]),
+                    db(0x0155, &[255.0, 2.5]),
+                ],
+                "pin: unsigned beside float sample bounds",
+            ),
+        ] {
+            add(&main_entries(&entries), true, label);
+        }
+        for (entries, label) in [
+            (
+                vec![sh(0x0153, &[1]), db(0x0154, &[-1.0])],
+                "negative SMin, unsigned format",
+            ),
+            (
+                vec![sh(0x0153, &[1]), db(0x0155, &[-1.0])],
+                "negative SMax, unsigned format",
+            ),
+            (
+                vec![sh(0x0102, &[8]), sh(0x0153, &[1]), db(0x0155, &[256.0])],
+                "SMax past unsigned 8-bit range",
+            ),
+            (
+                vec![sh(0x0102, &[8]), sh(0x0153, &[1]), db(0x0154, &[256.0])],
+                "SMin past unsigned 8-bit range",
+            ),
+            (
+                vec![sh(0x0153, &[1]), db(0x0154, &[0.5])],
+                "fractional SMin, unsigned format",
+            ),
+            (
+                vec![sh(0x0153, &[1]), db(0x0155, &[2.5])],
+                "fractional SMax, unsigned format",
+            ),
+            (
+                vec![sh(0x0102, &[8]), sh(0x0153, &[2]), db(0x0154, &[-129.0])],
+                "SMin below signed 8-bit range",
+            ),
+            (
+                vec![sh(0x0102, &[8]), sh(0x0153, &[2]), db(0x0155, &[128.0])],
+                "SMax past signed 8-bit range",
+            ),
+            (
+                vec![sh(0x0102, &[8]), sh(0x0153, &[2]), db(0x0154, &[128.0])],
+                "SMin past signed 8-bit range",
+            ),
+            (
+                vec![sh(0x0153, &[2]), db(0x0154, &[-0.5])],
+                "fractional SMin, signed format",
+            ),
+            (
+                vec![sh(0x0153, &[1]), db(0x0155, &[f64::INFINITY])],
+                "infinite SMax, unsigned format",
+            ),
+            (
+                vec![sh(0x0153, &[2]), db(0x0154, &[f64::NEG_INFINITY])],
+                "negative-infinite SMin, signed format",
+            ),
+            (
+                vec![
+                    sh(0x0102, &[8, 8]),
+                    sh(0x0153, &[1, 1]),
+                    db(0x0154, &[0.0, -1.0]),
+                ],
+                "second sample negative SMin, unsigned format",
+            ),
+            (
+                vec![
+                    sh(0x0102, &[32, 8]),
+                    sh(0x0153, &[3, 1]),
+                    db(0x0155, &[2.5, 256.0]),
+                ],
+                "second sample SMax past unsigned range, float first",
+            ),
+        ] {
+            add(&main_entries(&entries), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf DOUBLE bound integer format cases wrong: {bad:?}"
+        );
+    }
 }
