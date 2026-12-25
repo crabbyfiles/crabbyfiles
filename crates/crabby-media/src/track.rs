@@ -1382,10 +1382,13 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// form, the SHORT
 /// and DOUBLE forms of a bound naming the same
 /// value per sample, a SHORT bound fitting the
-/// sample depth, a DOUBLE bound not NaN and,
-/// beside a stated integer SampleFormat, a finite
-/// integer inside that format's stated depth
-/// range), those
+/// sample depth (inside the signed range beside
+/// a signed SampleFormat), a DOUBLE bound not
+/// NaN and, beside a stated integer
+/// SampleFormat, a finite integer inside that
+/// format's stated depth range, and a palette or
+/// indexed first-sample bound inside the stated
+/// ColorMap), those
 /// per-sample counts agreeing with each
 /// other, SamplesPerPixel, and the BitsPerSample
 /// count when they state, and ColorMap three SHORT
@@ -4420,6 +4423,67 @@ fn png_exif_exact(data: &[u8]) -> bool {
             };
             if !integer_bound(&smin_values) || !integer_bound(&smax_values) {
                 return false;
+            }
+        }
+        // A SHORT bound beside a stated signed
+        // SampleFormat (2) and BitsPerSample depth
+        // likewise is a value such a sample holds:
+        // at most 2^(depth-1) - 1, as the DOUBLE
+        // form above states beside that format.
+        // Either side alone, a bound at the signed
+        // range end, a bound beside another format,
+        // and a signed bound with no depth stated
+        // state as before. (Counts already agree
+        // above, so each bound's sample is the
+        // format/depth at its index.)
+        if let (Some(formats), Some(bps)) = (&sample_format_values, &bps_values) {
+            let signed_bound = |bound: &Option<Vec<u16>>| {
+                bound.as_ref().is_none_or(|values| {
+                    values.iter().enumerate().all(|(i, value)| {
+                        formats.get(i) != Some(&2)
+                            || bps.get(i).is_none_or(|depth| {
+                                *depth == 0 || u64::from(*value) < (1u64 << (depth - 1))
+                            })
+                    })
+                })
+            };
+            if !signed_bound(&min_values) || !signed_bound(&max_values) {
+                return false;
+            }
+        }
+        // A palette photometric (3), or Indexed 1
+        // stating pixels indexing the ColorMap
+        // although the photometric is not palette,
+        // states the first sample as an index into
+        // the ColorMap's stated colour planes, so a
+        // stated first-sample bound in either form
+        // lies inside the stated palette: never
+        // negative and never at or past the colour
+        // count. Either side alone, a bound at the
+        // last colour, a bound past the first
+        // sample, and a bound beside no stated
+        // palette state as before.
+        if photometric == Some(3) || indexed_value == Some(1) {
+            if let Some(colours) = cmap_count.map(|count| count / 3) {
+                if min_values
+                    .as_ref()
+                    .and_then(|values| values.first())
+                    .is_some_and(|value| u64::from(*value) >= colours)
+                    || max_values
+                        .as_ref()
+                        .and_then(|values| values.first())
+                        .is_some_and(|value| u64::from(*value) >= colours)
+                    || smin_values
+                        .as_ref()
+                        .and_then(|values| values.first())
+                        .is_some_and(|value| *value < 0.0 || *value >= colours as f64)
+                    || smax_values
+                        .as_ref()
+                        .and_then(|values| values.first())
+                        .is_some_and(|value| *value < 0.0 || *value >= colours as f64)
+                {
+                    return false;
+                }
             }
         }
         if let Some(bps) = &bps_values {
