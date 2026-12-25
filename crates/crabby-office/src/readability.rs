@@ -337,6 +337,17 @@ impl ReadabilityBook {
     /// Record one snapshot measured from supplied text under
     /// an exact label. Counts only; text is not stored.
     pub fn apply_record_text(&mut self, label: &str, text: &str) -> Result<Vec<String>, String> {
+        let mut candidate = self.clone();
+        let lines = candidate.apply_record_text_candidate(label, text)?;
+        *self = candidate;
+        Ok(lines)
+    }
+
+    fn apply_record_text_candidate(
+        &mut self,
+        label: &str,
+        text: &str,
+    ) -> Result<Vec<String>, String> {
         let analysis = analyse(text)?;
         let snap = Snapshot {
             label: label.trim().to_string(),
@@ -345,6 +356,7 @@ impl ReadabilityBook {
             grade_x10: (analysis.grade * 10.0).round() as i64,
         };
         let line = self.record(snap)?;
+        self.validate()?;
         Ok(vec![
             format!("Recorded snapshot {line} for {:?}.", self.document),
             "Counts only: the analysed text was not stored and no document was edited.".into(),
@@ -689,5 +701,15 @@ mod tests {
             assert!(save_readability(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn refused_apply_record_text_leaves_book_unchanged() {
+        let mut book = ReadabilityBook::demo();
+        book.document = " field-report ".into();
+        let snapshot = book.clone();
+        assert!(book
+            .apply_record_text("draft-3", "Short clear text. It reads well.")
+            .is_err());
+        assert_eq!(book, snapshot);
     }
 }

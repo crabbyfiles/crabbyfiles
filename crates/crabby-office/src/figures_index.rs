@@ -345,6 +345,42 @@ pub struct FiguresIndex {
 }
 
 impl FiguresIndex {
+    pub fn validate(&self) -> Result<(), String> {
+        valid_label(&self.document, "document")?;
+        if self.captions.len() > MAX_CAPTIONS {
+            return Err(format!("already {MAX_CAPTIONS} captions; refusing"));
+        }
+        if self.entries.len() > MAX_ENTRIES {
+            return Err(format!("already {MAX_ENTRIES} index entries; refusing"));
+        }
+        for (i, caption) in self.captions.iter().enumerate() {
+            caption.validate()?;
+            if self.captions[..i]
+                .iter()
+                .any(|c| c.kind == caption.kind && c.number == caption.number)
+            {
+                return Err(format!(
+                    "{} {} is already recorded; refusing a duplicate caption",
+                    caption.kind.label(),
+                    caption.number
+                ));
+            }
+        }
+        for (i, entry) in self.entries.iter().enumerate() {
+            entry.validate()?;
+            if self.entries[..i]
+                .iter()
+                .any(|e| e.term.eq_ignore_ascii_case(&entry.term))
+            {
+                return Err(format!(
+                    "index term {:?} is already recorded; refusing a duplicate",
+                    entry.term
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn new(document: &str) -> Result<FiguresIndex, String> {
         valid_label(document, "document")?;
         Ok(FiguresIndex {
@@ -380,6 +416,14 @@ impl FiguresIndex {
     }
 
     pub fn add_caption(&mut self, caption: Caption) -> Result<String, String> {
+        let mut candidate = self.clone();
+        let line = candidate.add_caption_candidate(caption)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(line)
+    }
+
+    fn add_caption_candidate(&mut self, caption: Caption) -> Result<String, String> {
         caption.validate()?;
         if self
             .captions
@@ -402,6 +446,14 @@ impl FiguresIndex {
     }
 
     pub fn add_entry(&mut self, entry: IndexEntry) -> Result<String, String> {
+        let mut candidate = self.clone();
+        let line = candidate.add_entry_candidate(entry)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(line)
+    }
+
+    fn add_entry_candidate(&mut self, entry: IndexEntry) -> Result<String, String> {
         entry.validate()?;
         if self
             .entries
@@ -590,6 +642,14 @@ impl FiguresIndex {
     /// Record the insert in this model (confirmation-gated by
     /// callers). Illegal repeats refuse.
     pub fn apply_insert(&mut self, section: &str) -> Result<Vec<String>, String> {
+        let mut candidate = self.clone();
+        let lines = candidate.apply_insert_candidate(section)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(lines)
+    }
+
+    fn apply_insert_candidate(&mut self, section: &str) -> Result<Vec<String>, String> {
         let mut lines = self.insert_plan(section)?;
         match section.trim().to_ascii_lowercase().as_str() {
             "tof" | "figures" => self.inserted_tof = true,
@@ -747,6 +807,7 @@ impl FiguresIndex {
         if !text.ends_with('\n') || text.contains('\r') || book.encode() != text {
             return Err("figures/index file has a non-canonical shape; refusing".into());
         }
+        book.validate()?;
         Ok(book)
     }
 }
@@ -816,6 +877,7 @@ pub fn load_figures_index(dir: &Path) -> Result<Option<FiguresIndex>, String> {
 }
 
 pub fn save_figures_index(dir: &Path, book: &FiguresIndex) -> Result<PathBuf, String> {
+    book.validate()?;
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = figures_index_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -1000,5 +1062,21 @@ mod tests {
             );
         }
         assert!(fails.is_empty(), "proof91 failures: {fails:?}");
+    }
+    #[test]
+    fn refused_mutations_leave_invalid_book_unchanged() {
+        let mut book = FiguresIndex::demo();
+        book.document = " field-report.docx ".into();
+        let snapshot = book.clone();
+        assert!(book.apply_insert("tof").is_err());
+        assert_eq!(book, snapshot);
+        assert!(book
+            .add_caption(Caption::parse_spec("figure:3:12:New figure").unwrap())
+            .is_err());
+        assert_eq!(book, snapshot);
+        assert!(book
+            .add_entry(IndexEntry::parse_spec("appendix:15:").unwrap())
+            .is_err());
+        assert_eq!(book, snapshot);
     }
 }

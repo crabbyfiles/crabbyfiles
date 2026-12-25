@@ -109,6 +109,34 @@ impl Default for DocumentInspector {
 }
 
 impl DocumentInspector {
+    pub fn validate(&self) -> Result<(), String> {
+        valid_label(&self.document, "document name")?;
+        if self.findings.len() > MAX_FINDINGS {
+            return Err(format!(
+                "inspector already records {MAX_FINDINGS} findings; refusing"
+            ));
+        }
+        for (i, finding) in self.findings.iter().enumerate() {
+            valid_label(&finding.detail, "finding detail")?;
+            if finding.count == 0 || finding.count > MAX_COUNT {
+                return Err(format!(
+                    "inspector count {} outside 1..={MAX_COUNT}; refusing",
+                    finding.count
+                ));
+            }
+            if self.findings[..i].iter().any(|f| {
+                f.category == finding.category && f.detail.eq_ignore_ascii_case(&finding.detail)
+            }) {
+                return Err(format!(
+                    "inspector already records {} {:?}; refusing a duplicate",
+                    finding.category.token(),
+                    finding.detail
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn new(document: &str) -> Result<DocumentInspector, String> {
         valid_label(document, "document name")?;
         Ok(DocumentInspector {
@@ -146,6 +174,14 @@ impl DocumentInspector {
     }
 
     pub fn record(&mut self, finding: InspectorFinding) -> Result<String, String> {
+        let mut candidate = self.clone();
+        let line = candidate.record_candidate(finding)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(line)
+    }
+
+    fn record_candidate(&mut self, finding: InspectorFinding) -> Result<String, String> {
         valid_label(&finding.detail, "finding detail")?;
         if finding.count == 0 || finding.count > MAX_COUNT {
             return Err(format!(
@@ -276,6 +312,17 @@ impl DocumentInspector {
         &mut self,
         categories: &[InspectorCategory],
     ) -> Result<Vec<String>, String> {
+        let mut candidate = self.clone();
+        let lines = candidate.apply_remove_candidate(categories)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(lines)
+    }
+
+    fn apply_remove_candidate(
+        &mut self,
+        categories: &[InspectorCategory],
+    ) -> Result<Vec<String>, String> {
         let mut lines = self.remove_plan(categories)?;
         let before = self.findings.len();
         self.findings.retain(|f| !categories.contains(&f.category));
@@ -364,7 +411,10 @@ impl DocumentInspector {
                 return Err(format!("inspector file has an unknown record {line:?}"));
             }
         }
-        inspector.ok_or_else(|| "inspector file has no document record".into())
+        let inspector =
+            inspector.ok_or_else(|| "inspector file has no document record".to_string())?;
+        inspector.validate()?;
+        Ok(inspector)
     }
 }
 
@@ -439,6 +489,7 @@ pub fn load_inspector(dir: &Path) -> Result<Option<DocumentInspector>, String> {
 }
 
 pub fn save_inspector(dir: &Path, inspector: &DocumentInspector) -> Result<PathBuf, String> {
+    inspector.validate()?;
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = inspector_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -569,5 +620,21 @@ mod tests {
             assert!(save_inspector(&dir, &inspector).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn refused_mutations_leave_invalid_book_unchanged() {
+        let mut book = DocumentInspector::demo();
+        book.document = " Quarterly report (demo) ".into();
+        let snapshot = book.clone();
+        assert!(book
+            .record(InspectorFinding {
+                category: InspectorCategory::Metadata,
+                detail: "extra props".into(),
+                count: 1,
+            })
+            .is_err());
+        assert_eq!(book, snapshot);
+        assert!(book.apply_remove(&[InspectorCategory::Comments]).is_err());
+        assert_eq!(book, snapshot);
     }
 }

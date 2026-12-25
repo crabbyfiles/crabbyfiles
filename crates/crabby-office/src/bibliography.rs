@@ -338,6 +338,28 @@ impl Default for Bibliography {
 }
 
 impl Bibliography {
+    pub fn validate(&self) -> Result<(), String> {
+        valid_label(&self.document, "document name")?;
+        if self.sources.len() > MAX_SOURCES {
+            return Err(format!(
+                "bibliography already records {MAX_SOURCES} sources; refusing"
+            ));
+        }
+        for (i, source) in self.sources.iter().enumerate() {
+            source.validate()?;
+            if self.sources[..i]
+                .iter()
+                .any(|s| s.key.eq_ignore_ascii_case(&source.key))
+            {
+                return Err(format!(
+                    "bibliography already records key {:?}; refusing a duplicate",
+                    source.key
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn new(document: &str, style: CitationStyle) -> Result<Bibliography, String> {
         valid_label(document, "document name")?;
         Ok(Bibliography {
@@ -364,6 +386,14 @@ impl Bibliography {
     }
 
     pub fn add(&mut self, source: Source) -> Result<String, String> {
+        let mut candidate = self.clone();
+        let line = candidate.add_candidate(source)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(line)
+    }
+
+    fn add_candidate(&mut self, source: Source) -> Result<String, String> {
         source.validate()?;
         if self
             .sources
@@ -421,6 +451,14 @@ impl Bibliography {
     }
 
     pub fn apply_cite(&mut self, key: &str) -> Result<Vec<String>, String> {
+        let mut candidate = self.clone();
+        let lines = candidate.apply_cite_candidate(key)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(lines)
+    }
+
+    fn apply_cite_candidate(&mut self, key: &str) -> Result<Vec<String>, String> {
         let mut lines = self.cite_plan(key)?;
         let source = self
             .sources
@@ -572,6 +610,7 @@ impl Bibliography {
         if !text.ends_with('\n') || text.contains('\r') || book.encode() != text {
             return Err("bibliography file has a non-canonical shape; refusing".into());
         }
+        book.validate()?;
         Ok(book)
     }
 }
@@ -638,6 +677,7 @@ pub fn load_bibliography(dir: &Path) -> Result<Option<Bibliography>, String> {
 }
 
 pub fn save_bibliography(dir: &Path, book: &Bibliography) -> Result<PathBuf, String> {
+    book.validate()?;
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = bibliography_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -815,5 +855,17 @@ mod tests {
             );
         }
         assert!(fails.is_empty(), "proof91 failures: {fails:?}");
+    }
+    #[test]
+    fn refused_mutations_leave_invalid_book_unchanged() {
+        let mut book = Bibliography::demo();
+        book.document = " Quarterly report ".into();
+        let snapshot = book.clone();
+        assert!(book.apply_cite("doe2023").is_err());
+        assert_eq!(book, snapshot);
+        assert!(book
+            .add(Source::parse_spec("new2026:book:2026:0:New, N.:Fresh Title:Press").unwrap())
+            .is_err());
+        assert_eq!(book, snapshot);
     }
 }

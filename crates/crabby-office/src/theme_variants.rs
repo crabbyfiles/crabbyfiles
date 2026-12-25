@@ -348,6 +348,13 @@ impl ThemeVariantsBook {
     /// variant with missing slots refuses: the audit gap
     /// must be filled first, never silently defaulted.
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
+        let mut candidate = self.clone();
+        let lines = candidate.apply_record_candidate(spec)?;
+        *self = candidate;
+        Ok(lines)
+    }
+
+    fn apply_record_candidate(&mut self, spec: &str) -> Result<Vec<String>, String> {
         if let Some(name) = spec.trim().strip_prefix("apply:") {
             let name = name.trim();
             let variant = self
@@ -705,5 +712,17 @@ mod tests {
             assert!(save_theme_variants(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn refused_apply_record_leaves_book_unchanged() {
+        let mut book = ThemeVariantsBook::demo();
+        book.document = " Q1 Review ".into();
+        let snapshot = book.clone();
+        assert!(book
+            .apply_record("Extra|light|#FFFFFF|#000000|#111111|Sans|Sans|none")
+            .is_err());
+        assert_eq!(book, snapshot);
+        assert!(book.apply_record("apply:Crabby Dark").is_err());
+        assert_eq!(book, snapshot);
     }
 }
