@@ -1403,7 +1403,10 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// positive FlashEnergy state a fired strobe,
 /// so each agrees with bit 0, as does
 /// LightSource 4, flash as the light source.
-/// MakerNote is manufacturer-opaque UNDEFINED;
+/// FocalLength lies inside the focal range
+/// LensSpecification states (a zero bound is
+/// unknown). MakerNote is manufacturer-opaque
+/// UNDEFINED;
 /// no vendor internal form is stated here.
 fn png_exif_exact(data: &[u8]) -> bool {
     if data.len() < 8 {
@@ -1504,6 +1507,8 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let (mut sos_stated, mut rei_stated, mut iso_stated) = (false, false, false);
         let (mut flash_value, mut flash_energy_positive) = (None::<u16>, false);
         let mut light_source_flash = false;
+        let mut focal_length: Option<(u32, u32)> = None;
+        let mut lens_focal_range: Option<((u32, u32), (u32, u32))> = None;
         let (mut cell_width, mut cell_length) = (false, false);
         let mut thresholding_value: Option<u16> = None;
         let (mut number_of_inks, mut dot_range_count) = (None::<u64>, None::<u64>);
@@ -2591,7 +2596,17 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     ycbcr_tag = true;
                     ty == 3 && n == 1 && matches!(short1(value), 1 | 2)
                 }
-                0x829A | 0x829D | 0x920A => ty == 5 && n == 1 && rats(value)[0].0 > 0,
+                0x829A | 0x829D => ty == 5 && n == 1 && rats(value)[0].0 > 0,
+                0x920A => {
+                    // FocalLength: the focal length
+                    // the image was shot at, checked
+                    // below against a stated
+                    // LensSpecification range.
+                    if ty == 5 && n == 1 {
+                        focal_length = Some(rats(value)[0]);
+                    }
+                    ty == 5 && n == 1 && rats(value)[0].0 > 0
+                }
                 0x8822 => ty == 3 && n == 1 && short1(value) <= 8,
                 0x8830 => {
                     // SensitivityType: which sensitivity
@@ -2885,7 +2900,12 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     // focal length, then minimum/maximum
                     // F-number (0 = unknown); a stated
                     // minimum does not exceed its maximum.
+                    // The focal range is checked below
+                    // against a stated FocalLength.
                     let r = rats(value);
+                    if ty == 5 && n == 4 {
+                        lens_focal_range = Some((r[0], r[1]));
+                    }
                     let ordered = |lo: (u32, u32), hi: (u32, u32)| {
                         lo.0 == 0
                             || hi.0 == 0
@@ -3167,6 +3187,25 @@ fn png_exif_exact(data: &[u8]) -> bool {
         // as before.
         if light_source_flash && flash_value.is_some_and(|v| v & 1 == 0) {
             return false;
+        }
+        // LensSpecification states the lens's
+        // minimum and maximum focal lengths, so a
+        // stated FocalLength below a stated minimum
+        // or above a stated maximum states a focal
+        // length the lens the other tag describes
+        // cannot reach. Either alone, at either
+        // bound, inside the range, and past a zero
+        // (unknown) bound, they state as before.
+        if let (Some(focal), Some((least, most))) = (focal_length, lens_focal_range) {
+            let below = least.0 > 0
+                && u128::from(focal.0) * u128::from(least.1)
+                    < u128::from(least.0) * u128::from(focal.1);
+            let above = most.0 > 0
+                && u128::from(focal.0) * u128::from(most.1)
+                    > u128::from(most.0) * u128::from(focal.1);
+            if below || above {
+                return false;
+            }
         }
         // CellWidth/CellLength state one matrix.
         if cell_width != cell_length {
@@ -43197,17 +43236,11 @@ mod proof223b_tests {
                 "pin: FocalLength prime lens",
             ),
             (
-                exif(
-                    Some((10, 1)),
-                    Some([(0, 1), (55, 1), (0, 1), (56, 10)]),
-                ),
+                exif(Some((10, 1)), Some([(0, 1), (55, 1), (0, 1), (56, 10)])),
                 "pin: FocalLength past unknown lens minimum",
             ),
             (
-                exif(
-                    Some((100, 1)),
-                    Some([(18, 1), (0, 1), (28, 10), (0, 1)]),
-                ),
+                exif(Some((100, 1)), Some([(18, 1), (0, 1), (28, 10), (0, 1)])),
                 "pin: FocalLength past unknown lens maximum",
             ),
             (
@@ -43243,17 +43276,11 @@ mod proof223b_tests {
                 "FocalLength above prime lens",
             ),
             (
-                exif(
-                    Some((100, 1)),
-                    Some([(0, 1), (55, 1), (0, 1), (56, 10)]),
-                ),
+                exif(Some((100, 1)), Some([(0, 1), (55, 1), (0, 1), (56, 10)])),
                 "FocalLength above stated maximum, minimum unknown",
             ),
             (
-                exif(
-                    Some((10, 1)),
-                    Some([(18, 1), (0, 1), (28, 10), (0, 1)]),
-                ),
+                exif(Some((10, 1)), Some([(18, 1), (0, 1), (28, 10), (0, 1)])),
                 "FocalLength below stated minimum, maximum unknown",
             ),
         ] {
