@@ -1396,7 +1396,12 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// parameter(s) are recorded (SOS, REI, ISO
 /// speed, or their combinations), so a stated
 /// sensitivity tag never stands beside a stated
-/// type whose set excludes it. Flash bit 5
+/// type whose set excludes it, and
+/// PhotographicSensitivity states that many
+/// values in SOS, REI, ISO order, each agreeing
+/// with the stated tag for its parameter (a
+/// saturated 0xFFFF rating states no exact
+/// value here). Flash bit 5
 /// states no flash function, so such a value
 /// states no fired/return/compulsory-firing/
 /// red-eye bit; the return-light bits and a
@@ -1424,6 +1429,10 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// PhotometricInterpretation states that model
 /// (6 YCbCr, never 2 RGB, and the reverse; the
 /// grayscale/palette axis is not stated here).
+/// Its stated components are samples of that
+/// image, so beside it a stated IFD0
+/// SamplesPerPixel states at least that many
+/// samples (more states an extra sample).
 /// SubjectLocation and SubjectArea state the
 /// main subject's centre column and row in the
 /// image PixelXDimension/PixelYDimension state,
@@ -1483,6 +1492,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
     // ComponentsConfiguration in the Exif IFD, so
     // their agreement is checked after every IFD.
     let (mut main_photometric, mut components_ycbcr) = (None::<u16>, None::<bool>);
+    let (mut main_samples, mut components_count) = (None::<u16>, None::<u16>);
     while let Some((at, kind)) = work.pop() {
         if at < 8 || at % 2 != 0 || at + 2 > data.len() || visited.contains(&at) {
             return false;
@@ -1540,6 +1550,8 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let (mut sensing_value, mut cfa_stated) = (None::<u16>, false);
         let mut sensitivity_type: Option<u16> = None;
         let (mut sos_stated, mut rei_stated, mut iso_stated) = (false, false, false);
+        let mut sensitivity_ratings: Option<Vec<u16>> = None;
+        let mut sensitivity_values: [Option<u32>; 3] = [None, None, None];
         let (mut flash_value, mut flash_energy_positive) = (None::<u16>, false);
         let mut light_source_flash = false;
         let mut focal_length: Option<(u32, u32)> = None;
@@ -1980,6 +1992,9 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 0x0112 => ty == 3 && n == 1 && (1..=8).contains(&short1(value)),
                 0x0115 => {
                     spp_value = Some(short1(value));
+                    if kind == Ifd::Main0 && ty == 3 && n == 1 {
+                        main_samples = spp_value;
+                    }
                     ty == 3 && n == 1 && short1(value) > 0
                 }
                 // Min/MaxSampleValue: one SHORT bound
@@ -2747,13 +2762,22 @@ fn png_exif_exact(data: &[u8]) -> bool {
                         && ((v >> 1) & 3 == 0 || v & 1 != 0)
                 }
                 0x8824 => ty == 2,
-                0x8827 => ty == 3 && shorts(value).iter().all(|v| *v > 0),
+                0x8827 => {
+                    // PhotographicSensitivity: the
+                    // parameter values SensitivityType
+                    // names, checked below.
+                    sensitivity_ratings = (ty == 3).then(|| shorts(value));
+                    ty == 3 && shorts(value).iter().all(|v| *v > 0)
+                }
                 0x8831..=0x8835 => {
                     match tag {
                         0x8831 => sos_stated = true,
                         0x8832 => rei_stated = true,
                         0x8833 => iso_stated = true,
                         _ => {}
+                    }
+                    if ty == 4 && n == 1 && (0x8831..=0x8833).contains(&tag) {
+                        sensitivity_values[(tag - 0x8831) as usize] = Some(longs(value)[0]);
                     }
                     ty == 4 && n == 1 && longs(value)[0] > 0
                 }
@@ -2822,6 +2846,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     // IFD0 photometric.
                     if ty == 7 && n == 4 {
                         components_ycbcr = Some(value.iter().any(|b| (1..=3).contains(b)));
+                        components_count = Some(value.iter().filter(|b| **b != 0).count() as u16);
                     }
                     ty == 7
                         && n == 4
@@ -3272,6 +3297,14 @@ fn png_exif_exact(data: &[u8]) -> bool {
         // 0 (unknown), they state as before. The ISO
         // speed latitude tags state no parameter of
         // their own here and stay unpinned.
+        // PhotographicSensitivity records the named
+        // parameter(s) themselves, so beside a
+        // stated type it states that many values in
+        // SOS, REI, ISO order, each agreeing with
+        // the stated tag for its parameter; a
+        // saturated 0xFFFF rating states no exact
+        // value here. Alone and beside 0 (unknown)
+        // its count and values state as before.
         if let Some(kind) = sensitivity_type.filter(|v| *v != 0) {
             let named = match kind {
                 1 => (true, false, false),
@@ -3284,6 +3317,23 @@ fn png_exif_exact(data: &[u8]) -> bool {
             };
             if (sos_stated && !named.0) || (rei_stated && !named.1) || (iso_stated && !named.2) {
                 return false;
+            }
+            if let Some(ratings) = &sensitivity_ratings {
+                let named = [named.0, named.1, named.2];
+                if ratings.len() != named.iter().filter(|named| **named).count() {
+                    return false;
+                }
+                let mut stated = ratings.iter();
+                for (named, value) in named.iter().zip(sensitivity_values) {
+                    if *named {
+                        let rating = stated.next().unwrap();
+                        if *rating != 0xFFFF
+                            && value.is_some_and(|value| u32::from(*rating) != value)
+                        {
+                            return false;
+                        }
+                    }
+                }
             }
         }
         // A positive FlashEnergy (the strobe energy
@@ -4081,6 +4131,18 @@ fn png_exif_exact(data: &[u8]) -> bool {
         (Some(2), Some(true)) | (Some(6), Some(false))
     ) {
         return false;
+    }
+    // The stated components are samples of the
+    // primary image, so beside them a stated IFD0
+    // SamplesPerPixel states at least that many
+    // samples. Either alone, equal counts, and
+    // more samples than components (an extra
+    // sample) state as before; a thumbnail IFD's
+    // sample count states its own image.
+    if let (Some(samples), Some(components)) = (main_samples, components_count) {
+        if samples < components {
+            return false;
+        }
     }
     // IFDs overlap neither each other nor external
     // values; values overlap only as exact aliases.
