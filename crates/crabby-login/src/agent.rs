@@ -100,9 +100,13 @@ impl AgentApi {
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool) {
         if self.audit.len() >= MAX_AUDIT_ENTRIES {
-            // Evict the oldest refusal first: a refusal flood
-            // must not push successful reads out of the trail.
-            let pos = self.audit.iter().position(|e| !e.ok).unwrap_or(0);
+            // Evict the oldest successful read first
+            // (login5): reads are routine and must never
+            // erase refusal evidence; a refusal flood then
+            // evicts only older refusals once no reads
+            // remain. (The inverse policy let 512 snapshot
+            // reads wipe a login refusal from the trail.)
+            let pos = self.audit.iter().position(|e| e.ok).unwrap_or(0);
             self.audit.remove(pos);
             self.audit_dropped = self.audit_dropped.saturating_add(1);
         }
@@ -177,11 +181,14 @@ impl AgentApi {
             locale_code: locale.locale().code,
             keyboard_code: locale.keyboard().code,
             lockout_remaining_secs: lockout.remaining_secs(now_unix),
-            failed_attempts: lockout.consecutive_failures,
+            failed_attempts: lockout.consecutive_failures(),
             accessibility_active: a11y.active_count(),
             power_confirmation_pending: power.confirmation_pending(now_unix),
-            preview_only: !controller.secure_entry_enabled()
-                || controller.phase == GreeterPhase::SignedInDemo,
+            // Secure entry enabled is the real greetd path
+            // whatever the phase says (login5): a forged
+            // SignedInDemo phase in secure mode may still
+            // hold a real secret and must not read preview.
+            preview_only: !controller.secure_entry_enabled(),
         })
     }
 
@@ -575,6 +582,7 @@ mod proof17_tests {
             phase: PowerPhase::Confirming(PowerAction::Restart),
             other_sessions: 0,
             confirm_deadline_unix: Some(100),
+            other_sessions_at_request: Some(0),
         };
         let mut api = AgentApi::new(AgentPermissions { can_read: true });
         let snap = api
@@ -725,5 +733,48 @@ mod login3_tests {
             .is_err());
         assert!(blind.audit().is_empty());
         assert_eq!(blind.audit_dropped(), None);
+    }
+}
+
+#[cfg(test)]
+mod login5_tests {
+    use super::*;
+    use crate::model::{sample_sessions, sample_users};
+
+    #[test]
+    fn login5_reads_do_not_erase_refusals() {
+        let controller =
+            GreeterController::new(sample_users(), sample_sessions(), "s".into(), "s".into());
+        let mut api = AgentApi::new(AgentPermissions { can_read: true });
+        let _ = api.attempt_login(0);
+        for i in 0..600 {
+            let _ = api.snapshot(
+                &controller,
+                &LocalePicker::default(),
+                &AccessibilitySettings::default(),
+                &PowerMenu::default(),
+                i,
+            );
+        }
+        assert!(api.audit().iter().any(|e| !e.ok), "refusal erased by reads");
+    }
+
+    #[test]
+    fn login5_secure_signed_in_demo_is_not_preview() {
+        let mut controller =
+            GreeterController::new(sample_users(), sample_sessions(), "s".into(), "s".into());
+        controller.enable_secure_entry();
+        controller.phase = GreeterPhase::SignedInDemo;
+        let mut api = AgentApi::new(AgentPermissions { can_read: true });
+        let snap = api
+            .snapshot(
+                &controller,
+                &LocalePicker::default(),
+                &AccessibilitySettings::default(),
+                &PowerMenu::default(),
+                0,
+            )
+            .unwrap();
+        assert!(!snap.preview_only);
     }
 }

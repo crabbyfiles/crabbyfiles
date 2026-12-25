@@ -170,7 +170,7 @@ fn read_bounded(path: &Path) -> Result<String, PrefsLoadStatus> {
         // the greeter; treat it as absent and load safe
         // defaults, mirroring lock prefs. Save writes 0600
         // owner-only, so anything looser was not written by us.
-        if meta.mode() & 0o077 != 0 || meta.uid() != crate::discover::euid() || meta.nlink() != 1 {
+        if meta.mode() & 0o7077 != 0 || meta.uid() != crate::discover::euid() || meta.nlink() != 1 {
             return Err(PrefsLoadStatus::UntrustedFile);
         }
     }
@@ -348,7 +348,7 @@ fn cleanup_stale_temps(dir: &Path, file_name: &str, max_age: std::time::Duration
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            if md.uid() != crate::discover::euid() || md.mode() & 0o077 != 0 {
+            if md.uid() != crate::discover::euid() || md.mode() & 0o7077 != 0 {
                 continue;
             }
         }
@@ -432,8 +432,30 @@ pub(crate) fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
         // other bits (readable 0755 included), via an
         // O_NOFOLLOW fd so a swapped-in symlink's target is
         // never chmodded. Never the cwd or filesystem root.
+        // Only a dir we created or the designated Crabby
+        // prefs dir is tightened (login5): chmodding a
+        // shared parent like ~/.config is a side effect
+        // saving prefs must not have.
+        let designated = parent
+            .file_name()
+            .is_some_and(|n| n == "crabby" || n == "Crabby");
+        let shared = parent.file_name().is_some_and(|n| {
+            matches!(
+                n.to_str(),
+                Some(
+                    ".config"
+                        | "Library"
+                        | "Application Support"
+                        | "AppData"
+                        | ".local"
+                        | "share"
+                        | "config"
+                )
+            )
+        });
         let tighten = md.uid() == crate::discover::euid()
             && md.mode() & 0o077 != 0
+            && (!existed || designated || !shared)
             && parent != Path::new(".")
             && parent != Path::new("/");
         if tighten && !md.file_type().is_symlink() {
@@ -470,6 +492,19 @@ pub(crate) fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
         }
         match options.open(&tmp) {
             Ok(mut file) => {
+                // Creation mode is umask-subject (login5):
+                // under umask 0400 a 0600 temp becomes 0200
+                // and save would report success on a file
+                // load cannot read. Force exact 0600.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+                        drop(file);
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(e);
+                    }
+                }
                 let write_result = file
                     .write_all(text.as_bytes())
                     .and_then(|()| file.sync_all());
@@ -486,24 +521,43 @@ pub(crate) fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
                     let _ = std::fs::remove_file(&tmp);
                     return Err(e);
                 }
+                // Open the final dir O_NOFOLLOW before rename
+                // and fsync that fd (login5): reopening by
+                // path after rename could fsync a swapped-in
+                // different directory and claim durability.
+                #[cfg(unix)]
+                let dir_fd = {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    let flags = 0o400000 | 0o200000;
+                    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                    let flags = 0x0100 | 0x100000;
+                    match std::fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(flags)
+                        .open(parent)
+                    {
+                        Ok(f) => Some(f),
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&tmp);
+                            return Err(e);
+                        }
+                    }
+                };
                 if let Err(e) = std::fs::rename(&tmp, path) {
                     let _ = std::fs::remove_file(&tmp);
                     return Err(e);
                 }
                 #[cfg(unix)]
                 {
-                    let dir = std::fs::File::open(parent).map_err(|e| {
-                        std::io::Error::new(
-                            e.kind(),
-                            format!("prefs written but directory fsync failed: {e}"),
-                        )
-                    })?;
-                    dir.sync_all().map_err(|e| {
-                        std::io::Error::new(
-                            e.kind(),
-                            format!("prefs written but directory fsync failed: {e}"),
-                        )
-                    })?;
+                    if let Some(dir) = dir_fd {
+                        dir.sync_all().map_err(|e| {
+                            std::io::Error::new(
+                                e.kind(),
+                                format!("prefs written but directory fsync failed: {e}"),
+                            )
+                        })?;
+                    }
                 }
                 return Ok(());
             }
@@ -804,7 +858,19 @@ impl GreeterPrefs {
             return None;
         }
         match &self.last_user {
-            Some(name) => users.iter().position(|u| &u.username == name),
+            // Duplicate usernames are ambiguous (login5):
+            // preselecting the first binds to a uid prefs
+            // never recorded.
+            Some(name) => {
+                let mut hits = users
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, u)| &u.username == name);
+                match (hits.next(), hits.next()) {
+                    (Some((i, _)), None) => Some(i),
+                    _ => None,
+                }
+            }
             None => Some(0),
         }
     }
@@ -830,7 +896,13 @@ impl GreeterPrefs {
             return None;
         }
         match &self.last_session {
-            Some(id) => sessions.iter().position(|s| &s.id == id),
+            Some(id) => {
+                let mut hits = sessions.iter().enumerate().filter(|(_, s)| &s.id == id);
+                match (hits.next(), hits.next()) {
+                    (Some((i, _)), None) => Some(i),
+                    _ => None,
+                }
+            }
             None => Some(0),
         }
     }
@@ -1589,5 +1661,56 @@ mod login3_tests {
         );
         assert!(fresh.exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod login5_tests {
+    use super::*;
+    use crate::model::{DesktopSession, SessionKind};
+
+    #[test]
+    fn login5_remembered_duplicate_is_ambiguous() {
+        let users = vec![
+            LoginUser::new("alice", "Alice", 1000, "/bin/bash", "", false),
+            LoginUser::new("alice", "Alice2", 1001, "/bin/bash", "", false),
+        ];
+        let mut prefs = GreeterPrefs::default();
+        prefs.last_user = Some("alice".into());
+        assert_eq!(prefs.user_index_opt(&users), None);
+        let sessions = vec![
+            DesktopSession {
+                id: "gnome".into(),
+                name: "G".into(),
+                kind: SessionKind::Wayland,
+                exec: "/usr/bin/a".into(),
+                source: "/x".into(),
+            },
+            DesktopSession {
+                id: "gnome".into(),
+                name: "G2".into(),
+                kind: SessionKind::X11,
+                exec: "/usr/bin/b".into(),
+                source: "/y".into(),
+            },
+        ];
+        prefs.last_session = Some("gnome".into());
+        assert_eq!(prefs.session_index_opt(&sessions), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn login5_special_bit_prefs_file_untrusted() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("crabby-login5-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("login-prefs.txt");
+        GreeterPrefs::default().save_to(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o4600)).unwrap();
+        let (_, status) = GreeterPrefs::load_from_with_status(&path);
+        assert_eq!(status, PrefsLoadStatus::UntrustedFile);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

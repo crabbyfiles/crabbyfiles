@@ -226,6 +226,9 @@ pub fn is_valid_username(name: &str) -> bool {
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        // `a..b` is refused by the model's valid_identity;
+        // discovery must not list a false-ready user (login5).
+        && !name.contains("..")
         // No trailing punctuation: "traildot." is not a login name.
         && name
             .chars()
@@ -247,6 +250,7 @@ pub fn is_valid_session_id(id: &str) -> bool {
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+        && !id.contains("..")
         && id
             .chars()
             .last()
@@ -261,7 +265,7 @@ pub fn is_valid_session_id(id: &str) -> bool {
 pub const UID_MIN: u32 = 1000;
 pub const UID_MAX: u32 = 60000;
 
-fn is_login_shell(shell: &str) -> bool {
+pub(crate) fn is_login_shell(shell: &str) -> bool {
     // Absolute path, no whitespace/controls/arguments, no `.` or
     // `..` components, and the basename is a plausible shell
     // name — `/bin/bash -c evil` and `/bin/false/evil` are not
@@ -627,7 +631,16 @@ pub fn discover_users_with_status() -> (Vec<LoginUser>, String, UsersDiscoverySt
                 // stays a pure syntactic filter; the filesystem
                 // check lives here, on the real readout.
                 let before = users.len();
-                users.retain(|u| login_shell_trusted(&u.shell));
+                // Cache by shell path (login5): re-probing the
+                // same shell per user multiplied canonicalize/
+                // ancestor stats by the user count.
+                let mut shell_cache: std::collections::HashMap<String, bool> =
+                    std::collections::HashMap::new();
+                users.retain(|u| {
+                    *shell_cache
+                        .entry(u.shell.clone())
+                        .or_insert_with(|| login_shell_trusted(&u.shell))
+                });
                 let shells_rejected = before - users.len();
                 if users.len() > MAX_PASSWD_USERS {
                     parse.truncated = true;
@@ -996,6 +1009,13 @@ pub fn parse_desktop_session(
             // listing a session restricted to another
             // desktop is a false-ready sign-in target.
             "OnlyShowIn" | "NotShowIn" => return None,
+            // Launch-semantics keys greetd argv cannot honour
+            // (login5): a session expecting a tty, a working
+            // directory, or D-Bus activation must not list as
+            // plain-argv-ready.
+            "Terminal" if value != "false" => return None,
+            "Path" => return None,
+            "DBusActivatable" if value != "false" => return None,
             // TryExec is honoured (proof13): every occurrence
             // must name a present executable, or the session
             // is not startable and must not be listed.
@@ -1251,7 +1271,7 @@ fn discover_sessions_capped(
     // Program-trust cache: repeated TryExec/Exec names must
     // not each re-probe the filesystem.
     let mut exec_cache: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
-    for (dir, kind) in dirs {
+    'dirs: for (dir, kind) in dirs {
         if dir_budget == 0 {
             status.truncated = true;
             break;
@@ -1264,9 +1284,19 @@ fn discover_sessions_capped(
         // Canonicalise before any trust decision: the dir
         // judged, listed, and named as source is the real
         // dir, however it was spelled or linked to.
-        let Ok(canonical_dir) = std::fs::canonicalize(dir) else {
-            status.dirs_missing += 1;
-            continue;
+        let canonical_dir = match std::fs::canonicalize(dir) {
+            Ok(d) => d,
+            Err(e) => {
+                // Only NotFound is missing (login5): a
+                // permission/loop dir exists but is unusable
+                // and must not feed the "no directories" label.
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    status.dirs_missing += 1;
+                } else {
+                    status.dirs_unreadable += 1;
+                }
+                continue;
+            }
         };
         if !canonical_dir.is_dir() {
             status.dirs_not_directory += 1;
@@ -1312,6 +1342,7 @@ fn discover_sessions_capped(
             attempt_budget -= 1;
             status.parse_attempts += 1;
             let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+                status.files_untrusted += 1;
                 continue;
             };
             if seen_ids.contains(id) {
@@ -1321,6 +1352,7 @@ fn discover_sessions_capped(
             // planted link or huge file in a session directory
             // must not redirect or exhaust the greeter.
             let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                status.files_unreadable += 1;
                 continue;
             };
             // Any higher-priority entry claims its id (XDG
@@ -1354,10 +1386,12 @@ fn discover_sessions_capped(
                 continue;
             }
             if meta.len() > byte_budget {
+                // Whole scan stops (login5): continuing in
+                // lower-priority dirs resurrects sessions the
+                // unvisited higher-priority files mask.
                 status.truncated = true;
-                break;
+                break 'dirs;
             }
-            byte_budget -= meta.len();
             let trust_dir: &Path = if is_system_path(dir) {
                 Path::new("/usr")
             } else {
@@ -1367,6 +1401,14 @@ fn discover_sessions_capped(
                 status.files_unreadable += 1;
                 continue;
             };
+            // Charge actual bytes read, not the pre-read
+            // stat (login5): a file growing between stat and
+            // read under-charged the aggregate budget.
+            if content.len() as u64 > byte_budget {
+                status.truncated = true;
+                break 'dirs;
+            }
+            byte_budget -= content.len() as u64;
             if let Some(session) =
                 parse_desktop_session(id, &content, *kind, &path.display().to_string())
             {
@@ -1387,7 +1429,12 @@ fn discover_sessions_capped(
             // above; they mask lower-priority duplicates.
         }
     }
-    sessions.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    sessions.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then(a.id.cmp(&b.id))
+    });
     (sessions, status)
 }
 
@@ -1525,7 +1572,7 @@ roshan:x:1000:1000:Duplicate:/home/roshan:/bin/bash
         let wrong_type = "[Desktop Entry]\nName=Link\nType=Link\nExec=x\n";
         assert!(parse_desktop_session("l", wrong_type, SessionKind::X11, "/x").is_none());
         // Keys outside [Desktop Entry] are ignored.
-        let other_group = "[Desktop Action foo]\nName=Nope\n[Desktop Entry]\nType=Application\nName=Real\nExec=r\n";
+        let other_group = "[Desktop Action foo]\nName=Nope\n[Desktop Entry]\nType=Application\nName=Real\nExec=real-session\n";
         assert_eq!(
             parse_desktop_session("r", other_group, SessionKind::X11, "/x")
                 .unwrap()
@@ -2829,6 +2876,63 @@ alice:x:1002:1002:Alice:/home/alice:/bin/bash
         );
         assert_eq!(status.entries_scanned, 3);
         assert!(status.truncated);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod login5_tests {
+    use super::*;
+
+    #[test]
+    fn login5_dotdot_identity_and_launch_keys_refused() {
+        assert!(!is_valid_username("a..b"));
+        assert!(!is_valid_session_id("a..b"));
+        for extra in ["Terminal=true\n", "Path=/tmp\n", "DBusActivatable=true\n"] {
+            let content =
+                format!("[Desktop Entry]\nType=Application\nName=X\nExec=x-session\n{extra}");
+            assert!(
+                parse_desktop_session("x", &content, SessionKind::Wayland, "/x").is_none(),
+                "{extra}"
+            );
+        }
+        let ok = "[Desktop Entry]\nType=Application\nName=X\nExec=x-session\nTerminal=false\nDBusActivatable=false\n";
+        assert!(parse_desktop_session("x", ok, SessionKind::Wayland, "/x").is_some());
+    }
+
+    #[test]
+    fn login5_byte_budget_stops_whole_scan() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-login5-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let high = base.join("high");
+        let low = base.join("low");
+        std::fs::create_dir_all(&high).unwrap();
+        std::fs::create_dir_all(&low).unwrap();
+        // 64 files at the 64KiB cap exhaust the 4MiB budget;
+        // the 65th high file masks the low duplicate.
+        let mut content = String::from("[Desktop Entry]\nType=Application\nName=X\nExec=true\n#");
+        while content.len() < 65_535 {
+            content.push('x');
+        }
+        content.push('\n');
+        for i in 0..65 {
+            std::fs::write(high.join(format!("s{i:02}.desktop")), &content).unwrap();
+        }
+        std::fs::write(
+            low.join("s64.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Low\nExec=true\n",
+        )
+        .unwrap();
+        let (sessions, status) = discover_sessions_in_with_status(&[
+            (high, SessionKind::Wayland),
+            (low, SessionKind::Wayland),
+        ]);
+        assert!(status.truncated);
+        assert!(
+            !sessions.iter().any(|s| s.id == "s64"),
+            "lower-priority duplicate resurrected: {sessions:?}"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

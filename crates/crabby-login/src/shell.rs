@@ -241,6 +241,16 @@ fn node(
     }
 }
 
+/// Duplicate label with index suffix that survives the
+/// label cap (login5): sanitise the base to
+/// `MAX_LABEL_CHARS - suffix_len` so node()'s re-sanitise
+/// cannot truncate the distinguishing suffix away.
+fn disambiguated_label(clean: &str, index: usize) -> String {
+    let suffix = format!(" ({})", index + 1);
+    let base = sanitize_display_text(clean, MAX_LABEL_CHARS.saturating_sub(suffix.len()));
+    format!("{base}{suffix}")
+}
+
 /// Accessibility tree for the greeter in visual (and therefore
 /// focus) order: status, user radios, session radios,
 /// credential field, sign-in, language/keyboard steppers,
@@ -301,12 +311,22 @@ pub fn accessibility_tree(
             .entry(sanitize_display_text(&user.display_name, MAX_LABEL_CHARS))
             .or_default() += 1;
     }
+    // Selected beyond-cap entry is shown too (login5): it
+    // must join duplicate counts or it can collide with a
+    // shown label unsuffixed.
+    if controller.selected_user >= MAX_TREE_USERS {
+        if let Some(user) = controller.users.get(controller.selected_user) {
+            *user_label_counts
+                .entry(sanitize_display_text(&user.display_name, MAX_LABEL_CHARS))
+                .or_default() += 1;
+        }
+    }
     let user_node = |i: usize, user: &crate::model::LoginUser| {
         let clean = sanitize_display_text(&user.display_name, MAX_LABEL_CHARS);
         let label = if clean.is_empty() {
             format!("User {}", i + 1)
         } else if user_label_counts.get(&clean).copied().unwrap_or(0) > 1 {
-            format!("{clean} ({})", i + 1)
+            disambiguated_label(&clean, i)
         } else {
             clean
         };
@@ -362,12 +382,19 @@ pub fn accessibility_tree(
             .entry(sanitize_display_text(&session.name, MAX_LABEL_CHARS))
             .or_default() += 1;
     }
+    if controller.selected_session >= MAX_TREE_SESSIONS {
+        if let Some(session) = controller.sessions.get(controller.selected_session) {
+            *session_label_counts
+                .entry(sanitize_display_text(&session.name, MAX_LABEL_CHARS))
+                .or_default() += 1;
+        }
+    }
     let session_node = |i: usize, session: &crate::model::DesktopSession| {
         let clean = sanitize_display_text(&session.name, MAX_LABEL_CHARS);
         let label = if clean.is_empty() {
             format!("Session {}", i + 1)
         } else if session_label_counts.get(&clean).copied().unwrap_or(0) > 1 {
-            format!("{clean} ({})", i + 1)
+            disambiguated_label(&clean, i)
         } else {
             clean
         };
@@ -455,8 +482,11 @@ pub fn accessibility_tree(
         "sign-in".into(),
         AccessRole::Button,
         "Sign in",
-        if signed_in {
+        if signed_in && !secure {
             "already signed in (demo)"
+        } else if signed_in {
+            // Secure mode has no demo sign-in (login5).
+            "sign-in unavailable in this state"
         } else if let Some(reason) = blocked {
             reason
         } else if controller.entry.is_submittable() {
@@ -605,8 +635,17 @@ pub fn initial_focus(nodes: &[AccessNode]) -> Option<String> {
         return None;
     }
     for wanted in ["power:cancel", "credential"] {
-        if nodes.iter().any(|n| n.id == wanted && n.focusable) {
-            return Some(wanted.to_string());
+        // Bind to first occurrence, expected role and
+        // enabled state (login5): a later duplicate or a
+        // disabled cancel node must not claim initial focus.
+        if let Some(first) = nodes.iter().find(|n| n.id == wanted) {
+            let role_ok = match wanted {
+                "power:cancel" => first.role == AccessRole::Button,
+                _ => first.role == AccessRole::TextField,
+            };
+            if first.focusable && role_ok && (wanted != "power:cancel" || first.enabled) {
+                return Some(wanted.to_string());
+            }
         }
     }
     // Empty/duplicate ids are never a focus target, matching
@@ -1597,5 +1636,78 @@ mod login3_tests {
             assert_eq!(sanitize_display_text(&s, 32), "ab");
             assert!(!is_clean_label(&s, 32));
         }
+    }
+}
+
+#[cfg(test)]
+mod login5_tests {
+    use super::*;
+    use crate::model::{DesktopSession, LoginUser, SessionKind};
+
+    #[test]
+    fn login5_duplicate_long_labels_keep_suffix() {
+        let name = "A".repeat(80);
+        let users = vec![
+            LoginUser::new("alice", name.clone(), 1000, "/bin/bash", "", false),
+            LoginUser::new("bob", name, 1001, "/bin/bash", "", false),
+        ];
+        let controller = GreeterController::new(users, vec![], "s".into(), "s".into());
+        let nodes = accessibility_tree(
+            &controller,
+            &LocalePicker::default(),
+            &AccessibilitySettings::default(),
+            &PowerMenu::default(),
+            0,
+        );
+        let labels: Vec<&str> = nodes
+            .iter()
+            .filter(|n| n.id.starts_with("user:"))
+            .map(|n| n.label.as_str())
+            .collect();
+        assert_eq!(labels.len(), 2);
+        assert_ne!(labels[0], labels[1], "{labels:?}");
+        assert!(labels[0].ends_with("(1)") && labels[1].ends_with("(2)"));
+    }
+
+    #[test]
+    fn login5_selected_beyond_cap_duplicate_suffixed() {
+        let mut users: Vec<LoginUser> = (0..600)
+            .map(|i| {
+                LoginUser::new(
+                    format!("user{i}"),
+                    if i == 0 || i == 599 {
+                        "Same".into()
+                    } else {
+                        format!("User {i}")
+                    },
+                    1000 + i as u32,
+                    "/bin/bash",
+                    "",
+                    false,
+                )
+            })
+            .collect();
+        users[599].display_name = "Same".into();
+        let mut controller = GreeterController::new(
+            users,
+            vec![DesktopSession::sample("s", "S", SessionKind::Wayland)],
+            "s".into(),
+            "s".into(),
+        );
+        controller.selected_user = 599;
+        let nodes = accessibility_tree(
+            &controller,
+            &LocalePicker::default(),
+            &AccessibilitySettings::default(),
+            &PowerMenu::default(),
+            0,
+        );
+        let same: Vec<&str> = nodes
+            .iter()
+            .filter(|n| n.label.starts_with("Same"))
+            .map(|n| n.label.as_str())
+            .collect();
+        assert_eq!(same.len(), 2, "{same:?}");
+        assert_ne!(same[0], same[1]);
     }
 }
