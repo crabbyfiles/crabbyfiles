@@ -896,9 +896,17 @@ pub fn apply_merge_plan(
     now: i64,
 ) -> ApplyReport {
     let mut report = ApplyReport::default();
-    // A stale mapping (note purged locally, or superseded by a
-    // re-insert) must not shadow a live note with the same
-    // sync id, or every Pull would insert another duplicate.
+    // Drop stale mappings (note purged locally) up front: left
+    // in place, a Pull that resurrects the sync id inserts a
+    // fresh note and records a second mapping for it, and the
+    // sync-state sidecar — which rejects duplicate sync ids —
+    // can never be saved again, so every later round re-pulls
+    // another duplicate. Tombstones live in the manifests, not
+    // in known_ids, so pruning loses no delete propagation.
+    let live_ids: std::collections::HashSet<u64> = store.notes.iter().map(|n| n.id).collect();
+    known_ids.retain(|local_id, _| live_ids.contains(local_id));
+    // A stale mapping must also not shadow a live note with the
+    // same sync id, or every Pull would insert another duplicate.
     let local_of = |known: &BTreeMap<u64, String>, sync_id: &str, store: &Store| {
         known
             .iter()
@@ -1567,5 +1575,50 @@ mod tests {
         let copy = store.note(rep3.conflicts[0].1).unwrap();
         assert_eq!(copy.tags, vec!["personal".to_string(), "work".to_string()]);
         assert!(copy.pinned);
+    }
+
+    #[test]
+    fn pull_after_purge_replaces_stale_known_id_mapping() {
+        // A note purged locally leaves its sync-id mapping in
+        // known_ids. If the remote later resurrects that sync id
+        // and the plan Pulls it, apply inserts a fresh local note
+        // and records the mapping — the stale entry must go, or
+        // two locals share one sync id and the sync-state sidecar
+        // (which rejects duplicate sync ids) can never be saved
+        // again, so every later round re-pulls a duplicate.
+        let mut store = Store::new();
+        let purged = store.create_note("Trip plan", "local", None, 100);
+        let mut known: BTreeMap<u64, String> = [(purged, "phone-7".into())].into();
+        assert!(store.trash(purged, 150));
+        assert!(store.purge(purged));
+        let mut remote_store = Store::new();
+        let r = remote_store.create_note("Trip plan", "resurrected", None, 200);
+        let remote_notes: BTreeMap<String, Note> =
+            [("phone-7".into(), remote_store.note(r).unwrap().clone())].into();
+        let report = apply_merge_plan(
+            &mut store,
+            &mut known,
+            &[MergeAction::Pull("phone-7".into())],
+            &remote_notes,
+            &BTreeMap::new(),
+            300,
+        );
+        assert_eq!(report.pulled, vec!["phone-7".to_string()]);
+        assert_eq!(store.notes.len(), 1);
+        let live = store.notes[0].id;
+        assert_eq!(
+            known,
+            BTreeMap::from([(live, "phone-7".to_string())]),
+            "stale mapping for purged note {purged} must be replaced, not duplicated"
+        );
+        // The resulting state must round-trip through the sidecar
+        // format the next sync round loads.
+        let state = crate::transport::SyncState {
+            device_id: "laptop".into(),
+            known_ids: known,
+            base: None,
+        };
+        let text = crate::transport::serialize_state(&state);
+        assert_eq!(crate::transport::parse_state(&text).unwrap(), state);
     }
 }
