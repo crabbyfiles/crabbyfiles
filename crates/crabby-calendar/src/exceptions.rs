@@ -22,6 +22,10 @@ pub enum ExceptionError {
     /// The start is not a generated occurrence of the series
     /// (wrong time, past COUNT/UNTIL, or already excluded).
     NoSuchOccurrence(DateTime),
+    /// The occurrence is replaced by a RANGE=THISANDFUTURE tail
+    /// component; editing it through the master would duplicate
+    /// it (the tail keeps showing). Edit the tail instead.
+    CoveredByFutureTail(DateTime),
     AlreadyExcluded(DateTime),
     NotExcluded(DateTime),
     NewIdEmpty,
@@ -36,6 +40,13 @@ impl std::fmt::Display for ExceptionError {
             Self::NotRecurring(id) => write!(f, "event {id} does not recur"),
             Self::NoSuchOccurrence(dt) => {
                 write!(f, "{} is not an occurrence of this series", dt.iso())
+            }
+            Self::CoveredByFutureTail(dt) => {
+                write!(
+                    f,
+                    "occurrence {} is replaced by a this-and-following-events tail; edit that component instead",
+                    dt.iso()
+                )
             }
             Self::AlreadyExcluded(dt) => {
                 write!(f, "occurrence {} is already excluded", dt.iso())
@@ -121,6 +132,33 @@ fn is_live_occurrence(event: &Event, start: DateTime) -> bool {
         .any(|o| o.start == start)
 }
 
+/// Refuse master-side exception edits for occurrences a
+/// `RANGE=THISANDFUTURE` tail already replaces: the tail would
+/// keep showing alongside any EXDATE/override added here.
+fn require_not_covered_by_future_tail(
+    store: &CalendarStore,
+    series: &Event,
+    start: DateTime,
+) -> Result<()> {
+    let covered = store.events.iter().any(|e| {
+        e.uid() == series.uid()
+            && e.id != series.id
+            && e.recurrence_id_range_future
+            && e.recurrence_id.is_some_and(|rid| {
+                crate::model::absolute_trigger_wall(
+                    rid,
+                    &e.recurrence_id_timezone,
+                    &series.timezone,
+                )
+                .is_some_and(|wall| start >= wall)
+            })
+    });
+    if covered {
+        return Err(ExceptionError::CoveredByFutureTail(start));
+    }
+    Ok(())
+}
+
 fn require_live_occurrence(event: &Event, start: DateTime) -> Result<()> {
     if event.exdates.contains(&start) {
         return Err(ExceptionError::AlreadyExcluded(start));
@@ -147,6 +185,7 @@ pub fn detach_occurrence(
         return Err(ExceptionError::NewIdTaken(new_id.to_string()));
     }
     let original = series(store, series_id)?.clone();
+    require_not_covered_by_future_tail(store, &original, occurrence_start)?;
     require_live_occurrence(&original, occurrence_start)?;
 
     let duration = original.duration_seconds();
@@ -155,6 +194,7 @@ pub fn detach_occurrence(
     detached.uid = original.uid().to_string();
     detached.recurrence_id = Some(occurrence_start);
     detached.recurrence_id_timezone = original.timezone.clone();
+    detached.recurrence_id_range_future = false;
     detached.recurrence = None;
     detached.exdates.clear();
     detached.rdates.clear();
@@ -213,6 +253,7 @@ pub fn cancel_occurrence(
     occurrence_start: DateTime,
 ) -> Result<()> {
     let original = series(store, series_id)?.clone();
+    require_not_covered_by_future_tail(store, &original, occurrence_start)?;
     require_live_occurrence(&original, occurrence_start)?;
     let series_mut = store
         .events
@@ -237,15 +278,32 @@ pub fn restore_occurrence(
         return Err(ExceptionError::NotExcluded(occurrence_start));
     }
     let uid = original.uid().to_string();
+    let series_timezone = original.timezone.clone();
     let series_mut = store
         .events
         .iter_mut()
         .find(|e| e.id == series_id)
         .expect("series checked above");
     series_mut.exdates.retain(|d| *d != occurrence_start);
-    store
-        .events
-        .retain(|e| !(e.uid() == uid && e.recurrence_id == Some(occurrence_start)));
+    // Remove only the single-occurrence override for this
+    // occurrence. A RANGE=THISANDFUTURE tail sharing the
+    // recurrence-id replaces this and every later occurrence;
+    // deleting it here would silently drop the whole tail. The
+    // recurrence-id may be stored in another zone (e.g. UTC for
+    // a TZID series), so match by instant: convert it into the
+    // series zone, as `require_not_covered_by_future_tail` does.
+    store.events.retain(|e| {
+        !(e.uid() == uid
+            && e.id != series_id
+            && !e.recurrence_id_range_future
+            && e.recurrence_id.is_some_and(|rid| {
+                crate::model::absolute_trigger_wall(
+                    rid,
+                    &e.recurrence_id_timezone,
+                    &series_timezone,
+                ) == Some(occurrence_start)
+            }))
+    });
     Ok(())
 }
 
@@ -464,5 +522,64 @@ mod tests {
         assert_eq!(s.recurring_series, 1);
         assert_eq!(s.excluded_occurrences, 1);
         assert_eq!(s.series_with_exceptions, 1);
+    }
+
+    #[test]
+    fn restore_keeps_thisandfuture_tail_sharing_recurrence_id() {
+        let mut store = standup_store();
+        cancel_occurrence(&mut store, "standup", dt(21, 9, 30)).unwrap();
+        // A RANGE=THISANDFUTURE tail anchored at the same
+        // occurrence (as imported alongside the EXDATE).
+        let mut tail = Event::new(
+            "standup-tail",
+            "work",
+            "Team standup (new time)",
+            dt(21, 11, 0),
+            dt(21, 11, 15),
+        );
+        tail.uid = "standup".into();
+        tail.recurrence_id = Some(dt(21, 9, 30));
+        tail.recurrence_id_range_future = true;
+        let mut r = RecurrenceRule::new(Frequency::Weekly);
+        r.count = Some(2);
+        tail.recurrence = Some(r);
+        store.events.push(tail);
+
+        restore_occurrence(&mut store, "standup", dt(21, 9, 30)).unwrap();
+        assert!(
+            store.event("standup-tail").is_some(),
+            "restore must not delete the THISANDFUTURE tail"
+        );
+        assert!(excluded_occurrences(&store, "standup").unwrap().is_empty());
+    }
+
+    #[test]
+    fn restore_removes_utc_stored_override() {
+        // Series wall time is America/New_York; the override's
+        // RECURRENCE-ID arrived in UTC (09:30 EST = 14:30Z), so
+        // matching by raw wall time would miss it.
+        let mut store = standup_store();
+        store.events[0].timezone = TimeZone::named("America/New_York");
+        cancel_occurrence(&mut store, "standup", dt(21, 9, 30)).unwrap();
+        let mut over = Event::new(
+            "standup-over",
+            "work",
+            "Team standup (moved)",
+            dt(21, 11, 0),
+            dt(21, 11, 15),
+        );
+        over.uid = "standup".into();
+        over.timezone = TimeZone::named("America/New_York");
+        over.recurrence_id = Some(dt(21, 14, 30));
+        over.recurrence_id_timezone = TimeZone::utc();
+        store.events.push(over);
+
+        restore_occurrence(&mut store, "standup", dt(21, 9, 30)).unwrap();
+        assert!(
+            store.event("standup-over").is_none(),
+            "UTC-stored override for the restored occurrence is removed"
+        );
+        assert!(excluded_occurrences(&store, "standup").unwrap().is_empty());
+        assert_eq!(starts(&store).len(), 4, "occurrence shows exactly once");
     }
 }
