@@ -68,7 +68,8 @@ fn mail_verbs_registered_with_honest_gating() {
         .map(|(d, _, _)| d.name.as_str())
         .collect();
     assert!(
-        mail.iter().any(|(d, _, _)| d.name == "plan_imap_session" && d.sensitive && !d.mutates),
+        mail.iter()
+            .any(|(d, _, _)| d.name == "plan_imap_session" && d.sensitive && !d.mutates),
         "plan_imap_session is a sensitive read-only verb"
     );
     assert_eq!(

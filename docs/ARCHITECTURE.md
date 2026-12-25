@@ -10,8 +10,8 @@ Written entirely in Rust: **pure Rust, own UI engine, audited pure-Rust
 crypto — no C, no frameworks.** No UI framework, no windowing
 crate, no rendering or text crate; the only third-party crates in
 the shipped workspace are the pinned RustCrypto/dalek crypto
-primitives behind `foundation`'s internal APIs (11 direct there,
-plus `argon2` in `crabby-security` — 12 direct, 62 external crates
+primitives behind `foundation`'s internal APIs (12 direct there,
+plus `argon2` in `crabby-security` — 13 direct, 62 external crates
 with transitive deps in `Cargo.lock`). Everything else is Rust
 `std` plus OS APIs and protocols (Win32/COM on Windows;
 X11/Wayland, D-Bus, POSIX on Linux). The quarantined
@@ -112,8 +112,8 @@ acceleration, never a requirement.
 - **Pure-Rust crates only** (ADR 0002): no C/C++ FFI, no native
   build scripts, no UI frameworks/webview. Own engine stays ours.
 - Audited pure-Rust crates allowed where trust matters most:
-  crypto primitives landed 2026-12-14 (11 direct crates in
-  `foundation` plus `argon2` in `crabby-security` = 12 direct,
+  crypto primitives landed 2026-12-14 (12 direct crates in
+  `foundation` plus `argon2` in `crabby-security` = 13 direct,
   exact-pinned, dual-run tested against our labeled
   reference implementations); TLS via rustls is step 2, currently
   a quarantined prototype (`crates/tls-rustls`, excluded from the
@@ -140,7 +140,7 @@ acceleration, never a requirement.
 | Cold start | ≤ 300 ms | window ~6 ms, settle ~27 ms (small folder, Xvfb VM) |
 | Binary size | single file, small | ~3.7 MiB release with full feature set |
 | 100k-file folder | no freeze, 60 fps scroll target | virtualized lists; startup ~351 ms, scroll CPU halved in perf pass |
-| External crates | few, pinned, pure Rust | 12 direct (62 with transitive), all crypto |
+| External crates | few, pinned, pure Rust | 13 direct (62 with transitive), all crypto |
 
 VM numbers are indicative, not real-hardware guarantees, and the
 binary-size row is the explorer binary as measured 2026-12-13
@@ -150,7 +150,7 @@ binary on the shared engine). Details: `docs/PERFORMANCE.md`.
 ## Current status (honest)
 
 Workspace: **51 crates** (50 workspace + quarantined tls-rustls),
-**3,117 screenshots** in `screenshots/`, agent registry at
+**3,141 screenshots** in `screenshots/`, agent registry at
 **1295 typed actions** (1292 measured recount 2026-12-19
 integrator landing, +1 `search.explain_query` 2026-12-22,
 +1 `files.folder_customization` 2026-12-22;

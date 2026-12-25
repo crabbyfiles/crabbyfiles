@@ -44,9 +44,7 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     if text.chars().any(|c| {
         c.is_control() || c == '|' || c == ';' || format(c) || (c.is_whitespace() && c != ' ')
     }) {
-        return Err(format!(
-            "{what} holds control or format characters"
-        ));
+        return Err(format!("{what} holds control or format characters"));
     }
     // Credential scan on a normalized copy: fullwidth ASCII
     // folded, lowercased, whitespace removed, so
@@ -765,5 +763,4 @@ mod tests {
             assert!(book.validate().is_err(), "{bad:?} must refuse");
         }
     }
-
 }

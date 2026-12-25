@@ -831,10 +831,9 @@ fn iterator_next(data: &Rc<RefCell<IteratorData>>) -> Value {
                     Some((key, value)) => Step::Value(match kind {
                         IterKind::Keys => Value::Str(key.clone()),
                         IterKind::Values => Value::Str(value.clone()),
-                        IterKind::Entries => Value::arr(vec![
-                            Value::Str(key.clone()),
-                            Value::Str(value.clone()),
-                        ]),
+                        IterKind::Entries => {
+                            Value::arr(vec![Value::Str(key.clone()), Value::Str(value.clone())])
+                        }
                     }),
                     None => Step::Done,
                 }
@@ -6271,33 +6270,30 @@ impl<'d> Interp<'d> {
                         None
                     }
                 };
-                let (mut url, mut method, mut headers, mut body, mut has_body) =
-                    match &arg0 {
-                        Value::Object(_)
-                            if entry_list_type(&arg0).as_deref() == Some("Request") =>
-                        {
-                            let body = object_get_own(&arg0, "__crabby_body")
-                                .map(|v| v.to_js_string())
-                                .unwrap_or_default();
-                            (
-                                inherited("url").unwrap_or_default(),
-                                inherited("method").unwrap_or_else(|| "GET".into()),
-                                object_get_own(&arg0, "headers")
-                                    .and_then(|h| pairs_from_init(&h).ok())
-                                    .unwrap_or_default(),
-                                body.clone(),
-                                !body.is_empty(),
-                            )
-                        }
-                        other => (
-                            resolve_url(&self.doc.base_url.clone(), &other.to_js_string())
-                                .unwrap_or_else(|| other.to_js_string()),
-                            "GET".to_string(),
-                            Vec::new(),
-                            String::new(),
-                            false,
-                        ),
-                    };
+                let (mut url, mut method, mut headers, mut body, mut has_body) = match &arg0 {
+                    Value::Object(_) if entry_list_type(&arg0).as_deref() == Some("Request") => {
+                        let body = object_get_own(&arg0, "__crabby_body")
+                            .map(|v| v.to_js_string())
+                            .unwrap_or_default();
+                        (
+                            inherited("url").unwrap_or_default(),
+                            inherited("method").unwrap_or_else(|| "GET".into()),
+                            object_get_own(&arg0, "headers")
+                                .and_then(|h| pairs_from_init(&h).ok())
+                                .unwrap_or_default(),
+                            body.clone(),
+                            !body.is_empty(),
+                        )
+                    }
+                    other => (
+                        resolve_url(&self.doc.base_url.clone(), &other.to_js_string())
+                            .unwrap_or_else(|| other.to_js_string()),
+                        "GET".to_string(),
+                        Vec::new(),
+                        String::new(),
+                        false,
+                    ),
+                };
                 if let Some(m) = init_get(&init, "method") {
                     method = m.to_js_string();
                 }
@@ -6305,12 +6301,10 @@ impl<'d> Interp<'d> {
                 let mut fields = RequestFields {
                     mode: inherited("mode").unwrap_or_else(|| "cors".into()),
                     destination: inherited("destination").unwrap_or_default(),
-                    credentials: inherited("credentials")
-                        .unwrap_or_else(|| "same-origin".into()),
+                    credentials: inherited("credentials").unwrap_or_else(|| "same-origin".into()),
                     cache: inherited("cache").unwrap_or_else(|| "default".into()),
                     redirect: inherited("redirect").unwrap_or_else(|| "follow".into()),
-                    referrer: inherited("referrer")
-                        .unwrap_or_else(|| "about:client".into()),
+                    referrer: inherited("referrer").unwrap_or_else(|| "about:client".into()),
                     referrer_policy: inherited("referrerPolicy").unwrap_or_default(),
                     keepalive: matches!(
                         object_get_own(&arg0, "keepalive"),
@@ -6325,9 +6319,7 @@ impl<'d> Interp<'d> {
                     &fields.mode,
                 )
                 .map_err(|e| {
-                    if init_get(&init, "mode")
-                        .is_some_and(|v| v.to_js_string() == "navigate")
-                    {
+                    if init_get(&init, "mode").is_some_and(|v| v.to_js_string() == "navigate") {
                         type_error("Request constructor: mode navigate is not allowed".into())
                     } else {
                         type_error(e)
@@ -11418,10 +11410,7 @@ fn normalize_header_value(value: &str) -> Result<String, String> {
 }
 
 fn validate_header(name: &str, value: &str) -> Result<(String, String), String> {
-    Ok((
-        normalize_header_name(name)?,
-        normalize_header_value(value)?,
-    ))
+    Ok((normalize_header_name(name)?, normalize_header_value(value)?))
 }
 
 /// Forbidden request-header name (lowercased input): script
@@ -11499,8 +11488,7 @@ fn entry_list_view(kind: EntryListKind, entries: &[(String, String)]) -> Vec<(St
 /// DELETE/GET/HEAD/OPTIONS/POST/PUT uppercase -- PATCH and
 /// custom methods keep their case.
 fn normalize_method(method: &str) -> Result<String, String> {
-    let name = normalize_header_name(method)
-        .map_err(|_| format!("invalid method: {method:?}"))?;
+    let name = normalize_header_name(method).map_err(|_| format!("invalid method: {method:?}"))?;
     if matches!(name.as_str(), "connect" | "trace" | "track") {
         return Err(format!("forbidden method: {method}"));
     }
@@ -11749,10 +11737,7 @@ fn make_entry_list(kind: EntryListKind, entries: Vec<(String, String)>) -> Value
             Value::native(name, move |_i, this, _args| {
                 let source = if kind == EntryListKind::Headers {
                     IterSource::Pairs(
-                        entry_list_view(
-                            kind,
-                            &entry_list_entries(&this).unwrap_or_default(),
-                        ),
+                        entry_list_view(kind, &entry_list_entries(&this).unwrap_or_default()),
                         iter_kind,
                     )
                 } else {
@@ -12007,22 +11992,18 @@ fn body_init_value(value: &Value) -> Option<(String, Option<String>)> {
                     .unwrap_or(0),
                 std::process::id()
             );
-            let form_entries: Vec<crate::forms::FormEntry> =
-                entry_list_entries(value)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|(name, value)| crate::forms::FormEntry {
-                        name,
-                        value,
-                        file: None,
-                    })
-                    .collect();
+            let form_entries: Vec<crate::forms::FormEntry> = entry_list_entries(value)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(name, value)| crate::forms::FormEntry {
+                    name,
+                    value,
+                    file: None,
+                })
+                .collect();
             Some((
-                String::from_utf8_lossy(&crate::forms::encode_multipart(
-                    &form_entries,
-                    &boundary,
-                ))
-                .into_owned(),
+                String::from_utf8_lossy(&crate::forms::encode_multipart(&form_entries, &boundary))
+                    .into_owned(),
                 Some(format!("multipart/form-data; boundary={boundary}")),
             ))
         }
@@ -14425,11 +14406,7 @@ fn request_object(
         }
     }
     let headers_value = make_entry_list(EntryListKind::Headers, header_entries);
-    object_set_own(
-        &headers_value,
-        "__crabby_guard",
-        Value::Str(guard.into()),
-    );
+    object_set_own(&headers_value, "__crabby_guard", Value::Str(guard.into()));
     let clone_parts = (
         url.to_string(),
         method.to_string(),
@@ -14444,14 +14421,8 @@ fn request_object(
         ("url".into(), Value::Str(url.to_string())),
         ("method".into(), Value::Str(method.to_string())),
         ("mode".into(), Value::Str(fields.mode.clone())),
-        (
-            "destination".into(),
-            Value::Str(fields.destination.clone()),
-        ),
-        (
-            "credentials".into(),
-            Value::Str(fields.credentials.clone()),
-        ),
+        ("destination".into(), Value::Str(fields.destination.clone())),
+        ("credentials".into(), Value::Str(fields.credentials.clone())),
         ("cache".into(), Value::Str(fields.cache.clone())),
         ("redirect".into(), Value::Str(fields.redirect.clone())),
         ("referrer".into(), Value::Str(fields.referrer.clone())),
@@ -14460,10 +14431,7 @@ fn request_object(
             Value::Str(fields.referrer_policy.clone()),
         ),
         ("keepalive".into(), Value::Bool(fields.keepalive)),
-        (
-            "integrity".into(),
-            Value::Str(fields.integrity.clone()),
-        ),
+        ("integrity".into(), Value::Str(fields.integrity.clone())),
         ("headers".into(), headers_value),
         (
             "text".into(),
@@ -17479,9 +17447,7 @@ impl<'d> Interp<'d> {
                     None | Some("follow") => RedirectMode::Follow,
                     Some("manual") => RedirectMode::Manual,
                     Some("error") => RedirectMode::Error,
-                    Some(other) => {
-                        return reject(format!("fetch: invalid redirect mode {other}"))
-                    }
+                    Some(other) => return reject(format!("fetch: invalid redirect mode {other}")),
                 };
                 let credentials = match init_prop("credentials")
                     .map(|v| v.to_js_string())
@@ -17564,9 +17530,7 @@ impl<'d> Interp<'d> {
                     return reject(format!("fetch: invalid cache mode {cache}"));
                 }
                 if cache == "only-if-cached" && mode != "same-origin" {
-                    return reject(
-                        "fetch: cache only-if-cached requires mode same-origin".into(),
-                    );
+                    return reject("fetch: cache only-if-cached requires mode same-origin".into());
                 }
                 // request-no-cors guard: only CORS-safelisted
                 // request headers survive.
@@ -23067,10 +23031,7 @@ mod tests {
         let mut doc = parse_html(&html, "https://example.com/page.html");
         doc.apply_response_security_headers(&[
             ("Cross-Origin-Opener-Policy".into(), "same-origin".into()),
-            (
-                "Cross-Origin-Embedder-Policy".into(),
-                "require-corp".into(),
-            ),
+            ("Cross-Origin-Embedder-Policy".into(), "require-corp".into()),
             (
                 "Permissions-Policy".into(),
                 "camera=(self \"https://meet.example\"), geolocation=()".into(),
@@ -23091,7 +23052,11 @@ mod tests {
               document.permissionsPolicy.allowsFeature('camera', 'https://other.example')].join('|');",
         ));
         assert_eq!(report.failed, 0, "{:?}", report.errors);
-        assert!(doc.plain_text().contains("true|false|false"), "{}", doc.plain_text());
+        assert!(
+            doc.plain_text().contains("true|false|false"),
+            "{}",
+            doc.plain_text()
+        );
     }
 
     #[test]
@@ -23670,7 +23635,11 @@ mod tests {
         assert!(requests[0].starts_with("PATCH /patch "), "{}", requests[0]);
         assert!(!requests[0].contains("secret=1"), "{}", requests[0]);
         assert!(!requests[0].contains("999"), "{}", requests[0]);
-        assert!(requests[0].to_ascii_lowercase().contains("x-ok: yes"), "{}", requests[0]);
+        assert!(
+            requests[0].to_ascii_lowercase().contains("x-ok: yes"),
+            "{}",
+            requests[0]
+        );
         assert!(requests[1].starts_with("POST /usp "), "{}", requests[1]);
         assert!(requests[1].ends_with("q=a+b"), "{}", requests[1]);
     }

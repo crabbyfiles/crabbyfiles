@@ -41,7 +41,7 @@ passes. See the [direct download links](#download) for the suite and
 individual apps.
 The agent API catalog carries **1,295 typed actions**; there are
 **51 crates** (50 workspace + quarantined `tls-rustls`) and
-**3,117 screenshots** in [`screenshots/`](screenshots/README.md), organized
+**3,141 screenshots** in [`screenshots/`](screenshots/README.md), organized
 by OS function and verified in Light, Dark and Glass. Signing, standalone
 installers, and real-Mac, Wayland-compositor and real-LAN proof are still
 owed. Catalog and screenshot counts re-measured on `main` 2026-12-20.
@@ -547,7 +547,7 @@ submission/update procedure: [`docs/PACKAGING.md`](docs/PACKAGING.md).
 - `docs/spec/FEATURES.md` — researched feature catalogue
 - `docs/ARCHITECTURE.md` — crate map (50 workspace crates), dependency policy, honest status
 - `docs/AGENT_API.md` — agent-native semantic API (deny-by-default registry)
-- `screenshots/README.md` — 3,117 screenshots organized by OS function
+- `screenshots/README.md` — 3,141 screenshots organized by OS function
 - `docs/USER_GUIDE.md` — features and keyboard shortcuts
 - `docs/PERFORMANCE.md` — measured numbers and caveats
 - `docs/PRIVACY.md` — what does and doesn't leave your machine

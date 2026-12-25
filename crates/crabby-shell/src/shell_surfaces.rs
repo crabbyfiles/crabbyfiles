@@ -21116,10 +21116,7 @@ mod proof6_tests {
             .is_applied());
         let loaded = AppsState::parse_checked(&apps.state.to_text())
             .expect("listed app offline storage round-trips");
-        assert_eq!(
-            loaded.offline_bytes.get("org.example.notes"),
-            Some(&4096)
-        );
+        assert_eq!(loaded.offline_bytes.get("org.example.notes"), Some(&4096));
         assert!(apps
             .apply(
                 AppsAction::SetOfflineBytes {
@@ -21133,8 +21130,7 @@ mod proof6_tests {
         // Contradictory persisted state refuses to load,
         // like an alias or slot pointing at an unlisted app.
         let mut bad = AppsState::default();
-        bad.offline_bytes
-            .insert("org.example.ghost".into(), 4096);
+        bad.offline_bytes.insert("org.example.ghost".into(), 4096);
         let err = AppsState::parse_checked(&bad.to_text())
             .expect_err("offline storage for an unlisted app must not round-trip");
         assert!(

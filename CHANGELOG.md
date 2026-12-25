@@ -42,6 +42,27 @@ version (currently 0.2.0, pre-release).
   on load — a hand-edited state file could previously
   load stored bytes for an app not in inventory.
 
+### Restore-green-CI cycle 2026-12-25 14:40 EST
+
+- Repo: `cargo fmt --all` across the workspace — 40 files had
+  drifted out of rustfmt since the last format pin, failing the
+  CI "Format check" job; formatting is clean again
+  (`cargo fmt --all -- --check` exits 0).
+- Docs: screenshot-count claims recounted to the 3,141 PNGs
+  on disk (README, ARCHITECTURE, RELEASE_CHECKLIST,
+  v0.2.0 draft notes, gallery header), and the stale
+  direct-dependency counts in ARCHITECTURE (11/12 → 12/13)
+  updated to match the manifests; the release-facts gate
+  passes again.
+- macOS: check-macos.py pins the per-arch checksum filename
+  (`SHA256SUMS-macos-<arch>.txt`, renamed 2026-12-24) instead
+  of the generic `SHA256SUMS.txt` token that INSTALL-MACOS.md
+  no longer contains — the macOS static check and the
+  mutation harness's clean-fixture run pass again.
+- CI: macos-build.yml declares top-level permissions
+  `contents: read`; only the "Attach to release" steps
+  escalate to `contents: write` (least-privilege pin in
+  test-packaging.py; reason in the workflow header).
 ### Chief cycle 2026-12-25 13:41 EST: correctness fixes
 
 - Core: a `..` after a missing path component
@@ -84,7 +105,6 @@ version (currently 0.2.0, pre-release).
   a hand-edited state file holding that contradiction
   are all refused instead of claiming always-on
   protection with nothing to keep up.
-
 ### Chief cycle 2026-12-25 13:11 EST: correctness fixes
 
 - Core: Windows-normalized parent and UNC paths in a

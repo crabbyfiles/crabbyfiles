@@ -18387,9 +18387,7 @@ pub fn parse_http_response(raw: &[u8]) -> FetchResult<HttpResponse> {
             } else {
                 None
             }
-            .ok_or_else(|| {
-                FetchError::Io(format!("invalid Content-Length: {value:?}"))
-            })?;
+            .ok_or_else(|| FetchError::Io(format!("invalid Content-Length: {value:?}")))?;
             match content_length {
                 None => content_length = Some(len),
                 Some(prev) if prev == len => {}
@@ -19668,17 +19666,14 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 44\r\n\r\nhelloHTTP/1.1 200 OK\r\n\r\nsmuggled"
         )
         .is_err());
-        assert!(parse_http_response(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 5, 44\r\n\r\nhello"
-        )
-        .is_err());
+        assert!(
+            parse_http_response(b"HTTP/1.1 200 OK\r\nContent-Length: 5, 44\r\n\r\nhello").is_err()
+        );
         // An unparseable value is not "no framing": ignoring it
         // would deliver every byte after the head, including a
         // smuggled second response, as this response's body.
         for bad in ["+5", "-1", "5x", "5 5", "", "99999999999999999999999999"] {
-            let raw = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {bad}\r\n\r\nhello"
-            );
+            let raw = format!("HTTP/1.1 200 OK\r\nContent-Length: {bad}\r\n\r\nhello");
             assert!(
                 parse_http_response(raw.as_bytes()).is_err(),
                 "Content-Length: {bad:?} must be rejected"

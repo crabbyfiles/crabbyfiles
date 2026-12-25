@@ -10387,7 +10387,10 @@ impl Sheet {
                 if args.len() != 1 {
                     return Err("#VALUE!".into());
                 }
-                let keyword = self.eval(&args[0], visiting)?.display().to_ascii_lowercase();
+                let keyword = self
+                    .eval(&args[0], visiting)?
+                    .display()
+                    .to_ascii_lowercase();
                 let order_len = if self.workbook_order.is_empty() {
                     1
                 } else {
@@ -10449,18 +10452,13 @@ impl Sheet {
                 };
                 if name == "SHEETS" {
                     return match arg {
-                        Expr::Range3d(first, last, ..) => {
-                            match (position(first), position(last)) {
-                                (Some(a), Some(b)) => {
-                                    Ok(CellValue::Number((a - b).abs() + 1.0))
-                                }
-                                _ => Err("#REF!".into()),
-                            }
+                        Expr::Range3d(first, last, ..) => match (position(first), position(last)) {
+                            (Some(a), Some(b)) => Ok(CellValue::Number((a - b).abs() + 1.0)),
+                            _ => Err("#REF!".into()),
+                        },
+                        Expr::Ref(..) | Expr::Range(..) | Expr::Name(..) | Expr::SpillRef(..) => {
+                            Ok(CellValue::Number(1.0))
                         }
-                        Expr::Ref(..)
-                        | Expr::Range(..)
-                        | Expr::Name(..)
-                        | Expr::SpillRef(..) => Ok(CellValue::Number(1.0)),
                         _ => Err("#VALUE!".into()),
                     };
                 }
@@ -10502,7 +10500,10 @@ impl Sheet {
                 if args.is_empty() || args.len() > 2 {
                     return Err("#VALUE!".into());
                 }
-                let info = self.eval(&args[0], visiting)?.display().to_ascii_lowercase();
+                let info = self
+                    .eval(&args[0], visiting)?
+                    .display()
+                    .to_ascii_lowercase();
                 if !matches!(
                     info.as_str(),
                     "address"
@@ -10521,9 +10522,7 @@ impl Sheet {
                     return Err("#VALUE!".into());
                 }
                 let (qualifier, addr) = match args.get(1) {
-                    None | Some(Expr::Missing) => {
-                        (None, host_cell().unwrap_or(self.selected))
-                    }
+                    None | Some(Expr::Missing) => (None, host_cell().unwrap_or(self.selected)),
                     Some(Expr::Ref(sheet, a)) => (sheet.clone(), *a),
                     Some(Expr::Range(sheet, a, _)) => (sheet.clone(), *a),
                     Some(Expr::SpillRef(sheet, a)) => (sheet.clone(), *a),
@@ -10543,7 +10542,12 @@ impl Sheet {
                 return Ok(match info.as_str() {
                     "address" => CellValue::Text(match &qualifier {
                         Some(sheet) if cross => {
-                            format!("'{}'!${}${}", sheet.replace('\'', "''"), CellAddr::col_letters(addr.col), addr.row + 1)
+                            format!(
+                                "'{}'!${}${}",
+                                sheet.replace('\'', "''"),
+                                CellAddr::col_letters(addr.col),
+                                addr.row + 1
+                            )
                         }
                         _ => format!("${}${}", CellAddr::col_letters(addr.col), addr.row + 1),
                     }),
@@ -10699,7 +10703,18 @@ impl Sheet {
                     &scalars,
                 );
             }
-            "NORM.DIST" | "NORM.S.DIST" | "NORM.INV" | "NORM.S.INV" | "LOGNORM.DIST" | "LOGNORM.INV" | "EXPON.DIST" | "WEIBULL.DIST" | "BINOM.DIST" | "BINOM.INV" | "BINOM.DIST.RANGE" | "POISSON.DIST" | "HYPGEOM.DIST" | "NEGBINOM.DIST" | "GAMMA.DIST" | "GAMMA.INV" | "GAMMALN.PRECISE" | "BETA.DIST" | "BETA.INV" | "CHISQ.DIST" | "CHISQ.DIST.RT" | "CHISQ.INV" | "CHISQ.INV.RT" | "F.DIST" | "F.DIST.RT" | "F.INV" | "F.INV.RT" | "T.DIST" | "T.DIST.2T" | "T.DIST.RT" | "T.INV" | "T.INV.2T" | "CONFIDENCE.NORM" | "CONFIDENCE.T" | "ERF.PRECISE" | "ERFC.PRECISE" | "NORMDIST" | "NORMSDIST" | "NORMINV" | "NORMSINV" | "LOGNORMDIST" | "EXPONDIST" | "WEIBULL" | "BINOMDIST" | "CRITBINOM" | "POISSON" | "HYPGEOMDIST" | "NEGBINOMDIST" | "GAMMADIST" | "GAMMAINV" | "GAMMALN" | "BETADIST" | "BETAINV" | "CHIDIST" | "CHIINV" | "FDIST" | "FINV" | "TDIST" | "TINV" | "CONFIDENCE" | "ERF" | "ERFC" => {
+            "NORM.DIST" | "NORM.S.DIST" | "NORM.INV" | "NORM.S.INV" | "LOGNORM.DIST"
+            | "LOGNORM.INV" | "EXPON.DIST" | "WEIBULL.DIST" | "BINOM.DIST" | "BINOM.INV"
+            | "BINOM.DIST.RANGE" | "POISSON.DIST" | "HYPGEOM.DIST" | "NEGBINOM.DIST"
+            | "GAMMA.DIST" | "GAMMA.INV" | "GAMMALN.PRECISE" | "BETA.DIST" | "BETA.INV"
+            | "CHISQ.DIST" | "CHISQ.DIST.RT" | "CHISQ.INV" | "CHISQ.INV.RT" | "F.DIST"
+            | "F.DIST.RT" | "F.INV" | "F.INV.RT" | "T.DIST" | "T.DIST.2T" | "T.DIST.RT"
+            | "T.INV" | "T.INV.2T" | "CONFIDENCE.NORM" | "CONFIDENCE.T" | "ERF.PRECISE"
+            | "ERFC.PRECISE" | "NORMDIST" | "NORMSDIST" | "NORMINV" | "NORMSINV"
+            | "LOGNORMDIST" | "EXPONDIST" | "WEIBULL" | "BINOMDIST" | "CRITBINOM" | "POISSON"
+            | "HYPGEOMDIST" | "NEGBINOMDIST" | "GAMMADIST" | "GAMMAINV" | "GAMMALN"
+            | "BETADIST" | "BETAINV" | "CHIDIST" | "CHIINV" | "FDIST" | "FINV" | "TDIST"
+            | "TINV" | "CONFIDENCE" | "ERF" | "ERFC" => {
                 // Probability-distribution family (chief
                 // lane 4, 2026-12-22 23:11 EST): modern
                 // dotted names plus legacy compatibility
@@ -18777,7 +18792,10 @@ mod tests {
                 "=BAHTTEXT(1234)",
                 CellValue::Text("หนึ่งพันสองร้อยสามสิบสี่บาทถ้วน".into()),
             ),
-            ("=NUMBERVALUE(\"2.500,27\",\",\",\".\")", CellValue::Number(2500.27)),
+            (
+                "=NUMBERVALUE(\"2.500,27\",\",\",\".\")",
+                CellValue::Number(2500.27),
+            ),
             ("=PHONETIC(A2)", CellValue::Text("hello".into())),
             ("=ISERR(1/0)", CellValue::Bool(true)),
             ("=ISERR(NA())", CellValue::Bool(false)),
@@ -19833,8 +19851,14 @@ mod tests {
             put(&mut s, "A2", "=ROUND(NORMSINV(0.9087888),6)"),
             "1.333333"
         );
-        assert_eq!(put(&mut s, "A3", "=BINOM.DIST.RANGE(10,0.5,3,5)"), "0.568359375");
-        assert_eq!(put(&mut s, "A4", "=ROUND(T.DIST.2T(1.96,60),6)"), "0.054645");
+        assert_eq!(
+            put(&mut s, "A3", "=BINOM.DIST.RANGE(10,0.5,3,5)"),
+            "0.568359375"
+        );
+        assert_eq!(
+            put(&mut s, "A4", "=ROUND(T.DIST.2T(1.96,60),6)"),
+            "0.054645"
+        );
         assert_eq!(put(&mut s, "A5", "=NORMSINV(1)"), "#NUM!");
         assert_eq!(put(&mut s, "A6", "=NORM.DIST(42,,1.5,TRUE)"), "#VALUE!");
         // Broadcast: CHIDIST over a column of x values
@@ -21421,9 +21445,19 @@ mod tests {
         };
         assert_eq!(put(&mut s, "A1", "=ACOT(2)"), "0.463647609");
         assert_eq!(put(&mut s, "A2", "=BASE(255,16)"), "FF");
-        assert_eq!(put(&mut s, "A3", "=DECIMAL(\"FF\",16)+ARABIC(\"LVII\")"), "312");
+        assert_eq!(
+            put(&mut s, "A3", "=DECIMAL(\"FF\",16)+ARABIC(\"LVII\")"),
+            "312"
+        );
         assert_eq!(put(&mut s, "A4", "=COMBINA(4,3)+PERMUTATIONA(3,2)"), "29");
-        assert_eq!(put(&mut s, "A5", "=FLOOR.PRECISE(-3.7,2)+CEILING.PRECISE(-3.7,2)"), "-6");
+        assert_eq!(
+            put(
+                &mut s,
+                "A5",
+                "=FLOOR.PRECISE(-3.7,2)+CEILING.PRECISE(-3.7,2)"
+            ),
+            "-6"
+        );
         assert_eq!(put(&mut s, "A6", "=COT(0)"), "#DIV/0!");
         assert_eq!(put(&mut s, "A7", "=ACOTH(1)"), "#NUM!");
         // Elementwise broadcast over a range.

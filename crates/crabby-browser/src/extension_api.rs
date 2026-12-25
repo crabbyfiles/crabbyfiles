@@ -104,13 +104,13 @@ use crate::extension_cookies::{
     CookieCaller, CookieChange, ExtCookie, ExtSameSite, ExtensionCookies, GetAllDetails,
     GetDetails, PartitionFilter, PartitionKeyInput, RemoveDetails, SetDetails,
 };
-use crate::extension_history::{
-    ExtensionHistory, HistoryItem, HistoryRemoved, HistorySearchQuery, TransitionType, VisitItem,
-};
 use crate::extension_downloads::{
     iso8601_ms, parse_iso8601_ms, DangerType, DeltaValue, DownloadChange, DownloadDelta,
     DownloadItem, DownloadOptions, DownloadQuery, DownloadState, ExtensionDownloads,
     FilenameConflictAction, InterruptReason,
+};
+use crate::extension_history::{
+    ExtensionHistory, HistoryItem, HistoryRemoved, HistorySearchQuery, TransitionType, VisitItem,
 };
 use crate::extension_menus::{
     ExtensionMenus, MenuContext, MenuCreate, MenuItemType, MenuUpdate, ShortcutPlatform,
@@ -1811,12 +1811,18 @@ pub enum ApiPlan {
         size: i64,
     },
     /// `tabs.print`: the shell prints this tab.
-    PrintTab { tab_id: i64 },
+    PrintTab {
+        tab_id: i64,
+    },
     /// `tabs.saveAsPDF`: the shell saves this tab as PDF.
-    SaveTabAsPdf { tab_id: i64 },
+    SaveTabAsPdf {
+        tab_id: i64,
+    },
     /// `tabs.toggleReaderMode`: the shell toggles reader
     /// mode on this tab.
-    ToggleReaderMode { tab_id: i64 },
+    ToggleReaderMode {
+        tab_id: i64,
+    },
 }
 
 /// The result of one dispatch. Exactly one of `value` /
@@ -6757,7 +6763,10 @@ fn opt_i64(map: &BTreeMap<String, StorageValue>, key: &str) -> Result<Option<i64
     }
 }
 
-fn opt_download_time_ms(map: &BTreeMap<String, StorageValue>, key: &str) -> Result<Option<i64>, String> {
+fn opt_download_time_ms(
+    map: &BTreeMap<String, StorageValue>,
+    key: &str,
+) -> Result<Option<i64>, String> {
     match opt_str(map, key)? {
         None => Ok(None),
         Some(raw) => Ok(Some(parse_iso8601_ms(raw)?)),
@@ -7263,7 +7272,6 @@ impl ExtensionApiHost {
         Ok(outcome)
     }
 }
-
 
 // ---------------------------------------------------------------- notifications dispatch
 
@@ -10762,7 +10770,10 @@ mod tests {
         let text = out.value.unwrap().to_canonical_json();
         assert!(text.contains(r#""filename":"suggested.zip""#), "{text}");
         assert!(text.contains(r#""fileSize":100"#), "{text}");
-        assert!(text.contains(r#""startTime":"1970-01-01T00:00:"#,), "{text}");
+        assert!(
+            text.contains(r#""startTime":"1970-01-01T00:00:"#,),
+            "{text}"
+        );
         let out = fx.call(
             &bg,
             "downloads.search",
@@ -10790,10 +10801,7 @@ mod tests {
         );
         assert!(out.error.unwrap().contains("16 or 32"));
         let out = fx.call(&bg, "downloads.showDefaultFolder", vec![]);
-        assert!(matches!(
-            out.plan,
-            Some(ApiPlan::ShowDefaultDownloadFolder)
-        ));
+        assert!(matches!(out.plan, Some(ApiPlan::ShowDefaultDownloadFolder)));
         let out = fx.call(
             &bg,
             "downloads.setShelfEnabled",
@@ -10829,11 +10837,7 @@ mod tests {
             .unwrap();
         let out = fx.call(&bg, "downloads.open", vec![StorageValue::Num(2.0)]);
         assert!(out.error.unwrap().contains("accept it before opening"));
-        let out = fx.call(
-            &bg,
-            "downloads.acceptDanger",
-            vec![StorageValue::Num(2.0)],
-        );
+        let out = fx.call(&bg, "downloads.acceptDanger", vec![StorageValue::Num(2.0)]);
         assert!(matches!(
             out.plan,
             Some(ApiPlan::AcceptDownloadDanger { .. })
@@ -10846,15 +10850,8 @@ mod tests {
         let out = fx.call(&bg, "downloads.open", vec![StorageValue::Num(2.0)]);
         assert!(out.is_ok(), "{:?}", out.error);
         // removeFile + erase with onErased deliveries.
-        let out = fx.call(
-            &bg,
-            "downloads.removeFile",
-            vec![StorageValue::Num(1.0)],
-        );
-        assert!(matches!(
-            out.plan,
-            Some(ApiPlan::RemoveDownloadFile { .. })
-        ));
+        let out = fx.call(&bg, "downloads.removeFile", vec![StorageValue::Num(1.0)]);
+        assert!(matches!(out.plan, Some(ApiPlan::RemoveDownloadFile { .. })));
         let out = fx.call(&bg, "downloads.erase", vec![v("{}")]);
         assert_eq!(
             out.value.unwrap().to_canonical_json(),

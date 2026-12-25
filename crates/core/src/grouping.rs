@@ -1133,9 +1133,8 @@ fn windows_utc_offset_minutes() -> Option<i32> {
     if rc == 0xFFFF_FFFF {
         return None;
     }
-    let long_at = |at: usize| -> Option<i32> {
-        Some(i32::from_ne_bytes(info[at..at + 4].try_into().ok()?))
-    };
+    let long_at =
+        |at: usize| -> Option<i32> { Some(i32::from_ne_bytes(info[at..at + 4].try_into().ok()?)) };
     let bias = long_at(0)?;
     let extra = if rc == 2 { long_at(168)? } else { long_at(84)? };
     Some(-(bias + extra))
