@@ -1386,7 +1386,22 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// longitude, altitude, speed, track, image
 /// direction, and destination latitude, longitude,
 /// bearing, and distance), directions under 360
-/// degrees. Tabular UNDEFINED tags (OECF,
+/// degrees. GPSDestDistance states the distance
+/// to the destination point GPSDestLatitude/
+/// Longitude state from the position GPSLatitude/
+/// Longitude state, so beside both points a stated
+/// distance more than a quarter of the great-
+/// circle distance (plus a kilometre) from it
+/// states a destination the coordinates deny, in
+/// whichever unit GPSDestDistanceRef states; and
+/// GPSDestBearing states the direction to that
+/// destination, so beside both points a true
+/// bearing more than ten degrees from the initial
+/// bearing to a nearby destination (a tenth of a
+/// degree to five degrees away) likewise states
+/// one the coordinates deny (a magnetic bearing
+/// and the same point state no true direction
+/// here). Tabular UNDEFINED tags (OECF,
 /// SpatialFrequencyResponse, DeviceSetting-
 /// Description) state their whole table/grid.
 /// CFAPattern states the one-chip colour area
@@ -1620,6 +1635,18 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let (mut track_ref, mut track, mut img_ref, mut img) = (false, false, false, false);
         let (mut dlat_ref, mut dlat, mut dlon_ref, mut dlon) = (false, false, false, false);
         let (mut bear_ref, mut bear, mut dist_ref, mut dist) = (false, false, false, false);
+        // Stated GPS position/destination points (signed
+        // degrees), destination bearing (reference,
+        // degrees), and destination distance (reference,
+        // stated value), for their agreement below.
+        let (mut gps_lat, mut gps_lon, mut gps_dlat, mut gps_dlon) =
+            (None::<f64>, None::<f64>, None::<f64>, None::<f64>);
+        let (mut gps_lat_sign, mut gps_lon_sign) = (1.0f64, 1.0f64);
+        let (mut gps_dlat_sign, mut gps_dlon_sign) = (1.0f64, 1.0f64);
+        let mut gps_bearing: Option<(u8, f64)> = None;
+        let mut gps_bearing_ref: Option<u8> = None;
+        let mut gps_distance: Option<(u8, f64)> = None;
+        let mut gps_distance_ref: Option<u8> = None;
         let (mut bps_count, mut spp_value) = (None::<u64>, None::<u16>);
         let (mut bps_values, mut cmap_count) = (None::<Vec<u16>>, None::<u64>);
         let mut gray_curve_count: Option<u64> = None;
@@ -2029,6 +2056,16 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     && u64::from(r[1].0) < 60 * u64::from(r[1].1)
                     && u64::from(r[2].0) < 60 * u64::from(r[2].1)
                     && (u64::from(r[0].0) < max * u64::from(r[0].1) || (r[1].0 == 0 && r[2].0 == 0))
+            };
+            // A stated coordinate in degrees, or none
+            // beside a zero denominator.
+            let coord_degrees = |v: &[u8]| -> Option<f64> {
+                let r = rats(v);
+                (r.len() == 3 && r.iter().all(|(_, den)| *den > 0)).then(|| {
+                    f64::from(r[0].0) / f64::from(r[0].1)
+                        + f64::from(r[1].0) / f64::from(r[1].1) / 60.0
+                        + f64::from(r[2].0) / f64::from(r[2].1) / 3600.0
+                })
             };
             let form = match tag {
                 0x00FE => {
@@ -3341,6 +3378,9 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 }
                 0x0001 if kind == Ifd::Gps => {
                     lat_ref = true;
+                    if ty == 2 && n == 2 && value[0] == b'S' {
+                        gps_lat_sign = -1.0;
+                    }
                     ty == 2 && n == 2 && matches!(value[0], b'N' | b'S')
                 }
                 0x0001 => {
@@ -3354,16 +3394,25 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 }
                 0x0002 if kind == Ifd::Gps => {
                     lat = true;
+                    if ty == 5 {
+                        gps_lat = coord_degrees(value);
+                    }
                     ty == 5 && coord(value, 90)
                 }
                 // InteropVersion: 0100 only, as above.
                 0x0002 => ty == 7 && n == 4 && value == b"0100",
                 0x0003 => {
                     lon_ref = true;
+                    if ty == 2 && n == 2 && value[0] == b'W' {
+                        gps_lon_sign = -1.0;
+                    }
                     ty == 2 && n == 2 && matches!(value[0], b'E' | b'W')
                 }
                 0x0004 => {
                     lon = true;
+                    if ty == 5 {
+                        gps_lon = coord_degrees(value);
+                    }
                     ty == 5 && coord(value, 180)
                 }
                 0x0005 => {
@@ -3374,7 +3423,14 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     match tag {
                         0x0006 => alt = true,
                         0x000D => speed = true,
-                        0x001A => dist = true,
+                        0x001A => {
+                            dist = true;
+                            if ty == 5 && n == 1 && rats(value)[0].1 > 0 {
+                                let (num, den) = rats(value)[0];
+                                gps_distance = gps_distance_ref
+                                    .map(|reference| (reference, f64::from(num) / f64::from(den)));
+                            }
+                        }
                         _ => {}
                     }
                     ty == 5 && n == 1
@@ -3395,6 +3451,9 @@ fn png_exif_exact(data: &[u8]) -> bool {
                         speed_ref = true;
                     } else {
                         dist_ref = true;
+                        if ty == 2 && n == 2 {
+                            gps_distance_ref = Some(value[0]);
+                        }
                     }
                     ty == 2 && n == 2 && matches!(value[0], b'K' | b'M' | b'N')
                 }
@@ -3402,7 +3461,12 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     match tag {
                         0x000E => track_ref = true,
                         0x0010 => img_ref = true,
-                        _ => bear_ref = true,
+                        _ => {
+                            bear_ref = true;
+                            if ty == 2 && n == 2 {
+                                gps_bearing_ref = Some(value[0]);
+                            }
+                        }
                     }
                     ty == 2 && n == 2 && matches!(value[0], b'T' | b'M')
                 }
@@ -3410,7 +3474,14 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     match tag {
                         0x000F => track = true,
                         0x0011 => img = true,
-                        _ => bear = true,
+                        _ => {
+                            bear = true;
+                            if ty == 5 && n == 1 && rats(value)[0].1 > 0 {
+                                let (num, den) = rats(value)[0];
+                                gps_bearing = gps_bearing_ref
+                                    .map(|reference| (reference, f64::from(num) / f64::from(den)));
+                            }
+                        }
                     }
                     ty == 5
                         && n == 1
@@ -3418,18 +3489,30 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 }
                 0x0013 => {
                     dlat_ref = true;
+                    if ty == 2 && n == 2 && value[0] == b'S' {
+                        gps_dlat_sign = -1.0;
+                    }
                     ty == 2 && n == 2 && matches!(value[0], b'N' | b'S')
                 }
                 0x0014 => {
                     dlat = true;
+                    if ty == 5 {
+                        gps_dlat = coord_degrees(value);
+                    }
                     ty == 5 && coord(value, 90)
                 }
                 0x0015 => {
                     dlon_ref = true;
+                    if ty == 2 && n == 2 && value[0] == b'W' {
+                        gps_dlon_sign = -1.0;
+                    }
                     ty == 2 && n == 2 && matches!(value[0], b'E' | b'W')
                 }
                 0x0016 => {
                     dlon = true;
+                    if ty == 5 {
+                        gps_dlon = coord_degrees(value);
+                    }
                     ty == 5 && coord(value, 180)
                 }
                 0x001B | 0x001C => {
@@ -3507,6 +3590,61 @@ fn png_exif_exact(data: &[u8]) -> bool {
             || dist_ref != dist
         {
             return false;
+        }
+        // GPSDestDistance states the distance to the
+        // destination point GPSDestLatitude/Longitude
+        // state from the position GPSLatitude/
+        // Longitude state, and GPSDestBearing the
+        // direction to that destination, so beside
+        // both stated points each agrees with the
+        // great-circle distance and (for a nearby
+        // destination, a tenth of a degree to five
+        // degrees away) the initial bearing between
+        // them. The allowances (a quarter of the
+        // distance plus a kilometre; ten degrees)
+        // cover earth-model, rhumb-line, and rounding
+        // differences. Either side alone, a magnetic
+        // bearing, a far or same-point destination
+        // bearing, and values inside the allowances
+        // state as before.
+        if let (Some(lat), Some(lon), Some(dlat), Some(dlon)) =
+            (gps_lat, gps_lon, gps_dlat, gps_dlon)
+        {
+            let (lat, lon) = (
+                (lat * gps_lat_sign).to_radians(),
+                (lon * gps_lon_sign).to_radians(),
+            );
+            let (dlat, dlon) = (
+                (dlat * gps_dlat_sign).to_radians(),
+                (dlon * gps_dlon_sign).to_radians(),
+            );
+            let haversine = ((dlat - lat) / 2.0).sin().powi(2)
+                + lat.cos() * dlat.cos() * ((dlon - lon) / 2.0).sin().powi(2);
+            let angle = 2.0 * haversine.clamp(0.0, 1.0).sqrt().asin();
+            if let Some((reference, stated)) = gps_distance {
+                let stated_km = stated
+                    * match reference {
+                        b'M' => 1.609344,
+                        b'N' => 1.852,
+                        _ => 1.0,
+                    };
+                let computed_km = 6371.0 * angle;
+                if (stated_km - computed_km).abs() > computed_km * 0.25 + 1.0 {
+                    return false;
+                }
+            }
+            if let Some((b'T', stated)) = gps_bearing {
+                if (0.1..=5.0).contains(&angle.to_degrees()) {
+                    let bearing = ((dlon - lon).sin() * dlat.cos())
+                        .atan2(lat.cos() * dlat.sin() - lat.sin() * dlat.cos() * (dlon - lon).cos())
+                        .to_degrees()
+                        .rem_euclid(360.0);
+                    let difference = (stated - bearing).abs().rem_euclid(360.0);
+                    if difference.min(360.0 - difference) > 10.0 {
+                        return false;
+                    }
+                }
+            }
         }
         // Source-image tags state a composite capture;
         // they contradict CompositeImage 2 (explicitly
