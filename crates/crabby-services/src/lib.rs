@@ -651,17 +651,32 @@ pub fn parse_sc_query(text: &str) -> Vec<Service> {
         if let Some(name) = line.strip_prefix("SERVICE_NAME:") {
             seen_display = false;
             seen_state = false;
-            let name = bundle::sanitize_text(name.trim_matches(' '), 255);
-            // A duplicate block poisons the service whole.
-            if validate_service_id(&name).is_ok() && !seen.insert(name.clone()) {
-                poisoned.insert(name.clone());
-            }
-            current_live = !name.is_empty()
-                && validate_service_id(&name).is_ok()
-                && !poisoned.contains(&name)
-                && out.len() < 8192;
-            if current_live {
-                out.push(Service::new(&name, Backend::WindowsScm));
+            // Validate the raw name before any sanitising or
+            // truncation: sanitising first laundered hostile ids
+            // into valid ones (`Spooler\u{200b}X`, a tab/control
+            // that stripped out, a 300-char name truncated to a
+            // different 255-char service). sc.exe pads with ASCII
+            // spaces only, so only those are trimmed.
+            let raw_name = name.trim_matches(' ');
+            if validate_service_id(raw_name).is_ok() {
+                // A duplicate block poisons the service whole.
+                if !seen.insert(raw_name.to_string()) {
+                    poisoned.insert(raw_name.to_string());
+                }
+                current_live = !poisoned.contains(raw_name) && out.len() < 8192;
+                if current_live {
+                    out.push(Service::new(raw_name, Backend::WindowsScm));
+                }
+            } else {
+                // Refused whole — but a laundered duplicate of an
+                // accepted service is still contradictory
+                // evidence for that identity, so it poisons it
+                // rather than leaving the clean block standing.
+                let candidate = bundle::sanitize_text(raw_name, 255);
+                if validate_service_id(&candidate).is_ok() && seen.contains(&candidate) {
+                    poisoned.insert(candidate);
+                }
+                current_live = false;
             }
         } else if !current_live {
             continue;
@@ -672,8 +687,15 @@ pub fn parse_sc_query(text: &str) -> Vec<Service> {
             seen_display = true;
             if let Some(svc) = out.last_mut() {
                 let display = bundle::sanitize_text(display.trim_matches(' '), 300);
-                svc.name = display.clone();
-                svc.description = display;
+                if display.trim().is_empty() {
+                    // Blank/format-only display name: fall back
+                    // to the service id, never an empty name an
+                    // empty lookup could match.
+                    svc.name = svc.id.clone();
+                } else {
+                    svc.name = display.clone();
+                    svc.description = display;
+                }
             }
         } else if line
             .strip_prefix("STATE")
@@ -1537,7 +1559,19 @@ impl ConfirmationGate {
     }
 
     /// Arm an action. Returns the pending confirmation to show.
+    /// A refused arm (already pending, invalid id, unavailable
+    /// action) is audited like every other refusal, so callers
+    /// propagating the error with `?` do not drop it from the
+    /// trail.
     pub fn request(&mut self, svc: &Service, action: Action) -> Result<PendingAction, String> {
+        let result = self.request_inner(svc, action);
+        if let Err(e) = &result {
+            self.record_refusal(action, &svc.id, e);
+        }
+        result
+    }
+
+    fn request_inner(&mut self, svc: &Service, action: Action) -> Result<PendingAction, String> {
         // Never silently replace an armed confirmation: the dialog
         // on screen describes the old pending action, and confirm
         // must execute exactly what was shown.
@@ -2027,7 +2061,14 @@ impl AgentApi {
         freshness_label(self.captured_at, now, max_age_secs)
     }
     pub fn audit_dropped(&self) -> u64 {
-        self.gate.audit_dropped()
+        // Audit is a read like any other: without can_read the
+        // trail (and even its dropped count) is not disclosed.
+        // Signature kept compatible; denied reads as empty.
+        if self.permissions.can_read {
+            self.gate.audit_dropped()
+        } else {
+            0
+        }
     }
 
     pub fn list(&self, query: &str, filter: StateFilter) -> Result<Vec<Service>, String> {
@@ -2043,6 +2084,11 @@ impl AgentApi {
     pub fn get(&self, id: &str) -> Result<Service, String> {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read services".into());
+        }
+        // A blank identifier names nothing: it must not resolve
+        // through a blank id/name row to an arbitrary service.
+        if id.trim().is_empty() {
+            return Err("no such service: empty service id".into());
         }
         // Exact identity key wins (`gui/501/com.example.agent`
         // addresses one of two same-label launchd jobs).
@@ -2143,12 +2189,35 @@ impl AgentApi {
     where
         F: FnOnce(Action, &str) -> Result<String, String>,
     {
+        // An execution attempt (a confirm, or any call under an
+        // unconfirmed-control grant) that is refused disarms any
+        // pending action: a stale arm must not survive a denied
+        // confirm and execute after permissions change back.
+        // A refused arm attempt leaves the pending action alone.
+        let executing = confirmed || !self.permissions.require_confirmation;
         if !self.permissions.can_control {
+            if executing {
+                self.gate.cancel();
+                self.armed_at = None;
+            }
             self.gate
                 .record_refusal(action, id, "permission denied: agent has read-only access");
             return Err("permission denied: agent has read-only access".into());
         }
-        let svc = self.get(id)?;
+        // Resolution failures (no such / ambiguous / blank id, or
+        // can_read revoked since arming) are audited refusals too,
+        // not silent `?` exits.
+        let svc = match self.get(id) {
+            Ok(svc) => svc,
+            Err(e) => {
+                if executing {
+                    self.gate.cancel();
+                    self.armed_at = None;
+                }
+                self.gate.record_refusal(action, id, &e);
+                return Err(e);
+            }
+        };
         // The preview/audit command is built from svc.backend (and
         // its launchd domain); executing through a different
         // backend would run a different command against a
@@ -2159,6 +2228,10 @@ impl AgentApi {
                 svc.backend.label(),
                 self.backend.label()
             );
+            if executing {
+                self.gate.cancel();
+                self.armed_at = None;
+            }
             self.gate.record_refusal(action, id, &msg);
             return Err(msg);
         }
@@ -2269,20 +2342,40 @@ impl AgentApi {
         Ok(export_csv(&self.services))
     }
     pub fn audit(&self) -> &[AuditEntry] {
-        &self.gate.audit
+        // Requires can_read (see audit_dropped): a caller who may
+        // not read services may not read what was done to them.
+        if self.permissions.can_read {
+            &self.gate.audit
+        } else {
+            &[]
+        }
     }
 }
 
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
+/// Escape one JSON string field, capped at `cap` chars so a
+/// hostile or hand-built [`Service`] cannot mint unbounded
+/// output. Beyond the JSON-mandatory escapes, control chars
+/// (including DEL and the C1 range) and the bidi/format set —
+/// U+2028/U+2029 line/paragraph separators included — are
+/// `\u`-escaped: raw, they spoof identity in terminals and
+/// log viewers and break naive JS string embedding. Astral
+/// format chars (tag plane etc.) are emitted as surrogate
+/// pairs, the only valid JSON spelling for them.
+fn json_escape(s: &str, cap: usize) -> String {
+    let mut out = String::new();
+    for c in s.chars().take(cap) {
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if c.is_control() || bundle::is_format_char(c) => {
+                let mut units = [0u16; 2];
+                for unit in c.encode_utf16(&mut units) {
+                    out.push_str(&format!("\\u{unit:04x}"));
+                }
+            }
             c => out.push(c),
         }
     }
@@ -2290,16 +2383,19 @@ fn json_escape(s: &str) -> String {
 }
 
 pub fn service_json(s: &Service) -> String {
+    // Field caps mirror the parsers' (id 255, display name 300,
+    // backend state words 64); description gets headroom over
+    // its 300-char parser cap but is still bounded.
     format!(
         "{{\"id\":\"{}\",\"name\":\"{}\",\"description\":\"{}\",\"state\":\"{}\",\"startup\":\"{}\",\"load_state\":\"{}\",\"active_state\":\"{}\",\"sub_state\":\"{}\",\"main_pid\":{},\"backend\":\"{}\",\"launchd_domain\":{}}}",
-        json_escape(&s.id),
-        json_escape(&s.name),
-        json_escape(&s.description),
+        json_escape(&s.id, 255),
+        json_escape(&s.name, 300),
+        json_escape(&s.description, 1024),
         s.state.label().to_ascii_lowercase(),
         s.startup.label().to_ascii_lowercase(),
-        json_escape(&s.load_state),
-        json_escape(&s.active_state),
-        json_escape(&s.sub_state),
+        json_escape(&s.load_state, 64),
+        json_escape(&s.active_state, 64),
+        json_escape(&s.sub_state, 64),
         s.main_pid.map(|p| p.to_string()).unwrap_or_else(|| "null".into()),
         s.backend.label(),
         s.launchd_domain
@@ -2381,7 +2477,23 @@ pub fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
 }
 
 /// Write a render PNG through the destination guard; errors, never panics.
+///
+/// The write itself is fd-safe, not check-then-`fs::write`: the
+/// destination is opened `O_NOFOLLOW | O_NONBLOCK` (Unix; raw
+/// values, no libc dep) *without* truncating, fstat-checked on
+/// the opened handle to be a regular file with a single link,
+/// and only then truncated and written through that handle. A
+/// symlink swapped in after the guard fails the open instead of
+/// redirecting the write, a FIFO/device fails the fstat instead
+/// of blocking or absorbing it, and a hardlinked destination is
+/// refused before truncation so the shared inode under its
+/// other name is never clobbered. New files are created 0600;
+/// an existing file keeps its mode. Non-Unix has no std
+/// no-follow/nlink, so there the guard's metadata pre-check is
+/// the documented best effort. Parent components are still
+/// path-checked rather than fd-pinned.
 pub fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
     let dest = std::path::Path::new(path);
     check_render_destination(dest)?;
     if let Some(parent) = dest.parent() {
@@ -2390,7 +2502,47 @@ pub fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
             check_render_destination(dest)?;
         }
     }
-    std::fs::write(dest, png).map_err(|e| format!("write screenshot png: {e}"))
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+        // O_NOFOLLOW | O_NONBLOCK: Linux/Android vs macOS/BSD.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let flags = 0o400000 | 0o4000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let flags = 0x0100 | 0x0004;
+        opts.custom_flags(flags);
+    }
+    let mut file = opts
+        .open(dest)
+        .map_err(|e| format!("write screenshot png: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("write screenshot png: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "refusing non-regular render destination {}",
+            dest.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.nlink() != 1 {
+            return Err(format!(
+                "refusing hardlinked render destination {} ({} links)",
+                dest.display(),
+                meta.nlink()
+            ));
+        }
+    }
+    // Validated on the handle: now truncate and write through it.
+    file.set_len(0)
+        .and_then(|_| file.write_all(png))
+        .and_then(|_| file.sync_all())
+        .map_err(|e| format!("write screenshot png: {e}"))
 }
 
 /// In-memory audit retention cap (oldest dropped, counted).
@@ -3923,5 +4075,258 @@ mod resume2_guard_tests {
             Some(LaunchdDomain::Gui(501))
         );
         assert!(service_json(&gui[0]).contains("\"launchd_domain\":\"gui/501\""));
+    }
+}
+
+#[cfg(test)]
+mod resume3_guard_tests {
+    use super::*;
+
+    fn running_cron() -> Service {
+        let mut svc = Service::new("cron.service", Backend::Systemd);
+        svc.state = ServiceState::Running;
+        svc
+    }
+
+    fn control_api(svcs: Vec<Service>) -> AgentApi {
+        AgentApi::new(
+            svcs,
+            Backend::Systemd,
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                require_confirmation: true,
+            },
+        )
+    }
+
+    #[test]
+    fn scm_service_name_validated_raw_not_laundered() {
+        // Format/control chars that sanitising would strip, and
+        // over-long names truncation would shorten into a valid
+        // different id, are refused whole.
+        for evil in [
+            "SERVICE_NAME: Spooler\u{200b}X\nSTATE : 4 RUNNING\n",
+            "SERVICE_NAME: Spooler\tX\nSTATE : 4 RUNNING\n",
+            "SERVICE_NAME: Spooler\u{1b}X\nSTATE : 4 RUNNING\n",
+            "SERVICE_NAME:\tSpooler\nSTATE : 4 RUNNING\n",
+        ] {
+            assert!(parse_sc_query(evil).is_empty(), "{evil:?}");
+        }
+        let long = format!("SERVICE_NAME: {}\nSTATE : 4 RUNNING\n", "a".repeat(256));
+        assert!(parse_sc_query(&long).is_empty());
+        let exact = format!("SERVICE_NAME: {}\nSTATE : 4 RUNNING\n", "a".repeat(255));
+        assert_eq!(parse_sc_query(&exact).len(), 1);
+        // A laundered duplicate poisons the accepted identity.
+        let dup = "SERVICE_NAME: Spooler\nSTATE : 4 RUNNING\n\
+                   SERVICE_NAME: Spooler\u{200b}\nSTATE : 1 STOPPED\n";
+        assert!(parse_sc_query(dup).is_empty());
+        // Blank / format-only display name falls back to the id.
+        for display in ["", "   ", "\u{200b}\u{202e}"] {
+            let text =
+                format!("SERVICE_NAME: Spooler\nDISPLAY_NAME: {display}\nSTATE : 4 RUNNING\n");
+            let svcs = parse_sc_query(&text);
+            assert_eq!(svcs[0].name, "Spooler", "display {display:?}");
+        }
+        let svcs = parse_sc_query(
+            "SERVICE_NAME: Spooler\nDISPLAY_NAME: Print Spooler\nSTATE : 4 RUNNING\n",
+        );
+        assert_eq!(svcs[0].name, "Print Spooler");
+    }
+
+    #[test]
+    fn agent_get_blank_id_refused() {
+        let mut blank = Service::new("ssh.service", Backend::Systemd);
+        blank.name = String::new();
+        let api = control_api(vec![blank, running_cron()]);
+        assert!(api.get("").is_err());
+        assert!(api.get("   ").is_err());
+        assert_eq!(api.get("cron.service").unwrap().id, "cron.service");
+    }
+
+    #[test]
+    fn json_escapes_bidi_format_del_and_caps_fields() {
+        let mut svc = running_cron();
+        svc.description = "a\u{202e}b\u{2028}c\u{2029}d\u{7f}e\u{85}f\u{200b}g\u{e0041}h".into();
+        let json = service_json(&svc);
+        for raw in [
+            '\u{202e}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{7f}',
+            '\u{85}',
+            '\u{200b}',
+            '\u{e0041}',
+        ] {
+            assert!(!json.contains(raw), "raw U+{:04X} in {json}", raw as u32);
+        }
+        for escaped in [
+            "\\u202e", "\\u2028", "\\u2029", "\\u007f", "\\u0085", "\\u200b",
+        ] {
+            assert!(json.contains(escaped), "{escaped} missing in {json}");
+        }
+        // Astral format char: valid surrogate-pair spelling.
+        assert!(json.contains("\\udb40\\udc41"), "{json}");
+        // Fields are capped, however large the struct is.
+        svc.id = "i".repeat(5000);
+        svc.name = "n".repeat(5000);
+        svc.description = "d".repeat(5000);
+        svc.load_state = "l".repeat(5000);
+        let json = service_json(&svc);
+        assert!(json.len() < 2000, "uncapped json: {} bytes", json.len());
+        let desc = json
+            .split("\"description\":\"")
+            .nth(1)
+            .and_then(|rest| rest.split("\",\"state\"").next())
+            .unwrap();
+        assert_eq!(desc.len(), 1024);
+    }
+
+    #[test]
+    fn audit_requires_can_read_and_refusals_are_audited() {
+        // Without can_read the trail is undisclosed (empty/0),
+        // even though refusals are still recorded internally.
+        let mut api = AgentApi::new(
+            vec![running_cron()],
+            Backend::Systemd,
+            AgentPermissions {
+                can_read: false,
+                can_control: true,
+                require_confirmation: true,
+            },
+        );
+        assert!(api
+            .request_action_with("cron.service", Action::Stop, false, |_, _| {
+                panic!("must not run")
+            })
+            .is_err());
+        assert!(api.audit().is_empty(), "audit readable without can_read");
+        assert_eq!(api.audit_dropped(), 0);
+        assert_eq!(api.gate.audit.len(), 1, "refusal still recorded");
+        api.permissions.can_read = true;
+        assert_eq!(api.audit().len(), 1);
+        assert!(!api.audit()[0].ok);
+
+        // Resolution failure, unavailable arm and arm-while-pending
+        // are all audited refusals, not silent `?` exits.
+        let mut ssh = Service::new("ssh.service", Backend::Systemd);
+        ssh.state = ServiceState::Running;
+        let mut api = control_api(vec![running_cron(), ssh]);
+        assert!(api
+            .request_action_with("nope.service", Action::Stop, false, |_, _| {
+                panic!("must not run")
+            })
+            .is_err());
+        assert!(api
+            .request_action_with("cron.service", Action::Start, false, |_, _| {
+                panic!("unavailable action must not run")
+            })
+            .is_err());
+        assert!(api
+            .request_action_with("cron.service", Action::Stop, false, |_, _| {
+                panic!("arm must not run")
+            })
+            .is_err());
+        assert!(api
+            .request_action_with("ssh.service", Action::Stop, false, |_, _| {
+                panic!("second arm must not run")
+            })
+            .is_err());
+        // Pending survives the refused second arm.
+        assert_eq!(
+            api.gate.pending.as_ref().unwrap().service_id,
+            "cron.service"
+        );
+        assert_eq!(api.audit().len(), 4, "{:?}", api.audit());
+        assert!(api.audit().iter().all(|e| !e.ok));
+    }
+
+    #[test]
+    fn permission_denied_confirm_disarms_pending() {
+        let mut api = control_api(vec![running_cron()]);
+        assert!(api
+            .request_action_with("cron.service", Action::Stop, false, |_, _| {
+                panic!("arm must not run")
+            })
+            .is_err());
+        assert!(api.gate.pending.is_some());
+        // Control revoked, then a confirm attempt: refused,
+        // audited, and the arm is dropped.
+        api.permissions.can_control = false;
+        let err = api
+            .request_action_with("cron.service", Action::Stop, true, |_, _| {
+                panic!("denied confirm must not run")
+            })
+            .unwrap_err();
+        assert!(err.contains("permission denied"), "{err}");
+        assert!(api.gate.pending.is_none(), "denied confirm must disarm");
+        assert!(api.armed_at.is_none());
+        assert!(api.audit().last().unwrap().outcome.contains("permission"));
+        // Permissions restored: the stale arm cannot execute.
+        api.permissions.can_control = true;
+        let err = api
+            .request_action_with("cron.service", Action::Stop, true, |_, _| {
+                panic!("stale arm must not run")
+            })
+            .unwrap_err();
+        assert!(err.contains("no armed action"), "{err}");
+
+        // Same for a confirm whose id no longer resolves
+        // (including can_read revoked since arming).
+        let mut api = control_api(vec![running_cron()]);
+        assert!(api
+            .request_action_with("cron.service", Action::Stop, false, |_, _| {
+                panic!("arm must not run")
+            })
+            .is_err());
+        api.permissions.can_read = false;
+        assert!(api
+            .request_action_with("cron.service", Action::Stop, true, |_, _| {
+                panic!("unreadable confirm must not run")
+            })
+            .is_err());
+        assert!(api.gate.pending.is_none(), "denied confirm must disarm");
+        assert_eq!(api.gate.audit.len(), 2, "arm + denied confirm audited");
+    }
+
+    #[test]
+    fn render_write_fd_safe_hardlink_mode_and_truncate() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-services-render-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        // New file: written, 0600 on Unix.
+        let new = base.join("new.png");
+        write_render_png(new.to_str().unwrap(), b"png-bytes").unwrap();
+        assert_eq!(std::fs::read(&new).unwrap(), b"png-bytes");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&new).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "new render file mode {mode:o}");
+        }
+        // Existing regular file: truncated through the handle,
+        // no stale tail.
+        std::fs::write(&new, b"much longer previous contents").unwrap();
+        write_render_png(new.to_str().unwrap(), b"short").unwrap();
+        assert_eq!(std::fs::read(&new).unwrap(), b"short");
+        #[cfg(unix)]
+        {
+            // Hardlinked destination refused before truncation:
+            // the victim under its other name stays intact.
+            let victim = base.join("victim.png");
+            std::fs::write(&victim, b"keep").unwrap();
+            let hard = base.join("hard.png");
+            std::fs::hard_link(&victim, &hard).unwrap();
+            assert!(write_render_png(hard.to_str().unwrap(), b"evil").is_err());
+            assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+            assert_eq!(std::fs::read(&hard).unwrap(), b"keep");
+            // Symlink destination refused, target intact.
+            let link = base.join("link.png");
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            assert!(write_render_png(link.to_str().unwrap(), b"evil").is_err());
+            assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

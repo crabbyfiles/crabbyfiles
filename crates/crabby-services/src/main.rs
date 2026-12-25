@@ -13,7 +13,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crabby_services::*;
 use crabby_suite_ui::chrome as suite;
@@ -36,6 +36,92 @@ fn header_h() -> f32 {
     34.0 * crabby_suite_ui::current_density()
         .ui()
         .max(crabby_suite_ui::current_density().text())
+}
+
+/// An armed confirmation expires: a dialog left open must not
+/// execute minutes later against a state the user no longer sees.
+const CONFIRM_EXPIRY: Duration = Duration::from_secs(120);
+/// Smallest window in which the full confirmation (title,
+/// consequence, exact command, both buttons) is legible. Below
+/// this, confirming is refused rather than guessed at.
+const DIALOG_MIN_W: f32 = 468.0;
+const DIALOG_MIN_H: f32 = 336.0;
+
+fn dialog_fits(w: f32, h: f32) -> bool {
+    w >= DIALOG_MIN_W && h >= DIALOG_MIN_H
+}
+
+fn pending_expired(armed_at: Option<Instant>, now: Instant) -> bool {
+    armed_at.is_some_and(|t| now.duration_since(t) >= CONFIRM_EXPIRY)
+}
+
+/// Mode conflicts are refused, never silently prioritised: demo
+/// data must not be exported as real, a screenshot state must not
+/// mutate/control the real list, and one-shot modes must not
+/// swallow --render. `env_render` is CRABBY_SERVICES_RENDER.
+fn validate_mode_args(args: &Args, env_render: bool) -> Result<(), String> {
+    let render = args.render.is_some() || env_render;
+    let render_name = if args.render.is_some() {
+        "--render"
+    } else {
+        "--render (CRABBY_SERVICES_RENDER)"
+    };
+    if let Some(state) = &args.state {
+        if !matches!(
+            state.as_str(),
+            "dependencies" | "no-matches" | "failed" | "offline"
+        ) {
+            return Err(format!("unknown --state {state:?}"));
+        }
+        if !args.demo && !render {
+            return Err(format!(
+                "--state {state} requires --demo or --render: it fabricates a                  screenshot state and must not alter or control real services"
+            ));
+        }
+    }
+    if args.demo {
+        for (on, name) in [
+            (args.json, "--json"),
+            (args.once, "--once"),
+            (args.export_csv, "--export-csv"),
+            (args.detail.is_some(), "--detail"),
+        ] {
+            if on {
+                return Err(format!(
+                    "--demo cannot be combined with {name}: demo services must                      not be reported as real system state"
+                ));
+            }
+        }
+    }
+    if render {
+        for (on, name) in [
+            (args.once, "--once"),
+            (args.json, "--json"),
+            (args.export_csv, "--export-csv"),
+            (args.detail.is_some(), "--detail"),
+        ] {
+            if on {
+                return Err(format!(
+                    "{render_name} cannot be combined with {name}: pick one output mode"
+                ));
+            }
+        }
+    }
+    if args.confirm_dialog && !render {
+        return Err("--confirm-dialog requires --render".into());
+    }
+    Ok(())
+}
+
+/// A source note that means discovery failed or degraded (empty/
+/// partial/state-unknown list), as opposed to an authoritative
+/// listing that merely happens to be empty.
+fn discovery_failure(source_note: &str) -> Option<&str> {
+    let lower = source_note.to_ascii_lowercase();
+    ["failed", "unavailable", "not wired up", "partial listing"]
+        .iter()
+        .any(|m| lower.contains(m))
+        .then_some(source_note)
 }
 
 // ---------- text (same glyph-cache approach as the explorer/shell) ----------
@@ -191,6 +277,13 @@ struct App {
     hover: Point,
     status: String,
     gate: ConfirmationGate,
+    /// When the pending confirmation was armed (expiry).
+    pending_since: Option<Instant>,
+    /// Enter is currently held down (key-repeat suppression).
+    enter_down: bool,
+    /// Armed while Enter was held: Enter repeats must not confirm
+    /// until the key is released and pressed again.
+    enter_suppressed: bool,
     demo: bool,
     locale: Locale,
     focus_action: Option<usize>,
@@ -214,6 +307,9 @@ impl App {
             hover: Point::new(-100.0, -100.0),
             status: String::new(),
             gate: ConfirmationGate::new(),
+            pending_since: None,
+            enter_down: false,
+            enter_suppressed: false,
             demo,
             locale: prefs.locale,
             focus_action: None,
@@ -255,6 +351,54 @@ impl App {
         if let Some(svc) = self.selected_service().cloned() {
             self.detail = service_detail_for(&svc).ok();
         }
+        self.sync_pending_tracking();
+    }
+
+    /// Honest refresh outcome: a degraded discovery is not
+    /// "Refreshed", and demo data is labelled as such.
+    fn refresh_status(&self) -> String {
+        if self.demo {
+            return "Refreshed demo data (not real services)".into();
+        }
+        match discovery_failure(&self.source_note) {
+            Some(note) => {
+                format!("Refresh degraded: {note} \u{2014} list may be incomplete or state unknown")
+            }
+            None => format!(
+                "Refreshed: {} services ({})",
+                self.services.len(),
+                self.source_note
+            ),
+        }
+    }
+
+    fn sync_pending_tracking(&mut self) {
+        if self.gate.pending.is_none() {
+            self.pending_since = None;
+            self.enter_suppressed = false;
+        }
+    }
+
+    /// Expire an armed confirmation older than CONFIRM_EXPIRY.
+    /// Returns true when one was dropped.
+    fn expire_pending(&mut self, now: Instant) -> bool {
+        if self.gate.pending.is_some() && pending_expired(self.pending_since, now) {
+            self.gate.cancel();
+            self.sync_pending_tracking();
+            self.status = format!(
+                "Confirmation expired after {} seconds; no change was made \u{2014} request the action again",
+                CONFIRM_EXPIRY.as_secs()
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    fn cancel_pending(&mut self) {
+        self.gate.cancel();
+        self.sync_pending_tracking();
+        self.status = "Cancelled; no change was made".into();
     }
 
     fn persist(&self) {
@@ -283,6 +427,7 @@ impl App {
     fn select(&mut self, key: &str) {
         if self.selected.as_deref() != Some(key) {
             self.gate.cancel();
+            self.sync_pending_tracking();
         }
         self.selected = Some(key.to_string());
         let id = self
@@ -342,20 +487,39 @@ impl App {
             return;
         };
         match self.gate.request(&svc, action) {
-            Ok(_) => self.status.clear(),
+            Ok(_) => {
+                self.pending_since = Some(Instant::now());
+                // Armed by (or during) a held Enter: its auto-repeat
+                // must not confirm. Release + fresh press required.
+                self.enter_suppressed = self.enter_down;
+                self.status.clear();
+            }
             Err(e) => self.status = e,
         }
     }
 
-    fn confirm(&mut self) {
-        match self.gate.confirm(self.backend) {
-            Ok(msg) => {
-                self.status = msg;
-                self.refresh();
-            }
-            Err(e) => {
-                self.status = e;
-                self.refresh();
+    fn confirm(&mut self, w: f32, h: f32) {
+        if self.expire_pending(Instant::now()) || self.gate.pending.is_none() {
+            return;
+        }
+        if !dialog_fits(w, h) {
+            self.status = format!(
+                "Window too small to show the full confirmation (need at least {}x{}); \
+                 enlarge it or press Escape \u{2014} nothing was executed",
+                DIALOG_MIN_W as u32, DIALOG_MIN_H as u32
+            );
+            return;
+        }
+        let result = self.gate.confirm(self.backend);
+        self.sync_pending_tracking();
+        self.status = match result {
+            Ok(msg) => msg,
+            Err(e) => e,
+        };
+        self.refresh();
+        if !self.demo {
+            if let Some(note) = discovery_failure(&self.source_note) {
+                self.status = format!("{} (refresh degraded: {note})", self.status);
             }
         }
     }
@@ -676,7 +840,17 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         app.status.clone()
     };
     let is_error = !app.status.is_empty()
-        && (app.status.contains("Could not") || app.status.contains("privileges"));
+        && [
+            "Could not",
+            "privileges",
+            "expired",
+            "too small",
+            "degraded",
+            "failed",
+            "Release Enter",
+        ]
+        .iter()
+        .any(|m| app.status.contains(m));
     text.draw(
         &mut p,
         &text.fit(&hint, 13.0, l.footer.width()),
@@ -1142,6 +1316,21 @@ fn draw_confirm_dialog(
     );
     p.rounded_rect(panel_r, 16.0, t.dialog_surface());
     p.border(panel_r, 16.0, 1.0, t.border.with_alpha(255));
+    let fits = dialog_fits(w, h);
+    if !fits {
+        text.draw_center(
+            p,
+            &text.fit(
+                "Window too small: enlarge to confirm, or press Escape to cancel",
+                13.0,
+                w - 24.0,
+            ),
+            w / 2.0,
+            24.0,
+            13.0,
+            Color::WHITE,
+        );
+    }
 
     let x = panel_r.x() + 24.0;
     let inner_w = panel_r.width() - 48.0;
@@ -1238,7 +1427,9 @@ fn draw_confirm_dialog(
     p.rounded_rect(
         confirm,
         10.0,
-        if destructive {
+        if !fits {
+            t.text_faint
+        } else if destructive {
             Color::rgb(0xdc, 0x26, 0x26)
         } else if t.is_glass() {
             BRAND
@@ -1259,13 +1450,13 @@ fn draw_confirm_dialog(
 // ---------- input ----------
 fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
+    app.expire_pending(Instant::now());
     if app.gate.pending.is_some() {
         let (_, cancel, confirm) = dialog_layout(w, h);
         if confirm.contains(pt) {
-            app.confirm();
+            app.confirm(w, h);
         } else if cancel.contains(pt) {
-            app.gate.cancel();
-            app.status = "Cancelled; no change was made".into();
+            app.cancel_pending();
         }
         return;
     }
@@ -1285,7 +1476,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     }
     if l.refresh_btn.contains(pt) {
         app.refresh();
-        app.status = "Refreshed".into();
+        app.status = app.refresh_status();
         return;
     }
     for (i, filter) in StateFilter::ALL.iter().enumerate() {
@@ -1328,11 +1519,22 @@ fn theme_from(choice: ThemeChoice) -> Theme {
     }
 }
 
-fn print_once(json: bool) {
+/// Returns the process exit code. JSON/CSV consumers must be able
+/// to tell a failed/degraded discovery from an authoritative
+/// empty list: data still goes to stdout (parseable), the failure
+/// goes to stderr, and the exit code is non-zero.
+fn print_once(json: bool) -> i32 {
     let d = discover();
     if json {
         println!("{}", services_json(&d.services));
-        return;
+        if let Some(note) = discovery_failure(&d.source_note) {
+            eprintln!(
+                "crabby-services: discovery failed or degraded: {note}; \
+                 JSON above may be empty or incomplete"
+            );
+            return 1;
+        }
+        return 0;
     }
     let c = counts(&d.services);
     println!(
@@ -1355,6 +1557,7 @@ fn print_once(json: bool) {
     if d.services.len() > 40 {
         println!("… {} services total", d.services.len());
     }
+    0
 }
 
 fn render_png(app: &mut App, text: &Text, path: &str, confirm_dialog: bool) {
@@ -1396,16 +1599,27 @@ fn main() {
         print!("{HELP}");
         return;
     }
+    let env_render = std::env::var_os("CRABBY_SERVICES_RENDER").is_some();
+    if let Err(e) = validate_mode_args(&args, env_render) {
+        eprintln!("crabby-services: {e}");
+        std::process::exit(2);
+    }
     if args.json {
-        print_once(true);
-        return;
+        std::process::exit(print_once(true));
     }
     if args.once {
-        print_once(false);
-        return;
+        std::process::exit(print_once(false));
     }
     if args.export_csv {
-        print!("{}", export_csv(&discover().services));
+        let d = discover();
+        print!("{}", export_csv(&d.services));
+        if let Some(note) = discovery_failure(&d.source_note) {
+            eprintln!(
+                "crabby-services: discovery failed or degraded: {note}; \
+                 CSV above may be empty or incomplete"
+            );
+            std::process::exit(1);
+        }
         return;
     }
     if let Some(id) = &args.detail {
@@ -1504,6 +1718,7 @@ fn main() {
     let (mut w, mut h) = window.size();
     loop {
         let mut dirty = true;
+        app.expire_pending(Instant::now());
         match window.next_event(Duration::from_millis(200)) {
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {
@@ -1535,18 +1750,30 @@ fn main() {
                 }
             }
             Some(Event::Key {
+                key: Key::Enter,
+                pressed: false,
+                ..
+            }) => {
+                app.enter_down = false;
+                app.enter_suppressed = false;
+            }
+            Some(Event::Key {
                 key,
                 pressed: true,
                 modifiers,
             }) => {
+                if key == Key::Enter {
+                    app.enter_down = true;
+                }
+                app.expire_pending(Instant::now());
                 let page = page_size(&layout(w as f32, h as f32));
                 if app.gate.pending.is_some() {
                     match key {
-                        Key::Enter => app.confirm(),
-                        Key::Escape => {
-                            app.gate.cancel();
-                            app.status = "Cancelled; no change was made".into();
+                        Key::Enter if app.enter_suppressed => {
+                            app.status = "Release Enter, then press it again to confirm".into();
                         }
+                        Key::Enter => app.confirm(w as f32, h as f32),
+                        Key::Escape => app.cancel_pending(),
                         _ => dirty = false,
                     }
                 } else {
@@ -1581,8 +1808,14 @@ fn main() {
                                 app.request(Action::ALL[i]);
                             }
                         }
-                        Key::F(5) => app.refresh(),
-                        Key::Char('r') if modifiers.primary() => app.refresh(),
+                        Key::F(5) => {
+                            app.refresh();
+                            app.status = app.refresh_status();
+                        }
+                        Key::Char('r') if modifiers.primary() => {
+                            app.refresh();
+                            app.status = app.refresh_status();
+                        }
                         _ => dirty = false,
                     }
                 }
@@ -1596,5 +1829,89 @@ fn main() {
             draw(&app, &text, &mut fb, w as f32, h as f32, scale);
             window.present(fb.pixels(), pw, ph);
         }
+    }
+}
+
+#[cfg(test)]
+mod services3_resume1_tests {
+    use super::*;
+
+    fn args(v: &[&str]) -> Args {
+        parse_args(v.iter().map(|s| s.to_string())).unwrap()
+    }
+
+    #[test]
+    fn state_requires_demo_or_render() {
+        assert!(validate_mode_args(&args(&["--state", "offline"]), false).is_err());
+        assert!(validate_mode_args(&args(&["--state", "failed"]), false).is_err());
+        assert!(validate_mode_args(&args(&["--demo", "--state", "offline"]), false).is_ok());
+        assert!(
+            validate_mode_args(&args(&["--render", "x.png", "--state", "offline"]), false).is_ok()
+        );
+        // Env render counts as render.
+        assert!(validate_mode_args(&args(&["--state", "offline"]), true).is_ok());
+        assert!(validate_mode_args(&args(&["--demo", "--state", "bogus"]), false).is_err());
+    }
+
+    #[test]
+    fn demo_and_render_mode_conflicts_refused() {
+        for v in [
+            vec!["--demo", "--json"],
+            vec!["--demo", "--once"],
+            vec!["--demo", "--export-csv"],
+            vec!["--demo", "--detail", "x.service"],
+            vec!["--render", "x.png", "--once"],
+            vec!["--render", "x.png", "--json"],
+            vec!["--render", "x.png", "--export-csv"],
+            vec!["--confirm-dialog"],
+        ] {
+            assert!(validate_mode_args(&args(&v), false).is_err(), "{v:?}");
+        }
+        // Env render + --json is a conflict too, not silent priority.
+        assert!(validate_mode_args(&args(&["--json"]), true).is_err());
+        for v in [
+            vec!["--demo"],
+            vec!["--demo", "--render", "x.png", "--confirm-dialog"],
+            vec!["--json"],
+            vec!["--once"],
+            vec![],
+        ] {
+            assert!(validate_mode_args(&args(&v), false).is_ok(), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn discovery_failure_notes_classified() {
+        for note in [
+            "SCM enumeration failed: access denied",
+            "launchctl enumeration failed: boom",
+            "systemctl unavailable; listing /etc/init.d scripts (state unknown)",
+            "systemctl unavailable and no /etc/init.d scripts found",
+            "systemctl unavailable; 12 unit files on disk, state unknown",
+            "macOS launchd via launchctl; partial listing: gui failed",
+            "Foo enumeration is not wired up on this platform",
+        ] {
+            assert!(discovery_failure(note).is_some(), "{note}");
+        }
+        for note in [
+            "systemd via systemctl",
+            "Windows Service Control Manager via advapi32 FFI (unverified on hardware)",
+            "demo data (not real services)",
+        ] {
+            assert!(discovery_failure(note).is_none(), "{note}");
+        }
+    }
+
+    #[test]
+    fn confirmation_expiry_and_dialog_minimum() {
+        let t0 = Instant::now();
+        assert!(!pending_expired(None, t0));
+        assert!(!pending_expired(Some(t0), t0 + Duration::from_secs(119)));
+        assert!(pending_expired(Some(t0), t0 + Duration::from_secs(120)));
+        assert!(dialog_fits(DIALOG_MIN_W, DIALOG_MIN_H));
+        assert!(dialog_fits(1180.0, 760.0));
+        assert!(!dialog_fits(DIALOG_MIN_W - 1.0, DIALOG_MIN_H));
+        assert!(!dialog_fits(DIALOG_MIN_W, DIALOG_MIN_H - 1.0));
+        assert!(!dialog_fits(320.0, 240.0));
     }
 }

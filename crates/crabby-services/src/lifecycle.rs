@@ -66,6 +66,10 @@ pub fn can_transition(state: ServiceState, action: Action) -> bool {
 /// that fails does not block this unit, a `Requires=` unit does.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UnitDependencies {
+    /// True when input exceeded the line/entry caps and later
+    /// entries were dropped: the lists are a prefix, not the whole
+    /// truth, and callers must not treat missing deps as absent.
+    pub truncated: bool,
     pub requires: Vec<String>,
     pub wants: Vec<String>,
     pub after: Vec<String>,
@@ -83,7 +87,8 @@ pub fn parse_systemd_dependencies(show_text: &str) -> UnitDependencies {
     // claim ahead of the real line; a tab/NBSP/double-space join
     // mints no list at all.
     let mut seen_keys: HashSet<&str> = HashSet::new();
-    for line in show_text.split('\n').take(4096) {
+    let mut lines = show_text.split('\n');
+    for line in lines.by_ref().take(4096) {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
@@ -98,18 +103,18 @@ pub fn parse_systemd_dependencies(show_text: &str) -> UnitDependencies {
                 || value.contains("  ")
                 || value.chars().any(|c| c.is_whitespace() && c != ' '));
         let mut seen: HashSet<&str> = HashSet::new();
-        let list: Vec<String> = if malformed {
-            Vec::new()
-        } else if value.is_empty() {
-            Vec::new()
-        } else {
-            value
-                .split(' ')
-                .filter(|v| validate_service_id(v).is_ok() && v.contains('.') && seen.insert(v))
-                .take(256)
-                .map(str::to_string)
-                .collect()
-        };
+        let mut list: Vec<String> = Vec::new();
+        if !malformed && !value.is_empty() {
+            for v in value.split(' ') {
+                if validate_service_id(v).is_ok() && v.contains('.') && seen.insert(v) {
+                    if list.len() >= 256 {
+                        deps.truncated = true;
+                        break;
+                    }
+                    list.push(v.to_string());
+                }
+            }
+        }
         match key {
             "Requires" => deps.requires = list,
             "Wants" => deps.wants = list,
@@ -118,6 +123,9 @@ pub fn parse_systemd_dependencies(show_text: &str) -> UnitDependencies {
             "Conflicts" => deps.conflicts = list,
             _ => {}
         }
+    }
+    if lines.any(|l| !l.is_empty()) {
+        deps.truncated = true;
     }
     deps
 }
@@ -278,8 +286,12 @@ impl DependencyGraph {
         // the whole closure pulled in sibling dependencies of
         // affected nodes (app->db, app->cache stopping db also
         // stopped cache, which does not depend on db).
+        // Deterministic: HashSet iteration order must not leak into
+        // the stop sequence for independent services.
+        let mut affected_sorted: Vec<String> = affected.iter().cloned().collect();
+        affected_sorted.sort_unstable();
         let mut sub = DependencyGraph::default();
-        for id in &affected {
+        for id in &affected_sorted {
             sub.deps.entry(id.clone()).or_default();
             for d in self.dependencies_of(id) {
                 if affected.contains(d) {
@@ -287,7 +299,7 @@ impl DependencyGraph {
                 }
             }
         }
-        let affected_refs: Vec<&str> = affected.iter().map(String::as_str).collect();
+        let affected_refs: Vec<&str> = affected_sorted.iter().map(String::as_str).collect();
         let mut order = sub.start_order(&affected_refs)?;
         order.reverse();
         order.retain(|id| {
@@ -362,15 +374,14 @@ pub fn start_plan(
     // dependents too; previously only failure propagated, so an
     // app was planned to start on top of a paused/absent db.
     let mut plan: Vec<PlannedStart> = Vec::with_capacity(order.len());
+    // Ids already planned with a blocking skip (HashSet lookup;
+    // scanning `plan` per dependency is quadratic on large graphs).
+    let mut blocking: HashSet<String> = HashSet::new();
     for id in order {
-        let dep_blocked = graph.dependencies_of(&id).iter().any(|dep| {
-            plan.iter().any(|p| {
-                &p.id == dep
-                    && p.skip_reason
-                        .as_deref()
-                        .is_some_and(|r| r != "already running")
-            })
-        });
+        let dep_blocked = graph
+            .dependencies_of(&id)
+            .iter()
+            .any(|dep| blocking.contains(dep));
         let skip_reason = if blocked.contains(&id) {
             Some("a dependency failed; fix it before starting this".into())
         } else if dep_blocked {
@@ -389,6 +400,12 @@ pub fn start_plan(
                 }
             }
         };
+        if skip_reason
+            .as_deref()
+            .is_some_and(|r| r != "already running")
+        {
+            blocking.insert(id.clone());
+        }
         plan.push(PlannedStart { id, skip_reason });
     }
     Ok(plan)
@@ -464,13 +481,34 @@ pub enum RestartDecision {
 }
 
 impl RestartPolicy {
+    /// A policy is only meaningful with a non-zero base delay and
+    /// a cap at least the base: base 0 is a zero-delay restart
+    /// loop, and max < base makes the stated cap a lie.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.base_delay_secs == 0 {
+            return Err("restart base delay must be at least 1s".into());
+        }
+        if self.max_delay_secs < self.base_delay_secs {
+            return Err(format!(
+                "restart max delay {}s is below base delay {}s",
+                self.max_delay_secs, self.base_delay_secs
+            ));
+        }
+        Ok(())
+    }
+
     /// Delay before restart attempt `attempt` (1-based): base,
-    /// doubling, capped. Saturating so huge attempts cannot wrap.
+    /// doubling, capped at `max_delay_secs` (a hard ceiling, never
+    /// raised to the base). Saturating so huge attempts cannot
+    /// wrap; an unvalidated zero base/cap floors at 1s here so a
+    /// struct literal can never mint a zero-delay loop, while
+    /// [`Self::validate`]/[`Self::decide`] refuse it outright.
     pub fn delay_for_attempt(&self, attempt: u32) -> u64 {
         let shift = attempt.saturating_sub(1).min(32);
         self.base_delay_secs
+            .max(1)
             .saturating_mul(1u64 << shift)
-            .min(self.max_delay_secs.max(self.base_delay_secs))
+            .min(self.max_delay_secs.max(1))
     }
 
     /// Decide after an exit. `restarts_so_far` counts consecutive
@@ -481,6 +519,11 @@ impl RestartPolicy {
         restarts_so_far: u32,
         uptime_secs: u64,
     ) -> RestartDecision {
+        if let Err(e) = self.validate() {
+            return RestartDecision::GiveUp {
+                reason: format!("invalid restart policy ({e}); leaving it failed for a human"),
+            };
+        }
         let wanted = match self.mode {
             RestartMode::Never => false,
             RestartMode::OnFailure => !exit_success,
@@ -533,6 +576,13 @@ impl RestartPolicy {
 /// plain seconds and `Ns`/`Nmin` are handled, anything else keeps
 /// the default delay rather than guessing.
 pub fn parse_restart_policy(show_text: &str) -> RestartPolicy {
+    parse_restart_policy_checked(show_text).0
+}
+
+/// As [`parse_restart_policy`], plus whether input past the
+/// 4096-line cap was dropped (a later Restart=/RestartSec= line
+/// may have been missed, so the policy is a prefix reading).
+pub fn parse_restart_policy_checked(show_text: &str) -> (RestartPolicy, bool) {
     // systemd's default is Restart=no: a missing/malformed
     // Restart= must not invent an on-failure rapid-restart policy.
     let mut policy = RestartPolicy {
@@ -543,7 +593,8 @@ pub fn parse_restart_policy(show_text: &str) -> RestartPolicy {
     // key later in hostile `show` text must not replace the real
     // restart mode/delay with a spoofed one.
     let mut seen: HashSet<&str> = HashSet::new();
-    for line in show_text.split('\n').take(4096) {
+    let mut lines = show_text.split('\n');
+    for line in lines.by_ref().take(4096) {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
@@ -572,7 +623,8 @@ pub fn parse_restart_policy(show_text: &str) -> RestartPolicy {
             _ => {}
         }
     }
-    policy
+    let truncated = lines.any(|l| !l.is_empty());
+    (policy, truncated)
 }
 
 /// Canonical unsigned spelling: digits only, no sign, no leading
@@ -588,6 +640,7 @@ fn parse_canonical_u64(s: &str) -> Option<u64> {
     s.parse().ok()
 }
 
+#[cfg(test)]
 fn parse_systemd_span_secs(s: &str) -> Option<u64> {
     // Exact parser: an overflowing span is refused, not wrapped.
     match parse_systemd_span_secs_inner(s) {
@@ -1019,5 +1072,108 @@ mod resume1_guard_tests {
         assert_eq!(p.base_delay_secs, 1);
         let p = parse_restart_policy("Restart=always\nRestartSec=500ms\n");
         assert_eq!(p.base_delay_secs, 1);
+    }
+}
+
+#[cfg(test)]
+mod services3_resume1_tests {
+    use super::*;
+
+    #[test]
+    fn stop_order_deterministic_for_independent_services() {
+        let mut g = DependencyGraph::new();
+        for id in ["z.service", "m.service", "a.service", "q.service"] {
+            g.add_service(id).unwrap();
+        }
+        g.add_dependency("app.service", "db.service").unwrap();
+        let targets = [
+            "z.service",
+            "m.service",
+            "a.service",
+            "q.service",
+            "db.service",
+        ];
+        let first = g.stop_order(&targets, &HashMap::new()).unwrap();
+        for _ in 0..8 {
+            assert_eq!(g.stop_order(&targets, &HashMap::new()).unwrap(), first);
+        }
+        // Sorted start order reversed: independent ids descend,
+        // app still stops before the db it needs.
+        assert_eq!(
+            first,
+            vec![
+                "z.service",
+                "q.service",
+                "m.service",
+                "app.service",
+                "db.service",
+                "a.service"
+            ]
+        );
+    }
+
+    #[test]
+    fn restart_policy_validation_and_hard_cap() {
+        let zero_base = RestartPolicy {
+            base_delay_secs: 0,
+            ..RestartPolicy::default()
+        };
+        assert!(zero_base.validate().is_err());
+        assert!(matches!(
+            zero_base.decide(false, 0, 0),
+            RestartDecision::GiveUp { .. }
+        ));
+        assert!(zero_base.delay_for_attempt(1) >= 1, "never zero-delay");
+        let cap_below_base = RestartPolicy {
+            base_delay_secs: 30,
+            max_delay_secs: 10,
+            ..RestartPolicy::default()
+        };
+        assert!(cap_below_base.validate().is_err());
+        // Cap is a hard ceiling, not raised to the base.
+        assert_eq!(cap_below_base.delay_for_attempt(1), 10);
+        assert_eq!(cap_below_base.delay_for_attempt(5), 10);
+        assert!(RestartPolicy::default().validate().is_ok());
+        assert!(parse_restart_policy("Restart=always\nRestartSec=0\n")
+            .validate()
+            .is_ok());
+    }
+
+    #[test]
+    fn parse_truncation_is_signalled() {
+        let many: Vec<String> = (0..300).map(|i| format!("u{i}.service")).collect();
+        let d = parse_systemd_dependencies(&format!("Requires={}\n", many.join(" ")));
+        assert_eq!(d.requires.len(), 256);
+        assert!(d.truncated);
+        let d = parse_systemd_dependencies("Requires=db.service\n");
+        assert!(!d.truncated);
+        let filler = "X=y\n".repeat(5000);
+        let d = parse_systemd_dependencies(&format!("{filler}Requires=db.service\n"));
+        assert!(d.truncated);
+        let (p, truncated) = parse_restart_policy_checked(&format!("{filler}Restart=always\n"));
+        assert!(truncated);
+        assert_eq!(p.mode, RestartMode::Never, "past-cap line not read");
+        let (_, truncated) = parse_restart_policy_checked("Restart=always\n");
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn start_plan_wide_graph_blocking_lookup() {
+        // Wide fan-in: every dependent blocked by the paused root,
+        // planned via the HashSet (behaviour pin for the refactor).
+        let mut g = DependencyGraph::new();
+        let mut states = HashMap::new();
+        states.insert("root.service".to_string(), ServiceState::Paused);
+        let mut targets: Vec<String> = Vec::new();
+        for i in 0..200 {
+            let id = format!("w{i}.service");
+            g.add_dependency(&id, "root.service").unwrap();
+            states.insert(id.clone(), ServiceState::Stopped);
+            targets.push(id);
+        }
+        let refs: Vec<&str> = targets.iter().map(String::as_str).collect();
+        let plan = start_plan(&g, &refs, &states).unwrap();
+        assert_eq!(plan.len(), 201);
+        assert!(plan.iter().all(|p| p.skip_reason.is_some()));
     }
 }

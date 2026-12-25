@@ -386,19 +386,67 @@ pub struct GraphReport {
     pub wanted_by_units: BTreeMap<String, Vec<String>>,
 }
 
+/// Input caps for [`analyse_graph`]: the caller may hand in an
+/// arbitrarily large/hostile unit set (directly constructed
+/// `UnitFile`s bypass the parser's own caps), and every phase
+/// below clones ids/edges into the report. Units past the cap,
+/// dependency entries past the per-list/total caps, and ids
+/// longer than systemd's 255-byte unit-name limit are not
+/// analysed. The caps sit well above a real unit set (and the
+/// 20k-deep chain the iterative DFS is tested with).
+const MAX_GRAPH_UNITS: usize = 32_768;
+const MAX_GRAPH_DEPS_PER_LIST: usize = 1_024;
+const MAX_GRAPH_DEPS_TOTAL: usize = 1_048_576;
+const MAX_GRAPH_CYCLES: usize = 64;
+
+/// One unit's dependency lists, truncated to the caps above.
+/// Every graph phase reads this same view, so a truncated edge
+/// is absent consistently (never present for cycle detection
+/// but absent from the start order, or vice versa).
+struct GraphUnit<'a> {
+    id: &'a str,
+    requires: &'a [String],
+    wants: &'a [String],
+    after: &'a [String],
+    before: &'a [String],
+    conflicts: &'a [String],
+}
+
 pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
     // Duplicate ids: first definition wins (systemd precedence).
     // Analysing both would double-count edges and let the later
     // copy silently overwrite the earlier one's dependencies.
+    fn capped<'a>(list: &'a [String], budget: &mut usize) -> &'a [String] {
+        let n = list.len().min(MAX_GRAPH_DEPS_PER_LIST).min(*budget);
+        *budget -= n;
+        &list[..n]
+    }
     let mut seen_ids: HashSet<&str> = HashSet::new();
-    let units: Vec<&UnitFile> = units
-        .iter()
-        .filter(|u| seen_ids.insert(u.id.as_str()))
-        .collect();
-    let units: &[&UnitFile] = &units;
-    let present: HashSet<&str> = units.iter().map(|u| u.id.as_str()).collect();
+    let mut budget = MAX_GRAPH_DEPS_TOTAL;
+    let mut capped_units: Vec<GraphUnit<'_>> = Vec::new();
+    for u in units {
+        if capped_units.len() >= MAX_GRAPH_UNITS {
+            break;
+        }
+        if u.id.len() > 255 || !seen_ids.insert(u.id.as_str()) {
+            continue;
+        }
+        capped_units.push(GraphUnit {
+            id: u.id.as_str(),
+            requires: capped(&u.requires, &mut budget),
+            wants: capped(&u.wants, &mut budget),
+            after: capped(&u.after, &mut budget),
+            before: capped(&u.before, &mut budget),
+            conflicts: capped(&u.conflicts, &mut budget),
+        });
+    }
+    let units: &[GraphUnit<'_>] = &capped_units;
+    let present: HashSet<&str> = units.iter().map(|u| u.id).collect();
     let mut report = GraphReport::default();
     let mut seen_missing: BTreeSet<(String, String)> = BTreeSet::new();
+    // HashSet dedup: a Vec::contains per conflict is quadratic
+    // on a dense Conflicts= set.
+    let mut conflict_pairs: HashSet<(String, String)> = HashSet::new();
     for u in units {
         for dep in u
             .requires
@@ -407,8 +455,14 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
             .chain(u.after.iter())
             .chain(u.before.iter())
         {
-            if !present.contains(dep.as_str()) && seen_missing.insert((u.id.clone(), dep.clone())) {
-                report.missing.push((u.id.clone(), dep.clone()));
+            // Over-long dep names are not plausible unit ids;
+            // cloning them into the report is the blow-up the
+            // input caps exist to prevent.
+            if dep.len() <= 255
+                && !present.contains(dep.as_str())
+                && seen_missing.insert((u.id.to_string(), dep.clone()))
+            {
+                report.missing.push((u.id.to_string(), dep.clone()));
             }
         }
         for dep in u.requires.iter().chain(u.wants.iter()) {
@@ -417,28 +471,26 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
                     .wanted_by_units
                     .entry(dep.clone())
                     .or_default()
-                    .push(u.id.clone());
+                    .push(u.id.to_string());
             }
         }
-        for c in &u.conflicts {
+        for c in u.conflicts {
             if present.contains(c.as_str()) {
                 // Conflicts= is asymmetric in unit files; report
                 // the normalised pair whichever side declares it
                 // (the old u.id <= c guard dropped b->a pairs).
-                let pair = if u.id.as_str() < c.as_str() {
-                    (u.id.clone(), c.clone())
+                let pair = if u.id < c.as_str() {
+                    (u.id.to_string(), c.clone())
                 } else {
-                    (c.clone(), u.id.clone())
+                    (c.clone(), u.id.to_string())
                 };
-                if !report.conflicts.contains(&pair) {
-                    report.conflicts.push(pair);
-                }
+                conflict_pairs.insert(pair);
             }
         }
     }
     report.missing.sort();
+    report.conflicts = conflict_pairs.into_iter().collect();
     report.conflicts.sort();
-    report.conflicts.dedup();
     for v in report.wanted_by_units.values_mut() {
         v.sort();
         v.dedup();
@@ -459,12 +511,12 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
             .collect();
         deps.sort();
         deps.dedup();
-        edges.insert(u.id.as_str(), deps);
+        edges.insert(u.id, deps);
     }
     for u in units {
-        for dep in &u.before {
+        for dep in u.before {
             if present.contains(dep.as_str()) {
-                edges.entry(dep.as_str()).or_default().push(u.id.as_str());
+                edges.entry(dep.as_str()).or_default().push(u.id);
             }
         }
     }
@@ -479,7 +531,7 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
     }
     let mut marks: HashMap<&str, Mark> = HashMap::new();
     let mut seen_cycles: HashSet<Vec<String>> = HashSet::new();
-    let mut ids: Vec<&str> = units.iter().map(|u| u.id.as_str()).collect();
+    let mut ids: Vec<&str> = units.iter().map(|u| u.id).collect();
     ids.sort();
     ids.dedup();
     // Iterative DFS: deep chains must not overflow the call stack,
@@ -499,12 +551,21 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
                 let dep = deps[idx];
                 match marks.get(dep) {
                     Some(Mark::Visiting) => {
-                        if let Some(&p) = pos.get(dep) {
-                            let mut cycle: Vec<String> =
-                                stack[p..].iter().map(|(n, _)| n.to_string()).collect();
-                            cycle.push(dep.to_string());
-                            if report.cycles.len() < 64 && seen_cycles.insert(cycle.clone()) {
-                                report.cycles.push(cycle);
+                        // Build/clone the cycle path only while
+                        // under the cap: a dense cyclic graph has
+                        // a back edge per node, and materialising
+                        // a Vec<String> for each one past the cap
+                        // (or for an already-seen cycle) is the
+                        // quadratic blow-up the cap exists to stop.
+                        if report.cycles.len() < MAX_GRAPH_CYCLES {
+                            if let Some(&p) = pos.get(dep) {
+                                let mut cycle: Vec<String> =
+                                    stack[p..].iter().map(|(n, _)| n.to_string()).collect();
+                                cycle.push(dep.to_string());
+                                if !seen_cycles.contains(&cycle) {
+                                    seen_cycles.insert(cycle.clone());
+                                    report.cycles.push(cycle);
+                                }
                             }
                         }
                     }
@@ -530,14 +591,14 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
         let mut followers: HashMap<&str, Vec<&str>> = HashMap::new();
         let mut kahn_edges: BTreeSet<(&str, &str)> = BTreeSet::new();
         for u in units {
-            for dep in &u.after {
+            for dep in u.after {
                 if present.contains(dep.as_str()) {
-                    kahn_edges.insert((dep.as_str(), u.id.as_str()));
+                    kahn_edges.insert((dep.as_str(), u.id));
                 }
             }
-            for dep in &u.before {
+            for dep in u.before {
                 if present.contains(dep.as_str()) {
-                    kahn_edges.insert((u.id.as_str(), dep.as_str()));
+                    kahn_edges.insert((u.id, dep.as_str()));
                 }
             }
         }
@@ -725,16 +786,23 @@ fn expand_field(field: &str, lo: u32, hi: u32) -> Option<BTreeSet<u32>> {
     let mut out = BTreeSet::new();
     for part in field.split(',') {
         let (range, step) = match part.split_once('/') {
-            Some((r, s)) => (r, num(s).filter(|v| *v > 0)?),
-            None => (part, 1),
+            Some((r, s)) => (r, Some(num(s).filter(|v| *v > 0)?)),
+            None => (part, None),
         };
+        let has_step = step.is_some();
+        let step = step.unwrap_or(1);
         let (a, b) = if range == "*" {
             (lo, hi)
         } else if let Some((a, b)) = range.split_once("..") {
             (num(a)?, num(b)?)
         } else {
             let v: u32 = num(range)?;
-            (v, v)
+            // systemd single-value step: `0/15` in the minute
+            // field is 0,15,30,45 — the value is the start of
+            // a stepped run to the field maximum, not a lone
+            // value with a decorative step. Without a step it
+            // stays a single value.
+            (v, if has_step { hi } else { v })
         };
         if a < lo || b > hi || a > b {
             return None;
@@ -1780,5 +1848,91 @@ mod proof166_tests {
         ] {
             assert!(parse_on_calendar(bad).is_err(), "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod resume_services3_tests {
+    use super::*;
+    use crate::unitfiles::UnitFile;
+
+    #[test]
+    fn calendar_single_value_step_expands_to_field_max() {
+        // systemd: `0/15` is a stepped run 0..max, not just {0}.
+        let spec = parse_on_calendar("*-*-* *:0/15").unwrap();
+        assert_eq!(spec.minutes, [0, 15, 30, 45].into_iter().collect());
+        let spec = parse_on_calendar("*-*-* 2/6:5/20").unwrap();
+        assert_eq!(spec.hours, [2, 8, 14, 20].into_iter().collect());
+        assert_eq!(spec.minutes, [5, 25, 45].into_iter().collect());
+        // No step stays a single value; range/wildcard steps unchanged.
+        assert_eq!(
+            parse_on_calendar("*-*-* 05:07").unwrap().minutes,
+            [7].into_iter().collect()
+        );
+        assert_eq!(
+            parse_on_calendar("*-*-* *:10..50/20").unwrap().minutes,
+            [10, 30, 50].into_iter().collect()
+        );
+        assert_eq!(
+            parse_on_calendar("*-*-* *:*/15").unwrap().minutes,
+            [0, 15, 30, 45].into_iter().collect()
+        );
+        // Next elapse uses the expanded set.
+        let after = days_from_civil(2026, 12, 18) * 86_400 + 11 * 3600 + 7 * 60;
+        assert_eq!(
+            format_epoch_utc(next_elapse_utc("*-*-* *:0/15", after).unwrap().unwrap()),
+            "2026-12-18 11:15:00 UTC"
+        );
+        // Out-of-range start and zero step still refused.
+        assert!(parse_on_calendar("*-*-* *:60/15").is_err());
+        assert!(parse_on_calendar("*-*-* *:0/0").is_err());
+    }
+
+    #[test]
+    fn graph_conflicts_dedup_and_input_caps() {
+        // Repeated/mutual conflict declarations are one pair.
+        let mut a = UnitFile {
+            id: "a.service".into(),
+            ..Default::default()
+        };
+        a.conflicts = vec!["b.service".to_string(); 100];
+        let mut b = UnitFile {
+            id: "b.service".into(),
+            ..Default::default()
+        };
+        b.conflicts = vec!["a.service".to_string(); 100];
+        assert_eq!(
+            analyse_graph(&[a, b]).conflicts,
+            vec![("a.service".to_string(), "b.service".to_string())]
+        );
+        // Per-list dep cap: 2000 wants entries analyse as 1024.
+        let mut big = UnitFile {
+            id: "big.service".into(),
+            ..Default::default()
+        };
+        big.wants = (0..2000).map(|i| format!("m{i}.service")).collect();
+        assert_eq!(analyse_graph(&[big]).missing.len(), MAX_GRAPH_DEPS_PER_LIST);
+        // Unit cap: units past MAX_GRAPH_UNITS are not analysed.
+        let many: Vec<UnitFile> = (0..MAX_GRAPH_UNITS + 10)
+            .map(|i| UnitFile {
+                id: format!("u{i}.service"),
+                ..Default::default()
+            })
+            .collect();
+        assert_eq!(analyse_graph(&many).start_order.len(), MAX_GRAPH_UNITS);
+        // Cycle report is capped even with a cycle per unit.
+        let cyclic: Vec<UnitFile> = (0..200)
+            .map(|i| {
+                let mut u = UnitFile {
+                    id: format!("c{i}.service"),
+                    ..Default::default()
+                };
+                u.after = vec![format!("c{i}.service")];
+                u
+            })
+            .collect();
+        let r = analyse_graph(&cyclic);
+        assert_eq!(r.cycles.len(), MAX_GRAPH_CYCLES);
+        assert!(r.start_order.is_empty());
     }
 }
