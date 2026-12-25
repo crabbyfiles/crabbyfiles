@@ -674,7 +674,7 @@ fn marker_text(
     // stays one-field-per-line parseable.
     let source: String = source
         .chars()
-        .filter(|c| *c != '\n' && *c != '\r')
+        .filter(|c| !c.is_control() && !crate::is_format_char(*c))
         .collect();
     format!(
         "crabby-store-staged v1\napp: {app_id}\nversion: {}\nsha256: {sha256_hex}\nsize: {size}\nsource: {source}\n",
@@ -766,6 +766,17 @@ fn verify_bytes(entry: &ManifestEntry, bytes: &[u8]) -> Result<()> {
 fn verify_file(path: &Path, sha256_hex: &str, size: u64) -> Result<()> {
     // Streaming: a 512 MiB artifact must not be loaded whole
     // just to re-hash it (install does this three times).
+    // A symlinked artifact is refused even when its target
+    // hashes correctly: bytes reached through a planted link
+    // are not the store's staged/installed tree (the batch
+    // installer's verify_file already refuses them).
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return invalid(format!(
+            "artifact {} is not a regular file (symlinks refused)",
+            path.display()
+        ));
+    }
     let mut file = fs::File::open(path)?;
     let mut hasher = foundation::crypto::Sha256::new();
     let mut buf = [0u8; 64 * 1024];
@@ -911,6 +922,18 @@ pub fn stage_artifact_bytes(
     if entry.size_bytes > MAX_ARTIFACT_BYTES {
         return invalid(format!("artifact for {} exceeds size cap", entry.app_id));
     }
+    // The source label lands verbatim in the staged marker,
+    // whose parser refuses control/format characters and
+    // which pending_staged reads under a size bound: refuse
+    // here rather than staging an install that can never be
+    // read back.
+    if source_label.chars().count() > crate::MAX_ARTIFACT_URL_CHARS
+        || source_label
+            .chars()
+            .any(|c| c.is_control() || crate::is_format_char(c))
+    {
+        return invalid("source label is not marker-safe");
+    }
     verify_bytes(entry, bytes)?;
     ensure_no_symlink_components(stage_root, &entry.app_id, &entry.version)?;
     let dir = stage_dir_for(stage_root, &entry.app_id, &entry.version)?;
@@ -956,10 +979,28 @@ pub fn pending_staged(
     ensure_no_symlink_components(stage_root, app_id, version)?;
     let dir = stage_dir_for(stage_root, app_id, version)?;
     let marker_path = dir.join("staged.txt");
-    if !marker_path.is_file() {
-        return Ok(None);
+    let marker_meta = match fs::symlink_metadata(&marker_path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if marker_meta.file_type().is_symlink() || !marker_meta.is_file() {
+        return invalid("staged marker is not a regular file (symlinks refused)");
     }
-    let text = fs::read_to_string(&marker_path)?;
+    // Bounded read: a planted multi-gigabyte marker must not
+    // be slurped whole before parse_marker can refuse it.
+    let text = {
+        use std::io::Read as _;
+        let mut buf = Vec::new();
+        fs::File::open(&marker_path)?
+            .take(64 * 1024 + 1)
+            .read_to_end(&mut buf)?;
+        if buf.len() > 64 * 1024 {
+            return invalid("staged marker is oversized; refusing");
+        }
+        String::from_utf8(buf)
+            .map_err(|_| RemoteError::Invalid("staged marker is not UTF-8".into()))?
+    };
     let (m_app, m_version, sha, size) = parse_marker(&text, "crabby-store-staged v1")?;
     if m_app != app_id || m_version != *version {
         return invalid("staged marker does not match requested app/version");
@@ -1123,7 +1164,24 @@ fn resolve_relative(base: &Path, rel: &str) -> Result<PathBuf> {
     {
         return invalid(format!("relative artifact path escapes base: {rel:?}"));
     }
-    Ok(base.join(rel_path))
+    // Component checks cannot see a symlink planted inside
+    // the base pointing out of it ("artifacts -> /elsewhere"
+    // or a linked file): canonicalize both sides and require
+    // containment, so a relative signed path can only ever
+    // name bytes under the distribution directory the caller
+    // chose. The hash check would catch wrong bytes, but the
+    // read itself must not leave the base.
+    let joined = base.join(rel_path);
+    let canonical_base =
+        fs::canonicalize(base).map_err(|e| RemoteError::Io(format!("{}: {e}", base.display())))?;
+    let canonical = fs::canonicalize(&joined)
+        .map_err(|e| RemoteError::Io(format!("{}: {e}", joined.display())))?;
+    if !canonical.starts_with(&canonical_base) {
+        return invalid(format!(
+            "relative artifact path escapes base through a symlink: {rel:?}"
+        ));
+    }
+    Ok(canonical)
 }
 
 fn read_file_with_progress(
@@ -2835,5 +2893,58 @@ mod tests {
         assert!(uninstall_artifact(&install_link, &entry.app_id, &entry.version).is_err());
         assert!(victim.join("artifact.bin").exists());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_artifact_symlink_escape_and_marker_symlink_refused() {
+        let dir = temp_dir("symlink-escape");
+        let base = dir.join("dist");
+        let outside = dir.join("outside");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let artifact = b"artifact-bytes";
+        fs::write(outside.join("app.zip"), artifact).unwrap();
+        // A linked file and a linked directory inside the
+        // distribution base must not let a relative signed
+        // path read outside it.
+        std::os::unix::fs::symlink(outside.join("app.zip"), base.join("app.zip")).unwrap();
+        assert!(resolve_relative(&base, "app.zip").is_err());
+        std::os::unix::fs::symlink(&outside, base.join("linked")).unwrap();
+        assert!(resolve_relative(&base, "linked/app.zip").is_err());
+        // A real file inside the base still resolves.
+        fs::write(base.join("real.zip"), artifact).unwrap();
+        assert!(resolve_relative(&base, "real.zip").is_ok());
+
+        // Staged marker/artifact symlinks refuse in
+        // pending_staged even when the target is genuine.
+        let entry = entry_for("real.zip".into(), artifact);
+        let stage_root = dir.join("stage");
+        let staged = stage_artifact_bytes(&entry, artifact, &stage_root, "real.zip").unwrap();
+        assert!(pending_staged(&stage_root, &entry.app_id, &entry.version)
+            .unwrap()
+            .is_some());
+        let marker = staged.stage_dir.join("staged.txt");
+        let marker_copy = dir.join("marker-copy.txt");
+        fs::copy(&marker, &marker_copy).unwrap();
+        fs::remove_file(&marker).unwrap();
+        std::os::unix::fs::symlink(&marker_copy, &marker).unwrap();
+        assert!(pending_staged(&stage_root, &entry.app_id, &entry.version).is_err());
+        fs::remove_file(&marker).unwrap();
+        fs::copy(&marker_copy, &marker).unwrap();
+        let artifact_copy = dir.join("artifact-copy.bin");
+        fs::copy(&staged.staged_path, &artifact_copy).unwrap();
+        fs::remove_file(&staged.staged_path).unwrap();
+        std::os::unix::fs::symlink(&artifact_copy, &staged.staged_path).unwrap();
+        assert!(pending_staged(&stage_root, &entry.app_id, &entry.version).is_err());
+
+        // A marker-unsafe source label refuses before staging
+        // instead of writing a marker pending_staged rejects.
+        assert!(
+            stage_artifact_bytes(&entry, artifact, &dir.join("stage2"), "bad\u{200b}label")
+                .is_err()
+        );
+        assert!(!dir.join("stage2").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

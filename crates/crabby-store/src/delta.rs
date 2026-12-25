@@ -304,7 +304,12 @@ pub fn apply_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>> {
         });
     }
     let mut at = HEADER_LEN;
-    let mut out: Vec<u8> = Vec::with_capacity(header.target_len as usize);
+    // Cap the up-front allocation: the header is untrusted
+    // until the target hash verifies, so a 92-byte delta
+    // declaring a 512 MiB target must not force a 512 MiB
+    // allocation before a single op is checked. The vec
+    // grows as verified ops actually produce bytes.
+    let mut out: Vec<u8> = Vec::with_capacity((header.target_len as usize).min(1024 * 1024));
     while (out.len() as u64) < header.target_len {
         let Some(&tag) = delta.get(at) else {
             return invalid("delta ends before target is complete");
@@ -479,6 +484,18 @@ mod tests {
         d.push(OP_LITERAL);
         d.extend_from_slice(&11u64.to_le_bytes());
         d.extend_from_slice(b"0123456789X");
+        assert!(apply_delta(&base, &d).is_err());
+    }
+
+    #[test]
+    fn crafted_huge_target_header_refused_without_preallocating_it() {
+        // Header declares the 512 MiB cap but carries no ops:
+        // apply must refuse on the missing ops, not allocate
+        // the declared target first.
+        let base = b"base".to_vec();
+        let mut d = create_delta(&base, b"target");
+        d[8 + 8 + 32..8 + 8 + 32 + 8].copy_from_slice(&MAX_ARTIFACT_BYTES.to_le_bytes());
+        d.truncate(HEADER_LEN);
         assert!(apply_delta(&base, &d).is_err());
     }
 }

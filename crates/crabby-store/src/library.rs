@@ -318,11 +318,19 @@ fn unknown_finding(
 /// once, no unknown lines except `source:`, canonical
 /// version/size/hash spellings, bounded size.
 fn parse_marker(text: &str, header: &str) -> Result<(String, Version, String, u64), String> {
+    // Same writer grammar as remote::parse_marker: LF
+    // endings, final LF, exactly one control/format-free
+    // source line. The audit must not call a marker
+    // self-consistent that pending_staged would refuse.
+    if !text.ends_with('\n') || text.contains('\r') {
+        return Err("bad marker grammar".into());
+    }
     let mut lines = text.lines();
     if lines.next() != Some(header) {
         return Err("bad header".into());
     }
-    let (mut app, mut version, mut sha, mut size) = (None, None, None, None);
+    let (mut app, mut version, mut sha, mut size, mut source_seen) =
+        (None, None, None, None, false);
     for line in lines {
         let slot = if let Some(v) = line.strip_prefix("app: ") {
             app.replace(v.to_string()).map(|_| ())
@@ -346,7 +354,14 @@ fn parse_marker(text: &str, header: &str) -> Result<(String, Version, String, u6
                     .ok_or("bad size")?,
             )
             .map(|_| ())
-        } else if line.starts_with("source: ") {
+        } else if let Some(v) = line.strip_prefix("source: ") {
+            if source_seen
+                || v.chars()
+                    .any(|c| c.is_control() || crate::is_format_char(c))
+            {
+                return Err("bad marker source".into());
+            }
+            source_seen = true;
             None
         } else {
             return Err(format!("unknown line {line:?}"));
@@ -380,7 +395,10 @@ fn hash_file(path: &Path) -> Result<(String, u64), String> {
             break;
         }
         hasher.update(&buf[..n]);
-        len += n as u64;
+        len = len.saturating_add(n as u64);
+        if len > MAX_ARTIFACT_BYTES {
+            return Err("artifact exceeds the size cap; not hashed further".into());
+        }
     }
     Ok((hex_encode(&hasher.finalize()), len))
 }
@@ -1100,5 +1118,25 @@ mod tests {
         assert_eq!(audit.findings[0].integrity, Integrity::MissingMarker);
         assert!(audit.findings[0].needs_attention());
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn marker_grammar_matches_remote_parser() {
+        let good = format!(
+            "crabby-store-installed v1\napp: com.example.app\nversion: 1.0.0\nsha256: {}\nsize: 3\nsource: staged\n",
+            "a".repeat(64)
+        );
+        assert!(parse_marker(&good, "crabby-store-installed v1").is_ok());
+        assert!(parse_marker(&good.replace('\n', "\r\n"), "crabby-store-installed v1").is_err());
+        assert!(parse_marker(
+            &format!("{good}source: again\n"),
+            "crabby-store-installed v1"
+        )
+        .is_err());
+        assert!(parse_marker(
+            &good.replace("source: staged", "source: bad\u{200b}label"),
+            "crabby-store-installed v1"
+        )
+        .is_err());
     }
 }
