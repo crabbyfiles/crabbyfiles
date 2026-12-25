@@ -478,10 +478,19 @@ fn esc(s: &str) -> String {
 }
 
 fn unesc(s: &str) -> String {
+    // Lowercase hex is the same escape (`%7c` for `|`):
+    // esc() escapes a literal `%` to `%25`, so a literal
+    // `%7c` in a value arrives as `%257c` and the lowercase
+    // forms cannot be mistaken for data. They decode
+    // before `%25`, exactly like the uppercase forms, and
+    // `%0d`/`%0a` land on the same refused control chars.
     s.replace("%09", "\t")
         .replace("%0D", "\r")
+        .replace("%0d", "\r")
         .replace("%0A", "\n")
+        .replace("%0a", "\n")
         .replace("%7C", "|")
+        .replace("%7c", "|")
         .replace("%25", "%")
 }
 
