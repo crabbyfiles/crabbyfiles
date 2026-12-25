@@ -1001,6 +1001,23 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
         {
             return true;
         }
+        // A complete mailbox after '<' whose '>' has not
+        // arrived yet (`Maya <maya@example.com`, also with a
+        // closed trailing tag stripped above) is complete
+        // enough for a resync point: a comment/quote/tag
+        // opening now is trailing material inside a broken
+        // angle-addr, not part of the mailbox, so an
+        // unterminated tail must not swallow the neighbours
+        // after its first separator. The broken entry itself
+        // still keeps its closed reading (refused: the '>'
+        // never came); only neighbours are recovered. An
+        // incomplete mailbox after '<' earns no resync.
+        if stripped
+            .rsplit_once('<')
+            .is_some_and(|(_, mailbox)| is_valid_email(mailbox.trim_matches([' ', '\t'])))
+        {
+            return true;
+        }
         // A bracket inside quoted tag content closes the
         // tag early in the scanner (`[Ops "x]y"]`: the ']'
         // pops the tag, so the closing '"' then opens a
@@ -12599,6 +12616,116 @@ mod address_list_corpus_912_tests {
                 expected.push(format!("post{i}@example.com"));
             }
             assert_eq!(emails(&raw), expected, "input {raw:?}");
+        }
+    }
+
+    /// Issue #912 follow-up: a comment, quote, or display tag
+    /// opened inside an unclosed angle-addr, after a complete
+    /// mailbox whose '>' never arrives, must not swallow the
+    /// neighbours after it. The broken entry itself stays
+    /// dropped whole (its '>' is missing, so it is not
+    /// trusted); only the entries after the first separator
+    /// inside the unterminated tail are recovered. A mailbox
+    /// that is not yet complete before the opener earns no
+    /// resync point, and closed comment/quote/tag data inside
+    /// the angle-addr is never extracted.
+    #[test]
+    fn issue912_unterminated_tail_inside_angle_addr_resyncs() {
+        let cases: &[(&str, &[&str])] = &[
+            // Comment / quote / tag openers inside the
+            // unclosed angle-addr.
+            (
+                "Maya <maya@example.com (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "Maya <maya@example.com \"tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "Maya <maya@example.com [Ops, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // A closed tag inside the angle-addr does not
+            // make the mailbox incomplete again.
+            (
+                "Maya <maya@example.com [Ops] (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // ';' separators resync the same way.
+            (
+                "Maya <maya@example.com (tag; sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "Maya <maya@example.com \"tag; sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "Maya <maya@example.com [Ops; sam@example.com",
+                &["sam@example.com"],
+            ),
+            // Neighbours before and after survive.
+            (
+                "lee@example.com, Maya <maya@example.com (tag, sam@example.com, bob@example.com",
+                &["lee@example.com", "sam@example.com", "bob@example.com"],
+            ),
+            // No display name, quoted local part, and domain
+            // literal are all complete mailboxes after '<'.
+            (
+                "<maya@example.com (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "Maya <\"a b\"@example.com (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "Maya <maya@[127.0.0.1] (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // Group member: the group ';' and what follows
+            // the resync separator both survive.
+            (
+                "Team: Maya <maya@example.com (tag, sam@example.com;",
+                &["sam@example.com"],
+            ),
+            (
+                "Team: Maya <maya@example.com (tag, sam@example.com;, lee@example.com",
+                &["sam@example.com", "lee@example.com"],
+            ),
+            // Closed comment inside the angle-addr is
+            // unchanged: the entry parses, the comment data
+            // is not extracted, the neighbour survives.
+            (
+                "Maya <maya@example.com (tag, sam@example.com)>, bob@example.com",
+                &["maya@example.com", "bob@example.com"],
+            ),
+            // Closed quote / tag inside the angle-addr
+            // harvest no phantom address from their data.
+            (
+                "Maya <maya@example.com \"tag, sam@example.com\">, bob@example.com",
+                &["bob@example.com"],
+            ),
+            (
+                "Maya <maya@example.com [Ops, sam@example.com]>, bob@example.com",
+                &["bob@example.com"],
+            ),
+            // Incomplete mailbox before the opener: no
+            // resync point, the tail stays untrusted.
+            ("Maya <maya@example (tag, sam@example.com", &[]),
+            ("Maya <maya@example \"tag, sam@example.com", &[]),
+            ("Maya <maya@example [Ops, sam@example.com", &[]),
+            // No separator inside the unterminated tail:
+            // dropped whole, completed neighbours kept.
+            ("Maya <maya@example.com (tag", &[]),
+            (
+                "lee@example.com, Maya <maya@example.com (tag",
+                &["lee@example.com"],
+            ),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(emails(raw), *expected, "input {raw:?}");
         }
     }
 }
