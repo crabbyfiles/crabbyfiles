@@ -1930,7 +1930,13 @@ pub fn valid_username_strict(s: &str) -> bool {
 /// Parse `passwd -S <user>`: `user P 01/01/2026 0 99999 7 -1`
 /// (P = password set, L = locked, NP = no password).
 pub fn parse_passwd_status(stdout: &str) -> Option<&'static str> {
-    match stdout.split_whitespace().nth(1)? {
+    // Complete shape only (proof31): a truncated line or a
+    // garbage username is not a definite status.
+    let f: Vec<&str> = stdout.split_whitespace().collect();
+    if f.len() != 7 || !valid_username_strict(f[0]) {
+        return None;
+    }
+    match f[1] {
         "P" => Some("password set (PAM)"),
         "L" => Some("password locked"),
         "NP" => Some("no password set"),
@@ -1940,13 +1946,27 @@ pub fn parse_passwd_status(stdout: &str) -> Option<&'static str> {
 
 /// Parse `fprintd-list <user>` enrolled finger lines.
 pub fn parse_fprintd_list(stdout: &str) -> Vec<String> {
+    // Canonical finger identifiers only (proof31): the
+    // "has no fingers enrolled" sentence is not a finger.
+    const FINGERS: [&str; 10] = [
+        "left-thumb",
+        "left-index-finger",
+        "left-middle-finger",
+        "left-ring-finger",
+        "left-little-finger",
+        "right-thumb",
+        "right-index-finger",
+        "right-middle-finger",
+        "right-ring-finger",
+        "right-little-finger",
+    ];
     stdout
         .lines()
         .filter_map(|l| {
             let t = l.trim().trim_start_matches('-').trim();
             // "- #0: right-index-finger" or a bare finger name.
             let finger = t.rsplit(':').next()?.trim();
-            (finger.contains("finger") || finger.contains("thumb")).then(|| finger.to_string())
+            FINGERS.contains(&finger).then(|| finger.to_string())
         })
         .take(10)
         .collect()
@@ -2936,7 +2956,11 @@ mod proof26_tests {
 
     #[test]
     fn proof31_passwd_status_truncated_or_garbage_user_not_set() {
-        assert_eq!(parse_passwd_status("ros P"), None, "truncated passwd -S read as set");
+        assert_eq!(
+            parse_passwd_status("ros P"),
+            None,
+            "truncated passwd -S read as set"
+        );
         assert_eq!(
             parse_passwd_status("../../etc P 01/01/2026 0 99999 7 -1"),
             None,
@@ -2961,5 +2985,4 @@ mod proof26_tests {
                 == vec!["right-index-finger".to_string()]
         );
     }
-
 }

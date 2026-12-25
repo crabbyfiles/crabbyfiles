@@ -2439,8 +2439,17 @@ pub fn parse_bluetooth_scan(stdout: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for line in stdout.lines() {
         let clean: String = line.chars().filter(|c| !c.is_control()).collect();
-        let Some(rest) = clean.split("Device ").nth(1) else {
-            continue;
+        // Only [NEW] and plain forms are discoveries
+        // (proof31): [DEL]/[CHG] lines name devices that
+        // are gone or merely changed, not present.
+        let clean = clean.trim();
+        let rest = match clean.strip_prefix("[NEW] Device ") {
+            Some(r) => r,
+            None if clean.starts_with('[') => continue,
+            None => match clean.strip_prefix("Device ") {
+                Some(r) => r,
+                None => continue,
+            },
         };
         let mut parts = rest.splitn(2, ' ');
         let Some(mac) = parts.next().and_then(normalize_mac_address) else {
@@ -4163,5 +4172,4 @@ mod proof26_tests {
         );
         assert_eq!(found.len(), 2, "NEW + plain forms still parse: {found:?}");
     }
-
 }

@@ -1464,6 +1464,34 @@ impl NetworkSettings {
         if saw_vpn {
             cfg.vpn_profiles = vpns.into_values().collect();
         }
+        // Duplicate identities are ambiguous (proof31):
+        // normalize() would silently drop one definition
+        // (possibly the stronger security/endpoint), so
+        // record an issue before it dedupes.
+        {
+            let mut ssids: Vec<&str> = Vec::new();
+            for w in &cfg.saved_wifi {
+                if ssids.contains(&w.ssid.as_str()) {
+                    issues.push(ValidationError::new(
+                        "wifi.saved",
+                        &format!("duplicate saved network {:?}", w.ssid),
+                    ));
+                } else {
+                    ssids.push(w.ssid.as_str());
+                }
+            }
+            let mut ids: Vec<&str> = Vec::new();
+            for v in &cfg.vpn_profiles {
+                if ids.contains(&v.id.as_str()) {
+                    issues.push(ValidationError::new(
+                        "vpn.profile",
+                        &format!("duplicate VPN profile {:?}", v.id),
+                    ));
+                } else {
+                    ids.push(v.id.as_str());
+                }
+            }
+        }
         cfg.normalize();
         issues.extend(cfg.validate());
         (cfg, issues)
@@ -3882,17 +3910,25 @@ pub fn parse_iw_scan(stdout: &str) -> Vec<WifiNetwork> {
         if let Some(v) = t.strip_prefix("SSID:") {
             n.ssid = v.trim().to_string();
         } else if let Some(v) = t.strip_prefix("signal:") {
+            // Non-finite/implausible dBm is unknown (proof31):
+            // NaN cast to 0 and inf to i32::MAX, both sorting
+            // as the strongest network.
             n.signal_dbm = v
                 .split_whitespace()
                 .next()
                 .and_then(|x| x.parse::<f32>().ok())
+                .filter(|x| x.is_finite() && (-127.0..=0.0).contains(x))
                 .map(|x| x.round() as i32);
         } else if let Some(v) = t.strip_prefix("freq:") {
             if let Ok(freq) = v.trim().parse::<u32>() {
                 n.band = band_from_freq_mhz(freq);
             }
         } else if t.starts_with("DS Parameter set: channel") {
-            n.channel = t.rsplit(' ').next().and_then(|x| x.parse().ok());
+            n.channel = t
+                .rsplit(' ')
+                .next()
+                .and_then(|x| x.parse::<u16>().ok())
+                .filter(|c| (1..=233).contains(c));
         } else if t.starts_with("capability:") {
             privacy = t.contains("Privacy");
         } else if t.starts_with("RSN:") {
@@ -5999,10 +6035,16 @@ mod proof24_tests {
         let evil = nets.iter().find(|n| n.ssid == "Evil").expect("evil listed");
         assert_eq!(evil.signal_dbm, None, "NaN signal became 0 dBm (strongest)");
         assert_eq!(evil.channel, None, "channel 99999 retained");
-        let evil2 = nets.iter().find(|n| n.ssid == "Evil2").expect("evil2 listed");
+        let evil2 = nets
+            .iter()
+            .find(|n| n.ssid == "Evil2")
+            .expect("evil2 listed");
         assert_eq!(evil2.signal_dbm, None, "inf signal became i32::MAX");
         assert_eq!(evil2.channel, None, "channel 0 retained");
-        assert_eq!(nets[0].ssid, "Real", "hostile entries sorted ahead of a real network");
+        assert_eq!(
+            nets[0].ssid, "Real",
+            "hostile entries sorted ahead of a real network"
+        );
     }
 
     #[test]
@@ -6018,5 +6060,4 @@ mod proof24_tests {
             "duplicate VPN id silently dropped an endpoint"
         );
     }
-
 }

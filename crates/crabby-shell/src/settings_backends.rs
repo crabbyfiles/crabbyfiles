@@ -1386,8 +1386,15 @@ pub fn parse_timedatectl_show(text: &str) -> TimeLocaleState {
             }
             seen.push(k);
             match k {
-                "Timezone" if !v.trim().is_empty() => st.timezone = Some(v.trim().into()),
-                "NTP" => st.ntp = Some(v.trim() == "yes"),
+                // Garbage is unknown, not definite (proof31).
+                "Timezone" if valid_timezone(v.trim()) => st.timezone = Some(v.trim().into()),
+                "NTP" => {
+                    st.ntp = match v.trim() {
+                        "yes" => Some(true),
+                        "no" => Some(false),
+                        _ => None,
+                    }
+                }
                 _ => {}
             }
         }
@@ -1411,6 +1418,8 @@ pub fn parse_localectl(text: &str) -> TimeLocaleState {
             st.locale = rest
                 .split_whitespace()
                 .find_map(|t| t.strip_prefix("LANG="))
+                // Empty/path-like LANG is unknown (proof31).
+                .filter(|v| valid_token(v, "_@.-"))
                 .map(str::to_string);
         } else if let Some(rest) = l.strip_prefix("VC Keymap:") {
             if seen_keymap {
@@ -1418,7 +1427,8 @@ pub fn parse_localectl(text: &str) -> TimeLocaleState {
             }
             seen_keymap = true;
             let v = rest.trim();
-            if !v.is_empty() && v != "n/a" {
+            // Path-like keymap is unknown (proof31).
+            if v != "n/a" && valid_token(v, "-_") {
                 st.keymap = Some(v.to_string());
             }
         }
@@ -1925,12 +1935,15 @@ pub fn host_value_matches(want: &str, got: &str) -> bool {
             .to_string()
     };
     let (w, g) = (norm(want), norm(got));
-    if w == g {
-        return true;
+    // Empty and non-finite values never verify (proof31):
+    // a broken backend echoing NaN/inf, or returning nothing
+    // for an empty claim, is not a successful read-back.
+    if w.is_empty() || g.is_empty() {
+        return false;
     }
     match (w.parse::<f64>(), g.parse::<f64>()) {
-        (Ok(a), Ok(b)) => (a - b).abs() < 1e-6,
-        _ => false,
+        (Ok(a), Ok(b)) => a.is_finite() && b.is_finite() && (a - b).abs() < 1e-6,
+        _ => w == g,
     }
 }
 
@@ -2525,7 +2538,10 @@ mod proof24_tests {
         assert!(!host_value_matches("inf", "inf"), "inf verified");
         assert!(!host_value_matches("-inf", "-inf"), "-inf verified");
         assert!(!host_value_matches("", ""), "empty verified empty");
-        assert!(!host_value_matches("", "@as "), "empty verified empty read-back");
+        assert!(
+            !host_value_matches("", "@as "),
+            "empty verified empty read-back"
+        );
         assert!(host_value_matches("0.5", "0.5"));
     }
 
@@ -2548,5 +2564,4 @@ mod proof24_tests {
         assert_eq!(st.locale.as_deref(), Some("en_US.UTF-8"));
         assert_eq!(st.keymap.as_deref(), Some("us"));
     }
-
 }

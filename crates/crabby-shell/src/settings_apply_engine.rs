@@ -680,23 +680,35 @@ fn volume_matches(tool: VolumeTool, pct: Option<u8>, muted: Option<bool>, stdout
             Some((p, m)) => (Some(p), Some(m)),
             None => (None, None),
         },
-        VolumeTool::PactlVolume => (
-            stdout.split_whitespace().find_map(|t| {
-                t.strip_suffix('%')
-                    .and_then(|v| v.parse::<i64>().ok())
-                    .filter(|v| (0..=100).contains(v))
-                    .map(|v| v as u8)
-            }),
-            None,
-        ),
+        VolumeTool::PactlVolume => {
+            // Every channel must agree (proof31): the first
+            // in-range % must not hide a contradictory channel,
+            // and a malformed/out-of-range % poisons the read.
+            let mut pct: Option<u8> = None;
+            let mut bad = false;
+            for t in stdout.split_whitespace() {
+                let Some(v) = t.strip_suffix('%') else {
+                    continue;
+                };
+                match v.parse::<i64>() {
+                    Ok(n) if (0..=100).contains(&n) => match pct {
+                        None => pct = Some(n as u8),
+                        Some(prev) if prev == n as u8 => {}
+                        Some(_) => bad = true,
+                    },
+                    _ => bad = true,
+                }
+            }
+            (if bad { None } else { pct }, None)
+        }
         VolumeTool::PactlMute => {
             let lower = stdout.to_ascii_lowercase();
-            let m = if lower.contains("mute: yes") {
-                Some(true)
-            } else if lower.contains("mute: no") {
-                Some(false)
-            } else {
-                None
+            // Contradictory mute lines are unknown (proof31),
+            // never resolved in favour of "yes".
+            let m = match (lower.contains("mute: yes"), lower.contains("mute: no")) {
+                (true, false) => Some(true),
+                (false, true) => Some(false),
+                _ => None,
             };
             (None, m)
         }
@@ -890,6 +902,29 @@ pub fn normalize_scalar(text: &str) -> String {
     t.trim().to_string()
 }
 
+/// Substring match on token boundaries (proof31): a numeric
+/// or identifier prefix collision ("sleep 1" inside
+/// "sleep 10", "Off: 6" inside "Off: 60") never verifies.
+/// A boundary is only required on a side where the needle
+/// itself ends in an identifier character.
+fn contains_bounded(hay: &str, want: &str) -> bool {
+    if want.is_empty() {
+        return false;
+    }
+    let ident = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-');
+    let need_before = want.chars().next().is_some_and(ident);
+    let need_after = want.chars().last().is_some_and(ident);
+    hay.match_indices(want).any(|(i, _)| {
+        let before_ok = !need_before || hay[..i].chars().last().is_none_or(|c| !ident(c));
+        let after_ok = !need_after
+            || hay[i + want.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| !ident(c));
+        before_ok && after_ok
+    })
+}
+
 fn collapse_ws(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -907,30 +942,67 @@ fn nmcli_radio_matches(field: &str, on: bool, stdout: &str) -> bool {
 
 fn rfkill_matches(kind: &str, blocked: bool, stdout: &str) -> bool {
     // Parse every block: `all` must hold for each device,
-    // a named kind for its first device of that kind.
-    let mut cur = "";
-    let mut seen = false;
+    // a named kind for its first device of that kind. Only
+    // exact yes/no are definite (proof31): garbage or
+    // contradictory Soft/Hard lines never verify, and a
+    // hard-blocked device never verifies an unblock.
+    // State codes: 0 missing, 1 yes, 2 no, 3 invalid/contra.
+    let mut blocks: Vec<(&str, u8, u8)> = Vec::new();
+    let mut cur: Option<(&str, u8, u8)> = None;
+    let note = |state: &mut u8, v: &str| {
+        let code = match v.trim() {
+            "yes" => 1,
+            "no" => 2,
+            _ => 3,
+        };
+        *state = if *state == 0 || *state == code {
+            code
+        } else {
+            3
+        };
+    };
     for line in stdout.lines() {
         let l = line.trim();
-        if l.contains(": wlan") || l.ends_with("Wireless LAN") {
-            cur = "wlan";
+        let header = if l.contains(": wlan") || l.ends_with("Wireless LAN") {
+            Some("wlan")
         } else if l.contains(": bluetooth") || l.ends_with("Bluetooth") {
-            cur = "bluetooth";
+            Some("bluetooth")
         } else if l.contains(':') && !l.starts_with("Soft") && !l.starts_with("Hard") {
-            cur = "other";
+            Some("other")
+        } else {
+            None
+        };
+        if let Some(h) = header {
+            if let Some(b) = cur.take() {
+                blocks.push(b);
+            }
+            cur = Some((h, 0, 0));
         } else if let Some(v) = l.strip_prefix("Soft blocked:") {
-            if kind == "all" || cur == kind {
-                seen = true;
-                if (v.trim() == "yes") != blocked {
-                    return false;
-                }
-                if kind != "all" {
-                    return true;
-                }
+            if let Some((_, soft, _)) = &mut cur {
+                note(soft, v);
+            }
+        } else if let Some(v) = l.strip_prefix("Hard blocked:") {
+            if let Some((_, _, hard)) = &mut cur {
+                note(hard, v);
             }
         }
     }
-    seen
+    if let Some(b) = cur.take() {
+        blocks.push(b);
+    }
+    let ok = |soft: u8, hard: u8| {
+        // Soft must be definite and match; hard must not be
+        // garbage, and must be "no"/absent to verify unblock.
+        soft == if blocked { 1 } else { 2 } && hard != 3 && (blocked || hard != 1)
+    };
+    if kind == "all" {
+        !blocks.is_empty() && blocks.iter().all(|(_, s, h)| ok(*s, *h))
+    } else {
+        blocks
+            .iter()
+            .find(|(k, _, _)| *k == kind)
+            .is_some_and(|(_, s, h)| ok(*s, *h))
+    }
 }
 
 /// Current mode of `output` in `xrandr --query`: the mode
@@ -1300,10 +1372,15 @@ pub fn read_back_checks(plan: &BackendPlan, via: &str) -> Vec<ReadBackCheck> {
                     "monitor-timeout-ac" | "monitor-timeout-dc" => Some(("SUB_VIDEO", "VIDEOIDLE")),
                     _ => None,
                 };
-                match (mapped, minutes.parse::<u32>()) {
-                    (Some((sub, setting)), Ok(mins)) => Some(ReadBackCheck {
+                // Checked (proof31): overflowing minutes derive
+                // no check instead of a wrapped-seconds one.
+                match (
+                    mapped,
+                    minutes.parse::<u32>().ok().and_then(|m| m.checked_mul(60)),
+                ) {
+                    (Some((sub, setting)), Some(secs)) => Some(ReadBackCheck {
                         argv: argv(&["powercfg", "/QUERY", "SCHEME_CURRENT", sub, setting]),
-                        expect: ReadBackExpect::Contains(format!("0x{:08x}", mins * 60)),
+                        expect: ReadBackExpect::Contains(format!("0x{secs:08x}")),
                         label: format!(
                             "powercfg {}",
                             kind.trim_end_matches("-ac").trim_end_matches("-dc")
@@ -1365,7 +1442,7 @@ pub fn verify_plan(runner: &dyn CommandRunner, plan: &BackendPlan, via: &str) ->
         };
         let matched = match &check.expect {
             ReadBackExpect::Exact(want) => normalize_scalar(&out.stdout) == *want,
-            ReadBackExpect::Contains(want) => collapse_ws(&out.stdout).contains(want.as_str()),
+            ReadBackExpect::Contains(want) => contains_bounded(&collapse_ws(&out.stdout), want),
             ReadBackExpect::Token(want) => {
                 out.stdout.split_whitespace().any(|t| t == want.as_str())
             }
@@ -3184,29 +3261,45 @@ mod proof25_tests {
     #[test]
     fn proof31_rfkill_garbage_hard_block_and_contradiction_never_verify_unblock() {
         let garbage = "0: phy0: Wireless LAN\n\tSoft blocked: maybe\n\tHard blocked: no\n";
-        assert!(!rfkill_matches("wlan", false, garbage), "garbage soft state verified unblock");
+        assert!(
+            !rfkill_matches("wlan", false, garbage),
+            "garbage soft state verified unblock"
+        );
         let hard = "0: phy0: Wireless LAN\n\tSoft blocked: no\n\tHard blocked: yes\n";
-        assert!(!rfkill_matches("wlan", false, hard), "hard-blocked device verified unblock");
-        let contra = "0: phy0: Wireless LAN\n\tSoft blocked: no\n\tSoft blocked: yes\n\tHard blocked: no\n";
-        assert!(!rfkill_matches("wlan", false, contra), "contradictory soft lines verified unblock");
+        assert!(
+            !rfkill_matches("wlan", false, hard),
+            "hard-blocked device verified unblock"
+        );
+        let contra =
+            "0: phy0: Wireless LAN\n\tSoft blocked: no\n\tSoft blocked: yes\n\tHard blocked: no\n";
+        assert!(
+            !rfkill_matches("wlan", false, contra),
+            "contradictory soft lines verified unblock"
+        );
         let ok = "0: phy0: Wireless LAN\n\tSoft blocked: no\n\tHard blocked: no\n";
         assert!(rfkill_matches("wlan", false, ok));
     }
 
     #[test]
     fn proof31_pactl_contradictory_channels_and_mute_never_verify() {
-        assert!(!volume_matches(
-            VolumeTool::PactlVolume,
-            Some(60),
-            None,
-            "Volume: front-left: 39321 / 60% / -13.29 dB, front-right: 0 / 0% / -inf dB"
-        ), "first channel hid a 0% second channel");
-        assert!(!volume_matches(
-            VolumeTool::PactlMute,
-            None,
-            Some(true),
-            "Mute: yes\nMute: no\n"
-        ), "contradictory mute lines verified muted");
+        assert!(
+            !volume_matches(
+                VolumeTool::PactlVolume,
+                Some(60),
+                None,
+                "Volume: front-left: 39321 / 60% / -13.29 dB, front-right: 0 / 0% / -inf dB"
+            ),
+            "first channel hid a 0% second channel"
+        );
+        assert!(
+            !volume_matches(
+                VolumeTool::PactlMute,
+                None,
+                Some(true),
+                "Mute: yes\nMute: no\n"
+            ),
+            "contradictory mute lines verified muted"
+        );
         assert!(volume_matches(
             VolumeTool::PactlVolume,
             Some(60),
@@ -3255,5 +3348,4 @@ mod proof25_tests {
             VerifyOutcome::Verified { .. }
         ));
     }
-
 }
