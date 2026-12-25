@@ -2475,4 +2475,23 @@ mod proof24_tests {
             "{ifaces:?}"
         );
     }
+    #[test]
+    fn proof30_timedatectl_duplicate_first_wins() {
+        let st = parse_timedatectl_show(
+            "Timezone=Europe/Berlin\nTimezone=America/New_York\nNTP=yes\nNTP=no\n",
+        );
+        assert_eq!(st.timezone.as_deref(), Some("Europe/Berlin"), "duplicate moved timezone");
+        assert_eq!(st.ntp, Some(true), "duplicate flipped NTP off");
+    }
+
+    #[test]
+    fn proof30_localectl_duplicate_first_wins() {
+        let st = parse_localectl(
+            "   System Locale: LANG=en_US.UTF-8\n   System Locale: LANG=de_DE.UTF-8\n\
+                VC Keymap: us\n       VC Keymap: de\n",
+        );
+        assert_eq!(st.locale.as_deref(), Some("en_US.UTF-8"), "duplicate changed locale");
+        assert_eq!(st.keymap.as_deref(), Some("us"), "duplicate changed keymap");
+    }
+
 }

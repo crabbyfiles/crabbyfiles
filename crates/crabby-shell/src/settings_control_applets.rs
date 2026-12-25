@@ -2948,4 +2948,10 @@ mod proof26_tests {
         assert!(st2.record_launch("sound").is_ok());
         assert_eq!(st2.launch_counts["sound"], u32::MAX);
     }
+    #[test]
+    fn proof30_applet_state_duplicate_view_first_wins() {
+        let st = UserState::deserialize("view=category\nview=large-icons\n");
+        assert_eq!(st.view, ViewMode::Category, "duplicate rewrote view mode");
+    }
+
 }

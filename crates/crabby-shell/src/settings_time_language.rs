@@ -4945,4 +4945,101 @@ mod proof26_tests {
         assert_eq!(out.decision, Decision::Allowed);
         assert!(!s.speech.offline_only);
     }
+    #[test]
+    fn proof30_duplicate_agent_permission_deny_to_allow_first_wins() {
+        // Appended duplicates (incl. case-alias spellings the
+        // action parser accepts) must not flip deny to allow.
+        let (s, errs) = TimeLanguageSettings::parse_with_errors(
+            "agent.permission.export-audit-log=deny\n\
+             agent.permission.export-audit-log=allow\n\
+             agent.permission.enable-dictation=deny\n\
+             agent.permission.ENABLE-DICTATION=allow\n",
+        );
+        assert_eq!(
+            s.agent.permissions.get(AgentAction::ExportAuditLog),
+            Permission::Deny,
+            "duplicate permission flipped deny to allow"
+        );
+        assert_eq!(
+            s.agent.permissions.get(AgentAction::EnableDictation),
+            Permission::Deny,
+            "case-alias duplicate flipped deny to allow"
+        );
+        assert_eq!(
+            s.agent.authorize(AgentAction::ExportAuditLog, true),
+            Decision::Denied
+        );
+        assert!(
+            errs.iter().any(|e| e.message.contains("duplicate")),
+            "duplicates not reported: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn proof30_duplicate_audit_and_confirm_guards_first_wins() {
+        let s = TimeLanguageSettings::parse(
+            "agent.confirm_high_risk=true\nagent.confirm_high_risk=false\n\
+             agent.audit.include_denied=true\nagent.audit.include_denied=false\n\
+             agent.audit.retention_days=365\nagent.audit.retention_days=7\n\
+             agent.audit.max_entries=10000\nagent.audit.max_entries=100\n",
+        );
+        assert!(s.agent.confirm_high_risk, "duplicate disabled confirmation");
+        assert!(s.agent.audit.include_denied, "duplicate hid denied attempts");
+        assert_eq!(s.agent.audit.retention_days, 365, "duplicate shrank retention");
+        assert_eq!(s.agent.audit.max_entries, 10_000, "duplicate shrank audit cap");
+    }
+
+    #[test]
+    fn proof30_duplicate_speech_privacy_first_wins() {
+        let s = TimeLanguageSettings::parse(
+            "speech.offline_only=true\nspeech.offline_only=false\n\
+             speech.dictation_enabled=false\nspeech.dictation_enabled=true\n\
+             language.apply_to_login=false\nlanguage.apply_to_login=true\n",
+        );
+        assert!(s.speech.offline_only, "duplicate enabled online speech");
+        assert!(!s.speech.dictation_enabled, "duplicate enabled dictation mic");
+        assert!(!s.language.apply_to_login, "duplicate applied language to login");
+    }
+
+    #[test]
+    fn proof30_duplicate_time_sync_first_wins() {
+        let s = TimeLanguageSettings::parse(
+            "time.timezone=Europe/Berlin\ntime.timezone=America/New_York\n\
+             time.sync=manual\ntime.sync=automatic\n\
+             time.ntp_servers=pool.ntp.org\ntime.ntp_servers=evil.example.com\n\
+             time.auto_timezone=false\ntime.auto_timezone=true\n",
+        );
+        assert_eq!(s.time.timezone, "Europe/Berlin", "duplicate moved timezone");
+        assert_eq!(s.time.sync, ClockSync::Manual, "duplicate re-enabled sync");
+        assert_eq!(
+            s.time.ntp_servers,
+            vec!["pool.ntp.org".to_string()],
+            "duplicate replaced NTP servers"
+        );
+        assert!(!s.time.auto_timezone, "duplicate enabled auto timezone");
+    }
+
+    #[test]
+    fn proof30_duplicate_region_and_lists_first_wins() {
+        // A duplicated region.country re-seeds region defaults,
+        // wiping individual overrides written after the first.
+        let s = TimeLanguageSettings::parse(
+            "region.country=DE\nregion.currency=GBP\nregion.country=DE\n\
+             language.preferred=en-US\nlanguage.preferred=de-DE\n\
+             keyboard.layouts=us,de\nkeyboard.layouts=fr\n",
+        );
+        assert_eq!(s.region.country, "DE");
+        assert_eq!(s.region.currency, "GBP", "duplicate country wiped override");
+        assert_eq!(
+            s.language.preferred,
+            vec![Locale::EnUs],
+            "duplicate replaced preferred languages"
+        );
+        assert_eq!(
+            s.keyboard.layouts,
+            vec!["us".to_string(), "de".to_string()],
+            "duplicate replaced keyboard layouts"
+        );
+    }
+
 }

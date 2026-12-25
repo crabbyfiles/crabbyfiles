@@ -4784,4 +4784,37 @@ mod tests {
             assert!(agent_assess6(bad).is_none(), "{bad}");
         }
     }
+    #[test]
+    fn proof30_logind_duplicate_locked_and_class_first_wins() {
+        let m = parse_logind_fixture(
+            "Seat=seat0\nClass=lock-screen\nClass=user\n\
+             LockedHint=yes\nLockedHint=no\nActive=yes\nActive=no\n",
+        );
+        assert_eq!(m.session_class, "lock-screen", "duplicate escaped lock-screen class");
+        assert!(m.locked_hint, "duplicate cleared locked hint");
+        assert!(m.active, "duplicate cleared active");
+        assert!(
+            user_switch_plan(&m, "seat0").is_err(),
+            "duplicate let lock-screen session switch users"
+        );
+        assert!(m.refused_keys >= 3, "duplicates not counted refused: {}", m.refused_keys);
+    }
+
+    #[test]
+    fn proof30_logind_duplicate_seat_and_type_first_wins() {
+        let m = parse_logind_fixture(
+            "Seat=seat0\nSeat=seat1\nType=wayland\nType=tty\nIdleHint=yes\nIdleHint=no\n",
+        );
+        assert_eq!(m.seat, "seat0", "duplicate moved seat");
+        assert_eq!(m.session_type, "wayland", "duplicate changed session type");
+        assert!(m.idle_hint, "duplicate cleared idle hint");
+    }
+
+    #[test]
+    fn proof30_logind_invalid_first_value_claims_key() {
+        let m = parse_logind_fixture("Class=garbage\nClass=user\nSeat=bad seat!\nSeat=seat0\n");
+        assert_eq!(m.session_class, "", "invalid-then-valid class accepted");
+        assert_eq!(m.seat, "", "invalid-then-valid seat accepted");
+    }
+
 }

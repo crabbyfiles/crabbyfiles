@@ -7005,4 +7005,62 @@ mod proof26_tests {
             );
         }
     }
+    #[test]
+    fn proof30_duplicate_lock_and_start_privacy_first_wins() {
+        let s = PersonalizationSettings::from_key_values([
+            ("personalization.lock_screen.show_notifications", "false"),
+            ("personalization.lock_screen.show_notifications", "true"),
+            ("personalization.start.show_recent_apps", "false"),
+            ("personalization.start.show_recent_apps", "true"),
+            ("personalization.start.show_recommended_files", "false"),
+            ("personalization.start.show_recommended_files", "true"),
+        ]);
+        assert!(
+            !s.lock_screen.show_notifications,
+            "duplicate exposed notifications on lock screen"
+        );
+        assert!(!s.start.show_recent_apps, "duplicate exposed recent apps");
+        assert!(
+            !s.start.show_recommended_files,
+            "duplicate exposed recommended files"
+        );
+    }
+
+    #[test]
+    fn proof30_duplicate_reduce_motion_first_wins() {
+        let s = PersonalizationSettings::from_key_values([
+            ("personalization.effects.reduce_motion", "true"),
+            ("personalization.effects.reduce_motion", "false"),
+            ("personalization.effects.animations", "false"),
+            ("personalization.effects.animations", "true"),
+        ]);
+        assert!(s.effects.reduce_motion, "duplicate disabled reduce-motion");
+        assert!(!s.effects.animations, "duplicate re-enabled animations");
+    }
+
+    #[test]
+    fn proof30_duplicate_pin_identity_first_wins() {
+        let s = PersonalizationSettings::from_key_values([(
+            "personalization.taskbar.pins",
+            "org.example.App=First;org.example.App=Second;org.example.Other=Other",
+        )]);
+        assert_eq!(s.taskbar.pins.len(), 2, "duplicate pin identity kept: {:?}", s.taskbar.pins);
+        assert_eq!(s.taskbar.pins[0].label, "First", "duplicate pin relabelled");
+    }
+
+    #[test]
+    fn proof30_duplicate_app_override_identity_first_wins() {
+        let s = PersonalizationSettings::from_key_values([(
+            "personalization.app_overrides",
+            "org.example.App:dark:;org.example.App:light:",
+        )]);
+        assert_eq!(
+            s.app_overrides.len(),
+            1,
+            "duplicate override identity kept: {:?}",
+            s.app_overrides
+        );
+        assert_eq!(s.app_overrides[0].theme, Some(ThemeMode::Dark));
+    }
+
 }

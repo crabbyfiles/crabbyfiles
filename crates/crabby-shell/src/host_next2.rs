@@ -2961,4 +2961,23 @@ mod tests {
             assert!(agent_assess5(op).is_none(), "{op} must not assess");
         }
     }
+    #[test]
+    fn proof30_kiosk_duplicate_blocked_to_allowed_first_wins() {
+        let r = KioskRegistry::from_text(
+            "org.example.App=blocked\norg.example.App=allowed\n\
+             org.example.Other=blocked\norg.example.Other=assigned\n",
+        );
+        assert_eq!(r.gate("org.example.App").0, "deny", "duplicate unblocked kiosk app");
+        assert_eq!(r.gate("org.example.Other").0, "deny", "duplicate assigned kiosk app");
+    }
+
+    #[test]
+    fn proof30_kiosk_garbage_first_line_claims_app() {
+        // A garbage class line still claims the id (fail-closed,
+        // proof29 rule): a later valid duplicate must not
+        // quietly allowlist the app.
+        let r = KioskRegistry::from_text("org.example.App=garbage\norg.example.App=allowed\n");
+        assert_eq!(r.gate("org.example.App").0, "deny", "garbage-then-allowed allowlisted");
+    }
+
 }

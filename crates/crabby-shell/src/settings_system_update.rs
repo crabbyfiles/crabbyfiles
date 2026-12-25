@@ -4274,4 +4274,14 @@ mod proof28_tests {
         );
         let _ = std::fs::remove_dir_all(&base);
     }
+    #[test]
+    fn proof30_os_release_duplicate_first_wins() {
+        let os = parse_os_release(
+            "ID=debian\nID=ubuntu\nPRETTY_NAME=\"Debian\"\nPRETTY_NAME=\"Ubuntu\"\nVERSION_ID=\"13\"\nVERSION_ID=\"24.04\"\n",
+        );
+        assert_eq!(os["ID"], "debian", "duplicate spoofed distro id");
+        assert_eq!(os["PRETTY_NAME"], "Debian", "duplicate spoofed distro name");
+        assert_eq!(os["VERSION_ID"], "13", "duplicate spoofed distro version");
+    }
+
 }

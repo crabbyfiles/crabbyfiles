@@ -8031,4 +8031,23 @@ mod proof28_tests {
             "enabling nearby discoverable needs no GUI confirmation"
         );
     }
+    #[test]
+    fn proof30_mimeapps_duplicate_mime_first_wins() {
+        let out = parse_mimeapps(
+            "[Default Applications]\ntext/html=org.example.Browser.desktop\n\
+             text/html=org.example.Evil.desktop\nx-scheme-handler/https=org.example.Browser.desktop\n",
+        );
+        assert_eq!(
+            out,
+            vec![
+                ("text/html".to_string(), "org.example.Browser".to_string()),
+                (
+                    "x-scheme-handler/https".to_string(),
+                    "org.example.Browser".to_string()
+                ),
+            ],
+            "duplicate mime default kept: {out:?}"
+        );
+    }
+
 }
