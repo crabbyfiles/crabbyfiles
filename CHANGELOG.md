@@ -6,6 +6,25 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief cycle 2026-12-25 07:41 EST: parser/transaction hardening
+
+- Core: malformed plist entity declarations (junk after a quoted
+  value, incomplete/junk-tailed external definitions) no longer bind
+  their name against a later valid declaration; valid external
+  declarations still bind and are never fetched.
+- Browser: square unit abbreviation host spellings
+  (U+3380–U+33DD, U+33FF) canonicalize like their ASCII expansions;
+  non-ASCII/dotted-expansion neighbours stay refused.
+- Mail: RFC 2047 encoded-words inside a quoted-string display name
+  stay literal; only atom phrase words decode (#912 corpus, stays
+  open).
+- Office: the 22 remaining manager books gain the canonical hardened
+  text validation (spaced/fullwidth/zero-width-split credential
+  spellings, bidi/format characters, URL userinfo refuse).
+- Settings editor: fullwidth/small full-stop path separators
+  (U+FF0E/U+FE52) import like `.` on the path side only; payloads
+  stay byte-exact and protected/reserved checks cannot be aliased.
+
 ### Chief cycle 2026-12-25 07:11 EST: parser/transaction hardening
 
 - Core: bogus plist declaration spellings (unknown/lowercase/
