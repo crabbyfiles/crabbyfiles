@@ -384,6 +384,19 @@ pub struct GraphReport {
     pub start_order: Vec<String>,
     /// Reverse dependencies: unit -> units that require/want it.
     pub wanted_by_units: BTreeMap<String, Vec<String>>,
+    /// True when the input was not analysed whole (unit/dep caps
+    /// hit, over-long id/dep dropped): `start_order` is then
+    /// suppressed (empty) rather than presenting a partial order
+    /// as complete, and the lists are prefixes.
+    pub truncated: bool,
+    /// Report-list caps: the named list is a prefix of the full
+    /// result. These alone do not suppress `start_order`.
+    pub missing_truncated: bool,
+    pub conflicts_truncated: bool,
+    pub wanted_by_truncated: bool,
+    /// Cycle reporting hit its cap; there may be more cycles
+    /// than `cycles` shows (and `start_order` is suppressed).
+    pub cycles_truncated: bool,
 }
 
 /// Input caps for [`analyse_graph`]: the caller may hand in an
@@ -398,6 +411,11 @@ const MAX_GRAPH_UNITS: usize = 32_768;
 const MAX_GRAPH_DEPS_PER_LIST: usize = 1_024;
 const MAX_GRAPH_DEPS_TOTAL: usize = 1_048_576;
 const MAX_GRAPH_CYCLES: usize = 64;
+/// Report-list entry caps (missing pairs, conflict pairs,
+/// wanted-by pairs, total cycle-path nodes): a dense hostile
+/// graph must not clone an unbounded report.
+const MAX_GRAPH_REPORT_ENTRIES: usize = 4096;
+const MAX_GRAPH_CYCLE_NODES: usize = 8192;
 
 /// One unit's dependency lists, truncated to the caps above.
 /// Every graph phase reads this same view, so a truncated edge
@@ -416,37 +434,55 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
     // Duplicate ids: first definition wins (systemd precedence).
     // Analysing both would double-count edges and let the later
     // copy silently overwrite the earlier one's dependencies.
-    fn capped<'a>(list: &'a [String], budget: &mut usize) -> &'a [String] {
+    fn capped<'a>(list: &'a [String], budget: &mut usize, truncated: &mut bool) -> &'a [String] {
         let n = list.len().min(MAX_GRAPH_DEPS_PER_LIST).min(*budget);
+        if n < list.len() {
+            *truncated = true;
+        }
         *budget -= n;
         &list[..n]
     }
     let mut seen_ids: HashSet<&str> = HashSet::new();
     let mut budget = MAX_GRAPH_DEPS_TOTAL;
+    let mut input_truncated = false;
     let mut capped_units: Vec<GraphUnit<'_>> = Vec::new();
     for u in units {
         if capped_units.len() >= MAX_GRAPH_UNITS {
+            // Units past the cap were not analysed; flag it
+            // (conservatively, even if they might all be
+            // duplicates) instead of silently presenting the
+            // capped set as the whole graph.
+            input_truncated = true;
             break;
         }
-        if u.id.len() > 255 || !seen_ids.insert(u.id.as_str()) {
+        if u.id.len() > 255 {
+            input_truncated = true;
+            continue;
+        }
+        if !seen_ids.insert(u.id.as_str()) {
             continue;
         }
         capped_units.push(GraphUnit {
             id: u.id.as_str(),
-            requires: capped(&u.requires, &mut budget),
-            wants: capped(&u.wants, &mut budget),
-            after: capped(&u.after, &mut budget),
-            before: capped(&u.before, &mut budget),
-            conflicts: capped(&u.conflicts, &mut budget),
+            requires: capped(&u.requires, &mut budget, &mut input_truncated),
+            wants: capped(&u.wants, &mut budget, &mut input_truncated),
+            after: capped(&u.after, &mut budget, &mut input_truncated),
+            before: capped(&u.before, &mut budget, &mut input_truncated),
+            conflicts: capped(&u.conflicts, &mut budget, &mut input_truncated),
         });
     }
     let units: &[GraphUnit<'_>] = &capped_units;
     let present: HashSet<&str> = units.iter().map(|u| u.id).collect();
-    let mut report = GraphReport::default();
-    let mut seen_missing: BTreeSet<(String, String)> = BTreeSet::new();
-    // HashSet dedup: a Vec::contains per conflict is quadratic
-    // on a dense Conflicts= set.
-    let mut conflict_pairs: HashSet<(String, String)> = HashSet::new();
+    let mut report = GraphReport {
+        truncated: input_truncated,
+        ..Default::default()
+    };
+    // Borrowed dedup sets: cloning every (unit, dep) pair into
+    // the dedup structure is the blow-up the caps exist to
+    // prevent; only the capped, sorted report entries clone.
+    let mut missing_pairs: BTreeSet<(&str, &str)> = BTreeSet::new();
+    let mut conflict_pairs: BTreeSet<(&str, &str)> = BTreeSet::new();
+    let mut wanted_by: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for u in units {
         for dep in u
             .requires
@@ -457,43 +493,65 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
         {
             // Over-long dep names are not plausible unit ids;
             // cloning them into the report is the blow-up the
-            // input caps exist to prevent.
-            if dep.len() <= 255
-                && !present.contains(dep.as_str())
-                && seen_missing.insert((u.id.to_string(), dep.clone()))
-            {
-                report.missing.push((u.id.to_string(), dep.clone()));
+            // input caps exist to prevent. Dropping one is
+            // truncation, not absence.
+            if dep.len() > 255 {
+                report.truncated = true;
+            } else if !present.contains(dep.as_str()) {
+                missing_pairs.insert((u.id, dep.as_str()));
             }
         }
         for dep in u.requires.iter().chain(u.wants.iter()) {
             if present.contains(dep.as_str()) {
-                report
-                    .wanted_by_units
-                    .entry(dep.clone())
-                    .or_default()
-                    .push(u.id.to_string());
+                wanted_by.entry(dep.as_str()).or_default().insert(u.id);
             }
         }
         for c in u.conflicts {
-            if present.contains(c.as_str()) {
+            if c.len() > 255 {
+                report.truncated = true;
+            } else if present.contains(c.as_str()) {
                 // Conflicts= is asymmetric in unit files; report
                 // the normalised pair whichever side declares it
                 // (the old u.id <= c guard dropped b->a pairs).
                 let pair = if u.id < c.as_str() {
-                    (u.id.to_string(), c.clone())
+                    (u.id, c.as_str())
                 } else {
-                    (c.clone(), u.id.to_string())
+                    (c.as_str(), u.id)
                 };
                 conflict_pairs.insert(pair);
             }
         }
     }
-    report.missing.sort();
-    report.conflicts = conflict_pairs.into_iter().collect();
-    report.conflicts.sort();
-    for v in report.wanted_by_units.values_mut() {
-        v.sort();
-        v.dedup();
+    // Cap report lists (sorted order, so the prefix is
+    // deterministic) and flag each capped list.
+    report.missing_truncated = missing_pairs.len() > MAX_GRAPH_REPORT_ENTRIES;
+    report.missing = missing_pairs
+        .into_iter()
+        .take(MAX_GRAPH_REPORT_ENTRIES)
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+    report.conflicts_truncated = conflict_pairs.len() > MAX_GRAPH_REPORT_ENTRIES;
+    report.conflicts = conflict_pairs
+        .into_iter()
+        .take(MAX_GRAPH_REPORT_ENTRIES)
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+    let wanted_total: usize = wanted_by.values().map(BTreeSet::len).sum();
+    report.wanted_by_truncated = wanted_total > MAX_GRAPH_REPORT_ENTRIES;
+    let mut wanted_room = MAX_GRAPH_REPORT_ENTRIES;
+    for (unit, wanters) in wanted_by {
+        if wanted_room == 0 {
+            break;
+        }
+        let kept: Vec<String> = wanters
+            .into_iter()
+            .take(wanted_room)
+            .map(str::to_string)
+            .collect();
+        wanted_room -= kept.len();
+        if !kept.is_empty() {
+            report.wanted_by_units.insert(unit.to_string(), kept);
+        }
     }
 
     // Cycle detection over ordering edges (unit -> prerequisite):
@@ -530,7 +588,8 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
         Done,
     }
     let mut marks: HashMap<&str, Mark> = HashMap::new();
-    let mut seen_cycles: HashSet<Vec<String>> = HashSet::new();
+    let mut seen_cycles: HashSet<Vec<&str>> = HashSet::new();
+    let mut cycle_nodes = 0usize;
     let mut ids: Vec<&str> = units.iter().map(|u| u.id).collect();
     ids.sort();
     ids.dedup();
@@ -551,20 +610,29 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
                 let dep = deps[idx];
                 match marks.get(dep) {
                     Some(Mark::Visiting) => {
-                        // Build/clone the cycle path only while
-                        // under the cap: a dense cyclic graph has
-                        // a back edge per node, and materialising
-                        // a Vec<String> for each one past the cap
-                        // (or for an already-seen cycle) is the
-                        // quadratic blow-up the cap exists to stop.
-                        if report.cycles.len() < MAX_GRAPH_CYCLES {
-                            if let Some(&p) = pos.get(dep) {
-                                let mut cycle: Vec<String> =
-                                    stack[p..].iter().map(|(n, _)| n.to_string()).collect();
-                                cycle.push(dep.to_string());
-                                if !seen_cycles.contains(&cycle) {
-                                    seen_cycles.insert(cycle.clone());
-                                    report.cycles.push(cycle);
+                        // Build the cycle path (borrowed) only
+                        // while under the caps: a dense cyclic
+                        // graph has a back edge per node, and
+                        // materialising a path for each one past
+                        // the cap is the quadratic blow-up the
+                        // caps exist to stop. A back edge past
+                        // the cap flags cycles_truncated instead
+                        // of silently dropping the cycle.
+                        if let Some(&p) = pos.get(dep) {
+                            let cycle_len = stack.len() - p + 1;
+                            if report.cycles.len() >= MAX_GRAPH_CYCLES
+                                || cycle_nodes + cycle_len > MAX_GRAPH_CYCLE_NODES
+                            {
+                                report.cycles_truncated = true;
+                            } else {
+                                let mut cycle: Vec<&str> =
+                                    stack[p..].iter().map(|(n, _)| *n).collect();
+                                cycle.push(dep);
+                                if seen_cycles.insert(cycle.clone()) {
+                                    cycle_nodes += cycle.len();
+                                    report
+                                        .cycles
+                                        .push(cycle.iter().map(|n| n.to_string()).collect());
                                 }
                             }
                         }
@@ -584,7 +652,10 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
         }
     }
 
-    if report.cycles.is_empty() {
+    // A partial input or unreported cycle must not present a
+    // partial order as complete: suppress start_order (the
+    // truncated flags label why) instead of ordering the prefix.
+    if report.cycles.is_empty() && !report.truncated && !report.cycles_truncated {
         // Kahn topological order over After edges only (ordering),
         // lexicographic tie-break for determinism.
         let mut indeg: BTreeMap<&str, usize> = ids.iter().map(|id| (*id, 0)).collect();
@@ -643,6 +714,11 @@ pub fn parse_timespan_us(text: &str) -> Option<u128> {
     // trim/split repaired NBSP-glued spans and INFINITY
     // case-folded into the sentinel (proof166).
     let t = text;
+    // Length/component caps: a hostile span must not make the
+    // parser chew through megabytes of `1s 1s 1s …`.
+    if t.len() > 1024 {
+        return None;
+    }
     if t == "infinity" {
         return Some(u128::MAX);
     }
@@ -686,10 +762,17 @@ pub fn parse_timespan_us(text: &str) -> Option<u128> {
     let mut total: u128 = 0;
     let mut rest = t;
     let mut any = false;
+    let mut components = 0usize;
     while !rest.trim_matches(' ').is_empty() {
+        components += 1;
+        if components > 64 {
+            return None;
+        }
         rest = rest.trim_start_matches(' ');
         let digits: usize = rest.chars().take_while(|c| c.is_ascii_digit()).count();
-        if digits == 0 {
+        // u128::MAX has 39 digits; longer digit runs refuse
+        // without a giant parse.
+        if digits == 0 || digits > 39 {
             return None;
         }
         let value: u128 = rest[..digits].parse().ok()?;
@@ -983,55 +1066,115 @@ pub fn parse_on_calendar(spec: &str) -> Result<CalendarSpec, String> {
 
 impl CalendarSpec {
     /// Next elapse strictly after `after_epoch_secs`, in UTC.
-    /// Searches at most ~6 years of days; `None` if none matches
-    /// (e.g. Feb 30, or a fixed past year).
+    /// `None` if none matches (e.g. Feb 30, a fixed past year, or
+    /// the next elapse would fall past 9999-12-31 23:59:59 UTC).
+    ///
+    /// The search walks candidate years/months/days directly
+    /// (not a fixed day horizon), so a fixed future year and
+    /// rare dates like Feb 29 across a non-leap century
+    /// (2096 -> 2104) are found. A directly constructed spec is
+    /// validated on entry: out-of-range or oversized sets refuse
+    /// instead of driving an unbounded loop.
     pub fn next_elapse_utc(&self, after_epoch_secs: i64) -> Option<i64> {
         // Refuse epochs outside the modelled year range instead of
         // overflowing day/candidate arithmetic.
         if !(-62_167_219_200..=253_402_300_799).contains(&after_epoch_secs) {
             return None;
         }
+        // Validate set sizes first (O(1)) so a hostile spec with
+        // millions of entries refuses before any iteration, then
+        // ranges/non-emptiness.
+        fn valid_set(set: &BTreeSet<u32>, lo: u32, hi: u32) -> bool {
+            !set.is_empty()
+                && set.len() <= (hi - lo + 1) as usize
+                && set.iter().all(|v| (lo..=hi).contains(v))
+        }
+        if let Some(wd) = &self.weekdays {
+            if !valid_set(wd, 0, 6) {
+                return None;
+            }
+        }
+        if let Some(years) = &self.years {
+            if !valid_set(years, 1970, 9999) {
+                return None;
+            }
+        }
+        if !valid_set(&self.months, 1, 12)
+            || !valid_set(&self.days, 1, 31)
+            || !valid_set(&self.hours, 0, 23)
+            || !valid_set(&self.minutes, 0, 59)
+            || !valid_set(&self.seconds, 0, 59)
+        {
+            return None;
+        }
+
         let start_day = after_epoch_secs.div_euclid(86_400);
-        // Sorted times-of-day, capped by expand_field sizes.
-        let mut tods: Vec<i64> = Vec::new();
-        for h in &self.hours {
-            for m in &self.minutes {
-                for s in &self.seconds {
-                    tods.push(*h as i64 * 3600 + *m as i64 * 60 + *s as i64);
-                    if tods.len() > 100_000 {
-                        return None;
+        let (start_year, _, _) = civil_from_days(start_day);
+        let first_year = start_year.max(1970);
+        if first_year > 9999 {
+            return None;
+        }
+        // Candidate years in order: the fixed set (from the
+        // current year on), or every year to 9999. The loop is
+        // bounded by 8030 years x 12 months x 31 days of cheap
+        // checks in the worst no-match case, with early exit on
+        // the first match.
+        fn days_in_month(year: i64, month: u32) -> u32 {
+            match month {
+                1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+                4 | 6 | 9 | 11 => 30,
+                _ => {
+                    if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                        29
+                    } else {
+                        28
                     }
                 }
             }
         }
-        tods.sort_unstable();
-        for offset in 0..(366 * 6) {
-            let day = start_day.checked_add(offset)?;
-            let (y, mo, d) = civil_from_days(day);
-            if y < 1970 || y > 9999 {
-                continue;
-            }
+        for year in first_year..=9999 {
             if let Some(years) = &self.years {
-                if !years.contains(&(y as u32)) {
-                    if years.iter().all(|yy| (*yy as i64) < y) {
-                        return None;
+                if !years.contains(&(year as u32)) {
+                    continue;
+                }
+            }
+            for &month in &self.months {
+                let dim = days_in_month(year, month);
+                for &day_of_month in &self.days {
+                    if day_of_month > dim {
+                        continue;
                     }
-                    continue;
-                }
-            }
-            if !self.months.contains(&mo) || !self.days.contains(&d) {
-                continue;
-            }
-            if let Some(wd) = &self.weekdays {
-                let weekday = (day + 3).rem_euclid(7) as u32; // Mon=0; epoch day was Thu
-                if !wd.contains(&weekday) {
-                    continue;
-                }
-            }
-            for tod in &tods {
-                let candidate = day.checked_mul(86_400)?.checked_add(*tod)?;
-                if candidate > after_epoch_secs {
-                    return Some(candidate);
+                    let day = days_from_civil(year, month, day_of_month);
+                    if day < start_day {
+                        continue;
+                    }
+                    if let Some(wd) = &self.weekdays {
+                        // Mon=0; epoch day was Thu.
+                        let weekday = (day + 3).rem_euclid(7) as u32;
+                        if !wd.contains(&weekday) {
+                            continue;
+                        }
+                    }
+                    // Times of day in order (BTreeSets are
+                    // sorted); no materialised tod list.
+                    for &h in &self.hours {
+                        for &m in &self.minutes {
+                            for &sec in &self.seconds {
+                                let candidate = day
+                                    .checked_mul(86_400)?
+                                    .checked_add(h as i64 * 3600 + m as i64 * 60 + sec as i64)?;
+                                // Reject elapses past the modelled
+                                // maximum rather than wrapping or
+                                // clamping into 9999.
+                                if candidate > 253_402_300_799 {
+                                    return None;
+                                }
+                                if candidate > after_epoch_secs {
+                                    return Some(candidate);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1067,9 +1210,11 @@ pub struct JournalTailPlan {
     pub note: String,
 }
 
-/// Build (never run) a `journalctl` argv for one unit. The unit id
-/// is validated and passed as a single argv element after `--unit=`,
-/// so no shell or option injection is possible.
+/// Build (never run) a `journalctl` argv for one service unit.
+/// The unit id is validated as a runnable `.service` (instances
+/// fine; targets/other kinds, bare templates, and colon or
+/// backslash names refuse) and passed as a single argv element
+/// after `--unit=`, so no shell or option injection is possible.
 pub fn journal_tail_plan(
     unit: &str,
     scope: UnitScope,
@@ -1077,6 +1222,16 @@ pub fn journal_tail_plan(
     follow: bool,
 ) -> Result<JournalTailPlan, String> {
     validate_service_id(unit)?;
+    let name = parse_unit_name(unit)?;
+    if name.kind != UnitKind::Service
+        || name.is_template
+        || unit.contains(':')
+        || unit.contains('\\')
+    {
+        return Err(format!(
+            "refusing journal plan for {unit:?}: not a runnable .service unit"
+        ));
+    }
     let lines = lines.clamp(1, 10_000);
     let mut args: Vec<String> = Vec::new();
     if scope == UnitScope::User {
@@ -1316,18 +1471,35 @@ fn journal_top_level(line: &str) -> Option<Vec<(String, JournalValue)>> {
     (pos == bytes.len()).then_some(fields)
 }
 
+/// Result of [`parse_journal_json_report`]: the entries plus how
+/// much input was dropped, so a caller never mistakes a partial
+/// or malformed journal read for a complete one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JournalParseReport {
+    pub entries: Vec<JournalEntry>,
+    /// Lines dropped: malformed/over-long lines, and lines past
+    /// the entry/line caps.
+    pub dropped: usize,
+    /// True when a cap (10,000 entries / 20,000 lines) cut the
+    /// input: later lines were counted in `dropped`, not parsed.
+    pub truncated: bool,
+}
+
 /// Parse `journalctl --output=json` lines for one unit. Messages are
 /// sanitised and credential-looking arguments redacted; malformed
 /// lines are skipped, never guessed. Bounded to 10,000 entries.
 pub fn parse_journal_json(text: &str) -> Vec<JournalEntry> {
-    let mut out = Vec::new();
-    for line in text.lines().take(20_000) {
+    parse_journal_json_report(text).entries
+}
+
+/// As [`parse_journal_json`], plus the dropped-line count and
+/// whether a cap truncated the input.
+pub fn parse_journal_json_report(text: &str) -> JournalParseReport {
+    fn parse_line(line: &str) -> Option<JournalEntry> {
         if line.len() > 65_536 {
-            continue;
+            return None;
         }
-        let Some(fields) = journal_top_level(line) else {
-            continue;
-        };
+        let fields = journal_top_level(line)?;
         // journalctl emits these fields as JSON strings. A bare or
         // nested value is malformed evidence: MESSAGE/PRIORITY in
         // that shape reject the line (never downgrade an err to
@@ -1335,7 +1507,7 @@ pub fn parse_journal_json(text: &str) -> Vec<JournalEntry> {
         // to a spoofed UNIT.
         let field = |key: &str| fields.iter().find(|(k, _)| k == key).map(|(_, v)| v);
         let Some(JournalValue::Str(message)) = field("MESSAGE") else {
-            continue;
+            return None;
         };
         let message = message.clone();
         let epoch_us = match field("__REALTIME_TIMESTAMP") {
@@ -1350,10 +1522,9 @@ pub fn parse_journal_json(text: &str) -> Vec<JournalEntry> {
                 Some(p) if p <= 7 => p as u8,
                 // Out of range is malformed evidence; folding it
                 // to info would downgrade a possible error.
-                Some(_) => continue,
-                None => continue,
+                _ => return None,
             },
-            Some(_) => continue,
+            Some(_) => return None,
         };
         let unit = match field("_SYSTEMD_UNIT").or_else(|| field("UNIT")) {
             // A unit identity that is not a valid unit id is
@@ -1361,17 +1532,30 @@ pub fn parse_journal_json(text: &str) -> Vec<JournalEntry> {
             Some(JournalValue::Str(u)) if crate::validate_service_id(u).is_ok() => u.clone(),
             _ => String::new(),
         };
-        out.push(JournalEntry {
+        Some(JournalEntry {
             epoch_us,
             unit: sanitize_text(&unit, 255),
             priority,
             message: redact_exec(&sanitize_text(&message, 2048)),
-        });
-        if out.len() >= 10_000 {
-            break;
+        })
+    }
+
+    let mut report = JournalParseReport::default();
+    for (idx, line) in text.lines().enumerate() {
+        if idx >= 20_000 || report.entries.len() >= 10_000 {
+            // Past a cap: count, do not parse. Scanning the
+            // remaining lines is linear in the input the caller
+            // already holds; parsing them would not be bounded.
+            report.truncated = true;
+            report.dropped += 1;
+            continue;
+        }
+        match parse_line(line) {
+            Some(entry) => report.entries.push(entry),
+            None => report.dropped += 1,
         }
     }
-    out
+    report
 }
 
 impl JournalEntry {
@@ -1911,7 +2095,10 @@ mod resume_services3_tests {
             ..Default::default()
         };
         big.wants = (0..2000).map(|i| format!("m{i}.service")).collect();
-        assert_eq!(analyse_graph(&[big]).missing.len(), MAX_GRAPH_DEPS_PER_LIST);
+        let r = analyse_graph(&[big]);
+        assert_eq!(r.missing.len(), MAX_GRAPH_DEPS_PER_LIST);
+        assert!(r.truncated, "dep cap must be flagged");
+        assert!(r.start_order.is_empty(), "partial order suppressed");
         // Unit cap: units past MAX_GRAPH_UNITS are not analysed.
         let many: Vec<UnitFile> = (0..MAX_GRAPH_UNITS + 10)
             .map(|i| UnitFile {
@@ -1919,7 +2106,9 @@ mod resume_services3_tests {
                 ..Default::default()
             })
             .collect();
-        assert_eq!(analyse_graph(&many).start_order.len(), MAX_GRAPH_UNITS);
+        let r = analyse_graph(&many);
+        assert!(r.truncated, "unit cap must be flagged");
+        assert!(r.start_order.is_empty(), "partial order suppressed");
         // Cycle report is capped even with a cycle per unit.
         let cyclic: Vec<UnitFile> = (0..200)
             .map(|i| {
@@ -1933,6 +2122,203 @@ mod resume_services3_tests {
             .collect();
         let r = analyse_graph(&cyclic);
         assert_eq!(r.cycles.len(), MAX_GRAPH_CYCLES);
+        assert!(r.cycles_truncated);
         assert!(r.start_order.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod services4_resume1_tests {
+    use super::*;
+    use crate::unitfiles::UnitFile;
+
+    #[test]
+    fn calendar_fixed_future_year_and_century_leap() {
+        let after = days_from_civil(2026, 12, 18) * 86_400;
+        assert_eq!(
+            format_epoch_utc(next_elapse_utc("2035-06-15 09:30", after).unwrap().unwrap()),
+            "2035-06-15 09:30:00 UTC"
+        );
+        // Feb 29 across the non-leap century: 2096 -> 2104.
+        let after = days_from_civil(2096, 3, 1) * 86_400;
+        assert_eq!(
+            format_epoch_utc(next_elapse_utc("*-02-29 00:00", after).unwrap().unwrap()),
+            "2104-02-29 00:00:00 UTC"
+        );
+        // Fixed past year: no elapse, not a clamped one.
+        assert_eq!(next_elapse_utc("2020-01-01 00:00", after).unwrap(), None);
+        // Past the modelled maximum refuses.
+        let max = 253_402_300_799i64; // 9999-12-31 23:59:59 UTC
+        assert_eq!(
+            next_elapse_utc("9999-12-31 23:59:59", max - 1).unwrap(),
+            Some(max)
+        );
+        assert_eq!(next_elapse_utc("9999-12-31 23:59:59", max).unwrap(), None);
+        assert_eq!(next_elapse_utc("daily", max).unwrap(), None);
+    }
+
+    #[test]
+    fn calendar_spec_validated_on_entry() {
+        let after = days_from_civil(2026, 1, 1) * 86_400;
+        let base = parse_on_calendar("daily").unwrap();
+        assert!(base.next_elapse_utc(after).is_some());
+        for spec in [
+            CalendarSpec {
+                hours: [24].into_iter().collect(),
+                ..base.clone()
+            },
+            CalendarSpec {
+                months: [0, 13].into_iter().collect(),
+                ..base.clone()
+            },
+            CalendarSpec {
+                days: [32].into_iter().collect(),
+                ..base.clone()
+            },
+            CalendarSpec {
+                minutes: BTreeSet::new(),
+                ..base.clone()
+            },
+            CalendarSpec {
+                weekdays: Some([7].into_iter().collect()),
+                ..base.clone()
+            },
+            CalendarSpec {
+                years: Some([10_000].into_iter().collect()),
+                ..base.clone()
+            },
+            // Oversized set: refused by size, no unbounded loop.
+            CalendarSpec {
+                years: Some((0..100_000).collect()),
+                ..base.clone()
+            },
+            CalendarSpec {
+                seconds: (0..100_000).collect(),
+                ..base.clone()
+            },
+        ] {
+            assert_eq!(spec.next_elapse_utc(after), None, "{spec:?}");
+        }
+    }
+
+    #[test]
+    fn graph_report_caps_and_truncation_flags() {
+        // Missing list capped + flagged; input itself complete,
+        // so start_order over present units still stands.
+        let mut units: Vec<UnitFile> = (0..100)
+            .map(|i| {
+                let mut u = UnitFile {
+                    id: format!("u{i}.service"),
+                    ..Default::default()
+                };
+                u.wants = (0..100).map(|j| format!("m{i}_{j}.service")).collect();
+                u
+            })
+            .collect();
+        let r = analyse_graph(&units);
+        assert_eq!(r.missing.len(), MAX_GRAPH_REPORT_ENTRIES);
+        assert!(r.missing_truncated);
+        assert!(!r.truncated, "{r:?}");
+        assert_eq!(r.start_order.len(), 100);
+        // Wanted-by pairs capped + flagged.
+        units.clear();
+        let mut hub = UnitFile {
+            id: "hub.service".into(),
+            ..Default::default()
+        };
+        hub.wants = Vec::new();
+        units.push(hub);
+        for i in 0..5000 {
+            let mut u = UnitFile {
+                id: format!("w{i}.service"),
+                ..Default::default()
+            };
+            u.wants = vec!["hub.service".into()];
+            units.push(u);
+        }
+        let r = analyse_graph(&units);
+        assert!(r.wanted_by_truncated, "{:?}", r.wanted_by_units.len());
+        let total: usize = r.wanted_by_units.values().map(Vec::len).sum();
+        assert_eq!(total, MAX_GRAPH_REPORT_ENTRIES);
+        // Conflicts capped + flagged (dense mutual conflicts).
+        let dense: Vec<UnitFile> = (0..100)
+            .map(|i| {
+                let mut u = UnitFile {
+                    id: format!("d{i}.service"),
+                    ..Default::default()
+                };
+                u.conflicts = (0..100).map(|j| format!("d{j}.service")).collect();
+                u
+            })
+            .collect();
+        let r = analyse_graph(&dense);
+        assert_eq!(r.conflicts.len(), MAX_GRAPH_REPORT_ENTRIES);
+        assert!(r.conflicts_truncated);
+        // Clean graph: no flags.
+        let clean = vec![UnitFile {
+            id: "a.service".into(),
+            ..Default::default()
+        }];
+        let r = analyse_graph(&clean);
+        assert!(!r.truncated && !r.missing_truncated && !r.cycles_truncated);
+        assert_eq!(r.start_order, vec!["a.service"]);
+    }
+
+    #[test]
+    fn timespan_length_and_component_caps() {
+        assert_eq!(parse_timespan_us("1h 30min"), Some(5_400_000_000));
+        assert_eq!(
+            parse_timespan_us(&vec!["1s"; 100].join(" ")),
+            None,
+            "component cap"
+        );
+        assert_eq!(parse_timespan_us(&"1".repeat(2000)), None, "length cap");
+        assert_eq!(
+            parse_timespan_us(&format!("{}s", "1".repeat(40))),
+            None,
+            "digit cap"
+        );
+        // At the caps still parses.
+        assert!(parse_timespan_us(&vec!["1s"; 64].join(" ")).is_some());
+    }
+
+    #[test]
+    fn journal_plan_rejects_non_service_template_colon_backslash() {
+        assert!(journal_tail_plan("sshd.service", UnitScope::System, 5, false).is_ok());
+        assert!(journal_tail_plan("worker@q1.service", UnitScope::System, 5, false).is_ok());
+        for bad in [
+            "poweroff.target",
+            "backup.timer",
+            "app.socket",
+            "foo@.service",
+            "a:b.service",
+            "a\\b.service",
+            "backup",
+            "x.weird",
+        ] {
+            assert!(
+                journal_tail_plan(bad, UnitScope::System, 5, false).is_err(),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn journal_report_counts_dropped_and_truncation() {
+        let text = "{\"MESSAGE\":\"ok\"}\nnot json\n{\"MESSAGE\":123}\n{\"MESSAGE\":\"ok2\",\"PRIORITY\":\"99\"}\n";
+        let r = parse_journal_json_report(text);
+        assert_eq!(r.entries.len(), 1);
+        assert_eq!(r.dropped, 3);
+        assert!(!r.truncated);
+        assert_eq!(parse_journal_json(text).len(), 1, "wrapper unchanged");
+        // Entry cap: later lines counted dropped, truncated set.
+        let many = "{\"MESSAGE\":\"x\"}\n".repeat(10_005);
+        let r = parse_journal_json_report(&many);
+        assert_eq!(r.entries.len(), 10_000);
+        assert_eq!(r.dropped, 5);
+        assert!(r.truncated);
+        // Clean input: nothing dropped.
+        let r = parse_journal_json_report("{\"MESSAGE\":\"x\"}\n");
+        assert_eq!((r.entries.len(), r.dropped, r.truncated), (1, 0, false));
     }
 }

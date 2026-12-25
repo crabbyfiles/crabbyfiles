@@ -179,58 +179,181 @@ fn split_list(v: &str) -> Vec<String> {
 /// unit files routinely carry `--password=...` / `--token ...`.
 /// Environment= lines are never parsed at all.
 pub(crate) fn redact_exec(exec: &str) -> String {
-    const KEYS: [&str; 22] = [
-        "password",
-        "passwd",
-        "token",
-        "secret",
-        "api-key",
-        "api_key",
-        "apikey",
-        "auth",
-        "credential",
-        "private-key",
-        "private_key",
-        "passphrase",
-        "pwd",
-        "pass",
-        "access-key",
-        "session",
-        "cookie",
-        "privatekey",
-        "signingkey",
-        "encryptionkey",
-        "signing_key",
-        "encryption_key",
-    ];
+    // Fold an argument for credential detection, keeping a map
+    // from every folded byte index back to the original byte
+    // index. Fullwidth letters/digits/separators fold to ASCII,
+    // combining marks and format chars between letters drop out
+    // (`tok\u{200b}en=`, `pass\u{301}word=`, `ｐａｓｓｗｏｒｄ＝…`).
+    // Cut points always come from the argument's own separator
+    // position via this map, never from folded lengths applied
+    // to the original string: that mismatch panicked on
+    // multi-byte values and left partial credential residue.
+    fn fold(arg: &str) -> (String, Vec<usize>) {
+        let mut folded = String::with_capacity(arg.len());
+        let mut map: Vec<usize> = Vec::with_capacity(arg.len() + 1);
+        for (orig_pos, c) in arg.char_indices() {
+            let fc: Option<char> = if crate::bundle::is_format_char(c)
+                || matches!(c, '\u{0300}'..='\u{036f}' | '\u{1ab0}'..='\u{1aff}'
+                    | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}'
+                    | '\u{fe20}'..='\u{fe2f}')
+            {
+                None
+            } else if ('\u{ff21}'..='\u{ff3a}').contains(&c) {
+                Some(char::from_u32(c as u32 - 0xff21 + 0x61).unwrap_or(c))
+            } else if ('\u{ff41}'..='\u{ff5a}').contains(&c) {
+                Some(char::from_u32(c as u32 - 0xff41 + 0x61).unwrap_or(c))
+            } else if ('\u{ff10}'..='\u{ff19}').contains(&c) {
+                Some(char::from_u32(c as u32 - 0xff10 + 0x30).unwrap_or(c))
+            } else {
+                Some(match c {
+                    '\u{ff1d}' => '=',
+                    '\u{ff1a}' => ':',
+                    '\u{ff0d}' => '-',
+                    '\u{ff3f}' => '_',
+                    '\u{ff03}' => '#',
+                    '\u{ff06}' => '&',
+                    '\u{ff1f}' => '?',
+                    '\u{ff1b}' => ';',
+                    '\u{ff20}' => '@',
+                    '\u{ff0f}' => '/',
+                    c if c.is_whitespace() => ' ',
+                    c => c.to_ascii_lowercase(),
+                })
+            };
+            if let Some(fc) = fc {
+                for _ in 0..fc.len_utf8() {
+                    map.push(orig_pos);
+                }
+                folded.push(fc);
+            }
+        }
+        map.push(arg.len());
+        (folded, map)
+    }
+    fn is_cred_key(candidate: &str) -> bool {
+        let seg = candidate
+            .trim_start_matches('-')
+            .trim_matches(|c| matches!(c, '"' | '\'' | '{' | '}'));
+        if seg.is_empty() {
+            return false;
+        }
+        let compact: String = seg
+            .chars()
+            .filter(|c| !matches!(c, '-' | '_' | '.'))
+            .collect();
+        // Words that merely end in "key" are not key compounds.
+        if matches!(
+            compact.as_str(),
+            "monkey" | "donkey" | "turkey" | "hockey" | "jockey" | "lowkey"
+        ) {
+            return false;
+        }
+        // `key`, `accessKey`, `masterkey`, `license-key`, any
+        // other *key compound.
+        if compact == "key" || compact.ends_with("key") {
+            return true;
+        }
+        // Short keys match whole `-`/`_`/`.`-separated parts
+        // only: `otp=`/`pin=`/`--otp` redact, `shipping=` and
+        // `opinion=` do not.
+        if seg
+            .split(['-', '_', '.'])
+            .any(|p| matches!(p, "pass" | "pwd" | "auth" | "otp" | "pin" | "totp" | "key"))
+        {
+            return true;
+        }
+        const LONG: [&str; 15] = [
+            "password",
+            "passwd",
+            "passphrase",
+            "passcode",
+            "token",
+            "secret",
+            "credential",
+            "apikey",
+            "privatekey",
+            "session",
+            "cookie",
+            "authorization",
+            "authcode",
+            "pincode",
+            "otpcode",
+        ];
+        LONG.iter().any(|k| compact.contains(k))
+            || compact.ends_with("pass")
+            || compact.ends_with("auth")
+            || compact.ends_with("otp")
+            || matches!(compact.as_str(), "bearer" | "basic" | "digest")
+    }
     // Auth scheme words: the credential is the token after the
     // scheme, so `Authorization: Token abc` must not redact the
     // word `Token` and then leak `abc` as a plain argument.
-    fn auth_scheme(word: &str) -> bool {
+    fn auth_scheme_folded(word: &str) -> bool {
         let w = word
-            .trim_matches(|c| matches!(c, '"' | '\'' | '{' | '}' | ',' | ';'))
+            .trim_matches(|c| matches!(c, '"' | '\'' | '{' | '}' | ',' | ';' | ' '))
             .trim_end_matches([':', '=']);
-        ["bearer", "basic", "token", "digest"]
-            .iter()
-            .any(|s| w.eq_ignore_ascii_case(s))
+        matches!(w, "bearer" | "basic" | "token" | "digest")
     }
+
     let mut out: Vec<String> = Vec::new();
+    let mut out_len = 0usize;
     let mut redact_next = false;
     // A quoted credential containing spaces splits into several
     // whitespace args: keep redacting until the closing quote.
     let mut redact_quote: Option<char> = None;
-    for arg in exec.split([' ', '\t']).filter(|a| !a.is_empty()) {
+    // `-u`/`--user`/`--proxy-user`: the next arg is user:pass.
+    let mut pending_user = false;
+    macro_rules! push_out {
+        ($s:expr) => {{
+            let v: String = $s;
+            out_len += v.len() + 1;
+            out.push(v);
+        }};
+    }
+    // ASCII space/tab plus NBSP and other Unicode spaces are
+    // separators here: `--password\u{a0}hunter2` must not ride
+    // through as one unrecognised argument.
+    for arg in exec
+        .split(|c: char| {
+            matches!(
+                c,
+                ' ' | '\t' | '\u{a0}' | '\u{1680}' | '\u{2000}'
+                    ..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+            )
+        })
+        .filter(|a| !a.is_empty())
+    {
+        // Output is capped at 512 chars below; stop once well
+        // past it so a hostile argv cannot make us fold forever.
+        if out_len > 600 {
+            break;
+        }
+        let (folded, map) = fold(arg);
+        let orig = |fi: usize| map[fi.min(folded.len())];
+
         if redact_next {
             if let Some(q) = redact_quote {
-                out.push("[redacted]".into());
+                push_out!("[redacted]".into());
                 if arg.contains(q) {
                     redact_quote = None;
                     redact_next = false;
                 }
                 continue;
             }
+            // `password = hunter2` / `password ＝ hunter2`: the
+            // standalone separator is not the credential.
+            if folded == "=" || folded == ":" {
+                push_out!(arg.to_string());
+                continue;
+            }
+            // `Authorization: Bearer <token>`: the scheme word is
+            // not the credential; keep waiting for the token.
+            if auth_scheme_folded(&folded) {
+                push_out!(arg.to_string());
+                continue;
+            }
             if let Some(q) = arg.chars().next().filter(|c| matches!(c, '"' | '\'')) {
-                out.push("[redacted]".into());
+                push_out!("[redacted]".into());
                 if arg.len() < 2 || !arg[1..].contains(q) {
                     redact_quote = Some(q);
                 } else {
@@ -238,211 +361,239 @@ pub(crate) fn redact_exec(exec: &str) -> String {
                 }
                 continue;
             }
-            // `password = hunter2`: the standalone `=` is not the
-            // credential; keep waiting for the value.
-            if arg == "=" {
-                out.push(arg.to_string());
+            push_out!("[redacted]".into());
+            redact_next = false;
+            continue;
+        }
+        if pending_user {
+            if folded == "=" || folded == ":" {
+                push_out!(arg.to_string());
                 continue;
             }
-            // `Authorization: Bearer <token>`: the scheme word is
-            // not the credential; keep waiting for the token.
-            if auth_scheme(arg) {
-                out.push(arg.to_string());
-            } else {
-                out.push("[redacted]".into());
-                redact_next = false;
+            pending_user = false;
+            if let Some(colon) = folded.find(':') {
+                let vstart = colon + 1;
+                let vend = folded[vstart..]
+                    .find(['@', '"', '\'', '&', ';'])
+                    .map(|i| vstart + i)
+                    .unwrap_or(folded.len());
+                if vend > vstart {
+                    push_out!(format!(
+                        "{}[redacted]{}",
+                        &arg[..orig(vstart)],
+                        &arg[orig(vend)..]
+                    ));
+                    continue;
+                }
             }
+            // Bare user name: not a credential.
+            push_out!(arg.to_string());
             continue;
         }
-        // `Authorization: Bearer <token>` and URL userinfo
-        // (`scheme://user:pass@host`) carry credentials without a
-        // key=value shape.
-        if auth_scheme(arg) {
-            out.push(arg.to_string());
-            redact_next = true;
-            continue;
-        }
+
         // `-p` password forms (mysql-style): `-p value`,
         // `-pvalue`, `-p=value`. `-p` is ambiguous across tools
         // (port/profile/path), but this is display redaction:
         // over-redacting an option value beats leaking a
         // password. `--long` options are handled by key below.
-        if arg == "-p" {
-            out.push(arg.to_string());
+        if folded == "-p" {
+            push_out!(arg.to_string());
             redact_next = true;
             continue;
         }
-        if arg.starts_with("-p") && !arg.starts_with("--") && arg.len() > 2 {
-            out.push("-p[redacted]".into());
+        if folded.starts_with("-p") && !folded.starts_with("--") && folded.len() > 2 {
+            push_out!("-p[redacted]".into());
             continue;
         }
-        // Scheme with the credential attached: `Bearer:abc`,
-        // `Bearer=abc`, `Token:abc` (the bare `token=`/`token:`
-        // key forms are also caught generically below).
+        if matches!(
+            folded.as_str(),
+            "-u" | "--user" | "--proxy-user" | "--username"
+        ) {
+            push_out!(arg.to_string());
+            pending_user = true;
+            continue;
+        }
+        // Bare scheme word: credential is the next argument.
+        if auth_scheme_folded(&folded)
+            && folded
+                .trim_matches(|c| matches!(c, '"' | '\'' | '{' | '}' | ',' | ';'))
+                .chars()
+                .all(|c| c.is_ascii_alphabetic())
         {
-            let lower_arg = arg.to_ascii_lowercase();
-            let mut handled = false;
-            for scheme in ["bearer", "basic", "token", "digest"] {
-                if let Some(rest) = lower_arg.strip_prefix(scheme) {
-                    if let Some(value) = rest.strip_prefix([':', '=']) {
-                        if value.is_empty() {
-                            out.push(arg.to_string());
-                            redact_next = true;
-                        } else {
-                            out.push(format!("{}[redacted]", &arg[..scheme.len() + 1]));
-                        }
-                        handled = true;
-                        break;
-                    }
-                }
+            push_out!(arg.to_string());
+            redact_next = true;
+            continue;
+        }
+
+        // Collect folded-byte spans to replace with [redacted]:
+        // URL userinfo, user:pass option values, and every
+        // credential assignment value in the argument, nested
+        // or not (`--env=PASSWORD=x`, `--config=token=x`,
+        // `https://host/x?a=1&token=x&y=2`).
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+
+        // Attached user option: --user=user:pass,
+        // --proxy-user=user:pass, -uuser:pass, -u=user:pass.
+        let mut user_value_start: Option<usize> = None;
+        for prefix in ["--proxy-user=", "--username=", "--user="] {
+            if folded.starts_with(prefix) {
+                user_value_start = Some(prefix.len());
+                break;
             }
-            if handled {
-                continue;
+        }
+        if user_value_start.is_none()
+            && folded.starts_with("-u")
+            && !folded.starts_with("--")
+            && folded.len() > 2
+        {
+            let mut vs = 2;
+            if folded[vs..].starts_with('=') {
+                vs += 1;
             }
-            // Embedded Authorization header: the key is not at
-            // the arg start (`--header=Authorization:Bearer`,
-            // `{"Authorization":"Bearer`, `--header=Authorization:`),
-            // so the generic key=value check below misses it and
-            // the token after the scheme would leak. If the arg
-            // ends at the header name, an empty value, or a
-            // scheme word, the credential is the next argument;
-            // otherwise redact the value after the last separator.
-            if lower_arg.contains("authorization") {
-                let tail = arg.rsplit([':', '=']).next().unwrap_or(arg);
-                let tail_word = tail
-                    .trim_matches(|c| matches!(c, '"' | '\'' | '{' | '}' | ',' | ';' | ' ' | '\t'));
-                if tail_word.is_empty()
-                    || tail_word.eq_ignore_ascii_case("authorization")
-                    || auth_scheme(tail_word)
-                {
-                    out.push(arg.to_string());
-                    redact_next = true;
-                    continue;
-                }
-                if let Some(cut) = arg.rfind([':', '=']) {
-                    out.push(format!("{}[redacted]", &arg[..=cut]));
-                    continue;
+            user_value_start = Some(vs);
+        }
+        if let Some(vs) = user_value_start {
+            if let Some(rel) = folded[vs..].find(':') {
+                let ps = vs + rel + 1;
+                let pe = folded[ps..]
+                    .find(['@', '"', '\'', '&', ';'])
+                    .map(|i| ps + i)
+                    .unwrap_or(folded.len());
+                if pe > ps {
+                    spans.push((ps, pe));
                 }
             }
         }
-        if let Some((scheme, rest)) = arg.split_once("://") {
-            if let Some((userinfo, host)) = rest.split_once('@') {
-                // user:pass or a bare token as userinfo: either
-                // way the userinfo is credential material.
-                if !userinfo.is_empty() {
-                    out.push(format!("{scheme}://[redacted]@{host}"));
-                    continue;
+
+        // URL userinfo (`scheme://user:pass@host`, bare token
+        // userinfo too), wherever the URL sits in the argument.
+        if let Some(scheme_end) = folded.find("://") {
+            let auth_start = scheme_end + 3;
+            let auth_end = folded[auth_start..]
+                .find(['/', '?', '#'])
+                .map(|i| auth_start + i)
+                .unwrap_or(folded.len());
+            if let Some(rel) = folded[auth_start..auth_end].rfind('@') {
+                let at = auth_start + rel;
+                if at > auth_start {
+                    spans.push((auth_start, at));
                 }
             }
         }
-        // Fold the key side for credential detection: fullwidth
-        // letters, combining marks and format chars between
-        // letters (`tok\u{200b}en=`, `pass\u{301}word=`) must
-        // not slip a credential past redaction.
-        let lower: String = arg
-            .chars()
-            .filter_map(|c| {
-                if crate::bundle::is_format_char(c)
-                    || matches!(c, '\u{0300}'..='\u{036f}' | '\u{1ab0}'..='\u{1aff}'
-                        | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}'
-                        | '\u{fe20}'..='\u{fe2f}')
-                {
-                    None
-                } else if ('\u{ff21}'..='\u{ff3a}').contains(&c) {
-                    Some(char::from_u32(c as u32 - 0xff21 + 0x61).unwrap_or(c))
-                } else if ('\u{ff41}'..='\u{ff5a}').contains(&c) {
-                    Some(char::from_u32(c as u32 - 0xff41 + 0x61).unwrap_or(c))
-                } else if ('\u{ff10}'..='\u{ff19}').contains(&c) {
-                    Some(char::from_u32(c as u32 - 0xff10 + 0x30).unwrap_or(c))
-                } else {
-                    Some(c.to_ascii_lowercase())
-                }
-            })
-            .collect();
-        // Normalise the key side: strip option dashes and JSON /
-        // quoting punctuation so `{"password":`, `--client_secret`
-        // and `X-Api-Key:` are recognised, not just `--password=`.
-        let norm = |k: &str| {
-            k.trim_start_matches(['-', '{', '"', '\''])
-                .trim_end_matches(['"', '\''])
-                .to_string()
-        };
-        // Segment-wise: `?token=`, `;password=` and
-        // `https://host/x?token=` carry the key after URL /
-        // punctuation separators, not at the arg start.
-        let is_cred = |k: &str| {
-            k.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
-                .any(|seg| {
-                    let seg = norm(seg);
-                    !seg.is_empty()
-                        && (seg == "key"
-                            || seg.ends_with("_key")
-                            || seg.ends_with("-key")
-                            || KEYS.iter().any(|s| seg.contains(s)))
-                })
-        };
-        if let Some((k, v)) = lower.split_once('=') {
-            if is_cred(k) {
-                // `--token=Bearer abc`: the value is the scheme,
-                // the credential is the next argument.
-                if auth_scheme(v) {
-                    out.push(arg.to_string());
-                    redact_next = true;
-                    continue;
-                }
-                out.push(format!(
-                    "{}=[redacted]",
-                    &arg[..arg.len() - arg.split_once('=').unwrap().1.len() - 1]
-                ));
-                // `--password="two words"`: the tail arg is
-                // still credential until the closing quote.
-                // `password= hunter2`: empty value, credential is
-                // the next token.
-                if v.is_empty() {
-                    redact_next = true;
-                }
-                if let Some(q) = v.chars().next().filter(|c| matches!(c, '"' | '\'')) {
-                    if v.len() < 2 || !v[1..].contains(q) {
-                        redact_next = true;
-                        redact_quote = Some(q);
-                    }
-                }
+
+        // Credential assignments at any nesting level. The key
+        // candidate is the [alnum-_ .] run before each `=`/`:`.
+        let bytes = folded.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] != b'=' && bytes[i] != b':' {
+                i += 1;
                 continue;
-            } else if let Some((k2, v2)) = lower.split_once(':') {
-                // Embedded colon credential after a non-credential
-                // `=`: `--header=X-Api-Key:abc` must not leak just
-                // because the first separator was `=`.
-                if is_cred(k2) {
-                    if v2.is_empty() || auth_scheme(v2) {
-                        out.push(arg.to_string());
-                        redact_next = true;
-                    } else if let Some(cut) = arg.find(':') {
-                        out.push(format!("{}[redacted]", &arg[..=cut]));
-                    }
-                    continue;
+            }
+            if spans.iter().any(|(a, b)| i >= *a && i < *b) {
+                i += 1;
+                continue;
+            }
+            let mut start = i;
+            // Quoted key (`{"password": …}`): the closing quote
+            // sits between the key and the separator.
+            if start > 0 && matches!(bytes[start - 1], b'"' | b'\'') {
+                start -= 1;
+            }
+            while start > 0 {
+                let c = bytes[start - 1] as char;
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                    start -= 1;
+                } else {
+                    break;
                 }
             }
-        } else if let Some((k, v)) = lower.split_once(':') {
-            // Colon forms: `Password: value`, `--password:value`,
-            // `X-Api-Key:value`, JSON `"password": "value"`.
-            if is_cred(k) {
-                if v.is_empty() || auth_scheme(v) {
-                    // `auth:Token abc` / `Authorization:Bearer abc`:
-                    // scheme value, credential is the next argument.
-                    redact_next = true;
-                    out.push(arg.to_string());
+            if !is_cred_key(&folded[start..i]) {
+                i += 1;
+                continue;
+            }
+            let vstart = i + 1;
+            if vstart >= folded.len() {
+                // `password=` / `X-Api-Key:`: value is next arg.
+                redact_next = true;
+                i = vstart;
+                continue;
+            }
+            let first = folded[vstart..].chars().next().unwrap_or(' ');
+            if matches!(first, '&' | ';' | '#') {
+                i = vstart; // empty value before a delimiter
+                continue;
+            }
+            if first == '"' || first == '\'' {
+                if let Some(rel) = folded[vstart + 1..].find(first) {
+                    let vend = vstart + 1 + rel + 1;
+                    spans.push((vstart, vend));
+                    i = vend;
                 } else {
-                    let cut = arg.len() - arg.split_once(':').unwrap().1.len();
-                    out.push(format!("{}[redacted]", &arg[..cut]));
+                    // `--password="two words"`: tail args are
+                    // credential until the closing quote.
+                    spans.push((vstart, folded.len()));
+                    redact_next = true;
+                    redact_quote = Some(first);
+                    i = folded.len();
                 }
                 continue;
             }
-        } else if is_cred(&lower) {
-            // Space form, including underscore-suffixed keys such
-            // as --client_secret / --access_token.
+            let vend = folded[vstart..]
+                .find(['&', ';', '#', ',', '}', ']'])
+                .map(|rel| vstart + rel)
+                .unwrap_or(folded.len());
+            // `--token=Bearer abc`: value is the scheme, the
+            // credential is the next argument.
+            if vend == folded.len() && auth_scheme_folded(&folded[vstart..vend]) {
+                redact_next = true;
+                i = vend;
+                continue;
+            }
+            if vend > vstart {
+                spans.push((vstart, vend));
+            }
+            i = vend.max(vstart);
+        }
+
+        if !spans.is_empty() {
+            spans.sort_unstable();
+            let mut merged: Vec<(usize, usize)> = Vec::new();
+            for span in spans {
+                match merged.last_mut() {
+                    Some(last) if span.0 < last.1 => last.1 = last.1.max(span.1),
+                    _ => merged.push(span),
+                }
+            }
+            let mut built = String::new();
+            let mut pos = 0usize;
+            for (a, b) in merged {
+                built.push_str(&arg[orig(pos)..orig(a)]);
+                built.push_str("[redacted]");
+                pos = b;
+            }
+            built.push_str(&arg[orig(pos)..]);
+            push_out!(built);
+            continue;
+        }
+        if redact_next {
+            // Empty-value or scheme-value credential key: keep
+            // the key argument, redact the next one.
+            push_out!(arg.to_string());
+            continue;
+        }
+        // Space form: `--client_secret value`, `--otp value`.
+        let key_candidate =
+            folded.trim_matches(|c| matches!(c, '"' | '\'' | '{' | '}' | ',' | ';'));
+        if !key_candidate.is_empty()
+            && key_candidate
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            && is_cred_key(key_candidate)
+        {
             redact_next = true;
         }
-        out.push(arg.to_string());
+        push_out!(arg.to_string());
     }
     sanitize_text(&out.join(" "), 512)
 }
@@ -491,19 +642,77 @@ fn systemd_bool(value: &str) -> Option<bool> {
     }
 }
 
-/// Identity/config value judged whole: a format/control char
-/// (or, for single-token fields, whitespace) refuses the value
-/// instead of sanitizing it into a clean identity — `Type=
-/// oneshot\u{200b}` must not mint `oneshot`.
+/// Identity/config value judged whole: a format/control char,
+/// non-ASCII whitespace (NBSP and friends are not systemd
+/// separators), whitespace in a single-token field, or a value
+/// over the cap refuses the value instead of sanitizing or
+/// truncating it into a different clean identity — `Type=
+/// oneshot\u{200b}` must not mint `oneshot`, and a 65-char
+/// `User=` must not truncate into a 64-char user.
 fn clean_identity(value: &str, cap: usize, allow_space: bool) -> Option<String> {
-    if value.chars().any(|c| {
-        (c.is_control() && c != '\t')
-            || crate::bundle::is_format_char(c)
-            || (!allow_space && c.is_whitespace())
-    }) {
+    if value.chars().count() > cap
+        || value.chars().any(|c| {
+            c.is_control()
+                || crate::bundle::is_format_char(c)
+                || (c.is_whitespace() && !(allow_space && c == ' '))
+        })
+    {
         return None;
     }
-    Some(sanitize_text(value, cap))
+    Some(value.to_string())
+}
+
+/// `User=` judged whole: a plain user name or numeric uid.
+/// Path/flag-shaped or punctuated values refuse (empty) rather
+/// than being carried as a plausible identity.
+fn clean_user(value: &str) -> Option<String> {
+    let v = clean_identity(value, 64, false)?;
+    if v.is_empty() {
+        return Some(v);
+    }
+    let ok = v
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        && v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '$'))
+        && !v.contains("..");
+    ok.then_some(v)
+}
+
+/// Triggered unit (`Service=`/`Unit=`) normalised and validated:
+/// a bare stem gains `.service` (systemd's suffix completion),
+/// an explicit non-service kind, a bare template, or a
+/// colon/backslash name refuses. Instances are fine.
+fn normalize_triggered_unit(value: &str) -> Option<String> {
+    if value.contains(':') || value.contains('\\') {
+        return None;
+    }
+    const KINDS: [&str; 10] = [
+        ".socket",
+        ".timer",
+        ".path",
+        ".mount",
+        ".automount",
+        ".target",
+        ".slice",
+        ".scope",
+        ".device",
+        ".swap",
+    ];
+    if KINDS.iter().any(|k| value.ends_with(k)) {
+        return None;
+    }
+    let candidate = if value.ends_with(".service") {
+        value.to_string()
+    } else {
+        format!("{value}.service")
+    };
+    let name = crate::units::parse_unit_name(&candidate).ok()?;
+    if name.kind != crate::units::UnitKind::Service || name.is_template {
+        return None;
+    }
+    Some(candidate)
 }
 
 /// Parse one `.service` unit file. Repeated list keys accumulate
@@ -512,8 +721,23 @@ fn clean_identity(value: &str, cap: usize, allow_space: bool) -> Option<String> 
 /// Continuation lines (`\` at EOL) and comments are handled.
 pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
     let mut u = UnitFile {
-        id: sanitize_text(id, 255),
-        path: sanitize_text(path, 1024),
+        // Identity judged whole: an over-long or format-spoofed
+        // id/path refuses (empty) instead of truncating or
+        // sanitizing into a different unit/file.
+        id: if crate::validate_service_id(id).is_ok() {
+            id.to_string()
+        } else {
+            String::new()
+        },
+        path: if path.chars().count() <= 1024
+            && !path
+                .chars()
+                .any(|c| c.is_control() || crate::bundle::is_format_char(c))
+        {
+            path.to_string()
+        } else {
+            String::new()
+        },
         ..Default::default()
     };
     // Oversized unit text is refused whole: parsing a truncated
@@ -530,7 +754,10 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
     let mut exec_start_count = 0usize;
     let mut exec_start_invalid = false;
     for raw in joined.lines() {
-        let line = raw.trim();
+        // ASCII trim only: Unicode trim would strip an NBSP
+        // glued to a key/section and mint a directive systemd
+        // never saw (`\u{a0}ExecStart=…`).
+        let line = raw.trim_matches([' ', '\t', '\r']);
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
         }
@@ -544,7 +771,10 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        let (key, value) = (key.trim(), value.trim());
+        let (key, value) = (
+            key.trim_matches([' ', '\t']),
+            value.trim_matches([' ', '\t']),
+        );
         let list_slot = match (section.as_str(), key) {
             ("Unit", "Requires") => Some(&mut u.requires),
             ("Unit", "Wants") => Some(&mut u.wants),
@@ -572,7 +802,9 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
             continue;
         }
         match (section.as_str(), key) {
-            ("Unit", "Description") => u.description = sanitize_text(value, 300),
+            // Descriptions routinely carry credentials
+            // (`Description=token=…`); redact like ExecStart.
+            ("Unit", "Description") => u.description = sanitize_text(&redact_exec(value), 300),
             ("Service", "ExecStart") => {
                 if value.is_empty() {
                     exec_start_count = 0;
@@ -590,6 +822,7 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
                                 && !value.chars().any(|c| {
                                     (c.is_control() && c != '\t')
                                         || crate::bundle::is_format_char(c)
+                                        || (c.is_whitespace() && !matches!(c, ' ' | '\t'))
                                 }) =>
                         {
                             u.exec_start = redact_exec(rest);
@@ -601,7 +834,7 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
                     }
                 }
             }
-            ("Service", "User") => u.user = clean_identity(value, 64, false).unwrap_or_default(),
+            ("Service", "User") => u.user = clean_user(value).unwrap_or_default(),
             ("Service", "Type") => {
                 u.service_type = clean_identity(value, 64, false).unwrap_or_default()
             }
@@ -635,8 +868,8 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
                 if value.is_empty() {
                     // Empty resets to the same-stem default below.
                     u.triggered_unit.clear();
-                } else if crate::validate_service_id(value).is_ok() {
-                    u.triggered_unit = value.to_string();
+                } else if let Some(unit) = normalize_triggered_unit(value) {
+                    u.triggered_unit = unit;
                 }
             }
             ("Timer", "OnCalendar") => {
@@ -715,11 +948,11 @@ pub const UNIT_DIRS: [&str; 5] = [
     "/lib/systemd/system",
 ];
 
-/// Open + fstat + take(cap+1) bounded read of a unit file.
-/// Symlinks to regular files are followed (unit dirs use them);
-/// the opened file itself must be regular and within the cap.
-fn read_unit_file_bounded(path: &Path) -> Option<Vec<u8>> {
-    use std::io::Read as _;
+/// Open read-only without blocking: a FIFO/device planted where
+/// a unit file or `/proc/<pid>/cmdline` belongs must not hang
+/// the scan. Callers fstat the opened file and refuse
+/// non-regular files.
+fn open_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -734,7 +967,60 @@ fn read_unit_file_bounded(path: &Path) -> Option<Vec<u8>> {
         let nonblock = 0x0004;
         opts.custom_flags(nonblock);
     }
-    let mut f = opts.open(path).ok()?;
+    opts.open(path)
+}
+
+/// Lexically normalise a path (`.` dropped, `..` pops, `..` at
+/// the root stays at the root) without touching the filesystem.
+fn lexical_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::RootDir => out.push("/"),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(part) => out.push(part),
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Masked iff the symlink target resolves lexically to exactly
+/// `/dev/null`: a relative target resolves against the link's
+/// parent directory, so `../../dev/null` from a deep unit dir
+/// (which lands somewhere else entirely) and `/x/dev/null` are
+/// not masks, while `../dev/null` from `/etc/systemd` is.
+fn is_masked_link(path: &Path) -> bool {
+    let Ok(target) = std::fs::read_link(path) else {
+        return false;
+    };
+    let resolved = if target.is_absolute() {
+        lexical_normalize(&target)
+    } else {
+        let parent = path.parent().unwrap_or_else(|| Path::new(""));
+        let parent_abs = if parent.is_absolute() {
+            parent.to_path_buf()
+        } else {
+            match std::env::current_dir() {
+                Ok(cwd) => cwd.join(parent),
+                Err(_) => return false,
+            }
+        };
+        lexical_normalize(&parent_abs.join(&target))
+    };
+    resolved == Path::new("/dev/null")
+}
+
+/// Open + fstat + take(cap+1) bounded read of a unit file.
+/// Symlinks to regular files are followed (unit dirs use them);
+/// the opened file itself must be regular and within the cap.
+fn read_unit_file_bounded(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut f = open_nonblocking(path).ok()?;
     let m = f.metadata().ok()?;
     if !m.is_file() || m.len() > MAX_UNIT_FILE_BYTES {
         return None;
@@ -818,20 +1104,10 @@ pub fn enumerate_unit_files_in_kinds(dirs: &[PathBuf], include_templates: bool) 
                 continue;
             }
             let path = e.path();
-            // Masked by resolved target: relative masks
-            // (../../dev/null) count too, not only the exact
-            // "/dev/null" spelling.
-            let masked = std::fs::read_link(&path)
-                .map(|t| {
-                    t == Path::new("/dev/null")
-                        || t.components()
-                            .rev()
-                            .take(2)
-                            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                            .collect::<Vec<_>>()
-                            == ["null", "dev"]
-                })
-                .unwrap_or(false);
+            // Masked by lexically resolved target: exactly
+            // /dev/null, relative targets resolved against the
+            // link's parent directory.
+            let masked = is_masked_link(&path);
             let mut u = if masked {
                 UnitFile {
                     id: name.clone(),
@@ -1128,7 +1404,17 @@ fn read_proc_cmdlines_in(dir: &Path) -> Vec<(u32, Vec<String>)> {
             return Vec::new();
         }
         use std::io::Read;
-        let bytes = std::fs::File::open(e.path().join("cmdline")).and_then(|mut f| {
+        // Nonblocking open + fstat: a FIFO/device/directory
+        // planted at cmdline must not block the scan, and a
+        // non-regular file is unproven evidence (whole scan
+        // returns nothing), never a proven kernel thread.
+        let bytes = open_nonblocking(&e.path().join("cmdline")).and_then(|mut f| {
+            if !f.metadata()?.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "cmdline is not a regular file",
+                ));
+            }
             let mut b = Vec::new();
             f.by_ref()
                 .take((MAX_CMDLINE_BYTES + 1) as u64)
@@ -1783,9 +2069,14 @@ mod resume1_guard_tests {
             "[Unit]\nDescription=Vendor\n[Service]\nExecStart=/bin/true\n",
         )
         .unwrap();
-        // Relative mask in hi shadows lo copy.
+        // Relative mask in hi shadows lo copy: the target must
+        // resolve lexically against hi to exactly /dev/null.
         #[cfg(unix)]
-        std::os::unix::fs::symlink("../../dev/null", hi.join("bar.service")).unwrap();
+        std::os::unix::fs::symlink(
+            format!("{}dev/null", "../".repeat(hi.components().count() - 1)),
+            hi.join("bar.service"),
+        )
+        .unwrap();
         std::fs::write(
             lo.join("bar.service"),
             "[Unit]\nDescription=VendorBar\n[Service]\nExecStart=/bin/true\n",
@@ -1938,6 +2229,213 @@ mod resume_services3_tests {
         // Not NUL-terminated: truncated read, unproven.
         mk("104", b"/usr/sbin/daemon");
         assert!(read_proc_cmdlines_in(&base).is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod services4_resume1_tests {
+    use super::*;
+
+    #[test]
+    fn redact_fullwidth_format_and_nbsp_no_panic_no_residue() {
+        for exec in [
+            // Fullwidth key, separator and value.
+            "/bin/x --ｐａｓｓｗｏｒｄ＝ｈｕｎｔｅｒ２",
+            "/bin/x --password＝hunter2",
+            "/bin/x password：hunter2",
+            "/bin/x --ｔｏｋｅｎ＝hunter2",
+            // Format/combining chars in key and value.
+            "/bin/x --tok\u{200b}en=hun\u{200b}ter2",
+            "/bin/x --pass\u{301}word=hunter2",
+            "/bin/x --password=hun\u{200b}ter2",
+            // NBSP separators.
+            "/bin/x --password\u{a0}hunter2",
+            "/bin/x password\u{a0}=\u{a0}hunter2",
+            "/bin/x --token\u{a0}hunter2",
+            "/bin/x password:\u{a0}hunter2",
+        ] {
+            let out = redact_exec(exec);
+            assert!(!out.contains("hunter2"), "{exec:?} -> {out:?}");
+            assert!(!out.contains("ｈｕｎｔｅｒ"), "{exec:?} -> {out:?}");
+            assert!(!out.contains("ter2"), "partial residue {exec:?} -> {out:?}");
+        }
+    }
+
+    #[test]
+    fn redact_nested_user_key_compounds_otp_pin() {
+        for exec in [
+            "/bin/x --env=PASSWORD=hunter2",
+            "/bin/x --config=token=hunter2",
+            "/bin/x --set=auth.token=hunter2",
+            "/bin/x https://host/x?a=1&token=hunter2&y=2",
+            "/bin/x https://host/x?token=hunter2&password=hunter3",
+            "/bin/x -u user:hunter2",
+            "/bin/x --user user:hunter2",
+            "/bin/x --user=user:hunter2",
+            "/bin/x --proxy-user=user:hunter2",
+            "/bin/x --proxy-user user:hunter2",
+            "/bin/x -uuser:hunter2",
+            "/bin/x accessKey=hunter2",
+            "/bin/x masterkey=hunter2",
+            "/bin/x masterKey=hunter2",
+            "/bin/x secretKey=hunter2",
+            "/bin/x license-key=hunter2",
+            "/bin/x otp=hunter2",
+            "/bin/x pin=hunter2",
+            "/bin/x --otp hunter2",
+            "/bin/x --pin hunter2",
+            "/bin/x totp=hunter2",
+            "/bin/x pinCode=hunter2",
+        ] {
+            let out = redact_exec(exec);
+            assert!(!out.contains("hunter"), "{exec:?} -> {out:?}");
+        }
+        // Non-credentials survive.
+        assert!(redact_exec("/bin/x monkey=banana").contains("banana"));
+        assert!(redact_exec("/bin/x donkey=banana").contains("banana"));
+        assert!(redact_exec("/bin/x shipping=banana").contains("banana"));
+        assert!(redact_exec("/bin/x --env=FOO=bar").contains("bar"));
+        assert!(redact_exec("/bin/x --user root").contains("root"));
+        assert!(redact_exec("/bin/x -u root").contains("root"));
+        // Query neighbours are preserved, only the value goes.
+        let out = redact_exec("/bin/x https://host/x?a=1&token=hunter2&y=2");
+        assert!(out.contains("a=1") && out.contains("y=2"), "{out:?}");
+        let out = redact_exec("/bin/x --env=PASSWORD=hunter2");
+        assert!(out.contains("--env=PASSWORD="), "{out:?}");
+    }
+
+    #[test]
+    fn description_is_redacted() {
+        let u = parse_unit_file(
+            "x.service",
+            "/x",
+            "[Unit]\nDescription=sync token=hunter2 nightly\n[Service]\nExecStart=/bin/true\n",
+        );
+        assert!(!u.description.contains("hunter2"), "{:?}", u.description);
+        assert!(u.description.contains("sync"), "{:?}", u.description);
+        let u = parse_unit_file("x.service", "/x", "[Unit]\nDescription=OpenSSH server\n");
+        assert_eq!(u.description, "OpenSSH server");
+    }
+
+    #[test]
+    fn identity_fields_refuse_over_cap_and_invalid() {
+        // Over-long id refuses whole, never truncates into another id.
+        let long_id = format!("{}.service", "a".repeat(300));
+        assert_eq!(parse_unit_file(&long_id, "/x", "").id, "");
+        assert_eq!(parse_unit_file("evil\u{200b}.service", "/x", "").id, "");
+        assert_eq!(parse_unit_file("ok.service", "/x", "").id, "ok.service");
+        // User: over-cap and path-shaped refuse.
+        let u = parse_unit_file(
+            "x.service",
+            "/x",
+            &format!("[Service]\nUser={}\n", "u".repeat(65)),
+        );
+        assert_eq!(u.user, "");
+        let u = parse_unit_file("x.service", "/x", "[Service]\nUser=../../etc\n");
+        assert_eq!(u.user, "");
+        let u = parse_unit_file("x.service", "/x", "[Service]\nUser=www-data\n");
+        assert_eq!(u.user, "www-data");
+        // ListenStream / OnCalendar: over-cap refuses, not truncates.
+        let u = parse_unit_file(
+            "x.socket",
+            "/x",
+            &format!("[Socket]\nListenStream=/run/{}.sock\n", "a".repeat(300)),
+        );
+        assert!(u.socket_listen.is_empty(), "{:?}", u.socket_listen);
+        let u = parse_unit_file(
+            "x.timer",
+            "/x",
+            &format!("[Timer]\nOnCalendar={}\n", "*-*-* 00:00 ".repeat(30)),
+        );
+        assert!(u.timer_on_calendar.is_empty(), "{:?}", u.timer_on_calendar);
+        let u = parse_unit_file("x.timer", "/x", "[Timer]\nOnCalendar=daily\n");
+        assert_eq!(u.timer_on_calendar, vec!["daily"]);
+    }
+
+    #[test]
+    fn nbsp_key_does_not_mint_exec_start() {
+        for text in [
+            "[Service]\n\u{a0}ExecStart=/bin/evil\n",
+            "[Service]\nExecStart\u{a0}=/bin/evil\n",
+            "[Service]\nExecStart=\u{a0}/bin/evil\n",
+            "[\u{a0}Service]\nExecStart=/bin/evil\n",
+        ] {
+            let u = parse_unit_file("x.service", "/x", text);
+            assert_eq!(u.exec_start, "", "{text:?} -> {u:?}");
+        }
+        let u = parse_unit_file("x.service", "/x", "[Service]\n ExecStart = /bin/true\n");
+        assert_eq!(u.exec_start, "/bin/true");
+    }
+
+    #[test]
+    fn triggered_unit_normalised_and_validated() {
+        let u = parse_unit_file("backup.timer", "/x", "[Timer]\nUnit=backup\n");
+        assert_eq!(u.triggered_unit, "backup.service");
+        let u = parse_unit_file("backup.timer", "/x", "[Timer]\nUnit=worker@q1\n");
+        assert_eq!(u.triggered_unit, "worker@q1.service");
+        for bad in [
+            "other.target",
+            "other.socket",
+            "foo@.service",
+            "foo@",
+            "a:b.service",
+            "a\\b.service",
+        ] {
+            let u = parse_unit_file("backup.timer", "/x", &format!("[Timer]\nUnit={bad}\n"));
+            assert_eq!(
+                u.triggered_unit, "backup.service",
+                "{bad:?} must refuse, default kept"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn masked_only_exact_dev_null_after_lexical_resolution() {
+        let base = std::env::temp_dir().join(format!("crabby-mask-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let deep = base.join("a/b/c");
+        std::fs::create_dir_all(&deep).unwrap();
+        let link = |dir: &Path, name: &str, target: &str| {
+            let p = dir.join(name);
+            std::os::unix::fs::symlink(target, &p).unwrap();
+            p
+        };
+        assert!(is_masked_link(&link(&deep, "a.service", "/dev/null")));
+        assert!(is_masked_link(&link(&deep, "b.service", "/dev/./null")));
+        assert!(is_masked_link(&link(
+            &deep,
+            "c.service",
+            &format!("{}dev/null", "../".repeat(deep.components().count() - 1))
+        )));
+        // Tail-shaped but resolves elsewhere: not a mask.
+        assert!(!is_masked_link(&link(&deep, "d.service", "../../dev/null")));
+        assert!(!is_masked_link(&link(&deep, "e.service", "/x/dev/null")));
+        assert!(!is_masked_link(&link(&deep, "f.service", "dev/null")));
+        assert!(!is_masked_link(&link(&deep, "g.service", "/dev/nullx")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proc_scan_fifo_cmdline_does_not_block() {
+        let base = std::env::temp_dir().join(format!("crabby-proc-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("100")).unwrap();
+        std::fs::write(base.join("100/cmdline"), b"/usr/sbin/daemon\0").unwrap();
+        std::fs::create_dir_all(base.join("101")).unwrap();
+        let fifo = base.join("101/cmdline");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if made {
+            // Non-regular cmdline: scan unproven, returns at once
+            // instead of blocking on the FIFO open.
+            assert!(read_proc_cmdlines_in(&base).is_empty());
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 }

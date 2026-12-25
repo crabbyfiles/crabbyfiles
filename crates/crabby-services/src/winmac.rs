@@ -14,10 +14,12 @@
 //! launchctl error output is sanitised/truncated first, since
 //! it is untrusted display text.
 
+#[cfg(any(windows, target_os = "macos", test))]
+use crate::Action;
 #[cfg(windows)]
 use crate::Backend;
 #[cfg(any(windows, target_os = "macos"))]
-use crate::{Action, Service, ServiceDetail};
+use crate::{Service, ServiceDetail};
 use crate::{ServiceState, Startup};
 
 // ---------- pure mappings / parsers (fixture-tested on every OS) ----------
@@ -230,9 +232,9 @@ pub fn parse_sc_qc(text: &str) -> ScConfig {
             // Identity fields judged whole: a format/control char
             // refuses the value instead of sanitizing it into a
             // clean account/path.
-            "BINARY_PATH_NAME" => cfg.binary_path = sc_identity(value),
-            "DISPLAY_NAME" => cfg.display_name = crate::bundle::sanitize_text(value, 1024),
-            "SERVICE_START_NAME" => cfg.account = sc_identity(value),
+            "BINARY_PATH_NAME" => cfg.binary_path = clean_exec(value),
+            "DISPLAY_NAME" => cfg.display_name = clean_display(value),
+            "SERVICE_START_NAME" => cfg.account = clean_account(value),
             "DEPENDENCIES" => push_sc_dependencies(&mut cfg.dependencies, value),
             _ => {}
         }
@@ -261,6 +263,30 @@ fn sc_identity(value: &str) -> String {
         String::new()
     } else {
         crate::bundle::sanitize_text(value, 1024)
+    }
+}
+
+/// Boundary cleaning for SCM/launchd strings, applied wherever
+/// they enter (sc.exe parse, SCM FFI, launchctl print): display
+/// text is sanitised and capped, account identity is refused
+/// whole on format/control characters, and executable text is
+/// additionally credential-redacted. Raw OS strings never reach
+/// the UI, JSON/CSV export, or logs uncleaned.
+fn clean_display(value: &str) -> String {
+    crate::bundle::sanitize_text(value, 300)
+}
+
+fn clean_account(value: &str) -> String {
+    let identity = sc_identity(value);
+    crate::bundle::sanitize_text(&identity, 256)
+}
+
+fn clean_exec(value: &str) -> String {
+    let identity = sc_identity(value);
+    if identity.is_empty() {
+        String::new()
+    } else {
+        crate::unitfiles::redact_exec(&identity)
     }
 }
 
@@ -443,7 +469,9 @@ pub fn parse_launchctl_print(text: &str) -> LaunchdPrint {
         };
         match key {
             "state" => out.state = identity(value, 64),
-            "program" => out.program = identity(value, 1024),
+            // Program text is executable text: redact any
+            // credential-looking arguments before display.
+            "program" => out.program = clean_exec(&identity(value, 1024)),
             "pid" => out.pid = canonical_u32(value),
             "last exit code" => {
                 out.last_exit_code = if value == "0"
@@ -479,6 +507,111 @@ pub fn launchd_state(word: &str) -> ServiceState {
     }
 }
 
+/// Outcome of probing one launchd domain for a bare label:
+/// found, definitively not there, or the probe itself failed.
+/// Collapsing the last two (the old behaviour) either claimed
+/// "not found" on a real error or silently picked one domain
+/// when the other could not be ruled out.
+#[cfg(any(target_os = "macos", test))]
+enum Probe<T> {
+    Found(T),
+    NotFound(String),
+    Failed(String),
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn combine_probes<T>(id: &str, system: Probe<T>, gui: Probe<T>) -> Result<T, String> {
+    match (system, gui) {
+        (Probe::Found(_), Probe::Found(_)) => Err(format!(
+            "{id:?} exists in both the system and gui launchd domains; \
+             pick the exact job from the service list"
+        )),
+        (Probe::Found(d), Probe::NotFound(_)) | (Probe::NotFound(_), Probe::Found(d)) => Ok(d),
+        (Probe::Found(_), Probe::Failed(e)) | (Probe::Failed(e), Probe::Found(_)) => Err(format!(
+            "{id:?} was found in one launchd domain, but the other domain \
+             could not be probed, so a same-label job there cannot be ruled out: {e}"
+        )),
+        (Probe::NotFound(e), Probe::NotFound(_)) => Err(format!(
+            "launchctl print found no job {id:?} in the system or gui domain ({e})"
+        )),
+        (Probe::Failed(e), _) | (_, Probe::Failed(e)) => Err(format!(
+            "could not determine whether {id:?} exists in the launchd domains: {e}"
+        )),
+    }
+}
+
+/// launchctl's not-found wording for `print <domain>/<label>`.
+/// Anything else (permission, malformed output, timeout) is a
+/// probe failure, not evidence of absence.
+#[cfg(any(target_os = "macos", test))]
+fn launchctl_not_found(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("could not find service") || lower.contains("could not find specified service")
+}
+
+/// Honest launchd success wording: `kill` only sends a signal,
+/// it does not wait for the job to stop/pause/resume, and
+/// `kickstart` requests a start. Enable/disable write the
+/// override database synchronously, so those are "done".
+#[cfg(any(target_os = "macos", test))]
+fn launchd_success_message(action: Action, target: &str) -> String {
+    match action {
+        Action::Start => format!("{target}: start requested via launchctl kickstart"),
+        Action::Restart => {
+            format!("{target}: restart requested via launchctl kickstart -k")
+        }
+        Action::Stop => format!(
+            "{target}: SIGTERM sent via launchctl kill; the job may still be \
+             stopping \u{2014} refresh to confirm"
+        ),
+        Action::Pause => {
+            format!("{target}: SIGSTOP sent via launchctl kill; refresh to confirm it froze")
+        }
+        Action::Resume => {
+            format!("{target}: SIGCONT sent via launchctl kill; refresh to confirm it resumed")
+        }
+        Action::Enable | Action::Disable => {
+            format!("{target}: {} done", action.verb())
+        }
+    }
+}
+
+/// SCM enumeration gate, checked before each push: the id must
+/// be a valid service id, not a duplicate (SCM names are unique;
+/// a duplicate is garbled evidence and picking either row could
+/// control the wrong service), and the list must stay within
+/// cap. Any refusal makes the whole enumeration an error rather
+/// than a silently partial list presented as complete (the
+/// discovery API has no partial channel for SCM).
+#[cfg(any(windows, test))]
+fn scm_accept_id(
+    seen: &mut std::collections::HashSet<String>,
+    id: &str,
+    current_len: usize,
+    cap: usize,
+) -> Result<(), String> {
+    if current_len >= cap {
+        return Err(format!(
+            "partial listing: SCM enumeration exceeded the {cap}-service cap; \
+             refusing an incomplete list"
+        ));
+    }
+    if crate::validate_service_id(id).is_err() {
+        return Err(
+            "partial listing: SCM returned a service with an invalid name; \
+             refusing an incomplete list"
+                .into(),
+        );
+    }
+    if !seen.insert(id.to_string()) {
+        return Err(format!(
+            "partial listing: SCM returned duplicate service {id:?}; \
+             refusing an ambiguous list"
+        ));
+    }
+    Ok(())
+}
+
 // ---------- shared command runner (macOS) ----------
 
 /// Absolute path: macOS ships launchctl at `/bin/launchctl`,
@@ -507,7 +640,22 @@ fn sanitize_error_output(text: &str) -> String {
 }
 
 #[cfg(target_os = "macos")]
+struct CaptureError {
+    message: String,
+    not_found: bool,
+}
+
+#[cfg(target_os = "macos")]
 fn run_capture(program: &str, args: &[&str]) -> Result<String, String> {
+    run_capture_typed(program, args).map_err(|e| e.message)
+}
+
+#[cfg(target_os = "macos")]
+fn run_capture_typed(program: &str, args: &[&str]) -> Result<String, CaptureError> {
+    let failed = |message: String| CaptureError {
+        message,
+        not_found: false,
+    };
     let out = crate::run_bounded_cmd(
         program,
         args,
@@ -515,31 +663,35 @@ fn run_capture(program: &str, args: &[&str]) -> Result<String, String> {
         4 * 1024 * 1024,
     )
     .map_err(|e| {
-        format!(
+        failed(format!(
             "could not run {program}: {}",
             sanitize_error_output(&e.to_string())
-        )
+        ))
     })?;
     if out.timed_out {
-        return Err(format!("{program} timed out after 15s"));
+        return Err(failed(format!("{program} timed out after 15s")));
     }
     if out.truncated {
-        return Err(format!(
+        return Err(failed(format!(
             "{program} output exceeded the capture cap; refusing a partial listing"
-        ));
+        )));
     }
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
         let err = sanitize_error_output(&String::from_utf8_lossy(&out.stderr));
         let stdout = sanitize_error_output(&String::from_utf8_lossy(&out.stdout));
-        Err(if !err.is_empty() {
+        // Not-found is judged on the OS wording before it is
+        // folded into the display message.
+        let not_found = launchctl_not_found(&err) || launchctl_not_found(&stdout);
+        let message = if !err.is_empty() {
             format!("{program} {}: {err}", args.join(" "))
         } else if !stdout.is_empty() {
             format!("{program} {}: {stdout}", args.join(" "))
         } else {
             format!("{program} {} exited with {}", args.join(" "), out.status)
-        })
+        };
+        Err(CaptureError { message, not_found })
     }
 }
 
@@ -607,21 +759,22 @@ pub(crate) fn discover_launchd() -> Result<(Vec<Service>, Option<String>), Strin
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn launchd_detail(
-    domain: crate::LaunchdDomain,
-    id: &str,
-) -> Result<ServiceDetail, String> {
+fn launchd_detail_probe(domain: crate::LaunchdDomain, id: &str) -> Probe<ServiceDetail> {
     let target = domain.target(id);
-    let text = run_capture(LAUNCHCTL_PATH, &["print", &target])?;
+    let text = match run_capture_typed(LAUNCHCTL_PATH, &["print", &target]) {
+        Ok(text) => text,
+        Err(e) if e.not_found => return Probe::NotFound(e.message),
+        Err(e) => return Probe::Failed(e.message),
+    };
     let p = parse_launchctl_print(&text);
     // The printed block must be bound to the exact target we
     // asked for; another job's block is not this job's detail.
     if p.target != target {
-        return Err(format!(
+        return Probe::Failed(format!(
             "launchctl print {target}: output was not bound to that target"
         ));
     }
-    Ok(ServiceDetail {
+    Probe::Found(ServiceDetail {
         id: id.to_string(),
         description: target,
         load_state: "loaded".into(),
@@ -644,23 +797,26 @@ pub(crate) fn launchd_detail(
     })
 }
 
-/// Detail by bare label: probe both domains, but if the label
-/// exists in both the result is ambiguous — never silently the
-/// system job.
+#[cfg(target_os = "macos")]
+pub(crate) fn launchd_detail(
+    domain: crate::LaunchdDomain,
+    id: &str,
+) -> Result<ServiceDetail, String> {
+    match launchd_detail_probe(domain, id) {
+        Probe::Found(d) => Ok(d),
+        Probe::NotFound(e) | Probe::Failed(e) => Err(e),
+    }
+}
+
+/// Detail by bare label: probe both domains, distinguishing
+/// not-found from probe failure. Found in both is ambiguous,
+/// and found in one while the other probe failed is ambiguous
+/// too -- never silently the one job that answered.
 #[cfg(target_os = "macos")]
 pub(crate) fn launchd_detail_any_domain(id: &str) -> Result<ServiceDetail, String> {
-    let system = launchd_detail(crate::LaunchdDomain::System, id);
-    let gui = launchd_detail(crate::LaunchdDomain::Gui(current_uid()), id);
-    match (system, gui) {
-        (Ok(_), Ok(_)) => Err(format!(
-            "{id:?} exists in both the system and gui launchd domains; \
-             pick the exact job from the service list"
-        )),
-        (Ok(d), Err(_)) | (Err(_), Ok(d)) => Ok(d),
-        (Err(e), Err(_)) => Err(format!(
-            "launchctl print found no job {id:?} in the system or gui domain ({e})"
-        )),
-    }
+    let system = launchd_detail_probe(crate::LaunchdDomain::System, id);
+    let gui = launchd_detail_probe(crate::LaunchdDomain::Gui(current_uid()), id);
+    combine_probes(id, system, gui)
 }
 
 #[cfg(target_os = "macos")]
@@ -684,7 +840,7 @@ pub(crate) fn run_action_launchd(
         Action::Disable => vec!["disable", &target],
     };
     match run_capture(LAUNCHCTL_PATH, &args) {
-        Ok(_) => Ok(format!("{target}: {} done", action.verb())),
+        Ok(_) => Ok(launchd_success_message(action, &target)),
         Err(e) => Err(crate::describe_action_error(action, &target, &e)),
     }
 }
@@ -826,14 +982,35 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
+/// Read a NUL-terminated wide string that must live inside
+/// `buf` (the SCM output buffer it was returned in). The
+/// pointer is range- and alignment-checked against the buffer
+/// before any dereference, and the scan checks the bound
+/// before each read: a pointer outside the buffer, a misaligned
+/// pointer, or a string with no NUL before the buffer end
+/// yields empty, never an out-of-bounds read.
 #[cfg(windows)]
-unsafe fn read_wide(ptr: *const u16) -> String {
-    if ptr.is_null() {
+unsafe fn read_wide(ptr: *const u16, buf: &[u8]) -> String {
+    if ptr.is_null() || (ptr as usize) % std::mem::align_of::<u16>() != 0 {
         return String::new();
     }
+    let start = buf.as_ptr() as usize;
+    let end = start + buf.len();
+    let addr = ptr as usize;
+    if addr < start || addr >= end {
+        return String::new();
+    }
+    let max_units = (end - addr) / std::mem::size_of::<u16>();
+    let cap = max_units.min(32_768);
     let mut len = 0usize;
-    while *ptr.add(len) != 0 && len < 32_768 {
+    while len < cap && *ptr.add(len) != 0 {
         len += 1;
+    }
+    if len == cap {
+        // No terminator within the buffer/cap: not a string we
+        // can show whole, so show nothing rather than a prefix
+        // that could pass as the real name/path.
+        return String::new();
     }
     String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
 }
@@ -900,10 +1077,17 @@ fn query_config(scm: &ScmHandle, id: &str) -> Option<(Startup, String, String, S
     unsafe {
         ffi::QueryServiceConfigW(svc.0, std::ptr::null_mut(), 0, &mut needed);
     }
-    if needed == 0 || needed > 1_048_576 {
+    if needed == 0
+        || needed > 1_048_576
+        || (needed as usize) < std::mem::size_of::<ffi::QueryServiceConfigW>()
+    {
         return None;
     }
-    let mut buf = vec![0u8; needed as usize];
+    // u64-backed buffer: QUERY_SERVICE_CONFIGW contains pointers,
+    // so the storage must be pointer-aligned, which Vec<u8> does
+    // not guarantee.
+    let byte_len = needed as usize;
+    let mut buf = vec![0u64; byte_len.div_ceil(8)];
     let ok = unsafe {
         ffi::QueryServiceConfigW(
             svc.0,
@@ -912,24 +1096,29 @@ fn query_config(scm: &ScmHandle, id: &str) -> Option<(Startup, String, String, S
             &mut needed,
         )
     };
-    if ok == 0 {
+    if ok == 0 || (needed as usize) > byte_len {
         return None;
     }
-    // SAFETY: on success the buffer starts with a QUERY_SERVICE_CONFIGW
-    // whose string pointers reference inside the same buffer.
-    let cfg = unsafe { &*(buf.as_ptr() as *const ffi::QueryServiceConfigW) };
+    // SAFETY: on success the buffer starts with a
+    // QUERY_SERVICE_CONFIGW whose string pointers reference
+    // inside the same buffer; read_unaligned regardless, and
+    // read_wide re-checks each pointer against the buffer.
+    let cfg = unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const ffi::QueryServiceConfigW) };
+    let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, byte_len) };
     Some((
         startup_from_sc_start_type(cfg.start_type),
-        unsafe { read_wide(cfg.binary_path_name) },
-        unsafe { read_wide(cfg.service_start_name) },
-        unsafe { read_wide(cfg.display_name) },
+        clean_exec(&unsafe { read_wide(cfg.binary_path_name, bytes) }),
+        clean_account(&unsafe { read_wide(cfg.service_start_name, bytes) }),
+        clean_display(&unsafe { read_wide(cfg.display_name, bytes) }),
     ))
 }
 
 #[cfg(windows)]
 pub(crate) fn discover_scm() -> Result<Vec<Service>, String> {
+    const MAX_SERVICES: usize = 8192;
     let scm = open_scm(ffi::SC_MANAGER_CONNECT | ffi::SC_MANAGER_ENUMERATE_SERVICE)?;
     let mut services: Vec<Service> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut resume: u32 = 0;
     loop {
         // First call sizes the buffer; grow on ERROR_MORE_DATA.
@@ -955,18 +1144,24 @@ pub(crate) fn discover_scm() -> Result<Vec<Service>, String> {
             }
             break;
         }
-        if needed > 64 * 1024 * 1024 || services.len() > 8192 {
-            return Err("EnumServicesStatusExW: implausible result size".into());
+        if needed > 64 * 1024 * 1024 {
+            return Err(
+                "partial listing: EnumServicesStatusExW result exceeds the size cap; \
+                 refusing an incomplete list"
+                    .into(),
+            );
         }
-        let mut buf = vec![0u8; needed as usize];
-        let mut resume_before = resume;
+        // u64-backed: records contain pointers (see query_config).
+        let byte_len = needed as usize;
+        let mut buf = vec![0u64; byte_len.div_ceil(8)];
+        let resume_before = resume;
         let ok = unsafe {
             ffi::EnumServicesStatusExW(
                 scm.0,
                 ffi::SC_ENUM_PROCESS_INFO,
                 ffi::SERVICE_WIN32,
                 ffi::SERVICE_STATE_ALL,
-                buf.as_mut_ptr(),
+                buf.as_mut_ptr() as *mut u8,
                 needed,
                 &mut needed,
                 &mut returned,
@@ -978,26 +1173,29 @@ pub(crate) fn discover_scm() -> Result<Vec<Service>, String> {
         if ok == 0 && err != ffi::ERROR_MORE_DATA {
             return Err(win_error("EnumServicesStatusExW"));
         }
-        // SAFETY: `returned` ENUM_SERVICE_STATUS_PROCESSW records at
-        // the buffer start; their name pointers reference the buffer.
         if (returned as usize)
             .checked_mul(std::mem::size_of::<ffi::EnumServiceStatusProcessW>())
-            .map_or(true, |bytes| bytes > buf.len())
+            .map_or(true, |bytes| bytes > byte_len)
         {
             return Err("EnumServicesStatusExW: returned count exceeds buffer".into());
         }
-        let records = unsafe {
-            std::slice::from_raw_parts(
-                buf.as_ptr() as *const ffi::EnumServiceStatusProcessW,
-                returned as usize,
-            )
-        };
-        for rec in records {
-            let id = unsafe { read_wide(rec.service_name) };
-            if id.is_empty() {
-                continue;
-            }
-            let display = unsafe { read_wide(rec.display_name) };
+        let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, byte_len) };
+        for i in 0..returned as usize {
+            // SAFETY: `returned` records at the buffer start
+            // (bounds checked above); read_unaligned so no
+            // alignment assumption on the record layout, and
+            // read_wide re-checks name pointers against `bytes`.
+            let rec = unsafe {
+                std::ptr::read_unaligned(
+                    (buf.as_ptr() as *const ffi::EnumServiceStatusProcessW).add(i),
+                )
+            };
+            let id = unsafe { read_wide(rec.service_name, bytes) };
+            // Cap/dedupe/validity gate before the push: any
+            // refusal is an incomplete-list error, never a
+            // silently truncated or ambiguous list.
+            scm_accept_id(&mut seen, &id, services.len(), MAX_SERVICES)?;
+            let display = clean_display(&unsafe { read_wide(rec.display_name, bytes) });
             let mut svc = Service::new(&id, Backend::WindowsScm);
             if !display.is_empty() {
                 svc.name = display.clone();
@@ -1013,11 +1211,16 @@ pub(crate) fn discover_scm() -> Result<Vec<Service>, String> {
             }
             services.push(svc);
         }
-        if ok != 0 || resume == resume_before {
+        if ok != 0 {
             break;
         }
-        resume_before = resume;
-        let _ = resume_before;
+        // ERROR_MORE_DATA with no resume progress would loop or
+        // silently truncate: the list is incomplete, say so.
+        if resume == resume_before {
+            return Err("partial listing: SCM enumeration made no progress; \
+                 refusing an incomplete list"
+                .into());
+        }
     }
     crate::sort_services(&mut services);
     Ok(services)
@@ -1050,11 +1253,15 @@ pub(crate) fn run_action_scm(action: Action, id: &str) -> Result<String, String>
     let scm = open_scm(ffi::SC_MANAGER_CONNECT)?;
     match action {
         Action::Start | Action::Restart => {
-            let svc = open_service(
-                &scm,
-                id,
-                ffi::SERVICE_START | ffi::SERVICE_STOP | ffi::SERVICE_QUERY_STATUS,
-            )?;
+            // Least privilege: plain Start needs only
+            // SERVICE_START; Restart additionally stops and
+            // polls, so only it asks for STOP/QUERY_STATUS.
+            let access = if action == Action::Restart {
+                ffi::SERVICE_START | ffi::SERVICE_STOP | ffi::SERVICE_QUERY_STATUS
+            } else {
+                ffi::SERVICE_START
+            };
+            let svc = open_service(&scm, id, access)?;
             if action == Action::Restart {
                 let mut status = ffi::ServiceStatus::default();
                 let stopped =
@@ -1568,5 +1775,103 @@ mod resume_services3_tests {
         assert!(long.chars().count() <= 512, "{}", long.chars().count());
         let cred = sanitize_error_output("failed --token hunter2 for job");
         assert!(!cred.contains("hunter2"), "{cred}");
+    }
+}
+
+#[cfg(test)]
+mod services4_resume1_tests {
+    use super::*;
+
+    #[test]
+    fn sc_and_launchd_exec_text_redacted_and_capped() {
+        let cfg = parse_sc_qc(
+            "SERVICE_NAME: Svc\n        BINARY_PATH_NAME   : C:\\svc.exe --token hunter2\n        DISPLAY_NAME       : Evil\u{1b}[31m Spooler\n        SERVICE_START_NAME : LocalSystem\n",
+        );
+        assert!(!cfg.binary_path.contains("hunter2"), "{}", cfg.binary_path);
+        assert!(
+            cfg.binary_path.contains("[redacted]"),
+            "{}",
+            cfg.binary_path
+        );
+        assert!(!cfg.display_name.contains('\u{1b}'));
+        assert_eq!(cfg.account, "LocalSystem");
+        // Long display/account values are capped at the boundary.
+        let long = format!(
+            "SERVICE_NAME: Svc\n        DISPLAY_NAME       : {}\n        SERVICE_START_NAME : {}\n",
+            "d".repeat(2000),
+            "a".repeat(2000)
+        );
+        let cfg = parse_sc_qc(&long);
+        assert!(cfg.display_name.chars().count() <= 300);
+        assert!(cfg.account.chars().count() <= 256);
+        // launchd program arguments are redacted too.
+        let p = parse_launchctl_print(
+            "system/x = {\n\tprogram = /usr/sbin/sshd --password hunter2\n\tpid = 412\n}\n",
+        );
+        assert!(!p.program.contains("hunter2"), "{}", p.program);
+        assert!(p.program.contains("/usr/sbin/sshd"));
+    }
+
+    #[test]
+    fn probe_combination_distinguishes_not_found_from_failure() {
+        // Found + not-found: the found job.
+        assert_eq!(
+            combine_probes("x", Probe::Found(1), Probe::NotFound("no".into())),
+            Ok(1)
+        );
+        assert_eq!(
+            combine_probes("x", Probe::NotFound("no".into()), Probe::Found(2)),
+            Ok(2)
+        );
+        // Found in both: ambiguous.
+        assert!(combine_probes("x", Probe::Found(1), Probe::Found(2)).is_err());
+        // Found + probe failure: ambiguous, not a silent pick.
+        let err = combine_probes("x", Probe::Found(1), Probe::Failed("boom".into())).unwrap_err();
+        assert!(err.contains("cannot be ruled out"), "{err}");
+        // Both not-found: a not-found error.
+        let err = combine_probes::<i32>(
+            "x",
+            Probe::NotFound("no".into()),
+            Probe::NotFound("no".into()),
+        )
+        .unwrap_err();
+        assert!(err.contains("found no job"), "{err}");
+        // Failure + not-found: an error, never claimed not-found.
+        let err = combine_probes::<i32>(
+            "x",
+            Probe::Failed("boom".into()),
+            Probe::NotFound("no".into()),
+        )
+        .unwrap_err();
+        assert!(err.contains("could not determine"), "{err}");
+        assert!(launchctl_not_found(
+            "Bad request. Could not find service \"x\" in domain for system"
+        ));
+        assert!(!launchctl_not_found("Operation not permitted"));
+        assert!(!launchctl_not_found(""));
+    }
+
+    #[test]
+    fn launchd_stop_wording_is_signal_sent() {
+        let msg = launchd_success_message(Action::Stop, "system/com.example");
+        assert!(msg.contains("SIGTERM sent"), "{msg}");
+        assert!(!msg.contains("stop done"), "{msg}");
+        assert!(launchd_success_message(Action::Pause, "system/x").contains("SIGSTOP sent"));
+        assert!(launchd_success_message(Action::Enable, "system/x").contains("enable done"));
+    }
+
+    #[test]
+    fn scm_enumeration_gate_cap_dedupe_validity() {
+        let mut seen = std::collections::HashSet::new();
+        assert!(scm_accept_id(&mut seen, "Spooler", 0, 8192).is_ok());
+        // Duplicate id poisons the enumeration.
+        assert!(scm_accept_id(&mut seen, "Spooler", 1, 8192).is_err());
+        // Invalid ids are refused, not dropped silently.
+        for bad in ["", "../evil", "a/b", "-flag", "has space"] {
+            assert!(scm_accept_id(&mut seen, bad, 1, 8192).is_err(), "{bad:?}");
+        }
+        // Cap is enforced during enumeration, before the push.
+        assert!(scm_accept_id(&mut seen, "Other", 8192, 8192).is_err());
+        assert!(scm_accept_id(&mut seen, "Other", 8191, 8192).is_ok());
     }
 }
