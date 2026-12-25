@@ -418,7 +418,7 @@ impl NotificationRulesBook {
                 && self
                     .ordered()
                     .iter()
-                    .find(|x| x.event == e.event && x.channel == e.channel)
+                    .find(|x| x.event == e.event && x.channel == e.channel && x.enabled)
                     .map(|x| x.name.as_str())
                     == Some(e.name.as_str())
             {

@@ -216,7 +216,14 @@ pub fn export_bundle(snapshot_dir: &Path, out_path: &Path) -> Result<BundleInfo>
     // one hash mean a spliced manifest).
     let mut chunks: BTreeMap<&str, u32> = BTreeMap::new();
     let mut legacy: Vec<&crate::FileEntry> = Vec::new();
+    let mut seen_paths: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for f in &manifest.files {
+        if !seen_paths.insert(f.rel_path.as_str()) {
+            return invalid(format!(
+                "manifest records {:?} more than once; refusing bundle",
+                f.rel_path
+            ));
+        }
         if f.is_chunked() {
             for c in &f.chunks {
                 match chunks.insert(c.sha256_hex.as_str(), c.len) {

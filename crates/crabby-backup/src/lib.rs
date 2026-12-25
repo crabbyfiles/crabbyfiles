@@ -539,6 +539,11 @@ pub fn days_in_month(year: i64, month: u32) -> u32 {
 /// Unix seconds for a UTC civil date/time (inverse of
 /// [`civil_from_unix`], Howard Hinnant's days-from-civil).
 pub fn unix_from_civil(year: i64, month: u32, day: u32, hour: u32, minute: u32) -> u64 {
+    // Beyond the u64-seconds range (~year 584 billion) the
+    // era arithmetic itself would overflow; saturate.
+    if year > 600_000_000_000 {
+        return u64::MAX;
+    }
     let y = if month <= 2 { year - 1 } else { year };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;
@@ -546,7 +551,9 @@ pub fn unix_from_civil(year: i64, month: u32, day: u32, hour: u32, minute: u32) 
     let doy = (153 * mp + 2) / 5 + day as i64 - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
-    (days.max(0) as u64) * 86_400 + hour as u64 * 3600 + minute as u64 * 60
+    (days.max(0) as u64)
+        .saturating_mul(86_400)
+        .saturating_add(hour as u64 * 3600 + minute as u64 * 60)
 }
 
 impl Schedule {
@@ -610,11 +617,15 @@ impl Schedule {
         const DAY: u64 = 86_400;
         match *self {
             Schedule::Manual => None,
-            Schedule::Hourly => Some((now_unix / 3600 + 1) * 3600),
+            Schedule::Hourly => (now_unix / 3600 + 1).checked_mul(3600),
             Schedule::Daily { hour, minute } => {
                 let day_start = now_unix - now_unix % DAY;
-                let at = day_start + hour as u64 * 3600 + minute as u64 * 60;
-                Some(if at > now_unix { at } else { at + DAY })
+                let at = day_start.checked_add(hour as u64 * 3600 + minute as u64 * 60)?;
+                if at > now_unix {
+                    Some(at)
+                } else {
+                    at.checked_add(DAY)
+                }
             }
             Schedule::Weekly {
                 weekday,
@@ -625,11 +636,11 @@ impl Schedule {
                 let today = ((now_unix / DAY + 4) % 7) as u8;
                 let mut delta = (weekday + 7 - today) % 7;
                 let day_start = now_unix - now_unix % DAY;
-                let mut at =
-                    day_start + delta as u64 * DAY + hour as u64 * 3600 + minute as u64 * 60;
+                let mut at = day_start
+                    .checked_add(delta as u64 * DAY + hour as u64 * 3600 + minute as u64 * 60)?;
                 if at <= now_unix {
                     delta += 7;
-                    at += 7 * DAY;
+                    at = at.checked_add(7 * DAY)?;
                     let _ = delta;
                 }
                 Some(at)
@@ -876,9 +887,9 @@ impl BackupJob {
         if self.retention.keep_last == 0 {
             return invalid("retention must keep at least 1 snapshot");
         }
-        let dest = absolute_lexical(&self.destination);
+        let dest = resolved_lexical(&self.destination);
         for src in &self.sources {
-            let src_abs = absolute_lexical(src);
+            let src_abs = resolved_lexical(src);
             if dest.starts_with(&src_abs) {
                 return invalid(format!(
                     "destination {} is inside source {}",
@@ -898,17 +909,17 @@ impl BackupJob {
         // would be ingested and exported as plaintext chunk
         // content) or inside the destination (snapshot readers
         // would hold the signing key). Lexical check, matching
-        // the source/destination rule above; a symlinked parent
-        // aliasing a source is not resolved here.
+        // the source/destination rule above, on resolved
+        // (symlink-aware) paths.
         if let Some(seed) = &self.signing_key_file {
-            let seed_abs = absolute_lexical(seed);
+            let seed_abs = resolved_lexical(seed);
             if seed_abs.starts_with(&dest) {
                 return invalid(
                     "signing key file is inside the destination; keep the seed outside the backup",
                 );
             }
             for src in &self.sources {
-                if seed_abs.starts_with(absolute_lexical(src)) {
+                if seed_abs.starts_with(resolved_lexical(src)) {
                     return invalid(
                         "signing key file is inside a source; it would be backed up in plaintext",
                     );
@@ -918,7 +929,7 @@ impl BackupJob {
         // Overlapping sources would back the same files up twice
         // under two rel-path prefixes and make restore land them
         // twice; a duplicate is the same mistake spelled twice.
-        let absolutes: Vec<PathBuf> = self.sources.iter().map(|s| absolute_lexical(s)).collect();
+        let absolutes: Vec<PathBuf> = self.sources.iter().map(|s| resolved_lexical(s)).collect();
         for (i, a) in absolutes.iter().enumerate() {
             for b in &absolutes[i + 1..] {
                 if a == b || a.starts_with(b) || b.starts_with(a) {
@@ -980,6 +991,36 @@ fn absolute_lexical(p: &Path) -> PathBuf {
             }
             other => out.push(other.as_os_str()),
         }
+    }
+    out
+}
+
+/// Like [`absolute_lexical`], but resolves symlinks in the
+/// longest existing ancestor and appends the not-yet-existing
+/// remainder. Containment checks on purely lexical paths are
+/// defeated by a symlinked ancestor (`link -> src`, destination
+/// `link/backups` is inside the source); resolved paths are
+/// what the filesystem will actually use. A component that
+/// exists but cannot be canonicalized falls back to lexical.
+fn resolved_lexical(p: &Path) -> PathBuf {
+    let abs = absolute_lexical(p);
+    let mut existing = abs.as_path();
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if fs::symlink_metadata(existing).is_ok() {
+            break;
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                existing = parent;
+            }
+            _ => break,
+        }
+    }
+    let mut out = fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
+    for name in rest.iter().rev() {
+        out.push(name);
     }
     out
 }
@@ -2054,7 +2095,10 @@ pub(crate) fn create_temp_file(path: &Path) -> Result<fs::File> {
 }
 
 pub fn hash_file(path: &Path) -> Result<(u64, String)> {
-    let mut file = fs::File::open(path)?;
+    // No-follow regular file only: a symlink/FIFO/device at
+    // the path is refused, never followed, blocked on, or
+    // read unboundedly.
+    let mut file = open_regular_no_follow(path)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut size = 0u64;
@@ -2064,7 +2108,9 @@ pub fn hash_file(path: &Path) -> Result<(u64, String)> {
             break;
         }
         hasher.update(&buf[..n]);
-        size += n as u64;
+        size = size
+            .checked_add(n as u64)
+            .ok_or_else(|| BackupError::Invalid("file size overflow while hashing".into()))?;
     }
     Ok((size, hex(&hasher.finalize())))
 }
@@ -3538,13 +3584,52 @@ pub fn run_backup_with_progress(
         dirs: scan.dirs.clone(),
         files: current,
     };
-    {
+    // The landed manifest must be one our own parser accepts:
+    // a hardlink whose metadata drifted mid-scan, or a tree
+    // past the manifest caps, would otherwise land a snapshot
+    // that list/verify silently ignore while backup reports
+    // success.
+    let manifest_text = manifest.to_text();
+    if let Err(e) = SnapshotManifest::from_text(&manifest_text) {
+        remove_partial_dir(&partial);
+        let _ = append_history(
+            &job.job_dir(),
+            &HistoryEntry {
+                unix: now_unix,
+                job_id: job.id.clone(),
+                event: HistoryEvent::BackupFailed,
+                snapshot_id: snapshot_id.clone(),
+                files: 0,
+                bytes: 0,
+                message: format!("manifest would not re-parse; snapshot not landed: {e}"),
+            },
+        );
+        return Err(e);
+    }
+    let write_manifest = (|| -> Result<()> {
         let mut f = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(partial.join(MANIFEST_NAME))?;
-        f.write_all(manifest.to_text().as_bytes())?;
+        f.write_all(manifest_text.as_bytes())?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_manifest {
+        remove_partial_dir(&partial);
+        let _ = append_history(
+            &job.job_dir(),
+            &HistoryEntry {
+                unix: now_unix,
+                job_id: job.id.clone(),
+                event: HistoryEvent::BackupFailed,
+                snapshot_id: snapshot_id.clone(),
+                files: 0,
+                bytes: 0,
+                message: format!("manifest write failed; snapshot not landed: {e}"),
+            },
+        );
+        return Err(e);
     }
     // Sign inside the partial folder so the sidecar lands
     // atomically with the snapshot rename; a signing failure
@@ -3580,7 +3665,22 @@ pub fn run_backup_with_progress(
             snapshot_id
         ));
     }
-    fs::rename(&partial, &snapshot_dir)?;
+    if let Err(e) = fs::rename(&partial, &snapshot_dir) {
+        remove_partial_dir(&partial);
+        let _ = append_history(
+            &job.job_dir(),
+            &HistoryEntry {
+                unix: now_unix,
+                job_id: job.id.clone(),
+                event: HistoryEvent::BackupFailed,
+                snapshot_id: snapshot_id.clone(),
+                files: 0,
+                bytes: 0,
+                message: format!("snapshot rename failed; snapshot not landed: {e}"),
+            },
+        );
+        return Err(e.into());
+    }
 
     append_history(
         &job.job_dir(),
@@ -3899,6 +3999,23 @@ pub fn verify_snapshot(snapshot_dir: &Path) -> Result<VerifyReport> {
         fs::symlink_metadata(snapshot_dir.join("files")),
         Ok(md) if md.is_dir() && !md.file_type().is_symlink()
     );
+    if !files_root_real {
+        // A chunked-only snapshot still lands a real files/
+        // directory; a symlink/file/missing one is structural
+        // corruption, not a healthy snapshot with no extras.
+        report.corrupt.push("files/".to_string());
+    }
+    // Snapshot-root allowlist: manifest, optional signature
+    // sidecar, files/. Anything else (planted extras, a
+    // leftover checkpoint) is unlisted content.
+    if let Ok(entries) = fs::read_dir(snapshot_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name != MANIFEST_NAME && name != "manifest.sig" && name != "files" {
+                report.extra.push(name.to_string_lossy().into_owned());
+            }
+        }
+    }
     if files_root_real {
         collect_snapshot_files(
             &snapshot_dir.join("files"),
@@ -3909,10 +4026,13 @@ pub fn verify_snapshot(snapshot_dir: &Path) -> Result<VerifyReport> {
         );
     }
     on_disk.sort();
-    report.extra = on_disk
-        .into_iter()
-        .filter(|rel| !listed.contains(rel.as_str()))
-        .collect();
+    report.extra.extend(
+        on_disk
+            .into_iter()
+            .filter(|rel| !listed.contains(rel.as_str())),
+    );
+    report.extra.sort();
+    report.extra.dedup();
     // A directory on disk is expected when it is a recorded empty
     // directory or an ancestor of a recorded file / empty dir.
     // Anything else (an unrecorded empty folder, or the husk of a
@@ -5682,9 +5802,83 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
             }
         }
     }
+    // Duplicate file rel_paths and kind/policy mismatches are
+    // fabricated-plan shapes: one snapshot file must land at
+    // most once, and a plan labelled SkipExisting /
+    // FailOnConflict / KeepBoth must not smuggle overwrites
+    // (likewise link Replace outside Overwrite).
+    {
+        let mut seen: HashSet<&str> = HashSet::new();
+        for a in &plan.actions {
+            if !seen.insert(a.rel_path.as_str()) {
+                return invalid(format!(
+                    "restore refused: duplicate file action for {:?}; re-plan",
+                    a.rel_path
+                ));
+            }
+            let kind_ok = match plan.policy {
+                ConflictPolicy::Overwrite => a.kind != RestoreActionKind::Rename,
+                ConflictPolicy::SkipExisting | ConflictPolicy::FailOnConflict => {
+                    a.kind != RestoreActionKind::Overwrite && a.kind != RestoreActionKind::Rename
+                }
+                ConflictPolicy::KeepBoth => a.kind != RestoreActionKind::Overwrite,
+                ConflictPolicy::KeepNewer => a.kind != RestoreActionKind::Rename,
+            };
+            if !kind_ok {
+                return invalid(format!(
+                    "restore refused: {:?} action for {:?} contradicts policy {:?}; re-plan",
+                    a.kind, a.rel_path, plan.policy
+                ));
+            }
+        }
+        for l in &plan.links {
+            let kind_ok = match plan.policy {
+                ConflictPolicy::Overwrite => l.kind != RestoreLinkActionKind::Rename,
+                ConflictPolicy::KeepBoth => l.kind != RestoreLinkActionKind::Replace,
+                _ => {
+                    l.kind != RestoreLinkActionKind::Replace
+                        && l.kind != RestoreLinkActionKind::Rename
+                }
+            };
+            if !kind_ok {
+                return invalid(format!(
+                    "restore refused: {:?} link action for {:?} contradicts policy {:?}; re-plan",
+                    l.kind, l.rel_path, plan.policy
+                ));
+            }
+        }
+    }
     // Preflight every action before writing anything.
     for (index, a) in plan.actions.iter().enumerate() {
         if a.kind == RestoreActionKind::Skip {
+            // A file Skip must be honest: expected destination,
+            // and either the target already matches the manifest
+            // bytes or the policy leaves existing files alone.
+            // A differing/missing file marked Skip under
+            // Overwrite/KeepBoth/FailOnConflict would otherwise
+            // report a successful restore that skipped content.
+            check_rel_path(&a.rel_path)?;
+            if a.destination != plan.target_root.join(&a.rel_path) {
+                return invalid(format!(
+                    "restore refused: skip destination {} is not under target {} for {:?}",
+                    a.destination.display(),
+                    plan.target_root.display(),
+                    a.rel_path
+                ));
+            }
+            let honest = match hash_file_bounded(&a.destination, a.size) {
+                Ok((size, hash)) => size == a.size && hash == a.sha256_hex,
+                Err(_) => false,
+            } || (matches!(
+                plan.policy,
+                ConflictPolicy::SkipExisting | ConflictPolicy::KeepNewer
+            ) && fs::symlink_metadata(&a.destination).is_ok());
+            if !honest {
+                return invalid(format!(
+                    "restore refused: {} marked skip but does not match the snapshot; re-plan",
+                    a.destination.display()
+                ));
+            }
             continue;
         }
         check_rel_path(&a.rel_path)?;
@@ -5998,6 +6192,7 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
             match manifest_files.get(a.rel_path.as_str()) {
                 Some(rec)
                     if rec.size == a.size
+                        && rec.modified_unix == a.modified_unix
                         && rec.sha256_hex == a.sha256_hex
                         && rec.chunks == a.chunks
                         && rec.mode == a.mode
@@ -6620,6 +6815,7 @@ fn set_snapshot_pin_locked(
     pin: bool,
 ) -> Result<String> {
     if snapshot_id.is_empty()
+        || snapshot_id.starts_with('.')
         || snapshot_id
             .chars()
             .any(|c| c.is_control() || c.is_whitespace())
@@ -13846,5 +14042,108 @@ mod backup3_hardening_tests {
         ])
         .is_ok());
         assert!(parse(&["--timeline", "docs", "--timeline-file", "a.txt"]).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod backup4_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    fn temp(tag: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("crabby-backup4-{}-{tag}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+    fn backed_up(tag: &str) -> (PathBuf, BackupJob, PathBuf) {
+        let dir = temp(tag);
+        let src = dir.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), b"alpha").unwrap();
+        let job = BackupJob::new("Docs", vec![src], dir.join("dest"));
+        run_backup(&job, 1_700_000_000).unwrap();
+        let snap = list_snapshots(&job)[0].dir.clone();
+        (dir, job, snap)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn destination_inside_source_via_symlinked_ancestor_refuses() {
+        let dir = temp("symlink-dest");
+        let src = dir.join("src");
+        fs::create_dir_all(&src).unwrap();
+        std::os::unix::fs::symlink(&src, dir.join("link")).unwrap();
+        let job = BackupJob::new("Docs", vec![src], dir.join("link/backups"));
+        assert!(job.validate().is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schedule_extremes_do_not_panic() {
+        assert_eq!(Schedule::Hourly.next_after(u64::MAX), None);
+        assert_eq!(
+            Schedule::Daily {
+                hour: 23,
+                minute: 59
+            }
+            .next_after(u64::MAX),
+            None
+        );
+        assert_eq!(unix_from_civil(i64::MAX / 2, 1, 1, 0, 0), u64::MAX);
+    }
+
+    #[test]
+    fn verify_flags_root_extras_and_missing_files_root() {
+        let (dir, _job, snap) = backed_up("verify-struct");
+        assert!(verify_snapshot(&snap).unwrap().is_healthy());
+        fs::write(snap.join("checkpoint.txt"), b"planted").unwrap();
+        let report = verify_snapshot(&snap).unwrap();
+        assert!(!report.is_healthy());
+        assert!(report.extra.iter().any(|e| e == "checkpoint.txt"));
+        fs::remove_file(snap.join("checkpoint.txt")).unwrap();
+        fs::remove_dir_all(snap.join("files")).unwrap();
+        let report = verify_snapshot(&snap).unwrap();
+        assert!(!report.is_healthy());
+        assert!(report.corrupt.iter().any(|e| e == "files/"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fabricated_restore_plans_refuse() {
+        let (dir, _job, snap) = backed_up("restore-fab");
+        let target = dir.join("target");
+        fs::create_dir_all(target.join("0-src")).unwrap();
+        fs::write(target.join("0-src/a.txt"), b"different").unwrap();
+        // Unbound mtime.
+        let mut plan = plan_restore(&snap, &target, ConflictPolicy::Overwrite).unwrap();
+        plan.actions[0].modified_unix += 86_400;
+        assert!(execute_restore(&plan).is_err());
+        // Kind/policy mismatch.
+        let mut plan = plan_restore(&snap, &target, ConflictPolicy::Overwrite).unwrap();
+        plan.policy = ConflictPolicy::SkipExisting;
+        assert!(execute_restore(&plan).is_err());
+        // Dishonest skip of a differing file.
+        let mut plan = plan_restore(&snap, &target, ConflictPolicy::Overwrite).unwrap();
+        plan.actions[0].kind = RestoreActionKind::Skip;
+        assert!(execute_restore(&plan).is_err());
+        // Duplicate file action.
+        let mut plan = plan_restore(&snap, &target, ConflictPolicy::Overwrite).unwrap();
+        let dup = plan.actions[0].clone();
+        plan.actions.push(dup);
+        assert!(execute_restore(&plan).is_err());
+        // Target untouched throughout.
+        assert_eq!(fs::read(target.join("0-src/a.txt")).unwrap(), b"different");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pin_rejects_dot_identities() {
+        let (dir, job, _snap) = backed_up("pin-dot");
+        assert!(pin_snapshot_in_job_dir(&job.job_dir(), "..").is_err());
+        assert!(pin_snapshot_in_job_dir(&job.job_dir(), ".partial-x").is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

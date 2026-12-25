@@ -178,6 +178,18 @@ fn env_name_refusal(upper: &str) -> Option<&'static str> {
             | "DOCKER_CONFIG"
             | "GNUPGHOME"
             | "NETRC"
+            | "SSH_AUTH_SOCK"
+            | "DOCKER_HOST"
+            | "CONTAINER_HOST"
+            | "HOME"
+            | "XDG_CONFIG_HOME"
+            | "XDG_RUNTIME_DIR"
+            | "XDG_DATA_HOME"
+            | "GIT_CONFIG_GLOBAL"
+            | "GIT_CONFIG_SYSTEM"
+            | "CARGO_HOME"
+            | "RUSTUP_HOME"
+            | "GPG_AGENT_INFO"
     ) || upper.starts_with("LD_")
         || upper.starts_with("DYLD_")
     {
@@ -191,12 +203,18 @@ fn env_name_refusal(upper: &str) -> Option<&'static str> {
         "API_KEY",
         "PRIVATE",
         "CREDENTIAL",
+        "PASSPHRASE",
+        "MNEMONIC",
+        "SIGNING_SEED",
     ] {
         if upper.contains(marker) {
             return Some("secret");
         }
     }
     for segment in upper.split('_') {
+        if segment == "PWD" && upper == "PWD" {
+            continue;
+        }
         if matches!(
             segment,
             "KEY"
@@ -207,6 +225,11 @@ fn env_name_refusal(upper: &str) -> Option<&'static str> {
                 | "COOKIE"
                 | "BEARER"
                 | "PAT"
+                | "PASS"
+                | "PWD"
+                | "SEED"
+                | "OTP"
+                | "TOTP"
                 | "DSN"
                 | "URL"
         ) {
@@ -1404,5 +1427,28 @@ mod tests {
             let spec = format!("h|pre|/bin/true|10|abort|yes|{env}");
             assert!(Hook::parse_spec(&spec).is_err(), "{env}");
         }
+    }
+}
+
+#[cfg(test)]
+mod backup4_tests {
+    use super::*;
+    #[test]
+    fn agent_and_secret_env_names_refuse() {
+        for env in [
+            "SSH_AUTH_SOCK",
+            "DOCKER_HOST",
+            "HOME",
+            "XDG_RUNTIME_DIR",
+            "APP_PASSPHRASE",
+            "DB_PWD",
+            "SIGNING_SEED",
+            "MNEMONIC_PHRASE",
+        ] {
+            let spec = format!("h|pre|/bin/true|10|abort|yes|{env}");
+            assert!(Hook::parse_spec(&spec).is_err(), "{env}");
+        }
+        let spec = "h|pre|/bin/true|10|abort|yes|PWD";
+        assert!(Hook::parse_spec(spec).is_ok());
     }
 }

@@ -258,7 +258,7 @@ pub fn analyze_chain(snapshots: &[SnapshotInfo], expected_job_id: Option<&str>) 
                                     ChainIssueKind::ParentDigestMismatch,
                                     format!(
                                         "recorded parent digest {}.., parent manifest now hashes {}.. (rewritten or rolled back)",
-                                        &recorded[..12.min(recorded.len())],
+                                        recorded.chars().take(12).collect::<String>(),
                                         &actual[..12]
                                     ),
                                 );
@@ -291,7 +291,7 @@ pub fn analyze_chain(snapshots: &[SnapshotInfo], expected_job_id: Option<&str>) 
                     format!(
                         "{}: hash {} recorded as both {known} and {} bytes",
                         f.rel_path,
-                        &f.sha256_hex[..12.min(f.sha256_hex.len())],
+                        f.sha256_hex.chars().take(12).collect::<String>(),
                         f.size
                     ),
                 ),
