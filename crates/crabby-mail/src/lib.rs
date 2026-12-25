@@ -754,7 +754,15 @@ impl Address {
             // riding in the name, as it already did beside
             // an atom name.
             let unquoted = parse_display_phrase(raw_name, false)?;
-            let name = sanitize_display_text(&unquoted, 200);
+            // RFC 2047 encoded-words are phrase words on the
+            // wire: decode them only now, after the address
+            // syntax is settled, so decoded specials
+            // (`Chen, Maya`, `Ops: Team`, `<evil@x>`) are
+            // name data and can never act as list separators,
+            // group labels, or mailboxes. Sanitizing after
+            // decoding also keeps decoded control characters
+            // (an encoded CRLF) out of the stored name.
+            let name = sanitize_display_text(&decode_header_value(&unquoted), 200);
             return Some(Address {
                 name: if name.is_empty() { None } else { Some(name) },
                 email,
@@ -5990,8 +5998,13 @@ pub fn parse_mime_message(raw: &str) -> ParsedMessage {
         &mut budget,
         "text/plain",
     );
-    let from = decoded("from").and_then(|v| Address::parse(&v));
-    let reply_to = decoded("reply-to").and_then(|v| Address::parse(&v));
+    // Address headers are parsed raw, never decoded first:
+    // RFC 2047 decoding the whole value would turn decoded
+    // specials in a display name into list syntax (issue
+    // #912). `Address::parse` decodes encoded-words in the
+    // display name after the address syntax is settled.
+    let from = get_header(&headers, "from").and_then(Address::parse);
+    let reply_to = get_header(&headers, "reply-to").and_then(Address::parse);
     let header_values = |name: &str| -> Vec<String> {
         headers
             .iter()
@@ -6010,11 +6023,11 @@ pub fn parse_mime_message(raw: &str) -> ParsedMessage {
     });
     ParsedMessage {
         from,
-        to: decoded("to")
-            .map(|v| parse_address_list(&v))
+        to: get_header(&headers, "to")
+            .map(parse_address_list)
             .unwrap_or_default(),
-        cc: decoded("cc")
-            .map(|v| parse_address_list(&v))
+        cc: get_header(&headers, "cc")
+            .map(parse_address_list)
             .unwrap_or_default(),
         subject: sanitize_display_text(&decoded("subject").unwrap_or_default(), 998),
         date_unix: get_header(&headers, "date").and_then(parse_rfc2822_date),
@@ -13562,5 +13575,149 @@ mod address_list_corpus_912_tests {
         assert_eq!(tagged.name.as_deref(), Some("[EXTERNAL] Chen, Maya"));
         let phrase = Address::parse("\"Chen\" \"Maya\" <maya@example.com>").unwrap();
         assert_eq!(phrase.name.as_deref(), Some("Chen Maya"));
+    }
+
+    /// Issue #912 follow-up: RFC 2047 encoded-words in an
+    /// address phrase must be decoded after the address
+    /// syntax is parsed, not before. Decoding the whole
+    /// header first turns decoded specials into list syntax:
+    /// a name encoding `Chen, Maya` split at the decoded
+    /// comma (losing half the name), `Müller; José` and
+    /// `Ops: Team` were refused for the decoded `;`/`:` in
+    /// the phrase, and a name encoding `<evil@example.com>`
+    /// lost the real mailbox entirely. An encoded-word is
+    /// one phrase word on the wire (its payload carries no
+    /// raw specials), so parse first and decode the display
+    /// name afterwards: decoded specials are name data,
+    /// never separators, group labels, or mailboxes.
+    /// Guards: plain encoded names, a tag beside an encoded
+    /// name, malformed encoded-words staying literal, and
+    /// encoded material inside a comment keep their
+    /// existing readings.
+    #[test]
+    fn issue912_encoded_word_name_decoded_after_address_parse() {
+        // (field, header value, [(email, display name)])
+        let cases: &[(&str, &str, &[(&str, &str)])] = &[
+            // Decoded comma/semicolon/colon are name data.
+            (
+                "To",
+                "=?UTF-8?Q?Chen=2C_Maya?= <maya@example.com>, sam@example.com",
+                &[("maya@example.com", "Chen, Maya"), ("sam@example.com", "")],
+            ),
+            (
+                "To",
+                "[EXTERNAL] =?UTF-8?Q?Chen=2C_Maya?= <maya@example.com>, sam@example.com",
+                &[
+                    ("maya@example.com", "[EXTERNAL] Chen, Maya"),
+                    ("sam@example.com", ""),
+                ],
+            ),
+            (
+                "From",
+                "=?UTF-8?Q?M=C3=BCller=3B_Jos=C3=A9?= <jose@example.com>",
+                &[("jose@example.com", "Müller; José")],
+            ),
+            (
+                "Cc",
+                "=?UTF-8?Q?Ops=3A_Team?= <ops@example.com>, sam@example.com",
+                &[("ops@example.com", "Ops: Team"), ("sam@example.com", "")],
+            ),
+            // B-encoding and adjacent encoded-words (the
+            // separator between them is dropped, RFC 2047),
+            // including across a folded header line.
+            (
+                "To",
+                "=?UTF-8?B?Q2hlbiwgTWF5YQ==?= <maya@example.com>, sam@example.com",
+                &[("maya@example.com", "Chen, Maya"), ("sam@example.com", "")],
+            ),
+            (
+                "To",
+                "=?UTF-8?Q?Chen=2C?= =?UTF-8?Q?_Maya?= <maya@example.com>, sam@example.com",
+                &[("maya@example.com", "Chen, Maya"), ("sam@example.com", "")],
+            ),
+            (
+                "To",
+                "=?UTF-8?Q?Chen=2C?=\r\n\t=?UTF-8?Q?_Maya?= <maya@example.com>, sam@example.com",
+                &[("maya@example.com", "Chen, Maya"), ("sam@example.com", "")],
+            ),
+            // Hostile decoded material fabricates nothing:
+            // no extra mailbox, no header line; the real
+            // mailbox keeps the decoded text as its name.
+            (
+                "From",
+                "=?UTF-8?Q?=3Cevil=40example.com=3E?= <maya@example.com>",
+                &[("maya@example.com", "<evil@example.com>")],
+            ),
+            (
+                "To",
+                "=?UTF-8?Q?Maya=2C_evil=40example.com?= <maya@example.com>, sam@example.com",
+                &[
+                    ("maya@example.com", "Maya, evil@example.com"),
+                    ("sam@example.com", ""),
+                ],
+            ),
+            (
+                "From",
+                "=?UTF-8?Q?Maya=0D=0ABcc=3A_evil=40example.com?= <maya@example.com>",
+                &[("maya@example.com", "Maya Bcc: evil@example.com")],
+            ),
+            // Pins: plain encoded name, encoded tag beside a
+            // quoted phrase, encoded word beside a quoted
+            // phrase, malformed encoded-word stays literal,
+            // encoded material in a comment stays dropped.
+            (
+                "From",
+                "=?UTF-8?Q?Maya_Chen?= <maya@example.com>",
+                &[("maya@example.com", "Maya Chen")],
+            ),
+            (
+                "To",
+                "=?UTF-8?Q?=5BEXTERNAL=5D?= \"Chen, Maya\" <maya@example.com>",
+                &[("maya@example.com", "[EXTERNAL] Chen, Maya")],
+            ),
+            (
+                "Cc",
+                "=?UTF-8?Q?Chen?= \"Maya, Dr.\" <maya@example.com>",
+                &[("maya@example.com", "Chen Maya, Dr.")],
+            ),
+            (
+                "To",
+                "=?UTF-8?Q?Chen=ZZ?= <maya@example.com>, sam@example.com",
+                &[
+                    ("maya@example.com", "=?UTF-8?Q?Chen=ZZ?="),
+                    ("sam@example.com", ""),
+                ],
+            ),
+            (
+                "To",
+                "(=?UTF-8?Q?note=2C_x?=) maya@example.com, sam@example.com",
+                &[("maya@example.com", ""), ("sam@example.com", "")],
+            ),
+        ];
+        let failures: Vec<(&str, &str, Vec<(String, String)>, &[(&str, &str)])> = cases
+            .iter()
+            .filter_map(|(field, value, expected)| {
+                let parsed = parse_mime_message(&format!("{field}: {value}\r\n\r\nbody\r\n"));
+                let got: Vec<(String, String)> = match *field {
+                    "From" => parsed.from.into_iter().collect(),
+                    "Cc" => parsed.cc,
+                    _ => parsed.to,
+                }
+                .into_iter()
+                .map(|a| (a.email, a.name.unwrap_or_default()))
+                .collect();
+                let expected_owned: Vec<(String, String)> = expected
+                    .iter()
+                    .map(|(email, name)| (email.to_string(), name.to_string()))
+                    .collect();
+                (got != expected_owned).then_some((*field, *value, got, *expected))
+            })
+            .collect();
+        assert!(
+            failures.is_empty(),
+            "{} of {} seed cases failed: {failures:?}",
+            failures.len(),
+            cases.len()
+        );
     }
 }
