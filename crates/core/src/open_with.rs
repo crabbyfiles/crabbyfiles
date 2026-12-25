@@ -1714,6 +1714,70 @@ impl HandlerApp {
     }
 }
 
+/// Undo Desktop Entry string-value escaping (`\s` space, `\n`,
+/// `\t`, `\r`, `\\` backslash; `\;` too for list items, where
+/// it is an escaped separator). This is the outer of the two
+/// `Exec=` layers: the spec requires it before Exec quoting is
+/// undone, so a quoted literal `$` is written `\\$` in the file
+/// and a quoted literal backslash `\\\\`. Unrecognized escapes
+/// keep both characters rather than guessing (a raw `\"` in an
+/// Exec value still reaches the tokenizer as written).
+fn desktop_string_unescape(value: &str, list_item: bool) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('s') => out.push(' '),
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            Some(';') if list_item => out.push(';'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// Split a Desktop Entry string list (`MimeType=`) on
+/// unescaped `;` separators, unescaping each item. A plain
+/// `split(';')` would cut an escaped `\;` in half and leave
+/// the backslash in the first piece.
+fn desktop_string_list(value: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut item = String::new();
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            // Keep escape pairs whole for the unescape below:
+            // `\;` is data, and in `\\;` the separator is the
+            // bare `;` after the escaped backslash.
+            '\\' => {
+                item.push('\\');
+                if let Some(escaped) = chars.next() {
+                    item.push(escaped);
+                }
+            }
+            ';' => items.push(std::mem::take(&mut item)),
+            _ => item.push(c),
+        }
+    }
+    items.push(item);
+    items
+        .iter()
+        .map(|m| desktop_string_unescape(m.trim(), true).to_ascii_lowercase())
+        .filter(|m| !m.is_empty())
+        .collect()
+}
+
 /// Parse one `.desktop` file into a handler. Returns `None`
 /// for non-applications, `NoDisplay`/`Hidden` entries, and
 /// entries without a usable `Name=`/`Exec=`. A handler with no
@@ -1754,24 +1818,26 @@ pub fn parse_desktop_handler_localized(
             .strip_prefix("Name[")
             .and_then(|rest| rest.strip_suffix(']'))
         {
-            localized_names.push((locale_key.to_string(), value.to_string()));
+            localized_names.push((
+                locale_key.to_string(),
+                desktop_string_unescape(value, false),
+            ));
             continue;
         }
         if key.contains('[') {
             continue;
         }
         match key {
-            "Name" if name.is_empty() => name = value.to_string(),
-            "Exec" => exec = value.to_string(),
-            "Icon" => icon = Some(value.to_string()).filter(|v| !v.is_empty()),
-            "TryExec" => try_exec = Some(value.to_string()).filter(|v| !v.is_empty()),
-            "MimeType" => {
-                mime_types = value
-                    .split(';')
-                    .map(|m| m.trim().to_ascii_lowercase())
-                    .filter(|m| !m.is_empty())
-                    .collect();
+            "Name" if name.is_empty() => name = desktop_string_unescape(value, false),
+            "Exec" => exec = desktop_string_unescape(value, false),
+            "Icon" => {
+                icon = Some(desktop_string_unescape(value, false)).filter(|v| !v.trim().is_empty())
             }
+            "TryExec" => {
+                try_exec =
+                    Some(desktop_string_unescape(value, false)).filter(|v| !v.trim().is_empty())
+            }
+            "MimeType" => mime_types = desktop_string_list(value),
             "Terminal" => terminal = value == "true",
             "NoDisplay" => nodisplay = value == "true",
             "Hidden" => hidden = value == "true",
@@ -1789,7 +1855,7 @@ pub fn parse_desktop_handler_localized(
             name = localized.clone();
         }
     }
-    if name.is_empty() || exec.is_empty() || nodisplay || hidden {
+    if name.trim().is_empty() || exec.is_empty() || nodisplay || hidden {
         return None;
     }
     if !typ.is_empty() && typ != "Application" {
@@ -3252,6 +3318,61 @@ Exec=pdfview --new
                 .is_none()
         );
         assert!(parse_desktop_handler("not a desktop file", "x").is_none());
+    }
+
+    #[test]
+    fn parse_desktop_handler_unescapes_string_values() {
+        // Desktop Entry string values escape space/backslash as
+        // `\s` / `\\`; that layer is undone before the Exec
+        // quoting layer, so a quoted literal `$` is written
+        // `\\$` in the file and a quoted literal backslash is
+        // written `\\\\`.
+        let text = "[Desktop Entry]\nType=Application\n\
+            Name=PDF\\sViewer\nName[de]=PDF\\sBetrachter\n\
+            Exec=app \"--price=\\\\$5\" \"a\\\\\\\\b\" %f\n\
+            Icon=/opt/my\\sapps/icon\\\\name.png\n\
+            TryExec=/opt/my\\sapps/view\n\
+            MimeType=text/plain;application/x-foo\\;bar;\n";
+        let parsed = parse_desktop_handler(text, "x").unwrap();
+        assert_eq!(parsed.name, "PDF Viewer");
+        let german = parse_desktop_handler_localized(text, "x", Some("de_DE")).unwrap();
+        assert_eq!(german.name, "PDF Betrachter");
+        assert_eq!(parsed.icon.as_deref(), Some("/opt/my apps/icon\\name.png"));
+        assert_eq!(parsed.try_exec.as_deref(), Some("/opt/my apps/view"));
+        assert_eq!(
+            parsed.mime_types,
+            vec![
+                "text/plain".to_string(),
+                "application/x-foo;bar".to_string()
+            ]
+        );
+        let plan = build_launch_plan(&parsed, &[PathBuf::from("/tmp/x.pdf")]).unwrap();
+        assert_eq!(
+            plan.commands[0],
+            vec!["app", "--price=$5", "a\\b", "/tmp/x.pdf"]
+        );
+        // A doubled backslash outside quotes is one literal
+        // backslash in the program path.
+        let wine = parse_desktop_handler(
+            "[Desktop Entry]\nType=Application\nName=W\nExec=/opt/wine\\\\app %f\n",
+            "w",
+        )
+        .unwrap();
+        assert_eq!(wine.program().as_deref(), Some("/opt/wine\\app"));
+        // Unknown escapes are not string escapes: keep both
+        // characters rather than guessing.
+        let odd = parse_desktop_handler(
+            "[Desktop Entry]\nType=Application\nName=Foo\\qBar\nExec=x %f\n",
+            "odd",
+        )
+        .unwrap();
+        assert_eq!(odd.name, "Foo\\qBar");
+        // A name that is only an escaped space is no name.
+        assert!(parse_desktop_handler(
+            "[Desktop Entry]\nType=Application\nName=\\s\nExec=x %f\n",
+            "blank"
+        )
+        .is_none());
     }
 
     #[test]
