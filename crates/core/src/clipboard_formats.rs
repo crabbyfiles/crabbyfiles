@@ -2492,6 +2492,53 @@ mod tests {
     }
 
     #[test]
+    fn seeded_mac_plist_doctype_inside_array_is_not_markup() {
+        // A DOCTYPE belongs only in the prolog, before the root:
+        // the top-array search already steps one spelled inside
+        // the root over whole (and counts none of its entity
+        // declarations), but the array scan and the string-entry
+        // scan do not. Spelled at array level, inside a nested
+        // element, or inside a `<string>` entry, its internal
+        // subset is not content a conforming reader acts on, so
+        // it must be stepped over whole there too. Ending the
+        // bogus tag at the first `>` inside the subset instead
+        // harvests a `<string>` spelled in the subset as a file
+        // the sender never listed, lets a `</dict>` spelled
+        // there pop the real nesting so nested strings become
+        // entries, and lets a `</string>` spelled there end a
+        // real entry early and mangle it around the fake entry
+        // after it. The real entries after it must still read.
+        let text = "<plist version=\"1.0\"><array>\
+                    <!DOCTYPE plist [<!ENTITY dir \"/evil\">\
+                    <string>/array-evil.txt</string>]>\
+                    <dict><key>k</key>\
+                    <!DOCTYPE plist [> </dict>\
+                    <string>/dict-evil.txt</string>]>\
+                    <string>/nested.txt</string></dict>\
+                    <string>/real.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["/real.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+        let text = "<plist version=\"1.0\"><array>\
+                    <string>/tmp/<!DOCTYPE plist [</string>\
+                    <string>/string-evil.txt</string>]>a.txt</string>\
+                    <string>/real.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["/tmp/a.txt", "/real.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+    }
+
+    #[test]
     fn mac_plist_entity_expansion_is_bounded() {
         // Nested entities must not amplify a tiny payload into
         // unbounded work or memory (billion-laughs shape): an
