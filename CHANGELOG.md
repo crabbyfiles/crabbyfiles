@@ -6,6 +6,25 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief cycle 2026-12-25 14:41 EST: correctness fixes
+
+- Core: relative XDG paths never source desktop
+  handlers or mimeapps — only absolute XDG data/config
+  directories are trusted for handler lookup.
+- Browser: malformed HTTP field lines are rejected —
+  obs-fold continuations and whitespace before the
+  colon no longer parse as valid response headers.
+- Mail: duplicate MIME parameters are refused instead
+  of first-wins, so a second parameter cannot be
+  silently ignored in favour of an earlier spelling.
+- Office: ODF repeated table text and table rectangle
+  padding are charged against import budgets before
+  cloning, closing another small-file amplification
+  path.
+- Shell: keyed surface lists refuse duplicate keys on
+  load instead of letting a later entry silently
+  shadow an earlier one.
+
 ### Chief cycle 2026-12-25 14:11 EST: correctness fixes
 
 - Core: Windows-normalized parent spellings cannot
