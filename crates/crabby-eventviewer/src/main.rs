@@ -14,7 +14,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crabby_eventviewer::Event as LogEvent;
 use crabby_eventviewer::*;
@@ -86,13 +86,19 @@ impl Text {
         }
     }
     fn width(&self, s: &str, size: f32) -> f32 {
+        // Display sink: source labels/details, status, queries
+        // and log text are untrusted; control/bidi/format chars
+        // never reach measurement or glyphs.
+        let s = sanitize_terminal_text(s, 8192);
         let size = size * crabby_suite_ui::current_density().text();
         self.font
             .as_ref()
-            .map(|f| f.measure(s, size))
+            .map(|f| f.measure(&s, size))
             .unwrap_or(s.len() as f32 * size * 0.55)
     }
     fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
+        let cleaned = sanitize_terminal_text(s, 8192);
+        let s = cleaned.as_str();
         let size = size * crabby_suite_ui::current_density().text();
         let Some(font) = &self.font else { return };
         let k = p.scale();
@@ -174,6 +180,24 @@ impl Text {
 }
 
 // ---------- app state ----------
+
+/// Pending clear confirmation, bound to the exact source and
+/// event count it was requested for, expiring after ~30s. Any
+/// mutation (reload, source/filter change, follow append)
+/// cancels it; confirming a stale binding is refused.
+struct ConfirmClear {
+    source: String,
+    count: usize,
+    expires: Instant,
+}
+
+const CONFIRM_CLEAR_TTL: Duration = Duration::from_secs(30);
+/// GUI search cap (bytes), matching the query grammar cap.
+const MAX_GUI_QUERY_BYTES: usize = MAX_QUERY_LEN;
+/// Follow buffer caps: count and retained bytes.
+const MAX_FOLLOW_EVENTS: usize = 20_000;
+const MAX_FOLLOW_BYTES: usize = 32 * 1024 * 1024;
+
 struct App {
     theme: Theme,
     sources: Vec<Source>,
@@ -186,12 +210,13 @@ struct App {
     source_scroll: usize,
     hover: Point,
     status: String,
-    confirm_clear: bool,
+    confirm_clear: Option<ConfirmClear>,
     export_format: ExportFormat,
     limit: usize,
     sort: EventSort,
     locale: Locale,
     views: Vec<SavedView>,
+    views_error: Option<String>,
     view_idx: Option<usize>,
     follow: Option<TailWatcher>,
 }
@@ -202,26 +227,65 @@ impl App {
         if args.sample {
             sources.insert(0, sample_source());
         }
-        let current = args
-            .source
-            .clone()
-            .filter(|id| sources.iter().any(|s| &s.id == id))
-            .or_else(|| {
-                if args.sample {
-                    Some("sample".to_string())
-                } else {
-                    None
+        // Unknown explicit source is an error state, never a
+        // silent fallback to journal/first source. (main()
+        // validates before constructing and exits; this keeps
+        // the invariant for any other caller.)
+        let mut startup_error: Option<String> = None;
+        if let Err(e) = validate_source_ids(&sources) {
+            startup_error = Some(e);
+        }
+        let current = match &args.source {
+            Some(id) => {
+                if !sources.iter().any(|s| &s.id == id) {
+                    startup_error = Some(format!(
+                        "unknown source (id_len={}); refusing to fall back",
+                        id.len()
+                    ));
                 }
-            })
-            .or_else(|| {
-                sources
-                    .iter()
-                    .find(|s| s.id == "journal" && s.available)
-                    .map(|s| s.id.clone())
-            })
-            .or_else(|| sources.iter().find(|s| s.available).map(|s| s.id.clone()))
-            .or_else(|| sources.first().map(|s| s.id.clone()))
-            .unwrap_or_default();
+                id.clone()
+            }
+            None => {
+                if args.sample {
+                    "sample".to_string()
+                } else {
+                    sources
+                        .iter()
+                        .find(|s| s.id == "journal" && s.available)
+                        .or_else(|| sources.iter().find(|s| s.available))
+                        .or_else(|| sources.first())
+                        .map(|s| s.id.clone())
+                        .unwrap_or_default()
+                }
+            }
+        };
+        // Views load failure blocks save (never overwrite the
+        // unread file) and is surfaced in status, not empty.
+        let (views, views_error) = match default_views_path() {
+            Some(path) => match load_views_strict(&path) {
+                Ok(v) => (v, None),
+                Err(e) => (
+                    Vec::new(),
+                    Some(format!(
+                        "saved views could not be loaded ({}); saving views is disabled",
+                        sanitize_terminal_text(&e, 512)
+                    )),
+                ),
+            },
+            None => (
+                Vec::new(),
+                Some(
+                    "no saved-views config directory could be resolved; \
+                     saving views is disabled"
+                        .into(),
+                ),
+            ),
+        };
+        let mut query = args.query.clone();
+        query.truncate(MAX_GUI_QUERY_BYTES);
+        while !query.is_char_boundary(query.len()) {
+            query.pop();
+        }
         let mut app = App {
             theme,
             sources,
@@ -229,7 +293,7 @@ impl App {
             events: Vec::new(),
             load_error: None,
             filter: Filter {
-                query: args.query.clone(),
+                query,
                 levels: args.min_level.map(LevelSet::at_least).unwrap_or_default(),
                 source: None,
                 ..Default::default()
@@ -239,36 +303,73 @@ impl App {
             source_scroll: 0,
             hover: Point::new(-100.0, -100.0),
             status: String::new(),
-            confirm_clear: false,
+            confirm_clear: None,
             export_format: args.export.unwrap_or(ExportFormat::Csv),
             limit: args.limit,
             sort: EventSort::Newest,
             locale: args.locale.unwrap_or_else(Locale::from_env),
-            views: default_views_path()
-                .and_then(|p| load_views(&p).ok())
-                .unwrap_or_default(),
+            views,
+            views_error,
             view_idx: None,
             follow: None,
         };
         if let Some(name) = &args.view {
-            if let Some(v) = app
+            match app
                 .views
                 .iter()
-                .find(|v| v.name.eq_ignore_ascii_case(name))
+                .find(|v| v.name.eq_ignore_ascii_case(name.trim()))
                 .cloned()
             {
-                if let Some(src) = &v.source {
-                    if app.sources.iter().any(|x| &x.id == src) {
-                        app.current = src.clone();
+                Some(v) => {
+                    if let Some(src) = &v.source {
+                        if app.sources.iter().any(|x| &x.id == src) {
+                            app.current = src.clone();
+                            app.filter = v.filter.clone();
+                            app.sort = v.sort;
+                            app.status = format!(
+                                "Applied saved view {}",
+                                sanitize_terminal_text(&v.name, 128)
+                            );
+                        } else {
+                            startup_error = Some(format!(
+                                "saved view names unknown source (id_len={}); \
+                                 refusing to fall back",
+                                src.len()
+                            ));
+                        }
+                    } else {
+                        app.filter = v.filter.clone();
+                        app.sort = v.sort;
+                        app.status = format!(
+                            "Applied saved view {}",
+                            sanitize_terminal_text(&v.name, 128)
+                        );
                     }
                 }
-                app.filter = v.filter.clone();
-                app.sort = v.sort;
-                app.status = format!("Applied saved view {:?}", v.name);
+                None => {
+                    startup_error = Some(match &app.views_error {
+                        Some(e) => e.clone(),
+                        None => format!(
+                            "unknown saved view (name_len={}); refusing to fall back",
+                            name.len()
+                        ),
+                    });
+                }
             }
         }
         app.reload();
-        if args.view.is_some() {
+        if let Some(e) = startup_error {
+            app.load_error = Some(e.clone());
+            app.status = e;
+            app.events = Vec::new();
+            app.selected = None;
+        } else if let Some(e) = app.views_error.clone() {
+            // Keep the load result, but surface the views error.
+            if args.view.is_none() {
+                app.status = e;
+            }
+        }
+        if args.view.is_some() && app.load_error.is_none() {
             app.selected = app.visible().first().map(|e| e.id);
         }
         app
@@ -278,16 +379,62 @@ impl App {
         self.sources.iter().find(|s| s.id == self.current)
     }
 
+    /// Cancel a pending clear confirmation (mutation/expiry).
+    fn cancel_confirm(&mut self, status: Option<&str>) {
+        if self.confirm_clear.take().is_some() {
+            if let Some(status) = status {
+                self.status = status.into();
+            }
+        }
+    }
+
+    fn request_clear(&mut self) {
+        if self.events.is_empty() {
+            self.status = "Nothing to clear".into();
+            return;
+        }
+        self.confirm_clear = Some(ConfirmClear {
+            source: self.current.clone(),
+            count: self.events.len(),
+            expires: Instant::now() + CONFIRM_CLEAR_TTL,
+        });
+    }
+
+    /// True while a confirmation is live; expires/cancels a
+    /// stale or unbound one as a side effect.
+    fn confirm_live(&mut self) -> bool {
+        let stale = match &self.confirm_clear {
+            None => return false,
+            Some(c) => {
+                Instant::now() >= c.expires
+                    || c.source != self.current
+                    || c.count != self.events.len()
+            }
+        };
+        if stale {
+            self.cancel_confirm(Some(
+                "Clear confirmation expired or the view changed; cancelled",
+            ));
+            false
+        } else {
+            true
+        }
+    }
+
     fn reload(&mut self) {
         self.scroll = 0;
-        self.confirm_clear = false;
+        self.confirm_clear = None;
         let Some(source) = self.current_source().cloned() else {
             self.load_error = Some("No log sources found on this system.".into());
             return;
         };
         match load_source(&source, self.limit) {
             Ok(events) => {
-                self.status = format!("Loaded {} events from {}", events.len(), source.label);
+                self.status = format!(
+                    "Loaded {} events from {}",
+                    events.len(),
+                    sanitize_terminal_text(&source.label, 128)
+                );
                 self.events = events;
                 self.load_error = None;
             }
@@ -357,10 +504,27 @@ impl App {
             match opts.open(&path) {
                 Ok(mut f) => {
                     use std::io::Write;
-                    result = f
-                        .write_all(text.as_bytes())
-                        .map(|()| path)
-                        .map_err(|e| e.to_string());
+                    // Pin owner-only, write, sync; ANY failure
+                    // removes the partial file we created.
+                    let finish = |f: &mut std::fs::File| -> Result<(), String> {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            f.set_permissions(std::fs::Permissions::from_mode(0o600))
+                                .map_err(|e| format!("chmod 0600 failed: {e}"))?;
+                        }
+                        f.write_all(text.as_bytes())
+                            .and_then(|()| f.sync_all())
+                            .map_err(|e| e.to_string())
+                    };
+                    result = match finish(&mut f) {
+                        Ok(()) => Ok(path),
+                        Err(e) => {
+                            drop(f);
+                            let _ = std::fs::remove_file(&path);
+                            Err(e)
+                        }
+                    };
                     break;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -376,11 +540,17 @@ impl App {
                 rows.len(),
                 self.export_format.label()
             ),
-            Err(e) => format!("Export failed: {e}"),
+            Err(e) => format!("Export failed: {}", sanitize_terminal_text(&e, 512)),
         };
     }
 
     fn save_current_view(&mut self) {
+        self.cancel_confirm(None);
+        if let Some(e) = &self.views_error {
+            // Load failure / no config dir: never overwrite.
+            self.status = e.clone();
+            return;
+        }
         let base = if self.filter.query.trim().is_empty() {
             format!("View {}", self.views.len() + 1)
         } else {
@@ -398,28 +568,48 @@ impl App {
             self.sort,
         ) {
             Ok(v) => {
-                let name = v.name.clone();
+                let name = sanitize_terminal_text(&v.name, 128);
+                let prior = self.views.clone();
+                if let Some(path) = default_views_path() {
+                    if let Err(e) = check_saved_views_unchanged(&path, &prior) {
+                        self.status = sanitize_terminal_text(&e, 512);
+                        return;
+                    }
+                }
                 match upsert_view(&mut self.views, v) {
                     Ok(()) => {
                         self.status = match default_views_path() {
                             Some(path) => match save_views(&path, &self.views) {
                                 Ok(()) => format!(
-                                    "Saved view {name:?} ({} views, F6 cycles)",
+                                    "Saved view {name} ({} views, F6 cycles)",
                                     self.views.len()
                                 ),
-                                Err(e) => format!("View kept in memory; save failed: {e}"),
+                                Err(e) => {
+                                    // Roll back: do not keep a view
+                                    // live that failed to persist.
+                                    self.views = prior;
+                                    format!("Save view failed: {}", sanitize_terminal_text(&e, 512))
+                                }
                             },
-                            None => format!("Saved view {name:?} in memory (no config dir)"),
+                            None => {
+                                self.views = prior;
+                                "Save view failed: no config directory".into()
+                            }
                         };
                     }
-                    Err(e) => self.status = e,
+                    Err(e) => self.status = sanitize_terminal_text(&e, 512),
                 }
             }
-            Err(e) => self.status = e,
+            Err(e) => self.status = sanitize_terminal_text(&e, 512),
         }
     }
 
     fn cycle_view(&mut self) {
+        self.cancel_confirm(None);
+        if let Some(e) = &self.views_error {
+            self.status = e.clone();
+            return;
+        }
         if self.views.is_empty() {
             self.status = "No saved views yet - Ctrl+S saves the current filter".into();
             return;
@@ -431,7 +621,14 @@ impl App {
         self.view_idx = Some(next);
         let v = self.views[next].clone();
         if let Some(src) = &v.source {
-            if self.sources.iter().any(|x| &x.id == src) && *src != self.current {
+            if !self.sources.iter().any(|x| &x.id == src) {
+                self.status = format!(
+                    "Saved view names unknown source (id_len={}); not applied",
+                    src.len()
+                );
+                return;
+            }
+            if *src != self.current {
                 self.current = src.clone();
                 self.follow = None;
                 self.reload();
@@ -441,10 +638,16 @@ impl App {
         self.sort = v.sort;
         self.scroll = 0;
         self.selected = self.visible().first().map(|e| e.id);
-        self.status = format!("Saved view {}/{}: {}", next + 1, self.views.len(), v.name);
+        self.status = format!(
+            "Saved view {}/{}: {}",
+            next + 1,
+            self.views.len(),
+            sanitize_terminal_text(&v.name, 128)
+        );
     }
 
     fn toggle_follow(&mut self) {
+        self.cancel_confirm(None);
         if self.follow.is_some() {
             self.follow = None;
             self.status = "Follow stopped".into();
@@ -463,15 +666,15 @@ impl App {
                     self.follow = Some(w);
                     self.status = format!(
                         "Following {} - new lines append live (Ctrl+F stops)",
-                        src.label
+                        sanitize_terminal_text(&src.label, 128)
                     );
                 }
-                Err(e) => self.status = e,
+                Err(e) => self.status = sanitize_terminal_text(&e, 512),
             },
             None => {
                 self.status = format!(
                     "Follow is for plain log files; {} refreshes with F5",
-                    src.label
+                    sanitize_terminal_text(&src.label, 128)
                 );
             }
         }
@@ -483,17 +686,16 @@ impl App {
         };
         match w.poll() {
             Ok(batch) if !batch.events.is_empty() || batch.rotated => {
+                // Follow append/rotation is a mutation: any
+                // pending clear confirmation is cancelled.
+                self.confirm_clear = None;
                 let n = batch.events.len();
                 let base = self.events.iter().map(|e| e.id).max().unwrap_or(0);
                 for (i, mut e) in batch.events.into_iter().enumerate() {
                     e.id = base + 1 + i as u64;
                     self.events.push(e);
                 }
-                // Bounded follow buffer: drop oldest past the cap.
-                const MAX_EVENTS: usize = 20_000;
-                if self.events.len() > MAX_EVENTS {
-                    self.events.drain(..self.events.len() - MAX_EVENTS);
-                }
+                enforce_follow_caps(&mut self.events);
                 self.status = if batch.rotated {
                     format!("Log rotated; following new file (+{n} events)")
                 } else {
@@ -503,7 +705,8 @@ impl App {
             }
             Ok(_) => false,
             Err(e) => {
-                self.status = e;
+                self.confirm_clear = None;
+                self.status = sanitize_terminal_text(&e, 512);
                 self.follow = None;
                 true
             }
@@ -511,6 +714,16 @@ impl App {
     }
 
     fn do_clear(&mut self) {
+        if !self.confirm_live() {
+            if self.status.is_empty() {
+                self.status = "Clear cancelled".into();
+            }
+            return;
+        }
+        self.confirm_clear = None;
+        // Stop follow first: cleared events must not silently
+        // repopulate from the tail watcher.
+        self.follow = None;
         match clear_view(&mut self.events, true) {
             Ok(n) => {
                 self.selected = None;
@@ -518,9 +731,28 @@ impl App {
                 self.status =
                     format!("Cleared {n} events from the view. System logs were not touched.");
             }
-            Err(e) => self.status = e,
+            Err(e) => self.status = sanitize_terminal_text(&e, 512),
         }
-        self.confirm_clear = false;
+    }
+}
+
+/// Bounded follow buffer: drop oldest past count AND byte caps
+/// (20k events with 64KiB messages would otherwise retain GiBs).
+fn enforce_follow_caps(events: &mut Vec<LogEvent>) {
+    if events.len() > MAX_FOLLOW_EVENTS {
+        events.drain(..events.len() - MAX_FOLLOW_EVENTS);
+    }
+    let event_bytes = |e: &LogEvent| {
+        e.message.len() + e.raw.len() + e.provider.len() + e.source.len() + e.time.len()
+    };
+    let mut total: usize = events.iter().map(event_bytes).sum();
+    let mut drop = 0usize;
+    while total > MAX_FOLLOW_BYTES && drop < events.len() {
+        total -= event_bytes(&events[drop]);
+        drop += 1;
+    }
+    if drop > 0 {
+        events.drain(..drop);
     }
 }
 
@@ -893,7 +1125,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         t.text_faint,
     );
 
-    if app.confirm_clear {
+    if app.confirm_clear.is_some() {
         draw_confirm_dialog(app, text, &mut p, &l, w, h);
     }
 }
@@ -1528,11 +1760,16 @@ fn draw_confirm_dialog(app: &App, text: &Text, p: &mut Painter, l: &Layout, w: f
         20.0,
         t.text,
     );
+    let (bound_source, bound_count) = match &app.confirm_clear {
+        Some(c) => (c.source.as_str(), c.count),
+        None => (app.current.as_str(), app.events.len()),
+    };
     let body = format!(
-        "This removes the {} loaded events from Crabby Event Viewer only. \
-         The system logs themselves are not truncated or deleted, and \
-         Refresh loads them again.",
-        app.events.len()
+        "This removes the {bound_count} loaded events from {} in Crabby \
+         Event Viewer only, and stops following. The system logs \
+         themselves are not truncated or deleted, and Refresh loads \
+         them again. This confirmation expires in 30 seconds.",
+        sanitize_terminal_text(bound_source, 128)
     );
     for (i, line) in text
         .wrap(&body, 14.0, d.width() - 48.0, 4)
@@ -1566,12 +1803,16 @@ fn draw_confirm_dialog(app: &App, text: &Text, p: &mut Painter, l: &Layout, w: f
 fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
     let l = layout(w, h, app.sources.len());
-    if app.confirm_clear {
+    if app.confirm_clear.is_some() {
+        // Modal: only the dialog buttons act; expiry/binding is
+        // rechecked before any clear.
+        if !app.confirm_live() {
+            return;
+        }
         if l.dialog_clear.contains(pt) {
             app.do_clear();
         } else if l.dialog_cancel.contains(pt) || !l.dialog.contains(pt) {
-            app.confirm_clear = false;
-            app.status = "Clear cancelled".into();
+            app.cancel_confirm(Some("Clear cancelled"));
         }
         return;
     }
@@ -1597,11 +1838,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         return;
     }
     if l.clear_btn.contains(pt) {
-        if app.events.is_empty() {
-            app.status = "Nothing to clear".into();
-        } else {
-            app.confirm_clear = true;
-        }
+        app.request_clear();
         return;
     }
     for (i, fmt) in [ExportFormat::Text, ExportFormat::Csv, ExportFormat::Json]
@@ -1609,6 +1846,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         .enumerate()
     {
         if l.format_btns[i].contains(pt) {
+            app.cancel_confirm(None);
             app.export_format = *fmt;
             return;
         }
@@ -1617,11 +1855,12 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     if l.sources_area.contains(pt) {
         let idx = app.source_scroll
             + ((y - l.sources_area.y()) / source_row_h()).floor().max(0.0) as usize;
-        if let Some(src) = app.sources.get(idx) {
+        if let Some(src_id) = app.sources.get(idx).map(|src| src.id.clone()) {
+            app.cancel_confirm(None);
             // Source change ends follow: otherwise the old file's
             // new lines append into the newly selected source.
             app.follow = None;
-            app.current = src.id.clone();
+            app.current = src_id;
             app.reload();
         }
         return;
@@ -1635,6 +1874,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             level_row_h() - 3.0,
         );
         if r.contains(pt) {
+            app.cancel_confirm(None);
             app.filter.levels.toggle(Level::ALL[4 - i]);
             app.scroll = 0;
             app.selected = app.visible().first().map(|e| e.id);
@@ -1642,6 +1882,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         }
     }
     if l.header.contains(pt) {
+        app.cancel_confirm(None);
         app.sort = app.sort.next();
         app.scroll = 0;
         app.selected = app.visible().first().map(|e| e.id);
@@ -1665,24 +1906,130 @@ fn theme_from(choice: ThemeChoice) -> Theme {
     }
 }
 
-fn print_sources() {
-    for s in discover_sources() {
-        println!(
-            "{:<28} {:<24} {} {}",
-            s.id,
-            s.label,
+fn sources_text() -> Result<String, String> {
+    let sources = discover_sources();
+    validate_source_ids(&sources)?;
+    let mut out = String::new();
+    for s in &sources {
+        // Source label/detail/note are untrusted display sinks
+        // (file names under /var/log): sanitize + cap each field.
+        let detail = sanitize_terminal_text(&s.detail, 512);
+        let note = sanitize_terminal_text(&s.note, 512);
+        let shown = if s.available {
+            if note.is_empty() {
+                detail
+            } else {
+                format!("{detail} [{note}]")
+            }
+        } else if note.is_empty() {
+            detail
+        } else {
+            note
+        };
+        out.push_str(&format!(
+            "{:<28} {:<24} {} {}\n",
+            sanitize_terminal_text(&s.id, 512),
+            sanitize_terminal_text(&s.label, 256),
             if s.available {
                 "available"
             } else {
                 "STUB     "
             },
-            if s.available { &s.detail } else { &s.note }
-        );
+            shown
+        ));
     }
-    println!(
-        "{:<28} {:<24} available preview only (--sample)",
+    out.push_str(&format!(
+        "{:<28} {:<24} available preview only (--sample)\n",
         "sample", "Sample data"
+    ));
+    Ok(out)
+}
+
+/// Write to stdout; broken pipe is a clean exit (the reader
+/// went away, e.g. `--once | head`), never a panic.
+fn write_stdout(text: &str) -> Result<(), String> {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(format!("cannot write to stdout: {e}")),
+    }
+}
+
+/// Write one sanitized line to stderr, ignoring broken pipe /
+/// closed stderr instead of panicking like `eprintln!` can.
+fn err_line(msg: &str) {
+    use std::io::Write;
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "{}",
+        sanitize_terminal_text(msg, 1024)
     );
+}
+
+fn fail(msg: &str, code: i32) -> ! {
+    err_line(&format!("crabby-eventviewer: {msg}"));
+    std::process::exit(code);
+}
+
+/// Validate explicit --source/--view against discovery and the
+/// saved-views file. Unknown values are hard errors in every
+/// mode that accepts them; no silent fallback to journal/first
+/// source or to an unfiltered view.
+fn validate_source_and_view(args: &Args) -> Result<(), String> {
+    let mut sources = discover_sources();
+    if args.sample {
+        sources.insert(0, sample_source());
+    }
+    validate_source_ids(&sources)?;
+    if let Some(id) = &args.source {
+        if !sources.iter().any(|s| &s.id == id) {
+            return Err(format!(
+                "unknown source (id_len={}); see --list-sources",
+                id.len()
+            ));
+        }
+    }
+    if let Some(name) = &args.view {
+        let path = default_views_path()
+            .ok_or("no saved-views config directory could be resolved; cannot apply --view")?;
+        let views = load_views_strict(&path).map_err(|e| sanitize_terminal_text(&e, 512))?;
+        let view = views
+            .iter()
+            .find(|v| v.name.eq_ignore_ascii_case(name.trim()))
+            .ok_or_else(|| {
+                format!(
+                    "unknown saved view (name_len={}); see --list-views",
+                    name.len()
+                )
+            })?;
+        if let Some(src) = &view.source {
+            if !sources.iter().any(|s| &s.id == src) {
+                return Err(format!(
+                    "saved view names unknown source (id_len={})",
+                    src.len()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn list_views_text() -> Result<String, String> {
+    let path = default_views_path()
+        .ok_or("no saved-views config directory could be resolved; cannot list views")?;
+    // Load failure is an error, never an empty list.
+    let views = load_views_strict(&path).map_err(|e| sanitize_terminal_text(&e, 512))?;
+    if views.is_empty() {
+        return Ok("(no saved views; Ctrl+S in the window saves the current filter)\n".into());
+    }
+    let mut out = String::new();
+    for v in &views {
+        out.push_str(&sanitize_terminal_text(&v.summary(), 1024));
+        out.push('\n');
+    }
+    Ok(out)
 }
 
 /// Write a CLI `--out` export: create-new, owner-only, never
@@ -1701,9 +2048,12 @@ fn write_export_no_clobber(path: &str, text: &str) -> Result<(), String> {
     }
     let mut file = opts.open(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::AlreadyExists {
-            format!("{path} already exists; refusing to overwrite it (choose a new --out path)")
+            format!(
+                "{} already exists; refusing to overwrite it (choose a new --out path)",
+                sanitize_terminal_text(path, 512)
+            )
         } else {
-            format!("cannot write {path}: {e}")
+            format!("cannot write {}: {e}", sanitize_terminal_text(path, 512))
         }
     })?;
     // Mode at creation is umask-masked; pin owner-only exactly.
@@ -1716,7 +2066,10 @@ fn write_export_no_clobber(path: &str, text: &str) -> Result<(), String> {
         if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
             drop(file);
             let _ = std::fs::remove_file(path);
-            return Err(format!("cannot write {path}: {e}"));
+            return Err(format!(
+                "cannot write {}: {e}",
+                sanitize_terminal_text(path, 512)
+            ));
         }
     }
     use std::io::Write;
@@ -1726,20 +2079,43 @@ fn write_export_no_clobber(path: &str, text: &str) -> Result<(), String> {
     {
         drop(file);
         let _ = std::fs::remove_file(path);
-        return Err(format!("cannot write {path}: {e}"));
+        return Err(format!(
+            "cannot write {}: {e}",
+            sanitize_terminal_text(path, 512)
+        ));
     }
     Ok(())
 }
 
-fn print_once(args: &Args) {
-    // Drive the semantic agent API, as an agent would.
+/// `--once`: returns text for stdout, or `None` when `--out`
+/// already wrote it. A `--view` is applied (source, filter and
+/// sort), unknown source/view values are hard errors.
+fn print_once(args: &Args) -> Result<Option<String>, String> {
+    validate_source_and_view(args)?;
     let mut sources = discover_sources();
     if args.sample {
         sources.insert(0, sample_source());
     }
+    // Resolve the saved view, if any (validated above; reload
+    // here so the applied filter is the file's current one).
+    let view = match &args.view {
+        Some(name) => {
+            let path =
+                default_views_path().ok_or("no saved-views config directory could be resolved")?;
+            let views = load_views_strict(&path).map_err(|e| sanitize_terminal_text(&e, 512))?;
+            Some(
+                views
+                    .into_iter()
+                    .find(|v| v.name.eq_ignore_ascii_case(name.trim()))
+                    .ok_or_else(|| format!("unknown saved view (name_len={})", name.len()))?,
+            )
+        }
+        None => None,
+    };
     let source_id = args
         .source
         .clone()
+        .or_else(|| view.as_ref().and_then(|v| v.source.clone()))
         .or_else(|| args.sample.then(|| "sample".to_string()))
         .or_else(|| {
             sources
@@ -1748,42 +2124,54 @@ fn print_once(args: &Args) {
                 .map(|s| s.id.clone())
         })
         .or_else(|| sources.iter().find(|s| s.available).map(|s| s.id.clone()))
-        .unwrap_or_default();
+        .ok_or("no log sources found on this system")?;
+    if !sources.iter().any(|s| s.id == source_id) {
+        return Err(format!(
+            "unknown source (id_len={}); see --list-sources",
+            source_id.len()
+        ));
+    }
+    // Drive the semantic agent API, as an agent would. with_data
+    // is unbound: this path can never persist saved views.
     let mut api = AgentApi::with_data(
         vec![Permission::ReadLogs, Permission::ExportLogs],
         sources,
         Vec::new(),
     );
-    if let Err(e) = api.load(&source_id, args.limit) {
-        eprintln!("crabby-eventviewer: {e}");
-        std::process::exit(1);
-    }
-    let filter = Filter {
-        query: args.query.clone(),
-        levels: args.min_level.map(LevelSet::at_least).unwrap_or_default(),
-        source: None,
-        ..Default::default()
+    api.load(&source_id, args.limit)
+        .map_err(|e| sanitize_terminal_text(&e, 1024))?;
+    let (filter, sort) = match &view {
+        Some(v) => (v.filter.clone(), v.sort),
+        None => (
+            Filter {
+                query: args.query.clone(),
+                levels: args.min_level.map(LevelSet::at_least).unwrap_or_default(),
+                source: None,
+                ..Default::default()
+            },
+            EventSort::Newest,
+        ),
     };
-    match api.export(args.export.unwrap_or(ExportFormat::Text), &filter) {
-        Ok(text) => {
-            if let Some(path) = &args.out {
-                if let Err(e) = write_export_no_clobber(path, &text) {
-                    eprintln!("crabby-eventviewer: {e}");
-                    std::process::exit(1);
-                }
-                eprintln!("wrote {} bytes to {path}", text.len());
-            } else {
-                print!("{text}");
-            }
-        }
-        Err(e) => {
-            eprintln!("crabby-eventviewer: {e}");
-            std::process::exit(1);
-        }
+    let text = api
+        .export_sorted(args.export.unwrap_or(ExportFormat::Text), &filter, sort)
+        .map_err(|e| sanitize_terminal_text(&e, 1024))?;
+    if let Some(path) = &args.out {
+        write_export_no_clobber(path, &text)?;
+        err_line(&format!(
+            "wrote {} bytes to {}",
+            text.len(),
+            sanitize_terminal_text(path, 512)
+        ));
+        Ok(None)
+    } else {
+        Ok(Some(text))
     }
 }
 
-fn render_png(app: &mut App, text: &Text, path: &str) {
+fn render_png(app: &mut App, text: &Text, path: &str) -> Result<String, String> {
+    if path.is_empty() {
+        return Err("render destination is empty".into());
+    }
     // In sample mode, select an error so the detail pane shows the
     // interesting case; real data keeps the newest event selected.
     if app.current == "sample" {
@@ -1796,8 +2184,10 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
             app.selected = Some(e);
         }
     }
-    if std::env::var("CRABBY_EV_DIALOG").is_ok_and(|v| v == "1") {
-        app.confirm_clear = true;
+    match std::env::var("CRABBY_EV_DIALOG").as_deref() {
+        Ok("1") => app.request_clear(),
+        Ok("0") | Err(_) => {}
+        Ok(_) => return Err("CRABBY_EV_DIALOG must be 0 or 1".into()),
     }
     match std::env::var("CRABBY_EV_STATE").as_deref() {
         Ok("filtered") => {
@@ -1820,7 +2210,7 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
                 } else {
                     app.views
                         .iter()
-                        .map(|v| v.name.clone())
+                        .map(|v| sanitize_terminal_text(&v.name, 128))
                         .collect::<Vec<_>>()
                         .join(", ")
                 }
@@ -1832,76 +2222,113 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
                 tr(app.locale, Msg::Following)
             );
         }
-        _ => {}
+        Ok(_) => return Err("CRABBY_EV_STATE must be filtered|empty|views|following".into()),
+        Err(_) => {}
     }
     let (w, h) = (1280u32, 800u32);
     let mut fb = Framebuffer::new(w, h);
     draw(app, text, &mut fb, w as f32, h as f32, 1.0);
     let png = encode_png_argb(fb.pixels(), w, h);
-    if let Err(e) = write_render_png(path, &png) {
-        eprintln!("{e}");
-        std::process::exit(1);
+    if png.is_empty() {
+        return Err("render produced an empty PNG".into());
     }
-    println!("rendered {path} ({w}x{h})");
+    write_render_png(path, &png)?;
+    Ok(format!(
+        "rendered {} ({w}x{h})\n",
+        sanitize_terminal_text(path, 512)
+    ))
 }
 
 fn main() {
     let argv = match utf8_args(std::env::args_os().skip(1)) {
         Ok(a) => a,
-        Err(e) => {
-            eprintln!("crabby-eventviewer: {e}");
-            std::process::exit(2);
-        }
+        Err(e) => fail(&e, 2),
     };
     let args = match parse_args(argv.into_iter()) {
         Ok(a) => a,
-        Err(e) => {
-            eprintln!("crabby-eventviewer: {e}");
-            std::process::exit(2);
-        }
+        Err(e) => fail(&e, 2),
     };
+    // Env render is a mode selector: empty refuses, combining it
+    // with --render/--once/list/help refuses (never ignored).
+    let render_env = match std::env::var_os("CRABBY_EV_RENDER") {
+        Some(v) => match v.into_string() {
+            Ok(v) if !v.is_empty() => Some(v),
+            Ok(_) => fail("CRABBY_EV_RENDER is empty; refusing to guess a path", 2),
+            Err(_) => fail("CRABBY_EV_RENDER is not valid UTF-8", 2),
+        },
+        None => None,
+    };
+    if render_env.is_some()
+        && (args.render.is_some() || args.once || args.help || args.list_sources || args.list_views)
+    {
+        fail(
+            "CRABBY_EV_RENDER cannot be combined with --render/--once/--list-*/--help",
+            2,
+        );
+    }
+    let render_path = args.render.clone().or(render_env);
     if args.help {
-        print!("{HELP}");
+        if let Err(e) = write_stdout(HELP) {
+            fail(&e, 1);
+        }
         return;
     }
     if args.list_sources {
-        print_sources();
-        return;
+        match sources_text().and_then(|t| write_stdout(&t)) {
+            Ok(()) => return,
+            Err(e) => fail(&e, 1),
+        }
     }
     if args.list_views {
-        let views = default_views_path()
-            .and_then(|p| load_views(&p).ok())
-            .unwrap_or_default();
-        if views.is_empty() {
-            println!("(no saved views; Ctrl+S in the window saves the current filter)");
+        match list_views_text().and_then(|t| write_stdout(&t)) {
+            Ok(()) => return,
+            Err(e) => fail(&e, 1),
         }
-        for v in &views {
-            println!("{}", v.summary());
-        }
-        return;
+    }
+    // Unknown --source/--view: hard error before any mode runs.
+    if let Err(e) = validate_source_and_view(&args) {
+        fail(&e, 2);
     }
     if args.once {
-        print_once(&args);
+        match print_once(&args) {
+            Ok(Some(text)) => {
+                if let Err(e) = write_stdout(&text) {
+                    fail(&e, 1);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => fail(&e, 1),
+        }
         return;
     }
-    let choice = args
-        .theme
-        .or_else(|| {
-            std::env::var("CRABBY_EV_THEME")
-                .ok()
-                .and_then(|v| parse_theme(&v))
-        })
-        .unwrap_or(ThemeChoice::Glass);
+    // Theme/locale env: invalid values refuse instead of silently
+    // falling back; specifying both flag and env refuses.
+    let choice = match (args.theme, std::env::var("CRABBY_EV_THEME")) {
+        (Some(_), Ok(_)) => fail("--theme and CRABBY_EV_THEME both set; choose one", 2),
+        (Some(t), _) => t,
+        (None, Ok(v)) => match parse_theme(&v) {
+            Some(t) => t,
+            None => fail("unknown CRABBY_EV_THEME (light|dark|glass)", 2),
+        },
+        (None, Err(_)) => ThemeChoice::Glass,
+    };
+    if args.locale.is_none() {
+        if let Ok(v) = std::env::var("CRABBY_EV_LOCALE") {
+            if Locale::parse(&v).is_none() {
+                fail("unknown CRABBY_EV_LOCALE (en|fr|de|es)", 2);
+            }
+        }
+    } else if std::env::var_os("CRABBY_EV_LOCALE").is_some() {
+        fail("--locale and CRABBY_EV_LOCALE both set; choose one", 2);
+    }
     let mut app = App::new(theme_from(choice), &args);
     let text = Text::load();
 
-    if let Some(path) = args
-        .render
-        .clone()
-        .or_else(|| std::env::var("CRABBY_EV_RENDER").ok())
-    {
-        render_png(&mut app, &text, &path);
-        return;
+    if let Some(path) = render_path {
+        match render_png(&mut app, &text, &path).and_then(|t| write_stdout(&t)) {
+            Ok(()) => return,
+            Err(e) => fail(&e, 1),
+        }
     }
 
     let config = WindowConfig {
@@ -1911,10 +2338,7 @@ fn main() {
     };
     let mut window = match create_window(&config) {
         Ok(w) => w,
-        Err(e) => {
-            eprintln!("crabby-eventviewer: {e}");
-            std::process::exit(1);
-        }
+        Err(e) => fail(&sanitize_terminal_text(&e.to_string(), 512), 1),
     };
     let (mut w, mut h) = window.size();
     loop {
@@ -1933,24 +2357,46 @@ fn main() {
                 ..
             }) => click(&mut app, x as f32, y as f32, w as f32, h as f32),
             Some(Event::Wheel { x, delta_y, .. }) => {
-                let l = layout(w as f32, h as f32, app.sources.len());
-                let step = (delta_y * 3.0).round() as i32;
-                if (x as f32) < l.sidebar.right() {
-                    let page = visible_sources(&l);
-                    let max = app.sources.len().saturating_sub(page);
-                    app.source_scroll =
-                        (app.source_scroll as i32 + step).clamp(0, max as i32) as usize;
+                if app.confirm_clear.is_some() {
+                    // Modal dialog: wheel does not scroll behind it.
+                    dirty = false;
                 } else {
-                    let page = visible_rows(&l);
-                    let max = app.visible().len().saturating_sub(page);
-                    app.scroll = (app.scroll as i32 + step).clamp(0, max as i32) as usize;
+                    let l = layout(w as f32, h as f32, app.sources.len());
+                    let step = (delta_y * 3.0).round() as i32;
+                    if (x as f32) < l.sidebar.right() {
+                        let page = visible_sources(&l);
+                        let max = app.sources.len().saturating_sub(page);
+                        app.source_scroll =
+                            (app.source_scroll as i32 + step).clamp(0, max as i32) as usize;
+                    } else {
+                        let page = visible_rows(&l);
+                        let max = app.visible().len().saturating_sub(page);
+                        app.scroll = (app.scroll as i32 + step).clamp(0, max as i32) as usize;
+                    }
                 }
             }
             Some(Event::Text(s)) => {
-                if !app.confirm_clear {
-                    app.filter.query.push_str(&s);
-                    app.scroll = 0;
-                    app.selected = app.visible().first().map(|e| e.id);
+                if app.confirm_clear.is_some() {
+                    dirty = false;
+                } else {
+                    // Query length cap: accept only what fits.
+                    let room = MAX_GUI_QUERY_BYTES.saturating_sub(app.filter.query.len());
+                    let mut added = String::new();
+                    for c in s.chars() {
+                        if c.is_control() || is_format_spoof(c) {
+                            continue;
+                        }
+                        if added.len() + c.len_utf8() > room {
+                            app.status = format!("Search capped at {MAX_GUI_QUERY_BYTES} bytes");
+                            break;
+                        }
+                        added.push(c);
+                    }
+                    if !added.is_empty() {
+                        app.filter.query.push_str(&added);
+                        app.scroll = 0;
+                        app.selected = app.visible().first().map(|e| e.id);
+                    }
                 }
             }
             Some(Event::Key {
@@ -1958,47 +2404,58 @@ fn main() {
                 pressed: true,
                 modifiers,
             }) => {
-                let page = visible_rows(&layout(w as f32, h as f32, app.sources.len()));
-                match key {
-                    Key::Escape => {
-                        if app.confirm_clear {
-                            app.confirm_clear = false;
-                        } else {
+                if app.confirm_clear.is_some() {
+                    // Modal keys: Enter confirms (binding/expiry
+                    // rechecked), Escape cancels, everything else
+                    // is ignored behind the dialog.
+                    match key {
+                        Key::Enter => app.do_clear(),
+                        Key::Escape => app.cancel_confirm(Some("Clear cancelled")),
+                        _ => dirty = false,
+                    }
+                } else {
+                    let page = visible_rows(&layout(w as f32, h as f32, app.sources.len()));
+                    match key {
+                        Key::Escape => {
                             app.filter.query.clear();
                             app.scroll = 0;
                         }
-                    }
-                    Key::Backspace => {
-                        app.filter.query.pop();
-                        app.scroll = 0;
-                    }
-                    Key::Down => app.move_selection(1, page),
-                    Key::Up => app.move_selection(-1, page),
-                    Key::PageDown => app.move_selection(page as i32, page),
-                    Key::PageUp => app.move_selection(-(page as i32), page),
-                    Key::Home => {
-                        app.scroll = 0;
-                        app.selected = app.visible().first().map(|e| e.id);
-                    }
-                    Key::End => {
-                        let n = app.visible().len();
-                        if n > 0 {
-                            app.move_selection(n as i32, page);
+                        Key::Backspace => {
+                            app.filter.query.pop();
+                            app.scroll = 0;
+                            app.selected = app.visible().first().map(|e| e.id);
                         }
+                        Key::Down => app.move_selection(1, page),
+                        Key::Up => app.move_selection(-1, page),
+                        Key::PageDown => app.move_selection(page as i32, page),
+                        Key::PageUp => app.move_selection(-(page as i32), page),
+                        Key::Home => {
+                            app.scroll = 0;
+                            app.selected = app.visible().first().map(|e| e.id);
+                        }
+                        Key::End => {
+                            let n = app.visible().len();
+                            if n > 0 {
+                                app.move_selection(n as i32, page);
+                            }
+                        }
+                        Key::F(5) => app.reload(),
+                        Key::Char('r') if modifiers.primary() => app.reload(),
+                        Key::Char('e') if modifiers.primary() => app.export(),
+                        Key::Char('s') if modifiers.primary() => app.save_current_view(),
+                        Key::Char('f') if modifiers.primary() => app.toggle_follow(),
+                        Key::F(6) => app.cycle_view(),
+                        _ => dirty = false,
                     }
-                    Key::Enter if app.confirm_clear => app.do_clear(),
-                    Key::F(5) => app.reload(),
-                    Key::Char('r') if modifiers.primary() => app.reload(),
-                    Key::Char('e') if modifiers.primary() => app.export(),
-                    Key::Char('s') if modifiers.primary() => app.save_current_view(),
-                    Key::Char('f') if modifiers.primary() => app.toggle_follow(),
-                    Key::F(6) => app.cycle_view(),
-                    _ => dirty = false,
                 }
             }
             _ => {}
         }
         if app.poll_follow() {
+            dirty = true;
+        }
+        // Expire a stale confirmation even with no input.
+        if app.confirm_clear.is_some() && !app.confirm_live() {
             dirty = true;
         }
         if dirty {
@@ -2009,6 +2466,13 @@ fn main() {
             window.present(fb.pixels(), pw, ph);
         }
     }
+}
+
+/// Local format/bidi check for typed search text (the lib
+/// sanitizer is the sink-side guarantee; this keeps the query
+/// itself clean).
+fn is_format_spoof(c: char) -> bool {
+    sanitize_terminal_text(&c.to_string(), 1).is_empty()
 }
 
 #[cfg(test)]
@@ -2072,5 +2536,116 @@ mod time_short_tests {
         assert_eq!(time_short(weird), weird);
         // Multi-byte chars wholly inside the window are fine.
         assert_eq!(time_short("2026-12-15 éééé tail"), "éééé");
+    }
+}
+
+#[cfg(test)]
+mod audit_resume1_main_tests {
+    use super::*;
+
+    fn sample_app() -> App {
+        let args = Args {
+            sample: true,
+            limit: 2000,
+            ..Default::default()
+        };
+        App::new(theme_from(ThemeChoice::Dark), &args)
+    }
+
+    #[test]
+    fn clear_confirm_binding_expiry_and_follow_stop() {
+        let mut app = sample_app();
+        assert!(!app.events.is_empty());
+        app.request_clear();
+        assert!(app.confirm_clear.is_some());
+        // Count mutation cancels: confirming now must not clear.
+        let n = app.events.len();
+        app.events.pop();
+        app.do_clear();
+        assert_eq!(app.events.len(), n - 1, "stale binding cleared");
+        assert!(app.confirm_clear.is_none());
+        // Expiry cancels.
+        app.request_clear();
+        if let Some(c) = app.confirm_clear.as_mut() {
+            c.expires = Instant::now() - Duration::from_secs(1);
+        }
+        let n = app.events.len();
+        app.do_clear();
+        assert_eq!(app.events.len(), n, "expired confirmation cleared");
+        // Source mismatch cancels.
+        app.request_clear();
+        if let Some(c) = app.confirm_clear.as_mut() {
+            c.source = "journal".into();
+        }
+        app.do_clear();
+        assert_eq!(app.events.len(), n);
+        // Valid confirmation clears and stops follow.
+        let dir = std::env::temp_dir().join(format!("crabby-ev-clear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("x.log");
+        std::fs::write(&log, "Jan  1 00:00:01 host cron: hi\n").unwrap();
+        app.follow = Some(TailWatcher::open(&log, "file:x", false).unwrap());
+        app.request_clear();
+        app.do_clear();
+        assert!(app.events.is_empty());
+        assert!(app.follow.is_none(), "clear must stop follow");
+        assert!(app.confirm_clear.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn follow_caps_count_and_bytes() {
+        let mk = |id: u64, msg_len: usize| LogEvent {
+            id,
+            time: String::new(),
+            sort_key: id as i64,
+            level: Level::Info,
+            source: "file:/x".into(),
+            provider: "p".into(),
+            pid: None,
+            message: "x".repeat(msg_len),
+            raw: String::new(),
+        };
+        let mut events: Vec<LogEvent> = (0..100).map(|i| mk(i, 1024 * 1024)).collect();
+        enforce_follow_caps(&mut events);
+        let total: usize = events.iter().map(|e| e.message.len()).sum();
+        assert!(total <= MAX_FOLLOW_BYTES, "{total}");
+        assert_eq!(events.last().unwrap().id, 99, "newest kept");
+        let mut events: Vec<LogEvent> = (0..(MAX_FOLLOW_EVENTS as u64 + 5))
+            .map(|i| mk(i, 1))
+            .collect();
+        enforce_follow_caps(&mut events);
+        assert_eq!(events.len(), MAX_FOLLOW_EVENTS);
+    }
+
+    #[test]
+    fn unknown_source_and_view_do_not_fall_back() {
+        let args = Args {
+            source: Some("no-such-source-zzz".into()),
+            limit: 2000,
+            ..Default::default()
+        };
+        let app = App::new(theme_from(ThemeChoice::Dark), &args);
+        assert_eq!(app.current, "no-such-source-zzz");
+        assert!(app.events.is_empty());
+        assert!(app.load_error.is_some(), "unknown source must surface");
+        assert!(validate_source_and_view(&args).is_err());
+        let args = Args {
+            view: Some("no-such-view-zzz".into()),
+            limit: 2000,
+            ..Default::default()
+        };
+        // Either views load fails or the view is unknown: error.
+        assert!(validate_source_and_view(&args).is_err());
+    }
+
+    #[test]
+    fn broken_pipe_write_is_clean() {
+        // Writing to a closed pipe via write_stdout cannot be
+        // unit-tested without redirecting stdout; the helper's
+        // BrokenPipe arm is covered by construction. Smoke:
+        assert!(write_stdout("").is_ok());
+        err_line("a\u{1b}[2Jb");
     }
 }

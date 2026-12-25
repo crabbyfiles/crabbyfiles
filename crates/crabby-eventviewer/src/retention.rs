@@ -6,8 +6,9 @@
 //! copy. It never truncates, rotates or deletes operating-system
 //! logs — that stays with the platform tooling (see
 //! [`crate::request_clear_system_logs`], which refuses). Imported
-//! events are marked with source `imported` unless the file carries
-//! its own source column, so they are never mistaken for live logs.
+//! events always carry an imported source (`imported`, or
+//! `imported:<claimed>` when the file names a source), so they
+//! are never mistaken for live logs.
 
 use std::collections::HashMap;
 
@@ -143,18 +144,38 @@ pub fn time_histogram(events: &[Event], bucket_secs: i64) -> (Vec<(i64, usize)>,
 }
 
 /// Imported fields are display data from an untrusted file:
-/// control/format characters (bidi overrides, zero-width, ESC)
-/// in time/source/provider, or anywhere but message newlines/
-/// tabs, refuse the row instead of spoofing the viewer.
+/// control/format characters (bidi overrides, zero-width, ESC,
+/// interlinear annotation anchors U+FFF9..=U+FFFB) in
+/// time/source/provider, or anywhere but message newlines/tabs,
+/// refuse the row instead of spoofing the viewer. CR is never
+/// admitted in any field, message included: a bare CR can
+/// overwrite the displayed line in terminals/log sinks.
 fn clean_import_field(s: &str, message: bool) -> bool {
     if !message && s.trim() != s {
         return false;
     }
+    if s.contains('\r') || s.chars().any(|c| matches!(c, '\u{fff9}'..='\u{fffb}')) {
+        return false;
+    }
     let stripped: String = s
         .chars()
-        .filter(|c| !(message && matches!(c, '\n' | '\t' | '\r')))
+        .filter(|c| !(message && matches!(c, '\n' | '\t')))
         .collect();
     crate::sanitize_untrusted(&stripped, stripped.chars().count()) == stripped
+}
+
+/// Source label for an imported event: always visibly imported,
+/// never the file's claimed live source verbatim. An already
+/// `imported:`-prefixed claim is kept as-is so re-importing an
+/// export of imported events does not stack prefixes.
+fn imported_source(claimed: &str) -> String {
+    if claimed.is_empty() {
+        "imported".into()
+    } else if claimed == "imported" || claimed.starts_with("imported:") {
+        claimed.to_string()
+    } else {
+        format!("imported:{claimed}")
+    }
 }
 
 /// The exporter emits exact level labels; aliases/casing/padding
@@ -265,8 +286,11 @@ pub fn import_events_csv(text: &str) -> Result<Vec<Event>, String> {
     let mut rows = rows.into_iter();
     let header = rows.next().ok_or("CSV export is empty")?;
     if header != ["time", "level", "source", "provider", "pid", "message"] {
+        // Bounded, no echo: the header is untrusted and may be
+        // megabytes of hostile text destined for a log/terminal.
         return Err(format!(
-            "unexpected CSV header {header:?}; expected a Crabby Event Viewer export"
+            "unexpected CSV header ({} fields); expected a Crabby Event Viewer export",
+            header.len()
         ));
     }
     let mut out = Vec::new();
@@ -306,11 +330,7 @@ pub fn import_events_csv(text: &str) -> Result<Vec<Event>, String> {
             time: row[0].clone(),
             sort_key: 0,
             level,
-            source: if row[2].is_empty() {
-                "imported".into()
-            } else {
-                row[2].clone()
-            },
+            source: imported_source(&row[2]),
             provider: row[3].clone(),
             pid,
             message: row[5].clone(),
@@ -371,41 +391,40 @@ fn json_pid_field(obj: &str) -> Option<(Option<u32>, &str)> {
     crate::canonical_pid(value).map(|pid| (Some(pid), &rest[end..]))
 }
 
-/// Import events exported with [`crate::ExportFormat::Json`]
-/// (one object per line inside a JSON array, as emitted).
+/// Import events exported with [`crate::ExportFormat::Json`].
+/// Exact exporter shape only, no trim repair: a `[` line, one
+/// two-space-indented object per line (comma-terminated except
+/// the last), a `]` line, and at most one trailing newline.
+/// Padded, blank, CRLF or trailing-content lines are refused,
+/// never repaired into a canonical-looking import.
 pub fn import_events_json(text: &str) -> Result<Vec<Event>, String> {
     if text.len() > 32 * 1024 * 1024 {
         return Err("JSON import exceeds 32 MiB".into());
     }
     let mut out = Vec::new();
-    // Exact exporter shape: one `[` ... `]` array, objects only
-    // inside it, nothing after `]`. Blank/[ ] lines anywhere and
-    // trailing content used to be silently accepted.
-    let mut seen_open = false;
-    let mut seen_close = false;
-    for (i, line) in text.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if !seen_open {
-            if line != "[" {
-                return Err(format!("JSON line {}: expected '['", i + 1));
-            }
-            seen_open = true;
-            continue;
-        }
-        if seen_close {
-            return Err(format!("JSON line {}: trailing data after ']'", i + 1));
-        }
-        if line == "]" {
-            seen_close = true;
-            continue;
-        }
-        let line = line.strip_suffix(',').unwrap_or(line);
-        let bad = |what: &str| format!("JSON line {}: {what}", i + 1);
+    // split('\n'), not lines(): lines() would strip a CR and
+    // repair CRLF into the exporter's LF shape.
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    if lines.last() == Some(&"") {
+        lines.pop(); // the single trailing newline the exporter emits
+    }
+    if lines.len() < 2 || lines.first() != Some(&"[") || lines.last() != Some(&"]") {
+        return Err("JSON import is not a complete [ ... ] array".into());
+    }
+    let objects = &lines[1..lines.len() - 1];
+    for (i, line) in objects.iter().enumerate() {
+        let bad = |what: &str| format!("JSON line {}: {what}", i + 2);
+        // Comma discipline is positional: every object but the
+        // last ends `},`, the last ends `}` with no comma.
+        let line = if i + 1 < objects.len() {
+            line.strip_suffix(',').ok_or_else(|| bad("missing ','"))?
+        } else if line.ends_with(',') {
+            return Err(bad("trailing ','"));
+        } else {
+            line
+        };
         let mut cur = line
-            .strip_prefix('{')
+            .strip_prefix("  {")
             .ok_or_else(|| bad("not an event object"))?;
         let field = |cur: &mut &str, key: &str| -> Result<String, String> {
             let (value, rest) =
@@ -450,19 +469,12 @@ pub fn import_events_json(text: &str) -> Result<Vec<Event>, String> {
             time,
             sort_key: 0,
             level,
-            source: if source.is_empty() {
-                "imported".into()
-            } else {
-                source
-            },
+            source: imported_source(&source),
             provider,
             pid,
             message,
             raw: String::new(),
         });
-    }
-    if !seen_open || !seen_close {
-        return Err("JSON import is not a complete [ ... ] array".into());
     }
     Ok(out)
 }
@@ -500,7 +512,7 @@ mod tests {
         for (a, b) in events.iter().zip(&back) {
             assert_eq!(a.time, b.time);
             assert_eq!(a.level, b.level);
-            assert_eq!(a.source, b.source);
+            assert_eq!(b.source, format!("imported:{}", a.source));
             assert_eq!(a.provider, b.provider);
             assert_eq!(a.pid, b.pid);
             assert_eq!(a.message, b.message);
@@ -699,6 +711,75 @@ mod proof72_tests {
             "{\"level\": \"Info\", \"time\": \"t\", \"source\": \"s\", \"provider\": \"p\", \"pid\": 5, \"message\": \"m\"}",
         ] {
             assert!(import_events_json(&wrap(bad)).is_err(), "{bad}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    const HDR: &str = "time,level,source,provider,pid,message\n";
+    fn wrap(obj: &str) -> String {
+        format!("[\n  {obj}\n]\n")
+    }
+    const OBJ: &str = "{\"time\": \"t\", \"level\": \"Info\", \"source\": \"journal\", \"provider\": \"p\", \"pid\": 5, \"message\": \"m\"}";
+
+    #[test]
+    fn cr_and_annotation_anchors_refused_in_import_fields() {
+        // CR inside a quoted CSV message / JSON \r escape.
+        assert!(import_events_csv(&format!("{HDR}t,Info,s,p,5,\"a\rb\"\n")).is_err());
+        assert!(import_events_csv(&format!("{HDR}\"t\rx\",Info,s,p,5,m\n")).is_err());
+        let obj = OBJ.replace("\"m\"", "\"a\\rb\"");
+        assert!(import_events_json(&wrap(&obj)).is_err());
+        // U+FFF9..=U+FFFB anywhere, either format.
+        for c in ['\u{fff9}', '\u{fffa}', '\u{fffb}'] {
+            assert!(
+                import_events_csv(&format!("{HDR}t,Info,s,p,5,m{c}x\n")).is_err(),
+                "{c:?}"
+            );
+            let obj = OBJ.replace("\"journal\"", &format!("\"s{c}x\""));
+            assert!(import_events_json(&wrap(&obj)).is_err(), "{c:?}");
+        }
+        // Message newline/tab remain admitted.
+        assert!(import_events_csv(&format!("{HDR}t,Info,s,p,5,\"a\nb\tc\"\n")).is_ok());
+    }
+
+    #[test]
+    fn imported_source_is_forced_and_header_error_bounded() {
+        let back = import_events_csv(&format!("{HDR}t,Info,journal,p,5,m\n")).unwrap();
+        assert_eq!(back[0].source, "imported:journal");
+        let back = import_events_csv(&format!("{HDR}t,Info,,p,5,m\n")).unwrap();
+        assert_eq!(back[0].source, "imported");
+        let back = import_events_json(&wrap(OBJ)).unwrap();
+        assert_eq!(back[0].source, "imported:journal");
+        // Hostile header is never echoed into the error.
+        let hostile = format!("{}\n", "x\u{1b}[31m".repeat(10_000));
+        let err = import_events_csv(&hostile).unwrap_err();
+        assert!(err.len() < 120, "{err:?}");
+        assert!(!err.contains('\u{1b}'), "{err:?}");
+    }
+
+    #[test]
+    fn json_shape_is_exact_no_trim_repair() {
+        assert!(import_events_json(&wrap(OBJ)).is_ok());
+        assert!(import_events_json("[\n]\n").unwrap().is_empty());
+        // Two objects: comma only between them.
+        assert!(import_events_json(&format!("[\n  {OBJ},\n  {OBJ}\n]\n")).is_ok());
+        for bad in [
+            format!(" [\n  {OBJ}\n]\n"),         // padded open
+            format!("[\n{OBJ}\n]\n"),            // missing indent
+            format!("[\n   {OBJ}\n]\n"),         // extra indent
+            format!("[\n  {OBJ} \n]\n"),         // trailing space
+            format!("[\n\n  {OBJ}\n]\n"),        // blank line
+            format!("[\r\n  {OBJ}\r\n]\r\n"),    // CRLF
+            format!("[\n  {OBJ},\n]\n"),         // trailing comma
+            format!("[\n  {OBJ}\n  {OBJ}\n]\n"), // missing comma
+            format!("[\n  {OBJ}\n]\n\n"),        // extra trailing newline
+            format!("[\n  {OBJ}\n]"),            // (ok shape minus newline: handled below)
+        ] {
+            let is_last_ok = bad.ends_with(']') && !bad.ends_with("]\n");
+            assert_eq!(import_events_json(&bad).is_ok(), is_last_ok, "{bad:?}");
         }
     }
 }
