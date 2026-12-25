@@ -419,7 +419,12 @@ pub fn apply_plan(text: &str, plan: &TypingPlan) -> Option<(String, usize, usize
         PlanKind::PairInserted | PlanKind::EnterExpand | PlanKind::EnterIndent => {
             start == end && !plan.insert.is_empty()
         }
-        PlanKind::Plain | PlanKind::Surround => !plan.insert.is_empty(),
+        PlanKind::Plain => !plan.insert.is_empty(),
+        // Surround also covers remove-surround, whose
+        // insert is the inner text: empty when the pair
+        // wrapped an empty selection (proof31: the planner
+        // produced plans apply_plan then refused).
+        PlanKind::Surround => !plan.insert.is_empty() || start < end,
     };
     if !kind_ok {
         return None;

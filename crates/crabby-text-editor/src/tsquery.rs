@@ -26,7 +26,7 @@
 //! so a hostile query against a hostile tree terminates.
 //! Parse errors carry a byte offset; nothing panics.
 
-use crate::syntax_tree::{Node, Tree};
+use crate::syntax_tree::{Node, NodeKind, Tree};
 
 /// Cap on query source bytes.
 pub const MAX_QUERY_BYTES: usize = 65_536;
@@ -577,7 +577,15 @@ impl<'a> Matcher<'a> {
         let mark = caps.len();
         let ok = match pattern {
             Pattern::Wildcard => true,
-            Pattern::Literal(lit) => self.node_text(node) == lit.as_str(),
+            // Literals are anonymous-node patterns
+            // (proof31: pure text comparison matched the
+            // root and identifiers by whole-span text).
+            Pattern::Literal(lit) => {
+                matches!(
+                    node.kind,
+                    NodeKind::Keyword | NodeKind::Operator | NodeKind::Punctuation
+                ) && self.node_text(node) == lit.as_str()
+            }
             Pattern::Alternation(alts) => {
                 let mut any = false;
                 for alt in alts {

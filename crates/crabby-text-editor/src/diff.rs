@@ -286,25 +286,28 @@ pub fn diff_texts(old: &str, new: &str) -> Diff {
     // no-newline note on the side that lacks it. (When the
     // last lines already differ, ops already carry a change
     // and the markers apply there.)
-    if old_trailing_newline != new_trailing_newline
-        && !old_lines.is_empty()
-        && !new_lines.is_empty()
-    {
+    if !old_lines.is_empty() && !new_lines.is_empty() {
         // The boundary Equal may be last on only one side
         // (tail lines deleted/inserted after it): converting
         // just the both-sides case left the marker off the
         // rendered patch, which then reconstructed the wrong
-        // trailing state (proof14). Convert that Equal to
-        // Delete+Insert, placing each half where its side's
-        // order requires: the Delete stays in place, the
-        // Insert moves past any following Deletes (new side
-        // exhausted) or, when inserts follow, stays before
-        // them. This matches git's rendering.
+        // trailing state (proof14). The same applies when
+        // both sides are unterminated but the line count
+        // changes: the shorter side's final line is
+        // unterminated while its counterpart is terminated
+        // (proof31). Convert that Equal to Delete+Insert,
+        // placing each half where its side's order requires:
+        // the Delete stays in place, the Insert moves past
+        // any following Deletes (new side exhausted) or,
+        // when inserts follow, stays before them. This
+        // matches git's rendering.
         let last_old = old_lines.len() - 1;
         let last_new = new_lines.len() - 1;
         if let Some(pos) = ops.iter().position(|op| {
             matches!(op, DiffOp::Equal { old, new }
-                if *old == last_old || *new == last_new)
+                if (*old == last_old || *new == last_new)
+                    && (*old < last_old || old_trailing_newline)
+                        != (*new < last_new || new_trailing_newline))
         }) {
             if let DiffOp::Equal { old, new } = ops[pos] {
                 ops[pos] = DiffOp::Delete { old };

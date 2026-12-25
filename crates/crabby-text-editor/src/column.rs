@@ -471,15 +471,27 @@ impl ColumnSelection {
                 } else {
                     format!("{value:0>width$}")
                 };
-                let at = byte_at_visual_col(line, rect.left, self.tab_width, false);
-                let have = visual_col(line, at, self.tab_width);
-                out.push_str(&line[..at]);
+                // Keep CRLF intact: insert before the CR
+                // (proof31: the label landed between CR
+                // and LF, splitting the line ending).
+                let (content, cr) = if i + 1 < line_total {
+                    match line.strip_suffix('\r') {
+                        Some(c) => (c, "\r"),
+                        None => (line, ""),
+                    }
+                } else {
+                    (line, "")
+                };
+                let at = byte_at_visual_col(content, rect.left, self.tab_width, false);
+                let have = visual_col(content, at, self.tab_width);
+                out.push_str(&content[..at]);
                 if have < rect.left {
                     out.extend(std::iter::repeat_n(' ', rect.left - have));
                 }
                 out.push_str(&label);
                 out.push_str(suffix);
-                out.push_str(&line[at..]);
+                out.push_str(&content[at..]);
+                out.push_str(cr);
             } else {
                 out.push_str(line);
             }

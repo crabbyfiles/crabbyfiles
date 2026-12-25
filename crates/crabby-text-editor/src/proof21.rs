@@ -185,6 +185,7 @@ mod tests {
             delimiter: ',',
             diagnostics: Vec::new(),
             truncated: false,
+            diagnostics_truncated: false,
         };
         let t = Instant::now();
         let out = table.transposed();
@@ -204,6 +205,7 @@ mod tests {
             delimiter: ',',
             diagnostics: Vec::new(),
             truncated: false,
+            diagnostics_truncated: false,
         };
         assert!(interpolate_missing(&table, 299, false).is_err());
     }
@@ -219,6 +221,7 @@ mod tests {
             delimiter: ',',
             diagnostics: Vec::new(),
             truncated: false,
+            diagnostics_truncated: false,
         };
         let filters = [Filter {
             col: 0,
@@ -245,6 +248,7 @@ mod tests {
             delimiter: ',',
             diagnostics: Vec::new(),
             truncated: false,
+            diagnostics_truncated: false,
         };
         let mut right_rows = vec![vec!["k".into(), "w".into()]];
         right_rows.extend((0..1_000).map(|_| vec!["k".into(), "y".into()]));
@@ -253,6 +257,7 @@ mod tests {
             delimiter: ',',
             diagnostics: Vec::new(),
             truncated: false,
+            diagnostics_truncated: false,
         };
         assert!(join(&left, &right, 0, 0, JoinKind::Inner).is_err());
     }
@@ -268,6 +273,7 @@ mod tests {
             delimiter: ',',
             diagnostics: Vec::new(),
             truncated: false,
+            diagnostics_truncated: false,
         };
         assert!(eval_formula(&table, "IF(1>0, 1 2, 3)", 0, 0).is_err());
         assert!(eval_formula(&table, "IF(1<0, 1, 3 4)", 0, 0).is_err());
@@ -410,6 +416,7 @@ mod tests {
             delimiter: ',',
             diagnostics: Vec::new(),
             truncated: false,
+            diagnostics_truncated: false,
         };
         let (out, filled) = interpolate_missing(&table, 0, false).unwrap();
         assert_eq!(filled, 1);

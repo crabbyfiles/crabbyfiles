@@ -29,6 +29,7 @@ mod tests {
             delimiter: ',',
             diagnostics: Vec::new(),
             truncated: false,
+            diagnostics_truncated: false,
         }
     }
 

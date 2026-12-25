@@ -837,9 +837,24 @@ pub fn merge3(
             .iter()
             .any(|h| h.end == base_lines.len() && h.lines.len() > h.end.saturating_sub(h.start))
     };
-    let trailing = if ours_trailing != base_trailing && appended_at_eof(&theirs_hunks) {
+    // Same exception when the other side DELETED the line
+    // whose termination changed (proof31: ours removed
+    // b's trailing newline, theirs deleted b, and the
+    // merged "a" lost a's terminator neither side touched).
+    let shrank_at_eof = |hunks: &[Hunk]| {
+        hunks.iter().any(|h| {
+            h.end == base_lines.len()
+                && h.start < h.end
+                && h.lines.len() < h.end.saturating_sub(h.start)
+        })
+    };
+    let trailing = if ours_trailing != base_trailing
+        && (appended_at_eof(&theirs_hunks) || shrank_at_eof(&theirs_hunks))
+    {
         theirs_trailing
-    } else if theirs_trailing != base_trailing && appended_at_eof(&ours_hunks) {
+    } else if theirs_trailing != base_trailing
+        && (appended_at_eof(&ours_hunks) || shrank_at_eof(&ours_hunks))
+    {
         ours_trailing
     } else if ours_trailing != base_trailing {
         ours_trailing
@@ -857,10 +872,16 @@ pub fn merge3(
     // conversion that flipped the majority rewrote lines
     // the author deliberately left alone).
     let base_uniform = uniform_ending(base);
+    // The other side need not still sit at base's majority:
+    // when it partially converted (majority already at the
+    // converted ending) or also converted uniformly, the
+    // uniform side emitted no per-line ending hunks, so
+    // without convert-all untouched lines kept base's
+    // ending (proof31). A merely partial conversion still
+    // does not trigger this: neither side is uniform.
     let convert_all = base_uniform.is_some_and(|u| {
         u != ending
-            && ((uniform_ending(ours) == Some(ending) && theirs_e == base_e)
-                || (uniform_ending(theirs) == Some(ending) && ours_e == base_e))
+            && (uniform_ending(ours) == Some(ending) || uniform_ending(theirs) == Some(ending))
     });
     let mut text = String::new();
     for (idx, (line, line_ending)) in out.iter().enumerate() {

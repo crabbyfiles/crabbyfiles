@@ -438,25 +438,70 @@ pub fn next_conflict_line(report: &ConflictReport, line: usize, wrap: bool) -> O
         })
 }
 
-fn resolved_lines(conflict: &Conflict, resolution: Resolution) -> Result<Vec<String>, String> {
+/// Replacement lines with their own per-line CRLF flags
+/// (proof31: every replacement line was flattened to the
+/// opener marker's ending, losing the chosen side's).
+fn resolved_lines(
+    conflict: &Conflict,
+    resolution: Resolution,
+    crlf: &[bool],
+) -> Result<(Vec<String>, Vec<bool>), String> {
+    // Section starts: ours follows the opener; base (when
+    // present) follows ours plus its marker; theirs
+    // follows the separator.
+    let ours_at = conflict.start_line + 1;
+    let base_at = ours_at + conflict.ours.len() + 1;
+    let theirs_at = match &conflict.base {
+        Some(base) => base_at + base.len() + 1,
+        None => ours_at + conflict.ours.len() + 1,
+    };
+    let section = |lines: &[String], at: usize| -> (Vec<String>, Vec<bool>) {
+        (
+            lines.to_vec(),
+            (0..lines.len())
+                .map(|k| crlf.get(at + k).copied().unwrap_or(false))
+                .collect(),
+        )
+    };
+    let ours = || section(&conflict.ours, ours_at);
+    let theirs = || section(&conflict.theirs, theirs_at);
     Ok(match resolution {
-        Resolution::Ours => conflict.ours.clone(),
-        Resolution::Theirs => conflict.theirs.clone(),
-        Resolution::Base => conflict
-            .base
-            .clone()
-            .ok_or("conflict has no base section (not diff3 style)")?,
-        Resolution::BothOursFirst => [conflict.ours.clone(), conflict.theirs.clone()].concat(),
-        Resolution::BothTheirsFirst => [conflict.theirs.clone(), conflict.ours.clone()].concat(),
+        Resolution::Ours => ours(),
+        Resolution::Theirs => theirs(),
+        Resolution::Base => {
+            let base = conflict
+                .base
+                .as_ref()
+                .ok_or("conflict has no base section (not diff3 style)")?;
+            section(base, base_at)
+        }
+        Resolution::BothOursFirst => {
+            let (mut lines, mut flags) = ours();
+            let (more, more_flags) = theirs();
+            lines.extend(more);
+            flags.extend(more_flags);
+            (lines, flags)
+        }
+        Resolution::BothTheirsFirst => {
+            let (mut lines, mut flags) = theirs();
+            let (more, more_flags) = ours();
+            lines.extend(more);
+            flags.extend(more_flags);
+            (lines, flags)
+        }
         Resolution::Union => {
             let mut seen = std::collections::HashSet::new();
             let mut out: Vec<String> = Vec::new();
-            for line in conflict.ours.iter().chain(conflict.theirs.iter()) {
-                if seen.insert(line.as_str()) {
-                    out.push(line.clone());
+            let mut flags: Vec<bool> = Vec::new();
+            for (lines, at) in [(&conflict.ours, ours_at), (&conflict.theirs, theirs_at)] {
+                for (k, line) in lines.iter().enumerate() {
+                    if seen.insert(line.as_str()) {
+                        out.push(line.clone());
+                        flags.push(crlf.get(at + k).copied().unwrap_or(false));
+                    }
                 }
             }
-            out
+            (out, flags)
         }
     })
 }
@@ -480,10 +525,8 @@ pub fn resolve_conflict(
         .conflicts
         .get(index)
         .ok_or_else(|| format!("no conflict at index {index}"))?;
-    let replacement = resolved_lines(conflict, resolution)?;
     let (mut lines, mut crlf, trailing) = split_lines(text);
-    let flag = crlf.get(conflict.start_line).copied().unwrap_or(false);
-    let flags = vec![flag; replacement.len()];
+    let (replacement, flags) = resolved_lines(conflict, resolution, &crlf)?;
     // Empty replacement for a conflict ending at EOF: the
     // preceding line was terminated in the original and
     // must keep its newline (proof26).
@@ -527,9 +570,8 @@ pub fn resolve_all_conflicts(
     for conflict in &report.conflicts {
         out.extend_from_slice(&lines[cursor..conflict.start_line]);
         out_crlf.extend_from_slice(&crlf[cursor..conflict.start_line]);
-        let replacement = resolved_lines(conflict, resolution)?;
-        let flag = crlf.get(conflict.start_line).copied().unwrap_or(false);
-        out_crlf.extend(std::iter::repeat_n(flag, replacement.len()));
+        let (replacement, flags) = resolved_lines(conflict, resolution, &crlf)?;
+        out_crlf.extend(flags);
         out.extend(replacement);
         cursor = conflict.end_line + 1;
     }
@@ -544,7 +586,9 @@ pub fn resolve_all_conflicts(
                 .conflicts
                 .last()
                 .is_some_and(|c| c.end_line + 1 == lines.len() && c.start_line > 0)
-            && resolved_lines(report.conflicts.last().unwrap(), resolution)?.is_empty());
+            && resolved_lines(report.conflicts.last().unwrap(), resolution, &crlf)?
+                .0
+                .is_empty());
     Ok((
         join_lines(&out, &out_crlf, trailing),
         report.conflicts.len(),

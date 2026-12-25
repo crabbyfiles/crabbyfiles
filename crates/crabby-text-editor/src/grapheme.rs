@@ -280,7 +280,19 @@ fn prev_in_tail(before: &str, chars: &[(usize, char)]) -> usize {
             return chars[0].0;
         }
         i -= 1; // the base char
-                // ZWJ before this base joins the previous cluster.
+                // A regional-indicator base that is the second of
+                // a flag pair pulls its partner in too (proof31:
+                // flag + ZWJ + b stepped back into the flag).
+        if is_regional_indicator(chars[i].1) {
+            let mut run = 0;
+            while run <= i && is_regional_indicator(chars[i - run].1) {
+                run += 1;
+            }
+            if run % 2 == 0 && i > 0 {
+                i -= 1;
+            }
+        }
+        // ZWJ before this base joins the previous cluster.
         if i > 0 && chars[i - 1].1 == ZWJ {
             i -= 1; // consume ZWJ, loop for its base
             if i == 0 {
@@ -331,6 +343,42 @@ pub fn next_grapheme(text: &str, offset: usize) -> usize {
             end = offset + j + c.len_utf8();
             it.next();
         }
+        // A ZWJ after the flag joins the next base, as
+        // prev_grapheme already assumed (proof31).
+        if !matches!(it.peek(), Some(&(_, c)) if c == ZWJ) {
+            return end;
+        }
+        // Fall through to the shared extender/ZWJ loop
+        // with `end`/`it` positioned after the flag; the
+        // loop below re-derives `end` from `first`, so
+        // handle the join here instead.
+        while let Some(&(j, c)) = it.peek() {
+            if is_extend(c) {
+                end = offset + j + c.len_utf8();
+                it.next();
+            } else if c == ZWJ {
+                // A run of ZWJs joins the following base
+                // (proof31: the second ZWJ was taken as
+                // the base, splitting before it).
+                while let Some(&(j, c)) = it.peek() {
+                    if c != ZWJ {
+                        break;
+                    }
+                    end = offset + j + c.len_utf8();
+                    it.next();
+                }
+                match it.peek() {
+                    Some(&(_, c)) if is_control(c) => break,
+                    Some(&(j2, base)) => {
+                        end = offset + j2 + base.len_utf8();
+                        it.next();
+                    }
+                    None => break,
+                }
+            } else {
+                break;
+            }
+        }
         return end;
     }
     let mut end = offset + first.len_utf8();
@@ -343,22 +391,25 @@ pub fn next_grapheme(text: &str, offset: usize) -> usize {
         } else if c == ZWJ {
             // ZWJ joins the next base (and its extenders) —
             // but never a CR/LF: joining "\r" would split
-            // the CRLF cluster that follows (proof27).
-            let mut lookahead = it.clone();
-            lookahead.next(); // the ZWJ itself
-            if matches!(lookahead.peek(), Some(&(_, c)) if is_control(c)) {
-                end = offset + j + c.len_utf8();
-                break;
-            }
-            it.next();
-            match it.next() {
-                Some((j2, base)) => {
-                    end = offset + j2 + base.len_utf8();
-                }
-                None => {
-                    end = offset + j + c.len_utf8();
+            // the CRLF cluster that follows (proof27). A
+            // run of ZWJs joins the following base too
+            // (proof31: the second ZWJ was taken as the
+            // base, so forward stopped before b while
+            // backward joined b back to a).
+            while let Some(&(j, c)) = it.peek() {
+                if c != ZWJ {
                     break;
                 }
+                end = offset + j + c.len_utf8();
+                it.next();
+            }
+            match it.peek() {
+                Some(&(_, c)) if is_control(c) => break,
+                Some(&(j2, base)) => {
+                    end = offset + j2 + base.len_utf8();
+                    it.next();
+                }
+                None => break,
             }
         } else {
             break;
