@@ -62,7 +62,9 @@ pub struct SecretAnswer {
 
 impl SecretAnswer {
     pub fn new() -> Self {
-        SecretAnswer { bytes: Vec::new() }
+        SecretAnswer {
+            bytes: Vec::with_capacity(MAX_ANSWER),
+        }
     }
     /// Append one typed character. Returns false past the answer
     /// cap (the character is not stored).
@@ -346,7 +348,7 @@ fn validate_start(cmd: &[String], env: &[String]) -> Result<()> {
     let escaped_len = cmd
         .iter()
         .chain(env.iter())
-        .fold(0usize, |acc, s| acc.saturating_add(2 * s.len() + 3));
+        .fold(64usize, |acc, s| acc.saturating_add(6 * s.len() + 3));
     if escaped_len > MAX_PAYLOAD {
         return Err(GreetdError::Invalid(
             "start_session frame exceeds payload cap".into(),
@@ -431,6 +433,30 @@ fn validate_start(cmd: &[String], env: &[String]) -> Result<()> {
                     | "GCONV_PATH"
                     | "LOCPATH"
                     | "NLSPATH"
+                    | "GTK_MODULES"
+                    | "GTK_PATH"
+                    | "QT_PLUGIN_PATH"
+                    | "QT_QPA_PLATFORM_PLUGIN_PATH"
+                    | "GST_PLUGIN_PATH"
+                    | "GST_PLUGIN_SYSTEM_PATH"
+                    | "OPENSSL_CONF"
+                    | "OPENSSL_MODULES"
+                    | "LESSOPEN"
+                    | "LESSCLOSE"
+                    | "ELECTRON_RUN_AS_NODE"
+                    | "SSLKEYLOGFILE"
+                    | "BROWSER"
+                    | "EDITOR"
+                    | "VISUAL"
+                    | "PAGER"
+                    | "GIT_EXTERNAL_DIFF"
+                    | "GIT_PAGER"
+                    | "MANPAGER"
+                    | "TERMINFO"
+                    | "TERMINFO_DIRS"
+                    | "HOSTALIASES"
+                    | "RESOLV_HOST_CONF"
+                    | "TZDIR"
             );
         if !key_ok
             || loader_var
@@ -450,7 +476,7 @@ fn validate_start(cmd: &[String], env: &[String]) -> Result<()> {
 }
 
 fn encode_request(req: &GreetdRequest) -> Result<Vec<u8>> {
-    let mut json = String::new();
+    let mut json = String::with_capacity(MAX_PAYLOAD);
     match req {
         GreetdRequest::CreateSession { username } => {
             validate_username(username)?;
@@ -1250,7 +1276,7 @@ impl GreetdClient<std::os::unix::net::UnixStream> {
         {
             use std::os::unix::fs::{FileTypeExt, MetadataExt};
             let md = std::fs::symlink_metadata(path).map_err(GreetdError::from)?;
-            if !md.file_type().is_socket() || md.mode() & 0o002 != 0 {
+            if !md.file_type().is_socket() || md.mode() & 0o022 != 0 {
                 return Err(GreetdError::Invalid(
                     "GREETD_SOCK is not a non-world-writable socket".into(),
                 ));
@@ -1269,6 +1295,20 @@ impl GreetdClient<std::os::unix::net::UnixStream> {
                             "cannot determine effective uid for GREETD_SOCK ownership".into(),
                         )
                     })?;
+                // Parent dir must not be group/world-writable
+                // (socket swap between check and connect) nor
+                // owned by another user.
+                if let Some(parent) = path.parent() {
+                    let pmd = std::fs::symlink_metadata(parent).map_err(GreetdError::from)?;
+                    if !pmd.is_dir()
+                        || pmd.mode() & 0o022 != 0
+                        || (pmd.uid() != 0 && pmd.uid() != euid)
+                    {
+                        return Err(GreetdError::Invalid(
+                            "GREETD_SOCK parent directory is writable by others".into(),
+                        ));
+                    }
+                }
                 if md.uid() != 0 && md.uid() != euid {
                     return Err(GreetdError::Invalid(
                         "GREETD_SOCK socket is owned by another user".into(),
@@ -1858,5 +1898,35 @@ mod proof173_tests {
         for good in ["roshan", "first.last", "user@domain"] {
             assert!(validate_username(good).is_ok(), "{good:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod auth_resume1_tests {
+    use super::*;
+    #[test]
+    fn secret_and_frame_buffers_preallocated_no_realloc_residue() {
+        let mut s = SecretAnswer::new();
+        let cap = s.bytes.capacity();
+        for _ in 0..100 {
+            assert!(s.push('x'));
+        }
+        assert_eq!(s.bytes.capacity(), cap);
+        // Loader/code-exec env vars refused.
+        for k in [
+            "GTK_MODULES=/tmp/x.so",
+            "QT_PLUGIN_PATH=/tmp",
+            "OPENSSL_CONF=/tmp/x",
+            "SSLKEYLOGFILE=/tmp/k",
+            "LESSOPEN=|id",
+        ] {
+            assert!(
+                validate_start(&["/bin/true".into()], &[k.into()]).is_err(),
+                "{k}"
+            );
+        }
+        // Escaped-length accounting includes overhead/6x escape.
+        let arg = "\"".repeat(50_000);
+        assert!(validate_start(&["/bin/true".into(), arg], &[]).is_err());
     }
 }
