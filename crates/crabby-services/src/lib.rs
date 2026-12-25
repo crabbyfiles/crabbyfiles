@@ -14,14 +14,19 @@
 //!   (`EnumServicesStatusExW`, `QueryServiceConfigW`, `StartServiceW`,
 //!   `ControlService`, `ChangeServiceConfigW`; see `winmac` module).
 //! - macOS launchd: real enumeration/control via `launchctl`
-//!   (`list` / `print` / `kickstart` / `kill` / `enable` / `disable`).
+//!   (`print <domain>` / `print <domain>/<label>` / `kickstart` /
+//!   `kill` / `enable` / `disable`). The domain (`system` vs
+//!   `gui/<uid>`) is part of a job's identity: the same label can
+//!   exist in both, so control always names the exact domain the
+//!   job was discovered in and never falls through to the other.
 //!   Both are cross-checked for windows-gnu / macos-arm64 and their
 //!   parsers are fixture-tested, but neither has been run on real
 //!   Windows/macOS hardware yet — OS errors surface verbatim.
 //!
 //! Control actions are never executed silently: callers go through
-//! [`ConfirmationGate`] (GUI dialog) or the agent API's
-//! `confirmed` flag, every attempt lands in an audit log, and
+//! [`ConfirmationGate`] (GUI dialog) or the agent API's two-step
+//! arm-then-confirm flow (a lone `confirmed: true` executes
+//! nothing), every attempt lands in an audit log, and
 //! privilege failures are reported verbatim-ish ("needs administrator
 //! privileges ...") rather than escalating behind the user's back.
 //! This crate never runs `sudo`/`pkexec` itself.
@@ -149,6 +154,36 @@ impl Startup {
     }
 }
 
+/// The launchd domain a job lives in. Part of the job's identity:
+/// a system daemon and a per-user LaunchAgent may share a label,
+/// and acting on `system/<label>` when the user picked the agent
+/// (or vice versa) hits the wrong job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LaunchdDomain {
+    System,
+    Gui(u32),
+}
+
+impl LaunchdDomain {
+    /// Domain target prefix as `launchctl` spells it.
+    pub fn target_prefix(self) -> String {
+        match self {
+            LaunchdDomain::System => "system".into(),
+            LaunchdDomain::Gui(uid) => format!("gui/{uid}"),
+        }
+    }
+    /// Full `launchctl` service target for `label` in this domain.
+    pub fn target(self, label: &str) -> String {
+        format!("{}/{label}", self.target_prefix())
+    }
+    pub fn label(self) -> String {
+        match self {
+            LaunchdDomain::System => "system".into(),
+            LaunchdDomain::Gui(uid) => format!("gui/{uid}"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Service {
     /// Canonical id: systemd unit (`sshd.service`), init script name,
@@ -165,6 +200,11 @@ pub struct Service {
     pub sub_state: String,
     pub main_pid: Option<u32>,
     pub backend: Backend,
+    /// Launchd domain this job was discovered in (`None` for other
+    /// backends, and for launchd rows whose domain is unknown —
+    /// those are display-only: control refuses rather than guess
+    /// `system/<label>`).
+    pub launchd_domain: Option<LaunchdDomain>,
 }
 
 impl Service {
@@ -182,6 +222,16 @@ impl Service {
             sub_state: String::new(),
             main_pid: None,
             backend,
+            launchd_domain: None,
+        }
+    }
+
+    /// Identity key distinguishing same-label jobs in different
+    /// launchd domains; plain id for every other backend.
+    pub fn identity_key(&self) -> String {
+        match (self.backend, self.launchd_domain) {
+            (Backend::Launchd, Some(domain)) => domain.target(&self.id),
+            _ => self.id.clone(),
         }
     }
 }
@@ -672,8 +722,52 @@ pub fn parse_sc_query(text: &str) -> Vec<Service> {
     out
 }
 
+/// One `PID Status Label` row (shared by `launchctl list` and the
+/// `services = { ... }` block of `launchctl print <domain>`).
+/// Canonical columns only: garbage/`+123`/`0123` PID or status is
+/// Unknown evidence, never a clean Stopped verdict. PID 0 is not a
+/// process; `0` is launchctl's other not-running spelling.
+fn launchd_row(pid: &str, status: &str, label: &str, domain: Option<LaunchdDomain>) -> Service {
+    let canonical_status = |s: &str| -> Option<i64> {
+        let digits = s.strip_prefix('-').unwrap_or(s);
+        if digits.is_empty()
+            || !digits.bytes().all(|b| b.is_ascii_digit())
+            || (digits.len() > 1 && digits.starts_with('0'))
+            || s == "-0"
+        {
+            return None;
+        }
+        s.parse().ok()
+    };
+    let mut svc = Service::new(label, Backend::Launchd);
+    svc.launchd_domain = domain;
+    svc.main_pid = if pid == "-" {
+        None
+    } else {
+        parse_canonical_u64(pid)
+            .and_then(|p| u32::try_from(p).ok())
+            .filter(|p| *p != 0 && *p <= i32::MAX as u32)
+    };
+    let pid_ok = pid == "-" || pid == "0" || svc.main_pid.is_some();
+    svc.state = match (pid_ok, canonical_status(status)) {
+        (true, Some(_)) if svc.main_pid.is_some() => ServiceState::Running,
+        (true, Some(s)) if s != 0 => {
+            // launchctl Status is the last exit status: a crashed
+            // or signalled job is Failed, not merely Stopped, or
+            // health reports no failures for it.
+            ServiceState::Failed
+        }
+        (true, Some(_)) => ServiceState::Stopped,
+        _ => ServiceState::Unknown,
+    };
+    svc
+}
+
 /// Parse `launchctl list` output: `PID  Status  Label` (PID is `-`
-/// when the job is not running). The header row is skipped.
+/// when the job is not running). The header row is skipped. The
+/// domain is *not* recorded by this listing, so rows carry
+/// `launchd_domain: None` and are display-only; discovery uses
+/// [`parse_launchctl_domain`] so control can name the exact domain.
 pub fn parse_launchctl_list(text: &str) -> Vec<Service> {
     let mut out: Vec<Service> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -696,46 +790,72 @@ pub fn parse_launchctl_list(text: &str) -> Vec<Service> {
             poisoned.insert(label.into());
             continue;
         }
-        let mut svc = Service::new(label, Backend::Launchd);
-        // Canonical columns only: garbage/`+123`/`0123` PID or
-        // status, or a fourth column, is Unknown evidence, never
-        // a clean Stopped verdict. PID 0 is not a process.
-        let canonical_status = |s: &str| -> Option<i64> {
-            let digits = s.strip_prefix('-').unwrap_or(s);
-            if digits.is_empty()
-                || !digits.bytes().all(|b| b.is_ascii_digit())
-                || (digits.len() > 1 && digits.starts_with('0'))
-                || s == "-0"
-            {
-                return None;
-            }
-            s.parse().ok()
-        };
-        let extra = it.next().is_some();
-        svc.main_pid = if pid == "-" {
-            None
-        } else {
-            parse_canonical_u64(pid)
-                .and_then(|p| u32::try_from(p).ok())
-                .filter(|p| *p != 0 && *p <= i32::MAX as u32)
-        };
-        // `0` is launchctl's other not-running spelling here.
-        let pid_ok = pid == "-" || pid == "0" || svc.main_pid.is_some();
-        svc.state = match (extra, pid_ok, canonical_status(status)) {
-            (false, true, Some(_)) if svc.main_pid.is_some() => ServiceState::Running,
-            (false, true, Some(s)) if s != 0 => {
-                // launchctl Status is the last exit status: a
-                // crashed or signalled job is Failed, not merely
-                // Stopped, or health reports no failures for it.
-                ServiceState::Failed
-            }
-            (false, true, Some(_)) => ServiceState::Stopped,
-            _ => ServiceState::Unknown,
-        };
+        let mut svc = launchd_row(pid, status, label, None);
+        if it.next().is_some() {
+            // A fourth column is garbled evidence, not a verdict.
+            svc.state = ServiceState::Unknown;
+        }
         out.push(svc);
     }
     out.retain(|svc| !poisoned.contains(&svc.id));
     out
+}
+
+/// Parse `launchctl print <domain>` output, tagging every job with
+/// `domain`. Returns `None` when the header does not name exactly
+/// this domain or there is no `services = { ... }` block — a
+/// listing for some other domain must never be relabelled as this
+/// one. Duplicate labels inside the domain poison the label.
+pub fn parse_launchctl_domain(text: &str, domain: LaunchdDomain) -> Option<Vec<Service>> {
+    let mut lines = text.split('\n').take(16384);
+    // Header: `system = {` / `gui/501 = {` at column zero.
+    let header = lines.next()?;
+    if header != format!("{} = {{", domain.target_prefix()) {
+        return None;
+    }
+    let mut out: Vec<Service> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut poisoned: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut in_services = false;
+    let mut saw_services = false;
+    for line in lines {
+        if line.contains('\r') {
+            continue;
+        }
+        let trimmed = line.trim_matches([' ', '\t']);
+        if !in_services {
+            if trimmed == "services = {" {
+                in_services = true;
+                saw_services = true;
+            }
+            continue;
+        }
+        if trimmed == "}" {
+            break;
+        }
+        // Rows are `PID Status Label`, whitespace separated.
+        let mut it = trimmed.split_whitespace();
+        let (Some(pid), Some(status), Some(label), None) =
+            (it.next(), it.next(), it.next(), it.next())
+        else {
+            continue;
+        };
+        if validate_service_id(label).is_err() {
+            continue;
+        }
+        if !seen.insert(label.into()) {
+            poisoned.insert(label.into());
+            continue;
+        }
+        if out.len() < 8192 {
+            out.push(launchd_row(pid, status, label, Some(domain)));
+        }
+    }
+    if !saw_services {
+        return None;
+    }
+    out.retain(|svc| !poisoned.contains(&svc.id));
+    Some(out)
 }
 
 // ---------- search / filter / sort ----------
@@ -908,6 +1028,15 @@ impl Action {
         // (Previously Start/Stop/Restart on Unknown, Restart on a
         // masked unit, and Disable on a masked unit all read Ok.)
         let masked = svc.startup == Startup::Masked;
+        if svc.backend == Backend::Launchd && svc.launchd_domain.is_none() {
+            // Domain erasure guard: without the domain, control
+            // would have to guess system/<label> vs gui/<uid>/<label>
+            // and could hit a same-label job in the other domain.
+            return Err(format!(
+                "{}: launchd domain unknown; refresh before controlling it",
+                svc.id
+            ));
+        }
         match self {
             Action::Start if masked => {
                 Err(format!("{} is masked; unmask it before starting", svc.id))
@@ -1003,7 +1132,23 @@ impl Action {
     }
     /// The exact command that would run, for confirmation dialogs and
     /// audit logs. Display only; execution uses an argument vector.
+    /// For launchd this renders a `<domain>/<label>` placeholder:
+    /// use [`Action::command_preview_for`] for the exact target.
     pub fn command_preview(self, backend: Backend, id: &str) -> String {
+        self.command_preview_in_domain(backend, None, id)
+    }
+
+    /// Domain-exact preview for a discovered service.
+    pub fn command_preview_for(self, svc: &Service) -> String {
+        self.command_preview_in_domain(svc.backend, svc.launchd_domain, &svc.id)
+    }
+
+    pub fn command_preview_in_domain(
+        self,
+        backend: Backend,
+        domain: Option<LaunchdDomain>,
+        id: &str,
+    ) -> String {
         // Display/audit text: a hostile id must not inject
         // newlines/escapes into dialogs or logs.
         let id = &bundle::sanitize_text(id, 255);
@@ -1022,16 +1167,21 @@ impl Action {
                 Action::Disable => format!("sc.exe config {id} start= disabled"),
                 _ => format!("sc.exe {} {id}", self.verb()),
             },
-            Backend::Launchd => match self {
-                Action::Start | Action::Restart => {
-                    format!("launchctl kickstart -k system/{id}")
+            Backend::Launchd => {
+                let target = match domain {
+                    Some(d) => d.target(id),
+                    None => format!("<domain>/{id}"),
+                };
+                match self {
+                    Action::Start => format!("launchctl kickstart {target}"),
+                    Action::Restart => format!("launchctl kickstart -k {target}"),
+                    Action::Stop => format!("launchctl kill SIGTERM {target}"),
+                    Action::Pause => format!("launchctl kill SIGSTOP {target}"),
+                    Action::Resume => format!("launchctl kill SIGCONT {target}"),
+                    Action::Enable => format!("launchctl enable {target}"),
+                    Action::Disable => format!("launchctl disable {target}"),
                 }
-                Action::Stop => format!("launchctl kill SIGTERM system/{id}"),
-                Action::Pause => format!("launchctl kill SIGSTOP system/{id}"),
-                Action::Resume => format!("launchctl kill SIGCONT system/{id}"),
-                Action::Enable => format!("launchctl enable system/{id}"),
-                Action::Disable => format!("launchctl disable system/{id}"),
-            },
+            }
         }
     }
 }
@@ -1094,7 +1244,15 @@ pub fn validate_for_backend(backend: Backend, id: &str) -> Result<(), String> {
                 return Err(format!("refusing suspicious SysV service name {id:?}"));
             }
         }
-        Backend::WindowsScm | Backend::Launchd => {}
+        Backend::WindowsScm => {}
+        Backend::Launchd => {
+            // Labels are reverse-DNS-ish; `:`/`\\`/`@` have no
+            // place in one and splicing them into a domain target
+            // is how a label escapes its domain.
+            if id.contains([':', '\\', '@']) {
+                return Err(format!("refusing suspicious launchd label {id:?}"));
+            }
+        }
     }
     Ok(())
 }
@@ -1142,9 +1300,37 @@ pub fn describe_action_error(action: Action, id: &str, stderr: &str) -> String {
 /// SysV are real; Windows goes through the SCM FFI and macOS through
 /// `launchctl` (both unverified on hardware yet, errors verbatim).
 pub fn run_action(backend: Backend, action: Action, id: &str) -> Result<String, String> {
+    run_action_target(backend, None, action, id)
+}
+
+/// Like [`run_action`], with the launchd domain the job was
+/// discovered in. Launchd control without a domain is refused:
+/// guessing `system/<label>` (or falling through to
+/// `gui/<uid>/<label>` on failure) can act on a same-label job in
+/// the other domain.
+pub fn run_action_target(
+    backend: Backend,
+    domain: Option<LaunchdDomain>,
+    action: Action,
+    id: &str,
+) -> Result<String, String> {
     validate_for_backend(backend, id)?;
+    if backend == Backend::Launchd && domain.is_none() {
+        return Err(format!(
+            "refusing to {} {id}: launchd domain unknown (system vs gui); \
+             rediscover the job so its domain is known",
+            action.verb()
+        ));
+    }
+    if backend != Backend::Launchd && domain.is_some() {
+        return Err(format!(
+            "launchd domain supplied for the {} backend; no change was made to {id}",
+            backend.label()
+        ));
+    }
     #[cfg(target_os = "linux")]
     {
+        let _ = domain;
         let (program, args): (&str, Vec<&str>) = match backend {
             Backend::Systemd => match action {
                 Action::Pause => ("systemctl", vec!["kill", "--signal=SIGSTOP", id]),
@@ -1181,6 +1367,7 @@ pub fn run_action(backend: Backend, action: Action, id: &str) -> Result<String, 
     }
     #[cfg(windows)]
     {
+        let _ = domain;
         if backend != Backend::WindowsScm {
             return Err(format!(
                 "{} control is not available on Windows; no change was made to {id}",
@@ -1197,11 +1384,11 @@ pub fn run_action(backend: Backend, action: Action, id: &str) -> Result<String, 
                 backend.label()
             ));
         }
-        winmac::run_action_launchd(action, id)
+        winmac::run_action_launchd(action, domain.expect("checked above"), id)
     }
     #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     {
-        let _ = action;
+        let _ = (action, domain);
         Err(format!(
             "{} control is not wired up on this platform; no change was made to {id}",
             backend.label()
@@ -1311,6 +1498,9 @@ pub fn demo_services() -> Vec<Service> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingAction {
     pub backend: Backend,
+    /// Launchd domain bound into the confirmation (the exact
+    /// target the dialog previewed); `None` for other backends.
+    pub launchd_domain: Option<LaunchdDomain>,
     pub action: Action,
     pub service_id: String,
     pub command: String,
@@ -1361,9 +1551,10 @@ impl ConfirmationGate {
         action.availability(svc)?;
         let pending = PendingAction {
             backend: svc.backend,
+            launchd_domain: svc.launchd_domain,
             action,
             service_id: svc.id.clone(),
-            command: action.command_preview(svc.backend, &svc.id),
+            command: action.command_preview_for(svc),
             consequence: action.consequence(&svc.id),
             undo_note: action.undo_note(&svc.id),
         };
@@ -1455,7 +1646,8 @@ impl ConfirmationGate {
                 return Err(msg);
             }
         }
-        self.confirm_with(|action, id| run_action(backend, action, id))
+        let domain = self.pending.as_ref().and_then(|p| p.launchd_domain);
+        self.confirm_with(|action, id| run_action_target(backend, domain, action, id))
     }
 }
 
@@ -1573,11 +1765,17 @@ pub fn discover() -> Discovery {
     #[cfg(target_os = "macos")]
     {
         match winmac::discover_launchd() {
-            Ok(services) => Discovery {
+            Ok((services, partial)) => Discovery {
                 captured_at: now_unix_secs(),
                 services,
                 backend: Backend::Launchd,
-                source_note: "macOS launchd via launchctl list (unverified on hardware)".into(),
+                source_note: match partial {
+                    Some(note) => format!(
+                        "macOS launchd via launchctl print system + gui (unverified on hardware); {note}"
+                    ),
+                    None => "macOS launchd via launchctl print system + gui (unverified on hardware)"
+                        .into(),
+                },
             },
             Err(e) => Discovery {
                 captured_at: now_unix_secs(),
@@ -1660,13 +1858,33 @@ pub fn service_detail(backend: Backend, id: &str) -> Result<ServiceDetail, Strin
                 backend.label()
             ));
         }
-        winmac::launchd_detail(id)
+        winmac::launchd_detail_any_domain(id)
     }
     #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     {
         let _ = backend;
         Err("detail view is not wired up on this platform yet".into())
     }
+}
+
+/// Detail for a discovered service, using its exact identity
+/// (launchd domain included) instead of a bare id that could
+/// resolve to a same-label job in the other domain.
+pub fn service_detail_for(svc: &Service) -> Result<ServiceDetail, String> {
+    #[cfg(target_os = "macos")]
+    {
+        if svc.backend == Backend::Launchd {
+            let domain = svc.launchd_domain.ok_or_else(|| {
+                format!(
+                    "{}: launchd domain unknown; refresh before viewing detail",
+                    svc.id
+                )
+            })?;
+            validate_service_id(&svc.id)?;
+            return winmac::launchd_detail(domain, &svc.id);
+        }
+    }
+    service_detail(svc.backend, &svc.id)
 }
 
 /// Effective uid from a `/proc/self/status` `Uid:` line
@@ -1774,8 +1992,18 @@ pub struct AgentApi {
     pub services: Vec<Service>,
     pub backend: Backend,
     pub permissions: AgentPermissions,
-    pub gate: ConfirmationGate,
+    // Private: a public gate let callers confirm an armed action
+    // directly, bypassing the arm-then-confirm request flow (and
+    // its audit/mismatch checks) entirely.
+    gate: ConfirmationGate,
+    /// When the current pending action was armed (agent flow);
+    /// stale confirmations expire instead of executing later
+    /// against a changed system.
+    armed_at: Option<std::time::Instant>,
 }
+
+/// How long an armed agent confirmation stays confirmable.
+const AGENT_CONFIRM_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
 impl AgentApi {
     pub fn new(services: Vec<Service>, backend: Backend, permissions: AgentPermissions) -> Self {
@@ -1785,6 +2013,7 @@ impl AgentApi {
             backend,
             permissions,
             gate: ConfirmationGate::new(),
+            armed_at: None,
         }
     }
 
@@ -1814,6 +2043,14 @@ impl AgentApi {
     pub fn get(&self, id: &str) -> Result<Service, String> {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read services".into());
+        }
+        // Exact identity key wins (`gui/501/com.example.agent`
+        // addresses one of two same-label launchd jobs).
+        let mut by_key = self.services.iter().filter(|s| s.identity_key() == id);
+        if let (Some(svc), None) = (by_key.next(), by_key.next()) {
+            if svc.identity_key() != svc.id {
+                return Ok(svc.clone());
+            }
         }
         // Exact id wins; a name matching several services is an
         // error, never a silent pick of the first (wrong-target
@@ -1873,17 +2110,29 @@ impl AgentApi {
                     // System services are root-owned on every backend;
                     // say so up front instead of failing later.
                     requires_privilege: !is_elevated(),
-                    command: action.command_preview(svc.backend, &svc.id),
+                    command: action.command_preview_for(&svc),
                     undo_note: action.undo_note(&svc.id),
                 }
             })
             .collect())
     }
 
-    /// Request a control action. With confirmation required (the
-    /// default) an unconfirmed request only arms the gate and
-    /// returns the pending confirmation as an `Err` describing what
-    /// must be confirmed; pass `confirmed: true` to execute.
+    /// Request a control action.
+    ///
+    /// With confirmation required (the default) this is a genuine
+    /// two-step flow, not a flag the caller can assert in one call:
+    ///
+    /// 1. `confirmed: false` arms the exact action (backend,
+    ///    launchd domain, service, verb) and returns `Err`
+    ///    describing what must be confirmed. Nothing executes.
+    /// 2. A second call with `confirmed: true` for that exact
+    ///    armed action executes it. A lone `confirmed: true`, a
+    ///    confirmation for a different action/service, or one
+    ///    arriving after [`AGENT_CONFIRM_TTL`] is refused and
+    ///    audited; the stale arm is dropped.
+    ///
+    /// Only an explicit `require_confirmation: false` grant
+    /// executes in a single call.
     pub fn request_action_with<F>(
         &mut self,
         id: &str,
@@ -1900,10 +2149,10 @@ impl AgentApi {
             return Err("permission denied: agent has read-only access".into());
         }
         let svc = self.get(id)?;
-        // The preview/audit command is built from svc.backend;
-        // executing through a different backend would run a
-        // different command against a different target than the
-        // one shown and recorded.
+        // The preview/audit command is built from svc.backend (and
+        // its launchd domain); executing through a different
+        // backend would run a different command against a
+        // different target than the one shown and recorded.
         if svc.backend != self.backend {
             let msg = format!(
                 "backend mismatch: service {id} belongs to the {} backend, this API executes via {}",
@@ -1913,18 +2162,80 @@ impl AgentApi {
             self.gate.record_refusal(action, id, &msg);
             return Err(msg);
         }
-        let pending = self.gate.request(&svc, action)?;
-        if self.permissions.require_confirmation && !confirmed {
-            // Disarm: a refused request must not leave a live
-            // pending action a later confirm could execute.
+        if !self.permissions.require_confirmation {
+            // Explicit unconfirmed-control grant: single call.
+            self.armed_at = None;
             self.gate.cancel();
+            self.gate.request(&svc, action)?;
+            return self.gate.confirm_with(runner);
+        }
+        if !confirmed {
+            // Step 1: arm exactly this action. Re-arming the same
+            // action refreshes the window; arming a different one
+            // while one is pending is refused by the gate.
+            if let Some(p) = &self.gate.pending {
+                if p.backend == svc.backend
+                    && p.launchd_domain == svc.launchd_domain
+                    && p.service_id == svc.id
+                    && p.action == action
+                {
+                    self.armed_at = Some(std::time::Instant::now());
+                    let pending = p.clone();
+                    self.gate.record_refusal(
+                        action,
+                        id,
+                        "confirmation required: armed, not executed",
+                    );
+                    return Err(format!(
+                        "confirmation required: {} (command: {}; {})",
+                        pending.consequence, pending.command, pending.undo_note
+                    ));
+                }
+            }
+            let pending = self.gate.request(&svc, action)?;
+            self.armed_at = Some(std::time::Instant::now());
             self.gate
-                .record_refusal(action, id, "confirmation required: not executed");
+                .record_refusal(action, id, "confirmation required: armed, not executed");
             return Err(format!(
                 "confirmation required: {} (command: {}; {})",
                 pending.consequence, pending.command, pending.undo_note
             ));
         }
+        // Step 2: confirmed. Only the exact armed action executes.
+        let armed = self.gate.pending.clone();
+        let fresh = self
+            .armed_at
+            .is_some_and(|t| t.elapsed() <= AGENT_CONFIRM_TTL);
+        let matches = armed.as_ref().is_some_and(|p| {
+            p.backend == svc.backend
+                && p.launchd_domain == svc.launchd_domain
+                && p.service_id == svc.id
+                && p.action == action
+                && p.command == action.command_preview_for(&svc)
+        });
+        if !matches || !fresh {
+            self.gate.cancel();
+            self.armed_at = None;
+            let msg = if armed.is_none() {
+                "confirmation required: no armed action to confirm; request unconfirmed first, then confirm"
+                    .to_string()
+            } else if !fresh {
+                "confirmation expired: re-request unconfirmed, then confirm".to_string()
+            } else {
+                "confirmation does not match the armed action; not executed".to_string()
+            };
+            self.gate.record_refusal(action, id, &msg);
+            return Err(msg);
+        }
+        // Re-validate against the current snapshot: state may have
+        // changed since arming (e.g. already stopped).
+        if let Err(e) = action.availability(&svc) {
+            self.gate.cancel();
+            self.armed_at = None;
+            self.gate.record_refusal(action, id, &e);
+            return Err(e);
+        }
+        self.armed_at = None;
         self.gate.confirm_with(runner)
     }
 
@@ -1935,7 +2246,12 @@ impl AgentApi {
         confirmed: bool,
     ) -> Result<String, String> {
         let backend = self.backend;
-        self.request_action_with(id, action, confirmed, |a, i| run_action(backend, a, i))
+        // Bind the launchd domain of the resolved service into
+        // execution; a bare label must never fall through domains.
+        let domain = self.get(id).ok().and_then(|s| s.launchd_domain);
+        self.request_action_with(id, action, confirmed, |a, i| {
+            run_action_target(backend, domain, a, i)
+        })
     }
 
     pub fn health(&self) -> Result<Health, String> {
@@ -1975,7 +2291,7 @@ fn json_escape(s: &str) -> String {
 
 pub fn service_json(s: &Service) -> String {
     format!(
-        "{{\"id\":\"{}\",\"name\":\"{}\",\"description\":\"{}\",\"state\":\"{}\",\"startup\":\"{}\",\"load_state\":\"{}\",\"active_state\":\"{}\",\"sub_state\":\"{}\",\"main_pid\":{},\"backend\":\"{}\"}}",
+        "{{\"id\":\"{}\",\"name\":\"{}\",\"description\":\"{}\",\"state\":\"{}\",\"startup\":\"{}\",\"load_state\":\"{}\",\"active_state\":\"{}\",\"sub_state\":\"{}\",\"main_pid\":{},\"backend\":\"{}\",\"launchd_domain\":{}}}",
         json_escape(&s.id),
         json_escape(&s.name),
         json_escape(&s.description),
@@ -1986,6 +2302,9 @@ pub fn service_json(s: &Service) -> String {
         json_escape(&s.sub_state),
         s.main_pid.map(|p| p.to_string()).unwrap_or_else(|| "null".into()),
         s.backend.label(),
+        s.launchd_domain
+            .map(|d| format!("\"{}\"", d.label()))
+            .unwrap_or_else(|| "null".into()),
     )
 }
 
@@ -3007,7 +3326,8 @@ mod hostile_tests {
             Action::Disable.availability(&svc).is_err(),
             "disable masked"
         );
-        // Unconfirmed agent request must not leave a live pending action.
+        // Unconfirmed agent request arms (step 1 of two) and
+        // executes nothing; only a matching confirmed call runs.
         let mut running = Service::new("cron.service", Backend::Systemd);
         running.state = ServiceState::Running;
         let perms = AgentPermissions {
@@ -3017,16 +3337,18 @@ mod hostile_tests {
         };
         let mut api = AgentApi::new(vec![running], Backend::Systemd, perms);
         assert!(api
-            .request_action_with("cron.service", Action::Stop, false, |_, _| Ok("x".into()))
+            .request_action_with("cron.service", Action::Stop, false, |_, _| {
+                panic!("must not run unconfirmed")
+            })
             .is_err());
-        assert!(
-            api.gate.pending.is_none(),
-            "refused request left pending armed"
-        );
-        assert!(api
-            .gate
-            .confirm_with(|_, _| panic!("must not run"))
-            .is_err());
+        assert!(api.gate.pending.is_some(), "step 1 must arm the action");
+        let ok = api
+            .request_action_with("cron.service", Action::Stop, true, |a, id| {
+                Ok(format!("{} {id}", a.verb()))
+            })
+            .unwrap();
+        assert_eq!(ok, "stop cron.service");
+        assert!(api.gate.pending.is_none());
     }
     #[test]
     fn get_ambiguous_name_and_png_oversize() {
@@ -3471,5 +3793,135 @@ mod resume1_guard_tests {
         assert_eq!(gate.pending.as_ref().unwrap().service_id, "cron.service");
         assert!(gate.confirm(Backend::SysVInit).is_err());
         assert!(gate.pending.is_none());
+    }
+}
+
+#[cfg(test)]
+mod resume2_guard_tests {
+    use super::*;
+
+    fn control_api(svcs: Vec<Service>, backend: Backend) -> AgentApi {
+        AgentApi::new(
+            svcs,
+            backend,
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                require_confirmation: true,
+            },
+        )
+    }
+
+    #[test]
+    fn lone_confirmed_true_executes_nothing() {
+        let mut running = Service::new("cron.service", Backend::Systemd);
+        running.state = ServiceState::Running;
+        let mut api = control_api(vec![running], Backend::Systemd);
+        // Single call asserting confirmed:true: refused, audited.
+        let err = api
+            .request_action_with("cron.service", Action::Stop, true, |_, _| {
+                panic!("lone confirmed:true must not execute")
+            })
+            .unwrap_err();
+        assert!(err.contains("no armed action"), "{err}");
+        assert_eq!(api.audit().len(), 1);
+        assert!(!api.audit()[0].ok);
+        // Arm, then confirm a *different* action: refused, disarmed.
+        assert!(api
+            .request_action_with("cron.service", Action::Stop, false, |_, _| {
+                panic!("arm must not execute")
+            })
+            .is_err());
+        let err = api
+            .request_action_with("cron.service", Action::Restart, true, |_, _| {
+                panic!("mismatched confirm must not execute")
+            })
+            .unwrap_err();
+        assert!(err.contains("does not match"), "{err}");
+        assert!(api.gate.pending.is_none(), "mismatch must disarm");
+        // Arm, let it expire, confirm: refused.
+        assert!(api
+            .request_action_with("cron.service", Action::Stop, false, |_, _| {
+                panic!("arm must not execute")
+            })
+            .is_err());
+        api.armed_at = std::time::Instant::now()
+            .checked_sub(AGENT_CONFIRM_TTL + std::time::Duration::from_secs(1));
+        let err = api
+            .request_action_with("cron.service", Action::Stop, true, |_, _| {
+                panic!("expired confirm must not execute")
+            })
+            .unwrap_err();
+        assert!(err.contains("expired"), "{err}");
+        // Proper two-step still executes exactly once.
+        assert!(api
+            .request_action_with("cron.service", Action::Stop, false, |_, _| {
+                panic!("arm must not execute")
+            })
+            .is_err());
+        assert!(api
+            .request_action_with("cron.service", Action::Stop, true, |_, _| {
+                Ok("done".into())
+            })
+            .is_ok());
+        assert!(api
+            .request_action_with("cron.service", Action::Stop, true, |_, _| {
+                panic!("replay must not execute")
+            })
+            .is_err());
+    }
+
+    #[test]
+    fn launchd_domain_is_identity_and_never_guessed() {
+        let system_text = "system = {\n\ttype = system\n\tservices = {\n\t\t412\t0\tcom.example.agent\n\t\t-\t0\tcom.apple.sshd\n\t}\n}\n";
+        let gui_text = "gui/501 = {\n\tservices = {\n\t\t900\t0\tcom.example.agent\n\t}\n}\n";
+        let system = parse_launchctl_domain(system_text, LaunchdDomain::System).unwrap();
+        let gui = parse_launchctl_domain(gui_text, LaunchdDomain::Gui(501)).unwrap();
+        assert_eq!(system.len(), 2);
+        assert_eq!(gui.len(), 1);
+        assert_eq!(system[0].launchd_domain, Some(LaunchdDomain::System));
+        assert_eq!(gui[0].launchd_domain, Some(LaunchdDomain::Gui(501)));
+        // Same label, distinct identities and exact previews.
+        assert_ne!(system[0].identity_key(), gui[0].identity_key());
+        assert_eq!(
+            Action::Stop.command_preview_for(&gui[0]),
+            "launchctl kill SIGTERM gui/501/com.example.agent"
+        );
+        assert_eq!(
+            Action::Start.command_preview_for(&system[0]),
+            "launchctl kickstart system/com.example.agent"
+        );
+        // A listing for the wrong domain is never relabelled.
+        assert!(parse_launchctl_domain(gui_text, LaunchdDomain::System).is_none());
+        assert!(parse_launchctl_domain("system = {\n}\n", LaunchdDomain::System).is_none());
+        // Duplicate label inside one domain poisons it.
+        let dup = "system = {\n\tservices = {\n\t\t1\t0\tcom.example.a\n\t\t2\t0\tcom.example.a\n\t}\n}\n";
+        assert!(parse_launchctl_domain(dup, LaunchdDomain::System)
+            .unwrap()
+            .is_empty());
+        // Unknown-domain rows (legacy list) are display-only.
+        let legacy = parse_launchctl_list("501\t0\tcom.example.agent\n");
+        assert_eq!(legacy[0].launchd_domain, None);
+        for a in Action::ALL {
+            assert!(a.availability(&legacy[0]).is_err(), "{a:?}");
+        }
+        let mut gate = ConfirmationGate::new();
+        assert!(gate.request(&legacy[0], Action::Stop).is_err());
+        assert!(run_action(Backend::Launchd, Action::Stop, "com.example.agent").is_err());
+        // Gate binds the exact domain into pending + preview.
+        let mut gate = ConfirmationGate::new();
+        let pending = gate.request(&gui[0], Action::Stop).unwrap();
+        assert_eq!(pending.launchd_domain, Some(LaunchdDomain::Gui(501)));
+        assert!(pending.command.contains("gui/501/com.example.agent"));
+        // Agent get() with both domains present is ambiguous by id.
+        let mut both = system.clone();
+        both.extend(gui.clone());
+        let api = control_api(both, Backend::Launchd);
+        assert!(api.get("com.example.agent").is_err());
+        assert_eq!(
+            api.get("gui/501/com.example.agent").unwrap().launchd_domain,
+            Some(LaunchdDomain::Gui(501))
+        );
+        assert!(service_json(&gui[0]).contains("\"launchd_domain\":\"gui/501\""));
     }
 }

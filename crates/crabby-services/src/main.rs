@@ -223,8 +223,8 @@ impl App {
         app.refresh();
         if app.selected.is_none() {
             if let Some(first) = app.visible().first() {
-                let id = first.id.clone();
-                app.select(&id);
+                let key = first.identity_key();
+                app.select(&key);
             }
         }
         app
@@ -243,8 +243,8 @@ impl App {
         self.services = d.services;
         self.backend = d.backend;
         self.source_note = d.source_note;
-        if let Some(id) = &self.selected {
-            if !self.services.iter().any(|s| &s.id == id) {
+        if let Some(key) = &self.selected {
+            if !self.services.iter().any(|s| &s.identity_key() == key) {
                 self.selected = None;
                 self.detail = None;
                 self.gate.cancel();
@@ -252,8 +252,8 @@ impl App {
         }
         let n = self.visible().len();
         self.scroll = self.scroll.min(n.saturating_sub(1));
-        if let Some(id) = self.selected.clone() {
-            self.detail = service_detail(self.backend, &id).ok();
+        if let Some(svc) = self.selected_service().cloned() {
+            self.detail = service_detail_for(&svc).ok();
         }
     }
 
@@ -274,15 +274,22 @@ impl App {
     }
 
     fn selected_service(&self) -> Option<&Service> {
-        let id = self.selected.as_ref()?;
-        self.services.iter().find(|s| &s.id == id)
+        // Selection is by identity key, not bare id: same-label
+        // launchd jobs in system vs gui domains are distinct rows.
+        let key = self.selected.as_ref()?;
+        self.services.iter().find(|s| &s.identity_key() == key)
     }
 
-    fn select(&mut self, id: &str) {
-        if self.selected.as_deref() != Some(id) {
+    fn select(&mut self, key: &str) {
+        if self.selected.as_deref() != Some(key) {
             self.gate.cancel();
         }
-        self.selected = Some(id.to_string());
+        self.selected = Some(key.to_string());
+        let id = self
+            .selected_service()
+            .map(|s| s.id.clone())
+            .unwrap_or_else(|| key.to_string());
+        let id = id.as_str();
         self.detail = if self.demo {
             Some(ServiceDetail {
                 id: id.to_string(),
@@ -295,7 +302,9 @@ impl App {
                 ..Default::default()
             })
         } else {
-            service_detail(self.backend, id).ok()
+            self.selected_service()
+                .cloned()
+                .and_then(|svc| service_detail_for(&svc).ok())
         };
         self.persist();
     }
@@ -308,11 +317,11 @@ impl App {
         let cur = self
             .selected
             .as_ref()
-            .and_then(|id| vis.iter().position(|s| &s.id == id))
+            .and_then(|key| vis.iter().position(|s| &s.identity_key() == key))
             .unwrap_or(0) as i32;
         let next = (cur + delta).clamp(0, vis.len() as i32 - 1) as usize;
-        let id = vis[next].id.clone();
-        self.select(&id);
+        let key = vis[next].identity_key();
+        self.select(&key);
         if next < self.scroll {
             self.scroll = next;
         } else if next >= self.scroll + page {
@@ -806,7 +815,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Servi
             l.table.width() - 12.0,
             row_h() - 2.0,
         );
-        let selected = app.selected.as_deref() == Some(svc.id.as_str());
+        let selected = app.selected.as_deref() == Some(svc.identity_key().as_str());
         suite::list_row(
             p,
             r,
@@ -1305,8 +1314,8 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         }
         let vis = app.visible();
         if let Some(svc) = vis.get(idx) {
-            let id = svc.id.clone();
-            app.select(&id);
+            let key = svc.identity_key();
+            app.select(&key);
         }
     }
 }
@@ -1353,7 +1362,7 @@ fn render_png(app: &mut App, text: &Text, path: &str, confirm_dialog: bool) {
         // Arm (never execute) a Stop on the first running service so
         // the opaque dialog is part of visual QA.
         if let Some(svc) = app.services.iter().find(|s| s.state.is_running()).cloned() {
-            app.select(&svc.id);
+            app.select(&svc.identity_key());
             app.request(Action::Stop);
         }
     }
@@ -1450,7 +1459,7 @@ fn main() {
         Some("dependencies") => {
             app.focus_action = Some(0);
             if let Some(svc) = app.services.iter().find(|s| s.state.is_running()).cloned() {
-                app.select(&svc.id);
+                app.select(&svc.identity_key());
             }
         }
         Some("offline") => {

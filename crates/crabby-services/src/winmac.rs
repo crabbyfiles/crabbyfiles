@@ -436,10 +436,34 @@ fn current_uid() -> u32 {
 
 // ---------- macOS launchd execution ----------
 
+/// Enumerate both launchd domains explicitly so every job
+/// carries the domain it lives in. `launchctl list` alone erases
+/// that (it lists whichever domain the caller bootstrapped into),
+/// and a same-label job in the other domain would then be the
+/// control target. Returns the jobs plus a note naming any domain
+/// that could not be enumerated (partial listing is labelled,
+/// never presented as complete).
 #[cfg(target_os = "macos")]
-pub(crate) fn discover_launchd() -> Result<Vec<Service>, String> {
-    let text = run_capture("launchctl", &["list"])?;
-    let mut services = crate::parse_launchctl_list(&text);
+pub(crate) fn discover_launchd() -> Result<(Vec<Service>, Option<String>), String> {
+    let domains = [
+        crate::LaunchdDomain::System,
+        crate::LaunchdDomain::Gui(current_uid()),
+    ];
+    let mut services: Vec<Service> = Vec::new();
+    let mut failures: Vec<String> = Vec::new();
+    for domain in domains {
+        let prefix = domain.target_prefix();
+        match run_capture("launchctl", &["print", &prefix]).and_then(|text| {
+            crate::parse_launchctl_domain(&text, domain)
+                .ok_or_else(|| format!("launchctl print {prefix}: unrecognised domain listing"))
+        }) {
+            Ok(mut jobs) => services.append(&mut jobs),
+            Err(e) => failures.push(e),
+        }
+    }
+    if services.is_empty() && failures.len() == domains.len() {
+        return Err(failures.join("; "));
+    }
     for svc in &mut services {
         svc.load_state = "loaded".into();
         svc.active_state = svc.state.label().to_ascii_lowercase();
@@ -448,81 +472,96 @@ pub(crate) fn discover_launchd() -> Result<Vec<Service>, String> {
         } else {
             "not running".into()
         };
-        // launchctl list does not report enablement; leave Unknown
+        svc.description = format!(
+            "launchd {} domain",
+            svc.launchd_domain.map(|d| d.label()).unwrap_or_default()
+        );
+        // launchctl does not report enablement here; leave Unknown
         // rather than guessing (enable state lives in the override db).
     }
     crate::sort_services(&mut services);
-    Ok(services)
-}
-
-/// launchd domains to try, in order: system daemons first, then the
-/// per-user GUI domain (LaunchAgents). A label lives in exactly one.
-#[cfg(target_os = "macos")]
-fn launchd_domains(id: &str) -> Vec<String> {
-    vec![
-        format!("system/{id}"),
-        format!("gui/{}/{id}", current_uid()),
-    ]
+    let note = if failures.is_empty() {
+        None
+    } else {
+        Some(format!("partial listing: {}", failures.join("; ")))
+    };
+    Ok((services, note))
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn launchd_detail(id: &str) -> Result<ServiceDetail, String> {
-    let mut last_err = String::new();
-    for domain in launchd_domains(id) {
-        match run_capture("launchctl", &["print", &domain]) {
-            Ok(text) => {
-                let p = parse_launchctl_print(&text);
-                return Ok(ServiceDetail {
-                    id: id.to_string(),
-                    description: domain.clone(),
-                    load_state: "loaded".into(),
-                    active_state: p.state.clone(),
-                    sub_state: p.state,
-                    unit_file_state: String::new(),
-                    main_pid: p.pid,
-                    exec_start: p.program,
-                    fragment_path: String::new(),
-                    user: String::new(),
-                    result: p
-                        .last_exit_code
-                        .map(|c| format!("last exit code {c}"))
-                        .unwrap_or_default(),
-                    n_restarts: None,
-                    memory_current: None,
-                    tasks_current: None,
-                    active_since: String::new(),
-                    ..Default::default()
-                });
-            }
-            Err(e) => last_err = e,
-        }
+pub(crate) fn launchd_detail(
+    domain: crate::LaunchdDomain,
+    id: &str,
+) -> Result<ServiceDetail, String> {
+    let target = domain.target(id);
+    let text = run_capture("launchctl", &["print", &target])?;
+    let p = parse_launchctl_print(&text);
+    Ok(ServiceDetail {
+        id: id.to_string(),
+        description: target,
+        load_state: "loaded".into(),
+        active_state: p.state.clone(),
+        sub_state: p.state,
+        unit_file_state: String::new(),
+        main_pid: p.pid,
+        exec_start: p.program,
+        fragment_path: String::new(),
+        user: String::new(),
+        result: p
+            .last_exit_code
+            .map(|c| format!("last exit code {c}"))
+            .unwrap_or_default(),
+        n_restarts: None,
+        memory_current: None,
+        tasks_current: None,
+        active_since: String::new(),
+        ..Default::default()
+    })
+}
+
+/// Detail by bare label: probe both domains, but if the label
+/// exists in both the result is ambiguous — never silently the
+/// system job.
+#[cfg(target_os = "macos")]
+pub(crate) fn launchd_detail_any_domain(id: &str) -> Result<ServiceDetail, String> {
+    let system = launchd_detail(crate::LaunchdDomain::System, id);
+    let gui = launchd_detail(crate::LaunchdDomain::Gui(current_uid()), id);
+    match (system, gui) {
+        (Ok(_), Ok(_)) => Err(format!(
+            "{id:?} exists in both the system and gui launchd domains; \
+             pick the exact job from the service list"
+        )),
+        (Ok(d), Err(_)) | (Err(_), Ok(d)) => Ok(d),
+        (Err(e), Err(_)) => Err(format!(
+            "launchctl print found no job {id:?} in the system or gui domain ({e})"
+        )),
     }
-    Err(format!(
-        "launchctl print found no job {id:?} in the system or gui domain ({last_err})"
-    ))
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn run_action_launchd(action: Action, id: &str) -> Result<String, String> {
-    // Enable/disable operate on the domain's override database and are
-    // the only verbs that work for a job that is not loaded.
-    let mut last_err = String::new();
-    for domain in launchd_domains(id) {
-        let args: Vec<&str> = match action {
-            Action::Start => vec!["kickstart", &domain],
-            Action::Restart => vec!["kickstart", "-k", &domain],
-            Action::Stop => vec!["kill", "SIGTERM", &domain],
-            Action::Pause => vec!["kill", "SIGSTOP", &domain],
-            Action::Resume => vec!["kill", "SIGCONT", &domain],
-            Action::Enable => vec!["enable", &domain],
-            Action::Disable => vec!["disable", &domain],
-        };
-        match run_capture("launchctl", &args) {
-            Ok(_) => return Ok(format!("{id}: {} done via {domain}", action.verb())),
-            Err(e) => last_err = e,
-        }
+pub(crate) fn run_action_launchd(
+    action: Action,
+    domain: crate::LaunchdDomain,
+    id: &str,
+) -> Result<String, String> {
+    // Exact domain target only. The previous fall-through (try
+    // system/<label>, then gui/<uid>/<label>) could act on a
+    // same-label job in the other domain, and enable/disable
+    // would happily write the wrong domain's override database.
+    let target = domain.target(id);
+    let args: Vec<&str> = match action {
+        Action::Start => vec!["kickstart", &target],
+        Action::Restart => vec!["kickstart", "-k", &target],
+        Action::Stop => vec!["kill", "SIGTERM", &target],
+        Action::Pause => vec!["kill", "SIGSTOP", &target],
+        Action::Resume => vec!["kill", "SIGCONT", &target],
+        Action::Enable => vec!["enable", &target],
+        Action::Disable => vec!["disable", &target],
+    };
+    match run_capture("launchctl", &args) {
+        Ok(_) => Ok(format!("{target}: {} done", action.verb())),
+        Err(e) => Err(crate::describe_action_error(action, &target, &e)),
     }
-    Err(crate::describe_action_error(action, id, &last_err))
 }
 
 // ---------- Windows SCM execution (FFI, no crates) ----------
