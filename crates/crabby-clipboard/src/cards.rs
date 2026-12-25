@@ -828,7 +828,8 @@ pub fn parse_vcard(text: &str) -> Result<VCard, String> {
             // without a word (proof25, as DURATION in
             // proof24).
             "BDAY" | "ANNIVERSARY" | "ADR" | "GEO" | "PHOTO" | "KEY" | "NICKNAME" | "TZ"
-            | "ROLE" | "IMPP" => {
+            | "ROLE" | "IMPP" | "LANG" | "GENDER" | "SOURCE" | "KIND" | "MEMBER" | "RELATED"
+            | "LOGO" | "SOUND" => {
                 card.warnings
                     .push(format!("{} property not modelled", prop.name));
                 card.other_properties += 1;
@@ -1464,18 +1465,32 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
                     } else {
                         calendar_version = Some(version.trim().to_string());
                     }
-                } else if upper == "BEGIN:VTIMEZONE" {
+                } else if matches!(
+                    upper.as_str(),
+                    "BEGIN:VTIMEZONE" | "BEGIN:VTODO" | "BEGIN:VJOURNAL" | "BEGIN:VFREEBUSY"
+                ) {
                     // The zone definition floating times
-                    // rely on must not vanish silently
-                    // (proof27).
+                    // rely on, and whole sibling
+                    // components (a task/journal/free-busy
+                    // block beside the event), must not
+                    // vanish silently (proof27/28).
+                    let name = upper.strip_prefix("BEGIN:").unwrap_or_default().to_string();
                     event
                         .warnings
-                        .push("VTIMEZONE component not modelled".into());
+                        .push(format!("{name} component not modelled"));
                     event.other_properties += 1;
                 } else if upper.starts_with("METHOD:")
                     || upper.starts_with("METHOD;")
                     || upper.starts_with("CALSCALE:")
                     || upper.starts_with("CALSCALE;")
+                    || upper.starts_with("X-WR-TIMEZONE:")
+                    || upper.starts_with("X-WR-TIMEZONE;")
+                    || upper.starts_with("X-WR-CALNAME:")
+                    || upper.starts_with("X-WR-CALNAME;")
+                    || upper.starts_with("PRODID:")
+                    || upper.starts_with("PRODID;")
+                    || upper.starts_with("NAME:")
+                    || upper.starts_with("NAME;")
                 {
                     // Calendar-level semantics render
                     // would silently drop (proof27).
@@ -1623,13 +1638,30 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
             "EXDATE" | "RDATE" | "RECURRENCE-ID" | "TRANSP" | "CLASS" | "ATTENDEE"
             | "ORGANIZER" | "GEO" | "URL" | "PRIORITY" | "SEQUENCE" | "CREATED"
             | "LAST-MODIFIED" | "CATEGORIES" | "RESOURCES" | "CONTACTS" | "COMMENT" | "ATTACH"
-            | "RELATED-TO" | "PERCENT-COMPLETE" => {
+            | "RELATED-TO" | "PERCENT-COMPLETE" | "CONTACT" | "REQUEST-STATUS" => {
+                // A TZID parameter naming a zone the
+                // model does not carry on the date-valued
+                // unmodelled properties is a second,
+                // distinct loss beyond the property
+                // itself (proof28, as DTSTART in proof24).
+                if matches!(
+                    prop.name.as_str(),
+                    "EXDATE" | "RDATE" | "RECURRENCE-ID" | "CREATED" | "LAST-MODIFIED"
+                ) && prop.param("TZID").is_some()
+                {
+                    event
+                        .warnings
+                        .push(format!("{} TZID parameter not modelled", prop.name));
+                }
                 // A VALUE parameter contradicting the
                 // shape on the date-valued unmodelled
                 // properties is a second, distinct loss
                 // beyond the property itself (proof27,
                 // as DTSTART in proof25).
-                if matches!(prop.name.as_str(), "EXDATE" | "RDATE" | "RECURRENCE-ID") {
+                if matches!(
+                    prop.name.as_str(),
+                    "EXDATE" | "RDATE" | "RECURRENCE-ID" | "CREATED" | "LAST-MODIFIED"
+                ) {
                     if let Some(declared) = prop.param("VALUE") {
                         let declared = declared.trim().to_ascii_uppercase();
                         let first = prop.value.split(',').next().unwrap_or_default().trim();
