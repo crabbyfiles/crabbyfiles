@@ -108,7 +108,11 @@ pub fn snapshot_from_windows_volumes(volumes: Vec<WindowsVolume>) -> DiskSnapsho
         let letter_ok = v.letter.len() == 2
             && v.letter.as_bytes()[0].is_ascii_uppercase()
             && v.letter.as_bytes()[1] == b':';
-        if !letter_ok || disks.iter().any(|d: &Disk| d.name == v.letter) {
+        if !letter_ok
+            || disks
+                .iter()
+                .any(|d: &Disk| d.partitions.iter().any(|p| p.name == v.letter))
+        {
             dropped += 1;
             continue;
         }
@@ -121,8 +125,21 @@ pub fn snapshot_from_windows_volumes(volumes: Vec<WindowsVolume>) -> DiskSnapsho
         // writable; CD-ROM, remote, RAM, unknown/no-root and
         // unrecognised types fail closed.
         let read_only = !matches!(v.drive_type, 2 | 3);
+        let serial_uuid = v
+            .serial
+            .filter(|s| *s != 0)
+            .filter(|s| {
+                serial_counts
+                    .iter()
+                    .find(|(k, _)| k == s)
+                    .is_some_and(|(_, c)| *c == 1)
+            })
+            .map(|s| format!("{s:08X}"));
         disks.push(Disk {
-            name: v.letter.clone(),
+            // Distinct from the partition/volume id (`C:`): the
+            // same name for both made every Windows target
+            // ambiguous and refused all actions.
+            name: format!("{} (volume)", v.letter),
             kind: windows_drive_kind(v.drive_type),
             // The volume label is not a hardware model.
             model: None,
@@ -139,26 +156,16 @@ pub fn snapshot_from_windows_volumes(volumes: Vec<WindowsVolume>) -> DiskSnapsho
                 size_bytes: size,
                 start_sector: None,
                 filesystem: filesystem.clone(),
-                label,
-                // Serial 0 is "no serial reported", not an
-                // identity; a serial claimed by two letters is
-                // poisoned, not trusted on either.
-                uuid: v
-                    .serial
-                    .filter(|s| *s != 0)
-                    .filter(|s| {
-                        serial_counts
-                            .iter()
-                            .find(|(k, _)| k == s)
-                            .is_some_and(|(_, c)| *c == 1)
-                    })
-                    .map(|s| format!("{s:08X}")),
+                label: label.clone(),
+                uuid: serial_uuid.clone(),
                 mount_points: vec![mount.clone()],
                 usage,
                 read_only,
             }],
-            mount_points: vec![mount.clone()],
+            mount_points: Vec::new(),
             filesystem: filesystem.clone(),
+            label,
+            uuid: serial_uuid,
             usage,
             health: Health::Unknown("SMART/NVMe health logs are not read yet".into()),
         });
@@ -183,6 +190,7 @@ pub fn snapshot_from_windows_volumes(volumes: Vec<WindowsVolume>) -> DiskSnapsho
         captured_at: crate::now_unix_secs(),
         disks,
         volumes: vols,
+        shadowed_mount_points: Vec::new(),
         note: "Windows drive-letter volumes via kernel32 FFI (unverified on hardware). \
                Physical disk/partition layout (IOCTL_DISK_GET_DRIVE_LAYOUT, needs elevation) \
                is not read yet, so each letter is shown as one volume."
@@ -304,6 +312,8 @@ pub fn parse_diskutil_list(text: &str) -> Vec<Disk> {
                         partitions: Vec::new(),
                         mount_points: Vec::new(),
                         filesystem: None,
+                        label: None,
+                        uuid: None,
                         usage: None,
                         health: Health::Unknown("SMART/NVMe health logs are not read yet".into()),
                     });
@@ -367,9 +377,34 @@ pub fn parse_diskutil_list(text: &str) -> Vec<Disk> {
             let size = parse_diskutil_size(tokens[tokens.len() - 3], tokens[tokens.len() - 2])
                 .filter(|n| *n > 0)?;
             let type_and_name = tokens[..tokens.len() - 3].join(" ");
-            let (fs_type, label) = match type_and_name.split_once(' ') {
-                Some((t, n)) => (t.to_string(), Some(n.to_string())),
-                None => (type_and_name.clone(), None),
+            const MULTIWORD_TYPES: &[&str] = &[
+                "Microsoft Basic Data",
+                "Microsoft Reserved",
+                "Windows Recovery",
+                "Linux Filesystem",
+                "Linux Swap",
+                "Linux LVM",
+                "Apple Boot",
+                "Apple RAID",
+                "Apple Core Storage",
+                "Free Space",
+            ];
+            let (fs_type, label) = match MULTIWORD_TYPES.iter().find(|t| {
+                type_and_name == **t
+                    || type_and_name
+                        .strip_prefix(*t)
+                        .is_some_and(|rest| rest.starts_with(' '))
+            }) {
+                Some(t) => (
+                    t.to_string(),
+                    type_and_name[t.len()..]
+                        .strip_prefix(' ')
+                        .map(str::to_string),
+                ),
+                None => match type_and_name.split_once(' ') {
+                    Some((t, n)) => (t.to_string(), Some(n.to_string())),
+                    None => (type_and_name.clone(), None),
+                },
             };
             if !clean_text(&fs_type) || label.as_deref().is_some_and(|l| l != "-" && !clean_text(l))
             {
@@ -746,6 +781,11 @@ pub fn snapshot_from_diskutil(list_text: &str, infos: &[DiskutilInfo]) -> DiskSn
                     "no single diskutil info for {}; mount/read-only state is unmeasured (shown read-only)",
                     part.name
                 ));
+                warnings.push(format!(
+                    "{}{} mount state unmeasured",
+                    crate::MOUNT_KNOWLEDGE_INCOMPLETE_PREFIX,
+                    part.name
+                ));
                 continue;
             };
             if let Some(total) = info.total_bytes.filter(|n| *n > 0) {
@@ -788,12 +828,21 @@ pub fn snapshot_from_diskutil(list_text: &str, infos: &[DiskutilInfo]) -> DiskSn
                         "non-canonical mount point for {} not trusted",
                         part.name
                     ));
+                    warnings.push(format!(
+                        "{}{} mount point non-canonical",
+                        crate::MOUNT_KNOWLEDGE_INCOMPLETE_PREFIX,
+                        part.name
+                    ));
                 } else {
                     if duplicated(&mount_claims, mount) {
                         if !warned_mounts.iter().any(|w| w == mount) {
                             warned_mounts.push(mount.clone());
                             warnings.push(format!(
                                 "duplicate mount point {mount} claimed by multiple devices; mount not trusted"
+                            ));
+                            warnings.push(format!(
+                                "{}duplicate mount point {mount}",
+                                crate::MOUNT_KNOWLEDGE_INCOMPLETE_PREFIX
                             ));
                         }
                         continue;
@@ -816,6 +865,47 @@ pub fn snapshot_from_diskutil(list_text: &str, infos: &[DiskutilInfo]) -> DiskSn
                 disk.size_bytes = total;
             }
             disk.read_only = info.read_only;
+            if disk.partitions.is_empty() {
+                if let Some(fs) = info.filesystem.as_deref().filter(|f| clean_value(f)) {
+                    disk.filesystem = Some(fs.to_string());
+                }
+                if let Some(label) = info.volume_name.as_deref().filter(|l| clean_value(l)) {
+                    disk.label = Some(label.to_string());
+                }
+                if let Some(uuid) = info
+                    .uuid
+                    .as_deref()
+                    .filter(|u| canonical_uuid(u) && !duplicated(&uuid_claims, u))
+                {
+                    disk.uuid = Some(uuid.to_string());
+                }
+                if let (Some(total), Some(free)) = (info.total_bytes, info.free_bytes) {
+                    disk.usage = valid_usage(Usage {
+                        total_bytes: total,
+                        free_bytes: free,
+                        available_bytes: free,
+                    });
+                }
+                if let Some(mount) = &info.mount_point {
+                    if canonical_mount(mount) && !duplicated(&mount_claims, mount) {
+                        disk.mount_points = vec![mount.clone()];
+                        volumes.push(Volume {
+                            source: format!("/dev/{}", disk.name),
+                            mount_point: mount.clone(),
+                            filesystem: disk.filesystem.clone().unwrap_or_default(),
+                            options: String::new(),
+                            read_only: info.read_only,
+                            usage: disk.usage,
+                        });
+                    } else {
+                        warnings.push(format!(
+                            "{}{} whole-disk mount untrusted",
+                            crate::MOUNT_KNOWLEDGE_INCOMPLETE_PREFIX,
+                            disk.name
+                        ));
+                    }
+                }
+            }
         }
     }
     volumes.sort_by(|a, b| a.mount_point.cmp(&b.mount_point));
@@ -823,6 +913,7 @@ pub fn snapshot_from_diskutil(list_text: &str, infos: &[DiskutilInfo]) -> DiskSn
         captured_at: crate::now_unix_secs(),
         disks,
         volumes,
+        shadowed_mount_points: Vec::new(),
         note: "macOS disks via diskutil list/info (unverified on hardware).".into(),
         warnings,
     }
@@ -1363,7 +1454,8 @@ mod proof131_tests {
             vol("D:", 2),
         ]);
         assert_eq!(snap.disks.len(), 1);
-        assert_eq!(snap.disks[0].name, "D:");
+        assert_eq!(snap.disks[0].name, "D: (volume)");
+        assert_eq!(snap.disks[0].partitions[0].name, "D:");
         assert!(!snap.disks[0].removable);
     }
 }

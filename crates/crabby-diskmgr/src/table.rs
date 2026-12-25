@@ -513,7 +513,7 @@ pub fn probe_partition_table(path: &str) -> Result<PartitionTable, String> {
             return Err(format!("{path} is not a regular file"));
         }
     }
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; 1024 * 1024];
     let mut n = 0;
     while n < buf.len() {
         match f.read(&mut buf[n..]) {
@@ -523,7 +523,11 @@ pub fn probe_partition_table(path: &str) -> Result<PartitionTable, String> {
         }
     }
     buf.truncate(n);
+    // 4Kn disks place the GPT header at LBA1 = byte 4096;
+    // trying only 512-byte sectors reports "no signature" for
+    // a valid protective-MBR/GPT disk.
     parse_partition_table(&buf, 512)
+        .or_else(|| parse_partition_table(&buf, 4096))
         .ok_or_else(|| format!("no MBR/GPT signature in first {n} bytes of {path}"))
 }
 
@@ -557,6 +561,9 @@ impl FstabEntry {
 pub fn parse_fstab(text: &str) -> Vec<FstabEntry> {
     let mut out: Vec<FstabEntry> = Vec::new();
     for line in text.lines().take(4096) {
+        if line.len() > 16384 {
+            continue;
+        }
         // '#' starts a comment only at a field boundary (start of
         // line or after ASCII whitespace); inside a spec it is data.
         let mut cut = line.len();
@@ -581,11 +588,10 @@ pub fn parse_fstab(text: &str) -> Vec<FstabEntry> {
             continue;
         }
         if f.iter().any(|field| {
-            field.chars().any(|c| {
-                c.is_control()
-                    || (c.is_whitespace() && c != ' ')
-                    || crate::sanitize_untrusted(&c.to_string(), 1).is_empty()
-            })
+            field.len() > 4096
+                || field.chars().any(|c| {
+                    c.is_control() || (c.is_whitespace() && c != ' ') || crate::is_format_spoof(c)
+                })
         }) {
             continue;
         }
@@ -610,10 +616,8 @@ pub fn parse_fstab(text: &str) -> Vec<FstabEntry> {
         // Decoded escapes must not mint control/format characters
         // (a decoded newline in a mount point is never legitimate).
         if [&spec, &mount_point].iter().any(|v| {
-            v.chars().any(|c| {
-                (c.is_control() && c != ' ')
-                    || crate::sanitize_untrusted(&c.to_string(), 1).is_empty()
-            })
+            v.chars()
+                .any(|c| (c.is_control() && c != ' ') || crate::is_format_spoof(c))
         }) {
             continue;
         }
@@ -670,8 +674,16 @@ pub fn parse_fstab(text: &str) -> Vec<FstabEntry> {
         {
             continue;
         }
+        // Credentials in spec/options (CIFS password=,
+        // //user:pass@host) are never retained verbatim: the
+        // struct is public, Debug-printable, and CLI-printed.
+        let options = crate::redact_mount_options(&options.join(","))
+            .split(',')
+            .filter(|o| !o.is_empty())
+            .map(str::to_string)
+            .collect();
         out.push(FstabEntry {
-            spec,
+            spec: crate::redact_mount_source(&spec),
             mount_point,
             fs_type: f[2].into(),
             options,
@@ -709,16 +721,19 @@ fn unescape_octal(s: &str) -> String {
     }
     String::from_utf8_lossy(&out).into_owned()
 }
-pub fn read_fstab() -> Vec<FstabEntry> {
-    use std::io::Read;
-    let Ok(f) = std::fs::File::open("/etc/fstab") else {
-        return Vec::new();
-    };
-    let mut buf = Vec::new();
-    if f.take(256 * 1024).read_to_end(&mut buf).is_err() {
-        return Vec::new();
+/// Checked fstab read: unreadable, non-regular (FIFO/symlink
+/// swap), or truncated input is an error, never a silently
+/// empty table presented as success.
+pub fn read_fstab_checked() -> Result<Vec<FstabEntry>, String> {
+    match crate::read_bounded_text_checked(std::path::Path::new("/etc/fstab"), 256 * 1024) {
+        Some((text, false)) => Ok(parse_fstab(&text)),
+        Some((_, true)) => Err("/etc/fstab exceeds the 256 KiB read cap".into()),
+        None => Err("/etc/fstab is unreadable or not a regular file".into()),
     }
-    parse_fstab(&String::from_utf8_lossy(&buf))
+}
+
+pub fn read_fstab() -> Vec<FstabEntry> {
+    read_fstab_checked().unwrap_or_default()
 }
 
 // ---------- prefs + i18n ----------
@@ -791,18 +806,23 @@ impl DiskPrefs {
         Self::base().unwrap_or_default().join("crabby/diskmgr.conf")
     }
     pub fn load() -> Self {
-        use std::io::Read;
         let Some(_) = Self::base() else {
             return Self::default();
         };
-        let Ok(f) = std::fs::File::open(Self::path()) else {
-            return Self::default();
-        };
-        let mut buf = Vec::new();
-        if f.take(64 * 1024).read_to_end(&mut buf).is_err() {
+        let path = Self::path();
+        // A planted symlink/FIFO at the prefs path must not
+        // redirect or hang startup; truncated prefs are not
+        // parsed as a prefix.
+        if std::fs::symlink_metadata(&path)
+            .map(|m| m.file_type().is_symlink() || !m.is_file())
+            .unwrap_or(true)
+        {
             return Self::default();
         }
-        Self::parse(&String::from_utf8_lossy(&buf))
+        match crate::read_bounded_text_checked(&path, 64 * 1024) {
+            Some((text, false)) => Self::parse(&text),
+            _ => Self::default(),
+        }
     }
     pub fn save(&self) -> std::io::Result<()> {
         use std::io::Write;
@@ -816,7 +836,31 @@ impl DiskPrefs {
         let dir = p.parent().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "prefs path has no parent")
         })?;
+        // Refuse a symlinked config/crabby directory: it would
+        // redirect the atomic replace into another tree.
+        for ancestor in [dir.parent(), Some(dir)] {
+            if let Some(a) = ancestor {
+                if std::fs::symlink_metadata(a)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "prefs directory is a symlink; refusing to save through it",
+                    ));
+                }
+            }
+        }
         std::fs::create_dir_all(dir)?;
+        if std::fs::symlink_metadata(dir)
+            .map(|m| m.file_type().is_symlink() || !m.is_dir())
+            .unwrap_or(true)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "prefs directory is not a plain directory",
+            ));
+        }
         // Atomic replace via unique temp in same dir, 0600 on Unix;
         // never follows a planted symlink at the final path.
         let tmp = dir.join(format!(
@@ -845,7 +889,13 @@ impl DiskPrefs {
         }
         std::fs::rename(&tmp, &p).inspect_err(|_| {
             let _ = std::fs::remove_file(&tmp);
-        })
+        })?;
+        // Crash-durability: fsync the directory after rename.
+        #[cfg(unix)]
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+        Ok(())
     }
 }
 /// Locales with a GUI-chrome catalog, in cycle order.

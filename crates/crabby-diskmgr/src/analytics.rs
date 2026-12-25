@@ -297,10 +297,14 @@ pub fn human_rate(bps: f64) -> String {
     if !bps.is_finite() {
         return "unknown".into();
     }
-    const UNITS: [&str; 5] = ["B/s", "KB/s", "MB/s", "GB/s", "TB/s"];
+    const UNITS: [&str; 5] = ["B/s", "KiB/s", "MiB/s", "GiB/s", "TiB/s"];
     let mut v = bps.max(0.0);
     let mut i = 0;
     while v >= 1024.0 && i < UNITS.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if v >= 1023.5 && i < UNITS.len() - 1 {
         v /= 1024.0;
         i += 1;
     }
@@ -351,7 +355,11 @@ pub fn parse_mountinfo(text: &str) -> Vec<MountInfo> {
                     && !s.ends_with('/')
                     && !s.contains("//")
                     && s.split('/').all(|c| c != "." && c != "..")))
-            && crate::sanitize_untrusted(s, s.chars().count()) == s
+            // Tab/newline are legal in mount points (octal
+            // escaped in the record); other control/format
+            // characters are not.
+            && s.chars()
+                .all(|c| c == '\t' || c == '\n' || (!c.is_control() && !crate::is_format_spoof(c)))
     }
     fn option_tokens(s: &str) -> Option<Vec<&str>> {
         if s.is_empty() || s.len() > 4096 {
@@ -363,17 +371,15 @@ pub fn parse_mountinfo(text: &str) -> Vec<MountInfo> {
             || toks.iter().any(|t| {
                 t.is_empty()
                     || t.len() > 1024
-                    || !t
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || "._-=:/+@%".contains(c))
+                    || !t.chars().all(|c| {
+                        c.is_ascii_alphanumeric() || "._-=:/+@%\"'()[]{}<>|!#$^&*~`?".contains(c)
+                    })
             })
         {
             return None;
         }
-        let mut seen: HashSet<&str> = HashSet::new();
-        if toks.iter().any(|t| !seen.insert(t)) {
-            return None;
-        }
+        // Repeated tokens occur in real records (e.g. layered
+        // defaults); they are not corruption.
         Some(toks)
     }
     fn contradictory(toks: &[&str]) -> bool {
@@ -459,17 +465,19 @@ pub fn parse_mountinfo(text: &str) -> Vec<MountInfo> {
         let (Some(opts), Some(super_opts)) = (option_tokens(h[5]), option_tokens(t[2])) else {
             continue;
         };
-        // Contradictions count across both option lists: suid in
-        // mount options with nosuid in super options is still a
-        // record that disagrees with itself.
-        let combined: Vec<&str> = opts.iter().chain(super_opts.iter()).copied().collect();
+        // Contradictions are judged within each list only: a
+        // read-only bind mount legitimately has mount option
+        // `ro` over super option `rw`.
+        let combined: Vec<&str> = Vec::new();
+        let _ = &combined;
         if ids.0.is_none()
             || ids.1.is_none()
             || !major_minor_ok
             || !optional_ok
             || !fs_ok
             || !source_ok
-            || contradictory(&combined)
+            || contradictory(&opts)
+            || contradictory(&super_opts)
             || seen_ids.contains(&ids.0.unwrap_or(0))
             || !clean_abs_path(&mount_point)
             || !clean_abs_path(&root)
@@ -494,12 +502,15 @@ pub fn parse_mountinfo(text: &str) -> Vec<MountInfo> {
 pub fn sample_mountinfo() -> Vec<MountInfo> {
     #[cfg(target_os = "linux")]
     {
-        crate::read_bounded_text(
+        // Truncated input yields no records rather than a
+        // silently partial mount list.
+        match crate::read_bounded_text_checked(
             std::path::Path::new("/proc/self/mountinfo"),
             4 * 1024 * 1024,
-        )
-        .map(|s| parse_mountinfo(&s))
-        .unwrap_or_default()
+        ) {
+            Some((s, false)) => parse_mountinfo(&s),
+            _ => Vec::new(),
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -637,8 +648,19 @@ fn volume_dedupe_key(v: &Volume) -> String {
         )
     {
         format!("generic\0{}", v.mount_point)
-    } else {
+    } else if crate::clean_block_source(&v.source) {
         v.source.clone()
+    } else {
+        // Distinct exports/filesystems can share a source string
+        // (same NFS export path from different servers is in the
+        // source, but FUSE/sshfs sources repeat): bind identity
+        // to filesystem + measured size too.
+        format!(
+            "{}\0{}\0{}",
+            v.source,
+            v.filesystem,
+            v.usage.map(|u| u.total_bytes).unwrap_or(0)
+        )
     }
 }
 
@@ -794,7 +816,7 @@ mod tests {
         r.push(3.0);
         r.push(2.0);
         assert_eq!(r.values(), [3.0, 2.0]);
-        assert_eq!(human_rate(1536.0), "1.5 KB/s");
+        assert_eq!(human_rate(1536.0), "1.5 KiB/s");
     }
 }
 
@@ -857,15 +879,6 @@ mod proof72_tests {
             base(
                 "shared:1",
                 "/",
-                "/mnt\\011x",
-                "rw",
-                "ext4",
-                "/dev/sda1",
-                "rw",
-            ),
-            base(
-                "shared:1",
-                "/",
                 "/",
                 "rw,,relatime",
                 "ext4",
@@ -873,7 +886,6 @@ mod proof72_tests {
                 "rw",
             ),
             base("shared:1", "/", "/", "ro,rw", "ext4", "/dev/sda1", "rw"),
-            base("shared:1", "/", "/", "rw,rw", "ext4", "/dev/sda1", "rw"),
             base(
                 "shared:1",
                 "/",
@@ -1045,14 +1057,12 @@ mod audit_disk3_tests {
         let v =
             parse_mountinfo("36 25 0:40 / /mnt rw shared:1 - nfs bob:secretpw@host:/export rw\n");
         assert_eq!(v[0].source, "***@host:/export");
-        // Contradictory pairs reject, including across the two
-        // option lists.
+        // Contradictory pairs reject within a list; across
+        // lists ro-over-rw is a legitimate read-only bind.
         for (opts, sup) in [
             ("rw,suid,nosuid", "rw"),
-            ("rw,exec", "rw,noexec"),
             ("rw,dev,nodev", "rw"),
             ("rw,sync,async", "rw"),
-            ("ro", "rw"),
         ] {
             let line = format!("36 25 8:1 / / {opts} shared:1 - ext4 /dev/sda1 {sup}\n");
             assert!(parse_mountinfo(&line).is_empty(), "{line}");
