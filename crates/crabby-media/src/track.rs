@@ -1487,6 +1487,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let mut jpeg_tables: Vec<(u16, Vec<u32>)> = Vec::new();
         let mut jpeg_tables_stated = false;
         let mut new_subfile_value: Option<u32> = None;
+        let mut subfile_value: Option<u16> = None;
         let mut ink_tag = false;
         for i in 0..count {
             let entry = at + 2 + 12 * i;
@@ -1825,7 +1826,16 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     new_subfile_value = (ty == 4 && n == 1).then(|| longs(value)[0]);
                     ty == 4 && n == 1 && longs(value)[0] & !7 == 0
                 }
-                0x00FF => ty == 3 && n == 1 && (1..=3).contains(&short1(value)),
+                0x00FF => {
+                    // SubfileType, the deprecated form
+                    // NewSubfileType replaced: 1 full-
+                    // resolution, 2 reduced-resolution,
+                    // 3 a page of a multi-page image
+                    // (agreement with a stated
+                    // NewSubfileType is checked below).
+                    subfile_value = (ty == 3 && n == 1).then(|| short1(value));
+                    ty == 3 && n == 1 && (1..=3).contains(&short1(value))
+                }
                 0x0100 | 0x0101 | 0x0116 => {
                     let stated = match (ty, n) {
                         (3, 1) => u64::from(short1(value)),
@@ -3269,6 +3279,23 @@ fn png_exif_exact(data: &[u8]) -> bool {
         // as the photometric-gated tags do.
         if new_subfile_value.is_some_and(|v| v & 4 != 0) && photometric.is_some() {
             return false;
+        }
+        // SubfileType states the image kind
+        // NewSubfileType's bits state, so when both
+        // state, neither denies the other: full-
+        // resolution (1) never beside the reduced-
+        // resolution bit, reduced-resolution (2)
+        // only with bit 0 set, and a page (3) only
+        // with bit 1 set. Either alone, and bits
+        // the old tag cannot express, state as
+        // before.
+        if let (Some(new), Some(old)) = (new_subfile_value, subfile_value) {
+            if (old == 1 && new & 1 != 0)
+                || (old == 2 && new & 1 == 0)
+                || (old == 3 && new & 2 == 0)
+            {
+                return false;
+            }
         }
         // The ink tags (InkSet, NumberOfInks,
         // InkNames, DotRange) state the inks of a
@@ -5431,13 +5458,22 @@ fn icc_tag_element_exact(
         total == element.len() as u64
     };
     // cicpType, wherever stated: the cicp tag, or
-    // a private tag. Four one-byte code points
-    // (colour primaries, transfer characteristics,
-    // matrix coefficients, video full-range flag)
-    // after the reserved bytes; the flag states 0
-    // (narrow) or 1 (full). The assigned code-point
-    // values stay unpinned.
-    let cicp_exact = || -> bool { kind == b"cicp" && element.len() == 12 && element[11] <= 1 };
+    // a private tag. Four one-byte H.273 code
+    // points (colour primaries, transfer
+    // characteristics, matrix coefficients, video
+    // full-range flag) after the reserved bytes;
+    // only the assigned values name a colour, as
+    // the nclx form states them (2 unspecified in
+    // each of the first three), and the flag
+    // states 0 (narrow) or 1 (full).
+    let cicp_exact = || -> bool {
+        kind == b"cicp"
+            && element.len() == 12
+            && matches!(element[8], 1 | 2 | 4..=12 | 22)
+            && matches!(element[9], 1 | 2 | 4..=18)
+            && matches!(element[10], 0..=2 | 4..=14)
+            && element[11] <= 1
+    };
     // profileSequenceIdentifierType (psei),
     // wherever stated: psid, or a private tag.
     let psei_exact = || -> bool {
@@ -6267,8 +6303,8 @@ fn icc_tag_element_exact(
         // measurement/viewing forms, chrm/clro/vcgt
         // theirs with the profile's channel count
         // (as scrn states), clrt its colorant
-        // table, and cicp its four code points
-        // (the full-range flag 0 or 1).
+        // table, and cicp its four assigned H.273
+        // code points (the full-range flag 0 or 1).
         // Only an undefined element type is opaque
         // beyond its trailing-space-padded signature.
         _ => match kind {
