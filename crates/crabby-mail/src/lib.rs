@@ -12412,4 +12412,117 @@ mod address_list_corpus_912_tests {
             assert_eq!(emails(&raw), expected, "input {raw:?}");
         }
     }
+
+    /// Issue #912 follow-up: a separator inside a *closed*
+    /// trailing display tag after a bare mailbox is tag data,
+    /// not a list separator. Splitting there discards the
+    /// entry's completeness, so an unterminated comment,
+    /// quote, or tag opened after the closed tag then
+    /// swallows its neighbours. The broken entry keeps its
+    /// closed reading (trailing tag after a bare mailbox, or
+    /// after an angle-addr, is refused); neighbours survive.
+    /// A tag that never closes still resyncs at its first
+    /// separator, and with no complete entry before the tag
+    /// the unterminated tail stays untrusted.
+    #[test]
+    fn issue912_closed_trailing_tag_with_separator_resyncs() {
+        let cases: &[(&str, &[&str])] = &[
+            // Closed tag containing a separator, then an
+            // unterminated comment or quote.
+            (
+                "maya@example.com [Ops, Team] (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@example.com [Ops; Team] (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@example.com [Ops, Team] \"tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "x@w.com, maya@example.com [Ops, Team] (tag, sam@example.com, lee@example.com",
+                &["x@w.com", "sam@example.com", "lee@example.com"],
+            ),
+            // Nested closed tag, and a closed tag after an
+            // angle-addr.
+            (
+                "maya@example.com [Ops, [Team, Core]] (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "Maya <maya@example.com> [Ops, Team] (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // Closed separator tag, then an unterminated tag.
+            (
+                "maya@example.com [Ops, Team] [note, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // The tag never closes: resync at its first
+            // separator, exactly as before.
+            (
+                "maya@example.com [Ops, sam@example.com, lee@example.com",
+                &["sam@example.com", "lee@example.com"],
+            ),
+            (
+                "maya@example.com [Ops; sam@example.com; lee@example.com",
+                &["sam@example.com", "lee@example.com"],
+            ),
+            (
+                "maya@example.com [tag, [Ops, Team] Bob <bob@example.com>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // Closed tag with a separator and a plain
+            // neighbour is unchanged; closed comment data
+            // after it is never extracted.
+            (
+                "maya@example.com [Ops, Team], sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@example.com [Ops, Team] (see sam@example.com, lee@example.com), bob@example.com",
+                &["bob@example.com"],
+            ),
+            // No complete entry before the tag: untrusted.
+            ("Maya [Ops, Team] (tag, sam@example.com", &[]),
+            ("[Ops, Team] (tag, sam@example.com", &[]),
+            // No separator inside the unterminated tail:
+            // dropped whole.
+            ("maya@example.com [Ops, Team] (tag", &[]),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(emails(raw), *expected, "input {raw:?}");
+        }
+        // Seeded placement: whichever separator the closed
+        // trailing tag contains, the entries after the
+        // separator inside the unterminated comment survive
+        // and the broken entry stays refused.
+        let trailing = ["[Ops, Team]", "[Ops; Team]", "[Ops, [Team, Core]]"];
+        let mut state: u64 = 0x9120_2026_2041;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..64 {
+            let before = (next() % 5) as usize;
+            let after = 1 + (next() % 5) as usize;
+            let tag = trailing[(next() % trailing.len() as u64) as usize];
+            let mut raw = String::new();
+            let mut expected: Vec<String> = Vec::new();
+            for i in 0..before {
+                raw.push_str(&format!("pre{i}@example.com, "));
+                expected.push(format!("pre{i}@example.com"));
+            }
+            raw.push_str(&format!("maya@example.com {tag} (note"));
+            for i in 0..after {
+                raw.push_str(&format!(", post{i}@example.com"));
+                expected.push(format!("post{i}@example.com"));
+            }
+            assert_eq!(emails(&raw), expected, "input {raw:?}");
+        }
+    }
 }
