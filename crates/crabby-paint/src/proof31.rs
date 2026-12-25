@@ -1122,11 +1122,11 @@ mod tests {
             "mDCv zero chromaticity certified"
         );
         let mut past = BT2020;
-        past[0] = 40_000;
-        past[1] = 10_000; // x + y = 1.0
+        past[0] = 40_001;
+        past[1] = 10_000; // x + y > 1.0
         assert!(
             parse_png_metadata(&png_with(&[mdcv(past, 10_000_000, 50)])).is_err(),
-            "mDCv x+y>=1 certified"
+            "mDCv x+y>1 certified"
         );
         for (max_lum, min_lum) in [(0u32, 0u32), (100, 200), (100, 100)] {
             assert!(

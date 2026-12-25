@@ -552,9 +552,10 @@ mod tests {
 
     fn icc_with(tags: &[(&[u8; 4], u32, u32)], intent: u32) -> Vec<u8> {
         // Required mntr/RGB tag set (proof30): append
-        // any missing required tags sharing the first
-        // element, shifting supplied offsets past the
-        // grown table. An empty tag list stays empty.
+        // any missing required tags with their own
+        // elements (proof31 element types), shifting
+        // supplied offsets past the grown table. An
+        // empty tag list stays empty.
         const REQUIRED: [&[u8; 4]; 9] = [
             b"desc", b"cprt", b"wtpt", b"rXYZ", b"gXYZ", b"bXYZ", b"rTRC", b"gTRC", b"bTRC",
         ];
@@ -569,14 +570,14 @@ mod tests {
             for entry in &mut all {
                 entry.1 += shift;
             }
-            let (off, sz) = (all[0].1, all[0].2);
-            for req in missing {
-                all.push((req, off, sz));
+            let table_end = 132 + (all.len() + missing.len()) as u32 * 12;
+            for (i, req) in missing.iter().enumerate() {
+                all.push((req, table_end + 32 + i as u32 * 16, 16));
             }
         }
         let tags = &all[..];
         let table_end = 132 + tags.len() * 12;
-        let mut b = vec![0u8; table_end + 32];
+        let mut b = vec![0u8; table_end + 32 + tags.len() * 16];
         let size = b.len() as u32;
         b[0..4].copy_from_slice(&size.to_be_bytes());
         b[8..12].copy_from_slice(&0x0430_0000u32.to_be_bytes());
@@ -602,7 +603,15 @@ mod tests {
             // Tag element type signature (proof29).
             let off = *off as usize;
             if off + 4 <= b.len() {
-                b[off..off + 4].copy_from_slice(b"desc");
+                // Element type the tag carries (proof31).
+                let ty: &[u8; 4] = match *sig {
+                    b"desc" => b"desc",
+                    b"cprt" => b"text",
+                    b"wtpt" | b"rXYZ" | b"gXYZ" | b"bXYZ" => b"XYZ ",
+                    b"rTRC" | b"gTRC" | b"bTRC" => b"curv",
+                    _ => b"desc",
+                };
+                b[off..off + 4].copy_from_slice(ty);
             }
         }
         b

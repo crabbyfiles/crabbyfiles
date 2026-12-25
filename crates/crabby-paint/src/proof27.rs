@@ -516,7 +516,7 @@ mod tests {
     // --- ICC ---
 
     fn icc() -> Vec<u8> {
-        let mut b = vec![0u8; 132 + 9 * 12 + 16];
+        let mut b = vec![0u8; 132 + 9 * 12 + 9 * 16];
         let size = b.len() as u32;
         b[0..4].copy_from_slice(&size.to_be_bytes());
         b[8..12].copy_from_slice(&0x0430_0000u32.to_be_bytes());
@@ -531,21 +531,31 @@ mod tests {
         {
             b[68 + i * 4..72 + i * 4].copy_from_slice(&v.to_be_bytes());
         }
-        // Required mntr/RGB tag set (proof30), sharing
-        // one identical element at 240.
+        // Required mntr/RGB tag set (proof30), each tag
+        // with its own element of the type that tag
+        // carries (proof31).
         b[128..132].copy_from_slice(&9u32.to_be_bytes());
-        for (i, sig) in [
-            b"desc", b"cprt", b"wtpt", b"rXYZ", b"gXYZ", b"bXYZ", b"rTRC", b"gTRC", b"bTRC",
+        for (i, (sig, ty)) in [
+            (b"desc" as &[u8; 4], b"desc" as &[u8; 4]),
+            (b"cprt", b"text"),
+            (b"wtpt", b"XYZ "),
+            (b"rXYZ", b"XYZ "),
+            (b"gXYZ", b"XYZ "),
+            (b"bXYZ", b"XYZ "),
+            (b"rTRC", b"curv"),
+            (b"gTRC", b"curv"),
+            (b"bTRC", b"curv"),
         ]
         .iter()
         .enumerate()
         {
             let at = 132 + i * 12;
+            let off = 240 + i * 16;
             b[at..at + 4].copy_from_slice(*sig);
-            b[at + 4..at + 8].copy_from_slice(&240u32.to_be_bytes());
+            b[at + 4..at + 8].copy_from_slice(&(off as u32).to_be_bytes());
             b[at + 8..at + 12].copy_from_slice(&16u32.to_be_bytes());
+            b[off..off + 4].copy_from_slice(*ty);
         }
-        b[240..244].copy_from_slice(b"desc"); // tag element type (proof29)
         b
     }
 
