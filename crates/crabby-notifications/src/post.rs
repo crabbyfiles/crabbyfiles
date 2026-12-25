@@ -162,7 +162,18 @@ pub fn post_coalescing(
                 .filter(|c| !c.is_empty());
             // `sanitize_actions` only ever scans the first 64
             // candidates, so clone no more than that.
-            let actions = sanitize_actions(new.actions.iter().take(64).cloned().collect());
+            // Bound each string before cloning: 64 actions
+            // with multi-MB ids/labels must not clone whole.
+            let actions = sanitize_actions(
+                new.actions
+                    .iter()
+                    .take(64)
+                    .map(|a| crate::model::NotificationAction {
+                        id: a.id.chars().take(256).collect(),
+                        label: a.label.chars().take(256).collect(),
+                    })
+                    .collect(),
+            );
             let sound_name = new
                 .sound_name
                 .as_deref()
@@ -294,11 +305,7 @@ pub fn post_to_store_with_clock(
         // clobbered); only a genuinely absent store (no
         // directory entry at all) starts empty.
         let before = persist::store_fingerprint(store)?;
-        let mut center = match persist::load(store) {
-            Ok(center) => center,
-            Err(e) if persist::store_entry_exists(store) => return Err(e),
-            Err(_) => Center::default(),
-        };
+        let mut center = persist::load_if_present(store)?.unwrap_or_default();
         center.set_clock(now_unix, clock);
         let outcome = post_coalescing(&mut center, new.clone(), now_unix)?;
         if let Some(parent) = store.parent() {
@@ -341,11 +348,7 @@ pub fn store_summary_line_with_clock(
     now_unix: i64,
     clock: &crate::tz::LocalClock,
 ) -> Result<String, String> {
-    let mut center = match persist::load(store) {
-        Ok(center) => center,
-        Err(e) if persist::store_entry_exists(store) => return Err(e),
-        Err(_) => Center::default(),
-    };
+    let mut center = persist::load_if_present(store)?.unwrap_or_default();
     center.set_clock(now_unix, clock);
     center.expire_due(now_unix);
     Ok(format!(
@@ -375,11 +378,7 @@ fn with_store<T>(
     let _lock = persist::acquire_store_lock(store)?;
     for _attempt in 0..3 {
         let before = persist::store_fingerprint(store)?;
-        let mut center = match persist::load(store) {
-            Ok(center) => center,
-            Err(e) if persist::store_entry_exists(store) => return Err(e),
-            Err(_) => Center::default(),
-        };
+        let mut center = persist::load_if_present(store)?.unwrap_or_default();
         center.set_clock(now_unix, clock);
         let out = f(&mut center)?;
         if !save {
@@ -407,9 +406,12 @@ pub fn digest_status_in_store(
     now_unix: i64,
     clock: &crate::tz::LocalClock,
 ) -> Result<DigestStatus, String> {
-    with_store(store, now_unix, clock, false, |center| {
-        Ok(center.digest_status(now_unix))
-    })
+    // No lock, no directory/lock-file creation: rename is
+    // atomic, so an unlocked load sees a complete old or
+    // new store, and a status check leaves no residue.
+    let mut center = persist::load_if_present(store)?.unwrap_or_default();
+    center.set_clock(now_unix, clock);
+    Ok(center.digest_status(now_unix))
 }
 
 /// Flush the digest in a store now (CLI `--digest flush`):

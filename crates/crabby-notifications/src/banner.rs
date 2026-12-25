@@ -400,10 +400,19 @@ impl BannerQueue {
                 *counts.entry(app.as_str()).or_insert(0) += 1;
             }
             let limit = self.policy.rate_limit;
+            // Shed from apps below the limit first (distinct-
+            // app flooding drains itself), then over-limit
+            // apps; an app exactly at its limit keeps its
+            // history so flooding cannot reset it.
             if let Some(pos) = self
                 .recent_shows
                 .iter()
-                .position(|(app, _)| counts.get(app.as_str()).copied().unwrap_or(0) > limit)
+                .position(|(app, _)| counts.get(app.as_str()).copied().unwrap_or(0) < limit)
+                .or_else(|| {
+                    self.recent_shows
+                        .iter()
+                        .position(|(app, _)| counts.get(app.as_str()).copied().unwrap_or(0) > limit)
+                })
             {
                 self.recent_shows.remove(pos);
             } else {

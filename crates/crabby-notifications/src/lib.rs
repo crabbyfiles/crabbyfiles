@@ -75,9 +75,9 @@ pub use model::{
     DIGEST_APP_NAME,
 };
 pub use persist::{
-    acquire_store_lock, acquire_store_lock_with_timeout, deserialize, load, merge_centers, save,
-    serialize, store_entry_exists, store_fingerprint, store_lock_path, StoreFingerprint, StoreLock,
-    StoreSync, STORE_LOCK_TIMEOUT,
+    acquire_store_lock, acquire_store_lock_with_timeout, deserialize, load, load_if_present,
+    merge_centers, save, serialize, store_entry_exists, store_fingerprint, store_lock_path,
+    StoreFingerprint, StoreLock, StoreSync, STORE_LOCK_TIMEOUT,
 };
 pub use platform_bridge::{all_bridges, BridgeInfo, BridgeStatus};
 pub use png::{encode_png_argb, encode_png_rgba};
@@ -90,7 +90,7 @@ pub use post::{
 };
 pub use schedule::{
     days_label, days_tag, discover_offset_min, parse_days, parse_env_offset_secs,
-    parse_offset_hhmm, weekday_minute_from_unix, FocusSchedule, ScheduleSet,
+    parse_offset_hhmm, schedule_name_key, weekday_minute_from_unix, FocusSchedule, ScheduleSet,
 };
 pub use sound::{
     chime_pcm, chime_pcm_at, chime_wav, chime_wav_at, find_in_path, find_theme_sound, host_os,

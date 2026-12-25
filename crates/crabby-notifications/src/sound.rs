@@ -94,17 +94,24 @@ pub fn host_os() -> SoundOs {
 /// unrecognised value keeps the default (enabled) — only an
 /// explicit off word disables.
 pub fn sound_enabled_for_env_value(value: Option<&str>) -> bool {
+    // Fail closed: an unrecognised explicit value (typo'd
+    // "disabled"/"of") disables rather than silently
+    // leaving sound on against the operator's intent.
     match value {
         None => true,
-        Some(v) => !matches!(
+        Some(v) => matches!(
             v.trim().to_ascii_lowercase().as_str(),
-            "off" | "0" | "false" | "no"
+            "" | "on" | "1" | "true" | "yes"
         ),
     }
 }
 
 pub fn sound_enabled_from_env() -> bool {
-    sound_enabled_for_env_value(std::env::var("CRABBY_NOTIFICATIONS_SOUND").ok().as_deref())
+    match std::env::var("CRABBY_NOTIFICATIONS_SOUND") {
+        Ok(v) => sound_enabled_for_env_value(Some(&v)),
+        Err(std::env::VarError::NotPresent) => true,
+        Err(std::env::VarError::NotUnicode(_)) => false,
+    }
 }
 
 /// Longest accepted output-device name (Pulse sink names and
@@ -977,10 +984,27 @@ fn finish_plan(mut child: std::process::Child, plan: PlayPlan) -> Result<(), Str
 
 impl SoundRunner for OsRunner {
     fn start(&mut self, plan: PlayPlan) -> Result<String, String> {
+        // In-flight cap: coalescing by attempt time alone let
+        // ~50 hung players/threads stack up at the critical
+        // interval. Excess starts refuse honestly.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+        const MAX_IN_FLIGHT_PLAYERS: usize = 4;
+        if IN_FLIGHT.fetch_add(1, Ordering::SeqCst) >= MAX_IN_FLIGHT_PLAYERS {
+            IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+            return Err("too many sound players already running".into());
+        }
         let via = plan.via.clone();
-        let child = spawn_plan(&plan)?;
+        let child = match spawn_plan(&plan) {
+            Ok(child) => child,
+            Err(e) => {
+                IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+                return Err(e);
+            }
+        };
         std::thread::spawn(move || {
             let _ = finish_plan(child, plan);
+            IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
         });
         Ok(via)
     }
@@ -1009,7 +1033,7 @@ pub enum SoundOutcome {
 impl SoundOutcome {
     pub fn label(&self) -> String {
         match self {
-            SoundOutcome::Played { via } => format!("sound played ({via})"),
+            SoundOutcome::Played { via } => format!("sound started ({via})"),
             SoundOutcome::Coalesced => "sound coalesced with the previous notification".into(),
             SoundOutcome::Silent(why) => format!("no sound ({why})"),
             SoundOutcome::Disabled => "sound disabled (--no-sound or environment)".into(),
