@@ -757,7 +757,13 @@ static MACRO_EXTENSIONS: &[&str] = &[
 ];
 
 fn normalize_extension(ext: &str) -> String {
-    ext.trim().trim_start_matches('.').to_ascii_lowercase()
+    // Trailing dots/spaces are stripped by Win32 from the whole
+    // component, so `exe.` / `exe ` name the same type as `exe`;
+    // they must not normalize to an unknown (safe-looking) type.
+    ext.trim()
+        .trim_start_matches('.')
+        .trim_end_matches(['.', ' '])
+        .to_ascii_lowercase()
 }
 
 /// Registry row for an extension (case-insensitive, leading dot
@@ -856,9 +862,16 @@ pub struct NameIdentification {
     pub macro_enabled: bool,
 }
 
-/// Identify a file by name only (no filesystem access).
+/// Identify a file by name only (no filesystem access). The
+/// name is judged after stripping trailing dots/spaces: Win32
+/// removes them from a component before resolving its type, so
+/// `invoice.pdf.exe.` opens as an executable and must warn as
+/// one (the same rule `namecheck` flags and archive extraction
+/// refuses), not as an unknown type. `file_name` in the result
+/// keeps the original spelling.
 pub fn identify_name(file_name: &str) -> NameIdentification {
-    let lower = file_name.to_ascii_lowercase();
+    let effective = file_name.trim_end_matches(['.', ' ']);
+    let lower = effective.to_ascii_lowercase();
     let mut out = NameIdentification {
         file_name: file_name.to_string(),
         extension: None,
@@ -877,21 +890,21 @@ pub fn identify_name(file_name: &str) -> NameIdentification {
         out.category = *category;
         out.description = Some((*description).to_string());
         // Still record the plain extension for override lookup.
-        out.extension = plain_extension(file_name);
+        out.extension = plain_extension(effective);
         return out;
     }
     // Compound extension wins over the final component.
     for row in COMPOUND_TABLE {
         if lower.ends_with(&format!(".{}", row.extension)) {
             out.compound_extension = Some(row.extension.to_string());
-            out.extension = plain_extension(file_name);
+            out.extension = plain_extension(effective);
             out.mime = Some(row.mime.to_string());
             out.category = row.category;
             out.description = Some(row.description.to_string());
             return out;
         }
     }
-    out.extension = plain_extension(file_name);
+    out.extension = plain_extension(effective);
     if let Some(ext) = &out.extension {
         out.dangerous = is_dangerous_extension(ext);
         out.macro_enabled = is_macro_extension(ext);
@@ -905,7 +918,7 @@ pub fn identify_name(file_name: &str) -> NameIdentification {
         // or a different category than the inner claim). Plain
         // version dots (`lib.so.1`, `backup.2026.zip`) and
         // compound archives are not double extensions.
-        if let Some(stem) = file_name.rsplit_once('.').map(|(stem, _)| stem) {
+        if let Some(stem) = effective.rsplit_once('.').map(|(stem, _)| stem) {
             if let Some(inner) = plain_extension(stem) {
                 let inner_known = type_info_for_extension(&inner).is_some();
                 let outer_row = type_info_for_extension(ext);
@@ -3078,6 +3091,51 @@ mod tests {
         assert!(is_dangerous_extension(".BAT"));
         assert!(!is_dangerous_extension("pdf"));
         assert!(is_macro_extension("xlsm"));
+    }
+
+    #[test]
+    fn identify_name_trailing_dots_and_spaces_do_not_hide_extension() {
+        // Win32 strips trailing dots/spaces from a component, so
+        // `invoice.pdf.exe.` and `invoice.pdf.exe ` open as the
+        // executable they spell (the same rule namecheck flags
+        // and archive extraction refuses). Identification must
+        // judge the stripped name, not report an unknown type
+        // with no danger warning.
+        for name in ["invoice.pdf.exe.", "invoice.pdf.exe ", "invoice.pdf.exe. ."] {
+            let trap = identify_name(name);
+            assert_eq!(trap.extension.as_deref(), Some("exe"), "{name:?}");
+            assert!(trap.dangerous, "{name:?}");
+            assert_eq!(
+                trap.double_extension,
+                Some(("pdf".to_string(), "exe".to_string())),
+                "{name:?}"
+            );
+            assert!(identify(name, None).is_dangerous(), "{name:?}");
+        }
+        let installer = identify_name("setup.MSI...");
+        assert_eq!(installer.extension.as_deref(), Some("msi"));
+        assert!(installer.dangerous);
+
+        let macro_doc = identify_name("report.docm.");
+        assert!(macro_doc.macro_enabled);
+        assert!(!macro_doc.dangerous);
+
+        let tar = identify_name("backup.tar.gz.");
+        assert_eq!(tar.compound_extension.as_deref(), Some("tar.gz"));
+        assert_eq!(tar.extension.as_deref(), Some("gz"));
+
+        let photo = identify_name("photo.jpg ");
+        assert_eq!(photo.extension.as_deref(), Some("jpg"));
+        assert_eq!(photo.mime.as_deref(), Some("image/jpeg"));
+
+        // Stripping must not invent an extension where none is.
+        assert_eq!(identify_name("file.").extension, None);
+        assert_eq!(identify_name("...").extension, None);
+        assert!(!identify_name("notes.").dangerous);
+
+        assert!(is_dangerous_extension("exe."));
+        assert!(is_macro_extension(".docm "));
+        assert_eq!(mime_for_extension("png."), Some("image/png"));
     }
 
     #[test]
