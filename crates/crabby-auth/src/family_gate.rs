@@ -239,6 +239,11 @@ pub enum GateVerdict {
     /// allowlist was never consulted for the requested app.
     /// Fail closed for launch; never blocks sign-in.
     UnknownApp,
+    /// Launch verdict only: the snapshot checked a different
+    /// category than the launch's, so the category limits
+    /// were never consulted for this launch. Fail closed
+    /// for launch; never blocks sign-in.
+    UnknownCategory,
 }
 
 impl GateVerdict {
@@ -264,6 +269,7 @@ impl GateVerdict {
             GateVerdict::Blocked(_)
                 | GateVerdict::AppNotAllowed
                 | GateVerdict::UnknownApp
+                | GateVerdict::UnknownCategory
                 | GateVerdict::Stale { was_blocking: true }
         )
     }
@@ -299,6 +305,10 @@ impl GateVerdict {
                 "Family limits have not checked this app, so it cannot launch yet. \
                  Ask a parent to review the allowed-apps list.",
             ),
+            GateVerdict::UnknownCategory => Some(
+                "Family limits have not checked this category, so it cannot launch yet. \
+                 Ask a parent to review the category limits.",
+            ),
             GateVerdict::Stale { was_blocking: true } => Some(
                 "Family limits were in effect at the last check and have not been \
                  refreshed, so sign-in stays paused. Ask a parent to review the limits.",
@@ -306,6 +316,45 @@ impl GateVerdict {
             _ => None,
         }
     }
+}
+
+/// Names that differ only by case or combining marks are
+/// plausibly the same child under a different normalization
+/// (writer NFC vs reader NFD, case-insensitive account
+/// system): that mismatch must fail closed, not read as
+/// "a different child, no limits apply".
+fn near_match_name(a: &str, b: &str) -> bool {
+    fn fold(s: &str) -> String {
+        // Strip combining marks and fold common precomposed
+        // Latin letters to their base, so NFC "Renée" and
+        // NFD "Rene\u{301}e" fold alike. Not full Unicode
+        // normalization (no such dep); exact match remains
+        // the only pass, this only widens the fail-closed
+        // near-match net.
+        let mut out = String::new();
+        for c in s.chars().flat_map(|c| c.to_lowercase()) {
+            match c {
+                '\u{0300}'..='\u{036f}' => {}
+                'à'..='å' => out.push('a'),
+                'è'..='ë' => out.push('e'),
+                'ì'..='ï' => out.push('i'),
+                'ò'..='ö' | 'ø' => out.push('o'),
+                'ù'..='ü' => out.push('u'),
+                'ý' | 'ÿ' => out.push('y'),
+                'ñ' => out.push('n'),
+                'ç' => out.push('c'),
+                'ß' => out.push_str("ss"),
+                'æ' => out.push_str("ae"),
+                'œ' => out.push_str("oe"),
+                'đ' => out.push('d'),
+                'ł' => out.push('l'),
+                'þ' => out.push_str("th"),
+                _ => out.push(c),
+            }
+        }
+        out
+    }
+    a != b && fold(a) == fold(b)
 }
 
 impl FamilyGate {
@@ -346,6 +395,9 @@ impl FamilyGate {
             return GateVerdict::Stale { was_blocking: true };
         }
         if child != self.child {
+            if near_match_name(child, &self.child) {
+                return GateVerdict::Stale { was_blocking: true };
+            }
             return GateVerdict::NoProfile;
         }
         if !valid_date(date) || hour > 23 {
@@ -396,6 +448,9 @@ impl FamilyGate {
             return GateVerdict::Stale { was_blocking: true };
         }
         if child != self.child {
+            if near_match_name(child, &self.child) {
+                return GateVerdict::Stale { was_blocking: true };
+            }
             return GateVerdict::NoProfile;
         }
         if !valid_date(date) || hour > 23 {
@@ -551,6 +606,32 @@ impl FamilyGate {
             .unrefreshed()
         {
             return GateVerdict::Stale { was_blocking: true };
+        }
+        verdict
+    }
+}
+
+impl FamilyGate {
+    /// [`Self::evaluate_launch`] plus the launch's category:
+    /// when the snapshot recorded a checked category and the
+    /// launch's category differs (or is unknown), the
+    /// category limits were never consulted for this launch
+    /// and the verdict is [`GateVerdict::UnknownCategory`]
+    /// for an otherwise-allowed launch.
+    pub fn evaluate_launch_category(
+        &self,
+        child: &str,
+        date: &str,
+        hour: u8,
+        app: &str,
+        category: Option<&str>,
+    ) -> GateVerdict {
+        let verdict = self.evaluate_launch(child, date, hour, app);
+        if matches!(verdict, GateVerdict::Allowed { .. })
+            && self.category.is_some()
+            && category != self.category.as_deref()
+        {
+            return GateVerdict::UnknownCategory;
         }
         verdict
     }
@@ -867,6 +948,28 @@ pub fn load_family_gate(path: &Path) -> std::io::Result<FamilyGate> {
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let flags = 0x0100 | 0x0004;
         options.custom_flags(flags);
+    }
+    // Parent directory trust, as in lock_policy: a
+    // symlinked or group/world-writable parent lets another
+    // user replace the verdict file whole (a planted 0600
+    // `allowed` with a fresh stamp), which the file mode
+    // check cannot see. Owner is not pinned: the greeter
+    // reads a child-owned gate as a different uid.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let parent_ok = std::fs::symlink_metadata(parent)
+            .is_ok_and(|pmd| pmd.is_dir() && pmd.permissions().mode() & 0o022 == 0);
+        if !parent_ok {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "family gate parent directory is a symlink or writable by others",
+            ));
+        }
     }
     let file = options.open(path)?;
     let metadata = file.metadata()?;
@@ -1606,6 +1709,13 @@ mod tests {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            // Loader refuses group/world-writable parents;
+            // test umask may create 0770.
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         dir
     }
 
@@ -1884,5 +1994,41 @@ mod auth3_tests {
             assert!(verdict.blocks_login());
             assert!(verdict.reason().is_some(), "{decision:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod auth4_tests {
+    use super::*;
+    fn gate(decision: &str, category: &str, app: &str) -> FamilyGate {
+        parse_family_gate(&format!(
+            "crabby-family-gate 3\nchild\tRenée\ndate\t2026-12-18\nhour\t21\ndecision\t{decision}\nremaining-mins\t{}\ncategory\t{category}\napp\t{app}\nwriter-pid\t4242\nupdated-epoch-secs\t1000000\n",
+            if decision == "allowed" { "45" } else { "none" }
+        ))
+        .unwrap()
+    }
+    #[test]
+    fn auth4_near_match_child_fails_closed() {
+        let g = gate("bedtime", "none", "none");
+        assert!(g.evaluate("renée", "2026-12-18", 21).blocks_login());
+        assert!(g.evaluate("Rene\u{0301}e", "2026-12-18", 21).blocks_login());
+        assert_eq!(
+            g.evaluate("other", "2026-12-18", 21),
+            GateVerdict::NoProfile
+        );
+    }
+    #[test]
+    fn auth4_category_binding_for_launch() {
+        let g = gate("allowed", "games", "Paint");
+        assert_eq!(
+            g.evaluate_launch_category("Renée", "2026-12-18", 21, "Paint", Some("school")),
+            GateVerdict::UnknownCategory
+        );
+        assert!(GateVerdict::UnknownCategory.blocks_launch());
+        assert!(!GateVerdict::UnknownCategory.blocks_login());
+        assert!(matches!(
+            g.evaluate_launch_category("Renée", "2026-12-18", 21, "Paint", Some("games")),
+            GateVerdict::Allowed { .. }
+        ));
     }
 }

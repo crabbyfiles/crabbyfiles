@@ -76,8 +76,9 @@ impl SecretAnswer {
             return false;
         }
         let mut buf = [0u8; 4];
-        self.bytes
-            .extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        let encoded = c.encode_utf8(&mut buf).as_bytes().to_vec();
+        wipe(&mut buf);
+        self.bytes.extend_from_slice(&encoded);
         true
     }
     pub fn backspace(&mut self) -> bool {
@@ -123,7 +124,8 @@ impl Default for SecretAnswer {
 
 impl fmt::Debug for SecretAnswer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "SecretAnswer(<redacted, {} chars>)", self.char_len())
+        // No length: masked-dot count is UI state, not log data.
+        write!(f, "SecretAnswer(<redacted>)")
     }
 }
 
@@ -357,7 +359,7 @@ fn validate_start(cmd: &[String], env: &[String]) -> Result<()> {
     for entry in env {
         // Env values can carry tokens: never echo an entry into
         // an error that may be logged or displayed.
-        let (key, _) = entry
+        let (key, value) = entry
             .split_once('=')
             .ok_or_else(|| GreetdError::Invalid("env entry is not KEY=VALUE".into()))?;
         let mut chars = key.chars();
@@ -401,6 +403,21 @@ fn validate_start(cmd: &[String], env: &[String]) -> Result<()> {
             || key.starts_with("DOTNET_")
             || key.starts_with("CORECLR_")
             || key.starts_with("AWS_")
+            || key.starts_with("PROMPT_")
+            || key.starts_with("ERL_")
+            || key.starts_with("ASAN_")
+            || key.starts_with("UBSAN_")
+            || key.starts_with("MSAN_")
+            || key.starts_with("TSAN_")
+            || key.starts_with("LSAN_")
+            || key.starts_with("NPM_CONFIG_")
+            || key.starts_with("npm_config_")
+            || key.starts_with("CARGO_")
+            || key.starts_with("GBM_")
+            || key.starts_with("__EGL")
+            || key.starts_with("VDPAU_")
+            || key.starts_with("GCOV_")
+            || key.starts_with("RUST")
             || key.starts_with("GOOGLE_")
             || matches!(
                 key,
@@ -516,9 +533,19 @@ fn validate_start(cmd: &[String], env: &[String]) -> Result<()> {
                     | "GST_PLUGIN_SCANNER"
                     | "GDK_PIXBUF_MODULE_FILE"
                     | "LIBVA_DRIVERS_PATH"
+                    | "PROMPT_COMMAND"
+                    | "TCLLIBPATH"
+                    | "R_PROFILE"
+                    | "R_ENVIRON"
+                    | "LLVM_PROFILE_FILE"
+                    | "MFLAGS"
+                    | "RUSTFLAGS"
+                    | "RUSTDOCFLAGS"
             );
         if !key_ok
             || (loader_var && key != "XDG_SESSION_TYPE")
+            || (key == "XDG_SESSION_TYPE"
+                && !matches!(value, "wayland" | "x11" | "tty" | "mir" | "unspecified"))
             || entry.len() > 8192
             || entry
                 .chars()
@@ -535,7 +562,23 @@ fn validate_start(cmd: &[String], env: &[String]) -> Result<()> {
 }
 
 fn encode_request(req: &GreetdRequest) -> Result<Vec<u8>> {
-    let mut json = String::with_capacity(MAX_PAYLOAD);
+    // Size the buffer to the request (escaped worst case)
+    // instead of preallocating the 256 KiB payload cap for
+    // every cancel: pre-login memory churn, and a realloc
+    // would copy a secret frame.
+    let capacity = match req {
+        GreetdRequest::CreateSession { username } => username.len() * 6 + 64,
+        GreetdRequest::PostAnswer(AuthAnswer::Visible(v)) => v.len() * 6 + 64,
+        GreetdRequest::PostAnswer(AuthAnswer::Secret(v)) => v.bytes.len() * 6 + 64,
+        GreetdRequest::PostAnswer(AuthAnswer::None) => 64,
+        GreetdRequest::StartSession { cmd, env } => cmd
+            .iter()
+            .chain(env.iter())
+            .fold(64usize, |a, s| a.saturating_add(s.len() * 6 + 3)),
+        GreetdRequest::CancelSession => 64,
+    }
+    .min(MAX_PAYLOAD);
+    let mut json = String::with_capacity(capacity);
     match req {
         GreetdRequest::CreateSession { username } => {
             validate_username(username)?;
@@ -921,7 +964,17 @@ pub enum ConversationEvent {
 pub struct GreetdConversation {
     state: ConversationState,
     prompts: usize,
+    /// Cumulative PAM auth failures on this connection.
+    /// PAM faillock owns real lockout, but the client must
+    /// not offer unbounded guessing cycles if faillock is
+    /// absent/misconfigured: `begin` refuses past the cap
+    /// and the greeter must reconnect (and ideally delay).
+    failed_attempts: usize,
 }
+
+/// Auth failures allowed per connection before `begin`
+/// refuses further attempts.
+pub const MAX_FAILED_ATTEMPTS: usize = 10;
 
 impl Default for GreetdConversation {
     fn default() -> Self {
@@ -934,14 +987,23 @@ impl GreetdConversation {
         GreetdConversation {
             state: ConversationState::Idle,
             prompts: 0,
+            failed_attempts: 0,
         }
     }
     pub fn state(&self) -> ConversationState {
         self.state
     }
+    pub fn failed_attempts(&self) -> usize {
+        self.failed_attempts
+    }
 
     pub fn begin(&mut self, username: &str) -> Result<()> {
         validate_username(username)?;
+        if self.failed_attempts >= MAX_FAILED_ATTEMPTS {
+            return Err(GreetdError::Invalid(
+                "too many failed attempts on this connection; reconnect after a delay".into(),
+            ));
+        }
         match self.state {
             // Not Failed: a protocol/transport failure desyncs
             // the stream, and a stale queued response (e.g. a
@@ -974,6 +1036,17 @@ impl GreetdConversation {
         // Validate content here, not only in encode: an answer
         // refused after mark_answer_sent would consume the
         // prompt with nothing sent, wedging the conversation.
+        // An empty secret/visible answer consumes a PAM
+        // (faillock) attempt on a stray Enter; refuse locally.
+        match answer {
+            AuthAnswer::Secret(s) if s.is_empty() => {
+                return Err(GreetdError::Invalid("empty secret answer".into()));
+            }
+            AuthAnswer::Visible(s) if s.is_empty() => {
+                return Err(GreetdError::Invalid("empty visible answer".into()));
+            }
+            _ => {}
+        }
         if let AuthAnswer::Visible(s) = answer {
             if s.len() > MAX_ANSWER
                 || s.chars()
@@ -1092,6 +1165,7 @@ impl GreetdConversation {
                     && matches!(self.state, ConversationState::Authenticating { .. })
                 {
                     self.state = ConversationState::AuthFailed;
+                    self.failed_attempts = self.failed_attempts.saturating_add(1);
                     Ok(ConversationEvent::AuthFailed { description })
                 } else {
                     self.state = ConversationState::Failed;
@@ -1117,14 +1191,93 @@ impl GreetdConversation {
 pub struct GreetdClient<S: Read + Write> {
     stream: S,
     conversation: GreetdConversation,
+    /// Overall per-request deadline. Per-syscall socket
+    /// timeouts alone let a trickling peer (1 byte per
+    /// timeout window) hold a frame indefinitely.
+    deadline: std::time::Duration,
 }
 
 impl<S: Read + Write> GreetdClient<S> {
     pub fn new(stream: S) -> Self {
+        Self::with_deadline(stream, std::time::Duration::from_secs(120))
+    }
+    pub fn with_deadline(stream: S, deadline: std::time::Duration) -> Self {
         GreetdClient {
             stream,
             conversation: GreetdConversation::new(),
+            deadline: deadline.clamp(
+                std::time::Duration::from_secs(1),
+                std::time::Duration::from_secs(600),
+            ),
         }
+    }
+    fn write_all_deadline(&mut self, mut buf: &[u8]) -> io::Result<()> {
+        let end = std::time::Instant::now() + self.deadline;
+        while !buf.is_empty() {
+            match self.stream.write(buf) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "greetd stream closed on write",
+                    ));
+                }
+                Ok(n) => buf = &buf[n..],
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut
+                        || e.kind() == io::ErrorKind::Interrupted =>
+                {
+                    if std::time::Instant::now() >= end {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "greetd request deadline exceeded",
+                        ));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+            if std::time::Instant::now() >= end && !buf.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "greetd request deadline exceeded",
+                ));
+            }
+        }
+        self.stream.flush()
+    }
+    fn read_exact_deadline(&mut self, buf: &mut [u8], end: std::time::Instant) -> io::Result<()> {
+        let mut filled = 0;
+        while filled < buf.len() {
+            match self.stream.read(&mut buf[filled..]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "greetd stream closed mid-frame",
+                    ));
+                }
+                Ok(n) => filled += n,
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut
+                        || e.kind() == io::ErrorKind::Interrupted =>
+                {
+                    if std::time::Instant::now() >= end {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "greetd response deadline exceeded",
+                        ));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+            if std::time::Instant::now() >= end && filled < buf.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "greetd response deadline exceeded",
+                ));
+            }
+        }
+        Ok(())
     }
     pub fn state(&self) -> ConversationState {
         self.conversation.state()
@@ -1148,11 +1301,9 @@ impl<S: Read + Write> GreetdClient<S> {
             _ => {}
         }
         drop(req);
-        let write_result = self
-            .stream
-            .write_all(&frame)
-            .and_then(|_| self.stream.flush());
+        let write_result = self.write_all_deadline(&frame);
         wipe(&mut frame);
+        wipe_spare(&mut frame);
         if let Err(e) = write_result {
             self.conversation.mark_transport_failed();
             return Err(GreetdError::Io(e));
@@ -1168,8 +1319,11 @@ impl<S: Read + Write> GreetdClient<S> {
     }
 
     fn read_response(&mut self) -> Result<GreetdResponse> {
+        // One deadline for prefix+payload: a trickling peer
+        // cannot reset the clock per byte.
+        let end = std::time::Instant::now() + self.deadline;
         let mut prefix = [0u8; 4];
-        self.stream.read_exact(&mut prefix)?;
+        self.read_exact_deadline(&mut prefix, end)?;
         let len = u32::from_ne_bytes(prefix) as usize;
         if len == 0 || len > MAX_PAYLOAD {
             return Err(GreetdError::Protocol(format!(
@@ -1177,11 +1331,12 @@ impl<S: Read + Write> GreetdClient<S> {
             )));
         }
         let mut payload = vec![0u8; len];
-        let read = self.stream.read_exact(&mut payload);
+        let read = self.read_exact_deadline(&mut payload, end);
         let decoded = read
             .map_err(GreetdError::from)
             .and_then(|()| decode_response(&payload));
         wipe(&mut payload);
+        wipe_spare(&mut payload);
         decoded
     }
 
@@ -1235,11 +1390,9 @@ impl<S: Read + Write> GreetdClient<S> {
         // Bypass on_response: state is already Cancelled, and the
         // only legal reply is success.
         let mut frame = encode_request(&GreetdRequest::CancelSession)?;
-        let result = self
-            .stream
-            .write_all(&frame)
-            .and_then(|_| self.stream.flush());
+        let result = self.write_all_deadline(&frame);
         wipe(&mut frame);
+        wipe_spare(&mut frame);
         // Any failure here leaves the cancel reply unconsumed:
         // the stream is desynced, so mark Failed (begin()
         // refuses reuse) rather than cleanly Cancelled.
@@ -1395,11 +1548,29 @@ impl GreetdClient<std::os::unix::net::UnixStream> {
                 }
             }
         }
-        let stream = std::os::unix::net::UnixStream::connect(path)?;
-        // PAM can legitimately take a while (faillock delay,
-        // smartcard, network auth); bound it generously rather
-        // than hanging the greeter forever.
-        let timeout = Some(std::time::Duration::from_secs(120));
+        // Blocking connect has no std timeout: run it on a
+        // helper thread so a stuck/full-backlog socket cannot
+        // hang the greeter indefinitely. On timeout the
+        // thread is detached; if it later connects, the
+        // stream drops and closes.
+        let connect_path = path.to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(std::os::unix::net::UnixStream::connect(&connect_path));
+        });
+        let stream = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .map_err(|_| {
+                GreetdError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "greetd connect deadline exceeded",
+                ))
+            })??;
+        // Short per-syscall timeouts; the client's overall
+        // 120s request deadline (retrying WouldBlock) is the
+        // real bound, so PAM faillock/smartcard delays still
+        // fit while a trickling peer cannot reset the clock.
+        let timeout = Some(std::time::Duration::from_secs(5));
         stream.set_read_timeout(timeout)?;
         stream.set_write_timeout(timeout)?;
         Ok(Self::new(stream))
@@ -1490,7 +1661,7 @@ mod tests {
         for ch in "hunter2\"\\".chars() {
             assert!(secret.push(ch));
         }
-        assert_eq!(format!("{secret:?}"), "SecretAnswer(<redacted, 9 chars>)");
+        assert_eq!(format!("{secret:?}"), "SecretAnswer(<redacted>)");
         assert_eq!(
             c.post_answer(AuthAnswer::Secret(secret)).unwrap(),
             ConversationEvent::Authenticated
@@ -2040,5 +2211,48 @@ mod auth3_tests {
             &["LANG=en_US.UTF-8".into(), "XDG_SESSION_TYPE=wayland".into()],
         )
         .is_ok());
+    }
+}
+
+#[cfg(test)]
+mod auth4_tests {
+    use super::*;
+    #[test]
+    fn auth4_env_and_empty_answer_and_failure_cap() {
+        let cmd = vec!["/usr/bin/crabby-shell".to_string()];
+        for env in [
+            "PROMPT_COMMAND=id",
+            "ERL_AFLAGS=-eval x",
+            "ASAN_OPTIONS=log_path=/tmp/x",
+            "npm_config_prefix=/tmp",
+            "XDG_SESSION_TYPE=evil",
+            "CARGO_BUILD_RUSTC_WRAPPER=/tmp/x",
+        ] {
+            assert!(validate_start(&cmd, &[env.into()]).is_err(), "{env}");
+        }
+        assert!(validate_start(&cmd, &["XDG_SESSION_TYPE=tty".into()]).is_ok());
+        // Empty answers refused locally.
+        let mut conv = GreetdConversation::new();
+        conv.begin("user").unwrap();
+        conv.on_response(GreetdResponse::AuthMessage {
+            kind: AuthMessageKind::Secret,
+            message: "Password:".into(),
+        })
+        .unwrap();
+        assert!(conv
+            .check_answer(&AuthAnswer::Secret(SecretAnswer::new()))
+            .is_err());
+        // Cumulative failure cap.
+        let mut conv = GreetdConversation::new();
+        for _ in 0..MAX_FAILED_ATTEMPTS {
+            conv.begin("user").unwrap();
+            conv.on_response(GreetdResponse::Error {
+                kind: GreetdErrorKind::Auth,
+                description: "no".into(),
+            })
+            .unwrap();
+        }
+        assert_eq!(conv.failed_attempts(), MAX_FAILED_ATTEMPTS);
+        assert!(conv.begin("user").is_err());
     }
 }
