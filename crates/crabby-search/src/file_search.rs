@@ -94,6 +94,9 @@ pub struct FileSearchHit {
     pub content_score: i64,
     pub recency_score: i64,
     pub snippet: Option<String>,
+    /// Credential-named file: snippet is withheld and
+    /// downstream consumers must mask like the agent path.
+    pub sensitive: bool,
 }
 
 /// Files provider backed by the persistent index. Replaces the
@@ -264,17 +267,26 @@ impl IndexedFilesProvider {
                 .search_ranked_limit(&bounded, limit.clamp(1, 1_000), now_unix);
         (
             hits.into_iter()
-                .map(|h| FileSearchHit {
-                    path: h.entry.path.to_path_buf(),
-                    name: h.entry.name().into_owned(),
-                    is_dir: h.entry.is_dir(),
-                    size: h.entry.size,
-                    modified_unix: h.entry.modified_unix,
-                    score: h.score,
-                    name_score: h.name_score,
-                    content_score: h.content_score,
-                    recency_score: h.recency_score,
-                    snippet: h.snippet.map(|s| s.text),
+                .map(|h| {
+                    let name = h.entry.name().into_owned();
+                    let sensitive = crabby_agent_types::is_sensitive_file_name(&name);
+                    FileSearchHit {
+                        path: h.entry.path.to_path_buf(),
+                        name,
+                        is_dir: h.entry.is_dir(),
+                        size: h.entry.size,
+                        modified_unix: h.entry.modified_unix,
+                        score: h.score,
+                        name_score: h.name_score,
+                        content_score: h.content_score,
+                        recency_score: h.recency_score,
+                        snippet: if sensitive {
+                            None
+                        } else {
+                            h.snippet.map(|s| s.text)
+                        },
+                        sensitive,
+                    }
                 })
                 .collect(),
             total,
@@ -1027,6 +1039,14 @@ mod tests {
             cred.preview.body.iter().all(|b| !b.contains("foxsecret")),
             "snippet must not leak credential content"
         );
+        // search_files must withhold the snippet too.
+        let (hits, _) = provider.search_files("content:foxsecret", 10, crate::now_unix());
+        for hit in &hits {
+            if hit.name == "credentials.json" {
+                assert!(hit.sensitive);
+                assert!(hit.snippet.is_none(), "snippet leaked: {:?}", hit.snippet);
+            }
+        }
         // Bounded search_files: absurd limit/query still answer.
         let (hits, _total) =
             provider.search_files(&"report ".repeat(500), usize::MAX, crate::now_unix());

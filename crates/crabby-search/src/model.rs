@@ -746,7 +746,7 @@ pub(crate) fn is_format_char(c: char) -> bool {
 fn valid_history_id(id: &str) -> bool {
     !id.is_empty()
         && id.trim() == id
-        && id.chars().count() <= MAX_ITEM_ID_CHARS
+        && id.chars().take(MAX_ITEM_ID_CHARS + 1).count() <= MAX_ITEM_ID_CHARS
         && !id.chars().any(|c| {
             c.is_control()
                 || is_format_char(c)
@@ -877,11 +877,16 @@ impl History {
         }
         let mut poisoned: std::collections::HashSet<String> = std::collections::HashSet::new();
         for line in lines.take(MAX_HISTORY_ENTRIES * 2) {
-            if line.is_empty() {
+            // A valid line is bounded (id cap + two numbers);
+            // never split a hostile megabyte of tabs into a
+            // vector before rejecting it.
+            if line.is_empty() || line.len() > MAX_ITEM_ID_CHARS * 4 + 64 {
                 continue;
             }
-            let parts: Vec<&str> = line.split('\t').collect();
-            if let [id, uses, last] = parts.as_slice() {
+            let mut parts = line.splitn(4, '\t');
+            if let (Some(id), Some(uses), Some(last), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            {
                 if !valid_history_id(id) {
                     continue;
                 }
@@ -892,10 +897,10 @@ impl History {
                     .filter(|u| *u >= 1)
                     .zip(canonical_i64(last).filter(|t| *t >= 0));
                 if let Some((uses, last)) = parsed {
-                    if poisoned.contains(*id) {
+                    if poisoned.contains(id) {
                         continue;
                     }
-                    if h.entries.remove(*id).is_some() {
+                    if h.entries.remove(id).is_some() {
                         poisoned.insert(id.to_string());
                     } else if h.entries.len() < MAX_HISTORY_ENTRIES {
                         h.entries.insert(
@@ -1021,6 +1026,35 @@ fn status_rank(status: SourceStatus) -> u8 {
     }
 }
 
+/// Bound display/scoring fields of a provider item. Scoring
+/// only ever reads the first [`MAX_FUZZY_TEXT_CHARS`] chars,
+/// so retaining megabyte subtitles/keywords/previews from a
+/// hostile provider only buys allocation churn per token.
+fn bound_item_fields(mut item: SearchItem) -> SearchItem {
+    fn cap(s: &mut String, max_chars: usize) {
+        if s.chars().take(max_chars + 1).count() > max_chars {
+            *s = s.chars().take(max_chars).collect();
+        }
+    }
+    cap(&mut item.subtitle, 1_024);
+    cap(&mut item.provider, 128);
+    item.keywords.truncate(MAX_KEYWORDS_SCORED);
+    for k in &mut item.keywords {
+        cap(k, MAX_ITEM_TITLE_CHARS);
+    }
+    cap(&mut item.preview.heading, MAX_ITEM_TITLE_CHARS);
+    item.preview.body.truncate(16);
+    for line in &mut item.preview.body {
+        cap(line, 2_048);
+    }
+    item.preview.meta.truncate(32);
+    for (k, v) in &mut item.preview.meta {
+        cap(k, 128);
+        cap(v, 1_024);
+    }
+    item
+}
+
 impl Engine {
     pub fn new(providers: Vec<Box<dyn Provider>>) -> Self {
         Self {
@@ -1063,21 +1097,40 @@ impl Engine {
             let Ok(items) = items else {
                 continue;
             };
-            for item in items {
+            // Scan budget as well as accept budget: a provider
+            // returning endless invalid items must not stall
+            // every keystroke.
+            for item in items.into_iter().take(MAX_CANDIDATES) {
                 if out.len() >= MAX_CANDIDATES {
                     break;
                 }
                 if scope.is_some_and(|s| s != item.category)
                     || !valid_history_id(&item.id)
-                    || item.title.chars().count() > MAX_ITEM_TITLE_CHARS
+                    || item.title.chars().take(MAX_ITEM_TITLE_CHARS + 1).count()
+                        > MAX_ITEM_TITLE_CHARS
                     || !item
                         .title
                         .chars()
                         .any(|c| !c.is_whitespace() && !c.is_control() && !is_format_char(c))
+                    // Action payloads are targets, never
+                    // truncated into a different target; an
+                    // oversized one rejects the item. CopyText
+                    // is exempt: Enter copies the full entry.
+                    || match &item.action {
+                        ItemAction::CopyText(_) => false,
+                        ItemAction::LaunchApp(v)
+                        | ItemAction::OpenPath(v)
+                        | ItemAction::OpenSetting(v)
+                        | ItemAction::RunAction(v)
+                        | ItemAction::ApplySavedSearch(v) => {
+                            v.chars().take(4_097).count() > 4_096
+                        }
+                        ItemAction::Info => false,
+                    }
                 {
                     continue;
                 }
-                out.push(item);
+                out.push(bound_item_fields(item));
             }
         }
         out
@@ -1856,5 +1909,72 @@ mod chief1541_lane5_tests {
         assert_eq!(relative_time(10 * 365 * 86_400, 0), "10 y ago");
         assert_eq!(relative_time(0, 2 * 365 * 86_400), "in 2 y");
         assert_eq!(relative_time(40 * 86_400, 0), "1 mo ago");
+    }
+}
+
+#[cfg(test)]
+mod resume1_hardening_tests {
+    use super::*;
+
+    fn big_item() -> SearchItem {
+        SearchItem {
+            id: "test:big".into(),
+            title: "Report".into(),
+            subtitle: "x".repeat(100_000),
+            category: Category::File,
+            keywords: vec!["y".repeat(100_000); 64],
+            provider: "p".repeat(10_000),
+            status: SourceStatus::Live,
+            action: ItemAction::Info,
+            preview: Preview {
+                heading: "h".repeat(10_000),
+                body: vec!["b".repeat(100_000); 64],
+                meta: vec![("k".repeat(10_000), "v".repeat(100_000)); 64],
+            },
+            sensitive: false,
+            rank_hint: None,
+        }
+    }
+
+    struct One(SearchItem);
+    impl Provider for One {
+        fn id(&self) -> &'static str {
+            "one"
+        }
+        fn label(&self) -> &'static str {
+            "One"
+        }
+        fn category(&self) -> Category {
+            Category::File
+        }
+        fn status(&self) -> SourceStatus {
+            SourceStatus::Live
+        }
+        fn note(&self) -> String {
+            "one".into()
+        }
+        fn items(&self, _q: &str) -> Vec<SearchItem> {
+            vec![self.0.clone()]
+        }
+    }
+
+    #[test]
+    fn provider_fields_bounded_and_history_tabs_bounded() {
+        let engine = Engine::new(vec![Box::new(One(big_item()))]);
+        let got = engine.candidates("report", None);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].subtitle.chars().count() <= 1_024);
+        assert!(got[0].keywords.len() <= 32);
+        assert!(got[0]
+            .keywords
+            .iter()
+            .all(|k| k.chars().count() <= MAX_ITEM_TITLE_CHARS));
+        assert!(got[0].preview.body.len() <= 16);
+        assert!(got[0].preview.meta.len() <= 32);
+        // Hostile tab flood: rejected without materialising it.
+        let text = format!("# crabby-search history v1\n{}\n", "\t".repeat(1_000_000));
+        assert!(History::deserialize(&text).entries.is_empty());
+        let ok = History::deserialize("# crabby-search history v1\napps:x\t1\t123\n");
+        assert_eq!(ok.entries.len(), 1);
     }
 }

@@ -1186,13 +1186,17 @@ pub fn looks_sensitive(text: &str) -> bool {
         return true;
     }
     // `Bearer <long token>` authorization headers.
-    if let Some(pos) = lower.find("bearer ") {
-        // First token after Bearer, even with log text after it.
+    // Every occurrence: a benign first "bearer x" must not
+    // shield a real token later in the same text.
+    let mut from = 0;
+    while let Some(off) = lower[from..].find("bearer ") {
+        let pos = from + off;
         let token = t[pos + 7..].trim_start();
         let token = token.split_whitespace().next().unwrap_or("");
         if token.len() >= 16 {
             return true;
         }
+        from = pos + 7;
     }
     if (lower.contains("api_key")
         || lower.contains("apikey")
@@ -1206,13 +1210,16 @@ pub fn looks_sensitive(text: &str) -> bool {
     // `api_key <value>` / `password is <value>` shapes: a
     // credential keyword followed by a long value token.
     for keyword in ["api_key", "apikey", "password", "secret", "access_token"] {
-        if let Some(pos) = lower.find(keyword) {
+        let mut from = 0;
+        while let Some(off) = lower[from..].find(keyword) {
+            let pos = from + off;
             let rest = t[pos + keyword.len()..].trim_start_matches([' ', '\t', ':', '=']);
             let rest = rest.strip_prefix("is ").unwrap_or(rest);
             let value = rest.split_whitespace().next().unwrap_or("");
             if value.len() >= 12 {
                 return true;
             }
+            from = pos + keyword.len();
         }
     }
     false
@@ -2450,6 +2457,11 @@ mod proof82_tests {
         ));
         assert!(looks_sensitive("api_key abcdefghijklmnopqrstuvwxyz"));
         assert!(looks_sensitive("password is correcthorsebatterystaple"));
+        // A benign first occurrence must not shield a later one.
+        assert!(looks_sensitive("bearer x Bearer abcdefghijklmnop"));
+        assert!(looks_sensitive(
+            "password is x password is correcthorsebatterystaple"
+        ));
         assert!(!looks_sensitive("the password field is empty"));
         assert!(!looks_sensitive("Bearer of good news"));
     }

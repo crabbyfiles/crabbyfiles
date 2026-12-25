@@ -461,6 +461,13 @@ fn valid_date_value(s: &str) -> bool {
 }
 
 fn ext_list(value: &str) -> Option<Vec<String>> {
+    // Bounded + hash dedup: a term with thousands of
+    // extensions must not turn contradiction checks
+    // quadratic. Past the cap the set is not judged.
+    if value.chars().take(4_097).count() > 4_096 {
+        return None;
+    }
+    let mut seen = std::collections::HashSet::new();
     let mut list: Vec<String> = Vec::new();
     for ext in value.to_ascii_lowercase().split(';') {
         let ext = ext.trim_start_matches('.');
@@ -470,8 +477,11 @@ fn ext_list(value: &str) -> Option<Vec<String>> {
         if ext.contains(['*', '?']) {
             return None;
         }
-        if !list.iter().any(|e| e == ext) {
+        if seen.insert(ext.to_string()) {
             list.push(ext.to_string());
+            if list.len() > 256 {
+                return None;
+            }
         }
     }
     (!list.is_empty()).then_some(list)
@@ -687,7 +697,13 @@ pub fn diagnose_query(raw: &str) -> Vec<QueryDiagnostic> {
     };
 
     for (idx, term) in terms.iter().enumerate() {
-        if term.raw.chars().count() > MAX_INDEX_TERM_CHARS {
+        // Once the diagnostic cap is full, constructing more
+        // messages/fixes only to discard them is quadratic
+        // work on a hostile repeated-term query.
+        if out.len() >= MAX_DIAGNOSTICS {
+            break;
+        }
+        if term.raw.chars().take(MAX_INDEX_TERM_CHARS + 1).count() > MAX_INDEX_TERM_CHARS {
             push(
                 &mut out,
                 diag(
@@ -849,6 +865,9 @@ pub fn diagnose_query(raw: &str) -> Vec<QueryDiagnostic> {
 }
 
 fn diagnose_contradictions(terms: &[Term], out: &mut Vec<QueryDiagnostic>) {
+    if out.len() >= MAX_DIAGNOSTICS {
+        return;
+    }
     // kind:file + kind:folder (incl. file:/folder: markers).
     let mut want_files = false;
     let mut want_folders = false;
@@ -883,9 +902,13 @@ fn diagnose_contradictions(terms: &[Term], out: &mut Vec<QueryDiagnostic>) {
         .filter_map(|t| ext_list(&t.value))
         .collect();
     if ext_sets.len() > 1 {
-        let mut common = ext_sets[0].clone();
+        let mut common: std::collections::HashSet<String> = ext_sets[0].iter().cloned().collect();
         for set in &ext_sets[1..] {
+            let set: std::collections::HashSet<&String> = set.iter().collect();
             common.retain(|e| set.contains(e));
+            if common.is_empty() {
+                break;
+            }
         }
         if common.is_empty() {
             push(
@@ -1491,5 +1514,22 @@ mod tests {
                 assert!(seen.insert(r.query.clone()), "query: {query}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod resume1_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_terms_and_ext_sets_stay_bounded() {
+        let diags = diagnose_query(&"exts:pdf ".repeat(1820));
+        assert_eq!(diags.len(), MAX_DIAGNOSTICS);
+        assert!(diags[0].fix.is_some() || diags.iter().any(|d| d.fix.is_some()));
+        // Small disjoint ext sets still contradict.
+        let diags = diagnose_query("ext:pdf ext:docx");
+        assert!(diags
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::ContradictoryFilters));
     }
 }

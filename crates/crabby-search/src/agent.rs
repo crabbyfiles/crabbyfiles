@@ -1549,12 +1549,28 @@ impl AgentApi {
             searches: saved
                 .list()
                 .into_iter()
-                .map(|s| SavedSearchView {
-                    name: s.name,
-                    query: s.query,
-                    created_unix: s.created_unix,
-                    last_run_unix: s.last_run_unix,
-                    run_count: s.run_count,
+                .map(|s| {
+                    // Same mask as the query path: listing must
+                    // not leak a credential-shaped name/query to
+                    // a caller without can_read_sensitive.
+                    let mask = !self.permissions.can_read_sensitive
+                        && (crate::providers::looks_sensitive(&s.name)
+                            || crate::providers::looks_sensitive(&s.query));
+                    SavedSearchView {
+                        name: if mask {
+                            "Sensitive entry (hidden)".into()
+                        } else {
+                            s.name
+                        },
+                        query: if mask {
+                            "Hidden without the sensitive-content permission".into()
+                        } else {
+                            s.query
+                        },
+                        created_unix: s.created_unix,
+                        last_run_unix: s.last_run_unix,
+                        run_count: s.run_count,
+                    }
                 })
                 .collect(),
         })
@@ -2666,6 +2682,16 @@ mod tests {
         let views = facade.query("saved:token", 10, NOW).unwrap();
         assert_eq!(views[0].title, "Sensitive entry (hidden)");
         assert!(facade.execute("saved:Token hunt", true, NOW).is_err());
+        // Listing must mask too, not leak name/query verbatim.
+        let listed = facade.list_saved_searches(NOW).unwrap();
+        assert!(listed
+            .searches
+            .iter()
+            .all(|s| !s.name.contains("Token") && !s.query.contains("hunter2")));
+        assert!(listed
+            .searches
+            .iter()
+            .any(|s| s.name == "Sensitive entry (hidden)"));
     }
 }
 

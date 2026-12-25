@@ -309,21 +309,20 @@ pub fn build_overlay_chips(
             ));
         }
     }
-    // Bound diagnostics without ever collapsing a fix chip:
-    // keep every actionable chip, bound only the info ones.
-    let diagnostic_chips = {
-        let (actionable, info): (Vec<_>, Vec<_>) = diagnostic_chips
-            .into_iter()
-            .partition(|chip| chip.action.is_some());
-        let mut kept = bound_chips(info, MAX_DIAGNOSTIC_CHIPS);
-        kept.extend(actionable);
-        kept
-    };
+    // Bound the whole diagnostic row (info + fix pairs) in
+    // report order; overflow collapses to a +N chip. Keeping
+    // every fix unbounded broke the Alt+1..8 contract.
+    let diagnostic_chips = bound_chips(diagnostic_chips, MAX_DIAGNOSTIC_CHIPS * 2);
+    let diag_actions = diagnostic_chips
+        .iter()
+        .filter(|c| c.action.is_some())
+        .count();
+    let recovery_cap = MAX_RECOVERY_CHIPS.min(8usize.saturating_sub(diag_actions));
 
     // --- zero-result recovery ---
     let mut recovery: Vec<OverlayChip> = Vec::new();
     if result_count == 0 {
-        if filter.is_some() && unfiltered_count > 0 {
+        if filter.is_some() && unfiltered_count > 0 && recovery_cap > 0 {
             recovery.push(OverlayChip::actionable(
                 clean_label(&format!(
                     "Show all categories ({unfiltered_count} match{})",
@@ -334,7 +333,7 @@ pub fn build_overlay_chips(
             ));
         }
         for relaxation in &report.relaxations {
-            if recovery.len() >= MAX_RECOVERY_CHIPS {
+            if recovery.len() >= recovery_cap {
                 break;
             }
             let query = with_scope(explanation.scope, &relaxation.query);
@@ -351,7 +350,7 @@ pub fn build_overlay_chips(
         }
         if !explanation.is_browse {
             for suggestion in suggest_corrections(raw, suggestion_titles) {
-                if recovery.len() >= MAX_RECOVERY_CHIPS {
+                if recovery.len() >= recovery_cap {
                     break;
                 }
                 recovery.push(OverlayChip::actionable(
@@ -589,5 +588,17 @@ mod tests {
         let chips = build_overlay_chips("=128*46", 1, 1, None, &[]);
         assert!(chips.diagnostics.is_empty(), "{:?}", chips.diagnostics);
         assert_eq!(chips.explanation[0].label, "In Calculator");
+    }
+}
+
+#[cfg(test)]
+mod resume1_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn diagnostic_chips_and_actions_bounded() {
+        let chips = build_overlay_chips(&"exts:pdf ".repeat(16), 0, 0, None, &[]);
+        assert!(chips.diagnostics.len() <= MAX_DIAGNOSTIC_CHIPS * 2);
+        assert!(chips.actions().len() <= 8, "{:?}", chips.actions());
     }
 }

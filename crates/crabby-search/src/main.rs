@@ -1458,27 +1458,86 @@ fn draw_preview(
 /// Resolve a bare program name next to this executable first
 /// (suite siblings), then PATH. Absolute/relative argv[0]
 /// passes through unchanged.
+fn is_executable_file(p: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(p) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn resolve_program(program: &str) -> Option<PathBuf> {
     if program.contains('/') {
         let p = PathBuf::from(program);
-        return p.is_file().then_some(p);
+        return is_executable_file(&p).then_some(p);
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join(program);
-            if sibling.is_file() {
-                return Some(sibling);
-            }
-            let sibling_exe = dir.join(format!("{program}.exe"));
-            if sibling_exe.is_file() {
-                return Some(sibling_exe);
+    // Sibling preference is for Crabby suite binaries only:
+    // a planted `systemctl`/`gio` beside this executable must
+    // not become the system-action program.
+    if program.starts_with("crabby-") {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let sibling = dir.join(program);
+                if is_executable_file(&sibling) {
+                    return Some(sibling);
+                }
+                let sibling_exe = dir.join(format!("{program}.exe"));
+                if is_executable_file(&sibling_exe) {
+                    return Some(sibling_exe);
+                }
             }
         }
     }
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
+        // Empty/relative PATH entries mean cwd: never resolve
+        // a system program from wherever we were launched.
+        .filter(|d| d.is_absolute())
         .map(|d| d.join(program))
-        .find(|p| p.is_file())
+        .find(|p| is_executable_file(p))
+}
+
+/// A trash dir is only emptied when it really is
+/// `<home>/.local/share/Trash/{files,info}`: none of the
+/// last four components may be a symlink, so a planted
+/// `Trash/files -> ~/Documents` cannot turn Empty Trash
+/// into recursive deletion outside Trash. (A symlinked
+/// home itself stays fine; only the trash tail is checked.)
+fn trash_dir_ok(dir: &str) -> bool {
+    let path = std::path::Path::new(dir);
+    let comps: Vec<String> = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    if comps.len() < 5
+        || comps[comps.len() - 4] != ".local"
+        || comps[comps.len() - 3] != "share"
+        || comps[comps.len() - 2] != "Trash"
+        || !matches!(comps[comps.len() - 1].as_str(), "files" | "info")
+    {
+        return false;
+    }
+    let mut cur = PathBuf::new();
+    for (i, comp) in path.components().enumerate() {
+        cur.push(comp.as_os_str());
+        if i + 4 >= comps.len() {
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+                _ => return false,
+            }
+        }
+    }
+    true
 }
 
 /// Execute a validated host plan and report what actually
@@ -1547,6 +1606,14 @@ fn run_host_plan(plan: &HostPlan, demo: bool) -> (String, bool) {
             let mut removed = 0usize;
             let mut errors = 0usize;
             for dir in dirs {
+                if !trash_dir_ok(dir) {
+                    // Missing trash is normal; a symlinked or
+                    // mis-shaped one is refused, not followed.
+                    if std::fs::symlink_metadata(dir).is_ok() {
+                        errors += 1;
+                    }
+                    continue;
+                }
                 let Ok(entries) = std::fs::read_dir(dir) else {
                     continue;
                 };
@@ -2316,4 +2383,35 @@ fn main() {
         }
     }
     app.persist();
+}
+
+#[cfg(all(test, unix))]
+mod resume1_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn symlinked_trash_dir_refused() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-search-trash-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let sentinel = base.join("sentinel");
+        let trash = base.join("home/.local/share/Trash");
+        std::fs::create_dir_all(&sentinel).unwrap();
+        std::fs::create_dir_all(&trash).unwrap();
+        std::fs::write(sentinel.join("keep.txt"), b"keep").unwrap();
+        std::os::unix::fs::symlink(&sentinel, trash.join("files")).unwrap();
+        let dir = trash.join("files");
+        assert!(!trash_dir_ok(dir.to_str().unwrap()));
+        let plan = HostPlan::EmptyTrash {
+            dirs: vec![dir.to_string_lossy().into_owned()],
+        };
+        let (_msg, acted) = run_host_plan(&plan, false);
+        assert!(!acted);
+        assert!(sentinel.join("keep.txt").exists());
+        // A real trash dir is accepted.
+        std::fs::remove_file(trash.join("files")).unwrap();
+        std::fs::create_dir_all(trash.join("files")).unwrap();
+        assert!(trash_dir_ok(trash.join("files").to_str().unwrap()));
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
