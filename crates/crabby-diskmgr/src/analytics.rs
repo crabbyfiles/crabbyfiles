@@ -75,6 +75,9 @@ impl DiskIo {
     }
     pub fn is_whole_disk(&self) -> bool {
         let n = self.name.as_str();
+        if n.is_empty() {
+            return false;
+        }
         if n.starts_with("loop") || n.starts_with("ram") || n.starts_with("dm-") {
             return false;
         }
@@ -111,6 +114,7 @@ impl DiskIo {
 pub fn parse_diskstats(text: &str) -> Vec<DiskIo> {
     let mut out: Vec<DiskIo> = Vec::new();
     let mut seen_names: HashSet<&str> = HashSet::new();
+    let mut seen_ids: HashSet<(u64, u64)> = HashSet::new();
     for line in text.split('\n').take(8192) {
         if line.len() > 4096 {
             continue;
@@ -125,7 +129,11 @@ pub fn parse_diskstats(text: &str) -> Vec<DiskIo> {
             continue;
         }
         let f: Vec<&str> = line.split(' ').filter(|x| !x.is_empty()).collect();
-        if !(14..=20).contains(&f.len())
+        // Kernel field counts are exactly 14, 18 (discard), or
+        // 20 (flush); partial extended records mint no device.
+        // Duplicate name or major:minor (alias) counts once, and
+        // 0:0 is not a device identity.
+        if !matches!(f.len(), 14 | 18 | 20)
             || crate::canonical_u64(f[0]).is_none_or(|v| v > u32::MAX as u64)
             || crate::canonical_u64(f[1]).is_none_or(|v| v > u32::MAX as u64)
             || !crate::clean_device_name(f[2])
@@ -135,6 +143,9 @@ pub fn parse_diskstats(text: &str) -> Vec<DiskIo> {
             continue;
         }
         let num = |i: usize| crate::canonical_u64(f[i]).unwrap_or(0);
+        if (num(0), num(1)) == (0, 0) || !seen_ids.insert((num(0), num(1))) {
+            continue;
+        }
         seen_names.insert(f[2]);
         out.push(DiskIo {
             name: f[2].to_string(),
@@ -376,55 +387,6 @@ pub fn parse_mountinfo(text: &str) -> Vec<MountInfo> {
         .iter()
         .any(|(a, b)| toks.contains(a) && toks.contains(b))
     }
-    fn redact_options(s: &str) -> String {
-        s.split(',')
-            .map(|t| match t.split_once('=') {
-                Some((k, _)) => {
-                    let key = k.to_ascii_lowercase();
-                    if ["password", "passwd", "pass", "secret", "token"]
-                        .iter()
-                        .any(|needle| key.contains(needle))
-                    {
-                        format!("{k}=***")
-                    } else {
-                        t.to_string()
-                    }
-                }
-                None => t.to_string(),
-            })
-            .collect::<Vec<_>>()
-            .join(",")
-    }
-    fn redact_source_userinfo(source: &str) -> String {
-        // scheme://user:pass@host/... and //user:pass@host/share
-        let authority_start = if let Some(i) = source.find("://") {
-            Some(i + 3)
-        } else if source.starts_with("//") {
-            Some(2)
-        } else {
-            None
-        };
-        if let Some(start) = authority_start {
-            let rest = &source[start..];
-            let authority_end = rest.find('/').unwrap_or(rest.len());
-            if let Some(at) = rest[..authority_end].rfind('@') {
-                return format!("{}***{}", &source[..start], &rest[at..]);
-            }
-            return source.to_string();
-        }
-        // user:pass@host or user@host:/export (no scheme, no
-        // leading slash): userinfo is everything before the last
-        // '@' that precedes any '/' or the path ':'.
-        if !source.starts_with('/') {
-            if let Some(at) = source.rfind('@') {
-                let before = &source[..at];
-                if !before.contains('/') {
-                    return format!("***{}", &source[at..]);
-                }
-            }
-        }
-        source.to_string()
-    }
     let mut out: Vec<MountInfo> = Vec::new();
     let mut seen_ids: HashSet<u32> = HashSet::new();
     for line in text.split('\n').take(8192) {
@@ -521,10 +483,10 @@ pub fn parse_mountinfo(text: &str) -> Vec<MountInfo> {
             major_minor: h[2].to_string(),
             root,
             mount_point,
-            options: redact_options(h[5]),
+            options: crate::redact_mount_options(h[5]),
             filesystem: t[0].to_string(),
-            source: redact_source_userinfo(&source),
-            super_options: redact_options(t[2]),
+            source: crate::redact_mount_source(&source),
+            super_options: crate::redact_mount_options(t[2]),
         });
     }
     out
@@ -636,7 +598,7 @@ fn valid_usage(u: Usage) -> Option<Usage> {
     // available/free above total is not a measurement; skipping
     // the row (without marking its source seen) lets a later
     // honest row for the same volume still count.
-    (u.total_bytes > 0 && u.free_bytes <= u.total_bytes && u.available_bytes <= u.total_bytes)
+    (u.total_bytes > 0 && u.free_bytes <= u.total_bytes && u.available_bytes <= u.free_bytes)
         .then_some(u)
 }
 
@@ -646,8 +608,35 @@ fn valid_usage(u: Usage) -> Option<Usage> {
 /// source `overlay`, so they de-duplicate by mount point instead
 /// and distinct overlays each count.
 fn volume_dedupe_key(v: &Volume) -> String {
-    if v.filesystem == "overlay" || v.source == "overlay" || v.source.is_empty() {
-        format!("overlay\0{}", v.mount_point)
+    // Generic sources are not identities: distinct tmpfs/none/shm
+    // mounts all report the same source string and must each
+    // count, keyed by mount point like overlay.
+    if v.filesystem == "overlay"
+        || matches!(
+            v.source.as_str(),
+            "" | "overlay"
+                | "tmpfs"
+                | "none"
+                | "shm"
+                | "devpts"
+                | "proc"
+                | "sysfs"
+                | "cgroup"
+                | "cgroup2"
+                | "mqueue"
+                | "debugfs"
+                | "tracefs"
+                | "fusectl"
+                | "configfs"
+                | "securityfs"
+                | "pstore"
+                | "bpf"
+                | "ramfs"
+                | "hugetlbfs"
+                | "autofs"
+        )
+    {
+        format!("generic\0{}", v.mount_point)
     } else {
         v.source.clone()
     }
@@ -1136,5 +1125,62 @@ mod audit_disk3_tests {
         assert_eq!((overlay.1, overlay.2), (2, 7000));
         let ext4 = mix.iter().find(|(f, _, _)| f == "ext4").unwrap();
         assert_eq!((ext4.1, ext4.2), (1, 1000));
+    }
+}
+
+#[cfg(test)]
+mod disk4_analytics_tests {
+    use super::*;
+    #[test]
+    fn mountinfo_redaction_broad_keys_and_query() {
+        let line = "36 25 0:32 / /mnt/share rw,relatime shared:1 - cifs //server/share?api_key=sekrit1,credentials=sekrit2,pwd=sekrit3,password:sekrit4,uid=1000\n";
+        // Kernel shape: super options are the last field; rebuild properly.
+        let line = "36 25 0:32 / /mnt/share rw,relatime shared:1 - cifs //server/share?api_key=sekrit1 credentials=sekrit2,pwd=sekrit3,password:sekrit4,uid=1000\n";
+        let _ = line;
+        let v = parse_mountinfo(line);
+        assert_eq!(v.len(), 1, "{v:?}");
+        for secret in ["sekrit1", "sekrit2", "sekrit3", "sekrit4"] {
+            assert!(!v[0].source.contains(secret), "{}", v[0].source);
+            assert!(
+                !v[0].super_options.contains(secret),
+                "{}",
+                v[0].super_options
+            );
+        }
+        assert!(v[0].super_options.contains("uid=1000"));
+    }
+    #[test]
+    fn diskstats_alias_partial_and_zero_identity_refused() {
+        let text = "8 0 sda 1 0 2 0 3 0 4 0 0 5 6\n8 0 sdb 1 0 2 0 3 0 4 0 0 5 6\n8 16 sdc 1 0 2 0 3 0 4 0 0 5 6 7\n0 0 sdd 1 0 2 0 3 0 4 0 0 5 6\n";
+        let v = parse_diskstats(text);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].name, "sda");
+        assert!(!DiskIo::default().is_whole_disk());
+    }
+    #[test]
+    fn capacity_generic_sources_and_available_bound() {
+        let mk = |mount: &str, total: u64, free: u64, avail: u64| Volume {
+            source: "tmpfs".into(),
+            mount_point: mount.into(),
+            filesystem: "tmpfs".into(),
+            options: String::new(),
+            read_only: false,
+            usage: Some(Usage {
+                total_bytes: total,
+                free_bytes: free,
+                available_bytes: avail,
+            }),
+        };
+        let snap = DiskSnapshot {
+            volumes: vec![
+                mk("/run/a", 1000, 500, 500),
+                mk("/run/b", 2000, 1000, 1000),
+                mk("/run/c", 1000, 100, 900),
+            ],
+            ..Default::default()
+        };
+        let s = capacity_summary(&snap);
+        assert_eq!(s.volumes, 2);
+        assert_eq!(s.total_bytes, 3000);
     }
 }

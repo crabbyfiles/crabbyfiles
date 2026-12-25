@@ -370,7 +370,7 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
                         warnings.push(format!("GPT entry {} unique GUID is all zero", i + 1));
                     }
                     let attrs = u64::from_le_bytes(e[48..56].try_into().unwrap());
-                    if attrs & !0xf000_0000_0000_0007 != 0 {
+                    if attrs & !0xffff_0000_0000_0007 != 0 {
                         warnings.push(format!(
                             "GPT entry {} has reserved attribute bits set ({attrs:#018x})",
                             i + 1

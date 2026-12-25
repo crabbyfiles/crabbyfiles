@@ -2473,9 +2473,17 @@ fn main() {
     // Env render is a primary mode too; an empty value is
     // ignored (unset), a non-empty one conflicts with any CLI
     // primary mode instead of being silently dropped or winning.
-    let env_render = std::env::var("CRABBY_DISKMGR_RENDER")
-        .ok()
-        .filter(|v| !v.is_empty());
+    // Set-but-invalid (non-UTF8) env is an error, not a silent
+    // GUI launch the operator did not ask for.
+    let env_render = match std::env::var("CRABBY_DISKMGR_RENDER") {
+        Ok(v) if !v.is_empty() => Some(v),
+        Ok(_) => None,
+        Err(std::env::VarError::NotPresent) => None,
+        Err(_) => {
+            eprintln!("crabby-diskmgr: CRABBY_DISKMGR_RENDER is set but not valid UTF-8");
+            std::process::exit(2);
+        }
+    };
     if let Some(path) = &env_render {
         if path.len() > 8192 {
             eprintln!("crabby-diskmgr: CRABBY_DISKMGR_RENDER value is oversized");
@@ -2571,6 +2579,15 @@ fn main() {
     let mut prefs = DiskPrefs::load();
     if let Some(loc) = &args.locale {
         prefs.locale = loc.clone();
+    }
+    if let Ok(v) = std::env::var("CRABBY_DISKMGR_THEME") {
+        if !v.is_empty() && parse_theme(&v).is_none() {
+            eprintln!("crabby-diskmgr: CRABBY_DISKMGR_THEME value is not a known theme");
+            std::process::exit(2);
+        }
+    } else if std::env::var_os("CRABBY_DISKMGR_THEME").is_some() {
+        eprintln!("crabby-diskmgr: CRABBY_DISKMGR_THEME is set but not valid UTF-8");
+        std::process::exit(2);
     }
     let choice = args
         .theme

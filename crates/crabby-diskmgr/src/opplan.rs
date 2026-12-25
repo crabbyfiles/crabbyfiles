@@ -446,7 +446,13 @@ impl LayoutAnalysis {
         bytes_for_sectors(self.free_sectors, self.sector_size)
     }
     pub fn partition_by_index(&self, index: u32) -> Option<&UsedRange> {
-        self.used.iter().find(|u| u.index == index)
+        // Duplicate indices are ambiguous: first-wins would let a
+        // caller target the wrong entry (planner refuses these).
+        let mut hits = self.used.iter().filter(|u| u.index == index);
+        match (hits.next(), hits.next()) {
+            (Some(u), None) => Some(u),
+            _ => None,
+        }
     }
     /// The free gap fully containing `range`, if one does.
     pub fn gap_containing(&self, range: &SectorRange) -> Option<&FreeGap> {
@@ -1137,6 +1143,7 @@ impl PlanStepKind {
         matches!(
             self,
             PlanStepKind::ShrinkFilesystem
+                | PlanStepKind::GrowFilesystem
                 | PlanStepKind::CreateFilesystem
                 | PlanStepKind::WritePartitionEntry
                 | PlanStepKind::DeletePartitionEntry
@@ -1544,14 +1551,17 @@ fn attribute_issues(
 
 fn extended_blocker(p: &TablePartition, blockers: &mut Vec<PlanIssue>) {
     if is_extended_container(p) {
-        blockers.push(PlanIssue::new(
+        let issue = PlanIssue::new(
             "extended-container",
             format!(
-                "partition #{} is an MBR extended container ({}); logical partitions/EBR chain are not modelled, refusing to target it",
+                "partition #{} is an MBR extended container ({}); logical partitions/EBR chain are not modelled, refusing to plan on this table",
                 p.index,
                 if p.raw_type.is_empty() { "0x05/0x0f/0x85" } else { &p.raw_type }
             ),
-        ));
+        );
+        if !blockers.contains(&issue) {
+            blockers.push(issue);
+        }
     }
 }
 
@@ -1566,6 +1576,25 @@ fn common_blockers(
     options: LayoutOptions,
 ) -> Vec<PlanIssue> {
     let mut out = Vec::new();
+    // An MBR extended container anywhere hides its EBR logical
+    // chain, which is not modelled: a corrupt logical partition
+    // can extend outside the container into any gap, so no
+    // operation on this table is plannable (like hybrid).
+    for p in &table.partitions {
+        extended_blocker(p, &mut out);
+    }
+    if analysis.sector_size > 0
+        && analysis.disk_size_bytes > 0
+        && analysis.disk_size_bytes % analysis.sector_size != 0
+    {
+        out.push(PlanIssue::new(
+            "invalid-geometry",
+            format!(
+                "disk size {} is not a multiple of the {}-byte sector size; geometry is not bound",
+                analysis.disk_size_bytes, analysis.sector_size
+            ),
+        ));
+    }
     if !analysis.geometry_valid {
         out.push(PlanIssue::new(
             "invalid-geometry",
@@ -3015,6 +3044,7 @@ impl MatchStatus {
                 | MatchStatus::SizeAndStartMismatch
                 | MatchStatus::MissingLive
                 | MatchStatus::MissingInTable
+                | MatchStatus::UnnumberedLive
                 | MatchStatus::DuplicateTable
                 | MatchStatus::DuplicateLive
                 | MatchStatus::InvalidRange
@@ -3368,7 +3398,11 @@ pub fn cross_check_table_vs_disk(
 /// Convenience: table partition lookup by index (re-exported shape
 /// so callers do not need to reach into `table` for planning).
 pub fn table_partition<'a>(table: &'a PartitionTable, index: u32) -> Option<&'a TablePartition> {
-    table.partitions.iter().find(|p| p.index == index)
+    let mut hits = table.partitions.iter().filter(|p| p.index == index);
+    match (hits.next(), hits.next()) {
+        (Some(p), None) => Some(p),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -4063,7 +4097,8 @@ mod tests {
         assert_eq!(report.entries[1].status, MatchStatus::MissingLive);
         assert_eq!(report.missing_live, 1);
         assert_eq!(report.missing_in_table, 1);
-        assert_eq!(report.mismatched, 1);
+        // Size/start mismatch plus the unnumbered live partition.
+        assert_eq!(report.mismatched, 2);
         assert!(report
             .entries
             .iter()
@@ -4488,5 +4523,82 @@ mod tests {
         let mut other = gpt_two();
         other.disk_guid = Some(String::new());
         assert_ne!(base, table_fingerprint(&other, DISK, SECTOR));
+    }
+}
+
+#[cfg(test)]
+mod disk4_opplan_tests {
+    use super::*;
+    fn tp(index: u32, first: u64, last: u64, raw: &str) -> TablePartition {
+        TablePartition {
+            index,
+            type_name: "Linux".into(),
+            raw_type: raw.into(),
+            attributes: 0,
+            first_lba: first,
+            last_lba: last,
+            name: String::new(),
+            unique_guid: None,
+            bootable: false,
+        }
+    }
+    fn mbr(parts: Vec<TablePartition>) -> PartitionTable {
+        PartitionTable {
+            kind: "MBR",
+            disk_guid: None,
+            gpt_geometry: None,
+            partitions: parts,
+            header_crc_ok: None,
+            entries_crc_ok: None,
+            warnings: Vec::new(),
+        }
+    }
+    #[test]
+    fn extended_container_anywhere_blocks_create_and_delete() {
+        let t = mbr(vec![
+            tp(1, 2048, 40_000, "0x83"),
+            tp(2, 100_000, 180_000, "0x0f"),
+        ]);
+        let disk = 100 * 1024 * 1024;
+        let create = plan_create(
+            &t,
+            disk,
+            512,
+            &CreateRequest::new(SectorRange::new(42_000, 90_000), 1024 * 1024, "Linux"),
+        );
+        assert!(!create.feasible);
+        assert!(create
+            .blockers
+            .iter()
+            .any(|b| b.code == "extended-container"));
+        let delete = plan_delete(&t, disk, 512, &DeleteRequest::new(1));
+        assert!(!delete.feasible);
+        assert_eq!(
+            delete
+                .blockers
+                .iter()
+                .filter(|b| b.code == "extended-container")
+                .count(),
+            1
+        );
+    }
+    #[test]
+    fn grow_filesystem_is_destructive_and_duplicates_ambiguous() {
+        assert!(PlanStepKind::GrowFilesystem.is_destructive());
+        let t = mbr(vec![
+            tp(1, 2048, 40_000, "0x83"),
+            tp(1, 50_000, 90_000, "0x83"),
+        ]);
+        assert!(table_partition(&t, 1).is_none());
+        let a = analyze_layout(&t, 100 * 1024 * 1024, 512);
+        assert!(a.partition_by_index(1).is_none());
+        assert!(MatchStatus::UnnumberedLive.is_mismatch());
+    }
+    #[test]
+    fn non_multiple_disk_size_blocks_plan() {
+        let t = mbr(vec![tp(1, 2048, 40_000, "0x83")]);
+        let plan = plan_delete(&t, 100 * 1024 * 1024 + 1, 512, &DeleteRequest::new(1));
+        assert!(!plan.feasible);
+        assert!(plan.blockers.iter().any(|b| b.code == "invalid-geometry"));
     }
 }
