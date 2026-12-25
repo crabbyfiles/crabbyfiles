@@ -39,11 +39,15 @@
 //!      neither from nor to: refuse, journal kept for a human
 //!      (`Refused`). Nothing is guessed.
 //!
-//! One journal at a time: beginning a second transaction while
-//! one is pending is refused (the GUI already serializes
-//! operations; this makes the invariant durable). The journal
-//! is unsigned local state like the markers — it pins the hash
-//! from the signature-verified manifest entry at begin time,
+//! One journal at a time across all three journal kinds
+//! (single install, install batch, uninstall batch):
+//! beginning or executing a transaction while any journal is
+//! pending is refused, and each recovery entry point refuses
+//! while a journal of another kind is pending (the GUI
+//! already serializes operations; this makes the invariant
+//! durable). The journal is unsigned local state like the
+//! markers — it pins the hash from the signature-verified
+//! manifest entry at begin time,
 //! and recovery only ever rolls forward to bytes matching it.
 //! Nothing here downloads, executes, or phones home.
 
@@ -175,6 +179,98 @@ pub fn txn_path(home: &Path) -> PathBuf {
     home.join(TXN_FILE)
 }
 
+/// The three journal kinds that share one store home. At most
+/// one may be pending: each executor refuses while any journal
+/// is present, and each recovery entry point refuses while a
+/// journal of another kind is present, so two transactions can
+/// never interleave mutations of the same artifact tree/state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JournalKind {
+    Install,
+    InstallBatch,
+    Uninstall,
+}
+
+impl JournalKind {
+    fn label(self) -> &'static str {
+        match self {
+            JournalKind::Install => "an install",
+            JournalKind::InstallBatch => "an install batch",
+            JournalKind::Uninstall => "an uninstall",
+        }
+    }
+    fn recover_hint(self) -> &'static str {
+        match self {
+            JournalKind::Install => "--recover-installs",
+            JournalKind::InstallBatch => "--recover-install-batch",
+            JournalKind::Uninstall => "--recover-uninstalls",
+        }
+    }
+    fn path(self, home: &Path) -> PathBuf {
+        match self {
+            JournalKind::Install => txn_path(home),
+            JournalKind::InstallBatch => crate::install_exec::install_batch_txn_path(home),
+            JournalKind::Uninstall => crate::uninstall_exec::uninstall_txn_path(home),
+        }
+    }
+}
+
+/// Refuse while any journal other than `own` is pending
+/// (`own: None` refuses while any journal at all is pending,
+/// for executors beginning a new transaction). Presence is
+/// `symlink_metadata`, never `exists`: a dangling symlink or a
+/// directory planted at a journal path is still a pending
+/// journal to resolve, not a clean home. Only `NotFound` is
+/// absence; any other error propagates instead of reading as
+/// "no journal".
+pub(crate) fn refuse_pending_journals(home: &Path, own: Option<JournalKind>) -> Result<(), String> {
+    for kind in [
+        JournalKind::Install,
+        JournalKind::InstallBatch,
+        JournalKind::Uninstall,
+    ] {
+        if Some(kind) == own {
+            continue;
+        }
+        let path = kind.path(home);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                return Err(format!(
+                    "{} journal is already pending at {}; run {} first",
+                    kind.label(),
+                    path.display(),
+                    kind.recover_hint()
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!("{} journal {}: {e}", kind.label(), path.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Directory-identity version equality: semantic equality plus
+/// the exact raw spelling, because the raw spelling is the
+/// install directory name ("1.0" and "1.0.0" are one version
+/// semantically but two directories on disk). Mirrors the
+/// uninstall recovery comparison.
+pub(crate) fn same_version(a: &Version, b: &Version) -> bool {
+    a == b && a.raw == b.raw
+}
+
+/// A caller-supplied clock outside the expressible state epoch
+/// range must refuse before it is journaled or recorded.
+pub(crate) fn check_now_unix(now_unix: i64) -> Result<(), String> {
+    if now_unix < 0 || now_unix > crate::state::MAX_STATE_EPOCH {
+        return Err(format!(
+            "refusing: timestamp {now_unix} is outside the valid epoch range"
+        ));
+    }
+    Ok(())
+}
+
 /// The pending journal, if any. Malformed is an error, never
 /// silently dropped.
 pub fn pending_txn(home: &Path) -> Result<Option<InstallTxn>, String> {
@@ -182,8 +278,13 @@ pub fn pending_txn(home: &Path) -> Result<Option<InstallTxn>, String> {
     // Same posture as the batch/uninstall journal readers: a
     // symlinked or non-regular journal is refused, never
     // followed, and the read is bounded.
+    // Only absence is no journal. A permission/IO error must
+    // not read as "clean": a fresh transaction or a recovery
+    // no-op on that basis would strand or double-run a
+    // pending transaction (parity with the uninstall reader).
     let meta = match fs::symlink_metadata(&path) {
-        Err(_) => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("install journal {}: {e}", path.display())),
         Ok(m) => m,
     };
     if meta.file_type().is_symlink() || !meta.is_file() {
@@ -316,9 +417,10 @@ fn write_atomic_no_replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
     }
 }
 
-/// Begin a transaction. Refuses when one is already pending
-/// (recover or commit it first) and validates every field the
-/// journal will pin.
+/// Begin a transaction. Refuses when any journal (single
+/// install, install batch, or uninstall) is already pending
+/// (recover it first) and validates every field the journal
+/// will pin.
 pub fn begin_install(home: &Path, txn: &InstallTxn) -> Result<PathBuf, String> {
     // Round-trip through the strict parser so only canonical
     // journals ever land on disk.
@@ -326,11 +428,7 @@ pub fn begin_install(home: &Path, txn: &InstallTxn) -> Result<PathBuf, String> {
     if parsed != *txn {
         return Err("install journal fields are not canonical".into());
     }
-    if pending_txn(home)?.is_some() {
-        return Err(
-            "an install transaction is already pending; recover it before starting another".into(),
-        );
-    }
+    refuse_pending_journals(home, None)?;
     let path = txn_path(home);
     // No-replace create closes the check-then-write race:
     // a journal that appeared after the pending check above
@@ -348,7 +446,7 @@ pub fn begin_install(home: &Path, txn: &InstallTxn) -> Result<PathBuf, String> {
 pub fn commit_install(home: &Path, app_id: &str, to_version: &Version) -> Result<bool, String> {
     match pending_txn(home)? {
         None => Ok(false),
-        Some(txn) if txn.app_id == app_id && txn.to_version == *to_version => {
+        Some(txn) if txn.app_id == app_id && same_version(&txn.to_version, to_version) => {
             fs::remove_file(txn_path(home)).map_err(|e| e.to_string())?;
             Ok(true)
         }
@@ -370,7 +468,7 @@ pub fn commit_install(home: &Path, app_id: &str, to_version: &Version) -> Result
 pub fn abort_install(home: &Path, app_id: &str, to_version: &Version) -> Result<bool, String> {
     match pending_txn(home)? {
         None => Ok(false),
-        Some(txn) if txn.app_id == app_id && txn.to_version == *to_version => {
+        Some(txn) if txn.app_id == app_id && same_version(&txn.to_version, to_version) => {
             if installed_artifact_verifies(
                 home,
                 &txn.app_id,
@@ -482,9 +580,10 @@ fn real_dir(path: &Path) -> bool {
 }
 
 /// Verify the installed artifact for one app+version against a
-/// hash/size pin, refusing symlinked app/version directories:
-/// bytes reached through a planted symlink are not the store's
-/// install tree, however well they hash.
+/// hash/size pin, refusing a symlinked install root, app, or
+/// version directory: bytes reached through a planted symlink
+/// at any ancestor component are not the store's install tree,
+/// however well they hash.
 fn installed_artifact_verifies(
     home: &Path,
     app_id: &str,
@@ -492,79 +591,147 @@ fn installed_artifact_verifies(
     sha256_hex: &str,
     size: u64,
 ) -> bool {
-    let app_dir = home.join("install").join(app_id);
+    let install_root = home.join("install");
+    let app_dir = install_root.join(app_id);
     let version_dir = app_dir.join(&version.raw);
-    real_dir(&app_dir)
+    real_dir(&install_root)
+        && real_dir(&app_dir)
         && real_dir(&version_dir)
         && artifact_verifies(&version_dir.join("artifact.bin"), sha256_hex, size)
+}
+
+/// Strict `installed.txt` parse naming exactly `app_id` +
+/// `version` (raw spelling included): the exact writer shape
+/// (`remote::marker_text` with the installed header) — header,
+/// app, version, sha256, size, source, LF-terminated, canonical
+/// hash/size spellings, size in `1..=MAX_ARTIFACT_BYTES`. The
+/// library/remote marker parsers are private to their modules;
+/// this is the shared equivalent for the journal executors.
+/// Returns the marker's pinned (sha256, size).
+pub(crate) fn parse_installed_marker(
+    text: &str,
+    app_id: &str,
+    version: &Version,
+) -> Option<(String, u64)> {
+    if !text.ends_with('\n') || text.contains('\r') {
+        return None;
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() != 6
+        || lines[0] != "crabby-store-installed v1"
+        || lines[1] != format!("app: {app_id}")
+        || lines[2] != format!("version: {}", version.raw)
+    {
+        return None;
+    }
+    let source = lines[5].strip_prefix("source: ")?;
+    if source
+        .chars()
+        .any(|c| c.is_control() || crate::is_format_char(c))
+    {
+        return None;
+    }
+    let sha = lines[3].strip_prefix("sha256: ")?;
+    if sha.len() != 64
+        || !sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    let size = lines[4]
+        .strip_prefix("size: ")
+        .and_then(crate::parse_canonical_u64)?;
+    if size == 0 || size > MAX_ARTIFACT_BYTES {
+        return None;
+    }
+    Some((sha.to_string(), size))
+}
+
+/// Read `dir/installed.txt` strictly: absent is `Ok(None)`, a
+/// present marker must be a regular non-symlink file that
+/// parses naming exactly `app_id` + `version`, anything else
+/// (including a non-`NotFound` stat error) is an error. The
+/// caller is responsible for ancestor-directory checks before
+/// trusting the directory itself.
+pub(crate) fn read_installed_marker(
+    dir: &Path,
+    app_id: &str,
+    version: &Version,
+) -> Result<Option<(String, u64)>, String> {
+    let marker = dir.join("installed.txt");
+    let meta = match fs::symlink_metadata(&marker) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("installed marker {}: {e}", marker.display())),
+        Ok(m) => m,
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 4096 {
+        return Err(format!(
+            "installed marker {} is not a regular file; refusing",
+            marker.display()
+        ));
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(&marker)
+        .and_then(|f| f.take(4096 + 1).read_to_end(&mut bytes))
+        .map_err(|e| format!("installed marker {}: {e}", marker.display()))?;
+    if bytes.len() > 4096 {
+        return Err(format!(
+            "installed marker {} is oversized; refusing",
+            marker.display()
+        ));
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|_| format!("installed marker {} is not UTF-8", marker.display()))?;
+    parse_installed_marker(&text, app_id, version)
+        .map(Some)
+        .ok_or_else(|| {
+            format!(
+                "installed marker {} is malformed or does not name {app_id} v{}; refusing",
+                marker.display(),
+                version.raw
+            )
+        })
 }
 
 /// Is the previous version a usable rollback target? The
 /// journal pins no hash for it, so usability is marker
 /// self-consistency (the same bar the library audit applies):
 /// a strict `installed.txt` naming this app+version, whose
-/// pinned size/SHA-256 the artifact bytes actually match.
-/// Missing/corrupt/markerless/symlinked all fail closed.
+/// pinned size/SHA-256 the artifact bytes actually match, with
+/// every ancestor component (install root, app, version) a
+/// real directory. Missing/corrupt/markerless/symlinked all
+/// fail closed.
 fn previous_version_usable(home: &Path, app_id: &str, version: &Version) -> bool {
-    let dir = home.join("install").join(app_id).join(&version.raw);
-    let marker = dir.join("installed.txt");
-    let Ok(meta) = fs::symlink_metadata(&marker) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 4096 {
+    let install_root = home.join("install");
+    let app_dir = install_root.join(app_id);
+    let dir = app_dir.join(&version.raw);
+    if !real_dir(&install_root) || !real_dir(&app_dir) || !real_dir(&dir) {
         return false;
     }
-    let Ok(text) = fs::read_to_string(&marker) else {
+    let Ok(Some((sha, size))) = read_installed_marker(&dir, app_id, version) else {
         return false;
     };
-    // Exact writer shape (remote::marker_text, installed
-    // header): header, app, version, sha256, size, source.
-    let lines: Vec<&str> = text.lines().collect();
-    if lines.len() != 6
-        || lines[0] != "crabby-store-installed v1"
-        || lines[1] != format!("app: {app_id}")
-        || lines[2] != format!("version: {}", version.raw)
-        || !lines[5].starts_with("source: ")
-        || !text.ends_with('\n')
-        || text.contains('\r')
-    {
-        return false;
-    }
-    let Some(sha) = lines[3].strip_prefix("sha256: ") else {
-        return false;
-    };
-    if sha.len() != 64
-        || !sha
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return false;
-    }
-    let Some(size) = lines[4]
-        .strip_prefix("size: ")
-        .and_then(crate::parse_canonical_u64)
-    else {
-        return false;
-    };
-    if size == 0 || size > MAX_ARTIFACT_BYTES {
-        return false;
-    }
-    installed_artifact_verifies(home, app_id, version, sha, size)
+    installed_artifact_verifies(home, app_id, version, &sha, size)
 }
 
-fn remove_artifact_files(dir: &Path) {
-    // Only the files the store itself writes; never follow a
-    // symlinked directory, never delete unknown files.
-    if fs::symlink_metadata(dir)
-        .map(|m| m.file_type().is_symlink() || !m.is_dir())
-        .unwrap_or(true)
-    {
+/// Remove the store-written files of one app+version under
+/// `home/<root>` (`install` or `stage`), refusing to follow a
+/// symlinked root, app, or version component: a planted
+/// ancestor symlink must never redirect deletion outside the
+/// store home. Only the files the store itself writes; never
+/// delete unknown files.
+fn remove_artifact_files(home: &Path, root: &str, app_id: &str, version: &Version) {
+    let root_dir = home.join(root);
+    let app_dir = root_dir.join(app_id);
+    let dir = app_dir.join(&version.raw);
+    if !real_dir(&root_dir) || !real_dir(&app_dir) || !real_dir(&dir) {
         return;
     }
     for name in ["artifact.bin", "installed.txt", "staged.txt"] {
         let _ = fs::remove_file(dir.join(name));
     }
-    let _ = fs::remove_dir(dir);
+    let _ = fs::remove_dir(&dir);
 }
 
 /// Reconcile a pending journal against state + artifact tree.
@@ -574,7 +741,20 @@ pub fn recover_installs(
     home: &Path,
     now_unix: i64,
 ) -> Result<(RecoveryReport, Option<StoreState>), String> {
+    check_now_unix(now_unix)?;
     let state = load_state(home)?;
+    // Another kind of journal pending means two transactions
+    // were interleaved outside the executors: recover neither
+    // here, keep every journal for a human decision.
+    if let Err(e) = refuse_pending_journals(home, Some(JournalKind::Install)) {
+        return Ok((
+            RecoveryReport {
+                outcome: RecoveryOutcome::Refused(e),
+                txn: None,
+            },
+            state,
+        ));
+    }
     let txn = match pending_txn(home) {
         Ok(t) => t,
         Err(e) => {
@@ -598,10 +778,17 @@ pub fn recover_installs(
     };
     let mut state = state.unwrap_or_default();
     let recorded = state.installed.get(&txn.app_id).cloned();
-    if recorded.is_some()
-        && recorded != txn.from_version
-        && recorded.as_ref() != Some(&txn.to_version)
-    {
+    // Raw spelling included: a recorded "1.0.0" is not the
+    // journal's "1.0" directory, however equal semantically.
+    let recorded_is_from = match (&recorded, &txn.from_version) {
+        (Some(r), Some(from)) => same_version(r, from),
+        (None, None) => true,
+        _ => false,
+    };
+    let recorded_is_to = recorded
+        .as_ref()
+        .is_some_and(|r| same_version(r, &txn.to_version));
+    if recorded.is_some() && !recorded_is_from && !recorded_is_to {
         return Ok((
             RecoveryReport {
                 outcome: RecoveryOutcome::Refused(format!(
@@ -619,10 +806,6 @@ pub fn recover_installs(
             Some(state),
         ));
     }
-    let install_dir = home
-        .join("install")
-        .join(&txn.app_id)
-        .join(&txn.to_version.raw);
     let verifies = installed_artifact_verifies(
         home,
         &txn.app_id,
@@ -630,7 +813,7 @@ pub fn recover_installs(
         &txn.sha256_hex,
         txn.size_bytes,
     );
-    if recorded.as_ref() == Some(&txn.to_version) && verifies {
+    if recorded_is_to && verifies {
         fs::remove_file(txn_path(home)).map_err(|e| e.to_string())?;
         return Ok((
             RecoveryReport {
@@ -658,13 +841,8 @@ pub fn recover_installs(
     // to-version only (never the from-version files). The
     // outcome depends on whether the previous version is
     // actually there to roll back to.
-    remove_artifact_files(&install_dir);
-    remove_artifact_files(
-        &home
-            .join("stage")
-            .join(&txn.app_id)
-            .join(&txn.to_version.raw),
-    );
+    remove_artifact_files(home, "install", &txn.app_id, &txn.to_version);
+    remove_artifact_files(home, "stage", &txn.app_id, &txn.to_version);
     let previous_usable = match &txn.from_version {
         None => true,
         Some(from) => previous_version_usable(home, &txn.app_id, from),
@@ -688,7 +866,7 @@ pub fn recover_installs(
             Some(state),
         ));
     }
-    if recorded.as_ref() == Some(&txn.to_version) {
+    if recorded_is_to {
         // State had (somehow) recorded the to-version:
         // restore the from-version record (verified usable
         // above) so state never claims bytes not there.
@@ -1124,5 +1302,151 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cross_journal_exclusion_begin_and_recovery() {
+        // A pending journal of either other kind blocks both a
+        // fresh begin and this recovery, and is kept untouched.
+        let others: [fn(&Path) -> PathBuf; 2] = [
+            crate::install_exec::install_batch_txn_path,
+            crate::uninstall_exec::uninstall_txn_path,
+        ];
+        for other_path in others {
+            let tmp = TempDir::new("cross");
+            let home = &tmp.0;
+            let other = other_path(home);
+            fs::write(&other, "planted\n").unwrap();
+            let err = begin_install(home, &txn(b"new-bytes")).unwrap_err();
+            assert!(err.contains("already pending"), "{err}");
+            assert!(!txn_path(home).exists());
+            let (report, _) = recover_installs(home, 1).unwrap();
+            assert!(
+                matches!(report.outcome, RecoveryOutcome::Refused(_)),
+                "{:?}",
+                report.outcome
+            );
+            assert_eq!(fs::read_to_string(&other).unwrap(), "planted\n");
+        }
+        // Own journal plus another kind: recovery refuses and
+        // keeps both for a human decision.
+        let tmp = TempDir::new("cross-both");
+        let home = &tmp.0;
+        begin_install(home, &txn(b"new-bytes")).unwrap();
+        let other = crate::uninstall_exec::uninstall_txn_path(home);
+        fs::write(&other, "planted\n").unwrap();
+        let (report, _) = recover_installs(home, 1).unwrap();
+        assert!(matches!(report.outcome, RecoveryOutcome::Refused(_)));
+        assert!(txn_path(home).exists() && other.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_journal_still_counts_as_pending() {
+        // exists() would call this absent; symlink_metadata
+        // presence is the check.
+        let tmp = TempDir::new("dangling");
+        let home = &tmp.0;
+        let other = crate::install_exec::install_batch_txn_path(home);
+        std::os::unix::fs::symlink(home.join("no-such-target"), &other).unwrap();
+        assert!(begin_install(home, &txn(b"new-bytes")).is_err());
+        let (report, _) = recover_installs(home, 1).unwrap();
+        assert!(matches!(report.outcome, RecoveryOutcome::Refused(_)));
+    }
+
+    #[test]
+    fn journal_reader_only_notfound_is_absent() {
+        // A non-NotFound stat error (home is a regular file)
+        // propagates instead of reading as "no journal".
+        let tmp = TempDir::new("notdir");
+        let file_home = tmp.0.join("not-a-dir");
+        fs::write(&file_home, "x").unwrap();
+        assert!(pending_txn(&file_home).is_err());
+        assert!(begin_install(&file_home, &txn(b"new-bytes")).is_err());
+    }
+
+    #[test]
+    fn raw_version_spelling_is_directory_identity() {
+        // "1.0" and "1.0.0" are semantically equal but name
+        // different directories: commit/abort/recovery must not
+        // treat one as the other.
+        let tmp = TempDir::new("raw");
+        let home = &tmp.0;
+        let mut t = txn(b"new-bytes");
+        t.from_version = Some(Version::parse("0.9.0").unwrap());
+        t.to_version = Version::parse("1.0").unwrap();
+        begin_install(home, &t).unwrap();
+        let spelled = Version::parse("1.0.0").unwrap();
+        assert!(commit_install(home, "com.crabbyfiles.files", &spelled).is_err());
+        assert!(abort_install(home, "com.crabbyfiles.files", &spelled).is_err());
+        assert!(pending_txn(home).unwrap().is_some());
+        assert!(commit_install(
+            home,
+            "com.crabbyfiles.files",
+            &Version::parse("1.0").unwrap()
+        )
+        .unwrap());
+        // Recorded at the other spelling: recovery refuses
+        // rather than calling it already-recorded.
+        seed_state(home, "1.0.0");
+        begin_install(home, &t).unwrap();
+        write_artifact(home, "1.0", b"new-bytes");
+        let (report, _) = recover_installs(home, 1).unwrap();
+        assert!(matches!(report.outcome, RecoveryOutcome::Refused(_)));
+        assert!(pending_txn(home).unwrap().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ancestor_symlinks_never_verify_or_delete_outside() {
+        // home/install is a symlink to an outside tree holding
+        // verifying bytes: recovery must not roll forward
+        // through it, nor delete through it on rollback.
+        let tmp = TempDir::new("ancestor-install");
+        let outside = TempDir::new("ancestor-outside");
+        let home = &tmp.0;
+        write_artifact(&outside.0, "0.1.4", b"new-bytes");
+        seed_state(home, "0.1.3");
+        std::os::unix::fs::symlink(outside.0.join("install"), home.join("install")).unwrap();
+        begin_install(home, &txn(b"new-bytes")).unwrap();
+        let (report, state) = recover_installs(home, 1).unwrap();
+        assert_ne!(report.outcome, RecoveryOutcome::RolledForward);
+        assert_eq!(
+            fs::read(
+                outside
+                    .0
+                    .join("install/com.crabbyfiles.files/0.1.4/artifact.bin")
+            )
+            .unwrap(),
+            b"new-bytes",
+            "outside bytes untouched"
+        );
+        assert!(!state
+            .unwrap()
+            .installed
+            .contains_key("com.crabbyfiles.files"));
+
+        // home/stage is a symlink: rollback cleanup must not
+        // delete the staged copy through it.
+        let tmp = TempDir::new("ancestor-stage");
+        let outside = TempDir::new("ancestor-stage-outside");
+        let home = &tmp.0;
+        seed_state(home, "0.1.3");
+        write_artifact(home, "0.1.3", b"old");
+        write_artifact(home, "0.1.4", b"tampered!");
+        let staged = outside.0.join("stage/com.crabbyfiles.files/0.1.4");
+        fs::create_dir_all(&staged).unwrap();
+        fs::write(staged.join("artifact.bin"), b"staged-bytes").unwrap();
+        fs::write(staged.join("staged.txt"), "marker").unwrap();
+        std::os::unix::fs::symlink(outside.0.join("stage"), home.join("stage")).unwrap();
+        begin_install(home, &txn(b"new-bytes")).unwrap();
+        let (report, _) = recover_installs(home, 1).unwrap();
+        assert_eq!(report.outcome, RecoveryOutcome::RolledBack);
+        assert_eq!(
+            fs::read(staged.join("artifact.bin")).unwrap(),
+            b"staged-bytes",
+            "outside staged bytes untouched"
+        );
+        assert!(!home.join("install/com.crabbyfiles.files/0.1.4").exists());
     }
 }

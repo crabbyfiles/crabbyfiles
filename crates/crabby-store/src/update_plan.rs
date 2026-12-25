@@ -416,11 +416,30 @@ pub fn build_update_plan(
     for (app_id, version) in installed {
         if let Some(entry) = manifest.entry(app_id) {
             let relation = compare_versions(version, &entry.version);
+            // Installed build is the manifest version and that
+            // version is revoked: there is no non-revoked
+            // replacement to offer, so this is a blocker naming
+            // the yanked installed build, not a benign
+            // same-version "no update".
+            if relation == VersionRelation::SameVersion {
+                if let Some(revocation) = entry.revocation(version) {
+                    blockers.push(format!(
+                        "{app_id} v{version} is revoked by the publisher ({}); \
+                         the manifest offers no non-revoked replacement",
+                        revocation.reason
+                    ));
+                }
+            }
             let label =
                 if entry.offered_revoked() && matches!(relation, VersionRelation::Upgrade { .. }) {
                     Some(format!(
                         "v{} was revoked by the publisher; not offered",
                         entry.version
+                    ))
+                } else if relation == VersionRelation::SameVersion && entry.is_revoked(version) {
+                    Some(format!(
+                        "installed v{version} was revoked by the publisher; \
+                         no non-revoked replacement offered"
                     ))
                 } else {
                     match relation {
@@ -535,7 +554,10 @@ pub fn build_update_plan(
                 reason: resolved.reason.clone(),
             });
         }
-        total_download_bytes = steps.iter().map(|s| s.download_bytes).sum();
+        total_download_bytes = steps
+            .iter()
+            .map(|s| s.download_bytes)
+            .fold(0u64, u64::saturating_add);
         total_peak_bytes = resolution.total_peak_bytes;
         if !blockers.is_empty() {
             // A blocked gate plans no partial install: steps are
@@ -1207,9 +1229,13 @@ pub fn build_updates_report(evaluated: &[(UpdateOffer, OfferDecision)]) -> Updat
             _ => report.held_count += 1,
         }
         if row.decision.is_offer() {
-            report.total_download_bytes += row.download_bytes;
-            report.total_full_bytes += row.full_bytes;
-            report.total_delta_saving_bytes += row.delta_saving_bytes;
+            report.total_download_bytes = report
+                .total_download_bytes
+                .saturating_add(row.download_bytes);
+            report.total_full_bytes = report.total_full_bytes.saturating_add(row.full_bytes);
+            report.total_delta_saving_bytes = report
+                .total_delta_saving_bytes
+                .saturating_add(row.delta_saving_bytes);
         }
     }
     report
@@ -1747,6 +1773,67 @@ mod tests {
         assert_eq!(report.total_delta_saving_bytes, 750);
         assert!(report.report_text().contains("plan only"));
         assert!(build_updates_report(&[]).summary().contains("0 update(s)"));
+    }
+
+    #[test]
+    fn installed_same_version_revoked_is_a_blocker() {
+        let mut notes = entry("crabby-notes", "1.0.0");
+        notes.revoked = vec![crate::RevokedVersion {
+            version: v("1.0.0"),
+            reason: "compromised signing key".into(),
+        }];
+        let m = manifest("stable", vec![notes, entry("crabby-paint", "2.0.0")]);
+        let installed = vec![
+            ("crabby-notes".to_string(), v("1.0.0")),
+            ("crabby-paint".to_string(), v("1.0.0")),
+        ];
+        let policy = UpdatePolicy::default();
+        let plan = build_update_plan(&installed, Some(&m), true, &policy, &[], 0);
+        assert!(!plan.can_proceed(), "{plan:?}");
+        assert!(
+            plan.blockers.iter().any(|b| b.contains("crabby-notes")
+                && b.contains("revoked")
+                && b.contains("compromised signing key")),
+            "{:?}",
+            plan.blockers
+        );
+        // The guarded row names the revocation too, not a
+        // benign same-version no-update.
+        let guarded = plan
+            .guarded
+            .iter()
+            .find(|g| g.app_id == "crabby-notes")
+            .unwrap();
+        assert!(guarded.label.contains("revoked"), "{}", guarded.label);
+        assert!(!guarded.label.contains("no update"), "{}", guarded.label);
+        // Same version without a revocation stays a plain
+        // guarded no-update with no blocker.
+        let m = manifest("stable", vec![entry("crabby-notes", "1.0.0")]);
+        let plan = build_update_plan(&installed[..1], Some(&m), true, &policy, &[], 0);
+        assert!(plan.blockers.is_empty(), "{:?}", plan.blockers);
+        assert!(plan.guarded[0].label.contains("no update"));
+    }
+
+    #[test]
+    fn updates_report_totals_saturate() {
+        let offer = |app: &str| UpdateOffer {
+            app_id: app.into(),
+            installed: v("1.0.0"),
+            available: v("1.1.0"),
+            size_bytes: u64::MAX,
+            release_notes: String::new(),
+            delta_size_bytes: Some(u64::MAX - 1),
+            security_floor: None,
+            installed_revocation: None,
+        };
+        let evaluated = vec![
+            (offer("a-app"), OfferDecision::Offer),
+            (offer("b-app"), OfferDecision::Offer),
+        ];
+        let report = build_updates_report(&evaluated);
+        assert_eq!(report.total_download_bytes, u64::MAX);
+        assert_eq!(report.total_full_bytes, u64::MAX);
+        assert_eq!(report.total_delta_saving_bytes, 2);
     }
 
     #[test]

@@ -20,7 +20,7 @@
 //!   (which would also reset the anti-rollback clock).
 //! - Saves are atomic (sibling temp + rename).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -146,7 +146,27 @@ impl JournalEntry {
         )
     }
 }
-const HEADER: &str = "crabby-store-state v1";
+const HEADER_V1: &str = "crabby-store-state v1";
+/// v2 = v1 records plus a required `end: fnv1a64:<hex>`
+/// trailer (see `encode`/`decode`): a truncated or torn write
+/// is refused instead of loading as a shorter, plausible
+/// state (which could drop installs or rewind the
+/// anti-rollback clock). v1 files still load (legacy), and
+/// the next save rewrites them as v2.
+const HEADER_V2: &str = "crabby-store-state v2";
+
+/// FNV-1a 64 over the encoded bytes preceding the trailer.
+/// Integrity against truncation/corruption, not a signature:
+/// anyone who can write the file can recompute it, exactly
+/// like the records themselves.
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoreState {
@@ -278,6 +298,10 @@ pub(crate) const MAX_STATE_EPOCH: i64 = 253_402_300_799;
 /// describe installs no manifest could have offered.
 const MAX_STATE_APPS: usize = 1024;
 
+/// Most history records across all apps in one state file,
+/// enforced during decode (not after building the map).
+const MAX_STATE_HISTORY_TOTAL: usize = 4096;
+
 /// `id|version` with the same app-id rule as `installed:`.
 fn parse_id_version(v: &str) -> Option<(String, Version)> {
     let (id, version) = v.split_once('|')?;
@@ -293,7 +317,7 @@ fn parse_id_version(v: &str) -> Option<(String, Version)> {
 
 impl StoreState {
     pub fn encode(&self) -> String {
-        let mut s = format!("{HEADER}\nchannel: {}\n", self.channel.name());
+        let mut s = format!("{HEADER_V2}\nchannel: {}\n", self.channel.name());
         if let Some(epoch) = self.last_seen_manifest_epoch {
             s.push_str(&format!("last-seen-manifest-epoch: {epoch}\n"));
         }
@@ -320,6 +344,8 @@ impl StoreState {
         for entry in &self.journal {
             s.push_str(&entry.encode());
         }
+        let checksum = fnv1a64(s.as_bytes());
+        s.push_str(&format!("end: fnv1a64:{checksum:016x}\n"));
         s
     }
 
@@ -327,13 +353,58 @@ impl StoreState {
         if text.len() > 1024 * 1024 {
             return Err("store state: too large".into());
         }
-        let mut lines = text.lines();
-        if lines.next() != Some(HEADER) {
-            return Err("store state: bad header".into());
-        }
+        // Header decides the grammar: v1 is the legacy record
+        // list (no trailer; accepted so pre-v2 files load, and
+        // rewritten as v2 on the next save); v2 requires the
+        // `end:` trailer with a matching FNV-1a checksum over
+        // every preceding byte and a final LF, so truncation
+        // or a torn write refuses instead of loading short.
+        let (header, body) = match text.split_once('\n') {
+            Some((HEADER_V1, body)) => (HEADER_V1, body),
+            Some((HEADER_V2, _)) => {
+                if !text.ends_with('\n') || text.contains('\r') {
+                    return Err("store state: v2 must use LF endings and end with a newline".into());
+                }
+                let without_final_lf = &text[..text.len() - 1];
+                let trailer_start = without_final_lf
+                    .rfind('\n')
+                    .map(|i| i + 1)
+                    .ok_or("store state: v2 missing end trailer")?;
+                let trailer = &without_final_lf[trailer_start..];
+                let hex = trailer
+                    .strip_prefix("end: fnv1a64:")
+                    .ok_or("store state: v2 missing end trailer (truncated?)")?;
+                if hex.len() != 16
+                    || !hex
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return Err("store state: bad end trailer checksum".into());
+                }
+                let claimed =
+                    u64::from_str_radix(hex, 16).map_err(|_| "store state: bad end trailer")?;
+                if claimed != fnv1a64(text[..trailer_start].as_bytes()) {
+                    return Err(
+                        "store state: end trailer checksum mismatch (truncated or corrupt)".into(),
+                    );
+                }
+                (HEADER_V2, &text[HEADER_V2.len() + 1..trailer_start])
+            }
+            _ => return Err("store state: bad header".into()),
+        };
+        let _ = header;
         let mut state = StoreState::default();
         let mut seen_channel = false;
-        for (i, line) in lines.enumerate() {
+        // Distinct-app sets (lowercased ids) checked during the
+        // parse: duplicate/cap checks are O(1) per record, not
+        // a rescan of every key seen so far, and caps bite
+        // before the maps grow past them.
+        let mut installed_seen: HashSet<String> = HashSet::new();
+        let mut history_seen: HashSet<String> = HashSet::new();
+        let mut pinned_seen: HashSet<String> = HashSet::new();
+        let mut skipped_seen: HashSet<String> = HashSet::new();
+        let mut history_total: usize = 0;
+        for (i, line) in body.lines().enumerate() {
             let bad = |what: &str| format!("store state line {}: {what}", i + 2);
             if line.is_empty() {
                 continue;
@@ -372,13 +443,13 @@ impl StoreState {
                 if version.raw != v.split_once('|').map(|(_, raw)| raw).unwrap_or("") {
                     return Err(bad("version is not canonical"));
                 }
-                if state.installed.keys().any(|k| k.eq_ignore_ascii_case(id)) {
+                if !installed_seen.insert(id.to_ascii_lowercase()) {
                     return Err(bad("duplicate installed app"));
                 }
-                state.installed.insert(id.to_string(), version);
-                if state.installed.len() > MAX_STATE_APPS {
+                if installed_seen.len() > MAX_STATE_APPS {
                     return Err(bad("too many installed apps"));
                 }
+                state.installed.insert(id.to_string(), version);
             } else if let Some(v) = line.strip_prefix("history: ") {
                 let (id, rest) = v
                     .split_once('|')
@@ -387,12 +458,21 @@ impl StoreState {
                     return Err(bad("bad app id"));
                 }
                 let parsed = VersionHistory::decode(&format!("{rest}\n")).map_err(|e| bad(&e))?;
-                if state
-                    .history
-                    .keys()
-                    .any(|k| k != id && k.eq_ignore_ascii_case(id))
-                {
+                // Same exact id may repeat (one record per
+                // line); a case variant is a second spelling
+                // of one app and is refused. Distinct-app and
+                // total-record caps bite during the parse,
+                // before the map/entry list grows past them.
+                if history_seen.insert(id.to_ascii_lowercase()) {
+                    if history_seen.len() > MAX_STATE_APPS {
+                        return Err(bad("too many history apps"));
+                    }
+                } else if !state.history.contains_key(id) {
                     return Err(bad("duplicate history app"));
+                }
+                history_total = history_total.saturating_add(parsed.entries.len());
+                if history_total > MAX_STATE_HISTORY_TOTAL {
+                    return Err(bad("too much history"));
                 }
                 state
                     .history
@@ -403,23 +483,23 @@ impl StoreState {
             } else if let Some(v) = line.strip_prefix("pinned: ") {
                 let (id, version) =
                     parse_id_version(v).ok_or_else(|| bad("pinned needs id|version"))?;
-                if state.pinned.keys().any(|k| k.eq_ignore_ascii_case(&id)) {
+                if !pinned_seen.insert(id.to_ascii_lowercase()) {
                     return Err(bad("duplicate pinned app"));
                 }
-                state.pinned.insert(id, version);
-                if state.pinned.len() > MAX_STATE_APPS {
+                if pinned_seen.len() > MAX_STATE_APPS {
                     return Err(bad("too many pinned apps"));
                 }
+                state.pinned.insert(id, version);
             } else if let Some(v) = line.strip_prefix("skipped: ") {
                 let (id, version) =
                     parse_id_version(v).ok_or_else(|| bad("skipped needs id|version"))?;
-                if state.skipped.keys().any(|k| k.eq_ignore_ascii_case(&id)) {
+                if !skipped_seen.insert(id.to_ascii_lowercase()) {
                     return Err(bad("duplicate skipped app"));
                 }
-                state.skipped.insert(id, version);
-                if state.skipped.len() > MAX_STATE_APPS {
+                if skipped_seen.len() > MAX_STATE_APPS {
                     return Err(bad("too many skipped apps"));
                 }
+                state.skipped.insert(id, version);
             } else if let Some(v) = line.strip_prefix("hold-until-unix: ") {
                 if state.hold_until_unix.is_some() {
                     return Err(bad("duplicate hold-until-unix"));
@@ -491,6 +571,9 @@ impl StoreState {
                 if !shape_ok {
                     return Err(bad("journal entry shape does not match its kind"));
                 }
+                if state.journal.len() >= MAX_JOURNAL_ENTRIES {
+                    return Err(bad("too many journal entries"));
+                }
                 state.journal.push(JournalEntry {
                     epoch,
                     kind,
@@ -498,21 +581,9 @@ impl StoreState {
                     from_version,
                     to_version,
                 });
-                if state.journal.len() > MAX_JOURNAL_ENTRIES {
-                    return Err(bad("too many journal entries"));
-                }
             } else {
                 return Err(bad("unknown record"));
             }
-        }
-        if state
-            .history
-            .values()
-            .map(|h| h.entries.len())
-            .sum::<usize>()
-            > 4096
-        {
-            return Err("store state: too much history".into());
         }
         if !seen_channel {
             return Err("store state: missing channel".into());
@@ -876,28 +947,68 @@ pub fn state_path(home: &Path) -> PathBuf {
 /// A present-but-malformed file is an error, never a reset.
 pub fn load_state(home: &Path) -> Result<Option<StoreState>, String> {
     let path = state_path(home);
-    // Only absence is Ok(None). A symlink, directory or other
-    // non-file is present-but-malformed: treating it as absent
-    // would silently reset installed/history and the
+    // Only absence is Ok(None). A symlink, directory, FIFO or
+    // other non-file is present-but-malformed: treating it as
+    // absent would silently reset installed/history and the
     // anti-rollback clock, and following a symlink would read
-    // state from wherever it points.
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(meta) => meta,
+    // state from wherever it points. Single open with
+    // O_NOFOLLOW|O_NONBLOCK on Unix (no stat-then-open race, a
+    // swapped-in FIFO cannot hang the open), regular-file
+    // check by fstat on the opened handle, bounded read.
+    // Windows has no O_NOFOLLOW in std: keep the metadata
+    // pre-check there (narrows, not eliminates, the race).
+    #[cfg(not(unix))]
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(format!(
+                "store state {} is not a regular non-symlink file; refusing",
+                path.display()
+            ))
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
+        options.custom_flags(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK (BSD)
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        )))]
+        options.custom_flags(0o400_000 | 0o4_000); // O_NOFOLLOW | O_NONBLOCK (Linux)
+    }
+    let file = match options.open(&path) {
+        Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(format!(
-            "store state {} is not a regular non-symlink file; refusing",
-            path.display()
-        ));
+    match file.metadata() {
+        Ok(meta) if meta.is_file() => {}
+        _ => {
+            return Err(format!(
+                "store state {} is not a regular non-symlink file; refusing",
+                path.display()
+            ))
+        }
     }
     // Bounded read: a state file is small; never slurp an
     // unbounded file a tamperer planted in the store home.
     let text = {
         use std::io::Read as _;
-        let file =
-            fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let mut buf = Vec::new();
         file.take(1024 * 1024 + 1)
             .read_to_end(&mut buf)
@@ -1252,6 +1363,74 @@ mod tests {
         assert_eq!(policy.device_id, "demo-device-0001");
         assert_eq!(state.clear_update_policy(), 1); // the pin
         assert_eq!(state.device_id.as_deref(), Some("demo-device-0001"));
+    }
+
+    #[test]
+    fn v2_trailer_refuses_truncation_and_v1_legacy_still_loads() {
+        let mut state = StoreState::default();
+        state.record_install("com.crabbyfiles.files", v("0.1.4"), 100);
+        state.note_accepted_manifest(1_700_000_000);
+        let encoded = state.encode();
+        assert!(encoded.starts_with("crabby-store-state v2\n"), "{encoded}");
+        assert!(encoded.contains("\nend: fnv1a64:"), "{encoded}");
+        assert_eq!(StoreState::decode(&encoded).unwrap(), state);
+        // Truncation at any point past the header refuses:
+        // missing trailer, missing final LF, torn record.
+        for cut in [
+            encoded.len() - 1,
+            encoded.len() - 10,
+            encoded.find("\nend:").unwrap(),
+            encoded.find("installed:").unwrap() + 5,
+        ] {
+            assert!(StoreState::decode(&encoded[..cut]).is_err(), "cut {cut}");
+        }
+        // Tampered record or checksum refuses.
+        assert!(StoreState::decode(&encoded.replace("0.1.4", "0.1.5")).is_err());
+        let bad_sum = format!(
+            "{}end: fnv1a64:0000000000000000\n",
+            &encoded[..encoded.find("end:").unwrap()]
+        );
+        assert!(StoreState::decode(&bad_sum).is_err());
+        // A v2 header with v1 body (no trailer) is truncation,
+        // not legacy.
+        assert!(
+            StoreState::decode("crabby-store-state v2\nchannel: stable\ninstalled: a|1.0.0\n")
+                .is_err()
+        );
+        // Legacy v1 (no trailer) still loads, and re-encoding
+        // upgrades it to v2.
+        let legacy =
+            StoreState::decode("crabby-store-state v1\nchannel: stable\ninstalled: a|1.0.0\n")
+                .unwrap();
+        assert_eq!(legacy.installed["a"], v("1.0.0"));
+        assert!(legacy.encode().starts_with("crabby-store-state v2\n"));
+        assert_eq!(StoreState::decode(&legacy.encode()).unwrap(), legacy);
+    }
+
+    #[test]
+    fn decode_caps_history_distinct_apps_and_total_during_parse() {
+        // Distinct history apps bounded like installed (1024).
+        let mut text = String::from("crabby-store-state v1\nchannel: stable\n");
+        for i in 0..1025 {
+            text.push_str(&format!("history: com.example.app{i}|1.0.0|100|1\n"));
+        }
+        assert!(StoreState::decode(&text).is_err());
+        // Total history records bounded (4096) even for one app.
+        let mut text = String::from("crabby-store-state v1\nchannel: stable\n");
+        for _ in 0..4097 {
+            text.push_str("history: com.example.app|1.0.0|100|1\n");
+        }
+        assert!(StoreState::decode(&text).is_err());
+        // Case-variant history app is a duplicate spelling.
+        assert!(StoreState::decode(
+            "crabby-store-state v1\nchannel: stable\nhistory: com.example.app|1.0.0|100|1\nhistory: COM.EXAMPLE.APP|1.0.0|100|1\n"
+        )
+        .is_err());
+        // Same exact id repeating is the writer's shape.
+        assert!(StoreState::decode(
+            "crabby-store-state v1\nchannel: stable\nhistory: com.example.app|1.0.0|100|1\nhistory: com.example.app|1.0.1|200|0\n"
+        )
+        .is_ok());
     }
 
     #[test]

@@ -16,8 +16,9 @@
 //!   revoked versions and conflicts block exactly as they do
 //!   online), then the bundle-specific discipline on top:
 //!   every artifact pinned by size + SHA-256 from the
-//!   already-verified manifest, malformed hashes and
-//!   zero-size artifacts refused, manifest age checked
+//!   already-verified manifest, malformed hashes, zero-size
+//!   and over-cap artifacts and case-insensitively duplicate
+//!   offers refused, manifest age checked
 //!   against a freshness budget (an old bundle silently
 //!   installs old, possibly since-revoked builds), and
 //!   sequential volume packing for fixed-capacity media.
@@ -41,8 +42,9 @@
 //! * [`verify_bundle_contents`] — the receiving side: a
 //!   present-file list (app, version, size, SHA-256) checked
 //!   against the plan. Missing, extra, duplicated or
-//!   mismatched items are named; only an exact match is
-//!   complete. Extra files are reported, never silently
+//!   mismatched items are named; only an exact match for a
+//!   plan that can itself proceed (no blockers) is complete.
+//!   Extra files are reported, never silently
 //!   ignored (an unexpected artifact on install media is
 //!   exactly what verification exists to catch).
 //! * A confirmation fingerprint (FNV-1a over the canonical
@@ -62,7 +64,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use crate::deps::{resolve_install_full, AppRelations, ResolveAction};
 use crate::version_range::{OptionalPolicy, RangedRelation};
-use crate::{ManifestEntry, Version};
+use crate::{ManifestEntry, Version, MAX_ARTIFACT_BYTES};
 
 /// Most artifacts one bundle plan will carry.
 pub const MAX_BUNDLE_ITEMS: usize = 10_000;
@@ -355,17 +357,26 @@ pub fn plan_offline_bundle_ranged(
     }
 
     // Duplicate offered ids: the resolver would pick one;
-    // a bundle must not guess which bytes travel.
-    let mut offered_by_id: BTreeMap<&str, &ManifestEntry> = BTreeMap::new();
+    // a bundle must not guess which bytes travel. Ids are
+    // compared case-insensitively — `Com.Example.App` and
+    // `com.example.app` are the same app to every filesystem
+    // and installer that will receive the bundle, so offering
+    // both is a duplicate, not two artifacts. The first
+    // offer is kept; the blocker stops the plan either way.
+    let mut offered_by_id: BTreeMap<String, &ManifestEntry> = BTreeMap::new();
     for entry in offered {
-        if offered_by_id.insert(entry.app_id.as_str(), entry).is_some()
-            && !blockers.iter().any(|b| {
-                matches!(b, BundleBlocker::DuplicateOffered { app_id } if app_id == &entry.app_id)
-            })
-        {
-            blockers.push(BundleBlocker::DuplicateOffered {
-                app_id: entry.app_id.clone(),
-            });
+        let key = entry.app_id.to_lowercase();
+        if offered_by_id.contains_key(&key) {
+            if !blockers.iter().any(|b| {
+                matches!(b, BundleBlocker::DuplicateOffered { app_id }
+                    if app_id.to_lowercase() == key)
+            }) {
+                blockers.push(BundleBlocker::DuplicateOffered {
+                    app_id: entry.app_id.clone(),
+                });
+            }
+        } else {
+            offered_by_id.insert(key, entry);
         }
     }
 
@@ -407,7 +418,7 @@ pub fn plan_offline_bundle_ranged(
             ));
             continue;
         }
-        let Some(entry) = offered_by_id.get(resolved.app_id.as_str()) else {
+        let Some(entry) = offered_by_id.get(&resolved.app_id.to_lowercase()) else {
             blockers.push(BundleBlocker::ArtifactMissing {
                 app_id: resolved.app_id.clone(),
                 version: resolved.version.raw.clone(),
@@ -425,6 +436,16 @@ pub fn plan_offline_bundle_ranged(
             blockers.push(BundleBlocker::ArtifactMalformed {
                 app_id: entry.app_id.clone(),
                 reason: "zero-size artifact".into(),
+            });
+            continue;
+        }
+        if entry.size_bytes > MAX_ARTIFACT_BYTES {
+            blockers.push(BundleBlocker::ArtifactMalformed {
+                app_id: entry.app_id.clone(),
+                reason: format!(
+                    "artifact size {} over the {MAX_ARTIFACT_BYTES}-byte cap",
+                    entry.size_bytes
+                ),
             });
             continue;
         }
@@ -609,8 +630,14 @@ pub fn verify_bundle_contents(
         match planned.get(artifact.app_id.as_str()) {
             None => report.extra.push(artifact.app_id.clone()),
             Some(item) => {
+                // An over-cap planned or present size is a
+                // mismatch even when both agree: a hand-built
+                // plan must not verify complete with an
+                // artifact the planner would have refused.
                 if artifact.version != item.version.raw
                     || artifact.size_bytes != item.size_bytes
+                    || artifact.size_bytes > MAX_ARTIFACT_BYTES
+                    || item.size_bytes > MAX_ARTIFACT_BYTES
                     || !artifact.sha256_hex.eq_ignore_ascii_case(&item.sha256_hex)
                 {
                     report.mismatched.push(format!(
@@ -632,11 +659,15 @@ pub fn verify_bundle_contents(
             report.missing.push(item.app_id.clone());
         }
     }
-    report.complete = report.missing.is_empty()
+    // Exact contents are not enough: a plan with blockers
+    // (stale manifest, duplicate offers, resolver refusal…)
+    // must never verify complete, however well the media
+    // matches it. can_proceed also covers the empty plan.
+    report.complete = plan.can_proceed()
+        && report.missing.is_empty()
         && report.extra.is_empty()
         && report.mismatched.is_empty()
-        && report.duplicates.is_empty()
-        && !plan.items.is_empty();
+        && report.duplicates.is_empty();
     Ok(report)
 }
 
@@ -907,6 +938,89 @@ mod tests {
         let report = verify_bundle_contents(&p, &present).unwrap();
         assert!(!report.complete, "{}", report.summary());
         assert!(!report.duplicates.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn blocked_plan_never_verifies_complete() {
+        let offered = vec![entry("com.example.a", "1.0.0", 10)];
+        let mut p = plan(
+            &["com.example.a"],
+            &[],
+            &offered,
+            &[],
+            &BundlePolicy::default(),
+        );
+        assert!(p.can_proceed(), "{:?}", p.blockers);
+        let present = vec![PresentArtifact {
+            app_id: "com.example.a".into(),
+            version: "1.0.0".into(),
+            size_bytes: 10,
+            sha256_hex: "a".repeat(64),
+        }];
+        assert!(verify_bundle_contents(&p, &present).unwrap().complete);
+        // Exact media, blocked plan: still not complete.
+        p.blockers.push(BundleBlocker::ManifestStale {
+            age_secs: 60 * DAY,
+            budget_days: 30,
+        });
+        assert!(!p.can_proceed());
+        let report = verify_bundle_contents(&p, &present).unwrap();
+        assert!(!report.complete, "{}", report.summary());
+        assert!(report.missing.is_empty() && report.mismatched.is_empty());
+    }
+
+    #[test]
+    fn oversize_and_case_duplicate_offers_refused() {
+        // Over the artifact cap: malformed, never bundled.
+        let offered = vec![entry("com.example.a", "1.0.0", MAX_ARTIFACT_BYTES + 1)];
+        let p = plan(
+            &["com.example.a"],
+            &[],
+            &offered,
+            &[],
+            &BundlePolicy::default(),
+        );
+        assert!(!p.can_proceed());
+        assert!(p.items.is_empty());
+        assert!(p.blockers.iter().any(|b| matches!(
+            b,
+            BundleBlocker::ArtifactMalformed { reason, .. } if reason.contains("cap")
+        )));
+
+        // A hand-built over-cap plan with matching media
+        // still does not verify complete.
+        let offered = vec![entry("com.example.a", "1.0.0", 10)];
+        let mut p = plan(
+            &["com.example.a"],
+            &[],
+            &offered,
+            &[],
+            &BundlePolicy::default(),
+        );
+        p.items[0].size_bytes = MAX_ARTIFACT_BYTES + 1;
+        let present = vec![PresentArtifact {
+            app_id: "com.example.a".into(),
+            version: "1.0.0".into(),
+            size_bytes: MAX_ARTIFACT_BYTES + 1,
+            sha256_hex: "a".repeat(64),
+        }];
+        let report = verify_bundle_contents(&p, &present).unwrap();
+        assert!(
+            !report.complete && report.mismatched.len() == 1,
+            "{report:?}"
+        );
+
+        // Same app offered under different case is a duplicate.
+        let dup = vec![
+            entry("com.example.a", "1.0.0", 10),
+            entry("Com.Example.A", "1.0.0", 10),
+        ];
+        let p = plan(&["com.example.a"], &[], &dup, &[], &BundlePolicy::default());
+        assert!(!p.can_proceed(), "{:?}", p.blockers);
+        assert!(p
+            .blockers
+            .iter()
+            .any(|b| matches!(b, BundleBlocker::DuplicateOffered { .. })));
     }
 
     #[test]

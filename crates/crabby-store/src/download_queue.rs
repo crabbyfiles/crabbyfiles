@@ -172,6 +172,12 @@ impl DownloadQueue {
         if total_bytes == 0 {
             return Err("queued download needs a non-zero expected size".into());
         }
+        if total_bytes > crate::MAX_ARTIFACT_BYTES {
+            return Err(format!(
+                "queued download size {total_bytes} over the {} artifact limit; refusing, not clamping",
+                crate::MAX_ARTIFACT_BYTES
+            ));
+        }
         if max_attempts == 0 || max_attempts > MAX_ATTEMPTS_CAP {
             return Err(format!(
                 "max attempts {max_attempts} must be 1..={MAX_ATTEMPTS_CAP}; refusing, not clamping"
@@ -185,10 +191,14 @@ impl DownloadQueue {
                 "download queue is full ({MAX_QUEUE_ENTRIES} entries)"
             ));
         }
+        // App ids become directory names, so duplicates are
+        // case-insensitive (matching decode): `Com.Example.App`
+        // must not queue a second download beside
+        // `com.example.app`.
         if self
             .entries
             .iter()
-            .any(|e| e.app_id == app_id && !e.state.is_terminal())
+            .any(|e| e.app_id.eq_ignore_ascii_case(app_id) && !e.state.is_terminal())
         {
             return Err(format!(
                 "{app_id} already has a non-terminal queue entry; cancel or finish it first"
@@ -570,9 +580,46 @@ impl DownloadQueue {
                 last_error: parts[10].replace("%7C", "|").replace("%25", "%"),
             };
             let complete = entry.downloaded_bytes == entry.total_bytes;
+            // State / integrity / progress combos the queue's
+            // own transitions can actually reach. Anything else
+            // is a hand-forged record: e.g. Queued/Active/Paused
+            // are never size-complete (progress to total flips
+            // to Verifying) and never carry an integrity verdict;
+            // SizeOk/HashMismatch only exist complete, on
+            // Verifying/Failed/Cancelled; a failure always names
+            // its error, and only Failed (or a Cancelled entry
+            // cancelled from Failed) may carry one; states past
+            // Queued have consumed an attempt.
+            let combo_ok = match entry.state {
+                QueueState::Queued => !complete && entry.integrity == IntegrityState::Unknown,
+                QueueState::Active | QueueState::Paused => {
+                    !complete && entry.integrity == IntegrityState::Unknown && entry.attempts >= 1
+                }
+                QueueState::Verifying => {
+                    complete && entry.integrity == IntegrityState::SizeOk && entry.attempts >= 1
+                }
+                QueueState::Ready => {
+                    complete && entry.integrity == IntegrityState::HashOk && entry.attempts >= 1
+                }
+                QueueState::Failed => {
+                    !entry.last_error.is_empty()
+                        && match entry.integrity {
+                            IntegrityState::Unknown => !complete,
+                            IntegrityState::SizeOk | IntegrityState::HashMismatch => complete,
+                            IntegrityState::HashOk => false,
+                        }
+                }
+                QueueState::Cancelled => match entry.integrity {
+                    IntegrityState::Unknown => !complete,
+                    IntegrityState::SizeOk | IntegrityState::HashMismatch => complete,
+                    IntegrityState::HashOk => false,
+                },
+            } && (entry.last_error.is_empty()
+                || matches!(entry.state, QueueState::Failed | QueueState::Cancelled));
             if !crate::state::valid_app_id(&entry.app_id)
                 || !valid_version(&entry.version)
                 || entry.total_bytes == 0
+                || entry.total_bytes > crate::MAX_ARTIFACT_BYTES
                 || entry.downloaded_bytes > entry.total_bytes
                 || entry.max_attempts == 0
                 || entry.max_attempts > MAX_ATTEMPTS_CAP
@@ -584,14 +631,7 @@ impl DownloadQueue {
                     .last_error
                     .chars()
                     .any(|c| c.is_control() || crate::is_format_char(c))
-                // Ready means size AND hash verified; Verifying
-                // means size-complete awaiting the hash verdict.
-                || (entry.state == QueueState::Ready
-                    && (!complete || entry.integrity != IntegrityState::HashOk))
-                || (entry.state == QueueState::Verifying
-                    && (!complete || entry.integrity != IntegrityState::SizeOk))
-                || (entry.integrity == IntegrityState::HashOk
-                    && entry.state != QueueState::Ready)
+                || !combo_ok
             {
                 return Err(format!("queue record {line:?} is invalid"));
             }
@@ -607,6 +647,15 @@ impl DownloadQueue {
                 ));
             }
             queue.entries.push(entry);
+        }
+        // The concurrency bound `start` enforces must also hold
+        // for a persisted file: a forged queue may not resume
+        // with more downloads active/verifying than the cap.
+        if queue.active_count() > MAX_CONCURRENT_CAP {
+            return Err(format!(
+                "download-queue file has {} active/verifying entries over the {MAX_CONCURRENT_CAP} concurrency cap",
+                queue.active_count()
+            ));
         }
         Ok(queue)
     }
@@ -760,6 +809,127 @@ mod tests {
         }
         let dup = "crabby-store-download-queue v1\n                   entry: com.example.app|1.0.0|100|0|queued|unknown|0|3|0|0|\n                   entry: com.example.app|1.0.0|100|0|active|unknown|1|3|0|0|\n";
         assert!(DownloadQueue::decode(dup).is_err());
+    }
+
+    #[test]
+    fn enqueue_duplicate_is_case_insensitive_and_size_capped() {
+        let mut q = DownloadQueue::default();
+        q.enqueue("com.example.app", "1.0.0", 100, 0, 3, 1).unwrap();
+        assert!(
+            q.enqueue("Com.Example.App", "1.0.0", 100, 0, 3, 2).is_err(),
+            "case-variant duplicate queued beside the original"
+        );
+        assert_eq!(q.entries.len(), 1);
+        // Terminal entries do not block a fresh enqueue.
+        q.cancel("com.example.app").unwrap();
+        q.enqueue("COM.EXAMPLE.APP", "1.0.0", 100, 0, 3, 3).unwrap();
+        // Artifact size cap in enqueue and in decode; the cap
+        // itself is allowed.
+        let mut q = DownloadQueue::default();
+        assert!(q
+            .enqueue(
+                "com.example.big",
+                "1.0.0",
+                crate::MAX_ARTIFACT_BYTES + 1,
+                0,
+                3,
+                1
+            )
+            .is_err());
+        q.enqueue(
+            "com.example.big",
+            "1.0.0",
+            crate::MAX_ARTIFACT_BYTES,
+            0,
+            3,
+            1,
+        )
+        .unwrap();
+        assert_eq!(DownloadQueue::decode(&q.encode()).unwrap(), q);
+        let forged = q.encode().replace(
+            &crate::MAX_ARTIFACT_BYTES.to_string(),
+            &(crate::MAX_ARTIFACT_BYTES + 1).to_string(),
+        );
+        assert!(DownloadQueue::decode(&forged).is_err());
+    }
+
+    #[test]
+    fn decode_caps_active_and_refuses_unreachable_combos() {
+        let record =
+            |app: &str, downloaded: u64, state: &str, integrity: &str, attempts: u32, err: &str| {
+                format!(
+                "entry: {app}|1.0.0|100|{downloaded}|{state}|{integrity}|{attempts}|3|0|0|{err}\n"
+            )
+            };
+        // More active/verifying than MAX_CONCURRENT_CAP refuses;
+        // exactly the cap decodes.
+        let mut text = String::from("crabby-store-download-queue v1\n");
+        for n in 0..MAX_CONCURRENT_CAP {
+            text.push_str(&record(
+                &format!("com.example.app{n}"),
+                10,
+                "active",
+                "unknown",
+                1,
+                "",
+            ));
+        }
+        assert!(DownloadQueue::decode(&text).is_ok());
+        text.push_str(&record(
+            "com.example.extra",
+            100,
+            "verifying",
+            "size-ok",
+            1,
+            "",
+        ));
+        assert!(DownloadQueue::decode(&text).is_err(), "{text}");
+        // Forged state/integrity/progress combos no transition
+        // reaches.
+        for (downloaded, state, integrity, attempts, err) in [
+            (100, "queued", "unknown", 0, ""),      // complete but queued
+            (100, "active", "unknown", 1, ""),      // complete but active
+            (50, "paused", "size-ok", 1, ""),       // verdict before complete
+            (50, "queued", "hash-mismatch", 0, ""), // mismatch before complete
+            (100, "cancelled", "hash-ok", 1, ""),   // hash-ok is Ready only
+            (50, "failed", "unknown", 1, ""),       // failure without a reason
+            (50, "active", "unknown", 1, "boom"),   // error on a live entry
+            (50, "active", "unknown", 0, ""),       // active, no attempt spent
+            (50, "ready", "hash-ok", 1, ""),        // ready but incomplete
+            (100, "failed", "unknown", 1, "boom"),  // complete, no size verdict
+        ] {
+            let text = format!(
+                "crabby-store-download-queue v1\n{}",
+                record(
+                    "com.example.app",
+                    downloaded,
+                    state,
+                    integrity,
+                    attempts,
+                    err
+                )
+            );
+            assert!(
+                DownloadQueue::decode(&text).is_err(),
+                "{state}/{integrity}/{downloaded} decoded"
+            );
+        }
+        // Reachable combos still round-trip through the real
+        // transitions, including cancel-from-failed keeping its
+        // error and hash-mismatch failure.
+        let mut q = DownloadQueue::default();
+        q.enqueue("com.example.a", "1.0.0", 100, 0, 3, 1).unwrap();
+        q.enqueue("com.example.b", "1.0.0", 100, 0, 3, 1).unwrap();
+        q.enqueue("com.example.c", "1.0.0", 100, 0, 3, 1).unwrap();
+        q.start("com.example.a", 2).unwrap();
+        q.progress("com.example.a", 100).unwrap();
+        q.verify("com.example.a", false).unwrap(); // failed/hash-mismatch
+        q.cancel("com.example.a").unwrap(); // cancelled keeps error
+        q.start("com.example.b", 2).unwrap();
+        q.fail("com.example.b", "network gone").unwrap(); // failed/unknown partial
+        q.start("com.example.c", 2).unwrap();
+        q.pause("com.example.c").unwrap();
+        assert_eq!(DownloadQueue::decode(&q.encode()).unwrap(), q);
     }
 
     #[test]

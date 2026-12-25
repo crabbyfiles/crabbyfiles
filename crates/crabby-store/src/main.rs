@@ -16260,6 +16260,15 @@ mod gui_wiring_tests {
         let artifact_dir = dir.join("install/com.crabbyfiles.files/0.1.4");
         std::fs::create_dir_all(&artifact_dir).unwrap();
         std::fs::write(artifact_dir.join("artifact.bin"), bytes).unwrap();
+        std::fs::write(
+            artifact_dir.join("installed.txt"),
+            format!(
+                "crabby-store-installed v1\napp: com.crabbyfiles.files\nversion: 0.1.4\nsha256: {}\nsize: {}\nsource: test\n",
+                hex_encode(&foundation::crypto::sha256(bytes)),
+                bytes.len()
+            ),
+        )
+        .unwrap();
         let txn = InstallBatchTxn {
             started_unix: 400,
             items: vec![BatchInstallItem {

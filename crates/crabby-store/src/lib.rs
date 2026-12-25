@@ -296,7 +296,7 @@ pub mod update_plan;
 pub mod version_range;
 pub use library::{
     audit_library, reclaim_library, ArtifactLocation, ArtifactRole, Integrity, LibraryAudit,
-    LibraryFinding, ReclaimReport,
+    LibraryFinding, ReclaimReport, MAX_AUDIT_FINDINGS, MAX_AUDIT_HASH_BYTES,
 };
 pub use state::{
     generate_device_id, load_state, save_state, state_path, valid_app_id, valid_device_id,
@@ -1954,7 +1954,7 @@ impl Manifest {
             if expires <= generated {
                 return invalid("expires-at must be after generated-at");
             }
-            if expires - generated > MAX_MANIFEST_VALIDITY_SECS {
+            if expires.saturating_sub(generated) > MAX_MANIFEST_VALIDITY_SECS {
                 return invalid(format!(
                     "expires-at is more than {} day(s) after generated-at; re-sign sooner instead",
                     MAX_MANIFEST_VALIDITY_SECS / 86_400
@@ -2447,28 +2447,28 @@ impl SignedManifest {
                 // recomputes are the bytes the signer wrote.
                 let percent: u8 = v
                     .parse()
-                    .map_err(|_| ManifestError::Invalid(format!("bad rollout-percent {v:?}")))?;
+                    .map_err(|_| ManifestError::Invalid("bad rollout-percent".into()))?;
                 if percent > 100 || v != percent.to_string() {
-                    return invalid(format!("rollout-percent must be 0..=100: {v:?}"));
+                    return invalid("rollout-percent must be 0..=100");
                 }
                 rollout_percent = Some(percent);
             } else if let Some(v) = line.strip_prefix("app: ") {
                 let f: Vec<&str> = v.split('|').collect();
                 if f.len() != 6 {
-                    return invalid(format!("app line needs 6 fields: {line:?}"));
+                    return invalid("app line needs 6 fields");
                 }
                 let version = Version::parse(f[1])
-                    .ok_or_else(|| ManifestError::Invalid(format!("bad version {:?}", f[1])))?;
+                    .ok_or_else(|| ManifestError::Invalid("bad version".into()))?;
                 let size_bytes: u64 = f[2]
                     .parse()
-                    .map_err(|_| ManifestError::Invalid(format!("bad size {:?}", f[2])))?;
+                    .map_err(|_| ManifestError::Invalid("bad size".into()))?;
                 // Canonical spellings only, so the bytes a human
                 // audits are the bytes the signature covers.
                 if version.raw != f[1]
                     || size_bytes.to_string() != f[2]
                     || f[3] != f[3].to_lowercase()
                 {
-                    return invalid(format!("app line is not canonical: {line:?}"));
+                    return invalid("app line is not canonical");
                 }
                 if entries.len() >= 1024 {
                     // Refuse during the scan, not after it: a
@@ -2493,16 +2493,15 @@ impl SignedManifest {
             } else if let Some(v) = line.strip_prefix("floor: ") {
                 let f: Vec<&str> = v.split('|').collect();
                 if f.len() != 2 {
-                    return invalid(format!("floor line needs 2 fields: {line:?}"));
+                    return invalid("floor line needs 2 fields");
                 }
-                let floor = Version::parse(f[1]).ok_or_else(|| {
-                    ManifestError::Invalid(format!("bad security floor {:?}", f[1]))
-                })?;
+                let floor = Version::parse(f[1])
+                    .ok_or_else(|| ManifestError::Invalid("bad security floor".into()))?;
                 // Canonical form only, as with rollout-percent:
                 // the recomputed signed bytes must be the bytes
                 // the signer wrote (no "v" prefix, no padding).
                 if floor.raw != f[1] {
-                    return invalid(format!("security floor must be canonical: {line:?}"));
+                    return invalid("security floor must be canonical");
                 }
                 if pending_floors.len() >= 1024 {
                     return invalid("manifest lists too many floors lines");
@@ -2511,14 +2510,13 @@ impl SignedManifest {
             } else if let Some(v) = line.strip_prefix("revoked: ") {
                 let f: Vec<&str> = v.split('|').collect();
                 if f.len() != 3 {
-                    return invalid(format!("revoked line needs 3 fields: {line:?}"));
+                    return invalid("revoked line needs 3 fields");
                 }
-                let version = Version::parse(f[1]).ok_or_else(|| {
-                    ManifestError::Invalid(format!("bad revoked version {:?}", f[1]))
-                })?;
+                let version = Version::parse(f[1])
+                    .ok_or_else(|| ManifestError::Invalid("bad revoked version".into()))?;
                 // Canonical form only, as with floor lines.
                 if version.raw != f[1] {
-                    return invalid(format!("revoked version must be canonical: {line:?}"));
+                    return invalid("revoked version must be canonical");
                 }
                 if pending_revoked.len() >= 1024 * MAX_REVOKED_PER_APP {
                     return invalid("manifest lists too many revoked lines");
@@ -2533,17 +2531,16 @@ impl SignedManifest {
             } else if let Some(v) = line.strip_prefix("depends: ") {
                 let f: Vec<&str> = v.split('|').collect();
                 if f.len() != 3 {
-                    return invalid(format!("depends line needs 3 fields: {line:?}"));
+                    return invalid("depends line needs 3 fields");
                 }
                 let min_version = if f[2].is_empty() {
                     None
                 } else {
-                    let version = Version::parse(f[2]).ok_or_else(|| {
-                        ManifestError::Invalid(format!("bad dependency minimum {:?}", f[2]))
-                    })?;
+                    let version = Version::parse(f[2])
+                        .ok_or_else(|| ManifestError::Invalid("bad dependency minimum".into()))?;
                     // Canonical form only, as with floor lines.
                     if version.raw != f[2] {
-                        return invalid(format!("dependency minimum must be canonical: {line:?}"));
+                        return invalid("dependency minimum must be canonical");
                     }
                     Some(version)
                 };
@@ -2560,7 +2557,7 @@ impl SignedManifest {
             } else if let Some(v) = line.strip_prefix("conflicts: ") {
                 let f: Vec<&str> = v.split('|').collect();
                 if f.len() != 2 {
-                    return invalid(format!("conflicts line needs 2 fields: {line:?}"));
+                    return invalid("conflicts line needs 2 fields");
                 }
                 if pending_conflicts.len() >= 1024 * MAX_CONFLICTS_PER_APP {
                     return invalid("manifest lists too many conflicts lines");
@@ -2569,16 +2566,15 @@ impl SignedManifest {
             } else if let Some(v) = line.strip_prefix("range-depends: ") {
                 let f: Vec<&str> = v.split('|').collect();
                 if f.len() != 4 {
-                    return invalid(format!("range-depends line needs 4 fields: {line:?}"));
+                    return invalid("range-depends line needs 4 fields");
                 }
-                let kind = version_range::RelationKind::from_token(f[2]).ok_or_else(|| {
-                    ManifestError::Invalid(format!("bad range-depends kind {:?}", f[2]))
-                })?;
+                let kind = version_range::RelationKind::from_token(f[2])
+                    .ok_or_else(|| ManifestError::Invalid("bad range-depends kind".into()))?;
                 // Canonical signed encoding only, as with the
                 // other signed lines.
                 if version_range::VersionRange::parse_signed_text(f[3]).is_none() {
                     return invalid(format!(
-                        "range-depends range must be canonical signed encoding: {line:?}"
+                        "range-depends range must be canonical signed encoding"
                     ));
                 }
                 if pending_range.len() >= 1024 * MAX_RANGE_RELATIONS_PER_APP {
@@ -2595,20 +2591,19 @@ impl SignedManifest {
             } else if let Some(v) = line.strip_prefix("delta: ") {
                 let f: Vec<&str> = v.split('|').collect();
                 if f.len() != 6 {
-                    return invalid(format!("delta line needs 6 fields: {line:?}"));
+                    return invalid("delta line needs 6 fields");
                 }
-                let from_version = Version::parse(f[1]).ok_or_else(|| {
-                    ManifestError::Invalid(format!("bad delta from-version {:?}", f[1]))
-                })?;
+                let from_version = Version::parse(f[1])
+                    .ok_or_else(|| ManifestError::Invalid("bad delta from-version".into()))?;
                 let size_bytes: u64 = f[3]
                     .parse()
-                    .map_err(|_| ManifestError::Invalid(format!("bad delta size {:?}", f[3])))?;
+                    .map_err(|_| ManifestError::Invalid("bad delta size".into()))?;
                 if from_version.raw != f[1]
                     || size_bytes.to_string() != f[3]
                     || f[2] != f[2].to_lowercase()
                     || f[4] != f[4].to_lowercase()
                 {
-                    return invalid(format!("delta line is not canonical: {line:?}"));
+                    return invalid("delta line is not canonical");
                 }
                 if pending_deltas.len() >= 1024 * 64 {
                     return invalid("manifest lists too many deltas lines");
@@ -2634,7 +2629,7 @@ impl SignedManifest {
                         ManifestError::Invalid("signature must be 64 bytes".into())
                     })?);
             } else {
-                return invalid(format!("unknown manifest line: {line:?}"));
+                return invalid("unknown manifest line");
             }
         }
         // First index per app id (duplicates are refused by
@@ -2649,40 +2644,40 @@ impl SignedManifest {
         }
         for (app_id, floor) in pending_floors {
             let Some(entry) = entry_index.get(&app_id).and_then(|&i| entries.get_mut(i)) else {
-                return invalid(format!("security floor for unknown app {app_id}"));
+                return invalid("security floor for unknown app");
             };
             if entry.security_floor.is_some() {
-                return invalid(format!("duplicate security floor for {app_id}"));
+                return invalid("duplicate security floor");
             }
             entry.security_floor = Some(floor);
         }
         for (app_id, revoked) in pending_revoked {
             let Some(entry) = entry_index.get(&app_id).and_then(|&i| entries.get_mut(i)) else {
-                return invalid(format!("revoked version for unknown app {app_id}"));
+                return invalid("revoked version for unknown app");
             };
             entry.revoked.push(revoked);
         }
         for (app_id, dep) in pending_depends {
             let Some(entry) = entry_index.get(&app_id).and_then(|&i| entries.get_mut(i)) else {
-                return invalid(format!("dependency for unknown app {app_id}"));
+                return invalid("dependency for unknown app");
             };
             entry.depends_on.push(dep);
         }
         for (app_id, conflict) in pending_conflicts {
             let Some(entry) = entry_index.get(&app_id).and_then(|&i| entries.get_mut(i)) else {
-                return invalid(format!("conflict for unknown app {app_id}"));
+                return invalid("conflict for unknown app");
             };
             entry.conflicts_with.push(conflict);
         }
         for (app_id, rel) in pending_range {
             let Some(entry) = entry_index.get(&app_id).and_then(|&i| entries.get_mut(i)) else {
-                return invalid(format!("ranged relation for unknown app {app_id}"));
+                return invalid("ranged relation for unknown app");
             };
             entry.range_relations.push(rel);
         }
         for (app_id, delta) in pending_deltas {
             let Some(entry) = entry_index.get(&app_id).and_then(|&i| entries.get_mut(i)) else {
-                return invalid(format!("delta for unknown app {app_id}"));
+                return invalid("delta for unknown app");
             };
             entry.deltas.push(delta);
         }
@@ -2710,16 +2705,67 @@ pub fn load_signed_manifest_file(
     path: &Path,
     public_key: &[u8; 32],
 ) -> Result<Manifest, ManifestError> {
-    // Bounded read: never slurp an unbounded file just to discover
-    // in parse() that it exceeds MAX_MANIFEST_BYTES.
+    // Single open, bounded read: O_NOFOLLOW|O_NONBLOCK on Unix
+    // so a symlink is not followed and a FIFO/device swapped
+    // in at the path cannot hang the open; regular-file check
+    // by fstat on the opened handle (the inode checked is the
+    // inode read); at most MAX_MANIFEST_BYTES + 1 bytes read.
+    // Windows has no O_NOFOLLOW in std, so it keeps a metadata
+    // pre-check there.
+    #[cfg(not(unix))]
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(ManifestError::Io(format!(
+                "{}: not a regular non-symlink file; refusing",
+                path.display()
+            )))
+        }
+        Ok(_) => {}
+        Err(e) => return Err(ManifestError::Io(format!("{}: {e}", path.display()))),
+    }
     let text = {
         use std::io::Read as _;
-        let file = std::fs::File::open(path)
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd",
+                target_os = "dragonfly"
+            ))]
+            options.custom_flags(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK (BSD)
+            #[cfg(not(any(
+                target_os = "macos",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd",
+                target_os = "dragonfly"
+            )))]
+            options.custom_flags(0o400_000 | 0o4_000); // O_NOFOLLOW | O_NONBLOCK (Linux)
+        }
+        let file = options
+            .open(path)
             .map_err(|e| ManifestError::Io(format!("{}: {e}", path.display())))?;
+        match file.metadata() {
+            Ok(meta) if meta.is_file() => {}
+            _ => {
+                return Err(ManifestError::Io(format!(
+                    "{}: not a regular file (FIFO/device/directory refused)",
+                    path.display()
+                )))
+            }
+        }
         let mut buf = Vec::new();
         file.take((MAX_MANIFEST_BYTES + 1) as u64)
             .read_to_end(&mut buf)
             .map_err(|e| ManifestError::Io(format!("{}: {e}", path.display())))?;
+        if buf.len() > MAX_MANIFEST_BYTES {
+            return Err(ManifestError::Invalid("manifest too large".into()));
+        }
         String::from_utf8(buf)
             .map_err(|_| ManifestError::Invalid("manifest is not UTF-8".into()))?
     };
@@ -3102,9 +3148,15 @@ pub fn assess_manifest_freshness(
             };
         }
     }
-    let age = now_epoch - generated;
+    // Saturating: now_epoch is caller/clock supplied and may be
+    // at an i64 extreme; plain subtraction would panic in debug
+    // or wrap into the opposite verdict in release (a future
+    // manifest classified fresh, an expired one acceptable).
+    let age = now_epoch.saturating_sub(generated);
     if age < -MAX_MANIFEST_CLOCK_SKEW_SECS {
-        return ManifestFreshness::FromFuture { ahead_secs: -age };
+        return ManifestFreshness::FromFuture {
+            ahead_secs: generated.saturating_sub(now_epoch),
+        };
     }
     if let Some(expires_at) = &manifest.expires_at {
         match generated_at_epoch(expires_at) {
@@ -3113,7 +3165,7 @@ pub fn assess_manifest_freshness(
             // the bound knowing device clocks drift.
             Some(expires) if now_epoch >= expires => {
                 return ManifestFreshness::Expired {
-                    expired_ago_secs: now_epoch - expires,
+                    expired_ago_secs: now_epoch.saturating_sub(expires),
                 };
             }
             Some(_) => {}
@@ -3184,12 +3236,33 @@ pub fn hex_decode(s: &str) -> Option<Vec<u8>> {
 /// headless screenshots. Same approach as the other suite apps'
 /// `--render` path; compression is not a goal here.
 pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
+    // Checked dimensions with a hard pixel cap: hostile or
+    // buggy dims (u32::MAX x u32::MAX) must refuse with an
+    // empty result, never overflow the capacity math, panic,
+    // or attempt a multi-gigabyte allocation. 64 Mpx is far
+    // past any screenshot this encoder serves.
+    const MAX_PNG_PIXELS: u64 = 64 * 1024 * 1024;
+    let pixel_count = (width as u64).checked_mul(height as u64);
+    match pixel_count {
+        Some(n) if n > 0 && n <= MAX_PNG_PIXELS => {}
+        _ => return Vec::new(),
+    }
     let (w, h) = (width as usize, height as usize);
-    let mut raw = Vec::with_capacity(h * (1 + w * 3));
-    for y in 0..h {
+    let raw_len = match w
+        .checked_mul(3)
+        .and_then(|row| row.checked_add(1))
+        .and_then(|row| h.checked_mul(row))
+    {
+        Some(n) => n,
+        None => return Vec::new(),
+    };
+    let mut raw = Vec::with_capacity(raw_len);
+    let mut index = 0usize;
+    for _y in 0..h {
         raw.push(0u8); // filter: none
-        for x in 0..w {
-            let px = pixels.get(y * w + x).copied().unwrap_or(0xff00_0000);
+        for _x in 0..w {
+            let px = pixels.get(index).copied().unwrap_or(0xff00_0000);
+            index = index.saturating_add(1);
             raw.extend_from_slice(&[(px >> 16) as u8, (px >> 8) as u8, px as u8]);
         }
     }
@@ -4465,6 +4538,70 @@ mod tests {
         assert!(png.windows(4).any(|w| w == b"IHDR"));
         assert!(png.windows(4).any(|w| w == b"IEND"));
     }
+
+    #[test]
+    fn freshness_and_png_survive_extreme_inputs() {
+        let mut m = demo_manifest();
+        m.expires_at = Some("2027-01-15T00:00:00Z".into());
+        // Clock at i64 extremes: no overflow panic/wrap into
+        // the opposite verdict.
+        assert!(matches!(
+            assess_manifest_freshness(&m, i64::MAX, None, 86_400),
+            ManifestFreshness::Expired { .. }
+        ));
+        assert!(matches!(
+            assess_manifest_freshness(&m, i64::MIN, None, 86_400),
+            ManifestFreshness::FromFuture { .. }
+        ));
+        let no_expiry = demo_manifest();
+        assert!(matches!(
+            assess_manifest_freshness(&no_expiry, i64::MAX, None, 86_400),
+            ManifestFreshness::Stale { .. }
+        ));
+        assert!(matches!(
+            assess_manifest_freshness(&no_expiry, i64::MIN, None, i64::MAX),
+            ManifestFreshness::FromFuture { .. }
+        ));
+        // PNG dims: zero, over the 64 Mpx cap, and overflow
+        // shapes refuse empty instead of allocating/panicking.
+        assert!(encode_png_argb(&[], 0, 0).is_empty());
+        assert!(encode_png_argb(&[0; 4], u32::MAX, u32::MAX).is_empty());
+        assert!(encode_png_argb(&[0; 4], 8192, 8193).is_empty());
+        assert!(!encode_png_argb(&[0xff11_2233; 4], 2, 2).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signed_manifest_file_refuses_fifo_and_symlink_without_echoing_lines() {
+        let pubkey = foundation::verify::ed25519_public_key(&TEST_SEED);
+        let dir =
+            std::env::temp_dir().join(format!("crabby-store-manifest-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("manifest.txt");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        // Completing at all is the no-hang proof.
+        assert!(load_signed_manifest_file(&fifo, &pubkey).is_err());
+        // Symlink to a genuine signed manifest is still refused.
+        let signed = SignedManifest::sign(demo_manifest(), &TEST_SEED).unwrap();
+        let real = dir.join("real.txt");
+        std::fs::write(&real, signed.to_text()).unwrap();
+        let link = dir.join("link.txt");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(load_signed_manifest_file(&link, &pubkey).is_err());
+        // Parse errors name the problem, never echo the line.
+        let secret = "planted-secret-line-content";
+        let bad = format!("{}\n{secret}\n", signed.to_text().trim_end());
+        // (content after signature / unknown line either way)
+        let err = SignedManifest::parse(&bad).unwrap_err();
+        assert!(!format!("{err:?}").contains(secret), "{err:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn delta_descriptor_roundtrips_and_tamper_breaks_signature() {
         let pubkey = foundation::verify::ed25519_public_key(&TEST_SEED);
