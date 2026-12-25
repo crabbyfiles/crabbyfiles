@@ -2478,4 +2478,26 @@ mod proof141_tests {
         assert_eq!(merged.digest.len(), 1);
         assert_eq!(merged.digest.entries()[0].app_id, "chat");
     }
+
+    #[test]
+    fn forged_digest_row_rebuilt_from_live_item() {
+        use crate::model::NewNotification;
+        let mut c = Center::default();
+        let out = c
+            .post(NewNotification::new("mail", "Mail", "Real title", "b"), NOW)
+            .unwrap();
+        let id = out.id.unwrap();
+        let text = format!(
+            "{}\ndigest\t{id}\tother\tOther\tForged title\t2\t{}\n",
+            serialize(&c),
+            NOW + 999_999_999
+        );
+        let back = deserialize(&text).unwrap();
+        for e in back.digest.entries() {
+            assert_eq!(e.app_id, "mail");
+            assert_eq!(e.title, "Real title");
+            assert_ne!(e.urgency, Urgency::Critical);
+            assert!(e.queued_unix <= NOW + 7 * 24 * 3600);
+        }
+    }
 }

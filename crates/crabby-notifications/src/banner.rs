@@ -353,7 +353,14 @@ impl BannerQueue {
         self.recent_shows
             .retain(|(_, at)| *at > now.saturating_sub(self.policy.rate_window_secs));
         while self.visible.len() < self.policy.max_visible {
-            let Some(pos) = self.queue.iter().position(|q| q.ready_at <= now) else {
+            // Re-check the rate limit at promotion: queued
+            // banners that were under the limit at offer time
+            // must not burst past it as slots free up.
+            let Some(pos) = self.queue.iter().position(|q| {
+                q.ready_at <= now
+                    && (q.banner.urgency == crate::model::Urgency::Critical
+                        || !self.rate_limited(&q.banner.app_id, now))
+            }) else {
                 break;
             };
             let queued = self.queue.remove(pos);
@@ -633,5 +640,30 @@ mod tests {
         );
         assert!(q.visible().is_empty());
         assert_eq!(q.queued_count(), 0);
+    }
+
+    #[test]
+    fn promotion_respects_rate_limit() {
+        let mut q = BannerQueue::new(BannerPolicy {
+            max_visible: 3,
+            rate_limit: 5,
+            rate_window_secs: 60,
+            ..BannerPolicy::default()
+        });
+        for i in 0..20 {
+            q.offer(&notif(i, "mail", &format!("t{i}"), Urgency::Normal), 0);
+        }
+        let mut shown = q.visible().len();
+        for t in [8, 16, 24, 32, 40, 48, 56] {
+            let before: std::collections::HashSet<u64> =
+                q.visible().iter().map(|b| b.notification_id).collect();
+            q.tick(t);
+            shown += q
+                .visible()
+                .iter()
+                .filter(|b| !before.contains(&b.notification_id))
+                .count();
+        }
+        assert!(shown <= 5, "shown {shown} within rate window");
     }
 }

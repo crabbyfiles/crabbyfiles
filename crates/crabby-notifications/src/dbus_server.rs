@@ -313,12 +313,32 @@ fn is_proxy_exe(slug: &str) -> bool {
 }
 
 /// Check a claimed identity against sender credentials.
-/// Verified only on an exact executable-name match with one
-/// of: the claimed app id, the `app_name` slug, the
-/// `desktop-entry` slug, or the desktop-entry's last
-/// dot-component (`org.mozilla.firefox` -> `firefox`).
-/// Suffix/prefix lookalikes (`evil-firefox`, `firefox-esr`
-/// claiming `firefox`) do not verify.
+/// Verified only when the executable matches the retained
+/// identity: the desktop-entry slug or its last component
+/// when a well-formed desktop-entry is present, otherwise
+/// both the claimed app id and the `app_name` slug.
+/// Suffix/prefix lookalikes do not verify.
+fn desktop_slugs(entry: &str) -> Option<(String, String)> {
+    let stripped = entry.strip_suffix(".desktop").unwrap_or(entry);
+    let well_formed = !stripped.is_empty()
+        && stripped.len() <= 255
+        && !stripped.ends_with(".desktop")
+        && stripped.split('.').all(|segment| {
+            !segment.is_empty()
+                && !segment.starts_with('-')
+                && !segment.ends_with('-')
+                && segment
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        });
+    well_formed.then(|| {
+        (
+            crate::platform_bridge::slugify_app_id(stripped),
+            crate::platform_bridge::slugify_app_id(stripped.rsplit('.').next().unwrap_or(stripped)),
+        )
+    })
+}
+
 pub fn classify_sender_identity(
     claimed_app_id: &str,
     claimed_app_name: &str,
@@ -334,34 +354,17 @@ pub fn classify_sender_identity(
     let Some(exe) = credentials.exe_path.as_deref().and_then(exe_slug) else {
         return IdentityVerdict::Unverified;
     };
-    let mut candidates: Vec<String> = vec![
-        claimed_app_id.to_string(),
-        crate::platform_bridge::slugify_app_id(claimed_app_name),
-    ];
-    if let Some(entry) = desktop_entry {
-        // Exact desktop-entry id grammar only: padded, path-
-        // like, empty-component, or double-suffix spellings are
-        // not trim-repaired into a verified identity.
-        let stripped = entry.strip_suffix(".desktop").unwrap_or(entry);
-        let well_formed = !stripped.is_empty()
-            && stripped.len() <= 255
-            && !stripped.ends_with(".desktop")
-            && stripped.split('.').all(|segment| {
-                !segment.is_empty()
-                    && !segment.starts_with('-')
-                    && !segment.ends_with('-')
-                    && segment
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-            });
-        if well_formed {
-            candidates.push(crate::platform_bridge::slugify_app_id(stripped));
-            if let Some(last) = stripped.rsplit('.').next() {
-                candidates.push(crate::platform_bridge::slugify_app_id(last));
-            }
+    // Verification must bind to the identity that will be
+    // retained, not to any one of several claims: matching
+    // app_name while retaining a desktop-entry app_id let a
+    // sender inherit another app's permission row.
+    let bound = match desktop_entry.and_then(desktop_slugs) {
+        Some((full, last)) => exe == full || exe == last,
+        None => {
+            exe == claimed_app_id && exe == crate::platform_bridge::slugify_app_id(claimed_app_name)
         }
-    }
-    if candidates.iter().any(|c| c == &exe) {
+    };
+    if bound {
         IdentityVerdict::Verified
     } else if is_proxy_exe(&exe) {
         IdentityVerdict::Unverified
@@ -370,35 +373,46 @@ pub fn classify_sender_identity(
     }
 }
 
-/// Apply the identity verdict to a new notification. Verified
-/// keeps the claimed identity. Anything else is rewritten to
-/// an `unverified-<exe>` app id (or `unverified-unknown`) with
-/// `(unverified)` appended to the display name, so delivery
-/// continues without inheriting the claimed app's permission
-/// row or privileges. Returns the verdict for logging.
+/// Apply the identity verdict. Verified via a desktop-entry
+/// last component (`org.mozilla.firefox`, exe `firefox`)
+/// retains the exe slug as app_id, not the full claimed id;
+/// a display name that does not match the verified identity
+/// is marked `(unverified)` (a proxy exe claiming "Bank"
+/// must not display as the bank). Anything else is rewritten
+/// to `unverified-<exe>`.
 fn apply_sender_identity(
     new: &mut NewNotification,
     desktop_entry: Option<&str>,
     credentials: Option<&SenderCredentials>,
 ) -> IdentityVerdict {
     let verdict = classify_sender_identity(&new.app_id, &new.app_name, desktop_entry, credentials);
-    if verdict != IdentityVerdict::Verified {
-        let exe = credentials
-            .and_then(|c| c.exe_path.as_deref())
-            .and_then(exe_slug)
-            .unwrap_or_else(|| "unknown".to_string());
-        let mut app_id = format!("unverified-{exe}");
-        app_id.truncate(128);
-        new.app_id = app_id;
-        // Keep the suffix inside the model's 60-char app-name
-        // cap so truncation can never hide the marker.
-        let claimed: String = new.app_name.trim().chars().take(47).collect();
-        new.app_name = if claimed.is_empty() {
-            "Unknown app (unverified)".to_string()
-        } else {
-            format!("{claimed} (unverified)")
-        };
+    let exe = credentials
+        .and_then(|c| c.exe_path.as_deref())
+        .and_then(exe_slug)
+        .unwrap_or_else(|| "unknown".to_string());
+    if verdict == IdentityVerdict::Verified {
+        if let Some((full, _last)) = desktop_entry.and_then(desktop_slugs) {
+            if exe != full {
+                new.app_id = exe.clone();
+            }
+        }
+        let name_slug = crate::platform_bridge::slugify_app_id(&new.app_name);
+        let full_slug = desktop_entry.and_then(desktop_slugs).map(|(full, _)| full);
+        if name_slug != exe && Some(&name_slug) != full_slug.as_ref() {
+            let claimed: String = new.app_name.trim().chars().take(47).collect();
+            new.app_name = format!("{claimed} (unverified)");
+        }
+        return verdict;
     }
+    let mut app_id = format!("unverified-{exe}");
+    app_id.truncate(128);
+    new.app_id = app_id;
+    let claimed: String = new.app_name.trim().chars().take(47).collect();
+    new.app_name = if claimed.is_empty() {
+        "Unknown app (unverified)".to_string()
+    } else {
+        format!("{claimed} (unverified)")
+    };
     verdict
 }
 
@@ -687,6 +701,12 @@ impl NotificationServer {
             Value::Array { items, .. } => items,
             _ => return invalid_args("Notify hints must be a{sv}"),
         };
+        // Bound hint scanning: consumed hints buried past a
+        // generous cap are rejected whole rather than
+        // scanned unbounded (amplification) or defaulted.
+        if hints.len() > 4096 {
+            return invalid_args("Notify hints exceed the entry cap");
+        }
         let expire_timeout_ms = match &args[7] {
             Value::Int32(v) => *v,
             _ => return invalid_args("Notify expire_timeout must be int32"),
@@ -2148,5 +2168,33 @@ mod proof163_tests {
                 "{entry:?}"
             );
         }
+    }
+
+    #[test]
+    fn identity_binds_to_retained_app_not_any_claim() {
+        let creds = |exe: &str| SenderCredentials {
+            pid: 42,
+            exe_path: Some(exe.into()),
+        };
+        // Firefox exe + bank desktop-entry: not verified as bank.
+        assert_ne!(
+            classify_sender_identity(
+                "com-bank-app",
+                "Firefox",
+                Some("com.bank.app"),
+                Some(&creds("/usr/bin/firefox"))
+            ),
+            IdentityVerdict::Verified
+        );
+        // Last-component match retains exe slug, display marked.
+        let mut new = NewNotification::new("com-bank-app", "Bank", "t", "b");
+        let v = apply_sender_identity(&mut new, Some("com.bank.app"), Some(&creds("/usr/bin/app")));
+        assert_eq!(v, IdentityVerdict::Verified);
+        assert_eq!(new.app_id, "app");
+        assert!(new.app_name.contains("(unverified)"), "{}", new.app_name);
+        // Proxy exe cannot display as the bank.
+        let mut new = NewNotification::new("python3", "Bank", "t", "b");
+        apply_sender_identity(&mut new, Some("python3"), Some(&creds("/usr/bin/python3")));
+        assert!(new.app_name.contains("(unverified)"), "{}", new.app_name);
     }
 }

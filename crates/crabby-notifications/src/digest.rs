@@ -184,13 +184,19 @@ impl DigestSummary {
                 line.push_str(&format!(", {} critical", group.critical));
             }
             line.push(':');
-            for (title, repeats) in &group.titles {
+            for (title, repeats) in group.titles.iter().take(MAX_DIGEST_TITLES_PER_GROUP) {
+                let title = sanitize_text(title, MAX_TITLE_CHARS, false);
                 line.push_str(&format!("\n  {title}"));
                 if *repeats > 1 {
                     line.push_str(&format!(" (x{repeats})"));
                 }
             }
-            let shown: usize = group.titles.iter().map(|(_, n)| n).sum();
+            let shown: usize = group
+                .titles
+                .iter()
+                .take(MAX_DIGEST_TITLES_PER_GROUP)
+                .map(|(_, n)| *n)
+                .fold(0usize, usize::saturating_add);
             if group.count > shown {
                 line.push_str(&format!("\n  +{} more", group.count - shown));
             }
@@ -200,7 +206,7 @@ impl DigestSummary {
             let rest: usize = self.groups[MAX_DIGEST_GROUPS_SHOWN..]
                 .iter()
                 .map(|g| g.count)
-                .sum();
+                .fold(0usize, usize::saturating_add);
             lines.push(format!(
                 "+{} more from {} other apps",
                 rest,
@@ -445,7 +451,19 @@ impl DigestQueue {
                 apps.push(&e.app_id);
             }
         }
-        let due = !live.is_empty() && self.is_due(now_unix);
+        // Due/next-due over live entries only: aged-out
+        // entries must not report due while take_due prunes
+        // them and returns None.
+        let live_next_due = if !self.policy.enabled || live.is_empty() {
+            None
+        } else if live.len() >= self.policy.effective_threshold() {
+            live.iter().map(|e| e.queued_unix).min()
+        } else {
+            live.iter().map(|e| e.queued_unix).min().map(|oldest| {
+                clamp_timestamp(oldest.saturating_add(self.policy.effective_interval_secs()))
+            })
+        };
+        let due = live_next_due.is_some_and(|d| now_unix >= d);
         DigestStatus {
             enabled: self.policy.enabled,
             queued: live.len(),
@@ -459,11 +477,7 @@ impl DigestQueue {
             interval_secs: self.policy.effective_interval_secs(),
             flush_threshold: self.policy.effective_threshold(),
             max_age_secs: self.policy.effective_max_age_secs(),
-            next_due_unix: if live.is_empty() {
-                None
-            } else {
-                self.next_due_unix()
-            },
+            next_due_unix: live_next_due,
             due,
             deferred_by_focus: due && focus_active,
         }
