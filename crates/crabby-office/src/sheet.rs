@@ -6838,6 +6838,9 @@ fn is_elementwise_function(name: &str) -> bool {
             | "ODDLYIELD"
             | "AMORLINC"
             | "AMORDEGRC"
+            | "ISPMT"
+            | "PDURATION"
+            | "RRI"
             | "NORM.DIST"
             | "NORM.S.DIST"
             | "NORM.INV"
@@ -10714,6 +10717,106 @@ impl Sheet {
                     values.push(self.eval(arg, visiting)?);
                 }
                 return crate::dist_funcs::eval_dist_family(name, &values);
+            }
+            "FVSCHEDULE" | "ISPMT" | "PDURATION" | "RRI" => {
+                // The last classic financial names (chief
+                // lane 4, 2026-12-25): FVSCHEDULE/ISPMT are
+                // pre-2007 (bare in .xlsx, plain OpenFormula
+                // in .ods); PDURATION/RRI are 2013 names
+                // (`_xlfn.` / `COM.MICROSOFT.` on export,
+                // stripped back on import).
+                // FVSCHEDULE(principal, schedule) compounds the
+                // principal through each schedule rate in
+                // order; schedule entries may be numbers or
+                // blanks (a blank is a zero-rate period), any
+                // other value is #VALUE!, per Microsoft's
+                // documented rule. It is aggregate, never
+                // elementwise: the schedule array is the
+                // input, not a broadcast axis, so it is
+                // handled here where argument boundaries are
+                // still visible (exact arity, text refused
+                // instead of dropped by the flattened nums).
+                // ISPMT(rate, per, nper, pv) is the interest
+                // part of one period of an equal-principal
+                // loan: -pv * rate * (1 - per / nper), with
+                // per counted from zero (per=1 is the second
+                // period, per=nper is 0); Excel does not
+                // refuse out-of-range per, so neither do we.
+                // ISPMT broadcasts elementwise over array
+                // arguments via the elementwise path.
+                // PDURATION(rate, pv, fv) is
+                // ln(fv/pv) / ln(1+rate) and requires all
+                // arguments positive (#NUM! otherwise, per
+                // Microsoft; fv below pv gives a negative
+                // period count, not an error). RRI(nper,
+                // pv, fv) is (fv/pv)^(1/nper) - 1, computed
+                // via expm1 of the log ratio so a huge
+                // fv/pv cannot overflow the ratio itself;
+                // nper or pv non-positive, or fv negative,
+                // is #NUM!. Both broadcast elementwise.
+                if args.iter().any(|a| matches!(a, Expr::Missing)) {
+                    return Err("#VALUE!".into());
+                }
+                let v = if name == "FVSCHEDULE" {
+                    if args.len() != 2 {
+                        return Err("#VALUE!".into());
+                    }
+                    let mut total = self.eval(&args[0], visiting)?.as_number()?;
+                    for entry in self.arg_values(&args[1], visiting)? {
+                        match entry {
+                            CellValue::Number(rate) => total *= 1.0 + rate,
+                            CellValue::Empty => {}
+                            CellValue::Error(e) => return Err(e),
+                            _ => return Err("#VALUE!".into()),
+                        }
+                    }
+                    total
+                } else if name == "ISPMT" {
+                    if args.len() != 4 {
+                        return Err("#VALUE!".into());
+                    }
+                    let mut ns = [0.0f64; 4];
+                    for (slot, arg) in ns.iter_mut().zip(args) {
+                        *slot = self.eval(arg, visiting)?.as_number()?;
+                    }
+                    let (rate, per, nper, pv) = (ns[0], ns[1], ns[2], ns[3]);
+                    if nper == 0.0 {
+                        return Err("#DIV/0!".into());
+                    }
+                    -pv * rate * (1.0 - per / nper)
+                } else {
+                    if args.len() != 3 {
+                        return Err("#VALUE!".into());
+                    }
+                    let mut ns = [0.0f64; 3];
+                    for (slot, arg) in ns.iter_mut().zip(args) {
+                        *slot = self.eval(arg, visiting)?.as_number()?;
+                    }
+                    if name == "PDURATION" {
+                        let (rate, pv, fv) = (ns[0], ns[1], ns[2]);
+                        if rate <= 0.0 || pv <= 0.0 || fv <= 0.0 {
+                            return Err("#NUM!".into());
+                        }
+                        (fv.ln() - pv.ln()) / (1.0 + rate).ln()
+                    } else {
+                        let (nper, pv, fv) = (ns[0], ns[1], ns[2]);
+                        if nper <= 0.0 || pv <= 0.0 || fv < 0.0 {
+                            return Err("#NUM!".into());
+                        }
+                        if fv == 0.0 {
+                            -1.0
+                        } else {
+                            ((fv.ln() - pv.ln()) / nper).exp_m1()
+                        }
+                    }
+                };
+                return if v.is_finite() {
+                    // Normalize -0 (per == nper) to 0, as
+                    // Excel displays it.
+                    Ok(CellValue::Number(if v == 0.0 { 0.0 } else { v }))
+                } else {
+                    Err("#NUM!".into())
+                };
             }
             "XNPV" | "XIRR" => {
                 // XNPV(rate, values, dates) discounts each flow
@@ -18276,6 +18379,115 @@ mod tests {
             ("E4", "=RATE(0,-100,1000)", "#NUM!"),
             ("E5", "=NPER(0,0,1000)", "#DIV/0!"),
             ("E6", "=PMT(0,0,-1000)", "#DIV/0!"),
+        ];
+        for (addr, formula, want) in errors {
+            s.set(CellAddr::parse(addr).unwrap(), *formula);
+            assert_eq!(
+                val(&s, addr),
+                CellValue::Error(want.to_string()),
+                "{formula}"
+            );
+        }
+    }
+
+    #[test]
+    fn financial_completion_fvschedule_ispmt_pduration_rri() {
+        // The last Excel financial names were
+        // absent (#NAME?): FVSCHEDULE(principal, schedule)
+        // compounds through varying rates, and
+        // ISPMT(rate, per, nper, pv) is the interest part of
+        // an equal-principal loan, per counted from zero.
+        let mut s = Sheet::new("t");
+        // Microsoft's FVSCHEDULE example, plus a range whose
+        // blank cell is a zero-rate period (not skipped in a
+        // way that changes the product, and not an error).
+        s.set(CellAddr::parse("A1").unwrap(), "0.1");
+        s.set(CellAddr::parse("A3").unwrap(), "0.05");
+        s.set(
+            CellAddr::parse("C1").unwrap(),
+            "=FVSCHEDULE(1,{0.09,0.11,0.1})",
+        );
+        s.set(CellAddr::parse("C2").unwrap(), "=FVSCHEDULE(1000,A1:A3)");
+        s.set(CellAddr::parse("C3").unwrap(), "=FVSCHEDULE(1000,{-1})");
+        assert!((num(&s, "C1") - 1.33089).abs() < 1e-9, "{}", num(&s, "C1"));
+        assert_eq!(num(&s, "C2"), 1155.0);
+        assert_eq!(num(&s, "C3"), 0.0);
+        // Microsoft's ISPMT examples (per is zero-based, so
+        // per=1 is the second period).
+        s.set(
+            CellAddr::parse("D1").unwrap(),
+            "=ISPMT(0.1/12,1,36,8000000)",
+        );
+        s.set(CellAddr::parse("D2").unwrap(), "=ISPMT(0.1,1,3,8000000)");
+        s.set(CellAddr::parse("D3").unwrap(), "=ISPMT(0.1,0,4,1000)");
+        s.set(CellAddr::parse("D4").unwrap(), "=ISPMT(0.1,3,4,1000)");
+        s.set(CellAddr::parse("D5").unwrap(), "=ISPMT(0.1,4,4,1000)");
+        assert!(
+            (num(&s, "D1") + 64814.8148148).abs() < 1e-4,
+            "{}",
+            num(&s, "D1")
+        );
+        assert!(
+            (num(&s, "D2") + 533333.3333333).abs() < 1e-4,
+            "{}",
+            num(&s, "D2")
+        );
+        assert_eq!(num(&s, "D3"), -100.0);
+        assert_eq!(num(&s, "D4"), -25.0);
+        assert_eq!(num(&s, "D5"), 0.0);
+        // ISPMT broadcasts elementwise over an array period,
+        // as in modern Excel.
+        s.set(
+            CellAddr::parse("F1").unwrap(),
+            "=ISPMT(0.1,{0,1,2,3},4,1000)",
+        );
+        assert_eq!(num(&s, "F1"), -100.0);
+        assert_eq!(num(&s, "G1"), -75.0);
+        assert_eq!(num(&s, "H1"), -50.0);
+        assert_eq!(num(&s, "I1"), -25.0);
+        // The 2013 pair PDURATION/RRI was absent too, which
+        // left the financial category incomplete.
+        // Microsoft's examples.
+        s.set(
+            CellAddr::parse("D6").unwrap(),
+            "=PDURATION(0.025,2000,2200)",
+        );
+        s.set(
+            CellAddr::parse("D7").unwrap(),
+            "=PDURATION(0.025/12,1000,1200)",
+        );
+        s.set(CellAddr::parse("D8").unwrap(), "=RRI(96,10000,11000)");
+        s.set(CellAddr::parse("D9").unwrap(), "=RRI(10,1000,2000)");
+        assert!((num(&s, "D6") - 3.8599).abs() < 1e-3, "{}", num(&s, "D6"));
+        assert!((num(&s, "D7") - 87.606).abs() < 1e-2, "{}", num(&s, "D7"));
+        assert!(
+            (num(&s, "D8") - 0.0009933).abs() < 1e-6,
+            "{}",
+            num(&s, "D8")
+        );
+        assert!(
+            (num(&s, "D9") - 0.0717735).abs() < 1e-6,
+            "{}",
+            num(&s, "D9")
+        );
+        // Honest errors: schedule entries other than numbers
+        // or blanks are #VALUE! (Microsoft's documented
+        // rule), arity is exact, nper=0 divides by zero.
+        s.set(CellAddr::parse("B1").unwrap(), "0.1");
+        s.set(CellAddr::parse("B2").unwrap(), "soon");
+        let errors: &[(&str, &str, &str)] = &[
+            ("E1", "=FVSCHEDULE(1000,B1:B2)", "#VALUE!"),
+            ("E2", "=FVSCHEDULE(1000)", "#VALUE!"),
+            ("E3", "=FVSCHEDULE(1000,0.1,0.2)", "#VALUE!"),
+            ("E4", "=FVSCHEDULE(\"x\",0.1)", "#VALUE!"),
+            ("E5", "=ISPMT(0.1,0,4)", "#VALUE!"),
+            ("E6", "=ISPMT(0.1,0,4,1000,1)", "#VALUE!"),
+            ("E7", "=ISPMT(0.1,0,0,1000)", "#DIV/0!"),
+            ("E8", "=PDURATION(0,1000,2000)", "#NUM!"),
+            ("E9", "=PDURATION(0.05,-1000,2000)", "#NUM!"),
+            ("E10", "=RRI(0,1000,2000)", "#NUM!"),
+            ("E11", "=RRI(10,0,2000)", "#NUM!"),
+            ("E12", "=PDURATION(0.05,1000)", "#VALUE!"),
         ];
         for (addr, formula, want) in errors {
             s.set(CellAddr::parse(addr).unwrap(), *formula);

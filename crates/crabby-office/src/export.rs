@@ -1690,6 +1690,11 @@ fn xlsx_formula_text(body: &str) -> String {
                         | "NUMBERVALUE"
                         | "SHEET"
                         | "SHEETS"
+                        // 2013 financial names (chief lane
+                        // 4, 2026-12-25); FVSCHEDULE/ISPMT
+                        // are legacy and stay bare.
+                        | "PDURATION"
+                        | "RRI"
                 ) && chars.get(i) == Some(&'(')
                 {
                     out.push_str("_xlfn.");
@@ -2260,6 +2265,10 @@ fn crabby_formula_to_odf(body: &str) -> String {
                         "NUMBERVALUE" => "COM.MICROSOFT.NUMBERVALUE",
                         "SHEET" => "COM.MICROSOFT.SHEET",
                         "SHEETS" => "COM.MICROSOFT.SHEETS",
+                        // 2013 financial names, same rule
+                        // (recalculation unverified).
+                        "PDURATION" => "COM.MICROSOFT.PDURATION",
+                        "RRI" => "COM.MICROSOFT.RRI",
                         _ => &upper,
                     });
                     i = next;

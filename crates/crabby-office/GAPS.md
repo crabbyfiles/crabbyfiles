@@ -1394,3 +1394,26 @@ function-picker entry; no real Windows/macOS proof.
   Excel/LibreOffice recalculation of edge semantics
   unverified (testing backlog); no GUI function-picker
   entry; no real Windows/macOS proof.
+- Financial completion (chief lane 4, 2026-12-25):
+  `FVSCHEDULE`, `ISPMT`, `PDURATION` and `RRI`, the last
+  Excel financial names, as real evaluated functions
+  (previously `#NAME?`). `FVSCHEDULE(principal, schedule)`
+  compounds through varying rates; schedule entries are
+  numbers or blanks (blank = zero-rate period), anything
+  else is `#VALUE!` per Microsoft's documented rule, exact
+  arity. `ISPMT(rate, per, nper, pv)` is the
+  equal-principal loan interest part
+  `-pv * rate * (1 - per / nper)` with per counted from
+  zero and no out-of-range refusal, matching Excel.
+  `PDURATION(rate, pv, fv)` requires all arguments
+  positive (`#NUM!` otherwise); `RRI(nper, pv, fv)` is
+  `(fv/pv)^(1/nper) - 1`. ISPMT/PDURATION/RRI broadcast
+  elementwise over array arguments. FVSCHEDULE/ISPMT are
+  pre-2007 names, bare in `.xlsx`, plain OpenFormula in
+  `.ods`; PDURATION/RRI are 2013 names carrying `_xlfn.`
+  in `.xlsx` and `COM.MICROSOFT.` in `.ods`, stripped back
+  on import. Still open: Excel/LibreOffice recalculation
+  of edge semantics (fractional/out-of-range per, bool or
+  text-number schedule entries, RRI fv=0) unverified
+  (testing backlog); no GUI function-picker entry; no
+  real Windows/macOS proof.
