@@ -43491,4 +43491,175 @@ mod proof223b_tests {
             "PNG eXIf ApertureValue max aperture agreement cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof311_png_exif_fnumber_lens_specification_agreement() {
+        // LensSpecification states the lens's
+        // minimum F-number (at its minimum focal
+        // length; the fourth value states that
+        // minimum at its maximum focal length, and
+        // a zero states unknown), so a stated
+        // FNumber -- the F-number the image was
+        // shot at -- never lies below that stated
+        // minimum: below it, it states shooting
+        // wider than the widest aperture the lens
+        // the other tag describes can reach at any
+        // focal length. Either alone, at the
+        // minimum (wide open), above it (stopped
+        // down, past both stated F-numbers
+        // included: neither states a largest
+        // F-number), and past a zero (unknown)
+        // minimum, they state as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let rats = |values: &[(u32, u32)]| {
+            let mut bytes = Vec::new();
+            for (num, den) in values {
+                bytes.extend_from_slice(&num.to_le_bytes());
+                bytes.extend_from_slice(&den.to_le_bytes());
+            }
+            bytes
+        };
+        // IFD0 states only the Exif pointer (at 26);
+        // the Exif entries state in tag order
+        // (FNumber, then LensSpecification), their
+        // rational values external after the Exif
+        // IFD.
+        let exif = |fnumber: Option<(u32, u32)>, lens: Option<[(u32, u32); 4]>| {
+            let mut stated: Vec<(u16, u32, Vec<u8>)> = Vec::new();
+            if let Some(fnumber) = fnumber {
+                stated.push((0x829D, 1, rats(&[fnumber])));
+            }
+            if let Some(lens) = lens {
+                stated.push((0xA432, 4, rats(&lens)));
+            }
+            let mut offset = 26 + 2 + 12 * stated.len() + 4;
+            let mut built = Vec::new();
+            let mut external = Vec::new();
+            for (tag, count, bytes) in &stated {
+                built.push(entry(*tag, 5, *count, (offset as u32).to_le_bytes()));
+                offset += bytes.len();
+                external.extend_from_slice(bytes);
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&1u16.to_le_bytes());
+            d.extend_from_slice(&entry(0x8769, 4, 1, 26u32.to_le_bytes()));
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&(built.len() as u16).to_le_bytes());
+            for e in &built {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&external);
+            rgb(d)
+        };
+        // An 18-55mm lens at f/2.8-5.6, as the
+        // LensSpecification ordering cases state.
+        let zoom = [(18, 1), (55, 1), (28, 10), (56, 10)];
+        let prime = [(50, 1), (50, 1), (18, 10), (18, 10)];
+        for (png, label) in [
+            (exif(Some((28, 10)), None), "pin: FNumber alone"),
+            (exif(None, Some(zoom)), "pin: LensSpecification alone"),
+            (
+                exif(Some((28, 10)), Some(zoom)),
+                "pin: FNumber wide open at lens minimum",
+            ),
+            (
+                exif(Some((4, 1)), Some(zoom)),
+                "pin: FNumber above lens minimum",
+            ),
+            (
+                exif(Some((281, 100)), Some(zoom)),
+                "pin: FNumber just above lens minimum",
+            ),
+            (
+                exif(Some((16, 1)), Some(zoom)),
+                "pin: FNumber stopped down past both stated F-numbers",
+            ),
+            (
+                exif(Some((18, 10)), Some(prime)),
+                "pin: FNumber wide open prime lens",
+            ),
+            (
+                exif(Some((8, 1)), Some(prime)),
+                "pin: FNumber stopped down prime lens",
+            ),
+            (
+                exif(Some((14, 10)), Some([(18, 1), (55, 1), (0, 1), (56, 10)])),
+                "pin: FNumber past unknown lens minimum F-number",
+            ),
+            (
+                exif(Some((14, 10)), Some([(0, 1), (0, 1), (0, 1), (0, 1)])),
+                "pin: FNumber lens specification unknown",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (exif(Some((2, 1)), Some(zoom)), "FNumber wider than lens minimum"),
+            (
+                exif(Some((279, 100)), Some(zoom)),
+                "FNumber just wider than lens minimum",
+            ),
+            (
+                exif(Some((14, 10)), Some(zoom)),
+                "FNumber far wider than lens minimum",
+            ),
+            (
+                exif(Some((17, 10)), Some(prime)),
+                "FNumber wider than prime lens minimum",
+            ),
+            (
+                exif(Some((1, 1)), Some(prime)),
+                "FNumber far wider than prime lens minimum",
+            ),
+            (
+                exif(Some((u32::MAX, u32::MAX)), Some(zoom)),
+                "FNumber unit wider than lens minimum",
+            ),
+            (
+                exif(Some((27, 10)), Some([(0, 1), (0, 1), (28, 10), (56, 10)])),
+                "FNumber wider than stated minimum, focal range unknown",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf FNumber lens specification agreement cases wrong: {bad:?}"
+        );
+    }
 }
