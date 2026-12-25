@@ -1086,10 +1086,12 @@ fn expand_char_refs(value: &str) -> String {
 /// never stored or fetched, parameter entities (`<!ENTITY %`)
 /// are a separate namespace and ignored, and a declaration
 /// spelled inside a subset comment, processing instruction, or
-/// quoted literal declares nothing. A replacement text holding
-/// a raw `<` would be markup when included, not filename text,
-/// so such an entity is not stored either; `&lt;` in a value
-/// still expands to a literal `<` at reference time.
+/// quoted literal declares nothing. A raw `<` in a value would
+/// be markup when included, not filename text, so such an
+/// entity is not stored either; a `<` spelled `&lt;` or as a
+/// character reference (`&#60;`, how XML itself declares
+/// `&lt;`) is character data and expands to a literal `<` at
+/// reference time.
 fn parse_plist_entities(
     decl: &str,
     entities: &mut PlistEntities,
@@ -1177,11 +1179,16 @@ fn parse_plist_entity_declaration(
     if !tail.starts_with('>') {
         return;
     }
+    // The markup check is on the raw value, before char-ref
+    // expansion: a raw `<` is markup when the entity is
+    // included, but `&#60;` in a value is character data (it
+    // is how XML declares `&lt;` itself) and must expand to a
+    // literal `<`, exactly like the `&lt;` spelling.
+    if value.contains('<') {
+        return;
+    }
     let replacement = expand_char_refs(value);
-    if replacement.contains('<')
-        || replacement.len() > MAX_CLIPBOARD_PATH_LEN
-        || entities.len() >= MAX_PLIST_ENTITIES
-    {
+    if replacement.len() > MAX_CLIPBOARD_PATH_LEN || entities.len() >= MAX_PLIST_ENTITIES {
         return;
     }
     entities.insert(name.to_string(), replacement);
