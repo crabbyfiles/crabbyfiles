@@ -688,13 +688,18 @@ fn strip_address_comments(raw: &str) -> Option<String> {
 /// `[EXTERNAL "Chen, Maya"` is refused for its unquoted
 /// comma, not read as tag plus quoted name), and a display
 /// name tolerates an unbalanced bracket (`[EXTERNAL Maya`
-/// keeps its lenient reading). A group label is stricter,
-/// as before: no control characters, no `@` or `\` in an
-/// atom word (a label carrying a real address is data,
-/// never a group), and brackets must balance (a stray `]`
-/// or an unclosed tag is not a label). A quoted word must
-/// be a whole word: material glued to its closing quote
-/// is not a phrase another reader would agree on.
+/// keeps its lenient reading). An atom word likewise
+/// refuses `@` and `\`, in a display name as in a group
+/// label: neither is RFC 5322 atext (a backslash only
+/// escapes inside a quoted-string or comment), so
+/// `ceo@example.com <attacker@evil.com>` is not a mailbox
+/// whose name is the CEO's address and a label carrying a
+/// real address is data, never a group. A group label is
+/// stricter still, as before: no control characters, and
+/// brackets must balance (a stray `]` or an unclosed tag
+/// is not a label). A quoted word must be a whole word:
+/// material glued to its closing quote is not a phrase
+/// another reader would agree on.
 ///
 /// A word that is exactly one well-formed encoded-word
 /// is an atom word however many specials its payload
@@ -769,7 +774,7 @@ fn parse_display_phrase(raw: &str, group_label: bool) -> Option<Vec<(String, boo
                 if matches!(c, '"' | '<' | '>' | '(' | ')' | ':' | ';' | ',') {
                     return None;
                 }
-                if group_label && (c == '@' || c == '\\') {
+                if c == '@' || c == '\\' {
                     return None;
                 }
                 match c {
@@ -14796,5 +14801,73 @@ mod address_list_corpus_912_tests {
                 .as_deref(),
             Some("Ops: Team")
         );
+    }
+
+    /// Issue #912 follow-up: an unquoted `@` or `\\` in a
+    /// display-name atom word is not phrase syntax (RFC 5322
+    /// atext excludes both; a backslash only escapes inside a
+    /// quoted-string or comment). Reading
+    /// `ceo@example.com <attacker@evil.com>` as a mailbox
+    /// whose display name is the CEO's address is a spoof no
+    /// compliant reader agrees on, and the group-label
+    /// reading already refuses both characters for exactly
+    /// this reason. The entry is refused, neighbours in the
+    /// list survive, and the spellings that legitimately
+    /// carry an `@` in a name -- a quoted-string and an
+    /// encoded-word -- stay literal/decoded name data.
+    #[test]
+    fn issue912_unquoted_at_or_backslash_in_display_name_refused() {
+        let refused: &[(&str, &[&str])] = &[
+            (
+                "ceo@example.com <attacker@evil.com>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "Maya @ Chen <maya@example.com>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                r"Maya\Chen <maya@example.com>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                r"Maya\ <maya@example.com>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "[EXTERNAL@corp] Maya <maya@example.com>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "Team: ceo@example.com <attacker@evil.com>, sam@example.com;",
+                &["sam@example.com"],
+            ),
+        ];
+        for (raw, expected) in refused {
+            assert_eq!(emails(raw), *expected, "input {raw:?}");
+        }
+        assert!(Address::parse("ceo@example.com <attacker@evil.com>").is_none());
+        assert!(Address::parse(r"Maya\Chen <maya@example.com>").is_none());
+        // Quoted and encoded spellings carry the same text as
+        // name data, exactly as before.
+        let quoted = Address::parse("\"ceo@example.com\" <attacker@evil.com>")
+            .expect("quoted display name is literal name data");
+        assert_eq!(quoted.name.as_deref(), Some("ceo@example.com"));
+        assert_eq!(quoted.email, "attacker@evil.com");
+        let encoded = Address::parse("=?UTF-8?Q?ceo=40example.com?= <attacker@evil.com>")
+            .expect("encoded-word display name decodes after address parse");
+        assert_eq!(encoded.name.as_deref(), Some("ceo@example.com"));
+        assert_eq!(encoded.email, "attacker@evil.com");
+        // Ordinary atom punctuation and bracket tags still parse.
+        for (raw, name) in [
+            ("[EXTERNAL] Maya <maya@example.com>", "[EXTERNAL] Maya"),
+            ("Dr. Maya Chen <maya@example.com>", "Dr. Maya Chen"),
+            ("Maya O'Brien <maya@example.com>", "Maya O'Brien"),
+            ("Maya-Chen <maya@example.com>", "Maya-Chen"),
+        ] {
+            let parsed = Address::parse(raw).expect(raw);
+            assert_eq!(parsed.name.as_deref(), Some(name), "input {raw:?}");
+            assert_eq!(parsed.email, "maya@example.com", "input {raw:?}");
+        }
     }
 }
