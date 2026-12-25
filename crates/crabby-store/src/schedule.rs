@@ -125,7 +125,7 @@ impl MaintenanceWindow {
 /// Local (weekday Monday=0, minute of day) for an epoch second
 /// at a fixed UTC offset.
 fn local_parts(epoch_secs: i64, utc_offset_minutes: i32) -> (usize, u16) {
-    let local = epoch_secs + utc_offset_minutes as i64 * 60;
+    let local = epoch_secs.saturating_add(i64::from(utc_offset_minutes).saturating_mul(60));
     let days = local.div_euclid(86_400);
     let secs = local.rem_euclid(86_400);
     // 1970-01-01 was a Thursday (Monday=0 -> 3).
@@ -324,12 +324,14 @@ impl AutoUpdatePolicy {
             return None;
         }
         // Step to the next whole minute, then minute by minute.
-        let mut t = epoch_secs - epoch_secs.rem_euclid(60) + 60;
+        let mut t = epoch_secs
+            .saturating_sub(epoch_secs.rem_euclid(60))
+            .saturating_add(60);
         for _ in 0..(8 * 24 * 60) {
             if self.in_window(t, utc_offset_minutes) {
                 return Some(t);
             }
-            t += 60;
+            t = t.saturating_add(60);
         }
         None
     }
@@ -356,6 +358,7 @@ impl AutoUpdatePolicy {
         let mut by_app: std::collections::BTreeMap<String, PendingUpdate> =
             std::collections::BTreeMap::new();
         let mut truncated_count = 0usize;
+        let mut truncated_apps: BTreeSet<String> = BTreeSet::new();
         for u in pending
             .iter()
             .filter(|u| u.security)
@@ -369,12 +372,24 @@ impl AutoUpdatePolicy {
                         *existing = u.clone();
                         existing.security = security;
                     } else if u.to_version == existing.to_version {
+                        // Merge most-restrictively: a duplicate
+                        // must not erase backoff state.
                         existing.security = existing.security || u.security;
+                        existing.attempts = existing.attempts.max(u.attempts);
+                        existing.last_attempt_unix =
+                            match (existing.last_attempt_unix, u.last_attempt_unix) {
+                                (Some(a), Some(b)) => Some(a.max(b)),
+                                (a, b) => a.or(b),
+                            };
+                        existing.released_unix = existing.released_unix.min(u.released_unix);
+                        existing.download_bytes = existing.download_bytes.max(u.download_bytes);
                     }
                 }
                 None => {
                     if by_app.len() >= MAX_PENDING_UPDATES {
-                        truncated_count += 1;
+                        if truncated_apps.insert(key) {
+                            truncated_count += 1;
+                        }
                     } else {
                         by_app.insert(key, u.clone());
                     }
@@ -464,7 +479,7 @@ impl AutoUpdatePolicy {
         // Failure backoff gates even manual retries through the
         // automatic path; the user can still act in the GUI.
         if let Some(last) = u.last_attempt_unix {
-            let until = last + backoff_secs(&u.app_id, u.attempts);
+            let until = last.saturating_add(backoff_secs(&u.app_id, u.attempts));
             if now < until {
                 return (UpdateAction::Defer(DeferReason::Backoff), Some(until));
             }
@@ -476,7 +491,8 @@ impl AutoUpdatePolicy {
         }
         let past_deadline = u.security
             && self.security_defer_deadline_days > 0
-            && now - u.released_unix > self.security_defer_deadline_days as i64 * 86_400;
+            && now.saturating_sub(u.released_unix)
+                > i64::from(self.security_defer_deadline_days).saturating_mul(86_400);
         if !past_deadline {
             if let Some(until) = self.snoozed_until_unix {
                 if now < until {
@@ -728,13 +744,16 @@ impl HostProbe {
 /// online with no battery reads as not-on-battery.
 pub fn probe_host_conditions(sys_root: &Path) -> HostProbe {
     fn read_small(path: &Path) -> Option<String> {
-        let meta = std::fs::metadata(path).ok()?;
-        if !meta.is_file() || meta.len() > 4096 {
+        // No-follow/nonblocking bounded read: a swapped FIFO
+        // or growing file cannot hang or exceed the cap.
+        use std::io::Read as _;
+        let file = crate::open_regular_nofollow(path).ok()?;
+        let mut buf = Vec::new();
+        file.take(4097).read_to_end(&mut buf).ok()?;
+        if buf.len() > 4096 {
             return None;
         }
-        std::fs::read_to_string(path)
-            .ok()
-            .map(|t| t.trim().to_string())
+        String::from_utf8(buf).ok().map(|t| t.trim().to_string())
     }
     let mut conditions = DeviceConditions::default();
     let mut observed = Vec::new();
@@ -742,7 +761,7 @@ pub fn probe_host_conditions(sys_root: &Path) -> HostProbe {
     let mut saw_ac_online = false;
     let mut saw_ac = false;
     if let Ok(entries) = std::fs::read_dir(sys_root.join("class/power_supply")) {
-        let mut dirs: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        let mut dirs: Vec<_> = entries.flatten().take(1024).map(|e| e.path()).collect();
         dirs.sort();
         for dir in dirs.into_iter().take(64) {
             let name = dir
@@ -799,7 +818,7 @@ pub fn probe_host_conditions(sys_root: &Path) -> HostProbe {
     }
     let mut links_up = 0usize;
     if let Ok(entries) = std::fs::read_dir(sys_root.join("class/net")) {
-        let mut dirs: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        let mut dirs: Vec<_> = entries.flatten().take(1024).map(|e| e.path()).collect();
         dirs.sort();
         for dir in dirs.into_iter().take(64) {
             let name = dir

@@ -402,6 +402,18 @@ impl SandboxGrantsBook {
                 "Recorded decision only: no live host grant was issued or revoked.".into(),
             ]);
         }
+        // A new grant is a request: it must start pending.
+        // Born granted/denied/revoked would bypass the
+        // decision transition (persisted history still
+        // decodes via parse_spec/record).
+        if grant.state != GrantState::Pending {
+            return Err(format!(
+                "sandbox grant {} {} is new; record it pending first, then decide (refusing born-{})",
+                grant.app_id,
+                grant.permission.key(),
+                grant.state.key()
+            ));
+        }
         let line = self.record(grant)?;
         self.validate()?;
         Ok(vec![
@@ -677,6 +689,12 @@ mod tests {
     #[test]
     fn proof51_same_state_scope_or_expiry_escalation_refuses() {
         let mut book = SandboxGrantsBook::default();
+        // Born-granted refuses; pending then granted works.
+        assert!(book
+            .apply_record("com.example.app|camera|read|granted|100")
+            .is_err());
+        book.apply_record("com.example.app|camera|read|pending|100")
+            .unwrap();
         book.apply_record("com.example.app|camera|read|granted|100")
             .unwrap();
         // Same state, wider scope: not a transition, an

@@ -447,6 +447,34 @@ pub fn commit_install(home: &Path, app_id: &str, to_version: &Version) -> Result
     match pending_txn(home)? {
         None => Ok(false),
         Some(txn) if txn.app_id == app_id && same_version(&txn.to_version, to_version) => {
+            // Enforce the documented contract: state must
+            // already record the to-version and the artifact
+            // must verify against the journal pin, or clearing
+            // the journal would destroy the only recovery
+            // record for an unrecorded install.
+            let recorded =
+                load_state(home)?.and_then(|state| state.installed.get(&txn.app_id).cloned());
+            if !recorded
+                .as_ref()
+                .is_some_and(|r| same_version(r, &txn.to_version))
+            {
+                return Err(format!(
+                    "state does not record {} v{} yet; save state or recover instead of committing",
+                    txn.app_id, txn.to_version
+                ));
+            }
+            if !installed_artifact_verifies(
+                home,
+                &txn.app_id,
+                &txn.to_version,
+                &txn.sha256_hex,
+                txn.size_bytes,
+            ) {
+                return Err(format!(
+                    "{} v{} artifact does not verify against the journal pin; recover instead of committing",
+                    txn.app_id, txn.to_version
+                ));
+            }
             fs::remove_file(txn_path(home)).map_err(|e| e.to_string())?;
             Ok(true)
         }
@@ -469,6 +497,17 @@ pub fn abort_install(home: &Path, app_id: &str, to_version: &Version) -> Result<
     match pending_txn(home)? {
         None => Ok(false),
         Some(txn) if txn.app_id == app_id && same_version(&txn.to_version, to_version) => {
+            let recorded =
+                load_state(home)?.and_then(|state| state.installed.get(&txn.app_id).cloned());
+            if recorded
+                .as_ref()
+                .is_some_and(|r| same_version(r, &txn.to_version))
+            {
+                return Err(format!(
+                    "state already records {} v{}; recover instead of aborting",
+                    txn.app_id, txn.to_version
+                ));
+            }
             if installed_artifact_verifies(
                 home,
                 &txn.app_id,
@@ -677,20 +716,17 @@ pub(crate) fn read_installed_marker(
     version: &Version,
 ) -> Result<Option<(String, u64)>, String> {
     let marker = dir.join("installed.txt");
-    let meta = match fs::symlink_metadata(&marker) {
+    // Open no-follow/nonblocking directly: a marker swapped
+    // for a symlink or FIFO after a metadata check must
+    // refuse, never redirect or hang the read.
+    let file = match crate::open_regular_nofollow(&marker) {
+        Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("installed marker {}: {e}", marker.display())),
-        Ok(m) => m,
     };
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 4096 {
-        return Err(format!(
-            "installed marker {} is not a regular file; refusing",
-            marker.display()
-        ));
-    }
     let mut bytes = Vec::new();
-    fs::File::open(&marker)
-        .and_then(|f| f.take(4096 + 1).read_to_end(&mut bytes))
+    file.take(4096 + 1)
+        .read_to_end(&mut bytes)
         .map_err(|e| format!("installed marker {}: {e}", marker.display()))?;
     if bytes.len() > 4096 {
         return Err(format!(
@@ -805,13 +841,21 @@ pub fn recover_installs(
     let recorded_is_to = recorded
         .as_ref()
         .is_some_and(|r| same_version(r, &txn.to_version));
-    if recorded.is_some() && !recorded_is_from && !recorded_is_to {
+    // (None, Some(from)) is drift too: the journal claims a
+    // previous install state does not record. Rolling
+    // "back" to it or forward past it would both invent
+    // history; refuse with the journal kept.
+    if (!recorded_is_from && !recorded_is_to) || (recorded.is_none() && txn.from_version.is_some())
+    {
         return Ok((
             RecoveryReport {
                 outcome: RecoveryOutcome::Refused(format!(
-                    "state records {} v{}, journal is {} -> {}; leaving both untouched",
+                    "state records {} {}, journal is {} -> {}; leaving both untouched",
                     txn.app_id,
-                    recorded.unwrap(),
+                    recorded
+                        .as_ref()
+                        .map(|v| format!("v{}", v.raw))
+                        .unwrap_or_else(|| "not installed".into()),
                     txn.from_version
                         .as_ref()
                         .map(|v| v.raw.as_str())
@@ -1082,6 +1126,16 @@ mod tests {
             &Version::parse("9.9.9").unwrap()
         )
         .is_err());
+        // Commit before state records the to-version refuses
+        // and keeps the journal; after recording it clears.
+        assert!(commit_install(
+            home,
+            "com.crabbyfiles.files",
+            &Version::parse("0.1.4").unwrap()
+        )
+        .is_err());
+        assert!(pending_txn(home).unwrap().is_some());
+        seed_state(home, "0.1.4");
         assert!(commit_install(
             home,
             "com.crabbyfiles.files",
@@ -1263,6 +1317,16 @@ mod tests {
                     .map(|v| v.raw.as_str());
                 let ctx = format!("recorded={recorded:?} artifact={artifact}");
                 match (recorded, artifact) {
+                    // Journal claims a from-version state does
+                    // not record: drift, refuse, journal kept.
+                    (None, _) => {
+                        assert!(
+                            matches!(report.outcome, RecoveryOutcome::Refused(_)),
+                            "{ctx}"
+                        );
+                        assert_eq!(now, None, "{ctx}");
+                        assert!(pending_txn(home).unwrap().is_some(), "{ctx} journal kept");
+                    }
                     (Some("0.2.0"), _) => {
                         assert!(
                             matches!(report.outcome, RecoveryOutcome::Refused(_)),
@@ -1309,7 +1373,7 @@ mod tests {
                 // except a refusal stays refused with the
                 // journal kept for a human.
                 let (again, _) = recover_installs(home, 1_765_100_001).unwrap();
-                if recorded == Some("0.2.0") {
+                if recorded == Some("0.2.0") || recorded.is_none() {
                     assert!(
                         matches!(again.outcome, RecoveryOutcome::Refused(_)),
                         "{ctx}"
@@ -1397,6 +1461,8 @@ mod tests {
         assert!(commit_install(home, "com.crabbyfiles.files", &spelled).is_err());
         assert!(abort_install(home, "com.crabbyfiles.files", &spelled).is_err());
         assert!(pending_txn(home).unwrap().is_some());
+        seed_state(home, "1.0");
+        write_artifact(home, "1.0", b"new-bytes");
         assert!(commit_install(
             home,
             "com.crabbyfiles.files",

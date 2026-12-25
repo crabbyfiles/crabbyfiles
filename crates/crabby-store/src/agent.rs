@@ -304,6 +304,9 @@ pub struct AgentApi {
     /// advanced on acceptance + persisted back), so a fresh
     /// facade cannot replay an older signed manifest.
     last_manifest_epoch: Option<i64>,
+    /// Digest of the manifest accepted at that epoch
+    /// (persisted; same-second variants refuse after restart).
+    last_manifest_digest: Option<String>,
     verified_manifest: Option<Manifest>,
     /// Host-supplied persisted local device id for staged-
     /// rollout bucketing. Empty = not configured (partial
@@ -336,6 +339,7 @@ impl AgentApi {
             expected_channel: expected_channel.into(),
             last_manifest_at: None,
             last_manifest_epoch: None,
+            last_manifest_digest: None,
             verified_manifest: None,
             device_id: String::new(),
             journal: Vec::new(),
@@ -351,6 +355,12 @@ impl AgentApi {
     /// rollout waves bucket this device the same way the GUI
     /// does. The id is used only for local bucket math.
     pub fn with_device_id(mut self, device_id: impl Into<String>) -> Self {
+        // Host configuration is set-once: replacing the device
+        // id after construction would re-bucket rollout waves
+        // under an already-accepted manifest.
+        if !self.device_id.is_empty() {
+            return self;
+        }
         let device_id = device_id.into();
         // A malformed id must not silently re-bucket the device;
         // treat it as unconfigured (partial waves fail closed).
@@ -367,6 +377,9 @@ impl AgentApi {
     /// never fetches: update checks stay with the host's
     /// gated path (`check_remote_updates_gated_report`).
     pub fn with_remote_config(mut self, config: Option<RemoteConfig>) -> Self {
+        if self.remote_config.is_some() {
+            return self;
+        }
         self.remote_config = config;
         self
     }
@@ -377,6 +390,11 @@ impl AgentApi {
     /// nothing here creates the directory implicitly beyond
     /// what the journaled executors themselves do.
     pub fn with_store_home(mut self, home: impl Into<PathBuf>) -> Self {
+        // Set-once: re-homing after construction would redirect
+        // disk verbs (and the anti-rollback seed) mid-session.
+        if self.store_home.is_some() {
+            return self;
+        }
         let home = home.into();
         // Seed anti-rollback from disk: a fresh facade must not
         // accept a manifest older than one a previous process
@@ -384,8 +402,10 @@ impl AgentApi {
         // here; state verbs still refuse on it.
         if let Ok(Some(state)) = load_state(&home) {
             if let Some(epoch) = state.last_seen_manifest_epoch {
-                self.last_manifest_epoch =
-                    Some(self.last_manifest_epoch.map_or(epoch, |cur| cur.max(epoch)));
+                if self.last_manifest_epoch.is_none_or(|cur| epoch >= cur) {
+                    self.last_manifest_epoch = Some(epoch);
+                    self.last_manifest_digest = state.last_seen_manifest_digest.clone();
+                }
             }
         }
         self.store_home = Some(home);
@@ -2108,6 +2128,9 @@ impl AgentApi {
     /// Supply the persisted activity journal for the `history`
     /// read verb (bounded by the state layer already).
     pub fn with_journal(mut self, journal: Vec<crate::JournalEntry>) -> Self {
+        if !self.journal.is_empty() {
+            return self;
+        }
         self.journal = journal;
         self
     }
@@ -4033,6 +4056,17 @@ impl AgentApi {
                 disk_reason.clone(),
             ),
             mk(
+                "preview_manifest",
+                "Verify a signed manifest file and report its identity/digest without accepting it",
+                self.permissions.can_read && self.pinned_key.is_some(),
+                false,
+                if self.pinned_key.is_none() {
+                    "permission denied: no pinned signing key configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
                 "load_manifest",
                 "Load + verify a signed manifest file",
                 control_allowed,
@@ -4217,11 +4251,11 @@ impl AgentApi {
     /// key, and that probe belongs in the trail. The audit
     /// detail names the manifest identity, not the path.
     pub fn preview_manifest(&mut self, path: &Path, now: i64) -> Result<ManifestSummary, String> {
-        if !self.permissions.can_read && !self.permissions.can_control {
+        if !self.permissions.can_read {
             self.log(
                 now,
                 "preview_manifest",
-                "refused: no read or control permission".into(),
+                "refused: no read permission".into(),
                 false,
                 "no state changed",
             );
@@ -4312,10 +4346,24 @@ impl AgentApi {
             }
             ManifestFreshness::Fresh { .. } | ManifestFreshness::Stale { .. } => {}
         }
+        let digest = Self::manifest_summary(manifest).digest_hex;
         if let (Some(last), Some(accepted)) = (&self.last_manifest_at, &self.verified_manifest) {
             if &manifest.generated_at == last
-                && Self::manifest_summary(manifest).digest_hex
-                    != Self::manifest_summary(accepted).digest_hex
+                && digest != Self::manifest_summary(accepted).digest_hex
+            {
+                return Err(
+                    "a different manifest with the same generated_at as the accepted                      manifest; refusing replay variant"
+                        .into(),
+                );
+            }
+        }
+        // Persisted binding: after a restart the accepted
+        // manifest itself is gone, but its epoch+digest remain.
+        if let (Some(epoch), Some(accepted_digest)) =
+            (self.last_manifest_epoch, &self.last_manifest_digest)
+        {
+            if generated_at_epoch(&manifest.generated_at) == Some(epoch)
+                && &digest != accepted_digest
             {
                 return Err(
                     "a different manifest with the same generated_at as the accepted                      manifest; refusing replay variant"
@@ -4354,7 +4402,7 @@ impl AgentApi {
                 self.log(
                     now,
                     "load_manifest",
-                    format!("{}: {e}", path.display()),
+                    format!("refused: {e}"),
                     false,
                     "no state changed",
                 );
@@ -4385,6 +4433,34 @@ impl AgentApi {
                     .is_none()
             })
             .collect();
+        // Persist the anti-rollback epoch+digest BEFORE
+        // accepting: if the clock cannot be saved (malformed
+        // state, unwritable home), refuse with catalog, offers
+        // and verified manifest untouched — an acceptance a
+        // later process cannot see is a replay window.
+        let digest = Self::manifest_summary(&manifest).digest_hex;
+        if let (Some(home), Some(epoch)) = (
+            self.store_home.clone(),
+            generated_at_epoch(&manifest.generated_at),
+        ) {
+            let persisted = load_state(&home).and_then(|existing| {
+                let mut state = existing.unwrap_or_default();
+                state.note_accepted_manifest_digest(epoch, &digest);
+                crate::state::save_state(&home, &state)
+            });
+            if let Err(e) = persisted {
+                self.log(
+                    now,
+                    "load_manifest",
+                    format!("refused: anti-rollback clock not persisted: {e}"),
+                    false,
+                    "no state changed",
+                );
+                return Err(format!(
+                    "anti-rollback clock could not be persisted ({e}); refusing manifest"
+                ));
+            }
+        }
         // Merge like the GUI: apps the local catalog did not know
         // become searchable/installable from the verified
         // manifest, honestly labeled.
@@ -4395,8 +4471,7 @@ impl AgentApi {
             now,
             "load_manifest",
             format!(
-                "{}: channel {} generated {} entries {entries}, {} update offers",
-                path.display(),
+                "channel {} generated {} entries {entries}, {} update offers, sha256 {digest}",
                 manifest.channel,
                 manifest.generated_at,
                 offers.len()
@@ -4406,27 +4481,9 @@ impl AgentApi {
         );
         self.last_manifest_at = Some(manifest.generated_at.clone());
         if let Some(epoch) = generated_at_epoch(&manifest.generated_at) {
-            self.last_manifest_epoch =
-                Some(self.last_manifest_epoch.map_or(epoch, |cur| cur.max(epoch)));
-            // Persist the anti-rollback clock so the next
-            // process seeds from it. Best-effort: acceptance
-            // already happened in memory; a save failure is
-            // audited, not hidden.
-            if let Some(home) = self.store_home.clone() {
-                let persisted = load_state(&home).and_then(|existing| {
-                    let mut state = existing.unwrap_or_default();
-                    state.note_accepted_manifest(epoch);
-                    crate::state::save_state(&home, &state)
-                });
-                if let Err(e) = persisted {
-                    self.log(
-                        now,
-                        "load_manifest",
-                        format!("anti-rollback clock not persisted: {e}"),
-                        false,
-                        "manifest accepted in memory only",
-                    );
-                }
+            if self.last_manifest_epoch.is_none_or(|cur| epoch >= cur) {
+                self.last_manifest_epoch = Some(epoch);
+                self.last_manifest_digest = Some(digest);
             }
         }
         self.verified_manifest = Some(manifest);

@@ -143,6 +143,18 @@ impl Sharing {
         members: Vec<String>,
         now: u64,
     ) -> Result<String, String> {
+        self.record_inner(app_id, owner_label, state, members, now, false)
+    }
+
+    fn record_inner(
+        &mut self,
+        app_id: &str,
+        owner_label: &str,
+        state: ShareState,
+        members: Vec<String>,
+        now: u64,
+        historical: bool,
+    ) -> Result<String, String> {
         valid_label(app_id, "app id")?;
         if !crate::state::valid_app_id(app_id) {
             return Err(format!("sharing app id {app_id:?} is not a valid app id"));
@@ -197,6 +209,16 @@ impl Sharing {
             existing.members = members;
             existing.updated_unix = now;
             return Ok(existing.line());
+        }
+        // A new record cannot be born shared-out or revoked:
+        // sharing out goes through owned + share plan, and
+        // revoked is a terminal transition, not a starting
+        // fact (persisted history still decodes).
+        if !historical && matches!(state, ShareState::SharedOut | ShareState::Revoked) {
+            return Err(format!(
+                "sharing {app_id} is new; record it owned/shared-in/borrowed first (refusing born-{})",
+                state.token()
+            ));
         }
         if self.entries.len() >= MAX_ENTRIES {
             return Err(format!(
@@ -293,6 +315,13 @@ impl Sharing {
         let _ = sharing.record(
             "com.crabbyfiles.notes",
             "You",
+            ShareState::Owned,
+            Vec::new(),
+            1_700_000_000,
+        );
+        let _ = sharing.record(
+            "com.crabbyfiles.notes",
+            "You",
             ShareState::SharedOut,
             vec!["Ada".into(), "Bo".into()],
             1_700_000_000,
@@ -373,12 +402,13 @@ impl Sharing {
             if updated_unix.to_string() != parts[4] {
                 return Err(format!("sharing record {line:?} has a bad time"));
             }
-            sharing.record(
+            sharing.record_inner(
                 &app_id,
                 &unesc(parts[1])?,
                 ShareState::parse(parts[2])?,
                 members,
                 updated_unix,
+                true,
             )?;
         }
         Ok(sharing)

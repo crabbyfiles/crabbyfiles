@@ -257,9 +257,18 @@ fn fingerprint(items: &[BundleItem]) -> String {
     // only; artifact integrity is the pinned SHA-256s.
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for item in items {
+        // Volume and action are part of what confirmation
+        // approves: repacking onto other media or changing
+        // install/update must change the fingerprint.
         let line = format!(
-            "{}|{}|{}|{}|{}\n",
-            item.install_order, item.app_id, item.version.raw, item.size_bytes, item.sha256_hex
+            "{}|{}|{}|{}|{}|{}|{:?}\n",
+            item.install_order,
+            item.volume,
+            item.app_id,
+            item.version.raw,
+            item.size_bytes,
+            item.sha256_hex,
+            item.action
         );
         for byte in line.bytes() {
             hash ^= u64::from(byte);
@@ -611,6 +620,50 @@ pub fn verify_bundle_contents(
         return Err(format!("over the {MAX_BUNDLE_ITEMS}-item bundle cap"));
     }
     let mut report = BundleContentsReport::default();
+    // Structural plan validation: a hand-built plan with
+    // duplicate/gapped install orders, out-of-range volumes,
+    // inconsistent volume table, wrong total, or a
+    // fingerprint that does not bind its items never
+    // verifies complete, however exact the media is.
+    {
+        let mut orders: Vec<usize> = plan.items.iter().map(|i| i.install_order).collect();
+        orders.sort_unstable();
+        let orders_ok = orders.iter().copied().eq(0..plan.items.len());
+        let volumes_ok = plan.volumes.len() <= MAX_BUNDLE_VOLUMES
+            && plan
+                .volumes
+                .iter()
+                .enumerate()
+                .all(|(idx, v)| v.index == idx + 1)
+            && plan
+                .items
+                .iter()
+                .all(|i| i.volume >= 1 && i.volume <= plan.volumes.len())
+            && plan.volumes.iter().all(|v| {
+                let mine: Vec<&BundleItem> =
+                    plan.items.iter().filter(|i| i.volume == v.index).collect();
+                v.item_count == mine.len()
+                    && mine
+                        .iter()
+                        .try_fold(0u64, |acc, i| acc.checked_add(i.size_bytes))
+                        .is_some_and(|sum| {
+                            // used_bytes includes per-volume
+                            // overhead the plan does not carry.
+                            v.used_bytes >= sum
+                                && v.capacity_bytes.is_none_or(|cap| v.used_bytes <= cap)
+                        })
+            });
+        let total_ok = plan
+            .items
+            .iter()
+            .try_fold(0u64, |acc, i| acc.checked_add(i.size_bytes))
+            == Some(plan.total_bytes);
+        if !orders_ok || !volumes_ok || !total_ok || plan.fingerprint != fingerprint(&plan.items) {
+            report
+                .mismatched
+                .push("plan structure/fingerprint does not bind its items".into());
+        }
+    }
     // Duplicate planned records are inconsistent facts, not
     // last-wins: report them and never call the bundle exact.
     // Case-insensitive identity (app ids are directory names);
@@ -916,7 +969,7 @@ mod tests {
         let mut tampered = present.clone();
         tampered[0].sha256_hex = "b".repeat(64);
         let report = verify_bundle_contents(&p, &tampered).unwrap();
-        assert!(!report.complete && report.mismatched.len() == 1);
+        assert!(!report.complete && !report.mismatched.is_empty());
 
         let report = verify_bundle_contents(&p, &present[..1]).unwrap();
         assert_eq!(report.missing, vec!["com.example.b".to_string()]);
@@ -1024,7 +1077,7 @@ mod tests {
         }];
         let report = verify_bundle_contents(&p, &present).unwrap();
         assert!(
-            !report.complete && report.mismatched.len() == 1,
+            !report.complete && !report.mismatched.is_empty(),
             "{report:?}"
         );
 
