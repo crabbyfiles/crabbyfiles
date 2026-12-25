@@ -48225,4 +48225,522 @@ mod proof223b_tests {
             "PNG eXIf GPSDestBearing agreement cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof324_png_exif_datetime_file_change_digitized_agreement() {
+        // DateTimeDigitized states when the image was
+        // stored as digital data and IFD0 DateTime
+        // when the file was last changed, so a file
+        // change never precedes digitizing (proof322
+        // ordered each only against generation). The
+        // stated times are local; only beside both
+        // OffsetTime (for DateTime) and
+        // OffsetTimeDigitized do they state UTC
+        // instants that can be ordered. Either
+        // alone, both without (or with only one)
+        // offset, a zeroed (unknown) date, equal
+        // UTC instants under differing offsets, and
+        // a change after digitizing state as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        // IFD0 states DateTime (when given) and
+        // the Exif pointer; the Exif IFD states
+        // the given ASCII tags in tag order.
+        let exif = |file: Option<&str>, tags: &[(u16, &str)]| {
+            let count0 = usize::from(file.is_some()) + 1;
+            let exif_at = 8 + 2 + 12 * count0 + 4;
+            let external = exif_at + 2 + 12 * tags.len() + 4;
+            let mut texts: Vec<&str> = Vec::new();
+            if let Some(file) = file {
+                texts.push(file);
+            }
+            texts.extend(tags.iter().map(|(_, text)| *text));
+            let mut offsets = Vec::new();
+            let mut at = external;
+            for text in &texts {
+                if at % 2 != 0 {
+                    at += 1;
+                }
+                offsets.push(at);
+                at += text.len() + 1;
+            }
+            let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+                let mut e = tag.to_le_bytes().to_vec();
+                e.extend_from_slice(&ty.to_le_bytes());
+                e.extend_from_slice(&count.to_le_bytes());
+                e.extend_from_slice(&field);
+                e
+            };
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(count0 as u16).to_le_bytes());
+            let mut next_offset = 0;
+            if let Some(file) = file {
+                d.extend_from_slice(&entry(
+                    0x0132,
+                    2,
+                    (file.len() + 1) as u32,
+                    (offsets[next_offset] as u32).to_le_bytes(),
+                ));
+                next_offset += 1;
+            }
+            d.extend_from_slice(&entry(0x8769, 4, 1, (exif_at as u32).to_le_bytes()));
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&(tags.len() as u16).to_le_bytes());
+            for (tag, text) in tags {
+                d.extend_from_slice(&entry(
+                    *tag,
+                    2,
+                    (text.len() + 1) as u32,
+                    (offsets[next_offset] as u32).to_le_bytes(),
+                ));
+                next_offset += 1;
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            for text in &texts {
+                if d.len() % 2 != 0 {
+                    d.push(0);
+                }
+                d.extend_from_slice(text.as_bytes());
+                d.push(0);
+            }
+            rgb(d)
+        };
+        let dig = "2026:12:25 12:00:00";
+        let both = |file: &str, digitized: &str, off_file: Option<&str>, off_dig: Option<&str>| {
+            let mut tags = vec![(0x9004, digitized)];
+            if let Some(off) = off_file {
+                tags.push((0x9010, off));
+            }
+            if let Some(off) = off_dig {
+                tags.push((0x9012, off));
+            }
+            exif(Some(file), &tags)
+        };
+        for (png, label) in [
+            (
+                exif(Some(dig), &[(0x9010, "+01:00")]),
+                "pin: file change with offset alone",
+            ),
+            (
+                exif(None, &[(0x9004, dig), (0x9012, "+01:00")]),
+                "pin: digitized with offset alone",
+            ),
+            (
+                both("2026:12:24 12:00:00", dig, None, None),
+                "pin: file change local before, no offsets stated",
+            ),
+            (
+                both("2026:12:24 12:00:00", dig, Some("+01:00"), None),
+                "pin: file change before, one offset stated",
+            ),
+            (
+                both("2026:12:25 12:00:01", dig, Some("+01:00"), Some("+01:00")),
+                "pin: file change a second after, same offset",
+            ),
+            (
+                both("2026:12:25 11:00:00", dig, Some("+01:00"), Some("+02:00")),
+                "pin: equal UTC instants, differing offsets",
+            ),
+            (
+                both("2026:12:25 11:00:00", dig, Some("+00:00"), Some("+02:00")),
+                "pin: file change UTC after, local before",
+            ),
+            (
+                both(
+                    "2026:12:24 12:00:00",
+                    "0000:00:00 00:00:00",
+                    Some("+01:00"),
+                    Some("+01:00"),
+                ),
+                "pin: zeroed digitized date unknown",
+            ),
+            (
+                both("0000:00:00 00:00:00", dig, Some("+01:00"), Some("+01:00")),
+                "pin: zeroed file change date unknown",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (
+                both("2026:12:25 11:59:59", dig, Some("+01:00"), Some("+01:00")),
+                "file change a second before digitizing, same offset",
+            ),
+            (
+                both("2026:12:24 12:00:00", dig, Some("+01:00"), Some("+01:00")),
+                "file change a day before digitizing, same offset",
+            ),
+            (
+                both("2026:12:25 14:00:00", dig, Some("+05:00"), Some("+00:00")),
+                "file change UTC before digitizing, local after",
+            ),
+            (
+                both("2026:12:25 10:59:59", dig, Some("+01:00"), Some("+02:00")),
+                "file change UTC a second before digitizing, differing offsets",
+            ),
+            (
+                exif(
+                    Some("2026:12:24 12:00:00"),
+                    &[
+                        (0x9003, "2026:12:20 12:00:00"),
+                        (0x9004, dig),
+                        (0x9010, "+01:00"),
+                        (0x9011, "+01:00"),
+                        (0x9012, "+01:00"),
+                    ],
+                ),
+                "file change after generation, before digitizing",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf DateTime DateTimeDigitized agreement cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof324_png_exif_subsec_ordering_agreement() {
+        // SubSecTime, SubSecTimeOriginal, and
+        // SubSecTimeDigitized state the fraction of
+        // a second of DateTime, DateTimeOriginal,
+        // and DateTimeDigitized, so beside both
+        // offsets and both fractions an equal UTC
+        // second whose later event (digitizing, or
+        // a file change) states the smaller fraction
+        // states that event before the earlier one
+        // (proof322 ordered whole seconds only).
+        // Fractions compare as decimal fractions
+        // ("09" is before "1", "50" equals "5").
+        // Either fraction alone, no offsets, whole
+        // seconds that already order, and equal or
+        // later fractions state as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        // IFD0 states DateTime (when given) and
+        // the Exif pointer; the Exif IFD states
+        // the given ASCII tags in tag order.
+        let exif = |file: Option<&str>, tags: &[(u16, &str)]| {
+            let count0 = usize::from(file.is_some()) + 1;
+            let exif_at = 8 + 2 + 12 * count0 + 4;
+            let external = exif_at + 2 + 12 * tags.len() + 4;
+            let mut texts: Vec<&str> = Vec::new();
+            if let Some(file) = file {
+                texts.push(file);
+            }
+            texts.extend(tags.iter().map(|(_, text)| *text));
+            let mut offsets = Vec::new();
+            let mut at = external;
+            for text in &texts {
+                // A value fitting the 4-byte field
+                // (a short SubSec fraction) is inline.
+                if text.len() + 1 > 4 {
+                    if at % 2 != 0 {
+                        at += 1;
+                    }
+                    offsets.push(at);
+                    at += text.len() + 1;
+                } else {
+                    offsets.push(0);
+                }
+            }
+            let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+                let mut e = tag.to_le_bytes().to_vec();
+                e.extend_from_slice(&ty.to_le_bytes());
+                e.extend_from_slice(&count.to_le_bytes());
+                e.extend_from_slice(&field);
+                e
+            };
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(count0 as u16).to_le_bytes());
+            let mut next_offset = 0;
+            if let Some(file) = file {
+                d.extend_from_slice(&entry(
+                    0x0132,
+                    2,
+                    (file.len() + 1) as u32,
+                    (offsets[next_offset] as u32).to_le_bytes(),
+                ));
+                next_offset += 1;
+            }
+            d.extend_from_slice(&entry(0x8769, 4, 1, (exif_at as u32).to_le_bytes()));
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&(tags.len() as u16).to_le_bytes());
+            for (tag, text) in tags {
+                let field = if text.len() + 1 <= 4 {
+                    let mut field = [0u8; 4];
+                    field[..text.len()].copy_from_slice(text.as_bytes());
+                    field
+                } else {
+                    (offsets[next_offset] as u32).to_le_bytes()
+                };
+                d.extend_from_slice(&entry(*tag, 2, (text.len() + 1) as u32, field));
+                next_offset += 1;
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            for text in &texts {
+                if text.len() + 1 <= 4 {
+                    continue;
+                }
+                if d.len() % 2 != 0 {
+                    d.push(0);
+                }
+                d.extend_from_slice(text.as_bytes());
+                d.push(0);
+            }
+            rgb(d)
+        };
+        let at = "2026:12:25 12:00:00";
+        for (png, label) in [
+            (
+                exif(
+                    None,
+                    &[
+                        (0x9003, at),
+                        (0x9004, at),
+                        (0x9011, "+01:00"),
+                        (0x9012, "+01:00"),
+                        (0x9291, "1"),
+                        (0x9292, "9"),
+                    ],
+                ),
+                "pin: digitized fraction after, equal second",
+            ),
+            (
+                exif(
+                    None,
+                    &[
+                        (0x9003, at),
+                        (0x9004, at),
+                        (0x9011, "+01:00"),
+                        (0x9012, "+01:00"),
+                        (0x9291, "5"),
+                        (0x9292, "50"),
+                    ],
+                ),
+                "pin: equal fractions, differing lengths",
+            ),
+            (
+                exif(
+                    None,
+                    &[
+                        (0x9003, at),
+                        (0x9004, at),
+                        (0x9011, "+01:00"),
+                        (0x9012, "+01:00"),
+                        (0x9292, "1"),
+                    ],
+                ),
+                "pin: digitized fraction alone",
+            ),
+            (
+                exif(
+                    None,
+                    &[
+                        (0x9003, at),
+                        (0x9004, at),
+                        (0x9011, "+01:00"),
+                        (0x9012, "+01:00"),
+                        (0x9291, "9"),
+                    ],
+                ),
+                "pin: original fraction alone",
+            ),
+            (
+                exif(
+                    None,
+                    &[
+                        (0x9003, at),
+                        (0x9004, "2026:12:25 12:00:01"),
+                        (0x9011, "+01:00"),
+                        (0x9012, "+01:00"),
+                        (0x9291, "9"),
+                        (0x9292, "0"),
+                    ],
+                ),
+                "pin: digitized whole second after, smaller fraction",
+            ),
+            (
+                exif(
+                    None,
+                    &[(0x9003, at), (0x9004, at), (0x9291, "9"), (0x9292, "1")],
+                ),
+                "pin: fractions before, no offsets stated",
+            ),
+            (
+                exif(
+                    None,
+                    &[
+                        (0x9003, at),
+                        (0x9004, "2026:12:25 11:00:00"),
+                        (0x9011, "+02:00"),
+                        (0x9012, "+01:00"),
+                        (0x9291, "1"),
+                        (0x9292, "9"),
+                    ],
+                ),
+                "pin: equal UTC second, differing offsets, fraction after",
+            ),
+            (
+                exif(
+                    Some(at),
+                    &[
+                        (0x9003, at),
+                        (0x9010, "+01:00"),
+                        (0x9011, "+01:00"),
+                        (0x9290, "9"),
+                        (0x9291, "1"),
+                    ],
+                ),
+                "pin: file change fraction after generation",
+            ),
+            (
+                exif(
+                    Some(at),
+                    &[
+                        (0x9004, at),
+                        (0x9010, "+01:00"),
+                        (0x9012, "+01:00"),
+                        (0x9290, "9"),
+                        (0x9292, "1"),
+                    ],
+                ),
+                "pin: file change fraction after digitizing",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (
+                exif(
+                    None,
+                    &[
+                        (0x9003, at),
+                        (0x9004, at),
+                        (0x9011, "+01:00"),
+                        (0x9012, "+01:00"),
+                        (0x9291, "9"),
+                        (0x9292, "1"),
+                    ],
+                ),
+                "digitized fraction before generation, equal second",
+            ),
+            (
+                exif(
+                    None,
+                    &[
+                        (0x9003, at),
+                        (0x9004, at),
+                        (0x9011, "+01:00"),
+                        (0x9012, "+01:00"),
+                        (0x9291, "1"),
+                        (0x9292, "09"),
+                    ],
+                ),
+                "digitized fraction 09 before generation fraction 1",
+            ),
+            (
+                exif(
+                    None,
+                    &[
+                        (0x9003, at),
+                        (0x9004, "2026:12:25 11:00:00"),
+                        (0x9011, "+02:00"),
+                        (0x9012, "+01:00"),
+                        (0x9291, "9"),
+                        (0x9292, "1"),
+                    ],
+                ),
+                "equal UTC second, differing offsets, fraction before",
+            ),
+            (
+                exif(
+                    Some(at),
+                    &[
+                        (0x9003, at),
+                        (0x9010, "+01:00"),
+                        (0x9011, "+01:00"),
+                        (0x9290, "1"),
+                        (0x9291, "9"),
+                    ],
+                ),
+                "file change fraction before generation, equal second",
+            ),
+            (
+                exif(
+                    Some(at),
+                    &[
+                        (0x9003, at),
+                        (0x9004, at),
+                        (0x9010, "+01:00"),
+                        (0x9011, "+01:00"),
+                        (0x9012, "+01:00"),
+                        (0x9290, "5"),
+                        (0x9291, "0"),
+                        (0x9292, "9"),
+                    ],
+                ),
+                "file change fraction after generation, before digitizing",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf SubSec ordering agreement cases wrong: {bad:?}"
+        );
+    }
 }
