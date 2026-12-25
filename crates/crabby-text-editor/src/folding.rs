@@ -187,7 +187,9 @@ fn bracket_events(line: &str, lang: Language, in_block_comment: &mut bool) -> Ve
         lang,
         Language::Python | Language::Shell | Language::Toml | Language::Yaml
     );
-    let slash_comments = matches!(
+    // CSS has block comments only (proof34): `//` there
+    // must not hide brackets from folding.
+    let slash_line_comments = matches!(
         lang,
         Language::Rust
             | Language::JavaScript
@@ -195,9 +197,9 @@ fn bracket_events(line: &str, lang: Language, in_block_comment: &mut bool) -> Ve
             | Language::C
             | Language::Cpp
             | Language::Go
-            | Language::Css
             | Language::Json
     );
+    let slash_block_comments = slash_line_comments || lang == Language::Css;
     let b = line.as_bytes();
     let mut events = Vec::new();
     let mut i = 0;
@@ -212,8 +214,8 @@ fn bracket_events(line: &str, lang: Language, in_block_comment: &mut bool) -> Ve
             continue;
         }
         match b[i] {
-            b'/' if slash_comments && b.get(i + 1) == Some(&b'/') => break,
-            b'/' if slash_comments && b.get(i + 1) == Some(&b'*') => {
+            b'/' if slash_line_comments && b.get(i + 1) == Some(&b'/') => break,
+            b'/' if slash_block_comments && b.get(i + 1) == Some(&b'*') => {
                 *in_block_comment = true;
                 i += 2;
             }

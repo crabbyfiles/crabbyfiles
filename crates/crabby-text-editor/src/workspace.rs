@@ -213,6 +213,11 @@ pub fn normalize_path(path: &str) -> String {
         return String::new();
     }
     let absolute = path.starts_with('/');
+    // A UNC path ("//server/share") is not the local
+    // absolute path "/server/share": collapsing the double
+    // slash made them identical for dedupe/fact matching
+    // (proof34). Exactly two leading slashes keep both.
+    let unc = path.starts_with("//") && !path[2..].starts_with('/');
     let mut parts: Vec<&str> = Vec::new();
     for part in path.split('/') {
         match part {
@@ -221,7 +226,9 @@ pub fn normalize_path(path: &str) -> String {
         }
     }
     let joined = parts.join("/");
-    if absolute {
+    if unc {
+        format!("//{joined}")
+    } else if absolute {
         format!("/{joined}")
     } else if joined.is_empty() {
         // "." / "./" is the current directory, not the empty

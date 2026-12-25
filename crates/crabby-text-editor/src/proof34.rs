@@ -325,6 +325,15 @@ mod tests {
         assert!(spans.iter().flatten().any(|s| s.kind == TokenKind::Comment));
         let spans = highlight("// real\nlet x = 1;", Language::Rust);
         assert!(spans.iter().flatten().any(|s| s.kind == TokenKind::Comment));
+        // The same table copy in references classified CSS
+        // `//` text as comment, so rename skipped it.
+        let report = crate::references::find_references(
+            "// color\nx { color: red; }",
+            "color",
+            Language::Css,
+        );
+        assert_eq!(report.code_count(), 2, "{report:?}");
+        assert_eq!(report.comment_count(), 0, "{report:?}");
     }
 
     #[test]

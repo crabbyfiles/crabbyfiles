@@ -13,6 +13,9 @@
 //! - `path:line:col: severity: message` (gcc/clang/rustc
 //!   short form, tsc, eslint unix formatter, ripgrep-style),
 //!   including Windows drive letters (`C:\src\a.rs:3:5: …`);
+//! - `path:line:col: message` with no severity word (Go
+//!   compiler/vet output), restricted to file-shaped paths
+//!   so prose with colon numbers is not a location;
 //! - `path(line,col): error TS1234: message` (MSVC / tsc);
 //! - rustc long form: `error[E0308]: message` followed by a
 //!   ` --> path:line:col` location line (also `warning:` /
@@ -674,6 +677,12 @@ pub fn parse_output(text: &str) -> ParseReport {
             push(&mut report, item);
             continue;
         }
+        // Go form: path:line:col: message (no severity).
+        if let Some(item) = parse_go_form(trimmed) {
+            eslint_path = None;
+            push(&mut report, item);
+            continue;
+        }
         // A bare path-looking line may head an ESLint block.
         // Only arm it when it has a file extension and no
         // spaces, so prose does not become a path.
@@ -968,6 +977,44 @@ fn parse_severity_prefix(s: &str) -> Option<(Severity, Option<String>, &str)> {
     // Borrowed message (proof25): cloning it per candidate
     // made a long line quadratic before location checks.
     Some((severity, code, message.trim()))
+}
+
+/// `path:line[:col]: message` with no severity word (Go
+/// compiler/vet, proof34). Restricted to file-shaped paths
+/// (no whitespace, a dotted final component) so prose like
+/// `note: 3:4: meeting` is not guessed into a location.
+fn parse_go_form(line: &str) -> Option<QuickfixItem> {
+    for (idx, _) in line.match_indices(": ") {
+        if idx == 0 || !line.as_bytes()[idx - 1].is_ascii_digit() {
+            continue;
+        }
+        let message = line[idx + 2..].trim();
+        if message.is_empty() {
+            continue;
+        }
+        let Some((path, l, c)) = split_path_line_col(&line[..idx]) else {
+            continue;
+        };
+        let last = path.rsplit(['/', '\\']).next().unwrap_or(&path);
+        let file_shaped = !path.contains(char::is_whitespace)
+            && last.rsplit_once('.').is_some_and(|(stem, ext)| {
+                !stem.is_empty()
+                    && !ext.is_empty()
+                    && ext.len() <= 10
+                    && ext.chars().all(|ch| ch.is_ascii_alphanumeric())
+            });
+        if !file_shaped {
+            continue;
+        }
+        return Some(QuickfixItem::new(
+            path,
+            l,
+            c.unwrap_or(0),
+            Severity::Error,
+            message.to_string(),
+        ));
+    }
+    None
 }
 
 fn parse_colon_form(line: &str) -> Option<QuickfixItem> {

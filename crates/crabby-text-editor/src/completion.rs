@@ -307,14 +307,14 @@ pub fn score_match(prefix: &str, label: &str) -> Option<i64> {
     for (i, &c) in label_chars.iter().enumerate() {
         if i == 0 || c.is_uppercase() || label_chars[i - 1] == '_' {
             if c != '_' {
-                initials.push(c.to_ascii_lowercase());
+                // Full case folding, not ASCII-only: "fé"
+                // must match the initials of "fooÉclair"
+                // (proof34).
+                initials.extend(c.to_lowercase());
             }
         }
     }
-    let prefix_lower: Vec<char> = prefix_chars
-        .iter()
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
+    let prefix_lower: Vec<char> = prefix_chars.iter().flat_map(|c| c.to_lowercase()).collect();
     if initials.len() >= prefix_lower.len() && initials[..prefix_lower.len()] == prefix_lower[..] {
         return Some(700_000 - len_penalty);
     }
@@ -326,7 +326,7 @@ pub fn score_match(prefix: &str, label: &str) -> Option<i64> {
     for &pc in &prefix_lower {
         let mut found = None;
         while li < label_chars.len() {
-            if label_chars[li].to_ascii_lowercase() == pc {
+            if label_chars[li].to_lowercase().eq(std::iter::once(pc)) {
                 found = Some(li);
                 li += 1;
                 break;

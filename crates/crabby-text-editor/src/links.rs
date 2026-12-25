@@ -369,8 +369,23 @@ pub fn classify_target(target: &str) -> TargetKind {
         // at an external host.
         return TargetKind::Web;
     }
-    if t.starts_with('/') || t.starts_with("\\\\") {
+    if t.starts_with('/') || t.starts_with('\\') {
+        // Rooted Windows path ("\windows", or a UNC path
+        // whose doubled backslash the destination decoder
+        // collapsed to one).
         return TargetKind::AbsolutePath;
+    }
+    // A drive-letter path ("C:/windows", "C:\\windows")
+    // is not a URL with scheme "c" (proof34).
+    {
+        let b = t.as_bytes();
+        if b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'/' | b'\\')
+        {
+            return TargetKind::AbsolutePath;
+        }
     }
     if let Some(colon) = t.find(':') {
         let scheme = &t[..colon];
@@ -393,7 +408,21 @@ pub fn classify_target(target: &str) -> TargetKind {
         }
     }
     if t.to_ascii_lowercase().starts_with("www.") {
-        return TargetKind::Web;
+        // Bare "www." (or "www..x") is not a web link with
+        // host "www": the host after the prefix must be
+        // valid labels (proof34).
+        let host = t[4..].split(['/', '?', '#', ':']).next().unwrap_or("");
+        let labels_ok = !host.is_empty()
+            && host.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            });
+        if labels_ok {
+            return TargetKind::Web;
+        }
     }
     if looks_like_email(t) {
         return TargetKind::Email;

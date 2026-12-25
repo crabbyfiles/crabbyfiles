@@ -345,7 +345,7 @@ fn tokenize(text: &str, ranges: &[(usize, usize)]) -> Vec<Word> {
 
 /// Words that take `a` despite a vowel letter (yoo-/wun-
 /// sounds) and `an` despite a consonant letter (silent h).
-fn article_for(word: &str) -> &'static str {
+fn article_for(word: &str, original: &str) -> &'static str {
     const A_SOUND: &[&str] = &[
         "university",
         "unicorn",
@@ -365,12 +365,44 @@ fn article_for(word: &str) -> &'static str {
         "ouija",
     ];
     const AN_SOUND: &[&str] = &[
-        "hour", "hours", "honest", "honestly", "honor", "honour", "heir", "herb",
+        "hour",
+        "hours",
+        "honest",
+        "honestly",
+        "honor",
+        "honour",
+        "honorable",
+        "honourable",
+        "honorably",
+        "honourably",
+        "heir",
+        "herb",
     ];
-    if A_SOUND.contains(&word) {
+    // All-caps acronyms are read letter by letter, so the
+    // article follows the first letter's name: "an MBA",
+    // "an FBI", but "a CEO" (proof34). Pronounceable
+    // acronyms that take "a" despite a vowel-sound letter
+    // name are excepted.
+    if original.len() >= 2
+        && original.chars().all(|c| c.is_ascii_uppercase())
+        && !matches!(
+            word,
+            "nasa" | "nato" | "unesco" | "unicef" | "opec" | "radar" | "laser" | "scuba"
+        )
+    {
+        return match original.chars().next() {
+            Some(c) if "AEFHILMNORSX".contains(c) => "an",
+            _ => "a",
+        };
+    }
+    // Plurals of the exception words keep their sound
+    // ("a universities" is wrong for other reasons, but
+    // "an universities" must not pass the article rule).
+    let singular = word.strip_suffix('s').unwrap_or(word);
+    if A_SOUND.contains(&word) || A_SOUND.contains(&singular) {
         return "a";
     }
-    if AN_SOUND.contains(&word) {
+    if AN_SOUND.contains(&word) || AN_SOUND.contains(&singular) {
         return "an";
     }
     match word.chars().next() {
@@ -441,6 +473,23 @@ const PRONOUN_VERB: &[((&str, &str), &str)] = &[
     (("we", "has"), "have"),
     (("i", "has"), "have"),
     (("you", "has"), "have"),
+    // Proof34: the table had they/we/you was but not
+    // he/she/it were, no "am" errors except I is/are, no
+    // I doesn't, and no demonstratives.
+    (("he", "were"), "was"),
+    (("she", "were"), "was"),
+    (("it", "were"), "was"),
+    (("they", "am"), "are"),
+    (("we", "am"), "are"),
+    (("you", "am"), "are"),
+    (("he", "am"), "is"),
+    (("she", "am"), "is"),
+    (("it", "am"), "is"),
+    (("i", "doesn't"), "don't"),
+    (("this", "are"), "is"),
+    (("that", "are"), "is"),
+    (("these", "is"), "are"),
+    (("those", "is"), "are"),
 ];
 
 const WORDY_PHRASES: &[(&[&str], &str)] = &[
@@ -657,7 +706,7 @@ pub fn check_grammar(text: &str, options: &GrammarOptions) -> GrammarReport {
         }
 
         if w == "a" || w == "an" {
-            let want = article_for(n);
+            let want = article_for(n, &scanned[next.start..next.end]);
             if want != w {
                 push(
                     &mut report,

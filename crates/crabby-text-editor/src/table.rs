@@ -110,7 +110,9 @@ pub fn parse_table(text: &str, delimiter: char) -> Table {
         delimiter,
         ..Default::default()
     };
-    let mut text = text;
+    // A UTF-8 BOM is a file signature, not part of the
+    // first header cell (proof34: Excel CSVs).
+    let mut text = text.strip_prefix('\u{feff}').unwrap_or(text);
     if text.len() > MAX_TABLE_BYTES {
         let mut cut = MAX_TABLE_BYTES;
         while !text.is_char_boundary(cut) {
@@ -378,7 +380,12 @@ pub fn detect_delimiter(text: &str) -> char {
             continue;
         }
         let consistent = table.rows.iter().filter(|r| r.len() == width).count() as i64;
-        let score = consistent * 10 + width as i64;
+        // Parse diagnostics break shape ties: in a
+        // semicolon file whose quoted fields contain
+        // commas, the comma parse is equally consistent
+        // but splits inside quotes, earning a
+        // quote-in-unquoted diagnostic per row (proof34).
+        let score = consistent * 10 + width as i64 - table.diagnostics.len() as i64 * 5;
         if score > best.1 {
             best = (cand, score);
         }
