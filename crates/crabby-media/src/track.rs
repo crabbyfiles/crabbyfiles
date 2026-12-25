@@ -57951,4 +57951,1200 @@ mod proof223b_tests {
             "PNG eXIf planar YCbCr tile byte count plane cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof340_png_exif_strip_byte_count_no_length_geometry_agreement() {
+        // StripByteCounts states each strip's packed
+        // rows (proof334 pinned the exact sequence
+        // beside a stated ImageLength): with no
+        // stated length the strip count is unknown,
+        // but every chunky strip but the last still
+        // holds exactly RowsPerStrip rows and the
+        // last holds a whole number of rows up to
+        // RowsPerStrip, and each planar strip still
+        // holds a whole number of one stated
+        // plane's rows up to RowsPerStrip. Either
+        // side alone and the exact sequence beside
+        // a stated length state as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        #[allow(clippy::too_many_arguments)]
+        let strip_case = |width: Option<u32>,
+                          length: Option<u32>,
+                          bps: &[u16],
+                          compression: Option<u16>,
+                          photometric: Option<u16>,
+                          spp: Option<u16>,
+                          planar: Option<u16>,
+                          rows: Option<u32>,
+                          counts: &[u32]| {
+            let k = 3
+                + width.is_some() as usize
+                + length.is_some() as usize
+                + compression.is_some() as usize
+                + photometric.is_some() as usize
+                + spp.is_some() as usize
+                + planar.is_some() as usize
+                + rows.is_some() as usize;
+            let ifd_end = 8 + 2 + 12 * k + 4;
+            let bps_ext = if bps.len() > 2 { 2 * bps.len() } else { 0 };
+            let arr_ext = if counts.len() > 1 {
+                8 * counts.len()
+            } else {
+                0
+            };
+            let mut offsets = Vec::new();
+            let mut at = ifd_end + bps_ext + arr_ext;
+            for count in counts {
+                offsets.push(at as u32);
+                at += *count as usize;
+                if at % 2 != 0 {
+                    at += 1;
+                }
+            }
+            let sh = |v: u16| {
+                let mut f = [0u8; 4];
+                f[..2].copy_from_slice(&v.to_le_bytes());
+                f
+            };
+            let mut entries = Vec::new();
+            if let Some(v) = width {
+                entries.push(entry(0x0100, 4, 1, v.to_le_bytes()));
+            }
+            if let Some(v) = length {
+                entries.push(entry(0x0101, 4, 1, v.to_le_bytes()));
+            }
+            if bps.len() > 2 {
+                entries.push(entry(
+                    0x0102,
+                    3,
+                    bps.len() as u32,
+                    (ifd_end as u32).to_le_bytes(),
+                ));
+            } else {
+                let mut f = [0u8; 4];
+                for (i, v) in bps.iter().enumerate() {
+                    f[2 * i..2 * i + 2].copy_from_slice(&v.to_le_bytes());
+                }
+                entries.push(entry(0x0102, 3, bps.len() as u32, f));
+            }
+            if let Some(v) = compression {
+                entries.push(entry(0x0103, 3, 1, sh(v)));
+            }
+            if let Some(v) = photometric {
+                entries.push(entry(0x0106, 3, 1, sh(v)));
+            }
+            entries.push(if counts.len() == 1 {
+                entry(0x0111, 4, 1, offsets[0].to_le_bytes())
+            } else {
+                entry(
+                    0x0111,
+                    4,
+                    counts.len() as u32,
+                    ((ifd_end + bps_ext) as u32).to_le_bytes(),
+                )
+            });
+            if let Some(v) = spp {
+                entries.push(entry(0x0115, 3, 1, sh(v)));
+            }
+            if let Some(v) = rows {
+                entries.push(entry(0x0116, 4, 1, v.to_le_bytes()));
+            }
+            entries.push(if counts.len() == 1 {
+                entry(0x0117, 4, 1, counts[0].to_le_bytes())
+            } else {
+                entry(
+                    0x0117,
+                    4,
+                    counts.len() as u32,
+                    ((ifd_end + bps_ext + 4 * counts.len()) as u32).to_le_bytes(),
+                )
+            });
+            if let Some(v) = planar {
+                entries.push(entry(0x011C, 3, 1, sh(v)));
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for e in &entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            if bps.len() > 2 {
+                for v in bps {
+                    d.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            if counts.len() > 1 {
+                for v in &offsets {
+                    d.extend_from_slice(&v.to_le_bytes());
+                }
+                for v in counts {
+                    d.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            for count in counts {
+                d.extend_from_slice(&vec![7u8; *count as usize]);
+                if d.len() % 2 != 0 {
+                    d.push(0);
+                }
+            }
+            rgb(d)
+        };
+        // (width, length, bps, compression,
+        // photometric, spp, planar, rows, counts)
+        type StripCase<'a> = (
+            Option<u32>,
+            Option<u32>,
+            &'a [u16],
+            Option<u16>,
+            Option<u16>,
+            Option<u16>,
+            Option<u16>,
+            Option<u32>,
+            &'a [u32],
+            &'static str,
+        );
+        // Gray width 4 at 8 bits states 4-byte
+        // rows; RowsPerStrip 2 states 8-byte full
+        // strips. RGB width 2 states 6-byte rows.
+        // Planar depths 8/16/8 at width 2 state
+        // 2/4/2-byte plane rows.
+        let pins: &[StripCase] = &[
+            (
+                Some(4),
+                None,
+                &[8],
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(2),
+                &[8, 4],
+                "pin: gray full then short last strip, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8],
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(2),
+                &[4],
+                "pin: gray single short strip, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8],
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(2),
+                &[8, 8],
+                "pin: gray full strips, no length",
+            ),
+            (
+                Some(2),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(1),
+                Some(2),
+                &[12, 6],
+                "pin: RGB full then short last strip, no length",
+            ),
+            (
+                Some(9),
+                None,
+                &[1],
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(2),
+                &[4, 2],
+                "pin: 1-bit packed rows, no length",
+            ),
+            (
+                Some(2),
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                Some(2),
+                &[4, 8, 2],
+                "pin: planar plane strips, no length",
+            ),
+            (
+                Some(2),
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                Some(2),
+                &[8, 4],
+                "pin: planar strip plane sizes, order unpinned, no length",
+            ),
+            (
+                Some(2),
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                Some(2),
+                &[2],
+                "pin: planar single short plane strip, no length",
+            ),
+            (
+                Some(4),
+                Some(3),
+                &[8],
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(2),
+                &[8, 4],
+                "pin: gray exact beside stated length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8],
+                None,
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(2),
+                &[7, 4],
+                "pin: short strip, no compression stated, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8],
+                Some(1),
+                None,
+                Some(1),
+                Some(1),
+                Some(2),
+                &[7, 4],
+                "pin: short strip, no photometric stated, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8],
+                Some(1),
+                Some(1),
+                None,
+                Some(1),
+                Some(2),
+                &[7, 4],
+                "pin: short strip, no sample count stated, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8],
+                Some(1),
+                Some(1),
+                Some(1),
+                None,
+                Some(2),
+                &[7, 4],
+                "pin: short strip, no planar stated, no length",
+            ),
+            (
+                None,
+                None,
+                &[8],
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(2),
+                &[7, 4],
+                "pin: short strip, no width stated, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8],
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(1),
+                None,
+                &[7, 4],
+                "pin: short strip, no rows per strip stated, no length",
+            ),
+            (
+                Some(2),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(1),
+                Some(2),
+                &[13, 6],
+                "pin: YCbCr strip subsampling unpinned, no length",
+            ),
+        ];
+        for (w, l, bps, comp, photo, spp, planar, rows, counts, label) in pins {
+            add(
+                &strip_case(*w, *l, bps, *comp, *photo, *spp, *planar, *rows, counts),
+                true,
+                label,
+            );
+        }
+        let hostile: &[StripCase] = &[
+            (
+                Some(4),
+                None,
+                &[8],
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(2),
+                &[7, 4],
+                "gray non-last strip short, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8],
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(2),
+                &[9, 4],
+                "gray non-last strip long, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8],
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(2),
+                &[8, 5],
+                "gray last strip not whole rows, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8],
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(2),
+                &[8, 12],
+                "gray last strip past RowsPerStrip, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8],
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(2),
+                &[12],
+                "gray single strip past RowsPerStrip, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8],
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(2),
+                &[6],
+                "gray single strip not whole rows, no length",
+            ),
+            (
+                Some(2),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(1),
+                Some(2),
+                &[11, 6],
+                "RGB non-last strip short, no length",
+            ),
+            (
+                Some(2),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(1),
+                Some(2),
+                &[12, 7],
+                "RGB last strip not whole rows, no length",
+            ),
+            (
+                Some(9),
+                None,
+                &[1],
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(2),
+                &[3, 2],
+                "1-bit non-last strip short, no length",
+            ),
+            (
+                Some(9),
+                None,
+                &[1],
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(2),
+                &[4, 3],
+                "1-bit last strip not whole rows, no length",
+            ),
+            (
+                Some(2),
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                Some(2),
+                &[6],
+                "planar strip matching no plane, no length",
+            ),
+            (
+                Some(2),
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                Some(2),
+                &[3],
+                "planar strip not whole plane rows, no length",
+            ),
+            (
+                Some(2),
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                Some(2),
+                &[4, 6],
+                "planar second strip matching no plane, no length",
+            ),
+            (
+                Some(2),
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                Some(2),
+                &[12],
+                "planar strip past every plane, no length",
+            ),
+        ];
+        for (w, l, bps, comp, photo, spp, planar, rows, counts, label) in hostile {
+            add(
+                &strip_case(*w, *l, bps, *comp, *photo, *spp, *planar, *rows, counts),
+                false,
+                label,
+            );
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf strip byte count no-length cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof340_png_exif_ycbcr_strip_byte_count_no_length_geometry_agreement() {
+        // YCbCr strips likewise state data units
+        // or subsampled planes (proof335-338 pinned
+        // the exact sequence beside a stated
+        // ImageLength): with no stated length every
+        // chunky strip but the last still holds
+        // exactly RowsPerStrip rows of whole data
+        // units and the last a whole number of unit
+        // rows up to it, and each planar strip
+        // still holds a whole number of one stated
+        // plane's rows (luma and extra planes
+        // whole, chroma subsampled) up to
+        // RowsPerStrip. A RowsPerStrip stating no
+        // whole unit rows, either side alone, and
+        // the exact sequence beside a stated length
+        // state as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        #[allow(clippy::too_many_arguments)]
+        let strip_case = |width: Option<u32>,
+                          length: Option<u32>,
+                          bps: &[u16],
+                          compression: Option<u16>,
+                          photometric: Option<u16>,
+                          spp: u16,
+                          planar: Option<u16>,
+                          rows: Option<u32>,
+                          sub: Option<(u16, u16)>,
+                          counts: &[u32]| {
+            let k = 4
+                + width.is_some() as usize
+                + length.is_some() as usize
+                + compression.is_some() as usize
+                + photometric.is_some() as usize
+                + planar.is_some() as usize
+                + rows.is_some() as usize
+                + sub.is_some() as usize;
+            let ifd_end = 8 + 2 + 12 * k + 4;
+            let bps_ext = if bps.len() > 2 { 2 * bps.len() } else { 0 };
+            let arr_ext = if counts.len() > 1 {
+                8 * counts.len()
+            } else {
+                0
+            };
+            let mut offsets = Vec::new();
+            let mut at = ifd_end + bps_ext + arr_ext;
+            for count in counts {
+                offsets.push(at as u32);
+                at += *count as usize;
+                if at % 2 != 0 {
+                    at += 1;
+                }
+            }
+            let sh = |v: u16| {
+                let mut f = [0u8; 4];
+                f[..2].copy_from_slice(&v.to_le_bytes());
+                f
+            };
+            let mut entries = Vec::new();
+            if let Some(v) = width {
+                entries.push(entry(0x0100, 4, 1, v.to_le_bytes()));
+            }
+            if let Some(v) = length {
+                entries.push(entry(0x0101, 4, 1, v.to_le_bytes()));
+            }
+            if bps.len() > 2 {
+                entries.push(entry(
+                    0x0102,
+                    3,
+                    bps.len() as u32,
+                    (ifd_end as u32).to_le_bytes(),
+                ));
+            } else {
+                let mut f = [0u8; 4];
+                for (i, v) in bps.iter().enumerate() {
+                    f[2 * i..2 * i + 2].copy_from_slice(&v.to_le_bytes());
+                }
+                entries.push(entry(0x0102, 3, bps.len() as u32, f));
+            }
+            if let Some(v) = compression {
+                entries.push(entry(0x0103, 3, 1, sh(v)));
+            }
+            if let Some(v) = photometric {
+                entries.push(entry(0x0106, 3, 1, sh(v)));
+            }
+            entries.push(if counts.len() == 1 {
+                entry(0x0111, 4, 1, offsets[0].to_le_bytes())
+            } else {
+                entry(
+                    0x0111,
+                    4,
+                    counts.len() as u32,
+                    ((ifd_end + bps_ext) as u32).to_le_bytes(),
+                )
+            });
+            entries.push(entry(0x0115, 3, 1, sh(spp)));
+            if let Some(v) = rows {
+                entries.push(entry(0x0116, 4, 1, v.to_le_bytes()));
+            }
+            entries.push(if counts.len() == 1 {
+                entry(0x0117, 4, 1, counts[0].to_le_bytes())
+            } else {
+                entry(
+                    0x0117,
+                    4,
+                    counts.len() as u32,
+                    ((ifd_end + bps_ext + 4 * counts.len()) as u32).to_le_bytes(),
+                )
+            });
+            if let Some(v) = planar {
+                entries.push(entry(0x011C, 3, 1, sh(v)));
+            }
+            if let Some((h, v)) = sub {
+                let mut f = [0u8; 4];
+                f[..2].copy_from_slice(&h.to_le_bytes());
+                f[2..].copy_from_slice(&v.to_le_bytes());
+                entries.push(entry(0x0212, 3, 2, f));
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for e in &entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            if bps.len() > 2 {
+                for v in bps {
+                    d.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            if counts.len() > 1 {
+                for v in &offsets {
+                    d.extend_from_slice(&v.to_le_bytes());
+                }
+                for v in counts {
+                    d.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            for count in counts {
+                d.extend_from_slice(&vec![7u8; *count as usize]);
+                if d.len() % 2 != 0 {
+                    d.push(0);
+                }
+            }
+            rgb(d)
+        };
+        // (width, length, bps, compression,
+        // photometric, spp, planar, rows,
+        // subsampling, counts)
+        type StripCase<'a> = (
+            Option<u32>,
+            Option<u32>,
+            &'a [u16],
+            Option<u16>,
+            Option<u16>,
+            u16,
+            Option<u16>,
+            Option<u32>,
+            Option<(u16, u16)>,
+            &'a [u32],
+            &'static str,
+        );
+        // Width 4 at 2x2 subsampling, 8-bit
+        // samples: a chunky unit row states 12
+        // bytes, so RowsPerStrip 4 states 24-byte
+        // full strips and 12-byte half strips; an
+        // extra sample states 20-byte unit rows.
+        // Planar luma rows state 4 bytes (16-byte
+        // full strips), chroma rows 2 bytes
+        // (4-byte full strips), a 16-bit extra
+        // plane 8-byte rows (32-byte full strips).
+        let pins: &[StripCase] = &[
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                3,
+                Some(1),
+                Some(4),
+                Some((2, 2)),
+                &[24, 12],
+                "pin: chunky YCbCr full then short last strip, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                3,
+                Some(1),
+                Some(4),
+                Some((2, 2)),
+                &[12],
+                "pin: chunky YCbCr single short strip, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                3,
+                Some(1),
+                Some(4),
+                Some((2, 2)),
+                &[24, 24],
+                "pin: chunky YCbCr full strips, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8, 8],
+                Some(1),
+                Some(6),
+                4,
+                Some(1),
+                Some(4),
+                Some((2, 2)),
+                &[40, 20],
+                "pin: chunky YCbCr extra-sample strips, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                3,
+                Some(2),
+                Some(4),
+                Some((2, 2)),
+                &[16, 4, 2],
+                "pin: planar YCbCr plane strips, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                3,
+                Some(2),
+                Some(4),
+                Some((2, 2)),
+                &[4, 16],
+                "pin: planar YCbCr strip plane sizes, order unpinned, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                3,
+                Some(2),
+                Some(4),
+                Some((2, 2)),
+                &[8],
+                "pin: planar YCbCr single short luma strip, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8, 16],
+                Some(1),
+                Some(6),
+                4,
+                Some(2),
+                Some(4),
+                Some((2, 2)),
+                &[32],
+                "pin: planar YCbCr extra plane strip, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8, 16],
+                Some(1),
+                Some(6),
+                4,
+                Some(2),
+                Some(4),
+                Some((2, 2)),
+                &[24],
+                "pin: planar YCbCr short extra plane strip, no length",
+            ),
+            (
+                Some(4),
+                Some(5),
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                3,
+                Some(1),
+                Some(4),
+                Some((2, 2)),
+                &[24, 12],
+                "pin: chunky YCbCr exact beside stated length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                3,
+                Some(1),
+                Some(4),
+                None,
+                &[13, 12],
+                "pin: chunky YCbCr short strip, no subsampling stated, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                None,
+                Some(6),
+                3,
+                Some(1),
+                Some(4),
+                Some((2, 2)),
+                &[13, 12],
+                "pin: chunky YCbCr short strip, no compression stated, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                None,
+                3,
+                Some(1),
+                Some(4),
+                Some((2, 2)),
+                &[13, 12],
+                "pin: chunky YCbCr short strip, no photometric stated, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                3,
+                None,
+                Some(4),
+                Some((2, 2)),
+                &[13, 12],
+                "pin: chunky YCbCr short strip, no planar stated, no length",
+            ),
+            (
+                None,
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                3,
+                Some(1),
+                Some(4),
+                Some((2, 2)),
+                &[13, 12],
+                "pin: chunky YCbCr short strip, no width stated, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                3,
+                Some(1),
+                None,
+                Some((2, 2)),
+                &[13, 12],
+                "pin: chunky YCbCr short strip, no rows per strip stated, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                3,
+                Some(1),
+                Some(3),
+                Some((2, 2)),
+                &[13, 12],
+                "pin: chunky YCbCr rows stating no whole unit rows, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                3,
+                Some(2),
+                Some(3),
+                Some((2, 2)),
+                &[6],
+                "pin: planar YCbCr rows stating no whole unit rows, no length",
+            ),
+        ];
+        for (w, l, bps, comp, photo, spp, planar, rows, sub, counts, label) in pins {
+            add(
+                &strip_case(
+                    *w, *l, bps, *comp, *photo, *spp, *planar, *rows, *sub, counts,
+                ),
+                true,
+                label,
+            );
+        }
+        let hostile: &[StripCase] = &[
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                3,
+                Some(1),
+                Some(4),
+                Some((2, 2)),
+                &[23, 12],
+                "chunky YCbCr non-last strip short, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                3,
+                Some(1),
+                Some(4),
+                Some((2, 2)),
+                &[25, 12],
+                "chunky YCbCr non-last strip long, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                3,
+                Some(1),
+                Some(4),
+                Some((2, 2)),
+                &[24, 13],
+                "chunky YCbCr last strip not whole unit rows, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                3,
+                Some(1),
+                Some(4),
+                Some((2, 2)),
+                &[24, 36],
+                "chunky YCbCr last strip past RowsPerStrip, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                3,
+                Some(1),
+                Some(4),
+                Some((2, 2)),
+                &[36],
+                "chunky YCbCr single strip past RowsPerStrip, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8, 8],
+                Some(1),
+                Some(6),
+                4,
+                Some(1),
+                Some(4),
+                Some((2, 2)),
+                &[30, 20],
+                "chunky YCbCr extra-sample non-last strip short, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8, 8],
+                Some(1),
+                Some(6),
+                4,
+                Some(1),
+                Some(4),
+                Some((2, 2)),
+                &[40, 30],
+                "chunky YCbCr extra-sample last strip not whole unit rows, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                3,
+                Some(2),
+                Some(4),
+                Some((2, 2)),
+                &[6],
+                "planar YCbCr strip matching no plane, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                3,
+                Some(2),
+                Some(4),
+                Some((2, 2)),
+                &[20],
+                "planar YCbCr strip past every plane, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                3,
+                Some(2),
+                Some(4),
+                Some((2, 2)),
+                &[16, 6],
+                "planar YCbCr second strip matching no plane, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                3,
+                Some(2),
+                Some(4),
+                Some((2, 2)),
+                &[3],
+                "planar YCbCr strip not whole plane rows, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8, 16],
+                Some(1),
+                Some(6),
+                4,
+                Some(2),
+                Some(4),
+                Some((2, 2)),
+                &[40],
+                "planar YCbCr extra-sample strip past every plane, no length",
+            ),
+        ];
+        for (w, l, bps, comp, photo, spp, planar, rows, sub, counts, label) in hostile {
+            add(
+                &strip_case(
+                    *w, *l, bps, *comp, *photo, *spp, *planar, *rows, *sub, counts,
+                ),
+                false,
+                label,
+            );
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf YCbCr strip byte count no-length cases wrong: {bad:?}"
+        );
+    }
 }
