@@ -562,9 +562,21 @@ impl CspSet {
                     } else {
                         "blob"
                     };
+                    // A blob URL's origin is its inner URL's
+                    // origin, so 'self' matches only when that
+                    // inner origin is the document's origin; a
+                    // cross-origin, opaque (`blob:null/...`), or
+                    // malformed inner URL never inherits 'self'.
+                    let blob_self = scheme == "blob"
+                        && matches!(source, Source::Self_)
+                        && doc.as_ref().is_some_and(|doc| {
+                            parse_absolute(&url["blob:".len()..]).is_some_and(|inner| {
+                                matches!(inner.scheme.as_str(), "http" | "https")
+                                    && same_origin(doc, &inner)
+                            })
+                        });
                     return matches!(source, Source::Scheme(s) if s == scheme)
-                        // Same-origin blob: URLs match 'self'.
-                        || (scheme == "blob" && matches!(source, Source::Self_))
+                        || blob_self
                         || matches!(source, Source::Nonce(v) if nonce.is_some_and(|n| n == v));
                 }
                 match parse_absolute(url) {
@@ -1521,6 +1533,69 @@ mod tests {
             None
         ));
         assert!(set("img-src 'self'").allows_url(
+            ResourceKind::Img,
+            "https://example.com/",
+            "blob:https://example.com/1234",
+            None
+        ));
+    }
+
+    #[test]
+    fn csp_blob_self_requires_same_origin_inner_url() {
+        // A blob URL's origin is its inner URL's origin
+        // (WHATWG URL), so CSP 'self' must compare that
+        // origin with the document's -- the bare `blob:`
+        // scheme alone is not same-origin.
+        let img_self = set("img-src 'self'");
+        assert!(img_self.allows_url(
+            ResourceKind::Img,
+            "https://example.com/",
+            "blob:https://example.com/1234",
+            None
+        ));
+        assert!(img_self.allows_url(
+            ResourceKind::Img,
+            "https://example.com/",
+            "BLOB:https://example.com:443/1234",
+            None
+        ));
+        for hostile in [
+            "blob:https://evil.example/1234",
+            "BLOB:https://evil.example/1234",
+            "blob:http://example.com/1234",
+            "blob:https://example.com:8443/1234",
+            "blob:https://sub.example.com/1234",
+            "blob:null/1234",
+            "blob:garbage",
+        ] {
+            assert!(
+                !img_self.allows_url(ResourceKind::Img, "https://example.com/", hostile, None),
+                "'self' must not match cross-origin {hostile}"
+            );
+        }
+        // The same gate on script/worker loads, where a
+        // cross-origin blob must not inherit 'self' trust.
+        assert!(!set("script-src 'self'").allows_url(
+            ResourceKind::ScriptElem,
+            "https://example.com/",
+            "blob:https://evil.example/payload",
+            None
+        ));
+        assert!(!set("worker-src 'self'").allows_url(
+            ResourceKind::Worker,
+            "https://example.com/",
+            "blob:https://evil.example/payload",
+            None
+        ));
+        // An explicit blob: scheme source still allows any
+        // blob URL, and bare * still excludes blob: entirely.
+        assert!(set("img-src blob:").allows_url(
+            ResourceKind::Img,
+            "https://example.com/",
+            "blob:https://evil.example/1234",
+            None
+        ));
+        assert!(!set("img-src *").allows_url(
             ResourceKind::Img,
             "https://example.com/",
             "blob:https://example.com/1234",
