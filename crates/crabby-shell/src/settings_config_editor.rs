@@ -113,8 +113,12 @@ impl ConfigValue {
         // internal whitespace run in that two-word name
         // (`string  list:`, tab between the words) is the
         // same framing, so the token's whitespace runs
-        // collapse to single spaces before matching.
-        match kind
+        // collapse to single spaces before matching. The
+        // token's letters in fullwidth form (`ｓｔｒ:` from
+        // CJK input, like the fullwidth `=`/`:` separators)
+        // fold to ASCII the same way; paths and scalar
+        // payloads keep their strict forms.
+        match fold_fullwidth_letters(kind)
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ")
@@ -468,8 +472,11 @@ impl ConfigTree {
             // settings.ini, systemd units): a `;` line can
             // never be data — no valid path starts with it —
             // so it is the same uncounted framing as `#`,
-            // not a corrupt line.
-            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            // not a corrupt line. The fullwidth forms of
+            // both markers (U+FF03/U+FF1B, CJK input like
+            // the fullwidth `=`/`:` separators) are the
+            // same framing for the same reason.
+            if line.is_empty() || line.starts_with(['#', ';', '\u{ff03}', '\u{ff1b}']) {
                 continue;
             }
             let ok = (|| {
@@ -522,6 +529,22 @@ fn split_kind_colon(text: &str) -> Option<(&str, &str)> {
     split_first_separator(text, &[':', '\u{ff1a}'])
 }
 
+/// Fold fullwidth ASCII letters (U+FF21..=U+FF3A,
+/// U+FF41..=U+FF5A) to ASCII. Only ever applied to the
+/// kind token, which is framing and never data: paths
+/// stay lowercase-ASCII-only (no protected-key alias) and
+/// scalar payloads keep their strict forms (fullwidth
+/// digits/`ｔｒｕｅ` stay corrupt).
+fn fold_fullwidth_letters(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\u{ff21}'..='\u{ff3a}' => (c as u32 - 0xff21 + 'A' as u32) as u8 as char,
+            '\u{ff41}'..='\u{ff5a}' => (c as u32 - 0xff41 + 'a' as u32) as u8 as char,
+            _ => c,
+        })
+        .collect()
+}
+
 /// Lines split on \n, \r\n, or a lone \r. `str::lines()`
 /// misses the lone-CR ending some editors write, which
 /// collapsed the whole file into one corrupt line and lost
@@ -544,12 +567,16 @@ fn config_lines(text: &str) -> impl Iterator<Item = &str> {
 /// whitespace rendered text carries, e.g. NBSP/em space)
 /// starts the comment: a glued `num:5#note`/`num:5;note`
 /// stays corrupt, and an empty payload before the comment
-/// (`num: # note`) still fails its parse. Never applied
-/// to str:/list:, where both markers are data.
+/// (`num: # note`) still fails its parse. The fullwidth
+/// marker forms U+FF03/U+FF1B are the same framing (a
+/// scalar payload can never contain them either). Never
+/// applied to str:/list:, where all markers are data.
 fn strip_scalar_comment(rest: &str) -> &str {
     let mut prev: Option<char> = None;
     for (i, c) in rest.char_indices() {
-        if matches!(c, '#' | ';') && prev.is_some_and(|p| p.is_whitespace()) {
+        if matches!(c, '#' | ';' | '\u{ff03}' | '\u{ff1b}')
+            && prev.is_some_and(|p| p.is_whitespace())
+        {
             return &rest[..i];
         }
         prev = Some(c);
@@ -664,8 +691,9 @@ impl ConfigEditorSettings {
                     // to the whole value and counts below.
                     let bool_text = match split_kind_colon(v) {
                         Some((head, rest))
-                            if head.trim().eq_ignore_ascii_case("bool")
-                                || head.trim().eq_ignore_ascii_case("boolean") =>
+                            if fold_fullwidth_letters(head.trim()).eq_ignore_ascii_case("bool")
+                                || fold_fullwidth_letters(head.trim())
+                                    .eq_ignore_ascii_case("boolean") =>
                         {
                             rest.trim()
                         }
@@ -1990,6 +2018,168 @@ mod tests {
         assert_eq!(tree.get("system.version"), None);
         assert_eq!(tree.entries.len(), 2);
         assert_eq!(skipped, 5);
+    }
+
+    #[test]
+    fn chief0511_fullwidth_comment_marker_round_trip() {
+        // The fullwidth forms of the `=`/`:` framing
+        // separators (U+FF1D/U+FF1A) are tolerated, and both
+        // ASCII comment markers (`#`/`;`) are uncounted
+        // framing full-line and inline after a scalar, but
+        // their fullwidth forms U+FF03/U+FF1B are not: a
+        // line annotated with CJK input counted corrupt and
+        // the setting was lost — on the wrapper line,
+        // silently flipping the pref back to its default. A
+        // fullwidth marker line can never be data (no valid
+        // path starts with it) and a whitespace-separated
+        // fullwidth marker after a scalar payload is the
+        // same unambiguous framing as ASCII: the payload can
+        // never contain it, while str:/list: data after the
+        // colon stays byte-exact below.
+        let (settings, skipped) = ConfigEditorSettings::from_text_counted(
+            "\u{ff03} hand-edited export\n\
+             config_editor.show_protected=false \u{ff03} keep system hidden\n\
+               \u{ff1b} sizes below\n\
+             ui.size=num:5 \u{ff1b} size\n\
+             ui.glass=bool:true \u{ff03} glass on\n\
+             ui.theme=str:dark \u{ff03} not a comment\n\
+             ui.recent=list:a|b \u{ff1b} also data",
+        )
+        .unwrap();
+        assert_eq!(skipped, 0, "fullwidth-comment lines counted corrupt");
+        assert!(
+            !settings.show_protected,
+            "wrapper pref lost to fullwidth comment"
+        );
+        assert_eq!(settings.tree.get("ui.size"), Some(&ConfigValue::Number(5)));
+        assert_eq!(
+            settings.tree.get("ui.glass"),
+            Some(&ConfigValue::Bool(true))
+        );
+        assert_eq!(
+            settings.tree.get("ui.theme"),
+            Some(&ConfigValue::Str("dark \u{ff03} not a comment".into())),
+            "str: payload must stay exact"
+        );
+        assert_eq!(
+            settings.tree.get("ui.recent"),
+            Some(&ConfigValue::List(vec![
+                "a".into(),
+                "b \u{ff1b} also data".into()
+            ])),
+            "list: payload must stay exact"
+        );
+        // Tolerance must not become a bypass: a
+        // fullwidth-comment duplicate still counts (first
+        // wins), protected/reserved lines still refuse, a
+        // comment fabricates no following key, and payloads
+        // empty or glued to the marker stay corrupt as
+        // pinned for the ASCII markers.
+        let (tree, skipped) = ConfigTree::import(
+            "ui.size=num:5 \u{ff03} size\n\
+             ui.size=num:9 \u{ff1b} duplicate\n\
+             system.version=num:1 \u{ff03} protected\n\
+             config_editor.show_protected.x=bool:true \u{ff1b} reserved\n\
+             ui.a=num:5 \u{ff03} ui.glass=bool:true\n\
+             ui.b=num: \u{ff03} empty\n\
+             ui.c=num:5\u{ff03}glued\n\
+             ui.d=bool:true\u{ff1b}glued",
+        )
+        .unwrap();
+        assert_eq!(
+            tree.get("ui.size"),
+            Some(&ConfigValue::Number(5)),
+            "fullwidth-comment duplicate overrode the first value"
+        );
+        assert_eq!(tree.get("ui.a"), Some(&ConfigValue::Number(5)));
+        assert_eq!(tree.get("ui.glass"), None, "comment fabricated a key");
+        assert_eq!(tree.get("system.version"), None);
+        assert_eq!(tree.entries.len(), 2);
+        assert_eq!(skipped, 6);
+    }
+
+    #[test]
+    fn chief0511_fullwidth_kind_letters_round_trip() {
+        // The kind token before the colon is framing, never
+        // data: its case, full-name spelling, internal
+        // whitespace, and the colon's fullwidth form are all
+        // tolerated. The token's own letters in fullwidth
+        // form (typed/pasted with CJK input, like the
+        // fullwidth `=`/`:` separators) are not: the kind
+        // match failed and the setting counted corrupt — on
+        // the wrapper line, flipping the pref back to its
+        // default. Folding fullwidth ASCII letters in the
+        // kind token only is unambiguous: the str:/list:
+        // payload after the colon stays byte-exact, and
+        // paths and scalar payloads keep their strict forms
+        // below.
+        let (settings, skipped) = ConfigEditorSettings::from_text_counted(
+            "config_editor.show_protected=\u{ff42}\u{ff4f}\u{ff4f}\u{ff4c}:false\n\
+             ui.theme=\u{ff53}\u{ff54}\u{ff52}:Dark \n\
+             ui.recent=\u{ff4c}\u{ff49}\u{ff53}\u{ff54}:A|b\n\
+             ui.tags=\u{ff53}\u{ff54}\u{ff52}\u{ff49}\u{ff4e}\u{ff47} \u{ff4c}\u{ff49}\u{ff53}\u{ff54}:x|y\n\
+             ui.glass=\u{ff42}\u{ff4f}\u{ff4f}\u{ff4c}:true\n\
+             ui.size=\u{ff2e}\u{ff35}\u{ff2d}:5",
+        )
+        .unwrap();
+        assert_eq!(skipped, 0, "fullwidth-kind lines counted corrupt");
+        assert!(
+            !settings.show_protected,
+            "wrapper pref lost to kind letters"
+        );
+        assert_eq!(
+            settings.tree.get("ui.theme"),
+            Some(&ConfigValue::Str("Dark ".into())),
+            "str: payload must stay exact"
+        );
+        assert_eq!(
+            settings.tree.get("ui.recent"),
+            Some(&ConfigValue::List(vec!["A".into(), "b".into()]))
+        );
+        assert_eq!(
+            settings.tree.get("ui.tags"),
+            Some(&ConfigValue::List(vec!["x".into(), "y".into()]))
+        );
+        assert_eq!(
+            settings.tree.get("ui.glass"),
+            Some(&ConfigValue::Bool(true))
+        );
+        assert_eq!(settings.tree.get("ui.size"), Some(&ConfigValue::Number(5)));
+        // The wrapper full kind name folds too, and a
+        // duplicate wrapper line still counts (first wins).
+        let (settings, skipped) = ConfigEditorSettings::from_text_counted(
+            "config_editor.show_protected=\u{ff42}\u{ff4f}\u{ff4f}\u{ff4c}\u{ff45}\u{ff41}\u{ff4e}:false\n\
+             config_editor.show_protected=bool:true",
+        )
+        .unwrap();
+        assert!(!settings.show_protected, "duplicate wrapper flipped pref");
+        assert_eq!(skipped, 1);
+        // Tolerance must not become a bypass: a
+        // fullwidth-kind duplicate still counts (first
+        // wins), protected/reserved lines still refuse,
+        // junk fullwidth kinds stay corrupt, and fullwidth
+        // forms in identity/payload positions — path
+        // letters, bool payload, digits — stay corrupt as
+        // pinned for uppercase paths and fullwidth digits.
+        let (tree, skipped) = ConfigTree::import(
+            "ui.theme=str:dark\n\
+             ui.theme=\u{ff53}\u{ff54}\u{ff52}:light\n\
+             system.version=\u{ff4e}\u{ff55}\u{ff4d}:1\n\
+             config_editor.show_protected.x=\u{ff42}\u{ff4f}\u{ff4f}\u{ff4c}:true\n\
+             ui.a=\u{ff46}\u{ff4f}\u{ff4f}:bar\n\
+             ui.b=bool:\u{ff54}\u{ff52}\u{ff55}\u{ff45}\n\
+             ui.c=num:\u{ff15}\n\
+             \u{ff55}\u{ff49}.glass=bool:true",
+        )
+        .unwrap();
+        assert_eq!(
+            tree.get("ui.theme"),
+            Some(&ConfigValue::Str("dark".into())),
+            "fullwidth-kind duplicate overrode the first value"
+        );
+        assert_eq!(tree.get("system.version"), None);
+        assert_eq!(tree.entries.len(), 1);
+        assert_eq!(skipped, 7);
     }
 
     #[test]
