@@ -1426,7 +1426,13 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// strip's packed rows (the last strip only the
 /// rows that remain) and TileByteCounts each
 /// tile's whole padded block, per sample plane
-/// under planar configuration 2.
+/// under planar configuration 2; beside a stated
+/// YCbCr photometric with a stated
+/// YCbCrSubSampling, three samples, and chunky
+/// planar configuration, each instead states
+/// whole data units (H * V luma samples, then
+/// one Cb and one Cr, the width and a short
+/// last strip padded to whole units).
 /// GPS references pair with their values (latitude,
 /// longitude, altitude, speed, track, image
 /// direction, and destination latitude, longitude,
@@ -1737,6 +1743,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let (mut min_values, mut max_values) = (None::<Vec<u16>>, None::<Vec<u16>>);
         let (mut smin_values, mut smax_values) = (None::<Vec<f64>>, None::<Vec<f64>>);
         let (mut ycbcr_tag, mut refbw_tag, mut gray_tag) = (false, false, false);
+        let mut ycbcr_subsampling: Option<(u16, u16)> = None;
         let mut ccitt_tag = false;
         let (mut bad_fax_lines, mut clean_fax_data, mut consecutive_bad_fax_lines) =
             (None::<u32>, None::<u16>, None::<u32>);
@@ -2947,6 +2954,10 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 }
                 0x0212 => {
                     ycbcr_tag = true;
+                    if ty == 3 && n == 2 {
+                        let v = shorts(value);
+                        ycbcr_subsampling = Some((v[0], v[1]));
+                    }
                     ty == 3
                         && n == 2
                         && matches!(
@@ -5157,6 +5168,59 @@ fn png_exif_exact(data: &[u8]) -> bool {
                         }
                     }
                 }
+                // Chunky YCbCr strips state data
+                // units instead: beside the same
+                // stated uncompressed Compression, a
+                // stated YCbCr photometric with a
+                // stated YCbCrSubSampling [H, V],
+                // three stated samples and depths,
+                // and stated chunky planar
+                // configuration, a strip holds
+                // ceil(width / H) units across by
+                // ceil(strip rows / V) unit rows, a
+                // unit stating H * V luma samples
+                // then one Cb and one Cr at their
+                // stated depths, the width and a
+                // short last strip padded to whole
+                // units. A RowsPerStrip stating
+                // neither whole unit rows nor a
+                // single strip, planar YCbCr, a
+                // fourth sample, and any side alone
+                // state as before.
+                if compression == Some(1)
+                    && photometric == Some(6)
+                    && planar == Some(1)
+                    && spp_value == Some(3)
+                {
+                    if let (Some(width), Some(length), Some(rows), Some(bps), Some((h, v))) = (
+                        image_width,
+                        image_length,
+                        rows_per_strip,
+                        &bps_values,
+                        ycbcr_subsampling,
+                    ) {
+                        if bps.len() == 3
+                            && rows > 0
+                            && (rows % u64::from(v) == 0 || rows >= length)
+                            && counts.len() as u64 == length.div_ceil(rows)
+                        {
+                            let unit_bits = u128::from(h) * u128::from(v) * u128::from(bps[0])
+                                + u128::from(bps[1])
+                                + u128::from(bps[2]);
+                            let unit_row_bytes =
+                                (u128::from(width.div_ceil(u64::from(h))) * unit_bits).div_ceil(8);
+                            let packed = counts.iter().enumerate().all(|(i, count)| {
+                                let strip_rows = rows.min(length - i as u64 * rows);
+                                u128::from(*count)
+                                    == unit_row_bytes
+                                        * u128::from(strip_rows.div_ceil(u64::from(v)))
+                            });
+                            if !packed {
+                                return false;
+                            }
+                        }
+                    }
+                }
                 // Strips lie in the profile, in whichever
                 // IFD states the pair, as thumbnail strips
                 // do in IFD1.
@@ -5268,6 +5332,38 @@ fn png_exif_exact(data: &[u8]) -> bool {
                                 u128::from(*count) == row_bytes * u128::from(tile_l)
                             });
                             if !packed {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                // Chunky YCbCr tiles likewise state
+                // a whole padded block of data
+                // units beside the same stated
+                // geometry: TileWidth / H units
+                // across by TileLength / V unit
+                // rows, edge tiles included. Planar
+                // YCbCr, a fourth sample, and any
+                // side alone state as before.
+                if compression == Some(1)
+                    && photometric == Some(6)
+                    && planar == Some(1)
+                    && spp_value == Some(3)
+                {
+                    if let (Some(tile_w), Some(tile_l), Some(bps), Some((h, v))) =
+                        (tile_width, tile_length, &bps_values, ycbcr_subsampling)
+                    {
+                        if bps.len() == 3
+                            && tile_w % u64::from(h) == 0
+                            && tile_l % u64::from(v) == 0
+                        {
+                            let unit_bits = u128::from(h) * u128::from(v) * u128::from(bps[0])
+                                + u128::from(bps[1])
+                                + u128::from(bps[2]);
+                            let unit_row_bytes =
+                                (u128::from(tile_w / u64::from(h)) * unit_bits).div_ceil(8);
+                            let expected = unit_row_bytes * u128::from(tile_l / u64::from(v));
+                            if counts.iter().any(|count| u128::from(*count) != expected) {
                                 return false;
                             }
                         }
