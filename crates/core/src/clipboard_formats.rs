@@ -588,7 +588,11 @@ pub fn encode_mac_filenames_plist(paths: &[PathBuf]) -> String {
 /// inside a `<string>` entry — is likewise stepped over
 /// whole, internal subset included, so markup spelled in
 /// its subset is never an entry and never pops the real
-/// nesting or ends a real entry. Raw
+/// nesting or ends a real entry. A DTD markup declaration
+/// (`<!ENTITY`/`<!ELEMENT`/`<!ATTLIST`/`<!NOTATION`) spelled
+/// inside a `<string>` entry is likewise stepped over whole,
+/// so a `</string>` spelled in its quoted literal never ends
+/// a real entry. Raw
 /// CR/CRLF line endings are normalized to LF before the scan
 /// (XML 2.11, applying to character data, CDATA, and entity
 /// values alike); a CR spelled
@@ -895,15 +899,43 @@ fn plist_doctype_tail(rest: &str) -> Option<Option<&str>> {
     Some(Some(&rest[end + 1..]))
 }
 
+/// If `rest` opens a DTD markup declaration
+/// (`<!ENTITY`/`<!ELEMENT`/`<!ATTLIST`/`<!NOTATION`), the
+/// markup after its close: a markup declaration belongs only
+/// in a DOCTYPE internal subset, so one spelled in content
+/// declares and contains nothing a conforming reader acts
+/// on. `Some(None)` when `rest` opens no such declaration;
+/// `None` on an unterminated declaration (truncated damage —
+/// nothing after it can be trusted to be outside its quoted
+/// literal).
+fn plist_markup_decl_tail(rest: &str) -> Option<Option<&str>> {
+    let Some(after) = rest.strip_prefix("<!") else {
+        return Some(None);
+    };
+    let is_decl = ["ENTITY", "ELEMENT", "ATTLIST", "NOTATION"]
+        .iter()
+        .any(|kw| {
+            after
+                .strip_prefix(kw)
+                .is_some_and(|tail| tail.starts_with([' ', '\t', '\r', '\n']))
+        });
+    if !is_decl {
+        return Some(None);
+    }
+    let end = plist_tag_end(rest)?;
+    Some(Some(&rest[end + 1..]))
+}
+
 /// Character content of a plist `<string>` element, up to its
 /// `</string>` close, plus the markup after the close. CDATA
 /// sections contribute their content literally (no entity
 /// decoding, and a `</string>` spelled inside one does not end
 /// the entry — some plist writers emit CDATA for filenames
 /// containing `&` or `<`); comments, processing
-/// instructions, conditional sections, and DOCTYPE
-/// declarations spelled inside the entry (where neither a
-/// conditional section nor a DOCTYPE can legally appear)
+/// instructions, conditional sections, DOCTYPE
+/// declarations, and DTD markup declarations spelled inside
+/// the entry (where none of a conditional section, a
+/// DOCTYPE, or a markup declaration can legally appear)
 /// contribute nothing, so a `</string>` inside one does not
 /// end the entry either; other text is
 /// entity-unescaped, expanding the DOCTYPE internal entities
@@ -911,7 +943,7 @@ fn plist_doctype_tail(rest: &str) -> Option<Option<&str>> {
 /// entry whose expansion exceeds its budget comes back empty
 /// (counted skipped by the caller) rather than truncated into
 /// a bogus path. `None` on truncated damage (no close,
-/// unterminated CDATA/comment/PI/DOCTYPE).
+/// unterminated CDATA/comment/PI/DOCTYPE/markup declaration).
 fn plist_string_content<'a>(
     after: &'a str,
     entities: &PlistEntities,
@@ -963,6 +995,20 @@ fn plist_string_content<'a>(
         // after it is not harvested.
         match plist_doctype_tail(rest) {
             None => return None, // unterminated DOCTYPE
+            Some(Some(tail)) => {
+                rest = tail;
+                continue;
+            }
+            Some(None) => {}
+        }
+        // A DTD markup declaration inside the entry is likewise
+        // not character data (it belongs only in a DOCTYPE
+        // internal subset): step over it whole, contributing
+        // nothing like a comment, so a `</string>` spelled in
+        // its quoted literal does not end the entry and the
+        // fake entry after it is not harvested.
+        match plist_markup_decl_tail(rest) {
+            None => return None, // unterminated markup declaration
             Some(Some(tail)) => {
                 rest = tail;
                 continue;
@@ -2586,6 +2632,44 @@ mod tests {
         assert_eq!(
             parsed.paths,
             paths(&["/tmp/a.txt", "/real.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+    }
+
+    #[test]
+    fn seeded_mac_plist_markup_decl_inside_string_is_not_markup() {
+        // A DTD markup declaration belongs only in a DOCTYPE
+        // internal subset: spelled inside a `<string>` entry it
+        // declares and contains nothing a conforming reader acts
+        // on, like the comment/PI/conditional/DOCTYPE spellings
+        // already stepped over whole there. Scanning its quoted
+        // literal as character data instead lets a `</string>`
+        // spelled in the literal end the real entry early and
+        // mangle it, harvests the fake `<string>` after it as a
+        // file the sender never listed, and keeps an
+        // `<!ELEMENT ...>` spelling as literal path text. The
+        // real entries around it must still read.
+        let text = "<plist version=\"1.0\"><array>\
+                    <string>/tmp/<!ENTITY x '</string>\
+                    <string>/entity-evil.txt</string>'>a.txt</string>\
+                    <string>/tmp/<!ELEMENT string (#PCDATA)>b.txt</string>\
+                    <string>/tmp/<!ATTLIST string a CDATA '</string>\
+                    <string>/attlist-evil.txt</string>'>c.txt</string>\
+                    <string>/tmp/<!NOTATION n SYSTEM '</string>\
+                    <string>/notation-evil.txt</string>'>d.txt</string>\
+                    <string>/real.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&[
+                "/tmp/a.txt",
+                "/tmp/b.txt",
+                "/tmp/c.txt",
+                "/tmp/d.txt",
+                "/real.txt"
+            ]),
             "got {:?}",
             parsed.paths
         );
