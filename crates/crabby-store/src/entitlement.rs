@@ -99,7 +99,10 @@ impl EntitlementState {
         }
     }
     pub fn parse(text: &str) -> Option<Self> {
-        Some(match text.trim().to_ascii_lowercase().as_str() {
+        // Exact label only: a padded/folded/spoofed token
+        // must not mint an entitlement state (above all
+        // `Owned`).
+        Some(match text {
             "none" => EntitlementState::None,
             "trial" => EntitlementState::Trial,
             "owned" => EntitlementState::Owned,
@@ -294,7 +297,12 @@ impl AccessDecision {
 
 /// Evaluate entitlement access for one candidate version/channel
 /// at `now_unix`. Clock rollback cannot help: the effective
-/// time is `max(now, last_validated)`.
+/// time is `max(now, last_validated)`. The policy is validated
+/// here, not just by [`plan_update_access`]: a direct caller
+/// passing grace/warning days over the caps in
+/// [`EntitlementPolicy::validate`] gets a denial, never the
+/// over-cap grace (refuse rather than clamp, like the rest of
+/// this module).
 pub fn evaluate_entitlement(
     entitlement: &Entitlement,
     candidate: &Version,
@@ -302,6 +310,9 @@ pub fn evaluate_entitlement(
     policy: &EntitlementPolicy,
     now_unix: i64,
 ) -> AccessDecision {
+    if policy.validate().is_err() {
+        return AccessDecision::DeniedExpired;
+    }
     let now = match entitlement.last_validated_unix {
         Some(validated) => now_unix.max(validated),
         None => now_unix,
@@ -310,25 +321,33 @@ pub fn evaluate_entitlement(
         EntitlementState::Refunded => return AccessDecision::DeniedRefunded,
         EntitlementState::None => return AccessDecision::DeniedNone,
         EntitlementState::Expired => return AccessDecision::DeniedExpired,
+        // A trial is time-boxed by definition: no end recorded
+        // is incoherent, never unbounded access.
+        EntitlementState::Trial if entitlement.ends_unix.is_none() => {
+            return AccessDecision::DeniedExpired;
+        }
         EntitlementState::Trial | EntitlementState::Owned => {}
     }
     // Time-boxed end: grace only when the end passed without a
     // later successful validation (i.e. the device plausibly
     // could not revalidate). A validation after the end means
     // the source confirmed the state; no grace is invented.
+    // Grace extends time only: it must not bypass the trial
+    // channel rule or the version ceiling below, so record
+    // eligibility here and decide after those checks.
+    let mut grace_until = None;
     if let Some(ends) = entitlement.ends_unix {
         if now > ends {
             let validated_after_end = entitlement
                 .last_validated_unix
                 .map(|v| v > ends)
                 .unwrap_or(false);
-            let grace_until = ends.saturating_add(i64::from(policy.offline_grace_days) * DAY);
-            if !validated_after_end && policy.offline_grace_days > 0 && now <= grace_until {
-                return AccessDecision::OfflineGrace {
-                    until_unix: grace_until,
-                };
+            let until = ends.saturating_add(i64::from(policy.offline_grace_days) * DAY);
+            if !validated_after_end && policy.offline_grace_days > 0 && now <= until {
+                grace_until = Some(until);
+            } else {
+                return AccessDecision::DeniedExpired;
             }
-            return AccessDecision::DeniedExpired;
         }
     }
     if entitlement.state == EntitlementState::Trial
@@ -346,11 +365,18 @@ pub fn evaluate_entitlement(
             };
         }
     }
+    if let Some(until_unix) = grace_until {
+        return AccessDecision::OfflineGrace { until_unix };
+    }
     match entitlement.state {
         EntitlementState::Trial => {
             let days_left = entitlement
                 .ends_unix
-                .map(|ends| (ends - now).div_euclid(DAY) + 1)
+                .map(|ends| {
+                    ends.saturating_sub(now)
+                        .div_euclid(DAY)
+                        .saturating_add(i64::from(ends.saturating_sub(now).rem_euclid(DAY) > 0))
+                })
                 .unwrap_or(0)
                 .max(0);
             AccessDecision::Trial { days_left }
@@ -403,7 +429,12 @@ pub enum ChannelResolution {
 /// Resolve the best offer for a device on `device_channel` with
 /// `installed` (None = fresh install, any acceptable offer is
 /// newer). Ties on version prefer the more stable channel;
-/// duplicate offers collapse. Bounded input.
+/// duplicate offers for one (channel, version) collapse to the
+/// most restrictive rollout, deterministically, whatever order
+/// they arrive in: a less restrictive duplicate (wider wave, or
+/// a security-critical flag bypassing the wave) must not widen
+/// the wave the publisher staged, and an invalid wave (over
+/// 100) is the most restrictive of all. Bounded input.
 pub fn resolve_channel(
     device_channel: &Channel,
     installed: Option<&Version>,
@@ -418,6 +449,14 @@ pub fn resolve_channel(
     if offers.is_empty() {
         return Ok(ChannelResolution::NoOffers);
     }
+    // Acceptable = channel accepted AND prerelease admitted
+    // by the device channel (stable never takes a prerelease
+    // candidate, whatever channel the offer claims; a lower
+    // stable release still resolves over a higher prerelease).
+    let acceptable_offer = |offer: &ChannelOffer| {
+        device_channel.accepts(&offer.channel)
+            && (device_channel.accepts_prerelease() || offer.version.prerelease.is_empty())
+    };
     let mut acceptable: Vec<&ChannelOffer> = Vec::new();
     let mut mismatch_channels: BTreeSet<String> = BTreeSet::new();
     let mut newest_seen: Option<&Version> = None;
@@ -425,8 +464,10 @@ pub fn resolve_channel(
         if newest_seen.map(|v| &offer.version > v).unwrap_or(true) {
             newest_seen = Some(&offer.version);
         }
-        if device_channel.accepts(&offer.channel) {
+        if acceptable_offer(offer) {
             acceptable.push(offer);
+        } else if device_channel.accepts(&offer.channel) {
+            mismatch_channels.insert(format!("{} (prerelease)", offer.channel.name()));
         } else {
             mismatch_channels.insert(offer.channel.name().to_string());
         }
@@ -448,9 +489,9 @@ pub fn resolve_channel(
     if newer.is_empty() {
         // Distinguish "newer exists but on a channel we refuse"
         // from "nothing newer anywhere".
-        let newer_elsewhere = offers.iter().any(|o| {
-            !device_channel.accepts(&o.channel) && installed.map(|i| &o.version > i).unwrap_or(true)
-        });
+        let newer_elsewhere = offers
+            .iter()
+            .any(|o| !acceptable_offer(o) && installed.map(|i| &o.version > i).unwrap_or(true));
         if newer_elsewhere {
             return Ok(ChannelResolution::ChannelMismatch {
                 offered_channels: mismatch_channels.into_iter().collect(),
@@ -466,15 +507,38 @@ pub fn resolve_channel(
         Channel::Nightly => 1,
         Channel::Custom(_) => 0,
     };
+    // Effective wave width for duplicate collapse: an invalid
+    // percent defers everyone (narrowest), security-critical
+    // bypasses the wave (widest, 100), otherwise the stated
+    // percent. Lower is more restrictive and wins the tie, so
+    // input order can never widen a staged wave.
+    let effective_wave = |offer: &ChannelOffer| -> i32 {
+        if offer.rollout_percent > 100 {
+            -1
+        } else if offer.security_critical {
+            100
+        } else {
+            i32::from(offer.rollout_percent)
+        }
+    };
     let best = newer
         .into_iter()
         .max_by(|a, b| {
             a.version
                 .cmp(&b.version)
                 .then_with(|| stability(&a.channel).cmp(&stability(&b.channel)))
-                // Security-critical wins an exact tie: it is the
-                // same build with the wave bypassed.
-                .then_with(|| a.security_critical.cmp(&b.security_critical))
+                // Most restrictive duplicate wins (see above).
+                .then_with(|| effective_wave(b).cmp(&effective_wave(a)))
+                // Then non-security-critical, then the narrower
+                // stated wave, then channel name and version
+                // spelling: a total order, so equal offers
+                // resolve identically in any input order (two
+                // custom channels tie on stability, and `1.0`
+                // ties with `1.0.0`).
+                .then_with(|| b.security_critical.cmp(&a.security_critical))
+                .then_with(|| b.rollout_percent.cmp(&a.rollout_percent))
+                .then_with(|| b.channel.name().cmp(a.channel.name()))
+                .then_with(|| b.version.raw.cmp(&a.version.raw))
         })
         .expect("newer is non-empty");
     Ok(ChannelResolution::Resolved((*best).clone()))
@@ -490,9 +554,10 @@ pub fn install_rollout_bucket(app_id: &str, install_id: &str) -> u8 {
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_ENTITLEMENT_ID_LEN
+        && id.trim() == id
         && !id
             .chars()
-            .any(|c| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}'))
+            .any(|c| c.is_control() || c.is_whitespace() || crate::is_format_char(c))
 }
 
 /// Inputs for one combined channel + entitlement + rollout plan.
@@ -533,6 +598,12 @@ pub enum UpdateAccessDecision {
         version: Version,
         wave_percent: u8,
     },
+    /// Wave percent over 100 is not a wave: defer fail-closed
+    /// instead of clamping to everyone.
+    DeferInvalidRollout {
+        version: Version,
+        wave_percent: u8,
+    },
     BlockedEntitlement {
         version: Version,
         access: AccessDecision,
@@ -567,6 +638,12 @@ impl UpdateAccessDecision {
                 version,
                 wave_percent,
             } => format!("defer v{version}: {wave_percent}% wave and no install id configured"),
+            UpdateAccessDecision::DeferInvalidRollout {
+                version,
+                wave_percent,
+            } => format!(
+                "defer v{version}: invalid rollout percent {wave_percent}; refusing to bypass staging"
+            ),
             UpdateAccessDecision::BlockedEntitlement { version, access } => {
                 format!("blocked v{version}: {}", access.label())
             }
@@ -660,11 +737,20 @@ pub fn plan_update_access(input: &UpdateAccessInput) -> Result<UpdateAccessPlan,
                         reasons.push(format!("entitlement ends at {ends}"));
                     }
                 }
-                let wave = offer.rollout_percent.min(100);
+                let wave = offer.rollout_percent;
                 if offer.security_critical && wave < 100 {
                     reasons.push("security-critical update bypasses the rollout wave".into());
                 }
-                if wave >= 100 || offer.security_critical {
+                // An invalid wave is invalid even for a
+                // security-critical update: the bypass covers a
+                // real staged wave, not a malformed percent that
+                // no publisher policy could have signed off.
+                if wave > 100 {
+                    UpdateAccessDecision::DeferInvalidRollout {
+                        version: offer.version.clone(),
+                        wave_percent: wave,
+                    }
+                } else if wave == 100 || offer.security_critical {
                     UpdateAccessDecision::Offer {
                         version: offer.version.clone(),
                         channel: offer.channel.name().to_string(),
@@ -746,9 +832,9 @@ pub fn plan_update_access_batch(inputs: &[UpdateAccessInput]) -> Result<UpdateAc
             inputs.len()
         ));
     }
-    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
     for input in inputs {
-        if !seen.insert(input.app_id.as_str()) {
+        if !seen.insert(input.app_id.to_ascii_lowercase()) {
             return Err(format!("duplicate app id {:?} in batch", input.app_id));
         }
     }
@@ -764,7 +850,8 @@ pub fn plan_update_access_batch(inputs: &[UpdateAccessInput]) -> Result<UpdateAc
         match &plan.decision {
             UpdateAccessDecision::Offer { .. } => batch.offers += 1,
             UpdateAccessDecision::DeferRollout { .. }
-            | UpdateAccessDecision::DeferRolloutUnknownInstall { .. } => batch.deferred += 1,
+            | UpdateAccessDecision::DeferRolloutUnknownInstall { .. }
+            | UpdateAccessDecision::DeferInvalidRollout { .. } => batch.deferred += 1,
             UpdateAccessDecision::BlockedEntitlement { .. } => batch.blocked += 1,
             _ => batch.no_offer += 1,
         }
@@ -953,6 +1040,54 @@ mod tests {
     }
 
     #[test]
+    fn proof51_offline_grace_does_not_bypass_version_ceiling() {
+        // Grace extends time only: a candidate past the paid
+        // ceiling stays a paid upgrade inside the grace window.
+        let mut i = input(EntitlementState::Owned);
+        i.entitlement.ends_unix = Some(NOW - DAY);
+        i.entitlement.last_validated_unix = Some(NOW - 10 * DAY);
+        i.entitlement.entitled_max_version = Some(v("1.0.0"));
+        i.offers = vec![ChannelOffer::new(Channel::Stable, v("2.0.0"))];
+        let plan = plan_update_access(&i).unwrap();
+        assert!(
+            matches!(
+                plan.decision,
+                UpdateAccessDecision::BlockedEntitlement {
+                    access: AccessDecision::PaidUpgradeRequired { .. },
+                    ..
+                }
+            ),
+            "{:?}",
+            plan.decision
+        );
+        // Inside the ceiling, grace still applies.
+        i.offers = vec![ChannelOffer::new(Channel::Stable, v("1.0.0"))];
+        i.installed = Some(v("0.9.0"));
+        assert!(plan_update_access(&i).unwrap().decision.is_offer());
+    }
+
+    #[test]
+    fn proof51_offline_grace_does_not_bypass_trial_channel() {
+        let mut i = input(EntitlementState::Trial);
+        i.entitlement.ends_unix = Some(NOW - DAY);
+        i.entitlement.last_validated_unix = Some(NOW - 10 * DAY);
+        i.device_channel = Channel::Nightly;
+        i.offers = vec![ChannelOffer::new(Channel::Nightly, v("1.2.0"))];
+        let plan = plan_update_access(&i).unwrap();
+        assert!(
+            matches!(
+                plan.decision,
+                UpdateAccessDecision::BlockedEntitlement {
+                    access: AccessDecision::ChannelNotInTrial { .. },
+                    ..
+                }
+            ),
+            "{:?}",
+            plan.decision
+        );
+    }
+
+    #[test]
     fn offline_grace_only_without_post_end_validation_and_clock_rollback_fails() {
         let mut i = input(EntitlementState::Owned);
         i.entitlement.ends_unix = Some(NOW - 2 * DAY);
@@ -1084,6 +1219,168 @@ mod tests {
         }
         assert_eq!(audit.entries().len(), MAX_AUDIT_ENTRIES);
         assert!(audit.entries()[0].1.contains("crabby-notes"));
+    }
+
+    #[test]
+    fn chief2141_stable_prerelease_and_invalid_wave_fail_closed() {
+        // Stable device: a prerelease offer never resolves,
+        // and a lower stable release still wins over a higher
+        // prerelease. Beta device opted into prereleases.
+        let mut i = input(EntitlementState::Owned);
+        i.offers = vec![
+            ChannelOffer::new(Channel::Stable, v("2.0.0-rc1")),
+            ChannelOffer::new(Channel::Stable, v("1.5.0")),
+        ];
+        let plan = plan_update_access(&i).unwrap();
+        assert!(plan.decision.is_offer(), "{plan:?}");
+        assert!(plan.decision.label().contains("1.5.0"), "{plan:?}");
+        i.offers = vec![ChannelOffer::new(Channel::Stable, v("2.0.0-rc1"))];
+        let plan = plan_update_access(&i).unwrap();
+        assert!(!plan.decision.is_offer(), "{plan:?}");
+        assert!(plan.decision.label().contains("prerelease"), "{plan:?}");
+        i.device_channel = Channel::Beta;
+        assert!(plan_update_access(&i).unwrap().decision.is_offer());
+        // Invalid wave percent defers fail-closed instead of
+        // clamping to everyone; security-critical bypasses a
+        // real wave, never an invalid percent.
+        let mut i = input(EntitlementState::Owned);
+        i.offers[0].rollout_percent = 200;
+        let plan = plan_update_access(&i).unwrap();
+        assert!(!plan.decision.is_offer(), "{plan:?}");
+        assert!(plan.decision.label().contains("200"), "{plan:?}");
+        i.offers[0].security_critical = true;
+        let plan = plan_update_access(&i).unwrap();
+        assert!(
+            matches!(
+                plan.decision,
+                UpdateAccessDecision::DeferInvalidRollout {
+                    wave_percent: 200,
+                    ..
+                }
+            ),
+            "{plan:?}"
+        );
+    }
+
+    #[test]
+    fn duplicate_offers_collapse_to_most_restrictive_rollout() {
+        let offer = |rollout_percent: u8, security_critical: bool| ChannelOffer {
+            channel: Channel::Stable,
+            version: v("2.0.0"),
+            rollout_percent,
+            security_critical,
+        };
+        let resolved = |offers: &[ChannelOffer]| match resolve_channel(
+            &Channel::Stable,
+            Some(&v("1.0.0")),
+            offers,
+        )
+        .unwrap()
+        {
+            ChannelResolution::Resolved(o) => o,
+            other => panic!("{other:?}"),
+        };
+        // A wider duplicate must not widen the staged wave, in
+        // either input order.
+        for offers in [
+            vec![offer(10, false), offer(100, false)],
+            vec![offer(100, false), offer(10, false)],
+        ] {
+            let o = resolved(&offers);
+            assert_eq!((o.rollout_percent, o.security_critical), (10, false));
+        }
+        // A security-critical duplicate bypasses the wave, so
+        // it is the less restrictive copy and loses.
+        for offers in [
+            vec![offer(10, false), offer(10, true)],
+            vec![offer(10, true), offer(0, true), offer(10, false)],
+        ] {
+            let o = resolved(&offers);
+            assert_eq!((o.rollout_percent, o.security_critical), (10, false));
+        }
+        // An invalid wave is most restrictive of all: it
+        // defers rather than letting a valid duplicate through.
+        let o = resolved(&[offer(10, false), offer(200, true)]);
+        assert_eq!(o.rollout_percent, 200);
+        // Deterministic across orders for exact duplicates and
+        // for version spellings that compare equal.
+        let mut a = offer(50, false);
+        a.version = v("2.0");
+        let b = offer(50, false);
+        assert_eq!(
+            resolved(&[a.clone(), b.clone()]).version.raw,
+            resolved(&[b, a]).version.raw
+        );
+        // End to end: the collapsed wave actually defers.
+        let mut i = input(EntitlementState::Owned);
+        i.offers = vec![offer(100, true), offer(0, false)];
+        i.offers.iter_mut().for_each(|o| o.version = v("1.1.0"));
+        assert!(matches!(
+            plan_update_access(&i).unwrap().decision,
+            UpdateAccessDecision::DeferRollout { .. }
+        ));
+    }
+
+    #[test]
+    fn evaluate_entitlement_validates_policy_internally() {
+        // Direct callers bypass plan_update_access's validate:
+        // over-cap grace must not be granted, and an over-cap
+        // warning window denies rather than clamping.
+        let mut ent = Entitlement::new("crabby-notes", EntitlementState::Owned);
+        ent.ends_unix = Some(NOW - DAY);
+        ent.last_validated_unix = Some(NOW - 10 * DAY);
+        let over_grace = EntitlementPolicy {
+            offline_grace_days: 100_000,
+            ..EntitlementPolicy::default()
+        };
+        assert_eq!(
+            evaluate_entitlement(&ent, &v("1.1.0"), &Channel::Stable, &over_grace, NOW),
+            AccessDecision::DeniedExpired
+        );
+        // The same facts inside the cap still get grace.
+        assert!(matches!(
+            evaluate_entitlement(
+                &ent,
+                &v("1.1.0"),
+                &Channel::Stable,
+                &EntitlementPolicy::default(),
+                NOW
+            ),
+            AccessDecision::OfflineGrace { .. }
+        ));
+        let over_warning = EntitlementPolicy {
+            expiry_warning_days: 366,
+            ..EntitlementPolicy::default()
+        };
+        let perpetual = Entitlement::new("crabby-notes", EntitlementState::Owned);
+        assert_eq!(
+            evaluate_entitlement(
+                &perpetual,
+                &v("1.1.0"),
+                &Channel::Stable,
+                &over_warning,
+                NOW
+            ),
+            AccessDecision::DeniedExpired
+        );
+    }
+
+    #[test]
+    fn trial_days_left_saturates_at_time_extremes() {
+        let mut ent = Entitlement::new("crabby-notes", EntitlementState::Trial);
+        ent.ends_unix = Some(i64::MAX);
+        // ends - now would overflow without saturating_sub.
+        let decision = evaluate_entitlement(
+            &ent,
+            &v("1.1.0"),
+            &Channel::Stable,
+            &EntitlementPolicy::default(),
+            i64::MIN,
+        );
+        assert!(
+            matches!(decision, AccessDecision::Trial { days_left } if days_left > 0),
+            "{decision:?}"
+        );
     }
 
     #[test]

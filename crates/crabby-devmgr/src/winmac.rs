@@ -20,20 +20,21 @@ use crate::{Category, Device, Status};
 // ---------- pure mappings / parsers ----------
 
 /// Windows device setup class name -> Device Manager category.
+/// Class names are registry data: match case-insensitively.
 pub fn windows_class_to_category(class: &str) -> Category {
-    match class {
-        "Processor" => Category::Processors,
-        "Display" => Category::Display,
-        "Net" | "Bluetooth" | "Modem" => Category::Network,
-        "DiskDrive" | "CDROM" | "Volume" | "SCSIAdapter" | "HDC" | "FloppyDisk" => {
+    match class.trim().to_ascii_lowercase().as_str() {
+        "processor" => Category::Processors,
+        "display" => Category::Display,
+        "net" | "bluetooth" | "modem" => Category::Network,
+        "diskdrive" | "cdrom" | "volume" | "scsiadapter" | "hdc" | "floppydisk" => {
             Category::Storage
         }
-        "USB" | "USBDevice" => Category::Usb,
-        "HIDClass" | "Keyboard" | "Mouse" | "Image" | "Camera" | "Biometric" => Category::Input,
-        "MEDIA" | "AudioEndpoint" | "Sound" => Category::Audio,
-        "Battery" => Category::Power,
-        "Firmware" => Category::Firmware,
-        "System" | "Computer" | "ACPI" | "Ports" | "Monitor" => Category::System,
+        "usb" | "usbdevice" => Category::Usb,
+        "hidclass" | "keyboard" | "mouse" | "image" | "camera" | "biometric" => Category::Input,
+        "media" | "audioendpoint" | "sound" => Category::Audio,
+        "battery" => Category::Power,
+        "firmware" => Category::Firmware,
+        "system" | "computer" | "acpi" | "ports" | "monitor" => Category::System,
         _ => Category::Other,
     }
 }
@@ -41,18 +42,18 @@ pub fn windows_class_to_category(class: &str) -> Category {
 /// CfgMgr32 devnode status/problem -> [`Status`].
 /// DN_STARTED=0x0008, DN_HAS_PROBLEM=0x0400. Problem codes:
 /// 22 = disabled, 28 = drivers not installed, 10 = cannot start,
-/// 43 = stopped by Windows because it reported problems.
+/// 43 = stopped by Windows because it reported problems. The
+/// problem number is only meaningful when DN_HAS_PROBLEM is set;
+/// a stale/nonzero problem value without the flag is ignored.
 pub fn status_from_devnode(status: u32, problem: u32) -> Status {
     const DN_STARTED: u32 = 0x0008;
     const DN_HAS_PROBLEM: u32 = 0x0400;
-    if problem == 22 {
-        return Status::Disabled;
-    }
-    if problem == 28 {
-        return Status::NoDriver;
-    }
-    if status & DN_HAS_PROBLEM != 0 || problem != 0 {
-        return Status::Unknown;
+    if status & DN_HAS_PROBLEM != 0 {
+        return match problem {
+            22 => Status::Disabled,
+            28 => Status::NoDriver,
+            _ => Status::Unknown,
+        };
     }
     if status & DN_STARTED != 0 {
         Status::Working
@@ -61,37 +62,44 @@ pub fn status_from_devnode(status: u32, problem: u32) -> Status {
     }
 }
 
-fn profiler_category(header: &str) -> Category {
-    let h = header.to_ascii_lowercase();
-    if h.contains("hardware") {
-        Category::System
-    } else if h.contains("display") || h.contains("graphics") {
-        Category::Display
-    } else if h.contains("usb") {
-        Category::Usb
-    } else if h.contains("network")
-        || h.contains("ethernet")
-        || h.contains("wi-fi")
-        || h.contains("bluetooth")
-    {
-        Category::Network
-    } else if h.contains("storage")
-        || h.contains("nvme")
-        || h.contains("sata")
-        || h.contains("disc")
-    {
-        Category::Storage
-    } else if h.contains("audio") {
-        Category::Audio
-    } else if h.contains("power") || h.contains("battery") {
-        Category::Power
-    } else if h.contains("camera") {
-        Category::Input
-    } else if h.contains("thunderbolt") || h.contains("pci") {
-        Category::System
-    } else {
-        Category::Other
-    }
+/// Exact `system_profiler` section allowlist (friendly heading or
+/// the `SP*DataType` name). Substring matching let headings like
+/// "Not USB" / "Anti-Hardware" / "Software" mint devices in a
+/// category they never claimed. Returns (category, is-hardware).
+fn profiler_section(header: &str) -> Option<(Category, bool)> {
+    Some(match header {
+        "Hardware" | "SPHardwareDataType" => (Category::System, true),
+        "Graphics/Displays" | "SPDisplaysDataType" => (Category::Display, false),
+        "USB" | "SPUSBDataType" => (Category::Usb, false),
+        "Network"
+        | "SPNetworkDataType"
+        | "Ethernet"
+        | "SPEthernetDataType"
+        | "Wi-Fi"
+        | "SPAirPortDataType"
+        | "Bluetooth"
+        | "SPBluetoothDataType" => (Category::Network, false),
+        "NVMe Express"
+        | "SPNVMeDataType"
+        | "Serial-ATA"
+        | "SPSerialATADataType"
+        | "Storage"
+        | "SPStorageDataType"
+        | "Disc Burning"
+        | "SPDiscBurningDataType" => (Category::Storage, false),
+        "Audio" | "SPAudioDataType" => (Category::Audio, false),
+        "Power" | "SPPowerDataType" => (Category::Power, false),
+        "Camera" | "SPCameraDataType" => (Category::Input, false),
+        "Thunderbolt"
+        | "Thunderbolt/USB4"
+        | "SPThunderboltDataType"
+        | "PCI"
+        | "SPPciDataType"
+        | "Memory"
+        | "SPMemoryDataType" => (Category::System, false),
+        "Printers" | "SPPrintersDataType" => (Category::Other, false),
+        _ => return None,
+    })
 }
 
 fn slug(s: &str) -> String {
@@ -108,6 +116,138 @@ fn slug(s: &str) -> String {
         .to_string()
 }
 
+/// Slug for an id; a purely non-ASCII name (e.g. a Japanese
+/// keyboard) slugifies to nothing, so fall back to a stable hash
+/// instead of dropping the device.
+fn slug_or_hash(s: &str) -> String {
+    let sl = slug(s);
+    if !sl.is_empty() {
+        return sl;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("device-{h:08x}")
+}
+
+/// Token-based sensitive-key check, applied here before any
+/// [`Device`] is built (independent of `lib.rs` redaction):
+/// whole tokens only, so "Vendor ID" / "Product ID" stay visible
+/// while "MAC Address", "Serial Number", "Hardware UUID",
+/// "Provisioning UDID", "IMEI", "ESN" are redacted.
+fn sensitive_key(key: &str) -> bool {
+    key.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| {
+        matches!(
+            t.to_ascii_lowercase().as_str(),
+            "address" | "uuid" | "udid" | "imei" | "esn" | "serial" | "mac"
+        )
+    })
+}
+
+/// Sanitize + cap a Windows registry field; empty becomes `None`.
+#[allow(dead_code)] // used by the cfg(windows) backend; tested on Linux
+fn win_field(s: &str, cap: usize) -> Option<String> {
+    let v = crate::sanitize_untrusted(s, cap);
+    let v = v.trim().to_string();
+    (!v.is_empty()).then_some(v)
+}
+
+/// An instance id must round-trip exactly for actions, so reject
+/// empty / padded / control- or format-bearing / oversized ids
+/// rather than sanitizing one into a different identity.
+#[allow(dead_code)]
+fn valid_instance_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().count() <= 1024
+        && s.trim() == s
+        && crate::sanitize_untrusted(s, 1025) == s
+}
+
+struct ProfilerEntry {
+    name: String,
+    category: Category,
+    hardware_section: bool,
+    props: Vec<(String, String)>,
+    truncated: bool,
+}
+
+/// One open entry on the parser stack; `entry: None` is a rejected
+/// (blocked) entry whose subtree must not attach to a previous
+/// device.
+struct OpenFrame {
+    indent: usize,
+    entry: Option<usize>,
+}
+
+/// Push a blocked frame for a rejected entry-shaped line, closing
+/// siblings/subtrees at or below its indent first. If a blocked
+/// ancestor is already open the whole subtree is blocked, so no
+/// redundant frame is pushed (keeps the stack pruned/linear).
+fn push_blocked(stack: &mut Vec<OpenFrame>, indent: usize) {
+    while stack.last().is_some_and(|f| f.indent >= indent) {
+        stack.pop();
+    }
+    if stack.last().is_some_and(|f| f.entry.is_none()) {
+        return;
+    }
+    stack.push(OpenFrame {
+        indent,
+        entry: None,
+    });
+}
+
+/// Status from Connected/Status rows. Duplicate rows poison the
+/// key, contradictory or unrecognized values (Offline, "No.")
+/// are `Unknown`, never repaired into `Working`.
+fn profiler_status(props: &[(String, String)], truncated: bool) -> Status {
+    if truncated {
+        return Status::Unknown;
+    }
+    let connected: Vec<&str> = props
+        .iter()
+        .filter(|(k, _)| k == "Connected")
+        .map(|(_, v)| v.as_str())
+        .collect();
+    let statuses: Vec<&str> = props
+        .iter()
+        .filter(|(k, _)| k == "Status")
+        .map(|(_, v)| v.as_str())
+        .collect();
+    if connected.len() > 1 || statuses.len() > 1 {
+        return Status::Unknown;
+    }
+    if let Some(v) = connected.first() {
+        if v.eq_ignore_ascii_case("no") {
+            return Status::Unknown;
+        }
+        if !v.eq_ignore_ascii_case("yes") {
+            return Status::Unknown;
+        }
+    }
+    if let Some(v) = statuses.first() {
+        let ok = [
+            "connected",
+            "active",
+            "enabled",
+            "on",
+            "yes",
+            "ok",
+            "working",
+            "normal",
+            "present",
+            "available",
+        ]
+        .iter()
+        .any(|p| v.eq_ignore_ascii_case(p));
+        if !ok {
+            return Status::Unknown;
+        }
+    }
+    Status::Working
+}
+
 /// Parse `system_profiler` text output (one or several data types).
 ///
 /// Format: a data-type header at column 0 (`USB:`), device entries
@@ -117,47 +257,136 @@ fn slug(s: &str) -> String {
 /// a [`Device`]; its direct `Key: Value` children become properties.
 /// The Hardware overview entry is renamed from its Model Name and a
 /// synthetic processor device is derived from its Chip/Cores rows.
+///
+/// Binding is via an open-entry stack: a sibling entry closes the
+/// previous subtree, and a rejected entry-shaped line (odd indent,
+/// over-long, CR/tab-bearing, unclean name) opens a blocked frame
+/// so its properties cannot poison the previous device. Caps
+/// (lines/entries/properties) mark the result truncated, which
+/// surfaces as `Status::Unknown` rather than a confident Working.
 pub fn parse_system_profiler(text: &str) -> Vec<Device> {
-    struct Entry {
-        indent: usize,
-        name: String,
-        category: Category,
-        props: Vec<(String, String)>,
+    // Canonical text only (proof131): exact ASCII-space indentation,
+    // no padding/format/control repair into a Working device.
+    fn clean(s: &str) -> bool {
+        !s.is_empty()
+            && s.len() <= 512
+            && !s.starts_with(' ')
+            && !s.ends_with(' ')
+            && !s.contains("  ")
+            && s.chars().all(|c| !c.is_whitespace() || c == ' ')
+            && crate::sanitize_untrusted(s, 513) == s
     }
-    let mut entries: Vec<Entry> = Vec::new();
-    let mut category = Category::Other;
-    let mut section = String::new();
-    for raw in text.lines() {
+    let mut entries: Vec<ProfilerEntry> = Vec::new();
+    let mut category: Option<(Category, bool)> = None;
+    let mut stack: Vec<OpenFrame> = Vec::new();
+    let mut truncated = false;
+    for (lineno, raw) in text.lines().enumerate() {
+        if lineno >= 65_536 {
+            truncated = true;
+            break;
+        }
+        // Whitespace-only lines (any indent) are spacing, not a
+        // section terminator.
         if raw.trim().is_empty() {
             continue;
         }
-        let indent = raw.len() - raw.trim_start().len();
-        let line = raw.trim();
-        if indent == 0 {
-            // Data-type header, e.g. "Hardware:" / "USB:" / "Graphics/Displays:"
-            section = line.trim_end_matches(':').to_string();
-            category = profiler_category(&section);
+        let indent = raw.bytes().take_while(|b| *b == b' ').count();
+        let line = &raw[indent..];
+        let trimmed = line.trim_end();
+        let entry_shaped = trimmed.ends_with(':') && !trimmed.contains(": ");
+        // Transport-malformed lines: over-long, embedded CR, or
+        // tab indentation. An entry-shaped one still opens a
+        // blocked frame so following properties are dropped, not
+        // attached to the previous device.
+        if raw.len() > 4096 || raw.contains('\r') || line.starts_with('\t') {
+            if entry_shaped && category.is_some() && (indent >= 4 || line.starts_with('\t')) {
+                push_blocked(&mut stack, indent.max(4));
+            } else if indent < 4 && !line.starts_with('\t') {
+                category = None;
+                stack.clear();
+            }
+            continue;
+        }
+        if indent < 4 {
+            // Data-type header at column 0, exact allowlist only.
+            // Anything else at shallow indent invalidates the
+            // section until the next canonical header.
+            category = if indent == 0 {
+                line.strip_suffix(':').and_then(profiler_section)
+            } else {
+                None
+            };
+            stack.clear();
+            continue;
+        }
+        let Some((cat, hardware_section)) = category else {
+            continue;
+        };
+        if indent % 2 != 0 || line.starts_with(|c: char| c.is_whitespace()) {
+            if entry_shaped {
+                push_blocked(&mut stack, indent);
+            }
             continue;
         }
         if let Some(name) = line.strip_suffix(':') {
-            // Entry header. A property with an empty value looks the
-            // same; system_profiler rarely emits those, and treating
-            // one as a device is harmless noise vs missing real ones.
-            entries.push(Entry {
-                indent,
-                name: name.trim().to_string(),
-                category,
-                props: Vec::new(),
-            });
-            let _ = &section;
+            // A sibling/ancestor entry closes the open subtree.
+            while stack.last().is_some_and(|f| f.indent >= indent) {
+                stack.pop();
+            }
+            if stack.last().is_some_and(|f| f.entry.is_none()) {
+                // Nested inside a rejected entry: stays blocked,
+                // no extra frame needed.
+                continue;
+            }
+            if clean(name) && !name.contains(':') && name.chars().any(|c| c.is_alphanumeric()) {
+                if entries.len() >= 4096 {
+                    truncated = true;
+                    stack.push(OpenFrame {
+                        indent,
+                        entry: None,
+                    });
+                    continue;
+                }
+                entries.push(ProfilerEntry {
+                    name: name.to_string(),
+                    category: cat,
+                    hardware_section,
+                    props: Vec::new(),
+                    truncated: false,
+                });
+                stack.push(OpenFrame {
+                    indent,
+                    entry: Some(entries.len() - 1),
+                });
+            } else {
+                stack.push(OpenFrame {
+                    indent,
+                    entry: None,
+                });
+            }
             continue;
         }
-        if let Some((key, value)) = line.split_once(':') {
-            // Attach to the nearest preceding entry with smaller indent.
-            if let Some(entry) = entries.iter_mut().rev().find(|e| e.indent < indent) {
-                entry
-                    .props
-                    .push((key.trim().to_string(), value.trim().to_string()));
+        if let Some((key, value)) = line.split_once(": ") {
+            if clean(key) && !key.contains(':') && clean(value) {
+                // A property closes entries at or below its own
+                // indent, then binds only to the open entry
+                // exactly one level up (never a stale entry from
+                // a closed subtree, never through a blocked one).
+                while stack.last().is_some_and(|f| f.indent >= indent) {
+                    stack.pop();
+                }
+                if let Some(frame) = stack.last() {
+                    if frame.indent + 2 == indent {
+                        if let Some(idx) = frame.entry {
+                            let entry = &mut entries[idx];
+                            if entry.props.len() < 256 {
+                                entry.props.push((key.to_string(), value.to_string()));
+                            } else {
+                                entry.truncated = true;
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -173,22 +402,52 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
         if generic && entry.props.is_empty() {
             continue;
         }
+        // Duplicate keys poison the key: neither copy is identity.
         let get = |k: &str| {
-            entry
-                .props
-                .iter()
-                .find(|(key, _)| key == k)
-                .map(|(_, v)| v.clone())
+            let mut hits = entry.props.iter().filter(|(key, _)| key == k);
+            match (hits.next(), hits.next()) {
+                (Some((_, v)), None) => Some(v.clone()),
+                _ => None,
+            }
         };
+        let present = |k: &str| entry.props.iter().any(|(key, _)| key == k);
+        // Sensitive values must not leak back through derived
+        // name/location/manufacturer/driver fields.
+        let sensitive_values: Vec<&str> = entry
+            .props
+            .iter()
+            .filter(|(k, _)| sensitive_key(k))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        let leaks = |s: &str| {
+            sensitive_values
+                .iter()
+                .any(|v| s == *v || (v.len() >= 4 && s.contains(v)))
+        };
+        let status = profiler_status(&entry.props, entry.truncated || truncated);
         let mut name = entry.name.clone();
+        let mut location = entry.name.clone();
+        if leaks(&name) {
+            name = "Device".into();
+            location = "[redacted]".into();
+        }
         let mut cat = entry.category;
-        if name == "Hardware Overview" {
-            if let Some(model) = get("Model Name") {
+        // Hardware Overview derivation only inside the Hardware
+        // section: the same heading under USB/Network is just a
+        // device with that name.
+        if entry.hardware_section && entry.name == "Hardware Overview" {
+            if let Some(model) =
+                get("Model Name").filter(|m| m.chars().any(|c| c.is_alphanumeric()) && !leaks(m))
+            {
                 name = model;
             }
-            // Derive the processor as its own device, like the
-            // Processors category on Windows/Linux.
-            if let Some(chip) = get("Chip").or_else(|| get("Processor Name")) {
+            let chip = if present("Chip") {
+                get("Chip")
+            } else {
+                get("Processor Name")
+            };
+            if let Some(chip) = chip.filter(|c| c.chars().any(|c| c.is_alphanumeric()) && !leaks(c))
+            {
                 let mut props = vec![("Chip".to_string(), chip.clone())];
                 if let Some(cores) = get("Total Number of Cores") {
                     props.push(("Total Number of Cores".into(), cores));
@@ -196,12 +455,33 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
                 if let Some(speed) = get("Processor Speed") {
                     props.push(("Processor Speed".into(), speed));
                 }
+                // Manufacturer from the overview rows, else the
+                // chip vendor prefix; never hardcoded Apple (an
+                // Intel Mac's CPU is not an Apple CPU).
+                let manufacturer = (if present("Manufacturer") {
+                    get("Manufacturer")
+                } else {
+                    get("Vendor")
+                })
+                .filter(|m| !leaks(m))
+                .or_else(|| {
+                    ["Apple", "Intel", "AMD", "Qualcomm"]
+                        .iter()
+                        .find(|v| {
+                            chip.len() > v.len()
+                                && chip
+                                    .get(..v.len())
+                                    .is_some_and(|p| p.eq_ignore_ascii_case(v))
+                                && chip[v.len()..].starts_with(' ')
+                        })
+                        .map(|v| (*v).to_string())
+                });
                 devices.push(Device {
-                    id: format!("mac:cpu:{}", slug(&chip)),
+                    id: format!("mac:cpu:{}", slug_or_hash(&chip)),
                     name: chip,
                     category: Category::Processors,
-                    status: Status::Working,
-                    manufacturer: Some("Apple".into()),
+                    status,
+                    manufacturer,
                     driver: None,
                     bus: "system_profiler".into(),
                     location: "Hardware Overview".into(),
@@ -211,30 +491,47 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
             }
         }
         if let Some(kind) = get("Type") {
-            if kind.to_ascii_lowercase().contains("display") {
+            if kind.eq_ignore_ascii_case("display") || kind.eq_ignore_ascii_case("gpu") {
                 cat = Category::Display;
             }
         }
-        let manufacturer = get("Manufacturer").or_else(|| get("Vendor"));
-        let driver = get("Host Controller Driver").or_else(|| get("Driver"));
+        let manufacturer = (if present("Manufacturer") {
+            get("Manufacturer")
+        } else {
+            get("Vendor")
+        })
+        .filter(|m| !leaks(m));
+        let driver = (if present("Host Controller Driver") {
+            get("Host Controller Driver")
+        } else {
+            get("Driver")
+        })
+        .filter(|d| !leaks(d));
         devices.push(Device {
             id: format!(
                 "mac:{}:{}",
                 cat.short_label().to_ascii_lowercase(),
-                slug(&name)
+                slug_or_hash(&name)
             ),
             name,
             category: cat,
-            // system_profiler only lists present, working hardware;
-            // it does not report driver problems, so Working here
-            // means "enumerated by the OS", nothing stronger.
-            status: Status::Working,
+            status,
             manufacturer,
             driver,
             bus: "system_profiler".into(),
-            location: entry.name.clone(),
+            location,
             sysfs_path: None,
-            properties: entry.props,
+            properties: entry
+                .props
+                .into_iter()
+                .map(|(k, v)| {
+                    if sensitive_key(&k) {
+                        (k, "[redacted]".into())
+                    } else {
+                        (k, v)
+                    }
+                })
+                .collect(),
         });
     }
     // De-duplicate ids (same model twice) with a suffix.
@@ -256,7 +553,7 @@ pub(crate) fn enumerate_macos() -> Vec<Device> {
     // One invocation, several data types. If it fails entirely we
     // return empty and platform_note explains; never fabricated.
     let out = crate::run_bounded_cmd(
-        "system_profiler",
+        "/usr/sbin/system_profiler",
         &[
             "SPHardwareDataType",
             "SPDisplaysDataType",
@@ -275,7 +572,9 @@ pub(crate) fn enumerate_macos() -> Vec<Device> {
         8 * 1024 * 1024,
     );
     match out {
-        Ok(o) if o.success() => parse_system_profiler(&String::from_utf8_lossy(&o.stdout)),
+        Ok(o) if o.success() && !o.truncated => {
+            parse_system_profiler(&String::from_utf8_lossy(&o.stdout))
+        }
         _ => Vec::new(),
     }
 }
@@ -530,19 +829,27 @@ pub(crate) fn enumerate_windows() -> Vec<Device> {
         if unsafe { ffi::SetupDiEnumDeviceInfo(set.0, index, &mut data) } == 0 {
             break; // ERROR_NO_MORE_ITEMS or a real failure: stop either way
         }
-        let instance = device_instance_id(&set, &mut data)
-            .unwrap_or_else(|| format!("devnode-{}", data.dev_inst));
-        let class = device_property(&set, &mut data, ffi::SPDRP_CLASS).unwrap_or_default();
-        let friendly = device_property(&set, &mut data, ffi::SPDRP_FRIENDLYNAME);
-        let desc = device_property(&set, &mut data, ffi::SPDRP_DEVICEDESC);
-        let name = friendly
-            .clone()
-            .or(desc.clone())
-            .unwrap_or_else(|| instance.clone());
-        let manufacturer = device_property(&set, &mut data, ffi::SPDRP_MFG);
-        let service = device_property(&set, &mut data, ffi::SPDRP_SERVICE);
-        let location =
-            device_property(&set, &mut data, ffi::SPDRP_LOCATION_INFORMATION).unwrap_or_default();
+        let Some(instance) = device_instance_id(&set, &mut data).filter(|i| valid_instance_id(i))
+        else {
+            continue; // no round-trippable identity: never mint an actionable fallback id
+        };
+        // Registry strings are untrusted: sanitize + cap every
+        // field before it reaches a Device.
+        let class = device_property(&set, &mut data, ffi::SPDRP_CLASS)
+            .and_then(|v| win_field(&v, 128))
+            .unwrap_or_default();
+        let friendly = device_property(&set, &mut data, ffi::SPDRP_FRIENDLYNAME)
+            .and_then(|v| win_field(&v, 256));
+        let desc = device_property(&set, &mut data, ffi::SPDRP_DEVICEDESC)
+            .and_then(|v| win_field(&v, 256));
+        let name = friendly.or(desc).unwrap_or_else(|| instance.clone());
+        let manufacturer =
+            device_property(&set, &mut data, ffi::SPDRP_MFG).and_then(|v| win_field(&v, 256));
+        let service =
+            device_property(&set, &mut data, ffi::SPDRP_SERVICE).and_then(|v| win_field(&v, 256));
+        let location = device_property(&set, &mut data, ffi::SPDRP_LOCATION_INFORMATION)
+            .and_then(|v| win_field(&v, 256))
+            .unwrap_or_default();
         let (mut dn_status, mut problem) = (0u32, 0u32);
         let cr =
             unsafe { ffi::CM_Get_DevNode_Status(&mut dn_status, &mut problem, data.dev_inst, 0) };
@@ -555,13 +862,19 @@ pub(crate) fn enumerate_windows() -> Vec<Device> {
             ("Instance ID".to_string(), instance.clone()),
             ("Class".to_string(), class.clone()),
         ];
-        if let Some(v) = device_property(&set, &mut data, ffi::SPDRP_CLASSGUID) {
+        if let Some(v) =
+            device_property(&set, &mut data, ffi::SPDRP_CLASSGUID).and_then(|v| win_field(&v, 512))
+        {
             properties.push(("Class GUID".into(), v));
         }
-        if let Some(v) = device_property(&set, &mut data, ffi::SPDRP_HARDWAREID) {
+        if let Some(v) =
+            device_property(&set, &mut data, ffi::SPDRP_HARDWAREID).and_then(|v| win_field(&v, 512))
+        {
             properties.push(("Hardware IDs".into(), v));
         }
-        if let Some(v) = device_property(&set, &mut data, ffi::SPDRP_DRIVER) {
+        if let Some(v) =
+            device_property(&set, &mut data, ffi::SPDRP_DRIVER).and_then(|v| win_field(&v, 512))
+        {
             properties.push(("Driver key".into(), v));
         }
         if problem != 0 {
@@ -571,8 +884,9 @@ pub(crate) fn enumerate_windows() -> Vec<Device> {
         let bus = instance
             .split('\\')
             .next()
-            .unwrap_or("windows")
-            .to_ascii_lowercase();
+            .and_then(|v| win_field(v, 64))
+            .map(|v| v.to_ascii_lowercase())
+            .unwrap_or_else(|| "windows".into());
         devices.push(Device {
             id: format!("win:{instance}"),
             name,
@@ -607,9 +921,17 @@ pub(crate) fn execute_windows(
         };
     }
     let device = device.ok_or_else(|| ActionError::NotFound("<none>".into()))?;
-    let instance = device.id.strip_prefix("win:").ok_or_else(|| {
-        ActionError::NotApplicable(format!("{} is not a Windows device id", device.id))
-    })?;
+    let instance = device
+        .id
+        .strip_prefix("win:")
+        .filter(|i| valid_instance_id(i))
+        .ok_or_else(|| {
+            ActionError::NotApplicable(format!(
+                "{} is not a Windows device id",
+                crate::sanitize_untrusted(&device.id, 256)
+            ))
+        })?;
+    let safe_name = crate::sanitize_untrusted(&device.name, 256);
     let set = open_dev_info_set().map_err(ActionError::Failed)?;
     // Re-find the devnode by instance id in a fresh device info set.
     let mut found: Option<ffi::SpDevInfoData> = None;
@@ -619,8 +941,11 @@ pub(crate) fn execute_windows(
             break;
         }
         if device_instance_id(&set, &mut data).as_deref() == Some(instance) {
+            if found.is_some() {
+                return Err(ActionError::NotApplicable(format!(
+                    "ambiguous instance id {instance}: multiple devnodes; refusing to act on an arbitrary one")));
+            }
             found = Some(data);
-            break;
         }
     }
     let mut data = found.ok_or_else(|| ActionError::NotFound(instance.to_string()))?;
@@ -668,7 +993,12 @@ pub(crate) fn execute_windows(
             };
             (ffi::DIF_REMOVE, ok != 0)
         }
-        Action::UpdateDriver | Action::Rescan => unreachable!("handled above / by caller"),
+        Action::UpdateDriver | Action::Rescan => {
+            return Err(ActionError::NotImplemented(format!(
+                "{} via SetupAPI",
+                action.label()
+            )));
+        }
     };
     if !params_ok {
         return Err(ActionError::Failed(format!(
@@ -680,14 +1010,14 @@ pub(crate) fn execute_windows(
         return Err(ActionError::Failed(format!(
             "{} {} failed (Win32 error {}); administrator privileges are usually required",
             action.label(),
-            device.name,
+            safe_name,
             last_error()
         )));
     }
     Ok(format!(
         "{}: {} done via SetupAPI",
         action.label(),
-        device.name
+        safe_name
     ))
 }
 
@@ -785,5 +1115,294 @@ NVMe Express:
         ids.sort();
         ids.dedup();
         assert_eq!(ids.len(), devices.len());
+    }
+}
+
+#[cfg(test)]
+mod proof131_tests {
+    use super::*;
+
+    #[test]
+    fn proof131_profiler_structure_canonical() {
+        // No valid section: an entry alone mints no Working device.
+        assert!(
+            parse_system_profiler("    USB Keyboard:\n\n      Product ID: 0x024f\n").is_empty()
+        );
+        for bad_section in [
+            "USB",
+            "USB::",
+            "USB :",
+            "USB: ",
+            "\u{feff}USB:",
+            "US\u{200b}B:",
+            " USB:",
+        ] {
+            let text = format!("{bad_section}\n\n    USB Keyboard:\n\n      Product ID: 0x024f\n");
+            assert!(parse_system_profiler(&text).is_empty(), "{bad_section:?}");
+        }
+        for bad_entry in [
+            "\tUSB Keyboard:",
+            "\u{00a0}USB Keyboard:",
+            "  USB Keyboard:",
+            "   USB Keyboard:",
+            "     USB Keyboard:",
+            "    USB Keyboard :",
+            "    USB Keyboard::",
+            "    USB Keyboard: ",
+            "    :",
+            "    USB\u{202e}Keyboard:",
+            "    !!!:",
+        ] {
+            let text = format!("USB:\n\n{bad_entry}\n\n      Product ID: 0x024f\n");
+            assert!(parse_system_profiler(&text).is_empty(), "{bad_entry:?}");
+        }
+        // Pins: CRLF line endings and the ordinary fixture shape.
+        let ok = parse_system_profiler(
+            "USB:\r\n\r\n    USB Keyboard:\r\n\r\n      Product ID: 0x024f\r\n",
+        );
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].name, "USB Keyboard");
+        // Doubled CR is not a line ending system_profiler emits.
+        assert!(parse_system_profiler("USB:\r\r\n\n    USB Keyboard:\n").is_empty());
+    }
+
+    #[test]
+    fn proof131_profiler_property_identity() {
+        // Padded / unspaced / format-bearing properties are not
+        // repaired into identity: no derived CPU, no manufacturer.
+        for bad_prop in [
+            "      Chip : Apple M2",
+            "      Chip:Apple M2",
+            "      Chip:\tApple M2",
+            "      Chip:  Apple M2",
+            "      Chip: Apple M2 ",
+            "      Chip: Apple\u{200b} M2",
+            "      Chip: \u{200b}",
+            "      Chip: !!!",
+        ] {
+            let text = format!(
+                "Hardware:\n\n    Hardware Overview:\n\n      Model Name: MacBook Air\n{bad_prop}\n"
+            );
+            let devices = parse_system_profiler(&text);
+            assert!(
+                devices.iter().all(|d| d.category != Category::Processors),
+                "{bad_prop:?}: {devices:?}"
+            );
+        }
+        // Duplicate property keys poison the key, identical or not.
+        let dup = parse_system_profiler(
+            "Hardware:\n\n    Hardware Overview:\n\n      Model Name: MacBook Air\n      Chip: Apple M2\n      Chip: Apple M2\n",
+        );
+        assert!(
+            dup.iter().all(|d| d.category != Category::Processors),
+            "{dup:?}"
+        );
+        // Format-spoofed model/manufacturer/type do not take effect.
+        let spoof = parse_system_profiler(
+            "Hardware:\n\n    Hardware Overview:\n\n      Model Name: Mac\u{202e}Book\n      Manufacturer: Apple\u{200b} Inc.\n      Type: Display\u{200b}\n",
+        );
+        assert_eq!(spoof.len(), 1);
+        assert_eq!(spoof[0].name, "Hardware Overview");
+        assert_eq!(spoof[0].manufacturer, None);
+        assert_eq!(spoof[0].category, Category::System);
+    }
+}
+
+#[cfg(test)]
+mod resume1_tests {
+    use super::*;
+    #[test]
+    fn rejected_entry_props_do_not_attach_to_previous() {
+        // Second entry header is rejected (double space); its
+        // Manufacturer must not poison the first device.
+        let text = "USB:\n\n    Keyboard:\n\n      Manufacturer: Good\n\n    Bad  Name:\n\n      Manufacturer: Evil\n";
+        let devs = parse_system_profiler(text);
+        assert_eq!(devs.len(), 1, "{devs:?}");
+        assert_eq!(devs[0].manufacturer.as_deref(), Some("Good"));
+    }
+}
+
+#[cfg(test)]
+mod resume2_tests {
+    use super::*;
+
+    #[test]
+    fn rejected_entry_shapes_block_props() {
+        // Odd indent, tab, embedded CR and over-long entry lines
+        // each open a blocked frame: the following Manufacturer
+        // must not poison the previous device, and a later valid
+        // sibling still parses.
+        let long = format!("    {}:", "A".repeat(600));
+        for bad in [
+            "     Bad Name:".to_string(),
+            "\tBad Name:".to_string(),
+            "    Bad\rName:".to_string(),
+            long,
+        ] {
+            let text = format!(
+                "USB:\n\n    Keyboard:\n\n      Manufacturer: Good\n\n{bad}\n\n      Manufacturer: Evil\n\n    Mouse:\n\n      Manufacturer: Also Good\n"
+            );
+            let devs = parse_system_profiler(&text);
+            let names: Vec<&str> = devs.iter().map(|d| d.name.as_str()).collect();
+            assert_eq!(names, ["Keyboard", "Mouse"], "{bad:?}: {devs:?}");
+            assert_eq!(devs[0].manufacturer.as_deref(), Some("Good"));
+            assert_eq!(devs[1].manufacturer.as_deref(), Some("Also Good"));
+        }
+    }
+
+    #[test]
+    fn sibling_closes_subtree_for_property_binding() {
+        // Deep property after a shallow sibling must not bind to
+        // the closed nested entry; a property for the parent
+        // after the nested child still binds to the parent.
+        let text = "USB:\n\n    Bus:\n\n      Host Controller Driver: drv\n\n        Keyboard:\n\n          Manufacturer: Inner\n\n    Mouse:\n\n          Manufacturer: Stale\n\n      Manufacturer: MouseCo\n";
+        let devs = parse_system_profiler(text);
+        let kb = devs.iter().find(|d| d.name == "Keyboard").unwrap();
+        assert_eq!(kb.manufacturer.as_deref(), Some("Inner"));
+        let mouse = devs.iter().find(|d| d.name == "Mouse").unwrap();
+        assert_eq!(mouse.manufacturer.as_deref(), Some("MouseCo"));
+        // Parent property after nested entry.
+        let text = "USB:\n\n    Bus:\n\n        Keyboard:\n\n          Manufacturer: Inner\n\n      Manufacturer: BusCo\n";
+        let devs = parse_system_profiler(text);
+        let bus = devs.iter().find(|d| d.name == "Bus").unwrap();
+        assert_eq!(bus.manufacturer.as_deref(), Some("BusCo"));
+    }
+
+    #[test]
+    fn section_allowlist_exact_and_hardware_derivation_scoped() {
+        for bad in ["Not USB:", "Anti-Hardware:", "Software:", "USB Stuff:"] {
+            let text = format!("{bad}\n\n    Keyboard:\n\n      Manufacturer: X\n");
+            assert!(parse_system_profiler(&text).is_empty(), "{bad}");
+        }
+        // Hardware Overview outside the Hardware section derives
+        // no CPU and is not renamed.
+        let text = "USB:\n\n    Hardware Overview:\n\n      Model Name: MacBook Air\n      Chip: Apple M2\n";
+        let devs = parse_system_profiler(text);
+        assert_eq!(devs.len(), 1, "{devs:?}");
+        assert_eq!(devs[0].name, "Hardware Overview");
+        assert_eq!(devs[0].category, Category::Usb);
+        // Intel chip: manufacturer is Intel, not hardcoded Apple.
+        let text = "Hardware:\n\n    Hardware Overview:\n\n      Model Name: MacBook Pro\n      Processor Name: Intel Core i7\n";
+        let devs = parse_system_profiler(text);
+        let cpu = devs
+            .iter()
+            .find(|d| d.category == Category::Processors)
+            .expect("cpu derived");
+        assert_eq!(cpu.manufacturer.as_deref(), Some("Intel"));
+    }
+
+    #[test]
+    fn connected_status_duplicates_and_unrecognized_unknown() {
+        for props in [
+            "      Connected: Yes\n      Connected: No\n",
+            "      Connected: Yes\n      Connected: Yes\n",
+            "      Status: Connected\n      Status: Disconnected\n",
+            "      Status: Offline\n",
+            "      Connected: No.\n",
+            "      Connected: Maybe\n",
+        ] {
+            let text = format!("Bluetooth:\n\n    Headphones:\n\n{props}");
+            let devs = parse_system_profiler(&text);
+            assert_eq!(devs.len(), 1, "{props:?}");
+            assert_eq!(devs[0].status, Status::Unknown, "{props:?}");
+        }
+        let ok = parse_system_profiler(
+            "Bluetooth:\n\n    Headphones:\n\n      Connected: Yes\n      Status: Connected\n",
+        );
+        assert_eq!(ok[0].status, Status::Working);
+    }
+
+    #[test]
+    fn sensitive_keys_redacted_and_derived_fields_do_not_leak() {
+        let text = "USB:\n\n    Keyboard:\n\n      Product ID: 0x024f\n      Vendor ID: 0x05ac\n      Serial Number: SECRET123\n      MAC Address: aa:bb:cc:dd:ee:ff\n      Hardware UUID: UUID-SECRET\n      Manufacturer: SECRET123\n      Driver: aa:bb:cc:dd:ee:ff\n";
+        let devs = parse_system_profiler(text);
+        let kb = &devs[0];
+        assert_eq!(kb.property("Product ID"), Some("0x024f"));
+        assert_eq!(kb.property("Vendor ID"), Some("0x05ac"));
+        assert_eq!(kb.property("Serial Number"), Some("[redacted]"));
+        assert_eq!(kb.property("MAC Address"), Some("[redacted]"));
+        assert_eq!(kb.property("Hardware UUID"), Some("[redacted]"));
+        assert_eq!(kb.manufacturer, None, "derived manufacturer leaked serial");
+        assert_eq!(kb.driver, None, "derived driver leaked MAC");
+        // Entry named after its own serial: name/location/id redacted.
+        let text = "USB:\n\n    SECRET123:\n\n      Serial Number: SECRET123\n";
+        let devs = parse_system_profiler(text);
+        assert_eq!(devs[0].name, "Device");
+        assert_eq!(devs[0].location, "[redacted]");
+        assert!(!devs[0].id.contains("secret123"), "{}", devs[0].id);
+        assert!(sensitive_key("Bluetooth Address"));
+        assert!(sensitive_key("Provisioning UDID"));
+        assert!(!sensitive_key("Vendor ID"));
+        assert!(!sensitive_key("Product ID"));
+    }
+
+    #[test]
+    fn whitespace_shallow_line_and_non_ascii_name() {
+        // Whitespace-only shallow line does not kill the section.
+        let text = "USB:\n   \n    Keyboard:\n\n      Manufacturer: Good\n";
+        let devs = parse_system_profiler(text);
+        assert_eq!(devs.len(), 1, "{devs:?}");
+        assert_eq!(devs[0].manufacturer.as_deref(), Some("Good"));
+        // Non-ASCII entry name keeps the device with a slug fallback.
+        let text =
+            "USB:\n\n    \u{30ad}\u{30fc}\u{30dc}\u{30fc}\u{30c9}:\n\n      Manufacturer: Good\n";
+        let devs = parse_system_profiler(text);
+        assert_eq!(devs.len(), 1, "{devs:?}");
+        assert!(devs[0].id.starts_with("mac:usb:device-"), "{}", devs[0].id);
+    }
+
+    #[test]
+    fn devnode_problem_gated_and_windows_fields() {
+        // Problem without DN_HAS_PROBLEM is ignored.
+        assert_eq!(status_from_devnode(0x8, 22), Status::Working);
+        assert_eq!(status_from_devnode(0x8, 28), Status::Working);
+        assert_eq!(status_from_devnode(0x408, 22), Status::Disabled);
+        assert_eq!(windows_class_to_category("display"), Category::Display);
+        assert_eq!(windows_class_to_category("NET"), Category::Network);
+        assert_eq!(windows_class_to_category(" UsbDevice "), Category::Usb);
+        assert!(!valid_instance_id(""));
+        assert!(!valid_instance_id("  "));
+        assert!(valid_instance_id("USB\\VID_05AC\\SERIAL"));
+        assert!(!valid_instance_id("USB\\VID\u{202e}\\SERIAL"));
+        assert_eq!(
+            win_field("  Acme\u{200b} Inc  ", 256).as_deref(),
+            Some("Acme Inc")
+        );
+        assert_eq!(win_field("\u{200b}", 256), None);
+        assert_eq!(
+            win_field(&"x".repeat(300), 256).unwrap().chars().count(),
+            256
+        );
+    }
+
+    #[test]
+    fn parser_caps_linear_and_truncation_unknown() {
+        // Many rejected entries + properties: blocked frames are
+        // pruned (no quadratic scan), result stays bounded, and
+        // truncation surfaces as Unknown, not Working.
+        let mut text = String::from("USB:\n\n    Keyboard:\n\n      Manufacturer: Good\n");
+        for i in 0..5000 {
+            text.push_str(&format!("\n    Bad  {i}:\n\n      Manufacturer: Evil{i}\n"));
+        }
+        let devs = parse_system_profiler(&text);
+        assert_eq!(devs.len(), 1, "{devs:?}");
+        assert_eq!(devs[0].manufacturer.as_deref(), Some("Good"));
+        // Property cap: entry with >256 props is truncated/Unknown.
+        let mut text = String::from("USB:\n\n    Keyboard:\n\n");
+        for i in 0..300 {
+            text.push_str(&format!("      Key{i}: Value{i}\n"));
+        }
+        let devs = parse_system_profiler(&text);
+        assert_eq!(devs[0].properties.len(), 256);
+        assert_eq!(devs[0].status, Status::Unknown);
+        // Entry cap: bounded output, truncation surfaced as
+        // Unknown across the incomplete inventory.
+        let mut text = String::from("USB:\n");
+        for i in 0..5000 {
+            text.push_str(&format!("\n    Device{i}:\n"));
+        }
+        let devs = parse_system_profiler(&text);
+        assert_eq!(devs.len(), 4096);
+        assert!(devs.iter().all(|d| d.status == Status::Unknown));
     }
 }

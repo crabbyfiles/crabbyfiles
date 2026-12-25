@@ -71,12 +71,25 @@ impl Cell {
 }
 
 /// A bounded terminal grid snapshot.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Grid {
     pub cols: usize,
     pub rows: usize,
     pub cells: Vec<Cell>,
     pub cursor: (usize, usize),
+}
+
+// Dimensions/counts only: cells are screen content
+// (proof26).
+impl std::fmt::Debug for Grid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Grid")
+            .field("cols", &self.cols)
+            .field("rows", &self.rows)
+            .field("cells", &self.cells.len())
+            .field("cursor", &self.cursor)
+            .finish()
+    }
 }
 
 impl Grid {
@@ -99,8 +112,174 @@ impl Grid {
         let rows = lines.len().clamp(1, MAX_DIM).min(MAX_CELLS / cols);
         let mut grid = Grid::blank(cols, rows);
         for (y, line) in lines.iter().take(rows).enumerate() {
-            for (x, ch) in line.chars().take(cols).enumerate() {
+            // Strip ANSI escape sequences whole (proof22):
+            // from_lines built grids the encoder refuses
+            // when a line carried CSI. Other controls stay
+            // as cells, so the encoder still refuses them
+            // honestly (pinned contract). Chief-call.
+            let mut x = 0usize;
+            let mut chars = line.chars().peekable();
+            // An ESC aborting a sequence starts the real one
+            // (proof29): push it back instead of consuming it
+            // as a CSI final / string payload.
+            let mut pending: Option<char> = None;
+            'row: while x < cols {
+                let Some(ch) = pending.take().or_else(|| chars.next()) else {
+                    break;
+                };
+                if ch == '\x1b' {
+                    match chars.peek() {
+                        Some('[') => {
+                            chars.next();
+                            // Bounded examined input, like
+                            // the string branch below: an
+                            // unterminated CSI parameter
+                            // flood was scanned whole and
+                            // its tail printed (proof25).
+                            // Past the cap the row truncates:
+                            // sequence bytes never become
+                            // cells.
+                            let mut examined = 0usize;
+                            let mut terminated = false;
+                            for c in chars.by_ref().take(8192) {
+                                examined += 1;
+                                if c == '\x1b' {
+                                    pending = Some(c);
+                                    terminated = true;
+                                    break;
+                                }
+                                if c == '\x18' || c == '\x1a' {
+                                    terminated = true;
+                                    break;
+                                }
+                                if ('\x40'..='\x7e').contains(&c) {
+                                    terminated = true;
+                                    break;
+                                }
+                            }
+                            if !terminated && examined >= 8192 {
+                                break 'row;
+                            }
+                        }
+                        Some(intro @ (']' | 'P' | 'X' | '^' | '_')) => {
+                            let intro = *intro;
+                            chars.next();
+                            // Bounded examined input (proof23):
+                            // an unterminated mega-OSC must not
+                            // be scanned whole to fill one row.
+                            // Past the cap the row truncates
+                            // rather than printing the tail
+                            // as cells (proof25).
+                            let mut examined = 0usize;
+                            let mut terminated = false;
+                            for c in chars.by_ref().take(8192) {
+                                examined += 1;
+                                // BEL terminates OSC only
+                                // (proof31): DCS/APC/PM/SOS
+                                // payloads may carry it, and
+                                // ending there printed the
+                                // rest of the payload as
+                                // cells. C1 ST ends any string.
+                                if (c == '\x07' && intro == ']') || c == '\u{9c}' {
+                                    terminated = true;
+                                    break;
+                                }
+                                if c == '\x18' || c == '\x1a' {
+                                    terminated = true;
+                                    break;
+                                }
+                                if c == '\x1b' {
+                                    if chars.peek() == Some(&'\\') {
+                                        chars.next();
+                                    } else {
+                                        pending = Some(c);
+                                    }
+                                    terminated = true;
+                                    break;
+                                }
+                            }
+                            if !terminated && examined >= 8192 {
+                                break 'row;
+                            }
+                        }
+                        // ESC ESC: the second ESC starts the
+                        // real sequence (proof23).
+                        Some('\x1b') => {}
+                        Some(_) => {
+                            // Intermediates + final whole
+                            // (proof23): ESC ( B designation
+                            // left B as a cell.
+                            let mut c = chars.next().unwrap_or('\0');
+                            let mut examined = 0usize;
+                            while ('\x20'..='\x2f').contains(&c) && examined < 8192 {
+                                examined += 1;
+                                match chars.next() {
+                                    Some(next) => c = next,
+                                    None => break,
+                                }
+                            }
+                            if examined >= 8192 && ('\x20'..='\x2f').contains(&c) {
+                                break 'row;
+                            }
+                            if c == '\x1b' {
+                                pending = Some(c);
+                            }
+                        }
+                        None => {}
+                    }
+                    continue;
+                }
+                // C1 introducers (proof32): vt::scan treats
+                // 0x90/0x98/0x9B/0x9D/0x9E/0x9F as
+                // DCS/SOS/CSI/OSC/PM/APC, so their payloads
+                // must not print as cells either. Same
+                // examined cap and abort rules as the ESC
+                // forms above; BEL terminates OSC only.
+                if matches!(
+                    ch,
+                    '\u{90}' | '\u{98}' | '\u{9b}' | '\u{9d}' | '\u{9e}' | '\u{9f}'
+                ) {
+                    let mut examined = 0usize;
+                    let mut terminated = false;
+                    for c in chars.by_ref().take(8192) {
+                        examined += 1;
+                        if ch == '\u{9b}' {
+                            if c == '\x1b' {
+                                pending = Some(c);
+                                terminated = true;
+                                break;
+                            }
+                            if c == '\x18' || c == '\x1a' || ('\x40'..='\x7e').contains(&c) {
+                                terminated = true;
+                                break;
+                            }
+                        } else {
+                            if (c == '\x07' && ch == '\u{9d}') || c == '\u{9c}' {
+                                terminated = true;
+                                break;
+                            }
+                            if c == '\x18' || c == '\x1a' {
+                                terminated = true;
+                                break;
+                            }
+                            if c == '\x1b' {
+                                if chars.peek() == Some(&'\\') {
+                                    chars.next();
+                                } else {
+                                    pending = Some(c);
+                                }
+                                terminated = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !terminated && examined >= 8192 {
+                        break 'row;
+                    }
+                    continue;
+                }
                 grid.cells[y * cols + x] = Cell::new(ch, 0);
+                x += 1;
             }
         }
         grid
@@ -153,11 +332,20 @@ impl Grid {
                 hash = hash.wrapping_mul(0x0100_0193);
             }
         };
-        mix(self.cols as u32);
-        mix(self.rows as u32);
-        mix(self.cursor.0 as u32);
-        mix(self.cursor.1 as u32);
-        for cell in &self.cells {
+        // Mix full usize dimensions (proof22): truncating
+        // to u32 made cols differing by 2^32 collide, and
+        // a forged oversized cell vec was scanned whole.
+        // Chief-call: checksum values change.
+        let mut mix_usize = |v: usize| {
+            mix(v as u32);
+            mix((v >> 32) as u32);
+        };
+        mix_usize(self.cols);
+        mix_usize(self.rows);
+        mix_usize(self.cursor.0);
+        mix_usize(self.cursor.1);
+        mix_usize(self.cells.len());
+        for cell in self.cells.iter().take(MAX_CELLS) {
             mix(cell.ch as u32);
             mix(cell.style);
         }
@@ -190,7 +378,8 @@ impl Grid {
 /// the encoder can never emit a frame the decoder refuses:
 /// no control scalars except tab, style within [`MAX_STYLE`].
 fn cell_is_encodable(cell: Cell) -> bool {
-    cell.style <= MAX_STYLE && ((cell.ch as u32) >= 0x20 || cell.ch == '\t')
+    let cp = cell.ch as u32;
+    cell.style <= MAX_STYLE && (cp >= 0x20 && !(0x7F..=0x9F).contains(&cp) || cell.ch == '\t')
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -290,6 +479,12 @@ impl<'a> Reader<'a> {
             let byte = self.byte()?;
             value |= ((byte & 0x7F) as u64) << (7 * i);
             if byte & 0x80 == 0 {
+                // Canonical form only: an overlong encoding
+                // (leading zero group) is not a frame this
+                // encoder emits (proof 12).
+                if i > 0 && byte == 0 {
+                    return Err(CodecError::BadVarint);
+                }
                 if value > u32::MAX as u64 {
                     return Err(CodecError::BadVarint);
                 }
@@ -301,7 +496,7 @@ impl<'a> Reader<'a> {
     fn cell(&mut self) -> Result<Cell, CodecError> {
         let cp = self.varint()?;
         let ch = char::from_u32(cp).ok_or(CodecError::BadCodepoint)?;
-        if (ch as u32) < 0x20 && ch != '\t' {
+        if ((ch as u32) < 0x20 || (0x7F..=0x9F).contains(&(ch as u32))) && ch != '\t' {
             // Control scalars have no cell representation; a frame
             // carrying one is crafted or corrupt.
             return Err(CodecError::BadCodepoint);
@@ -402,7 +597,14 @@ fn plan_ops(base: Option<&Grid>, next: &Grid) -> Vec<Op> {
 }
 
 fn encode_with(base: Option<&Grid>, next: &Grid) -> (Vec<u8>, FrameStats) {
-    let ops = plan_ops(base, next);
+    let mut ops = plan_ops(base, next);
+    if ops.len() > MAX_OPS {
+        // Alternating short runs on a max-size grid plan
+        // more ops than the decoder accepts; emitting them
+        // would produce a frame our own decoder refuses.
+        // One literal op always fits (cells are capped).
+        ops = vec![Op::Literal(next.cells.clone())];
+    }
     let mut out = Vec::new();
     out.extend_from_slice(MAGIC);
     out.push(if base.is_some() {
@@ -480,7 +682,15 @@ pub fn encode_frame(base: Option<&Grid>, next: &Grid) -> Result<(Vec<u8>, FrameS
     match base {
         None => Ok(key),
         Some(b) => {
-            let diff = encode_diff(b, next)?;
+            // The base is only an optimisation hint: a
+            // stale/corrupt base falls back to the keyframe
+            // instead of hard-failing a frame that encoded
+            // fine (proof 19). Only an invalid `next`
+            // refuses (encode_keyframe above).
+            let diff = match encode_diff(b, next) {
+                Ok(diff) => diff,
+                Err(_) => return Ok(key),
+            };
             if diff.0.len() < key.0.len() {
                 Ok(diff)
             } else {
@@ -687,7 +897,11 @@ pub fn estimate_keyframe_bytes(grid: &Grid) -> usize {
     if !grid.is_valid() {
         return 0;
     }
-    let ops = plan_ops(None, grid);
+    let mut ops = plan_ops(None, grid);
+    if ops.len() > MAX_OPS {
+        // Mirror encode_with's op-cap fallback.
+        ops = vec![Op::Literal(grid.cells.clone())];
+    }
     let mut bytes = 4
         + 1
         + varint_len(grid.cols as u32)

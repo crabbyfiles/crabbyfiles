@@ -847,7 +847,7 @@ pub fn parse_presence(text: &str) -> Result<PresenceProfile, String> {
             _ => {
                 return Err(format!(
                     "unknown presence line: {}",
-                    &line[..line.len().min(40)]
+                    line.chars().take(40).collect::<String>()
                 ))
             }
         }

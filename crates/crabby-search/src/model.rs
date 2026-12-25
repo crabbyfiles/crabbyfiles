@@ -15,6 +15,9 @@ pub const MAX_CANDIDATES: usize = 20_000;
 pub const MAX_ITEM_ID_CHARS: usize = 2_048;
 pub const MAX_ITEM_TITLE_CHARS: usize = 512;
 pub const MAX_HISTORY_ENTRIES: usize = 10_000;
+/// Copy payloads are targets too: an oversized one rejects
+/// the item instead of being truncated into different text.
+pub const MAX_COPY_TEXT_CHARS: usize = 262_144;
 const MAX_FUZZY_QUERY_CHARS: usize = 512;
 const MAX_FUZZY_TEXT_CHARS: usize = 8_192;
 const MAX_KEYWORDS_SCORED: usize = 32;
@@ -29,16 +32,18 @@ pub enum Category {
     Action,
     Calculator,
     Clipboard,
+    SavedSearch,
 }
 
 impl Category {
-    pub const ALL: [Category; 6] = [
+    pub const ALL: [Category; 7] = [
         Category::App,
         Category::File,
         Category::Setting,
         Category::Action,
         Category::Calculator,
         Category::Clipboard,
+        Category::SavedSearch,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -48,6 +53,7 @@ impl Category {
             Category::Action => "Actions",
             Category::Calculator => "Calculator",
             Category::Clipboard => "Clipboard",
+            Category::SavedSearch => "Saved",
         }
     }
     pub fn singular(self) -> &'static str {
@@ -58,6 +64,7 @@ impl Category {
             Category::Action => "Action",
             Category::Calculator => "Calculator",
             Category::Clipboard => "Clipboard",
+            Category::SavedSearch => "Saved search",
         }
     }
     /// Query prefix that scopes search to this category.
@@ -69,6 +76,7 @@ impl Category {
             Category::Action => "act:",
             Category::Calculator => "=",
             Category::Clipboard => "clip:",
+            Category::SavedSearch => "saved:",
         }
     }
     /// Ranking prior so a strong match in the category people
@@ -84,6 +92,10 @@ impl Category {
             Category::Setting => 160,
             Category::File => 60,
             Category::Clipboard => 20,
+            // A named query the user saved on purpose, but
+            // re-running it only rewrites the query: below
+            // direct actions/settings, above raw files.
+            Category::SavedSearch => 140,
         }
     }
 }
@@ -135,6 +147,12 @@ pub enum ItemAction {
     RunAction(String),
     /// Copy text to the clipboard (real, via the platform).
     CopyText(String),
+    /// Apply a saved search by name: the overlay replaces
+    /// its query with the saved one (and records the run);
+    /// nothing else executes. The query text itself lives
+    /// in the saved-searches store, never in the action, so
+    /// a stale item cannot smuggle a different query.
+    ApplySavedSearch(String),
     /// Informational row; Enter only explains.
     Info,
 }
@@ -147,6 +165,7 @@ impl ItemAction {
             ItemAction::OpenSetting(_) => "Open setting",
             ItemAction::RunAction(_) => "Run",
             ItemAction::CopyText(_) => "Copy",
+            ItemAction::ApplySavedSearch(_) => "Run search",
             ItemAction::Info => "Details",
         }
     }
@@ -163,6 +182,7 @@ impl ItemAction {
     pub fn is_wired(&self) -> bool {
         match self {
             ItemAction::CopyText(_)
+            | ItemAction::ApplySavedSearch(_)
             | ItemAction::LaunchApp(_)
             | ItemAction::OpenPath(_)
             | ItemAction::OpenSetting(_) => true,
@@ -256,6 +276,8 @@ fn fold_char(c: char, out: &mut Vec<char>) {
         // and composed spellings fold identically.
         '\u{0300}'..='\u{036f}' | '\u{1ab0}'..='\u{1aff}' | '\u{20d0}'..='\u{20ff}' => {}
         'ß' | 'ẞ' => out.extend(['s', 's']),
+        // Greek final sigma is the same letter as sigma.
+        'ς' => out.push('σ'),
         'æ' | 'Æ' => out.extend(['a', 'e']),
         'œ' | 'Œ' => out.extend(['o', 'e']),
         'ﬀ' => out.extend(['f', 'f']),
@@ -276,6 +298,14 @@ fn fold_char(c: char, out: &mut Vec<char>) {
         }
         _ => {
             for lower in c.to_lowercase() {
+                // Lowercasing can itself produce a combining
+                // mark (`İ` -> `i` + U+0307); it must fold
+                // away like a decomposed mark, not survive
+                // and break the contiguous match.
+                if matches!(lower, '\u{0300}'..='\u{036f}' | '\u{1ab0}'..='\u{1aff}' | '\u{20d0}'..='\u{20ff}')
+                {
+                    continue;
+                }
                 out.push(strip_diacritic(lower));
             }
         }
@@ -440,8 +470,11 @@ pub fn fuzzy_score(query: &str, text: &str) -> Option<(i32, Vec<usize>)> {
         } else if is_boundary(&t, orig(start)) {
             score += 200;
         }
-        score -= ((tl.len() - q.len()) as i32).saturating_mul(2);
-        return Some((score, matched));
+        // Length penalty is capped: an exact/prefix hit in a
+        // very long field is still a strong match, never a
+        // negative score ranking below scattered letters.
+        score -= ((tl.len() - q.len()) as i32).saturating_mul(2).min(500);
+        return Some((score.max(1), matched));
     }
     // Subsequence with bonuses.
     let mut score = 0i32;
@@ -474,10 +507,15 @@ pub fn fuzzy_score(query: &str, text: &str) -> Option<(i32, Vec<usize>)> {
     }
     // Penalize spread: tight matches beat scattered ones.
     let span = matched.last().unwrap() - matched.first().unwrap() + 1;
-    score -= ((span - q.len().min(span)) as i32).saturating_mul(6);
-    score -= (matched.first().copied().unwrap_or(0) as i32).saturating_mul(4);
+    score -= ((span - q.len().min(span)) as i32)
+        .saturating_mul(6)
+        .min(500);
+    score -= (matched.first().copied().unwrap_or(0) as i32)
+        .saturating_mul(4)
+        .min(200);
     matched.dedup();
-    Some((score, matched))
+    // A match that exists never scores negative.
+    Some((score.max(1), matched))
 }
 
 fn is_boundary(t: &[char], i: usize) -> bool {
@@ -607,18 +645,30 @@ pub fn tokenize_query(query: &str) -> Vec<QueryToken> {
 /// the item's searchable fields. Negations use containment,
 /// not fuzzy subsequence: `-cat` must not exclude every item
 /// whose title merely contains c…a…t in order.
-fn token_contained(token: &str, item: &SearchItem) -> bool {
+fn contained_in(token: &str, field: &str) -> bool {
     let needle = fold_query(token);
     if needle.is_empty() {
         return false;
     }
+    let (folded, _) = fold_with_map(field, MAX_FUZZY_TEXT_CHARS);
+    find_subslice(&folded, &needle).is_some()
+}
+
+fn token_contained(token: &str, item: &SearchItem) -> bool {
     let fields = std::iter::once(&item.title)
         .chain(std::iter::once(&item.subtitle))
         .chain(item.keywords.iter().take(MAX_KEYWORDS_SCORED));
-    fields.into_iter().any(|f| {
-        let (folded, _) = fold_with_map(f, MAX_FUZZY_TEXT_CHARS);
-        find_subslice(&folded, &needle).is_some()
-    })
+    fields.into_iter().any(|f| contained_in(token, f))
+}
+
+/// Score one token against one field. A quoted phrase is a
+/// unit: it must appear contiguously (folded) in the field —
+/// scattered subsequence letters do not satisfy a phrase.
+fn field_score(token: &QueryToken, field: &str) -> Option<(i32, Vec<usize>)> {
+    if token.phrase && !contained_in(&token.text, field) {
+        return None;
+    }
+    fuzzy_score(&token.text, field)
 }
 
 /// Score one item against a query. Every positive token must
@@ -640,15 +690,15 @@ pub fn score_item(query: &str, item: &SearchItem) -> Option<(i32, Vec<usize>)> {
             }
             continue;
         }
-        let title = fuzzy_score(&token.text, &item.title);
+        let title = field_score(token, &item.title);
         let keyword = item
             .keywords
             .iter()
             .take(MAX_KEYWORDS_SCORED)
-            .filter_map(|k| fuzzy_score(&token.text, k))
+            .filter_map(|k| field_score(token, k))
             .map(|(s, _)| s)
             .max();
-        let subtitle = fuzzy_score(&token.text, &item.subtitle).map(|(s, _)| s);
+        let subtitle = field_score(token, &item.subtitle).map(|(s, _)| s);
         let best = [
             title.as_ref().map(|(s, _)| *s),
             keyword.map(|s| s.saturating_mul(3) / 4),
@@ -683,8 +733,51 @@ pub struct History {
     pub entries: HashMap<String, HistoryEntry>,
 }
 
+pub(crate) fn is_format_char(c: char) -> bool {
+    (c as u32 & 0xffff) >= 0xfffe
+        || matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2028}' | '\u{2029}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+        | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
+}
+
 fn valid_history_id(id: &str) -> bool {
-    !id.is_empty() && id.chars().count() <= MAX_ITEM_ID_CHARS && !id.chars().any(|c| c.is_control())
+    !id.is_empty()
+        && id.trim() == id
+        && id.chars().take(MAX_ITEM_ID_CHARS + 1).count() <= MAX_ITEM_ID_CHARS
+        && !id.chars().any(|c| {
+            c.is_control()
+                || is_format_char(c)
+                // Unicode-space spoof: only a plain space may
+                // appear inside an id, or identity and display
+                // split (NBSP/ideographic-space lookalikes).
+                || (c.is_whitespace() && c != ' ')
+        })
+}
+
+pub(crate) fn canonical_i64(s: &str) -> Option<i64> {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || s == "-0"
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
+pub(crate) fn canonical_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse().ok()
 }
 
 impl History {
@@ -753,7 +846,11 @@ impl History {
         let mut ids: Vec<&String> = self
             .entries
             .keys()
-            .filter(|id| valid_history_id(id))
+            .filter(|id| {
+                valid_history_id(id)
+                    && self.entries[*id].uses >= 1
+                    && self.entries[*id].last_used_unix >= 0
+            })
             .collect();
         ids.sort();
         let mut out = String::from("# crabby-search history v1\n");
@@ -765,26 +862,49 @@ impl History {
     }
     /// Parse the line format, tolerating corruption: bad
     /// lines, control-character ids, and entries past the
-    /// cap are skipped, duplicate ids merge by max
-    /// uses/last-used instead of whichever line came last,
+    /// cap are skipped, duplicate ids are ambiguous evidence
+    /// and poison the id whole (merging max uses with max
+    /// last-used would synthesise a record no line asserted),
     /// and only a bounded number of lines is scanned so a
     /// hostile history file cannot stall startup.
     pub fn deserialize(text: &str) -> History {
         let mut h = History::default();
-        for line in text.lines().take(MAX_HISTORY_ENTRIES * 2) {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
+        // split('\n'), not lines(): lines() also strips a
+        // trailing '\r', repairing a CRLF foreign file into
+        // the LF writer grammar.
+        let mut lines = text.split('\n');
+        // Exact v1 header: a foreign/legacy file's lines are
+        // not history evidence, however well-formed they look.
+        if lines.next() != Some("# crabby-search history v1") {
+            return h;
+        }
+        let mut poisoned: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for line in lines.take(MAX_HISTORY_ENTRIES * 2) {
+            // A valid line is bounded (id cap + two numbers);
+            // never split a hostile megabyte of tabs into a
+            // vector before rejecting it.
+            if line.is_empty() || line.len() > MAX_ITEM_ID_CHARS * 4 + 64 {
                 continue;
             }
-            let mut parts = line.split('\t');
-            if let (Some(id), Some(uses), Some(last)) = (parts.next(), parts.next(), parts.next()) {
+            let mut parts = line.splitn(4, '\t');
+            if let (Some(id), Some(uses), Some(last), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            {
                 if !valid_history_id(id) {
                     continue;
                 }
-                if let (Ok(uses), Ok(last)) = (uses.parse::<u32>(), last.parse::<i64>()) {
-                    if let Some(e) = h.entries.get_mut(id) {
-                        e.uses = e.uses.max(uses);
-                        e.last_used_unix = e.last_used_unix.max(last);
+                // Canonical numerics only, a recorded use means
+                // uses >= 1, and last-used is a real timestamp.
+                let parsed = canonical_u64(uses)
+                    .and_then(|u| u32::try_from(u).ok())
+                    .filter(|u| *u >= 1)
+                    .zip(canonical_i64(last).filter(|t| *t >= 0));
+                if let Some((uses, last)) = parsed {
+                    if poisoned.contains(id) {
+                        continue;
+                    }
+                    if h.entries.remove(id).is_some() {
+                        poisoned.insert(id.to_string());
                     } else if h.entries.len() < MAX_HISTORY_ENTRIES {
                         h.entries.insert(
                             id.to_string(),
@@ -818,6 +938,7 @@ pub struct ParsedQuery {
 /// long forms people actually type (`apps:`, `settings:`,
 /// `clipboard:`, `calc:`) beside the terse canonical ones.
 const SCOPE_PREFIXES: &[(&str, Category)] = &[
+    ("saved-searches:", Category::SavedSearch),
     ("clipboard:", Category::Clipboard),
     ("calculator:", Category::Calculator),
     ("settings:", Category::Setting),
@@ -828,6 +949,7 @@ const SCOPE_PREFIXES: &[(&str, Category)] = &[
     ("file:", Category::File),
     ("apps:", Category::App),
     ("app:", Category::App),
+    ("saved:", Category::SavedSearch),
     ("clip:", Category::Clipboard),
     ("calc:", Category::Calculator),
     ("convert:", Category::Calculator),
@@ -838,12 +960,21 @@ const SCOPE_PREFIXES: &[(&str, Category)] = &[
 ];
 
 pub fn parse_query(raw: &str) -> ParsedQuery {
-    let q = raw.trim();
+    // Bounded like the engine path: direct callers (explain,
+    // suggestions) must not hand back unbounded text, and the
+    // escape below is deliberately non-recursive — a query of
+    // 100k backslashes used to recurse once per backslash and
+    // overflow the stack.
+    let bounded: String = raw.chars().take(MAX_SEARCH_QUERY_CHARS).collect();
+    parse_query_bounded(bounded.trim())
+}
+
+fn parse_query_bounded(q: &str) -> ParsedQuery {
     // `\app:term` searches for the literal text: the escape
     // exists for files actually named like a scope prefix.
+    // Exactly one backslash escapes; `\\app:term` is literal.
     if let Some(rest) = q.strip_prefix('\\') {
-        let unescaped = parse_query(rest);
-        if unescaped.scope.is_some() {
+        if !rest.starts_with('\\') && parse_query_bounded(rest).scope.is_some() {
             return ParsedQuery {
                 text: rest.to_string(),
                 scope: None,
@@ -898,6 +1029,59 @@ fn status_rank(status: SourceStatus) -> u8 {
     }
 }
 
+/// Bound display/scoring fields of a provider item. Scoring
+/// only ever reads the first [`MAX_FUZZY_TEXT_CHARS`] chars,
+/// so retaining megabyte subtitles/keywords/previews from a
+/// hostile provider only buys allocation churn per token.
+fn bound_item_fields(mut item: SearchItem) -> SearchItem {
+    fn cap(s: &mut String, max_chars: usize) {
+        if s.chars().take(max_chars + 1).count() > max_chars {
+            *s = s.chars().take(max_chars).collect();
+        }
+    }
+    cap(&mut item.subtitle, 1_024);
+    cap(&mut item.provider, 128);
+    item.keywords.truncate(MAX_KEYWORDS_SCORED);
+    for k in &mut item.keywords {
+        cap(k, MAX_ITEM_TITLE_CHARS);
+    }
+    cap(&mut item.preview.heading, MAX_ITEM_TITLE_CHARS);
+    item.preview.body.truncate(16);
+    for line in &mut item.preview.body {
+        cap(line, 2_048);
+    }
+    item.preview.meta.truncate(32);
+    for (k, v) in &mut item.preview.meta {
+        // Target-bearing meta (launch entry/program, saved
+        // query) is preserved up to the action-payload bound;
+        // candidates() rejects anything longer, so bounding
+        // here can never silently retarget an item.
+        let target = matches!(k.as_str(), "Entry" | "Program" | "Query" | "Kind");
+        cap(k, 128);
+        cap(v, if target { 4_096 } else { 1_024 });
+    }
+    item
+}
+
+/// Target-bearing preview meta must survive bounding intact
+/// and unambiguous, or the item is rejected: a truncated or
+/// shadowed Entry/Program/Query would silently retarget
+/// launch/apply to something other than what was displayed.
+fn target_meta_invalid(item: &SearchItem) -> bool {
+    for (i, (k, v)) in item.preview.meta.iter().enumerate() {
+        if !matches!(k.as_str(), "Entry" | "Program" | "Query" | "Kind") {
+            continue;
+        }
+        if i >= 32 || v.chars().take(4_097).count() > 4_096 {
+            return true;
+        }
+        if item.preview.meta.iter().any(|(k2, v2)| k2 == k && v2 != v) {
+            return true;
+        }
+    }
+    false
+}
+
 impl Engine {
     pub fn new(providers: Vec<Box<dyn Provider>>) -> Self {
         Self {
@@ -925,7 +1109,29 @@ impl Engine {
     /// the requested scope or with unusable id/title are
     /// dropped, and the total is capped. Other providers'
     /// results are unaffected.
+    /// Candidates with permission filtering applied *before*
+    /// scoring, counting, dedup or limiting, so a withheld
+    /// item cannot influence result presence, order, scores
+    /// or counts (no match oracle). A clipboard provider is
+    /// not even queried when clipboard is withheld, and
+    /// federation mode never queries clipboard/calculator/
+    /// saved-search providers (they have no federation
+    /// source). Saved-search items whose name/query/id look
+    /// sensitive count as sensitive even if a provider forgot
+    /// to flag them.
+    #[cfg(test)]
     fn candidates(&self, query: &str, scope: Option<Category>) -> Vec<SearchItem> {
+        self.candidates_filtered(query, scope, false, false, false)
+    }
+
+    pub(crate) fn candidates_filtered(
+        &self,
+        query: &str,
+        scope: Option<Category>,
+        exclude_clipboard: bool,
+        exclude_sensitive: bool,
+        federation_only: bool,
+    ) -> Vec<SearchItem> {
         let mut out = Vec::new();
         for p in &self.providers {
             if out.len() >= MAX_CANDIDATES {
@@ -933,25 +1139,87 @@ impl Engine {
             }
             let category = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.category()));
             match category {
-                Ok(cat) if scope.is_none_or(|s| s == cat) => {}
+                Ok(cat) if scope.is_none_or(|s| s == cat) => {
+                    if exclude_clipboard && cat == Category::Clipboard {
+                        continue;
+                    }
+                    if federation_only
+                        && matches!(
+                            cat,
+                            Category::Clipboard | Category::Calculator | Category::SavedSearch
+                        )
+                    {
+                        continue;
+                    }
+                }
                 _ => continue,
             }
             let items = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.items(query)));
             let Ok(items) = items else {
                 continue;
             };
-            for item in items {
+            // Scan budget as well as accept budget: a provider
+            // returning endless invalid items must not stall
+            // every keystroke.
+            for item in items.into_iter().take(MAX_CANDIDATES) {
                 if out.len() >= MAX_CANDIDATES {
                     break;
                 }
-                if scope.is_some_and(|s| s != item.category)
-                    || item.id.is_empty()
-                    || item.id.chars().count() > MAX_ITEM_ID_CHARS
-                    || item.title.chars().count() > MAX_ITEM_TITLE_CHARS
+                if exclude_clipboard && item.category == Category::Clipboard {
+                    continue;
+                }
+                if federation_only
+                    && matches!(
+                        item.category,
+                        Category::Clipboard | Category::Calculator | Category::SavedSearch
+                    )
                 {
                     continue;
                 }
-                out.push(item);
+                if exclude_sensitive
+                    && (item.sensitive
+                        || (item.category == Category::SavedSearch
+                            && (crate::providers::looks_sensitive(&item.title)
+                                || crate::providers::looks_sensitive(&item.subtitle)
+                                || crate::providers::looks_sensitive(&item.id))))
+                {
+                    continue;
+                }
+                if scope.is_some_and(|s| s != item.category)
+                    || !valid_history_id(&item.id)
+                    || item.title.chars().take(MAX_ITEM_TITLE_CHARS + 1).count()
+                        > MAX_ITEM_TITLE_CHARS
+                    || !item
+                        .title
+                        .chars()
+                        .any(|c| !c.is_whitespace() && !c.is_control() && !is_format_char(c))
+                    // Action payloads are targets, never
+                    // truncated into a different target; an
+                    // oversized one rejects the item.
+                    || match &item.action {
+                        ItemAction::CopyText(v) => {
+                            v.chars().take(MAX_COPY_TEXT_CHARS + 1).count() > MAX_COPY_TEXT_CHARS
+                        }
+                        ItemAction::LaunchApp(v)
+                        | ItemAction::OpenPath(v)
+                        | ItemAction::OpenSetting(v)
+                        | ItemAction::RunAction(v)
+                        | ItemAction::ApplySavedSearch(v) => {
+                            v.chars().take(4_097).count() > 4_096
+                        }
+                        ItemAction::Info => false,
+                    }
+                    // Target-bearing preview meta likewise:
+                    // oversized, duplicated-with-different
+                    // values, or positioned past the meta bound
+                    // (where bounding would drop it and a
+                    // fallback target would silently take over)
+                    // rejects the item.
+                    || target_meta_invalid(&item)
+                {
+                    continue;
+                }
+                out.push(bound_item_fields(item));
             }
         }
         out
@@ -973,6 +1241,22 @@ impl Engine {
         limit: usize,
         now: i64,
     ) -> Vec<ScoredItem> {
+        self.search_filtered(raw_query, filter, limit, now, false, false)
+    }
+
+    /// [`Engine::search`] with withheld clipboard/sensitive
+    /// items excluded before scoring/counting/limiting (the
+    /// agent facade's permission view; see
+    /// `candidates_filtered`).
+    pub(crate) fn search_filtered(
+        &self,
+        raw_query: &str,
+        filter: Option<Category>,
+        limit: usize,
+        now: i64,
+        exclude_clipboard: bool,
+        exclude_sensitive: bool,
+    ) -> Vec<ScoredItem> {
         if limit == 0 {
             return Vec::new();
         }
@@ -984,7 +1268,13 @@ impl Engine {
             }
         }
         let scope = parsed.scope.or(filter);
-        let items = self.candidates(&parsed.text, scope);
+        let items = self.candidates_filtered(
+            &parsed.text,
+            scope,
+            exclude_clipboard,
+            exclude_sensitive,
+            false,
+        );
         let mut scored: Vec<ScoredItem> = Vec::new();
         if parsed.text.is_empty() {
             // Recents first (in recency order), then the rest
@@ -1021,7 +1311,19 @@ impl Engine {
                 });
             }
         } else {
+            let query_tokens = tokenize_query(&parsed.text);
             for item in items {
+                // A provider rank hint replaces positive-token
+                // judging, never negation: `-draft` excludes
+                // hinted items exactly like scored ones.
+                if item.rank_hint.is_some()
+                    && query_tokens
+                        .iter()
+                        .filter(|t| t.negated)
+                        .any(|t| token_contained(&t.text, &item))
+                {
+                    continue;
+                }
                 let judged = match item.rank_hint {
                     Some(hint) => {
                         // Highlight plain title words when they
@@ -1029,7 +1331,7 @@ impl Engine {
                         // A provider hint is clamped so it cannot
                         // overflow the score or bury every exact
                         // match from honest providers.
-                        let mut matched = tokenize_query(&parsed.text)
+                        let mut matched = query_tokens
                             .iter()
                             .filter(|t| !t.negated && !t.text.contains(':'))
                             .filter_map(|t| fuzzy_score(&t.text, &item.title))
@@ -1097,18 +1399,100 @@ impl Engine {
         deduped
     }
 
-    pub fn find(&self, id: &str) -> Option<SearchItem> {
-        if id.is_empty() || id.chars().count() > MAX_ITEM_ID_CHARS {
-            return None;
-        }
-        self.candidates("", None)
-            .into_iter()
-            .find(|i| i.id == id)
-            // Calculator items are query-shaped; their id encodes
-            // the expression so execute can rebuild them.
-            .or_else(|| crate::providers::calculator_item_from_id(id))
-            .or_else(|| crate::providers::conversion_item_from_id(id))
+    /// Permission-filtered candidate items (empty query).
+    pub(crate) fn candidate_items_filtered(
+        &self,
+        scope: Option<Category>,
+        exclude_clipboard: bool,
+        exclude_sensitive: bool,
+    ) -> Vec<SearchItem> {
+        self.candidates_filtered("", scope, exclude_clipboard, exclude_sensitive, false)
     }
+
+    /// Typo-suggestion vocabulary for the overlay: candidate
+    /// titles in `scope` with clipboard and sensitive items
+    /// always excluded, so clipboard text can never leak into
+    /// a "did you mean" chip. This is the only candidate-title
+    /// surface outside the crate; raw candidates stay behind
+    /// the agent facade's permission gate above.
+    pub fn suggestion_titles(&self, scope: Option<Category>) -> Vec<String> {
+        self.candidate_items_filtered(scope, true, true)
+            .into_iter()
+            .map(|item| item.title)
+            .collect()
+    }
+
+    /// Find the item execute should act on for `id`, in the
+    /// caller's permission view. Duplicate ids whose copies
+    /// materially differ (action, category, sensitivity or
+    /// target meta) are ambiguous: search may have displayed
+    /// either copy depending on the query, so acting on an
+    /// arbitrary one could act on a different target than
+    /// the one shown. `Err(())` = ambiguous, refuse.
+    /// Equivalent duplicates collapse to the most-live copy,
+    /// matching search dedup's tie preference.
+    pub(crate) fn find_filtered(
+        &self,
+        id: &str,
+        exclude_clipboard: bool,
+        exclude_sensitive: bool,
+    ) -> Result<Option<SearchItem>, ()> {
+        if id.is_empty() || id.chars().count() > MAX_ITEM_ID_CHARS {
+            return Ok(None);
+        }
+        let mut copies: Vec<SearchItem> = self
+            .candidates_filtered("", None, exclude_clipboard, exclude_sensitive, false)
+            .into_iter()
+            .filter(|i| i.id == id)
+            .collect();
+        // Calculator/conversion items are query-shaped; their
+        // id encodes the expression so execute can rebuild
+        // them. They join the duplicate set: a provider item
+        // squatting on a calculator id with a different action
+        // is ambiguous, not a silent override.
+        if let Some(item) = crate::providers::calculator_item_from_id(id) {
+            copies.push(item);
+        }
+        if let Some(item) = crate::providers::conversion_item_from_id(id) {
+            copies.push(item);
+        }
+        let Some(first) = copies.first() else {
+            return Ok(None);
+        };
+        let equivalent = |a: &SearchItem, b: &SearchItem| {
+            a.action == b.action
+                && a.category == b.category
+                && a.sensitive == b.sensitive
+                && target_meta(a) == target_meta(b)
+        };
+        if copies.iter().any(|c| !equivalent(c, first)) {
+            return Err(());
+        }
+        copies.sort_by_key(|c| std::cmp::Reverse(status_rank(c.status)));
+        Ok(copies.into_iter().next())
+    }
+
+    /// Find an item by id. Ambiguous duplicate ids (copies
+    /// that would act differently) return `None` rather than
+    /// an arbitrary copy; see `find_filtered`.
+    pub fn find(&self, id: &str) -> Option<SearchItem> {
+        self.find_filtered(id, false, false).ok().flatten()
+    }
+}
+
+/// The target-bearing preview meta of an item, sorted, for
+/// duplicate-equivalence comparison.
+fn target_meta(item: &SearchItem) -> Vec<(String, String)> {
+    let mut meta: Vec<(String, String)> = item
+        .preview
+        .meta
+        .iter()
+        .filter(|(k, _)| matches!(k.as_str(), "Entry" | "Program" | "Query" | "Kind"))
+        .cloned()
+        .collect();
+    meta.sort();
+    meta.dedup();
+    meta
 }
 
 pub fn relative_time(now: i64, then: i64) -> String {
@@ -1121,7 +1505,8 @@ pub fn relative_time(now: i64, then: i64) -> String {
             60..=3599 => format!("in {} min", ahead / 60),
             3600..=86_399 => format!("in {} h", ahead / 3600),
             86_400..=2_591_999 => format!("in {} d", ahead / 86_400),
-            _ => format!("in {} mo", ahead / 2_592_000),
+            2_592_000..=31_535_999 => format!("in {} mo", ahead / 2_592_000),
+            _ => format!("in {} y", ahead / 31_536_000),
         };
     }
     match secs.max(0) {
@@ -1129,7 +1514,8 @@ pub fn relative_time(now: i64, then: i64) -> String {
         60..=3599 => format!("{} min ago", secs / 60),
         3600..=86_399 => format!("{} h ago", secs / 3600),
         86_400..=2_591_999 => format!("{} d ago", secs / 86_400),
-        _ => format!("{} mo ago", secs / 2_592_000),
+        2_592_000..=31_535_999 => format!("{} mo ago", secs / 2_592_000),
+        _ => format!("{} y ago", secs / 31_536_000),
     }
 }
 
@@ -1137,7 +1523,9 @@ pub fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
     let mut v = bytes as f64;
     let mut u = 0;
-    while v >= 1024.0 && u < UNITS.len() - 1 {
+    // Promote at the rounding boundary too: 1023.999 KB must
+    // render as 1.0 MB, never "1024.0 KB".
+    while v >= 1023.95 && u < UNITS.len() - 1 {
         v /= 1024.0;
         u += 1;
     }
@@ -1378,13 +1766,13 @@ mod tests {
         h.record("apps:terminal", 1_000);
         h.record("apps:terminal", 500); // clock skew: no rewind
         assert_eq!(h.get("apps:terminal").unwrap().last_used_unix, 1_000);
-        // Duplicate lines merge by max; corrupt lines skipped.
-        let text =
-            "# crabby-search history v1\napps:a\t2\t100\napps:a\t5\t50\ngarbage\napps:b\tx\t1\n";
+        // Duplicate lines poison the id (no max-merge
+        // synthesis); corrupt lines skipped, valid lines kept.
+        let text = "# crabby-search history v1\napps:a\t2\t100\napps:a\t5\t50\ngarbage\napps:b\tx\t1\napps:c\t3\t7\n";
         let h = History::deserialize(text);
-        assert_eq!(h.get("apps:a").unwrap().uses, 5);
-        assert_eq!(h.get("apps:a").unwrap().last_used_unix, 100);
+        assert!(h.get("apps:a").is_none());
         assert!(h.get("apps:b").is_none());
+        assert_eq!(h.get("apps:c").unwrap().uses, 3);
         // Cap: recording past capacity evicts the oldest.
         let mut h = History::default();
         for i in 0..MAX_HISTORY_ENTRIES {
@@ -1408,5 +1796,476 @@ mod tests {
         assert_eq!(relative_time(1_000, 1_030), "just now");
         assert!(relative_time(i64::MIN, i64::MAX).starts_with("in "));
         assert_eq!(human_size(1_500_000_000_000_000), "1.3 PB");
+    }
+}
+
+#[cfg(test)]
+mod proof65_tests {
+    use super::*;
+    #[test]
+    fn proof65_history_strict_store() {
+        let text = "# crabby-search history v1\n\
+            apps:ok\t1\t2\n\
+            apps:extra\t1\t2\t3\n\
+            apps:lead\t01\t2\n\
+            apps:plus\t+1\t2\n\
+            apps:zero\t0\t2\n\
+            apps:negative\t1\t-2\n\
+            apps:format\u{2061}\t1\t2\n";
+        let h = History::deserialize(text);
+        assert_eq!(
+            h.entries.len(),
+            1,
+            "{:?}",
+            h.entries.keys().collect::<Vec<_>>()
+        );
+        assert!(h.get("apps:ok").is_some());
+        assert_eq!(History::deserialize("apps:ok\t1\t2\n").entries.len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod proof82_tests {
+    use super::*;
+    #[test]
+    fn proof82_parse_query_bounded_and_engine_rejects_spoof_items() {
+        // Backslash-escape recursion + unbounded text: a hostile
+        // query must stay bounded, never recurse per backslash.
+        let q = format!("{}app:term", "\\".repeat(100_000));
+        let parsed = parse_query(&q);
+        assert!(parsed.text.chars().count() <= MAX_SEARCH_QUERY_CHARS);
+        assert_eq!(parse_query("\\app:term").text, "app:term");
+        assert_eq!(parse_query("\\app:term").scope, None);
+        // Blank/format-only titles and control/format ids are not
+        // usable results, however a provider labels them.
+        let mk = |id: &str, title: &str| SearchItem {
+            id: id.into(),
+            title: title.into(),
+            subtitle: String::new(),
+            category: Category::App,
+            keywords: Vec::new(),
+            provider: "T".into(),
+            status: SourceStatus::Live,
+            action: ItemAction::Info,
+            preview: Preview {
+                heading: String::new(),
+                body: Vec::new(),
+                meta: Vec::new(),
+            },
+            sensitive: false,
+            rank_hint: None,
+        };
+        struct P(Vec<SearchItem>);
+        impl Provider for P {
+            fn id(&self) -> &'static str {
+                "p"
+            }
+            fn label(&self) -> &'static str {
+                "P"
+            }
+            fn category(&self) -> Category {
+                Category::App
+            }
+            fn status(&self) -> SourceStatus {
+                SourceStatus::Live
+            }
+            fn note(&self) -> String {
+                String::new()
+            }
+            fn items(&self, _q: &str) -> Vec<SearchItem> {
+                self.0.clone()
+            }
+        }
+        let engine = Engine::new(vec![Box::new(P(vec![
+            mk("apps:ok", "Terminal"),
+            mk("apps:blank", "  \u{200b} "),
+            mk("apps:bad\u{202e}id", "Terminal Two"),
+            mk("apps:ctl\tid", "Terminal Three"),
+        ]))]);
+        let ids: Vec<String> = engine
+            .search("terminal", None, 10, 0)
+            .into_iter()
+            .map(|r| r.item.id)
+            .collect();
+        assert_eq!(ids, vec!["apps:ok".to_string()]);
+        // History serialize must not emit entries deserialize drops.
+        let mut h = History::default();
+        h.entries.insert(
+            "apps:zero".into(),
+            HistoryEntry {
+                uses: 0,
+                last_used_unix: 5,
+            },
+        );
+        h.entries.insert(
+            "apps:neg".into(),
+            HistoryEntry {
+                uses: 1,
+                last_used_unix: -5,
+            },
+        );
+        h.entries.insert(
+            "apps:ok".into(),
+            HistoryEntry {
+                uses: 1,
+                last_used_unix: 5,
+            },
+        );
+        assert_eq!(History::deserialize(&h.serialize()).entries.len(), 1);
+        assert!(!h.serialize().contains("apps:zero"));
+        assert!(!h.serialize().contains("apps:neg"));
+    }
+
+    #[test]
+    fn proof97_canonical_extended_format_set() {
+        for c in [
+            '\u{180b}',
+            '\u{180c}',
+            '\u{180d}',
+            '\u{180f}',
+            '\u{fffc}',
+            '\u{e0000}',
+            '\u{e0002}',
+            '\u{e001f}',
+        ] {
+            assert!(is_format_char(c), "{c:?}");
+            assert!(!valid_history_id(&format!("apps:term{c}inal")), "{c:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof106_tests {
+    use super::*;
+    #[test]
+    fn proof106_canonical_parity_extra_format_set() {
+        // Parity with agent-types/agent-host/office canonical set:
+        // Egyptian format controls, unassigned specials and plane
+        // noncharacters render as nothing/replacement and must not
+        // split identity/display judgement.
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert!(is_format_char(c), "{c:?} must be format-spoof");
+        }
+        assert!(!(is_format_char('a')));
+    }
+}
+
+#[cfg(test)]
+mod chief0025_lane5_tests {
+    use super::*;
+    #[test]
+    fn chief0025_history_duplicate_synthesis_crlf_and_space_spoof() {
+        // Duplicate lines must not synthesise a frecency record
+        // (max uses from one line, max time from another) that
+        // no single line asserted; the id is ambiguous, drop it.
+        let h = History::deserialize(
+            "# crabby-search history v1\napps:a\t100\t1\napps:a\t1\t999999\napps:b\t2\t3\n",
+        );
+        assert!(h.get("apps:a").is_none(), "{:?}", h.entries);
+        assert!(h.get("apps:b").is_some());
+        // CRLF is a foreign file, not the LF writer grammar.
+        let h = History::deserialize("# crabby-search history v1\r\napps:a\t1\t2\r\n");
+        assert_eq!(h.entries.len(), 0);
+        // Unicode-space spoof inside an id splits identity from
+        // display; only plain spaces may appear inside an id.
+        assert!(!valid_history_id("apps:my\u{a0}app"));
+        assert!(!valid_history_id("apps:my\u{3000}app"));
+        assert!(valid_history_id("apps:my app"));
+    }
+}
+
+#[cfg(test)]
+mod chief1541_lane5_tests {
+    use super::*;
+
+    fn item(id: &str, title: &str, rank_hint: Option<i32>) -> SearchItem {
+        SearchItem {
+            id: id.into(),
+            title: title.into(),
+            subtitle: String::new(),
+            category: Category::File,
+            keywords: Vec::new(),
+            provider: "test".into(),
+            status: SourceStatus::Live,
+            action: ItemAction::Info,
+            preview: Preview {
+                heading: title.into(),
+                body: Vec::new(),
+                meta: Vec::new(),
+            },
+            sensitive: false,
+            rank_hint,
+        }
+    }
+
+    struct One(SearchItem);
+    impl Provider for One {
+        fn id(&self) -> &'static str {
+            "test"
+        }
+        fn label(&self) -> &'static str {
+            "Test"
+        }
+        fn category(&self) -> Category {
+            Category::File
+        }
+        fn status(&self) -> SourceStatus {
+            SourceStatus::Live
+        }
+        fn note(&self) -> String {
+            String::new()
+        }
+        fn items(&self, _q: &str) -> Vec<SearchItem> {
+            vec![self.0.clone()]
+        }
+    }
+
+    #[test]
+    fn chief1541_phrase_is_contiguous_and_hint_honours_negation() {
+        // A quoted phrase is a unit: scattered subsequence
+        // letters must not satisfy it.
+        let scattered = item("files:a", "q3 stuff final", None);
+        assert!(score_item("\"q3 final\"", &scattered).is_none());
+        let exact = item("files:b", "the q3 final report", None);
+        assert!(score_item("\"q3 final\"", &exact).is_some());
+        // A provider rank hint must not bypass negations.
+        let engine = Engine::new(vec![Box::new(One(item(
+            "files:c",
+            "draft report",
+            Some(2_000),
+        )))]);
+        assert!(engine.search("report -draft", None, 10, 0).is_empty());
+        assert_eq!(engine.search("report -final", None, 10, 0).len(), 1);
+    }
+
+    #[test]
+    fn chief1541_fold_turkish_i_final_sigma_and_score_floor() {
+        // İ lowercases to i + combining dot; the mark must not
+        // survive folding and break the contiguous match.
+        assert!(fuzzy_score("istanbul", "İstanbul").is_some());
+        let (score, idx) = fuzzy_score("istanbul", "İstanbul").unwrap();
+        assert!(score > 600, "{score}");
+        assert_eq!(idx, (0..8).collect::<Vec<_>>());
+        // Greek final sigma folds to sigma.
+        assert!(fuzzy_score("οδοσ", "ΟΔΟΣ").is_some());
+        // A real match never scores negative, however long the
+        // field or scattered the subsequence.
+        let long = format!("a{}", "x".repeat(8_000));
+        assert!(fuzzy_score("a", &long).unwrap().0 > 0);
+        let scattered = format!("a{}z", "x".repeat(2_000));
+        assert!(fuzzy_score("az", &scattered).unwrap().0 > 0);
+        // Exact still beats prefix-in-long-field.
+        assert!(fuzzy_score("a", "a").unwrap().0 > fuzzy_score("a", &long).unwrap().0);
+    }
+
+    #[test]
+    fn chief1541_human_size_and_relative_time_boundaries() {
+        // Rounding must not render 1024.0 of a unit.
+        assert_eq!(human_size(1_048_575), "1.0 MB");
+        assert_eq!(human_size(1_023), "1023 B");
+        assert_eq!(human_size(1_024), "1.0 KB");
+        // Years, not a wall of months.
+        assert_eq!(relative_time(10 * 365 * 86_400, 0), "10 y ago");
+        assert_eq!(relative_time(0, 2 * 365 * 86_400), "in 2 y");
+        assert_eq!(relative_time(40 * 86_400, 0), "1 mo ago");
+    }
+}
+
+#[cfg(test)]
+mod resume1_hardening_tests {
+    use super::*;
+
+    fn big_item() -> SearchItem {
+        SearchItem {
+            id: "test:big".into(),
+            title: "Report".into(),
+            subtitle: "x".repeat(100_000),
+            category: Category::File,
+            keywords: vec!["y".repeat(100_000); 64],
+            provider: "p".repeat(10_000),
+            status: SourceStatus::Live,
+            action: ItemAction::Info,
+            preview: Preview {
+                heading: "h".repeat(10_000),
+                body: vec!["b".repeat(100_000); 64],
+                meta: vec![("k".repeat(10_000), "v".repeat(100_000)); 64],
+            },
+            sensitive: false,
+            rank_hint: None,
+        }
+    }
+
+    struct One(SearchItem);
+    impl Provider for One {
+        fn id(&self) -> &'static str {
+            "one"
+        }
+        fn label(&self) -> &'static str {
+            "One"
+        }
+        fn category(&self) -> Category {
+            Category::File
+        }
+        fn status(&self) -> SourceStatus {
+            SourceStatus::Live
+        }
+        fn note(&self) -> String {
+            "one".into()
+        }
+        fn items(&self, _q: &str) -> Vec<SearchItem> {
+            vec![self.0.clone()]
+        }
+    }
+
+    #[test]
+    fn provider_fields_bounded_and_history_tabs_bounded() {
+        let engine = Engine::new(vec![Box::new(One(big_item()))]);
+        let got = engine.candidates("report", None);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].subtitle.chars().count() <= 1_024);
+        assert!(got[0].keywords.len() <= 32);
+        assert!(got[0]
+            .keywords
+            .iter()
+            .all(|k| k.chars().count() <= MAX_ITEM_TITLE_CHARS));
+        assert!(got[0].preview.body.len() <= 16);
+        assert!(got[0].preview.meta.len() <= 32);
+        // Hostile tab flood: rejected without materialising it.
+        let text = format!("# crabby-search history v1\n{}\n", "\t".repeat(1_000_000));
+        assert!(History::deserialize(&text).entries.is_empty());
+        let ok = History::deserialize("# crabby-search history v1\napps:x\t1\t123\n");
+        assert_eq!(ok.entries.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    struct Fixed(Vec<SearchItem>);
+    impl Provider for Fixed {
+        fn id(&self) -> &'static str {
+            "fixed"
+        }
+        fn label(&self) -> &'static str {
+            "Fixed"
+        }
+        fn category(&self) -> Category {
+            Category::File
+        }
+        fn status(&self) -> SourceStatus {
+            SourceStatus::Live
+        }
+        fn note(&self) -> String {
+            String::new()
+        }
+        fn items(&self, _q: &str) -> Vec<SearchItem> {
+            self.0.clone()
+        }
+    }
+
+    fn mk(id: &str, title: &str, sensitive: bool, action: ItemAction) -> SearchItem {
+        SearchItem {
+            id: id.into(),
+            title: title.into(),
+            subtitle: String::new(),
+            category: Category::File,
+            keywords: Vec::new(),
+            provider: "Fixed".into(),
+            status: SourceStatus::Live,
+            action,
+            preview: Preview {
+                heading: title.into(),
+                body: Vec::new(),
+                meta: Vec::new(),
+            },
+            sensitive,
+            rank_hint: None,
+        }
+    }
+
+    #[test]
+    fn filtered_search_excludes_sensitive_before_scoring_and_limit() {
+        let secret = mk("files:vault", "zebra vault", true, ItemAction::Info);
+        let visible = mk("files:zebra", "zebra report", false, ItemAction::Info);
+        let engine = Engine::new(vec![Box::new(Fixed(vec![secret, visible]))]);
+        // Limit 1: the sensitive copy must not consume it.
+        let results = engine.search_filtered("zebra", None, 1, 0, false, true);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].item.id, "files:zebra");
+        // Unfiltered owner search still sees both.
+        assert_eq!(engine.search("zebra", None, 10, 0).len(), 2);
+    }
+
+    #[test]
+    fn find_refuses_ambiguous_duplicates_and_accepts_long_ids() {
+        let a = mk("files:dup", "Dup", false, ItemAction::CopyText("a".into()));
+        let mut b = a.clone();
+        b.action = ItemAction::CopyText("b".into());
+        let engine = Engine::new(vec![Box::new(Fixed(vec![a.clone(), b]))]);
+        assert!(engine.find("files:dup").is_none());
+        assert!(engine.find_filtered("files:dup", false, false).is_err());
+        // Equivalent duplicates collapse to the live copy.
+        let mut demo = a.clone();
+        demo.status = SourceStatus::Demo;
+        let engine = Engine::new(vec![Box::new(Fixed(vec![demo, a]))]);
+        assert_eq!(engine.find("files:dup").unwrap().status, SourceStatus::Live);
+        // Id at the item cap is findable.
+        let long_id = format!("files:{}", "a".repeat(MAX_ITEM_ID_CHARS - 6));
+        let engine = Engine::new(vec![Box::new(Fixed(vec![mk(
+            &long_id,
+            "Long",
+            false,
+            ItemAction::Info,
+        )]))]);
+        assert!(engine.find(&long_id).is_some());
+    }
+
+    #[test]
+    fn target_meta_and_copy_payload_bounds_reject_items() {
+        // Oversized Entry meta: rejected, never truncated
+        // into a different launch target.
+        let mut item = mk("apps:x", "Xray", false, ItemAction::LaunchApp("x".into()));
+        item.category = Category::App;
+        item.preview.meta = vec![(
+            "Entry".into(),
+            format!("/usr/share/applications/{}.desktop", "a".repeat(5_000)),
+        )];
+        let engine = Engine::new(vec![Box::new(Fixed(vec![item]))]);
+        assert!(engine.search("xray", None, 10, 0).is_empty());
+        // Duplicated differing Query meta: rejected.
+        let mut item = mk(
+            "saved:X",
+            "Xray saved",
+            false,
+            ItemAction::ApplySavedSearch("X".into()),
+        );
+        item.category = Category::SavedSearch;
+        item.preview.meta = vec![
+            ("Query".into(), "file:a".into()),
+            ("Query".into(), "file:b".into()),
+        ];
+        let engine = Engine::new(vec![Box::new(Fixed(vec![item]))]);
+        assert!(engine.search("xray", None, 10, 0).is_empty());
+        // Oversized copy payload: rejected whole.
+        let item = mk(
+            "clip:big",
+            "bigcopy",
+            false,
+            ItemAction::CopyText("x".repeat(MAX_COPY_TEXT_CHARS + 1)),
+        );
+        let engine = Engine::new(vec![Box::new(Fixed(vec![item]))]);
+        assert!(engine.search("bigcopy", None, 10, 0).is_empty());
     }
 }

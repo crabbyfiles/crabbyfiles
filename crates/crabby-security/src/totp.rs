@@ -32,7 +32,9 @@
 //! counter behind it — and deleting the file denies service
 //! (by design) until re-enrollment. A stale `.lock` directory
 //! left by a crashed verifier also denies service until an
-//! operator confirms no verifier is running and removes it.
+//! operator confirms no verifier is running and removes it
+//! (recursively: it holds an owner-token file, see
+//! `ReplayLock`).
 
 use foundation::crypto::{hmac_sha1, hmac_sha256, sha256, sha512};
 
@@ -71,6 +73,16 @@ pub enum TotpError {
     /// Verification fails closed on this; it is never treated
     /// as "no code accepted yet".
     ReplayState(String),
+    /// The code matched and was consumed (the in-memory replay
+    /// guard advanced), but persisting that acceptance failed,
+    /// so acceptance is withheld. Distinct from
+    /// [`TotpError::ReplayState`], which is raised before any
+    /// guess is evaluated: callers must not refund a throttle
+    /// reservation for this outcome, or an attacker who can
+    /// break persistence after a correct guess would also erase
+    /// the attempt accounting. The code must not be retried as
+    /// if unconsumed; a fresh code is needed.
+    AcceptedNotPersisted(String),
 }
 
 impl std::fmt::Display for TotpError {
@@ -81,12 +93,46 @@ impl std::fmt::Display for TotpError {
             TotpError::UnsupportedAlgorithm(m) => write!(f, "unsupported TOTP algorithm: {m}"),
             TotpError::Validation(m) => write!(f, "invalid TOTP parameters: {m}"),
             TotpError::ReplayState(m) => write!(f, "TOTP replay state: {m}"),
+            TotpError::AcceptedNotPersisted(m) => write!(
+                f,
+                "TOTP code was consumed but its acceptance could not be persisted, so it is not accepted: {m}"
+            ),
         }
     }
 }
 impl std::error::Error for TotpError {}
 
 pub type TotpResult<T> = Result<T, TotpError>;
+
+/// Volatile wipe of a byte buffer's live bytes.
+fn wipe_bytes(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        // SAFETY: uniquely borrowed byte.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Wipe a byte vector including spare capacity (which can hold
+/// bytes from before a shrink/reallocation), then clear it.
+fn wipe_vec(bytes: &mut Vec<u8>) {
+    wipe_bytes(bytes);
+    for slot in bytes.spare_capacity_mut() {
+        // SAFETY: valid, uniquely borrowed memory.
+        unsafe { std::ptr::write_volatile(slot.as_mut_ptr(), 0) };
+    }
+    bytes.clear();
+}
+
+/// Wipe a string including spare capacity, then clear it.
+fn wipe_string(text: &mut String) {
+    // SAFETY: overwriting in place; cleared immediately after
+    // and never read as UTF-8 again.
+    unsafe { wipe_bytes(text.as_bytes_mut()) };
+    text.clear();
+    let mut v = std::mem::take(text).into_bytes();
+    wipe_vec(&mut v);
+}
 
 /// HMAC-SHA-512 (RFC 2104) over the audited SHA-512. Block size
 /// for SHA-512 is 128 bytes. Verified against RFC 4231 below.
@@ -119,6 +165,19 @@ pub fn hmac_sha512(key: &[u8], data: &[u8]) -> [u8; 64] {
 pub const MAX_SECRET_LEN: usize = 256;
 pub const MAX_VERIFY_WINDOW: u64 = 10;
 pub const MAX_URI_LEN: usize = 4096;
+/// Longest period accepted for a *new* enrollment
+/// ([`TotpAccount::new`] and therefore otpauth parsing): a
+/// longer period makes one code valid for many minutes,
+/// widening the guessing/replay window for no usability gain
+/// (30s is the norm, 60s the common variant).
+pub const MAX_ENROLL_PERIOD_SECS: u64 = 120;
+/// Longest period an already-stored/enrolled entry may carry
+/// and still verify. Entries enrolled before the enrollment
+/// cap above (up to the old 3600s limit) must not be locked
+/// out by it; only the crate-private stored-entry constructor
+/// and the verify/generate paths use this bound, never a new
+/// enrollment.
+pub(crate) const MAX_STORED_PERIOD_SECS: u64 = 3600;
 
 fn validate_digits(digits: u32) -> TotpResult<()> {
     if !(6..=8).contains(&digits) {
@@ -189,9 +248,12 @@ pub fn totp_at(
     digits: u32,
     algorithm: TotpAlgorithm,
 ) -> TotpResult<String> {
-    if period_secs == 0 || period_secs > 3600 {
+    // Generation keeps the stored-entry bound so a legacy
+    // long-period entry can still produce/verify its code;
+    // enrolling such a period is refused in `TotpAccount::new`.
+    if period_secs == 0 || period_secs > MAX_STORED_PERIOD_SECS {
         return Err(TotpError::Validation(format!(
-            "period must be 1..=3600 seconds, got {period_secs}"
+            "period must be 1..={MAX_STORED_PERIOD_SECS} seconds, got {period_secs}"
         )));
     }
     hotp(
@@ -213,11 +275,14 @@ pub fn seconds_remaining(unix_secs: u64, period_secs: u64) -> u64 {
 const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
 pub fn base32_encode(data: &[u8]) -> String {
-    let mut out = String::new();
+    // Exact capacity up front: growing by reallocation would
+    // copy the encoded secret through freed, unwiped buffers.
+    let mut out = String::with_capacity(data.len().div_ceil(5) * 8);
     for chunk in data.chunks(5) {
         let mut buf = [0u8; 5];
         buf[..chunk.len()].copy_from_slice(chunk);
-        let n = u64::from_be_bytes([0, 0, 0, buf[0], buf[1], buf[2], buf[3], buf[4]]);
+        let mut n = u64::from_be_bytes([0, 0, 0, buf[0], buf[1], buf[2], buf[3], buf[4]]);
+        wipe_bytes(&mut buf);
         let chars = match chunk.len() {
             1 => 2,
             2 => 4,
@@ -233,6 +298,8 @@ pub fn base32_encode(data: &[u8]) -> String {
                 out.push('=');
             }
         }
+        // SAFETY: uniquely borrowed local holding secret bits.
+        unsafe { std::ptr::write_volatile(&mut n, 0) };
     }
     out
 }
@@ -248,17 +315,47 @@ pub fn base32_decode(text: &str) -> TotpResult<Vec<u8>> {
     // an all-padding string) must not silently decode.
     let trimmed = text.trim();
     let body = trimmed.trim_end_matches('=');
-    if body.contains('=') || (!body.is_empty() && trimmed.len() - body.len() > 6) {
+    if body.contains('=') {
         return Err(TotpError::InvalidSecret(
             "base32 padding is not canonical".into(),
         ));
     }
-    let cleaned: Vec<u8> = body
-        .bytes()
-        .filter(|b| !matches!(b, b' ' | b'-' | b'\t'))
-        .map(|b| b.to_ascii_uppercase())
-        .collect();
+    // Padding, when present, must be exactly the canonical
+    // count for the body length (mod 8: 2->6, 4->4, 5->3, 7->1,
+    // 0->0); "MY=" is not an encoding of anything. Spaces and
+    // hyphens in the body do not count toward its length.
+    let pad_len = trimmed.len() - body.len();
+    if pad_len > 0 {
+        let body_len = body
+            .bytes()
+            .filter(|b| !matches!(b, b' ' | b'-' | b'\t'))
+            .count();
+        let expected = match body_len % 8 {
+            0 => 0,
+            2 => 6,
+            4 => 4,
+            5 => 3,
+            7 => 1,
+            _ => usize::MAX,
+        };
+        if pad_len != expected {
+            return Err(TotpError::InvalidSecret(
+                "base32 padding is not canonical".into(),
+            ));
+        }
+    }
+    // `cleaned`/`canonical` are copies of the printed secret
+    // and `out` is the decoded secret: every exit below wipes
+    // the intermediates (including spare capacity), and error
+    // exits wipe the partial `out` too.
+    let mut cleaned: Vec<u8> = Vec::with_capacity(body.len());
+    cleaned.extend(
+        body.bytes()
+            .filter(|b| !matches!(b, b' ' | b'-' | b'\t'))
+            .map(|b| b.to_ascii_uppercase()),
+    );
     if cleaned.is_empty() {
+        wipe_vec(&mut cleaned);
         // Empty input decodes to empty (callers enforce minimum
         // secret length); all-padding input is malformed.
         if trimmed.is_empty() {
@@ -270,9 +367,10 @@ pub fn base32_decode(text: &str) -> TotpResult<Vec<u8>> {
     match cleaned.len() % 8 {
         0 | 2 | 4 | 5 | 7 => {}
         other => {
+            wipe_vec(&mut cleaned);
             return Err(TotpError::InvalidSecret(format!(
                 "base32 length mod 8 = {other} is impossible"
-            )))
+            )));
         }
     }
     let mut out = Vec::with_capacity(cleaned.len() * 5 / 8);
@@ -282,7 +380,13 @@ pub fn base32_decode(text: &str) -> TotpResult<Vec<u8>> {
             let value = match c {
                 b'A'..=b'Z' => c - b'A',
                 b'2'..=b'7' => c - b'2' + 26,
-                _ => return Err(TotpError::InvalidSecret("character is not base32".into())),
+                _ => {
+                    // SAFETY: uniquely borrowed local.
+                    unsafe { std::ptr::write_volatile(&mut acc, 0) };
+                    wipe_vec(&mut cleaned);
+                    wipe_vec(&mut out);
+                    return Err(TotpError::InvalidSecret("character is not base32".into()));
+                }
             };
             acc = (acc << 5) | value as u64;
         }
@@ -293,12 +397,21 @@ pub fn base32_decode(text: &str) -> TotpResult<Vec<u8>> {
         for i in 0..bytes {
             out.push((acc >> (32 - 8 * i)) as u8);
         }
+        // SAFETY: uniquely borrowed local holding secret bits.
+        unsafe { std::ptr::write_volatile(&mut acc, 0) };
     }
     // Re-encoding must reproduce the input (modulo case/spacing):
     // catches non-canonical trailing bits that would let two
     // printed secrets decode to the same bytes.
-    let canonical: Vec<u8> = base32_encode(&out).bytes().filter(|b| *b != b'=').collect();
-    if canonical != cleaned {
+    let mut canonical_text = base32_encode(&out);
+    let mut canonical: Vec<u8> = Vec::with_capacity(canonical_text.len());
+    canonical.extend(canonical_text.bytes().filter(|b| *b != b'='));
+    wipe_string(&mut canonical_text);
+    let canonical_ok = canonical == cleaned;
+    wipe_vec(&mut canonical);
+    wipe_vec(&mut cleaned);
+    if !canonical_ok {
+        wipe_vec(&mut out);
         return Err(TotpError::InvalidSecret(
             "base32 encoding is not canonical".into(),
         ));
@@ -352,7 +465,13 @@ fn percent_decode_plus(text: &str, plus_is_space: bool) -> TotpResult<String> {
             }
         }
     }
-    String::from_utf8(out).map_err(|_| TotpError::InvalidUri("not valid UTF-8".into()))
+    // The decoded bytes can be a secret parameter value; do
+    // not drop them unwiped on the UTF-8 error path.
+    String::from_utf8(out).map_err(|e| {
+        let mut bytes = e.into_bytes();
+        wipe_vec(&mut bytes);
+        TotpError::InvalidUri("not valid UTF-8".into())
+    })
 }
 
 fn parse_canonical_u64(value: &str) -> Option<u64> {
@@ -415,7 +534,19 @@ pub enum VerifyOutcome {
     Rejected,
 }
 
+/// Persist an acceptance that has already consumed the code.
+/// Any failure here is [`TotpError::AcceptedNotPersisted`],
+/// never the pre-evaluation [`TotpError::ReplayState`]: the
+/// distinction is what lets callers refuse to refund throttle
+/// accounting for a consumed code.
+fn persist_acceptance(path: &std::path::Path, state: &[u8]) -> TotpResult<()> {
+    crate::write_atomic_private(path, state).map_err(TotpError::AcceptedNotPersisted)
+}
+
 impl TotpAccount {
+    /// Enroll a new account. Periods over
+    /// [`MAX_ENROLL_PERIOD_SECS`] are refused: an hour-long
+    /// code is a long-lived credential, not a one-time code.
     pub fn new(
         issuer: &str,
         account: &str,
@@ -424,29 +555,94 @@ impl TotpAccount {
         digits: u32,
         period_secs: u64,
     ) -> TotpResult<Self> {
-        validate_digits(digits)?;
+        Self::with_period_cap(
+            issuer,
+            account,
+            secret,
+            algorithm,
+            digits,
+            period_secs,
+            MAX_ENROLL_PERIOD_SECS,
+        )
+    }
+
+    /// Load an already-stored entry for verification. This is
+    /// the *only* constructor that accepts a legacy period up
+    /// to [`MAX_STORED_PERIOD_SECS`], so entries enrolled
+    /// before the enrollment cap still verify; it must never
+    /// be used to enroll a new account (enrollment entry
+    /// points re-check the cap explicitly).
+    pub(crate) fn from_stored(
+        issuer: &str,
+        account: &str,
+        secret: Vec<u8>,
+        algorithm: TotpAlgorithm,
+        digits: u32,
+        period_secs: u64,
+    ) -> TotpResult<Self> {
+        Self::with_period_cap(
+            issuer,
+            account,
+            secret,
+            algorithm,
+            digits,
+            period_secs,
+            MAX_STORED_PERIOD_SECS,
+        )
+    }
+
+    fn with_period_cap(
+        issuer: &str,
+        account: &str,
+        mut secret: Vec<u8>,
+        algorithm: TotpAlgorithm,
+        digits: u32,
+        period_secs: u64,
+        max_period_secs: u64,
+    ) -> TotpResult<Self> {
+        // Every refusal below must wipe the caller's secret
+        // copy instead of dropping it into freed heap.
+        macro_rules! refuse {
+            ($err:expr) => {{
+                wipe_vec(&mut secret);
+                return Err($err);
+            }};
+        }
+        if let Err(e) = validate_digits(digits) {
+            refuse!(e);
+        }
         for (what, value) in [("issuer", issuer), ("account", account)] {
-            if value.len() > 256 || value.chars().any(|c| {
-                c.is_control()
-                    || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{feff}')
-            }) {
-                return Err(TotpError::Validation(format!(
+            if value.len() > 256
+                || value
+                    .chars()
+                    .any(|c| c.is_control() || crate::is_invisible_format_char(c))
+            {
+                refuse!(TotpError::Validation(format!(
                     "{what} is oversized or contains control/format characters"
                 )));
             }
         }
         if account.trim().is_empty() {
-            return Err(TotpError::Validation("account must not be empty".into()));
+            refuse!(TotpError::Validation("account must not be empty".into()));
+        }
+        // Issuer/account are binding identity for replay and
+        // throttle state. Whitespace padding must not mint a
+        // second spelling of one identity, nor be silently
+        // trimmed into it later: refuse it at enrollment.
+        if issuer.trim() != issuer || account.trim() != account {
+            refuse!(TotpError::Validation(
+                "issuer/account must not have leading or trailing whitespace".into(),
+            ));
         }
         if secret.len() < 10 || secret.len() > MAX_SECRET_LEN {
-            return Err(TotpError::InvalidSecret(
+            refuse!(TotpError::InvalidSecret(
                 "secret must be 80..=2048 bits; refusing weak/oversized enrollment".into(),
             ));
         }
-        if period_secs == 0 || period_secs > 3600 {
-            return Err(TotpError::Validation(
-                "period must be 1..=3600 seconds".into(),
-            ));
+        if period_secs == 0 || period_secs > max_period_secs {
+            refuse!(TotpError::Validation(format!(
+                "period must be 1..={max_period_secs} seconds"
+            )));
         }
         Ok(Self {
             issuer: issuer.to_string(),
@@ -461,7 +657,10 @@ impl TotpAccount {
 
     /// Parse an `otpauth://totp/...` URI (the QR-code payload
     /// shape). `algorithm=SHA1` (the otpauth default) is supported
-    /// via HMAC-SHA-1; see the module docs.
+    /// via HMAC-SHA-1; see the module docs. Parsing is a new
+    /// enrollment, so a period over [`MAX_ENROLL_PERIOD_SECS`]
+    /// is refused here even though a stored legacy entry with
+    /// such a period still verifies.
     pub fn from_otpauth_uri(uri: &str) -> TotpResult<Self> {
         if uri.len() > MAX_URI_LEN || uri.contains('#') {
             return Err(TotpError::InvalidUri(
@@ -483,15 +682,23 @@ impl TotpAccount {
         if label.starts_with(':') {
             return Err(TotpError::InvalidUri("label issuer is empty".into()));
         }
+        // A label issuer that is only whitespace decodes to an
+        // empty issuer below; that is the same empty-issuer
+        // forgery with padding, so refuse it here too (the
+        // decoded check after parsing covers %20 shapes).
         let (label_issuer, account) = match label.split_once(':') {
+            // No trimming: padding is a second spelling of the
+            // binding identity; `new` refuses it, and trimming
+            // here would silently enroll the trimmed identity
+            // the QR label did not show.
             Some((issuer, account)) => (
-                Some(percent_decode_plus(issuer, false)?.trim().to_string()),
-                percent_decode_plus(account, false)?.trim().to_string(),
+                Some(percent_decode_plus(issuer, false)?),
+                percent_decode_plus(account, false)?,
             ),
-            None => (None, percent_decode_plus(label, false)?.trim().to_string()),
+            None => (None, percent_decode_plus(label, false)?),
         };
         let mut secret_b32: Option<String> = None;
-        let mut seen_keys: Vec<&str> = Vec::new();
+        let mut seen_keys: Vec<String> = Vec::new();
         let mut issuer: Option<String> = None;
         // Key URI Format default is SHA1 when `algorithm` is
         // absent; defaulting to SHA256 silently enrolls a
@@ -502,9 +709,13 @@ impl TotpAccount {
         for pair in query.split('&').filter(|p| !p.is_empty()) {
             // Never echo the pair: a malformed secret parameter
             // would leak the secret into logs via this error.
-            let (key, value) = pair
+            let (raw_key, value) = pair
                 .split_once('=')
                 .ok_or_else(|| TotpError::InvalidUri("bad parameter".into()))?;
+            // Decode the name before matching: "%64igits=8" is
+            // the digits parameter, not an unknown parameter to
+            // ignore while defaults enroll instead.
+            let key = percent_decode(raw_key)?;
             if seen_keys.contains(&key) {
                 return Err(TotpError::InvalidUri("duplicate otpauth parameter".into()));
             }
@@ -512,15 +723,15 @@ impl TotpAccount {
             // ignored while defaults enroll instead.
             if ["secret", "issuer", "algorithm", "digits", "period"]
                 .iter()
-                .any(|k| k.eq_ignore_ascii_case(key) && *k != key)
+                .any(|k| k.eq_ignore_ascii_case(&key) && *k != key)
             {
                 return Err(TotpError::InvalidUri(
                     "otpauth parameter name has wrong case".into(),
                 ));
             }
-            seen_keys.push(key);
+            seen_keys.push(key.clone());
             let value = percent_decode(value)?;
-            match key {
+            match key.as_str() {
                 "secret" => secret_b32 = Some(value),
                 "issuer" => issuer = Some(value),
                 "algorithm" => {
@@ -552,8 +763,17 @@ impl TotpAccount {
         // Label issuer and issuer parameter must agree when both
         // are present (Key URI Format): a mismatch is how a QR
         // code shows one service while enrolling another.
+        // An issuer that is present but empty/whitespace (label
+        // or parameter) must not blank out or bypass the other:
+        // "Bank:alice&issuer=" previously enrolled with issuer
+        // "" while the QR label showed Bank.
+        if label_issuer.as_deref().is_some_and(|i| i.trim().is_empty())
+            || issuer.as_deref().is_some_and(|i| i.trim().is_empty())
+        {
+            return Err(TotpError::InvalidUri("issuer is empty".into()));
+        }
         if let (Some(label_iss), Some(param_iss)) = (&label_issuer, &issuer) {
-            if !label_iss.is_empty() && label_iss != param_iss {
+            if label_iss != param_iss {
                 return Err(TotpError::InvalidUri(
                     "label issuer and issuer parameter disagree".into(),
                 ));
@@ -562,12 +782,9 @@ impl TotpAccount {
         let mut secret_b32 =
             secret_b32.ok_or_else(|| TotpError::InvalidUri("missing secret parameter".into()))?;
         let secret = base32_decode(&secret_b32);
-        // Best-effort wipe of the printed-secret copy.
-        unsafe {
-            for b in secret_b32.as_bytes_mut() {
-                std::ptr::write_volatile(b, 0);
-            }
-        }
+        // Best-effort wipe of the printed-secret copy,
+        // spare capacity included.
+        wipe_string(&mut secret_b32);
         let secret = secret?;
         Self::new(
             issuer.as_deref().or(label_issuer.as_deref()).unwrap_or(""),
@@ -591,10 +808,18 @@ impl TotpAccount {
                 percent_encode(&self.account)
             )
         };
+        // Omit the issuer parameter entirely when there is no
+        // issuer: "issuer=" is (rightly) rejected on parse as an
+        // empty-issuer forgery shape, so emitting it would make
+        // our own URI unparseable.
+        let issuer_param = if self.issuer.is_empty() {
+            String::new()
+        } else {
+            format!("&issuer={}", percent_encode(&self.issuer))
+        };
         format!(
-            "otpauth://totp/{label}?secret={}&issuer={}&algorithm={}&digits={}&period={}",
+            "otpauth://totp/{label}?secret={}{issuer_param}&algorithm={}&digits={}&period={}",
             base32_encode(&self.secret).trim_end_matches('='),
-            percent_encode(&self.issuer),
             self.algorithm.otpauth_name(),
             self.digits,
             self.period_secs,
@@ -630,20 +855,27 @@ impl TotpAccount {
         }
         if validate_digits(self.digits).is_err()
             || self.period_secs == 0
-            || self.period_secs > 3600
+            || self.period_secs > MAX_STORED_PERIOD_SECS
             || !(10..=MAX_SECRET_LEN).contains(&self.secret.len())
         {
             return VerifyOutcome::Rejected;
         }
         // An unbounded window is a CPU denial of service and a
         // guessing oracle; clamp counters and total drift
-        // (window * period) so a long period cannot make one
-        // code valid for hours.
+        // (window * period <= 300s). New enrollments cap the
+        // period at MAX_ENROLL_PERIOD_SECS, and a legacy stored
+        // period over 300s gets a zero window, so drift
+        // tolerance never extends a long-lived code further.
         let window = window
             .min(MAX_VERIFY_WINDOW)
             .min(300 / self.period_secs.max(1));
-        let cleaned: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+        // `cleaned` and each `expected` are live codes: reserve
+        // once (no realloc copies) and wipe both, spare
+        // capacity included, on every exit.
+        let mut cleaned = String::with_capacity(code.len());
+        cleaned.extend(code.chars().filter(|c| !c.is_whitespace()));
         if cleaned.len() != self.digits as usize || !cleaned.bytes().all(|b| b.is_ascii_digit()) {
+            wipe_string(&mut cleaned);
             return VerifyOutcome::Rejected;
         }
         let current = counter_at(unix_secs, self.period_secs);
@@ -651,12 +883,14 @@ impl TotpAccount {
         let end = current.saturating_add(window);
         let mut matched: Option<u64> = None;
         for counter in start..=end {
-            if let Ok(expected) = hotp(&self.secret, counter, self.digits, self.algorithm) {
+            if let Ok(mut expected) = hotp(&self.secret, counter, self.digits, self.algorithm) {
                 if constant_time_eq(expected.as_bytes(), cleaned.as_bytes()) {
                     matched = Some(counter);
                 }
+                wipe_string(&mut expected);
             }
         }
+        wipe_string(&mut cleaned);
         match matched {
             None => VerifyOutcome::Rejected,
             Some(counter) => {
@@ -740,8 +974,11 @@ impl TotpAccount {
     /// foreign-account state file is an `Err`, never a reset.
     /// On acceptance the new counter is persisted atomically
     /// *before* `Accepted` is returned; if persisting fails,
-    /// the result is `Err` (the in-memory guard still advances,
-    /// so this process will not accept the code twice).
+    /// the result is [`TotpError::AcceptedNotPersisted`] (the
+    /// in-memory guard still advances, so this process will
+    /// not accept the code twice, and the error states the
+    /// code was consumed but is not accepted). Errors before
+    /// a guess is evaluated are [`TotpError::ReplayState`].
     /// Concurrent verifiers serialize on a lock directory; a
     /// verifier that cannot get the lock fails closed.
     pub fn verify_persistent(
@@ -768,8 +1005,7 @@ impl TotpAccount {
         self.restore_last_accepted_counter(persisted)?;
         let outcome = self.verify(code, unix_secs, window);
         if let VerifyOutcome::Accepted { .. } = outcome {
-            crate::write_atomic_private(path, &self.encode_replay_state())
-                .map_err(TotpError::ReplayState)?;
+            persist_acceptance(path, &self.encode_replay_state())?;
         }
         Ok(outcome)
     }
@@ -905,6 +1141,87 @@ fn hex_decode_32(text: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+// ------------------------------------------------------------ lock ownership
+//
+// Both verifier locks (here and `crate::totp_verify`) are
+// atomically created directories. A bare directory has no
+// owner: if an operator removes a lock they believe is stale
+// while its verifier is still running, a second verifier can
+// acquire a fresh directory at the same path, and the first
+// verifier's unconditional `remove_dir` on drop would then
+// delete the *second* verifier's lock, reopening the race
+// the lock exists to close. So acquisition writes a unique
+// owner token (pid + 128 bits from the OS random source, the
+// same `foundation::tls::fill_random` the vault uses) into
+// an `owner` file inside the directory, and drop removes
+// the directory only if that file still holds our token. A
+// replaced/missing/unreadable token leaves the directory in
+// place (fail closed: a stale lock an operator must clear,
+// never another verifier's lock deleted under it).
+
+pub(crate) const LOCK_OWNER_FILE: &str = "owner";
+
+/// Claim a just-created lock directory: mint and record the
+/// owner token. On failure, removes only what this call
+/// created (the owner file if we created it, then the empty
+/// directory); a file someone else planted in the directory
+/// is left alone and keeps the lock held.
+pub(crate) fn claim_lock_dir(dir: &std::path::Path) -> Result<String, String> {
+    use std::io::Write;
+    let mut random = [0u8; 16];
+    if let Err(e) = foundation::tls::fill_random(&mut random) {
+        let _ = std::fs::remove_dir(dir);
+        return Err(format!("cannot mint lock owner token: {e}"));
+    }
+    let token = format!("{}-{}", std::process::id(), hex_encode(&random));
+    let owner_path = dir.join(LOCK_OWNER_FILE);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(&owner_path) {
+        Ok(mut file) => match file.write_all(token.as_bytes()) {
+            Ok(()) => Ok(token),
+            Err(e) => {
+                drop(file);
+                let _ = std::fs::remove_file(&owner_path);
+                let _ = std::fs::remove_dir(dir);
+                Err(format!("cannot write lock owner token: {e}"))
+            }
+        },
+        Err(e) => {
+            // Not our file (or no file): remove_dir only
+            // succeeds if the directory is still empty.
+            let _ = std::fs::remove_dir(dir);
+            Err(format!("cannot create lock owner file: {e}"))
+        }
+    }
+}
+
+/// Remove a lock directory on drop, but only while it is
+/// still ours: the owner file must hold exactly our token.
+/// Anything else (another verifier re-acquired the path, an
+/// operator is mid-cleanup, the token is unreadable) leaves
+/// the directory untouched.
+pub(crate) fn release_lock_dir(dir: &std::path::Path, token: &str) {
+    use std::io::Read;
+    let owner_path = dir.join(LOCK_OWNER_FILE);
+    let mut buf = Vec::new();
+    let read = std::fs::File::open(&owner_path).and_then(|file| {
+        // Bounded: a replaced owner file must not make drop
+        // read an unbounded file; one byte past our token
+        // already proves it is not ours.
+        file.take(token.len() as u64 + 1).read_to_end(&mut buf)
+    });
+    if read.is_ok() && buf == token.as_bytes() {
+        let _ = std::fs::remove_file(&owner_path);
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
 /// Cross-process verifier lock: an atomically created
 /// `<state>.lock` directory. Two verifiers racing the same
 /// code must not both read the old counter and both accept;
@@ -914,6 +1231,7 @@ fn hex_decode_32(text: &str) -> Option<[u8; 32]> {
 /// because expiring a live verifier's lock reopens the race.
 struct ReplayLock {
     dir: std::path::PathBuf,
+    token: String,
 }
 
 impl ReplayLock {
@@ -924,7 +1242,10 @@ impl ReplayLock {
         let dir = std::path::PathBuf::from(lock_os);
         for _ in 0..100 {
             match std::fs::create_dir(&dir) {
-                Ok(()) => return Ok(Self { dir }),
+                Ok(()) => {
+                    let token = claim_lock_dir(&dir).map_err(TotpError::ReplayState)?;
+                    return Ok(Self { dir, token });
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
@@ -945,7 +1266,7 @@ impl ReplayLock {
 
 impl Drop for ReplayLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir(&self.dir);
+        release_lock_dir(&self.dir, &self.token);
     }
 }
 
@@ -1435,5 +1756,335 @@ mod tests {
         account.restore_last_accepted_counter(Some(5)).unwrap();
         account.restore_last_accepted_counter(Some(6)).unwrap();
         assert_eq!(account.last_accepted_counter(), Some(6));
+    }
+
+    #[test]
+    fn proof25_base32_padding_and_otpauth_issuer_exact() {
+        assert_eq!(base32_decode("MY======").unwrap(), b"f");
+        assert_eq!(base32_decode("MZXW6===").unwrap(), b"foo");
+        assert_eq!(base32_decode("MZXW6YQ=").unwrap(), b"foob");
+        for bad in ["MY=", "MY====", "MY=======", "MZXW6YQ======", "MZXW6YQ=="] {
+            assert!(base32_decode(bad).is_err(), "{bad:?}");
+        }
+        let secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        for uri in [
+            format!("otpauth://totp/Bank:alice?secret={secret}&issuer="),
+            format!("otpauth://totp/Bank:alice?secret={secret}&issuer=%20"),
+            format!("otpauth://totp/%20:alice?secret={secret}"),
+            format!("otpauth://totp/Bank:alice?secret={secret}&issuer=Other"),
+        ] {
+            assert!(TotpAccount::from_otpauth_uri(&uri).is_err(), "{uri}");
+        }
+        let ok = TotpAccount::from_otpauth_uri(&format!(
+            "otpauth://totp/Bank:alice?secret={secret}&issuer=Bank"
+        ))
+        .unwrap();
+        assert_eq!(ok.issuer, "Bank");
+    }
+
+    #[test]
+    fn proof26_whitespace_padded_binding_names_refused() {
+        // Issuer/account are replay/throttle binding identity.
+        // Padding must not create a second spelling of the same
+        // identity (or silently trim into it at verify time).
+        for (issuer, account) in [
+            (" Bank", "alice"),
+            ("Bank ", "alice"),
+            ("Bank", " alice"),
+            ("Bank", "alice "),
+        ] {
+            assert!(
+                TotpAccount::new(issuer, account, vec![7u8; 20], TotpAlgorithm::Sha256, 6, 30)
+                    .is_err(),
+                "{issuer:?}/{account:?}"
+            );
+        }
+        let secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        assert!(TotpAccount::from_otpauth_uri(&format!(
+            "otpauth://totp/alice?secret={secret}&issuer=%20Bank%20"
+        ))
+        .is_err());
+    }
+
+    #[test]
+    fn proof29_otpauth_roundtrip_encoded_keys_label_padding_format_chars() {
+        // Empty-issuer account must round-trip through its own URI.
+        let acct =
+            TotpAccount::new("", "alice", vec![7u8; 20], TotpAlgorithm::Sha1, 6, 30).unwrap();
+        let reparsed = TotpAccount::from_otpauth_uri(&acct.to_otpauth_uri()).unwrap();
+        assert_eq!(reparsed.issuer, "");
+        assert_eq!(reparsed.account, "alice");
+        let secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        // Percent-encoded parameter names are the same parameters:
+        // ignoring them enrolls defaults the issuer did not intend.
+        let enc = TotpAccount::from_otpauth_uri(&format!(
+            "otpauth://totp/Bank:alice?secret={secret}&issuer=Bank&%64igits=8&period=60"
+        ))
+        .unwrap();
+        assert_eq!(enc.digits, 8);
+        assert_eq!(enc.period_secs, 60);
+        // Encoded duplicate of a plain key is still a duplicate.
+        assert!(TotpAccount::from_otpauth_uri(&format!(
+            "otpauth://totp/Bank:alice?secret={secret}&digits=6&%64igits=8"
+        ))
+        .is_err());
+        // Label padding must not silently trim into the binding identity.
+        for uri in [
+            format!("otpauth://totp/%20Bank:alice?secret={secret}"),
+            format!("otpauth://totp/Bank%20:alice?secret={secret}"),
+            format!("otpauth://totp/Bank:%20alice?secret={secret}"),
+            format!("otpauth://totp/Bank:alice%20?secret={secret}"),
+            format!("otpauth://totp/%20alice?secret={secret}"),
+        ] {
+            assert!(TotpAccount::from_otpauth_uri(&uri).is_err(), "{uri}");
+        }
+        // Bidi isolates / format / tag chars are display-spoofing in
+        // issuer/account, same list the vault enforces.
+        for bad in [
+            "\u{2066}Bank",
+            "Bank\u{2069}",
+            "\u{061c}Bank",
+            "Bank\u{00ad}",
+            "\u{180e}Bank",
+            "Bank\u{fe0f}",
+            "Bank\u{e0020}",
+        ] {
+            assert!(
+                TotpAccount::new(bad, "alice", vec![7u8; 20], TotpAlgorithm::Sha1, 6, 30).is_err(),
+                "{bad:?}"
+            );
+            assert!(
+                TotpAccount::new("Bank", bad, vec![7u8; 20], TotpAlgorithm::Sha1, 6, 30).is_err(),
+                "{bad:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof87_tests {
+    use super::*;
+
+    #[test]
+    fn proof87_extended_format_identity_refused() {
+        for bad in [
+            "Ba\u{034f}nk",
+            "Bank\u{17b4}",
+            "Bank\u{2800}",
+            "Bank\u{3164}",
+            "Bank\u{ffa0}",
+            "Bank\u{fffc}",
+        ] {
+            assert!(
+                TotpAccount::new(bad, "alice", vec![7u8; 20], TotpAlgorithm::Sha1, 6, 30).is_err(),
+                "{bad:?}"
+            );
+            assert!(
+                TotpAccount::new("Bank", bad, vec![7u8; 20], TotpAlgorithm::Sha1, 6, 30).is_err(),
+                "{bad:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof111_tests {
+    use super::*;
+
+    #[test]
+    fn proof111_issuer_account_canonical_extra_format_set_pin() {
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            let bad = format!("Ba{c}nk");
+            assert!(
+                TotpAccount::new(&bad, "alice", vec![7u8; 20], TotpAlgorithm::Sha1, 6, 30).is_err(),
+                "issuer {c:?}"
+            );
+            assert!(
+                TotpAccount::new("Bank", &bad, vec![7u8; 20], TotpAlgorithm::Sha1, 6, 30).is_err(),
+                "account {c:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod period_and_lock_tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-totp-period-lock-{name}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn enrollment_period_capped_at_120_but_stored_legacy_still_verifies() {
+        let secret = vec![7u8; 20];
+        // New enrollment: 30s and the 120s cap itself are fine,
+        // anything over the cap (including the old 3600s
+        // maximum) is refused.
+        for period in [30, MAX_ENROLL_PERIOD_SECS] {
+            assert!(
+                TotpAccount::new(
+                    "Bank",
+                    "alice",
+                    secret.clone(),
+                    TotpAlgorithm::Sha256,
+                    6,
+                    period
+                )
+                .is_ok(),
+                "period {period} must enroll"
+            );
+        }
+        for period in [MAX_ENROLL_PERIOD_SECS + 1, 3600] {
+            assert!(
+                TotpAccount::new(
+                    "Bank",
+                    "alice",
+                    secret.clone(),
+                    TotpAlgorithm::Sha256,
+                    6,
+                    period
+                )
+                .is_err(),
+                "period {period} must not enroll"
+            );
+        }
+        // Otpauth parsing is a new enrollment: same cap.
+        let b32 = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        assert!(TotpAccount::from_otpauth_uri(&format!(
+            "otpauth://totp/Bank:alice?secret={b32}&issuer=Bank&period=30"
+        ))
+        .is_ok());
+        assert!(TotpAccount::from_otpauth_uri(&format!(
+            "otpauth://totp/Bank:alice?secret={b32}&issuer=Bank&period=3600"
+        ))
+        .is_err());
+        // A stored legacy entry at the old maximum still loads
+        // through the stored-entry constructor and verifies
+        // (with the drift window clamped to zero at that
+        // period); only new enrollment is capped.
+        let mut legacy = TotpAccount::from_stored(
+            "Bank",
+            "alice",
+            secret.clone(),
+            TotpAlgorithm::Sha256,
+            6,
+            3600,
+        )
+        .unwrap();
+        let code = totp_at(&secret, 3600, 3600, 6, TotpAlgorithm::Sha256).unwrap();
+        assert_eq!(
+            legacy.verify(&code, 3600, 1),
+            VerifyOutcome::Accepted { counter: 1 }
+        );
+        assert!(TotpAccount::from_stored(
+            "Bank",
+            "alice",
+            secret,
+            TotpAlgorithm::Sha256,
+            6,
+            MAX_STORED_PERIOD_SECS + 1,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn replay_lock_drop_removes_only_its_own_lock() {
+        let dir = temp_dir("replay-lock");
+        let path = dir.join("replay.state");
+        // Normal drop: our lock directory (and token) is gone.
+        {
+            let _lock = ReplayLock::acquire(&path).unwrap();
+            assert!(dir.join("replay.state.lock").is_dir());
+        }
+        assert!(!dir.join("replay.state.lock").exists());
+        // Another verifier's lock at the same path (operator
+        // cleared ours, they re-acquired): replacing the owner
+        // token must make our drop leave their directory.
+        let lock = ReplayLock::acquire(&path).unwrap();
+        let lock_dir = dir.join("replay.state.lock");
+        std::fs::write(lock_dir.join(LOCK_OWNER_FILE), "999999-other-verifier").unwrap();
+        drop(lock);
+        assert!(
+            lock_dir.is_dir(),
+            "drop deleted another verifier's lock directory"
+        );
+        assert_eq!(
+            std::fs::read_to_string(lock_dir.join(LOCK_OWNER_FILE)).unwrap(),
+            "999999-other-verifier"
+        );
+        // A missing token is also not ours to remove.
+        std::fs::remove_file(lock_dir.join(LOCK_OWNER_FILE)).unwrap();
+        let lock = ReplayLock {
+            dir: lock_dir.clone(),
+            token: "12345-ours".to_string(),
+        };
+        drop(lock);
+        assert!(lock_dir.is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod security3_tests {
+    use super::*;
+
+    #[test]
+    fn accepted_not_persisted_is_distinct_from_pre_evaluation_state_error() {
+        // Persisting an already-consumed acceptance under a
+        // path whose parent is a regular file must fail as
+        // AcceptedNotPersisted (consumed, not accepted), never
+        // as the pre-evaluation ReplayState error callers may
+        // refund throttle accounting for.
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-totp-persist-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        let err = persist_acceptance(&blocker.join("replay.state"), b"state").unwrap_err();
+        assert!(matches!(err, TotpError::AcceptedNotPersisted(_)), "{err:?}");
+        let text = err.to_string();
+        assert!(text.contains("consumed"), "{text}");
+        assert!(text.contains("not accepted"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn base32_wipe_paths_still_decode_and_refuse() {
+        // Exercise the wiped intermediates on success and on
+        // each refusal shape; behavior must be unchanged.
+        let secret = b"12345678901234567890";
+        let encoded = base32_encode(secret);
+        assert_eq!(base32_decode(&encoded).unwrap(), secret);
+        assert_eq!(base32_decode(&encoded.to_lowercase()).unwrap(), secret);
+        assert!(base32_decode("GEZDGNBVGY3TQOJ!").is_err());
+        assert!(base32_decode("GEZ").is_err());
+        // Non-canonical trailing bits.
+        assert!(base32_decode("MZ").is_err());
     }
 }
