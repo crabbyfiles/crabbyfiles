@@ -75,6 +75,9 @@ pub struct ScConfig {
     pub display_name: String,
     pub account: String,
     pub dependencies: Vec<String>,
+    /// True when a cap or dropped token cut the output: the
+    /// config is a prefix, not the whole definition.
+    pub incomplete: bool,
 }
 
 impl Default for Startup {
@@ -111,7 +114,8 @@ pub fn parse_sc_qc(text: &str) -> ScConfig {
     // before it (or in a second service's block after it) are
     // another service's config and must not mint this one.
     let mut bound = false;
-    for line in text.lines().take(4096) {
+    let mut lines = text.lines();
+    for line in lines.by_ref().take(4096) {
         let Some((key_raw, value_raw)) = line.split_once(':') else {
             in_dependencies = false;
             continue;
@@ -120,7 +124,9 @@ pub fn parse_sc_qc(text: &str) -> ScConfig {
         if !key_raw.is_empty() && key_raw.bytes().all(|b| b == b' ') {
             if in_dependencies {
                 if let Some(value) = sc_value(value_raw) {
-                    push_sc_dependencies(&mut cfg.dependencies, value);
+                    if push_sc_dependencies(&mut cfg.dependencies, value) {
+                        cfg.incomplete = true;
+                    }
                 }
             }
             continue;
@@ -235,9 +241,16 @@ pub fn parse_sc_qc(text: &str) -> ScConfig {
             "BINARY_PATH_NAME" => cfg.binary_path = clean_exec(value),
             "DISPLAY_NAME" => cfg.display_name = clean_display(value),
             "SERVICE_START_NAME" => cfg.account = clean_account(value),
-            "DEPENDENCIES" => push_sc_dependencies(&mut cfg.dependencies, value),
+            "DEPENDENCIES" => {
+                if push_sc_dependencies(&mut cfg.dependencies, value) {
+                    cfg.incomplete = true;
+                }
+            }
             _ => {}
         }
+    }
+    if lines.next().is_some() {
+        cfg.incomplete = true;
     }
     cfg
 }
@@ -294,21 +307,32 @@ fn clean_exec(value: &str) -> String {
 /// separated, each a plausible service id. A path/flag-shaped
 /// token is dropped, never carried into the graph as a phantom
 /// dependency; tab/NBSP/double-space joins mint nothing.
-fn push_sc_dependencies(deps: &mut Vec<String>, value: &str) {
-    if value.is_empty()
-        || value.contains("  ")
-        || value.chars().any(|c| c.is_whitespace() && c != ' ')
-    {
-        return;
+/// Returns true when anything was dropped (cap or invalid
+/// token): a silently shortened dependency list presents as
+/// the whole graph edge set.
+fn push_sc_dependencies(deps: &mut Vec<String>, value: &str) -> bool {
+    if value.is_empty() {
+        return false;
     }
+    if value.contains("  ") || value.chars().any(|c| c.is_whitespace() && c != ' ') {
+        return true;
+    }
+    let mut dropped = false;
     for token in value.split(' ') {
+        if crate::validate_service_id(token).is_err() {
+            dropped = true;
+            continue;
+        }
+        if deps.iter().any(|d| d == token) {
+            continue;
+        }
         if deps.len() >= 64 {
-            break;
+            dropped = true;
+            continue;
         }
-        if crate::validate_service_id(token).is_ok() && !deps.iter().any(|d| d == token) {
-            deps.push(token.to_string());
-        }
+        deps.push(token.to_string());
     }
+    dropped
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -321,6 +345,9 @@ pub struct LaunchdPrint {
     pub state: String,
     pub program: String,
     pub last_exit_code: Option<i64>,
+    /// True when the line cap cut the block or it never closed:
+    /// fields are a prefix, not the whole job.
+    pub incomplete: bool,
 }
 
 /// Parse the interesting fields of `launchctl print system/<label>`:
@@ -343,7 +370,8 @@ pub fn parse_launchctl_print(text: &str) -> LaunchdPrint {
     // before the header, inside a nested dictionary, or in a
     // second block after the closing brace mint nothing.
     let mut depth = 0usize;
-    for raw in text.lines().take(8192) {
+    let mut lines = text.lines();
+    for raw in lines.by_ref().take(8192) {
         if depth == 0 {
             if let Some(target) = raw.strip_suffix(" = {") {
                 let plausible = target.contains('/')
@@ -493,6 +521,11 @@ pub fn parse_launchctl_print(text: &str) -> LaunchdPrint {
             _ => {}
         }
     }
+    if lines.next().is_some() || depth != 0 {
+        // Cut by the line cap, or the header block never
+        // closed: fields are a prefix, not the whole job.
+        out.incomplete = true;
+    }
     out
 }
 
@@ -519,7 +552,7 @@ enum Probe<T> {
     Failed(String),
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(test)]
 fn combine_probes<T>(id: &str, system: Probe<T>, gui: Probe<T>) -> Result<T, String> {
     match (system, gui) {
         (Probe::Found(_), Probe::Found(_)) => Err(format!(
@@ -545,8 +578,15 @@ fn combine_probes<T>(id: &str, system: Probe<T>, gui: Probe<T>) -> Result<T, Str
 /// probe failure, not evidence of absence.
 #[cfg(any(target_os = "macos", test))]
 fn launchctl_not_found(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("could not find service") || lower.contains("could not find specified service")
+    // Anchored to a line start (launchctl prints
+    // `Bad request.` then the not-found line): the phrase as
+    // a secondary clause of a permission/domain error on the
+    // same line is not evidence of absence.
+    text.lines().any(|line| {
+        let lower = line.trim().to_ascii_lowercase();
+        lower.starts_with("could not find service")
+            || lower.starts_with("could not find specified service")
+    })
 }
 
 /// Honest launchd success wording: `kill` only sends a signal,
@@ -626,7 +666,11 @@ const LAUNCHCTL_PATH: &str = "/bin/launchctl";
 /// 4 MiB capture cap verbatim into the UI/log.
 #[cfg(any(target_os = "macos", test))]
 fn sanitize_error_output(text: &str) -> String {
-    let cleaned: String = text
+    // Cap before redaction: output is capped at 512 by
+    // redact_exec, but a huge single token must not make the
+    // redaction pass itself unbounded.
+    let capped: String = text.chars().take(8192).collect();
+    let cleaned: String = capped
         .chars()
         .map(|c| {
             if c.is_control() || crate::bundle::is_format_char(c) {
@@ -679,11 +723,12 @@ fn run_capture_typed(program: &str, args: &[&str]) -> Result<String, CaptureErro
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
+        // Not-found is judged on the raw OS wording (line
+        // anchored) before sanitising folds newlines to spaces.
+        let not_found = launchctl_not_found(&String::from_utf8_lossy(&out.stderr))
+            || launchctl_not_found(&String::from_utf8_lossy(&out.stdout));
         let err = sanitize_error_output(&String::from_utf8_lossy(&out.stderr));
         let stdout = sanitize_error_output(&String::from_utf8_lossy(&out.stdout));
-        // Not-found is judged on the OS wording before it is
-        // folded into the display message.
-        let not_found = launchctl_not_found(&err) || launchctl_not_found(&stdout);
         let message = if !err.is_empty() {
             format!("{program} {}: {err}", args.join(" "))
         } else if !stdout.is_empty() {
@@ -774,6 +819,11 @@ fn launchd_detail_probe(domain: crate::LaunchdDomain, id: &str) -> Probe<Service
             "launchctl print {target}: output was not bound to that target"
         ));
     }
+    if p.incomplete {
+        return Probe::Failed(format!(
+            "launchctl print {target}: output was incomplete; refusing a partial detail"
+        ));
+    }
     Probe::Found(ServiceDetail {
         id: id.to_string(),
         description: target,
@@ -806,17 +856,6 @@ pub(crate) fn launchd_detail(
         Probe::Found(d) => Ok(d),
         Probe::NotFound(e) | Probe::Failed(e) => Err(e),
     }
-}
-
-/// Detail by bare label: probe both domains, distinguishing
-/// not-found from probe failure. Found in both is ambiguous,
-/// and found in one while the other probe failed is ambiguous
-/// too -- never silently the one job that answered.
-#[cfg(target_os = "macos")]
-pub(crate) fn launchd_detail_any_domain(id: &str) -> Result<ServiceDetail, String> {
-    let system = launchd_detail_probe(crate::LaunchdDomain::System, id);
-    let gui = launchd_detail_probe(crate::LaunchdDomain::Gui(current_uid()), id);
-    combine_probes(id, system, gui)
 }
 
 #[cfg(target_os = "macos")]
@@ -1845,9 +1884,13 @@ mod services4_resume1_tests {
         .unwrap_err();
         assert!(err.contains("could not determine"), "{err}");
         assert!(launchctl_not_found(
-            "Bad request. Could not find service \"x\" in domain for system"
+            "Bad request.\nCould not find service \"x\" in domain for system"
         ));
         assert!(!launchctl_not_found("Operation not permitted"));
+        // Phrase as a secondary clause is not absence evidence.
+        assert!(!launchctl_not_found(
+            "Operation not permitted; could not find service \"x\" either"
+        ));
         assert!(!launchctl_not_found(""));
     }
 
@@ -1873,5 +1916,41 @@ mod services4_resume1_tests {
         // Cap is enforced during enumeration, before the push.
         assert!(scm_accept_id(&mut seen, "Other", 8192, 8192).is_err());
         assert!(scm_accept_id(&mut seen, "Other", 8191, 8192).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod services5_resume1_tests {
+    use super::*;
+
+    #[test]
+    fn sc_qc_incomplete_on_dropped_dependencies_and_cap() {
+        let deps: Vec<String> = (0..65).map(|i| format!("DEP{i}")).collect();
+        let text = format!(
+            "SERVICE_NAME: Spooler\n        DEPENDENCIES       : {}\n",
+            deps.join(" ")
+        );
+        let cfg = parse_sc_qc(&text);
+        assert!(cfg.incomplete);
+        assert_eq!(cfg.dependencies.len(), 64);
+
+        let mut text = String::from("SERVICE_NAME: Spooler\n");
+        for _ in 0..4096 {
+            text.push_str("        TYPE               : 110  WIN32_OWN_PROCESS\n");
+        }
+        assert!(parse_sc_qc(&text).incomplete);
+    }
+
+    #[test]
+    fn launchctl_print_incomplete_unterminated_and_error_cap() {
+        let p = parse_launchctl_print(
+            "system/com.example.daemon = {\n\tstate = running\n\tpid = 412\n",
+        );
+        assert!(p.incomplete);
+        assert_eq!(p.pid, Some(412));
+
+        let huge = "x".repeat(100_000);
+        let out = sanitize_error_output(&huge);
+        assert!(out.chars().count() <= 512);
     }
 }
