@@ -913,7 +913,12 @@ fn scan_line(sc: &mut Scanner, line: &str, base: usize, line_no: usize) {
         let mut runs: Vec<(usize, usize)> = Vec::new();
         let mut j = 0usize;
         while j < b.len() {
-            if b[j] == b'`' {
+            // An escaped backtick is literal text, not a
+            // code-span delimiter (proof31: \`...\` hid an
+            // unsafe-scheme link and reported clean).
+            if b[j] == b'\\' && b.get(j + 1).is_some_and(u8::is_ascii_punctuation) {
+                j += 2;
+            } else if b[j] == b'`' {
                 let start = j;
                 while j < b.len() && b[j] == b'`' {
                     j += 1;

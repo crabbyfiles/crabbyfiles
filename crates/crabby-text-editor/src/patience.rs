@@ -45,6 +45,10 @@ pub const MAX_DIFF_LINES: usize = 20_000;
 pub const MAX_DIFF_DEPTH: usize = 64;
 /// Cap on LCS table cells for fallback/char diff.
 pub const MAX_LCS_CELLS: usize = 4_000_000;
+/// Cap on LCS comparison bytes: the cell cap alone let
+/// 2,000 x 2,000 cells of 10 KB lines do ~40 GB of memcmp
+/// (proof31). Past this bound the region degrades coarse.
+pub const MAX_LCS_COMPARE_BYTES: usize = 64 * 1024 * 1024;
 /// Cap on chars per side for [`char_diff`].
 pub const MAX_CHAR_DIFF_CHARS: usize = 2_000;
 
@@ -307,6 +311,24 @@ impl Ctx<'_> {
         }
         let cells = (ol + 1).checked_mul(nl + 1).unwrap_or(usize::MAX);
         if cells > MAX_LCS_CELLS {
+            self.emit_coarse(o, n);
+            return;
+        }
+        // Charge comparison bytes, not just cells: each
+        // cell compares whole lines, so worst-case memcmp
+        // is bounded by min(nl * old_bytes, ol * new_bytes).
+        let old_bytes: usize = self.old[o.clone()]
+            .iter()
+            .map(|l| l.len())
+            .fold(0usize, usize::saturating_add);
+        let new_bytes: usize = self.new[n.clone()]
+            .iter()
+            .map(|l| l.len())
+            .fold(0usize, usize::saturating_add);
+        let compare_bound = nl
+            .saturating_mul(old_bytes)
+            .min(ol.saturating_mul(new_bytes));
+        if compare_bound > MAX_LCS_COMPARE_BYTES {
             self.emit_coarse(o, n);
             return;
         }
@@ -595,6 +617,15 @@ pub fn choose_algorithm(old: &str, new: &str) -> (DiffAlgorithm, String) {
                 "texts differ only in trailing newline".into(),
             );
         }
+        // A truncated diff only examined the capped prefix
+        // (proof31: a difference past the line cap read as
+        // "identical").
+        if best.truncated && old != new {
+            return (
+                DiffAlgorithm::Patience,
+                "texts agree within the capped prefix; any difference is past the line cap".into(),
+            );
+        }
         return (
             DiffAlgorithm::Patience,
             "texts are identical; any algorithm agrees".into(),
@@ -733,13 +764,23 @@ pub fn char_diff(old: &str, new: &str) -> CharDiff {
 /// Similarity ratio 0..=100: equal lines over the larger side.
 /// 100 = identical line sets in order (per patience anchors).
 pub fn similarity_percent(old: &str, new: &str) -> usize {
+    if old == new {
+        return 100;
+    }
     let diff = patience_diff(old, new);
     let s = diff.stats();
     let denom = diff.old_lines.len().max(diff.new_lines.len());
     if denom == 0 {
         return 100;
     }
-    (s.equal * 100 / denom).min(100)
+    let percent = (s.equal * 100 / denom).min(100);
+    // A truncated scan never examined the tail, so it
+    // cannot claim 100 (proof31).
+    if diff.truncated {
+        percent.min(99)
+    } else {
+        percent
+    }
 }
 
 #[cfg(test)]

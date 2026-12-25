@@ -440,11 +440,34 @@ pub fn detect_moves(old: &[&str], new: &[&str], ops: &[HOp]) -> Vec<MovedBlock> 
     if deleted.is_empty() || inserted.is_empty() {
         return Vec::new();
     }
-    // Index inserted positions by line text for candidate starts.
-    let mut by_line: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
-    for (pos, &ni) in inserted.iter().enumerate() {
-        if let Some(line) = new.get(ni) {
-            by_line.entry(line).or_default().push(pos);
+    // Intern referenced lines once (proof31: extension
+    // compared whole lines per step, so MAX_MOVE_WORK
+    // bounded steps, not compared bytes — 2 KB lines made
+    // the scan ~2 GB of memcmp, and the exhausted budget
+    // then starved the greedy pass). Hashing each line
+    // once makes every step O(1), like refine_pair.
+    let mut intern: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    let mut intern_line = |line: &str| -> u32 {
+        if let Some(&id) = intern.get(line) {
+            return id;
+        }
+        let id = intern.len() as u32;
+        intern.insert(line.to_string(), id);
+        id
+    };
+    let deleted_ids: Vec<Option<u32>> = deleted
+        .iter()
+        .map(|&oi| old.get(oi).map(|line| intern_line(line)))
+        .collect();
+    let inserted_ids: Vec<Option<u32>> = inserted
+        .iter()
+        .map(|&ni| new.get(ni).map(|line| intern_line(line)))
+        .collect();
+    // Index inserted positions by line id for candidate starts.
+    let mut by_line: std::collections::HashMap<u32, Vec<usize>> = std::collections::HashMap::new();
+    for (pos, id) in inserted_ids.iter().enumerate() {
+        if let Some(id) = id {
+            by_line.entry(*id).or_default().push(pos);
         }
     }
     // Find longest common contiguous blocks (contiguous in both
@@ -460,7 +483,10 @@ pub fn detect_moves(old: &[&str], new: &[&str], ops: &[HOp]) -> Vec<MovedBlock> 
     let mut work = 0usize;
     'scan: for (d_pos, &oi) in deleted.iter().enumerate() {
         let Some(line) = old.get(oi) else { continue };
-        let Some(starts) = by_line.get(line) else {
+        let Some(id) = deleted_ids[d_pos] else {
+            continue;
+        };
+        let Some(starts) = by_line.get(&id) else {
             continue;
         };
         for &i_pos in starts.iter().take(64) {
@@ -469,8 +495,8 @@ pub fn detect_moves(old: &[&str], new: &[&str], ops: &[HOp]) -> Vec<MovedBlock> 
                 && i_pos + len < inserted.len()
                 && deleted[d_pos + len] == oi + len
                 && inserted[i_pos + len] == inserted[i_pos] + len
-                && old.get(deleted[d_pos + len]).is_some()
-                && old.get(deleted[d_pos + len]) == new.get(inserted[i_pos + len])
+                && deleted_ids[d_pos + len].is_some()
+                && deleted_ids[d_pos + len] == inserted_ids[i_pos + len]
             {
                 len += 1;
                 work += 1;
@@ -493,11 +519,15 @@ pub fn detect_moves(old: &[&str], new: &[&str], ops: &[HOp]) -> Vec<MovedBlock> 
     let mut used_d = vec![false; deleted.len()];
     let mut used_i = vec![false; inserted.len()];
     let mut moves = Vec::new();
+    // Greedy gets its own budget: sharing the scan budget
+    // meant a scan that hit the cap returned no moves at
+    // all, however good its candidates were (proof31).
+    let mut greedy_work = 0usize;
     for cand in cands {
-        if moves.len() >= MAX_MOVES || work >= MAX_MOVE_WORK {
+        if moves.len() >= MAX_MOVES || greedy_work >= MAX_MOVE_WORK {
             break;
         }
-        work = work.saturating_add(cand.len);
+        greedy_work = greedy_work.saturating_add(cand.len);
         if (0..cand.len).any(|k| used_d[cand.d_pos + k] || used_i[cand.i_pos + k]) {
             continue;
         }

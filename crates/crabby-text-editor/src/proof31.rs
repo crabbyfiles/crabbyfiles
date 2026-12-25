@@ -42,23 +42,11 @@ mod tests {
         // Ours removes b's trailing newline; theirs deletes
         // b. Neither touched a's terminator, but the final
         // trailing-state selection ate it: clean "a".
-        let out = merge3(
-            "a\nb\n",
-            "a\nb",
-            "a\n",
-            &MergeOptions::default(),
-        )
-        .unwrap();
+        let out = merge3("a\nb\n", "a\nb", "a\n", &MergeOptions::default()).unwrap();
         assert!(out.is_clean(), "{out:?}");
         assert_eq!(out.text, "a\n");
         // Mirror: theirs removes the newline, ours deletes.
-        let out = merge3(
-            "a\nb\n",
-            "a\n",
-            "a\nb",
-            &MergeOptions::default(),
-        )
-        .unwrap();
+        let out = merge3("a\nb\n", "a\n", "a\nb", &MergeOptions::default()).unwrap();
         assert!(out.is_clean(), "{out:?}");
         assert_eq!(out.text, "a\n");
     }
@@ -254,6 +242,11 @@ mod tests {
             assert_eq!(prev_grapheme(text, next), at);
             at = next;
         }
+        // Flag pair + ZWJ + b: backward landed inside the
+        // flag, forward stopped after it.
+        let text = "\u{1f1fa}\u{1f1f8}\u{200d}b";
+        assert_eq!(next_grapheme(text, 0), text.len());
+        assert_eq!(prev_grapheme(text, text.len()), 0);
     }
 
     #[test]
@@ -308,7 +301,11 @@ mod tests {
         // Guard: a real third-argument format string renames.
         let text = "let count = 1;\nassert_eq!(other, 2, \"{count}\");\n";
         let preview = rename_preview(text, "count", "total", Language::Rust).unwrap();
-        assert!(preview.new_text.contains("\"{total}\""), "{}", preview.new_text);
+        assert!(
+            preview.new_text.contains("\"{total}\""),
+            "{}",
+            preview.new_text
+        );
     }
 
     #[test]
@@ -384,14 +381,10 @@ mod tests {
         let mut recorder = MacroRecorder::new();
         recorder.start("a").unwrap();
         assert!(recorder
-            .record(MacroEvent::KeySequence(
-                "x".repeat(MAX_MACRO_INSERT_BYTES)
-            ))
+            .record(MacroEvent::KeySequence("x".repeat(MAX_MACRO_INSERT_BYTES)))
             .unwrap());
         assert!(recorder
-            .record(MacroEvent::KeySequence(
-                "x".repeat(MAX_MACRO_INSERT_BYTES)
-            ))
+            .record(MacroEvent::KeySequence("x".repeat(MAX_MACRO_INSERT_BYTES)))
             .is_err());
         // LastChange had the same aggregate gap.
         let mut last = LastChange::new();

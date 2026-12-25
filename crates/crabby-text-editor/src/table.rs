@@ -66,6 +66,11 @@ pub struct Table {
     pub diagnostics: Vec<TableDiagnostic>,
     /// A cap stopped the parse; rows are a prefix.
     pub truncated: bool,
+    /// Diagnostics past [`MAX_TABLE_DIAGNOSTICS`] were
+    /// dropped; rows may still be complete (proof31:
+    /// diagnostic overflow set `truncated`, falsely
+    /// claiming the rows were a prefix).
+    pub diagnostics_truncated: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -91,6 +96,7 @@ pub struct TableReport {
     pub ragged_rows: usize,
     pub diagnostics: usize,
     pub truncated: bool,
+    pub diagnostics_truncated: bool,
     pub delimiter: char,
     /// Columns where every non-empty cell is numeric.
     pub numeric_columns: usize,
@@ -302,7 +308,7 @@ fn push_diag(table: &mut Table, kind: TableDiagKind, row: usize, message: &str) 
             message: message.to_string(),
         });
     } else {
-        table.truncated = true;
+        table.diagnostics_truncated = true;
     }
 }
 
@@ -565,6 +571,7 @@ impl Table {
                 delimiter: self.delimiter,
                 diagnostics: Vec::new(),
                 truncated: true,
+                diagnostics_truncated: false,
             };
         }
         let mut rows = Vec::with_capacity(cols);
@@ -580,6 +587,7 @@ impl Table {
             delimiter: self.delimiter,
             diagnostics: Vec::new(),
             truncated: self.truncated,
+            diagnostics_truncated: self.diagnostics_truncated,
         }
     }
 
@@ -697,6 +705,7 @@ impl Table {
                 .count(),
             diagnostics: self.diagnostics.len(),
             truncated: self.truncated,
+            diagnostics_truncated: self.diagnostics_truncated,
             delimiter: self.delimiter,
             numeric_columns,
             empty_cells,

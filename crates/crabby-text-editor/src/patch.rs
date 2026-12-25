@@ -566,11 +566,14 @@ pub fn parse_patch(text: &str) -> Result<Patch, String> {
             if let Some(body) = lines.get(i) {
                 // A context line here is just as stray: the
                 // header counts said the hunk was complete.
+                // A context line whose content is only
+                // spaces is still a context line (proof31:
+                // trimming dropped it silently).
                 let stray = (body.starts_with('+') && !body.starts_with("+++ "))
                     || (body.starts_with('-')
                         && !body.starts_with("--- ")
                         && !body.starts_with("-- "))
-                    || (body.starts_with(' ') && body.trim().len() > 0);
+                    || (body.starts_with(' ') && body.len() > 1);
                 if stray {
                     return Err(format!(
                         "patch line {}: body line after a complete hunk (header counts too small)",
@@ -625,7 +628,7 @@ pub fn parse_patch(text: &str) -> Result<Patch, String> {
         if current.as_ref().is_some_and(|f| !f.hunks.is_empty()) {
             let stray = (line.starts_with('+') && !line.starts_with("+++ "))
                 || (line.starts_with('-') && !line.starts_with("--- ") && !line.starts_with("-- "))
-                || (line.starts_with(' ') && !line.trim().is_empty());
+                || (line.starts_with(' ') && line.len() > 1);
             if stray {
                 return Err(format!(
                     "patch line {lineno}: body line after a complete hunk (header counts too small)"

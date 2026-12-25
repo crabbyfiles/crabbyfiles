@@ -113,8 +113,72 @@ fn is_iso_date(s: &str) -> bool {
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return false;
     }
-    // Optional time suffix: `T` or space then HH:MM.
-    bytes.len() == 10 || matches!(bytes[10], b'T' | b' ')
+    if bytes.len() == 10 {
+        return true;
+    }
+    // Optional time suffix: `T` or space then HH:MM with
+    // optional :SS, fraction, and zone. The suffix was
+    // never validated (proof31: `2024-01-01Tgarbage`
+    // classified as Date).
+    if !matches!(bytes[10], b'T' | b' ') {
+        return false;
+    }
+    let time = &s[11..];
+    let tb = time.as_bytes();
+    let two = |i: usize| -> Option<u32> {
+        let a = *tb.get(i)?;
+        let b = *tb.get(i + 1)?;
+        if a.is_ascii_digit() && b.is_ascii_digit() {
+            Some((a - b'0') as u32 * 10 + (b - b'0') as u32)
+        } else {
+            None
+        }
+    };
+    let Some(hour) = two(0) else { return false };
+    if hour > 23 || tb.get(2) != Some(&b':') {
+        return false;
+    }
+    let Some(minute) = two(3) else { return false };
+    if minute > 59 {
+        return false;
+    }
+    let mut i = 5;
+    if tb.get(i) == Some(&b':') {
+        let Some(second) = two(i + 1) else {
+            return false;
+        };
+        if second > 60 {
+            return false;
+        }
+        i += 3;
+        if tb.get(i) == Some(&b'.') {
+            i += 1;
+            let start = i;
+            while tb.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+            if i == start {
+                return false;
+            }
+        }
+    }
+    match tb.get(i) {
+        None => true,
+        Some(b'Z') => i + 1 == tb.len(),
+        Some(b'+') | Some(b'-') => {
+            // ±HH:MM or ±HHMM or ±HH
+            let rest = &time[i + 1..];
+            let rb = rest.as_bytes();
+            let digits = |r: &[u8]| r.iter().all(u8::is_ascii_digit);
+            match rb.len() {
+                2 => digits(rb),
+                4 => digits(rb),
+                5 => rb[2] == b':' && digits(&rb[..2]) && digits(&rb[3..]),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -342,6 +406,12 @@ pub fn fill_series(
     }
     if col >= MAX_TABLE_COLS {
         return Err(format!("column index {col} out of range"));
+    }
+    if count == 0 {
+        // Filling zero cells is a no-op (proof31: it
+        // materialised empty rows and widened every row
+        // to the target column).
+        return Ok(table.clone());
     }
     check_shape(
         row.saturating_add(count).max(table.row_count()),
@@ -671,6 +741,7 @@ pub fn group_by(
         delimiter: table.delimiter,
         diagnostics: Vec::new(),
         truncated: table.truncated,
+        diagnostics_truncated: table.diagnostics_truncated,
     })
 }
 
@@ -757,6 +828,7 @@ pub fn pivot(
         delimiter: table.delimiter,
         diagnostics: Vec::new(),
         truncated: table.truncated,
+        diagnostics_truncated: table.diagnostics_truncated,
     })
 }
 
@@ -864,6 +936,7 @@ pub fn join(
         delimiter: left.delimiter,
         diagnostics: Vec::new(),
         truncated: left.truncated || right.truncated,
+        diagnostics_truncated: left.diagnostics_truncated || right.diagnostics_truncated,
     })
 }
 
@@ -2028,6 +2101,18 @@ pub fn computed_column(
                 .map_err(|_| ()),
         )
     };
+    // No data rows: there is no cell to carry `#ERR` or
+    // the computed value, so a failing constant formula
+    // reported clean success and an empty table silently
+    // dropped the requested column (proof31).
+    if out.rows.len() <= start {
+        if out.rows.is_empty() {
+            return Err("computed column needs at least one row".to_string());
+        }
+        if matches!(constant, Some(Err(()))) {
+            return Err("formula does not evaluate".to_string());
+        }
+    }
     let mut errors = 0usize;
     // Total range work across rows is budgeted too: a
     // per-row cap times the row cap was still tens of
@@ -2351,6 +2436,7 @@ mod tests {
             delimiter: ',',
             diagnostics: Vec::new(),
             truncated: false,
+            diagnostics_truncated: false,
         };
         let repeated = format!("SUM({})", vec!["A1:J1000"; 20].join(","));
         assert!(eval_formula(&table, &repeated, 0, 0).is_err());
@@ -2368,6 +2454,7 @@ mod tests {
             delimiter: ',',
             diagnostics: Vec::new(),
             truncated: false,
+            diagnostics_truncated: false,
         };
         let schema = infer_schema(&table, false);
         assert_eq!(schema.len(), 64);

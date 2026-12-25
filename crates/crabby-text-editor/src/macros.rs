@@ -164,13 +164,7 @@ impl Macro {
     }
 
     pub fn insert_bytes(&self) -> usize {
-        self.events
-            .iter()
-            .map(|e| match e {
-                MacroEvent::Insert(t) => t.len(),
-                _ => 0,
-            })
-            .sum()
+        self.events.iter().map(payload_bytes).sum()
     }
 
     /// Counts-only summary (`12 events, 40 insert bytes, 1
@@ -191,6 +185,17 @@ impl Macro {
             self.events.len(),
             self.insert_bytes()
         )
+    }
+}
+
+/// Retained text payload of one event. KeySequence bytes
+/// count toward the same aggregate cap as Insert bytes
+/// (proof31: only Insert was aggregated, so a recording
+/// could retain ~1 GiB of key-sequence payload).
+fn payload_bytes(event: &MacroEvent) -> usize {
+    match event {
+        MacroEvent::Insert(t) | MacroEvent::KeySequence(t) => t.len(),
+        _ => 0,
     }
 }
 
@@ -346,12 +351,13 @@ impl MacroRecorder {
             self.recording = None;
             return Err("macro event cap exceeded; recording discarded".into());
         }
-        if let MacroEvent::Insert(text) = &event {
-            if self.insert_bytes + text.len() > MAX_MACRO_INSERT_BYTES {
+        let payload = payload_bytes(&event);
+        if payload > 0 {
+            if self.insert_bytes + payload > MAX_MACRO_INSERT_BYTES {
                 self.recording = None;
                 return Err("macro insert cap exceeded; recording discarded".into());
             }
-            self.insert_bytes += text.len();
+            self.insert_bytes += payload;
         }
         validate_event(&event)?;
         macro_.events.push(event);
@@ -1254,10 +1260,7 @@ impl LastChange {
         // replay a stale edit).
         let insert_bytes: usize = events
             .iter()
-            .map(|e| match e {
-                MacroEvent::Insert(text) => text.len(),
-                _ => 0,
-            })
+            .map(payload_bytes)
             .fold(0usize, usize::saturating_add);
         if events.len() > MAX_MACRO_EVENTS
             || insert_bytes > MAX_MACRO_INSERT_BYTES

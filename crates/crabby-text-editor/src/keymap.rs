@@ -1376,6 +1376,22 @@ pub fn plan_vim(input: &str, start: VimMode) -> Result<KeymapPlan, String> {
                 before: c == 'P',
                 count: n,
             }),
+            // Visual u/U/~ are case operators on the
+            // selection (proof31: visual u planned Undo).
+            'u' | 'U' | '~' if mode == VimMode::Visual || mode == VimMode::VisualLine => {
+                let operator = match c {
+                    'u' => Operator::LowerCase,
+                    'U' => Operator::UpperCase,
+                    _ => Operator::ToggleCase,
+                };
+                plan.actions.push(PlannedAction::Operate {
+                    operator,
+                    target: Target::Selection,
+                    count: n,
+                    register: register.take(),
+                });
+                mode = VimMode::Normal;
+            }
             'u' => plan.actions.push(PlannedAction::Undo),
             '.' => plan.actions.push(PlannedAction::RepeatLastChange),
             '~' => plan

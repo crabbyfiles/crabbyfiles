@@ -394,6 +394,7 @@ mod tests {
             delimiter: ',',
             diagnostics: Vec::new(),
             truncated: false,
+            diagnostics_truncated: false,
         };
         let t = Instant::now();
         let r = computed_column(&table, false, "x", "SUM($A$1:$J$1000)/0");
@@ -413,6 +414,7 @@ mod tests {
             delimiter: ',',
             diagnostics: Vec::new(),
             truncated: false,
+            diagnostics_truncated: false,
         };
         let mut formula = "IF(1<2,".repeat(60);
         formula.push_str(&vec!["1"; 1_000].join("+"));

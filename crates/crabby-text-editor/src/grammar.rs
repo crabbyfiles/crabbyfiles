@@ -221,16 +221,41 @@ fn code_ranges(text: &str) -> Vec<(usize, usize)> {
             // Opening/closing marker line: covered by the
             // fence range (or the unclosed-fence tail below).
         } else if in_fence.is_none() {
-            // Inline code: pairs of backticks on one line.
+            // Inline code: backtick delimiter runs on one
+            // line; the closing run must match the opening
+            // run's length (proof31: ``...`` paired single
+            // backticks, leaving the contents as prose).
             let bytes = line.as_bytes();
             let mut i = 0usize;
             while i < bytes.len() {
                 if bytes[i] == b'`' {
-                    if let Some(close) = line[i + 1..].find('`') {
-                        ranges.push((offset + i, offset + i + 1 + close + 1));
-                        i += close + 2;
-                        continue;
+                    let open = i;
+                    while i < bytes.len() && bytes[i] == b'`' {
+                        i += 1;
                     }
+                    let run = i - open;
+                    // Find a closing run of exactly `run`.
+                    let mut j = i;
+                    let mut closed = None;
+                    while j < bytes.len() {
+                        if bytes[j] == b'`' {
+                            let start = j;
+                            while j < bytes.len() && bytes[j] == b'`' {
+                                j += 1;
+                            }
+                            if j - start == run {
+                                closed = Some(j);
+                                break;
+                            }
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    if let Some(end) = closed {
+                        ranges.push((offset + open, offset + end));
+                        i = end;
+                    }
+                    continue;
                 }
                 i += 1;
             }

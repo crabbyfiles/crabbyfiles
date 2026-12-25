@@ -131,9 +131,19 @@ pub fn audit_utf8(bytes: &[u8]) -> Utf8Audit {
                 let (lead_bad, overlong) = match b {
                     0xC0 | 0xC1 => (true, true),
                     0xF5..=0xF7 => (true, false),
-                    0xE0 => (second.is_some_and(|cb| cb < 0xA0), true),
+                    // Overlong requires a continuation byte
+                    // in the restricted range (proof31:
+                    // E0 41 invented an overlong sequence;
+                    // 0x41 is not a continuation at all).
+                    0xE0 => (
+                        second.is_some_and(|cb| cb < 0xA0),
+                        second.is_some_and(|cb| (0x80..0xA0).contains(&cb)),
+                    ),
                     0xED => (second.is_some_and(|cb| cb > 0x9F), false),
-                    0xF0 => (second.is_some_and(|cb| cb < 0x90), true),
+                    0xF0 => (
+                        second.is_some_and(|cb| cb < 0x90),
+                        second.is_some_and(|cb| (0x80..0x90).contains(&cb)),
+                    ),
                     0xF4 => (second.is_some_and(|cb| cb > 0x8F), false),
                     _ => (false, false),
                 };

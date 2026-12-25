@@ -425,15 +425,20 @@ fn rust_format_context(text: &str, start: usize) -> bool {
         "bail",
         "anyhow",
     ];
-    const FORMAT_AFTER_COMMA: &[&str] = &[
-        "write",
-        "writeln",
-        "assert",
-        "debug_assert",
-        "assert_eq",
-        "assert_ne",
-        "debug_assert_eq",
-        "debug_assert_ne",
+    // Format string position: write!/assert! take it as
+    // the second argument (after one top-level comma);
+    // assert_eq!/assert_ne! as the optional third
+    // (proof31: the second argument is a compared value,
+    // and rename rewrote inside that string literal).
+    const FORMAT_AFTER_COMMA: &[(&str, usize)] = &[
+        ("write", 1),
+        ("writeln", 1),
+        ("assert", 1),
+        ("debug_assert", 1),
+        ("assert_eq", 2),
+        ("assert_ne", 2),
+        ("debug_assert_eq", 2),
+        ("debug_assert_ne", 2),
     ];
     let before = &text[..start];
     let seg_start = before.rfind(';').map_or(0, |p| p + 1);
@@ -465,19 +470,13 @@ fn rust_format_context(text: &str, start: usize) -> bool {
                 if FORMAT_FIRST.contains(&name) && trimmed.is_empty() {
                     return true;
                 }
-                if (FORMAT_FIRST.contains(&name) || FORMAT_AFTER_COMMA.contains(&name))
-                    && trimmed.ends_with(',')
-                    && bracket_depth(inner) == 0
-                {
-                    // write!/assert! shape: format string
-                    // after a top-level comma. (For
-                    // FORMAT_FIRST macros a string after a
-                    // comma is an argument, not the format
-                    // string — but then it is not directly
-                    // after the comma in a way this segment
-                    // scan can prove; the previous behaviour
-                    // is kept only for the after-comma list.)
-                    return FORMAT_AFTER_COMMA.contains(&name);
+                if trimmed.ends_with(',') && bracket_depth(inner) == 0 {
+                    // Format string directly after the
+                    // macro's format-position comma.
+                    if let Some(&(_, commas)) = FORMAT_AFTER_COMMA.iter().find(|(n, _)| *n == name)
+                    {
+                        return top_level_commas(inner) == commas;
+                    }
                 }
             }
         }
@@ -509,6 +508,33 @@ fn bracket_depth(s: &str) -> i64 {
         j += c.len_utf8();
     }
     depth
+}
+
+/// Top-level commas in `s` (depth 0, outside strings and
+/// line comments).
+fn top_level_commas(s: &str) -> usize {
+    let mut depth = 0i64;
+    let mut commas = 0usize;
+    let mut j = 0usize;
+    while j < s.len() {
+        let c = s[j..].chars().next().unwrap();
+        match c {
+            '"' => {
+                j = skip_quoted(s, j, '"');
+                continue;
+            }
+            '/' if s[j..].starts_with("//") => {
+                j = s[j..].find('\n').map_or(s.len(), |e| j + e);
+                continue;
+            }
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => commas += 1,
+            _ => {}
+        }
+        j += c.len_utf8();
+    }
+    commas
 }
 
 /// Carve Rust format captures in body `from..to`:

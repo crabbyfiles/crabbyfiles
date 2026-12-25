@@ -880,7 +880,9 @@ fn outline_line(lang: Language, raw: &str) -> Option<(String, SymbolKind, usize)
     if lang != Language::Markdown
         && (s.starts_with("//")
             || s.starts_with("/*")
-            || s.starts_with('*')
+            // CSS `*` is the universal selector, not a
+            // block-comment continuation (proof31).
+            || (s.starts_with('*') && lang != Language::Css)
             || s.starts_with("<!--")
             || (s.starts_with('#')
                 && matches!(
