@@ -41418,4 +41418,238 @@ mod proof223b_tests {
             "PNG eXIf TransferRange component cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof300_heif_icc_v2_chad_rig0_tags() {
+        // The version 4 element types a version 2
+        // profile states none of are gated by element
+        // type (proof293-296, 299), but two version 4
+        // tags carry element types version 2 already
+        // states: chromaticAdaptationTag (chad, an
+        // sf32 matrix adapting the media white to the
+        // D50 PCS, a version 4 construction) and
+        // perceptualRenderingIntentGamutTag (rig0, a
+        // sig naming the version 4 perceptual
+        // reference medium gamut). Neither tag is in
+        // the version 2 tag list, so a version 2
+        // profile states neither, although their
+        // element types state there under other tags.
+        // Version 4 states both as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let desc = |text: &[u8]| {
+            let mut e = b"desc".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&((text.len() + 1) as u32).to_be_bytes());
+            e.extend_from_slice(text);
+            e.push(0);
+            e
+        };
+        let v2_base: Vec<(&[u8; 4], Vec<u8>)> = vec![
+            (b"desc", desc(b"test")),
+            (b"cprt", desc(b"test")),
+            (b"wtpt", p234_d50()),
+        ];
+        let with = |sig: &'static [u8; 4], element: Vec<u8>| {
+            let mut tags = p236_joined(&[v2_base.clone(), p236_matrix()]);
+            tags.push((sig, element));
+            p234_icc(&tags)
+        };
+        let v2 = |profile: &[u8]| {
+            let mut p = profile.to_vec();
+            p[8] = 2;
+            p[9] = 0x10;
+            p
+        };
+        let rig0 = {
+            let mut e = b"sig ".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(b"prmg");
+            e
+        };
+        add(
+            &v2(&p234_icc(&p236_joined(&[v2_base.clone(), p236_matrix()]))),
+            true,
+            "pin: v2 matrix base",
+        );
+        for (sig, element, pin_label, label) in [
+            (
+                b"chad" as &'static [u8; 4],
+                p237_sf32_identity(),
+                "pin: v4 chad",
+                "v2 chad",
+            ),
+            (b"rig0", rig0, "pin: v4 rig0", "v2 rig0"),
+        ] {
+            let profile = with(sig, element);
+            add(&profile, true, pin_label);
+            add(&v2(&profile), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "HEIF ICC v2 chad/rig0 tag cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof300_png_exif_primary_chromaticities_components() {
+        // PrimaryChromaticities states the CIE xy
+        // chromaticities of the image's red, green,
+        // and blue primaries: three colour components,
+        // as TransferRange states their black/white
+        // pairs (proof299). Beside a stated
+        // SamplesPerPixel below three, or a stated
+        // one-component photometric (gray 0/1,
+        // palette 3), it states primaries the other
+        // tags deny. Alone, and beside a
+        // three-component photometric or at least
+        // three samples, it states as before;
+        // WhitePoint, a single white chromaticity,
+        // states beside gray as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let sh = |value: u16| {
+            let mut field = [0u8; 4];
+            field[..2].copy_from_slice(&value.to_le_bytes());
+            field
+        };
+        // Entries in tag order: Photometric-
+        // Interpretation, SamplesPerPixel, then
+        // WhitePoint or PrimaryChromaticities, its
+        // rationals after the IFD.
+        let case = |photometric: Option<u16>, spp: Option<u16>, white: bool| {
+            let mut entries = Vec::new();
+            if let Some(value) = photometric {
+                entries.push(entry(0x0106, 3, 1, sh(value)));
+            }
+            if let Some(value) = spp {
+                entries.push(entry(0x0115, 3, 1, sh(value)));
+            }
+            let at = 8 + 2 + 12 * (entries.len() + 1) + 4;
+            let pairs: &[(u32, u32)] = if white {
+                &[(3127, 10000), (3290, 10000)]
+            } else {
+                &[
+                    (6400, 10000),
+                    (3300, 10000),
+                    (3000, 10000),
+                    (6000, 10000),
+                    (1500, 10000),
+                    (600, 10000),
+                ]
+            };
+            entries.push(entry(
+                if white { 0x013E } else { 0x013F },
+                5,
+                pairs.len() as u32,
+                (at as u32).to_le_bytes(),
+            ));
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for e in &entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            for (num, den) in pairs {
+                d.extend_from_slice(&num.to_le_bytes());
+                d.extend_from_slice(&den.to_le_bytes());
+            }
+            rgb(d)
+        };
+        for (photometric, spp, white, label) in [
+            (None, None, false, "pin: PrimaryChromaticities alone"),
+            (
+                Some(2),
+                Some(3),
+                false,
+                "pin: PrimaryChromaticities RGB SPP3",
+            ),
+            (
+                Some(6),
+                Some(3),
+                false,
+                "pin: PrimaryChromaticities YCbCr SPP3",
+            ),
+            (
+                Some(2),
+                Some(4),
+                false,
+                "pin: PrimaryChromaticities RGB SPP4",
+            ),
+            (None, Some(3), false, "pin: PrimaryChromaticities SPP3"),
+            (Some(0), Some(1), true, "pin: WhitePoint gray SPP1"),
+        ] {
+            add(&case(photometric, spp, white), true, label);
+        }
+        for (photometric, spp, label) in [
+            (None, Some(1), "PrimaryChromaticities SPP1"),
+            (None, Some(2), "PrimaryChromaticities SPP2"),
+            (Some(0), None, "PrimaryChromaticities white-is-zero gray"),
+            (Some(1), None, "PrimaryChromaticities black-is-zero gray"),
+            (Some(3), None, "PrimaryChromaticities palette"),
+            (Some(0), Some(3), "PrimaryChromaticities gray SPP3"),
+            (Some(3), Some(3), "PrimaryChromaticities palette SPP3"),
+        ] {
+            add(&case(photometric, spp, false), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf PrimaryChromaticities component cases wrong: {bad:?}"
+        );
+    }
 }
