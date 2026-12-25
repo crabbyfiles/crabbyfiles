@@ -44,6 +44,29 @@ enum Dialog {
     ClearHistory,
 }
 
+/// Hit-id component encoding: app/action ids may contain
+/// ':' (D-Bus action keys, --post --app-id), which would
+/// otherwise split into the wrong verb/target. '%' and ':'
+/// are percent-encoded at construction and decoded here.
+fn hit_enc(s: &str) -> String {
+    s.replace('%', "%25").replace(':', "%3A")
+}
+
+fn hit_dec(s: &str) -> String {
+    s.replace("%3A", ":").replace("%25", "%")
+}
+
+/// Bounded escaped echo for CLI success lines: an app id or
+/// path containing newlines/ANSI must not forge log lines.
+fn echo_bounded(v: &str) -> String {
+    let capped: String = v.chars().take(128).collect();
+    if v.chars().count() > 128 {
+        format!("{capped:?}...")
+    } else {
+        format!("{capped:?}")
+    }
+}
+
 struct App {
     kind: ThemeKind,
     tab: usize,
@@ -417,8 +440,9 @@ impl App {
             return;
         }
         if let Some(app_id) = id.strip_prefix("toggle-group:") {
-            if !self.collapsed_groups.remove(app_id) {
-                self.collapsed_groups.insert(app_id.to_string());
+            let app_id = hit_dec(app_id);
+            if !self.collapsed_groups.remove(&app_id) {
+                self.collapsed_groups.insert(app_id);
             }
             return;
         }
@@ -547,7 +571,7 @@ impl App {
             }
             "action" => {
                 if let Ok(nid) = a.parse::<u64>() {
-                    match self.center.invoke_action(nid, b, now) {
+                    match self.center.invoke_action(nid, &hit_dec(b), now) {
                         Ok(action) => {
                             self.status = format!(
                                 "Action \"{}\" recorded. App callback is not wired yet.",
@@ -563,12 +587,14 @@ impl App {
                 }
             }
             "clear-group" => {
-                let n = self.center.clear_group(a, now);
+                let n = self.center.clear_group(&hit_dec(a), now);
                 self.status = format!("Cleared {n} from that app. See History.");
                 self.persist();
             }
             "app-toggle" => {
-                // a = app_id (no colons), b = field
+                // a = percent-encoded app_id, b = field
+                let a_owned = hit_dec(a);
+                let a = a_owned.as_str();
                 if !matches!(
                     b,
                     "allowed" | "banners" | "allow_in_focus" | "keep_history" | "digest" | "sound"
@@ -662,7 +688,7 @@ impl App {
             }
             "dialog-action" => {
                 if let Dialog::Details(nid) = self.dialog {
-                    match self.center.invoke_action(nid, a, now) {
+                    match self.center.invoke_action(nid, &hit_dec(a), now) {
                         Ok(action) => {
                             self.status = format!(
                                 "Action \"{}\" recorded. App callback is not wired yet.",
@@ -1214,7 +1240,7 @@ fn draw_inbox(
                     );
                 }
                 app.hits
-                    .push(chev, format!("toggle-group:{}", group.app_id));
+                    .push(chev, format!("toggle-group:{}", hit_enc(&group.app_id)));
             }
             let clear_r = Rect::new(lx + lw - clear_w, cy + 2.0, clear_w, 28.0);
             chrome::button(
@@ -1229,7 +1255,7 @@ fn draw_inbox(
             );
             if clear_r.y() >= y - 4.0 && clear_r.y() + 28.0 <= y + h + 4.0 {
                 app.hits
-                    .push(clear_r, format!("clear-group:{}", group.app_id));
+                    .push(clear_r, format!("clear-group:{}", hit_enc(&group.app_id)));
             }
         }
         cy += group_h;
@@ -1261,7 +1287,7 @@ fn draw_inbox(
                     false,
                 );
                 app.hits
-                    .push(pill, format!("toggle-group:{}", group.app_id));
+                    .push(pill, format!("toggle-group:{}", hit_enc(&group.app_id)));
             }
             cy += 24.0;
         }
@@ -1387,7 +1413,8 @@ fn draw_notification_card(
             br.contains(app.hover),
             12.0,
         );
-        app.hits.push(br, format!("action:{}:{}", n.id, action.id));
+        app.hits
+            .push(br, format!("action:{}:{}", n.id, hit_enc(&action.id)));
         bx += bw + 8.0;
     }
     if let Some(key) = &n.group_key {
@@ -1630,8 +1657,10 @@ fn draw_apps(
                 let knob_x = if *on { sr.x() + 34.0 } else { sr.x() + 12.0 };
                 p.circle(Point::new(knob_x, cy + 31.0), 9.0, Color::WHITE);
                 if sr.y() >= rows_y - 4.0 && sr.y() + 24.0 <= rows_y + list_h {
-                    app.hits
-                        .push(sr, format!("app-toggle:{}:{}", perm.app_id, field));
+                    app.hits.push(
+                        sr,
+                        format!("app-toggle:{}:{}", hit_enc(&perm.app_id), field),
+                    );
                 }
             }
         }
@@ -1801,7 +1830,8 @@ fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, w: f32, pal: &Pal) {
             br.contains(app.hover),
             12.0,
         );
-        app.hits.push(br, format!("action:{}:{}", n.id, action.id));
+        app.hits
+            .push(br, format!("action:{}:{}", n.id, hit_enc(&action.id)));
         bx += bw + 8.0;
     }
     let open = Rect::new(bx, fy, btn_w(text, "Open", 12.0), 28.0);
@@ -1926,7 +1956,8 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
                     br.contains(app.hover),
                     12.5,
                 );
-                app.hits.push(br, format!("dialog-action:{}", action.id));
+                app.hits
+                    .push(br, format!("dialog-action:{}", hit_enc(&action.id)));
                 bx += bw + 8.0;
             }
             if n.actions.is_empty() {
@@ -2667,6 +2698,43 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 .into(),
         );
     }
+    // Primary modes are exclusive: dispatch order must never
+    // silently pick a different (sometimes destructive) mode,
+    // e.g. --demo --post writing to the real store or
+    // --demo --dump-a11y printing real titles. --demo+--render
+    // is the one sanctioned pair (render is demo state).
+    let primary_modes = [
+        ("--serve-dbus", a.serve_dbus),
+        ("--post", a.post.is_some()),
+        ("--summary", a.summary),
+        ("--dump-a11y", a.dump_a11y),
+        ("--render", a.render.is_some()),
+    ];
+    let chosen: Vec<&str> = primary_modes
+        .iter()
+        .filter(|(_, on)| *on)
+        .map(|(name, _)| *name)
+        .collect();
+    if chosen.len() > 1 {
+        return Err(format!(
+            "{} cannot be combined; pick one mode",
+            chosen.join(" and ")
+        ));
+    }
+    if a.demo && (a.serve_dbus || a.post.is_some() || a.summary || a.dump_a11y) {
+        return Err(
+            "--demo cannot be combined with --serve-dbus/--post/--summary/--dump-a11y".into(),
+        );
+    }
+    if a.tz_name.is_some() && a.offset_min.is_some() {
+        return Err("--tz and --offset-min are mutually exclusive".into());
+    }
+    if a.focus.is_some() && (a.serve_dbus || a.post.is_some() || a.summary || a.dump_a11y) {
+        return Err(
+            "--focus sets the GUI start mode and cannot be combined with --serve-dbus/--post/--summary/--dump-a11y"
+                .into(),
+        );
+    }
     if (a.sound_volume.is_some() || a.sound_device.is_some())
         && (a.no_sound
             || digest_mode
@@ -2745,6 +2813,7 @@ fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
 }
 
 fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
+    use std::io::Write;
     let dest = std::path::Path::new(path);
     check_render_destination(dest)?;
     if let Some(parent) = dest.parent() {
@@ -2753,7 +2822,47 @@ fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
             check_render_destination(dest)?;
         }
     }
-    std::fs::write(dest, png).map_err(|e| format!("write screenshot png: {e}"))
+    // Write through a no-follow handle verified regular with
+    // a single link: check-then-write by path could be
+    // swapped for a symlink (or pre-planted as a hardlink)
+    // and truncate a victim file.
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let flags = 0o400000 | 0o4000; // O_NOFOLLOW | O_NONBLOCK
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let flags = 0x0100 | 0x0004;
+        opts.custom_flags(flags);
+    }
+    let mut file = opts
+        .open(dest)
+        .map_err(|e| format!("write screenshot png: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("write screenshot png: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "refusing non-regular render destination {}",
+            dest.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return Err(format!(
+                "refusing hardlinked render destination {}",
+                dest.display()
+            ));
+        }
+    }
+    file.set_len(0)
+        .and_then(|()| file.write_all(png))
+        .map_err(|e| format!("write screenshot png: {e}"))
 }
 
 fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<String>, String> {
@@ -2879,18 +2988,6 @@ fn run_serve_dbus(
     settings: crabby_notifications::SoundSettings,
 ) -> i32 {
     use crabby_notifications::dbus_server::transport;
-    let mut conn = match transport::connect_and_own() {
-        Ok(conn) => conn,
-        Err(e) => {
-            eprintln!("crabby-notifications: {e}");
-            return 1;
-        }
-    };
-    println!(
-        "serving org.freedesktop.Notifications as {} (Ctrl-C stops)",
-        conn.unique_name()
-    );
-    println!("stdin commands: action <id> <action-key> | dismiss <id>");
     // Stdin commands stand in for UI clicks in headless mode, so
     // ActionInvoked is reachable end to end without the GUI.
     // Bounded channel: a flooding stdin blocks its reader
@@ -2948,6 +3045,21 @@ fn run_serve_dbus(
     let mut server = crabby_notifications::NotificationServer::new(center).with_sound(
         crabby_notifications::SoundEngine::new_with_settings(no_sound, settings),
     );
+    // Own the bus name only after the store is validated and
+    // open: briefly owning it while unable to serve loses
+    // notifications sent in that window.
+    let mut conn = match transport::connect_and_own() {
+        Ok(conn) => conn,
+        Err(e) => {
+            eprintln!("crabby-notifications: {e}");
+            return 1;
+        }
+    };
+    println!(
+        "serving org.freedesktop.Notifications as {} (Ctrl-C stops)",
+        conn.unique_name()
+    );
+    println!("stdin commands: action <id> <action-key> | dismiss <id>");
     loop {
         // Reload-before-serve: pick up external writes (new
         // posts, permission/focus changes, dismissals) before
@@ -2963,7 +3075,10 @@ fn run_serve_dbus(
                 return 1;
             }
         }
-        while let Ok(line) = rx.try_recv() {
+        // Bounded stdin work per iteration so a flooding
+        // producer cannot starve D-Bus replies/expiry.
+        for _ in 0..16 {
+            let Ok(line) = rx.try_recv() else { break };
             let parts: Vec<&str> = line.split_whitespace().collect();
             let now = crabby_notifications::now_unix();
             let result = match parts.as_slice() {
@@ -3022,12 +3137,12 @@ fn run_serve_dbus(
             std::time::Duration::from_millis(500),
             now,
         ) {
-            Ok(handled) => {
-                // Only persist on actual change (handled call
-                // or expiry events), and merge-before-save so a
-                // concurrent GUI/--post write is never clobbered
-                // by this server's older center.
-                if handled || !server.event_log.is_empty() {
+            Ok(mutated) => {
+                // Only persist on actual mutation (read-only
+                // calls like GetCapabilities never save), and
+                // merge-before-save so a concurrent GUI/--post
+                // write is never clobbered by this center.
+                if mutated {
                     if let Err(e) = sync.save(&mut server.center) {
                         eprintln!(
                             "crabby-notifications: could not save store ({e}); stopping rather than overwriting it"
@@ -3229,7 +3344,7 @@ fn main() {
                 println!(
                     "sound_{}={} (applies to future posts)",
                     if *enabled { "on" } else { "off" },
-                    app_id
+                    echo_bounded(app_id)
                 );
                 return;
             }
@@ -3255,7 +3370,7 @@ fn main() {
                 return Ok(format!(
                     "digest_opt_{}={} dropped={dropped}",
                     if *enabled { "in" } else { "out" },
-                    app_id
+                    echo_bounded(app_id)
                 ));
             }
             match args.digest.as_deref() {
@@ -3436,7 +3551,7 @@ fn main() {
             eprintln!("crabby-notifications: {e}");
             std::process::exit(2);
         }
-        println!("rendered {path} ({w}x{h})");
+        println!("rendered {} ({w}x{h})", echo_bounded(&path));
         return;
     }
 
@@ -3498,8 +3613,8 @@ fn main() {
                             app.scroll = 0.0;
                         }
                     }
-                    PKey::Down => app.move_selection(1),
-                    PKey::Up => app.move_selection(-1),
+                    PKey::Down if app.dialog == Dialog::None => app.move_selection(1),
+                    PKey::Up if app.dialog == Dialog::None => app.move_selection(-1),
                     PKey::Delete | PKey::Backspace => {
                         if app.dialog == Dialog::None {
                             if let Some(id) = app.selected {
@@ -3906,6 +4021,82 @@ mod tests {
         app.tick();
         assert!(app.center.get(1).is_none());
         assert_ne!(app.selected, Some(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod third_pass_tests {
+    use super::*;
+
+    fn parse(argv: &[&str]) -> Result<Args, String> {
+        parse_args(argv.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn primary_modes_are_exclusive() {
+        for argv in [
+            vec!["--demo", "--post", "--app-id", "x", "--title", "t"],
+            vec!["--demo", "--dump-a11y"],
+            vec![
+                "--render", "out.png", "--post", "--app-id", "x", "--title", "t",
+            ],
+            vec!["--serve-dbus", "--summary"],
+            vec!["--summary", "--dump-a11y"],
+            vec!["--tz", "America/New_York", "--offset-min", "-300"],
+        ] {
+            assert!(parse(&argv).is_err(), "{argv:?}");
+        }
+        assert!(parse(&["--demo", "--render", "out.png"]).is_ok());
+        assert!(parse(&["--demo"]).is_ok());
+    }
+
+    #[test]
+    fn colon_ids_hit_the_right_target() {
+        let mut app = App::new(
+            ThemeKind::Light,
+            true,
+            None,
+            None,
+            LocalClock::FixedOffsetMin(-300),
+            true,
+        );
+        app.center.clear_all(app.now(), true);
+        let now = app.now();
+        let mut new = NewNotification::new("a:b", "A B", "Hi", "body");
+        new = new.action("open", "Open").action("open:evil", "Evil");
+        let id = app.center.post(new, now).unwrap().id.unwrap();
+        app.dialog = Dialog::Details(id);
+        app.activate(&format!("dialog-action:{}", hit_enc("open:evil")));
+        let hist = &app.center.history()[0];
+        assert_eq!(
+            hist.reason,
+            crabby_notifications::CloseReason::ActionInvoked("open:evil".into())
+        );
+        // clear-group with colon app id clears only that group.
+        app.center
+            .post(NewNotification::new("a:b", "A B", "one", ""), now)
+            .unwrap();
+        app.center
+            .post(NewNotification::new("a", "A", "two", ""), now)
+            .unwrap();
+        app.activate(&format!("clear-group:{}", hit_enc("a:b")));
+        assert!(app.center.items().iter().all(|n| n.app_id == "a"));
+        assert_eq!(app.center.items().len(), 1);
+    }
+
+    #[test]
+    fn render_refuses_hardlink() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-notif-render-third-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.png");
+        std::fs::write(&victim, b"keep").unwrap();
+        let link = dir.join("link.png");
+        std::fs::hard_link(&victim, &link).unwrap();
+        assert!(write_render_png(link.to_str().unwrap(), b"x").is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -164,18 +164,30 @@ impl SoundSettings {
     }
 
     /// Pure env parsing (testable): a strict `0..=100`
-    /// integer volume and a grammar-valid device; anything
-    /// else falls back to the default for that field rather
-    /// than failing startup or passing junk to a player.
+    /// integer volume and a grammar-valid device. Invalid
+    /// values fail closed to silence: a user who typed
+    /// `off`/`0%` or a private device name must not get
+    /// full-volume sound on the default output instead.
     pub fn from_env_values(volume: Option<&str>, device: Option<&str>) -> Self {
-        let volume_percent = volume
-            .and_then(|v| v.trim().parse::<u8>().ok())
-            .filter(|v| *v <= 100)
-            .unwrap_or(100);
-        let output_device = device
-            .map(str::trim)
-            .filter(|d| valid_output_device(d))
-            .map(str::to_string);
+        let mut volume_percent = match volume {
+            None => 100,
+            Some(v) if v.trim().is_empty() => 100,
+            Some(v) => v
+                .trim()
+                .parse::<u8>()
+                .ok()
+                .filter(|v| *v <= 100)
+                .unwrap_or(0),
+        };
+        let output_device = match device {
+            None => None,
+            Some(d) if d.trim().is_empty() => None,
+            Some(d) if valid_output_device(d.trim()) => Some(d.trim().to_string()),
+            Some(_) => {
+                volume_percent = 0;
+                None
+            }
+        };
         SoundSettings {
             volume_percent,
             output_device,
@@ -370,20 +382,18 @@ pub fn theme_sound_roots() -> Vec<PathBuf> {
     roots
 }
 
-fn theme_file_ok(root: &Path, candidate: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(candidate) else {
-        return false;
-    };
+fn theme_file_ok(root: &Path, candidate: &Path) -> Option<PathBuf> {
+    let meta = std::fs::metadata(candidate).ok()?;
     if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_THEME_SOUND_BYTES {
-        return false;
+        return None;
     }
     // A theme symlink may point inside the theme tree; one
     // escaping the root (e.g. at an arbitrary user file) is
     // refused even if the name itself was well-formed.
-    let (Ok(root_real), Ok(file_real)) = (root.canonicalize(), candidate.canonicalize()) else {
-        return false;
-    };
-    file_real.starts_with(&root_real)
+    // Return the canonical path that was actually checked,
+    // not the unchecked candidate spelling.
+    let (root_real, file_real) = (root.canonicalize().ok()?, candidate.canonicalize().ok()?);
+    file_real.starts_with(&root_real).then_some(file_real)
 }
 
 /// Resolve a theme sound name under `roots`: `<root>/<name>.ext`
@@ -399,8 +409,8 @@ pub fn find_theme_sound(name: &str, roots: &[PathBuf]) -> Option<PathBuf> {
     for root in roots.iter().take(16) {
         for ext in EXTS {
             let candidate = root.join(format!("{name}.{ext}"));
-            if theme_file_ok(root, &candidate) {
-                return Some(candidate);
+            if let Some(real) = theme_file_ok(root, &candidate) {
+                return Some(real);
             }
         }
         let Ok(entries) = std::fs::read_dir(root) else {
@@ -417,8 +427,8 @@ pub fn find_theme_sound(name: &str, roots: &[PathBuf]) -> Option<PathBuf> {
             for sub in ["stereo", ""] {
                 for ext in EXTS {
                     let candidate = theme.join(sub).join(format!("{name}.{ext}"));
-                    if theme_file_ok(root, &candidate) {
-                        return Some(candidate);
+                    if let Some(real) = theme_file_ok(root, &candidate) {
+                        return Some(real);
                     }
                 }
             }
@@ -497,6 +507,14 @@ pub fn plan_playback_with(
     };
     let settings = &normalized;
     let volume = settings.volume_percent;
+    // A dash-leading path would be parsed as a player option;
+    // theme/temp paths are absolute in practice, anything
+    // dash-leading is refused rather than passed through.
+    let dash_path = |p: &Path| p.to_str().is_some_and(|s| s.starts_with('-'));
+    let theme = theme.filter(|f| !dash_path(f));
+    if dash_path(temp_wav) && matches!(os, SoundOs::MacOs | SoundOs::Windows) {
+        return None;
+    }
     // paplay volume is 0..=65536 (PA_VOLUME_NORM).
     let paplay_volume = (volume as u32 * 65536 + 50) / 100;
     match os {
@@ -714,7 +732,7 @@ pub fn find_in_path(program: &str) -> Option<PathBuf> {
         return None;
     }
     let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
+    for dir in std::env::split_paths(&path_var).take(64) {
         if !dir.is_absolute() {
             continue;
         }
@@ -772,14 +790,15 @@ fn write_temp_wav(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut file = opts
         .open(path)
         .map_err(|e| format!("create temp sound file: {e}"))?;
-    file.write_all(bytes)
-        .map_err(|e| format!("write temp sound file: {e}"))
+    if let Err(e) = file.write_all(bytes) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(format!("write temp sound file: {e}"));
+    }
+    Ok(())
 }
 
 fn spawn_plan(plan: &PlayPlan) -> Result<std::process::Child, String> {
-    if let Some((path, bytes)) = &plan.temp_file {
-        write_temp_wav(path, bytes)?;
-    }
     // Resolve bare names through the trusted PATH probe
     // (absolute entries only): spawning the bare name would
     // re-search PATH with execvp semantics, where an empty
@@ -796,6 +815,11 @@ fn spawn_plan(plan: &PlayPlan) -> Result<std::process::Child, String> {
             None => return Err(format!("player {} not found in trusted PATH", plan.program)),
         }
     };
+    // Player resolved before the temp file exists, so a
+    // missing player cannot leak it.
+    if let Some((path, bytes)) = &plan.temp_file {
+        write_temp_wav(path, bytes)?;
+    }
     let mut cmd = std::process::Command::new(program);
     cmd.args(&plan.args)
         .stdin(if plan.stdin_pcm.is_some() {
@@ -926,6 +950,13 @@ pub struct SoundEngine {
     available: Box<dyn Fn(&str) -> bool + Send>,
     runner: Box<dyn SoundRunner>,
     last_attempt_ms: Option<u64>,
+    /// (checked_ms, honest) capability cache: GetCapabilities
+    /// flooding must not rescan PATH per call.
+    capability_cache: std::cell::Cell<Option<(u64, bool)>>,
+    /// Theme lookup cache (name -> (checked_ms, result)):
+    /// a flooding sender naming a missing sound must not
+    /// rescan theme roots per notification.
+    theme_cache: std::collections::HashMap<String, (u64, Option<PathBuf>)>,
 }
 
 impl SoundEngine {
@@ -946,6 +977,8 @@ impl SoundEngine {
             available: Box::new(|program| find_in_path(program).is_some()),
             runner: Box::new(OsRunner),
             last_attempt_ms: None,
+            capability_cache: std::cell::Cell::new(None),
+            theme_cache: std::collections::HashMap::new(),
         }
     }
 
@@ -965,6 +998,8 @@ impl SoundEngine {
             available,
             runner,
             last_attempt_ms: None,
+            capability_cache: std::cell::Cell::new(None),
+            theme_cache: std::collections::HashMap::new(),
         }
     }
 
@@ -990,7 +1025,13 @@ impl SoundEngine {
     /// engine enabled and at least one allowlisted player
     /// present for this host.
     pub fn capability_honest(&self) -> bool {
-        self.enabled
+        let now = now_ms();
+        if let Some((checked, honest)) = self.capability_cache.get() {
+            if now.saturating_sub(checked) < 30_000 {
+                return honest;
+            }
+        }
+        let honest = self.enabled
             && self.settings.volume_percent > 0
             && plan_playback_with(
                 &self.settings,
@@ -1000,7 +1041,9 @@ impl SoundEngine {
                 None,
                 &temp_wav_path(),
             )
-            .is_some()
+            .is_some();
+        self.capability_cache.set(Some((now, honest)));
+        honest
     }
 
     fn play_named(
@@ -1024,12 +1067,28 @@ impl SoundEngine {
                 } else {
                     MIN_INTERVAL_MS
                 };
-                if now_ms.saturating_sub(last) < window {
+                // A backward clock jump resets coalescing
+                // instead of wedging sound until wall time
+                // catches up to a future timestamp.
+                if now_ms >= last && now_ms - last < window {
                     return SoundOutcome::Coalesced;
                 }
             }
         }
-        let theme = name.and_then(|n| find_theme_sound(n, &self.theme_roots));
+        let theme = name.and_then(|n| {
+            if let Some((checked, cached)) = self.theme_cache.get(n) {
+                if now_ms.saturating_sub(*checked) < 60_000 {
+                    return cached.clone();
+                }
+            }
+            let found = find_theme_sound(n, &self.theme_roots);
+            if self.theme_cache.len() >= 64 {
+                self.theme_cache.clear();
+            }
+            self.theme_cache
+                .insert(n.to_string(), (now_ms, found.clone()));
+            found
+        });
         let Some(plan) = plan_playback_with(
             &self.settings,
             self.os,
@@ -1038,6 +1097,9 @@ impl SoundEngine {
             theme.as_deref(),
             &temp_wav_path(),
         ) else {
+            // Record the attempt: no-player hosts must not
+            // rescan theme roots/PATH per notification.
+            self.last_attempt_ms = Some(now_ms);
             return SoundOutcome::NoPlayer;
         };
         // Record the attempt even on failure so a broken audio
@@ -1236,9 +1298,11 @@ mod tests {
                 .unwrap();
             assert_eq!(find_theme_sound("escape", &roots), None);
             std::os::unix::fs::symlink(root.join("bell.oga"), root.join("alias.oga")).unwrap();
+            // In-root alias resolves to the canonical checked
+            // path, not the unchecked candidate spelling.
             assert_eq!(
                 find_theme_sound("alias", &roots),
-                Some(root.join("alias.oga"))
+                Some(root.join("bell.oga").canonicalize().unwrap())
             );
             let _ = std::fs::remove_dir_all(&outside);
         }
@@ -1400,11 +1464,12 @@ mod tests {
             SoundOutcome::Played { .. }
         ));
         assert_eq!(mock.plans.lock().unwrap().len(), 3);
-        // Clock going backwards coalesces rather than storms.
-        assert_eq!(
+        // Clock going backwards resets coalescing rather
+        // than wedging sound until wall time catches up.
+        assert!(matches!(
             e.play_decision(&play, Urgency::Normal, 5_000),
-            SoundOutcome::Coalesced
-        );
+            SoundOutcome::Played { .. }
+        ));
     }
 
     #[test]
@@ -1508,13 +1573,19 @@ mod tests {
                 .as_deref(),
             Some("hw:1")
         );
-        for bad_vol in ["", "loud", "-5", "101", "50%", "5.5", " 50x"] {
+        // Invalid volume fails closed to silence, never
+        // full volume; empty means unset.
+        for bad_vol in ["loud", "off", "-5", "101", "50%", "5.5", " 50x"] {
             assert_eq!(
                 SoundSettings::from_env_values(Some(bad_vol), None).volume_percent,
-                100,
+                0,
                 "{bad_vol:?}"
             );
         }
+        assert_eq!(
+            SoundSettings::from_env_values(Some(""), None).volume_percent,
+            100
+        );
         assert_eq!(
             SoundSettings::from_env_values(Some("0"), None).volume_percent,
             0

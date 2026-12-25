@@ -179,7 +179,10 @@ impl DigestSummary {
     pub fn body(&self) -> String {
         let mut lines: Vec<String> = Vec::new();
         for group in self.groups.iter().take(MAX_DIGEST_GROUPS_SHOWN) {
-            let mut line = format!("{} ({})", group.app_name, group.count);
+            // app_name is hand-buildable: single-line sanitize
+            // so it cannot forge extra summary lines.
+            let app_name = sanitize_text(&group.app_name, 60, false);
+            let mut line = format!("{app_name} ({})", group.count);
             if group.critical > 0 {
                 line.push_str(&format!(", {} critical", group.critical));
             }
@@ -308,15 +311,23 @@ impl DigestQueue {
             .iter_mut()
             .find(|e| e.notification_id == entry.notification_id)
         {
-            existing.app_id = entry.app_id;
+            // An existing id may refresh its title/urgency but
+            // may not change app identity: relabeling many ids
+            // to one app bypassed the per-app cap.
+            if existing.app_id != entry.app_id {
+                return false;
+            }
             existing.app_name = entry.app_name;
             existing.title = entry.title;
             existing.urgency = entry.urgency;
             return true;
         }
+        let id = entry.notification_id;
         self.entries.push(entry);
         self.enforce_caps();
-        true
+        // Cap enforcement may have evicted the new entry
+        // itself; report acceptance honestly.
+        self.entries.iter().any(|e| e.notification_id == id)
     }
 
     /// Restore persisted/hand-built entries: sanitized,
@@ -328,20 +339,28 @@ impl DigestQueue {
     /// auto-flush while disabled.
     pub fn restore(&mut self, entries: Vec<DigestEntry>, now_unix: i64) {
         let mut restored: Vec<DigestEntry> = Vec::new();
-        for entry in entries.into_iter().take(MAX_DIGEST_ENTRIES * 2) {
-            let Some(entry) = entry.sanitized(now_unix) else {
-                continue;
-            };
-            if restored
-                .iter()
-                .any(|e: &DigestEntry| e.notification_id == entry.notification_id)
-            {
-                continue;
-            }
-            restored.push(entry);
+        let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let mut per_app: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for entry in entries.into_iter().take(MAX_DIGEST_ENTRIES * 4) {
             if restored.len() >= MAX_DIGEST_ENTRIES {
                 break;
             }
+            let Some(entry) = entry.sanitized(now_unix) else {
+                continue;
+            };
+            if !seen.insert(entry.notification_id) {
+                continue;
+            }
+            // Per-app cap during collection: one flooding app
+            // must not consume the whole restore budget and
+            // starve later apps before enforce_caps runs.
+            let count = per_app.entry(entry.app_id.clone()).or_insert(0);
+            if *count >= MAX_DIGEST_PER_APP {
+                continue;
+            }
+            *count += 1;
+            restored.push(entry);
         }
         restored.sort_by(|a, b| {
             a.queued_unix
@@ -353,6 +372,24 @@ impl DigestQueue {
     }
 
     fn enforce_caps(&mut self) {
+        // Fast path: nothing over cap (the common enqueue)
+        // must not pay O(apps x entries) recounts.
+        if self.entries.len() <= MAX_DIGEST_ENTRIES {
+            let mut counts: std::collections::HashMap<&str, usize> =
+                std::collections::HashMap::new();
+            let mut over = false;
+            for e in &self.entries {
+                let c = counts.entry(e.app_id.as_str()).or_insert(0);
+                *c += 1;
+                if *c > MAX_DIGEST_PER_APP {
+                    over = true;
+                    break;
+                }
+            }
+            if !over {
+                return;
+            }
+        }
         // Per-app first: a flooding app evicts its own oldest
         // non-critical entries, never another app's.
         let mut apps: Vec<String> = Vec::new();
@@ -484,8 +521,9 @@ impl DigestQueue {
     }
 
     pub fn is_due(&self, now_unix: i64) -> bool {
-        self.next_due_unix()
-            .is_some_and(|due| clamp_timestamp(now_unix) >= due)
+        // Aged-out entries are excluded, matching status() and
+        // take_due()'s prune: a stale queue is not "due".
+        self.status(now_unix, false).due
     }
 
     /// Drain the queue into a summary when due. `force`
@@ -1016,5 +1054,69 @@ mod tests {
             .deliver_due_digest(1_000 + 7200, true)
             .delivered()
             .is_some());
+    }
+}
+
+#[cfg(test)]
+mod third_pass_tests {
+    use super::*;
+
+    fn entry(id: u64, app: &str, urgency: Urgency) -> DigestEntry {
+        DigestEntry {
+            notification_id: id,
+            app_id: app.into(),
+            app_name: app.into(),
+            title: format!("t{id}"),
+            urgency,
+            queued_unix: 1000,
+        }
+    }
+
+    #[test]
+    fn relabel_and_full_queue_enqueue_are_honest() {
+        let mut q = DigestQueue::default();
+        for i in 1..=200u64 {
+            assert!(q.enqueue(entry(i, &format!("app{i}"), Urgency::Normal), 1000));
+        }
+        // Relabeling existing ids to one app is refused.
+        assert!(!q.enqueue(entry(1, "flood", Urgency::Normal), 1000));
+        assert_eq!(q.count_for_app("flood"), 0);
+        // Normal entry into a critical-full queue: not accepted.
+        let mut q = DigestQueue::default();
+        for i in 1..=(MAX_DIGEST_ENTRIES as u64) {
+            q.enqueue(entry(i, &format!("app{}", i % 10), Urgency::Critical), 1000);
+        }
+        assert!(!q.enqueue(entry(9999, "late", Urgency::Normal), 1000));
+        assert!(q.entries().iter().all(|e| e.notification_id != 9999));
+        // Restore: flooding app cannot starve later apps.
+        let mut entries: Vec<DigestEntry> = (1..=500u64)
+            .map(|i| entry(i, "flood", Urgency::Normal))
+            .collect();
+        entries.push(entry(999, "other", Urgency::Normal));
+        let mut q = DigestQueue::default();
+        q.restore(entries, 1000);
+        assert_eq!(q.count_for_app("other"), 1);
+        assert!(q.count_for_app("flood") <= MAX_DIGEST_PER_APP);
+    }
+
+    #[test]
+    fn summary_app_name_cannot_forge_lines() {
+        let summary = DigestSummary {
+            generated_unix: 0,
+            total: 1,
+            critical: 0,
+            oldest_unix: 0,
+            newest_unix: 0,
+            groups: vec![DigestGroup {
+                app_id: "x".into(),
+                app_name: "Evil\n  forged title".into(),
+                count: 1,
+                critical: 0,
+                latest_unix: 0,
+                titles: vec![("real".into(), 1)],
+            }],
+        };
+        let body = summary.body();
+        assert!(!body.contains("\n  forged"), "{body:?}");
     }
 }

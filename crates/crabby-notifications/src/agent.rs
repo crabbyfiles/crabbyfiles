@@ -137,6 +137,13 @@ pub struct AgentApi {
     permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
     post_times: Vec<i64>,
+    /// Items this facade itself handed out via `get` /
+    /// `snapshot_items` (host undo provenance). `restore_items`
+    /// only accepts exact matches from this registry, consumed
+    /// on use: agent-supplied fabricated notifications are not
+    /// an injection path around `post`'s attribution/urgency/
+    /// action restrictions.
+    issued_snapshots: Vec<Notification>,
 }
 
 impl AgentApi {
@@ -146,11 +153,33 @@ impl AgentApi {
             permissions,
             audit: Vec::new(),
             post_times: Vec::new(),
+            issued_snapshots: Vec::new(),
         }
     }
 
     pub fn audit(&self) -> &[AuditEntry] {
-        &self.audit
+        // Audit details name apps/schedules/actions: reading
+        // them needs the read grant, like every other content
+        // surface. Denied holders see an empty log.
+        if self.permissions.can_read {
+            &self.audit
+        } else {
+            &[]
+        }
+    }
+
+    fn register_issued(&mut self, items: &[Notification]) {
+        for item in items {
+            if !self.issued_snapshots.contains(item) {
+                self.issued_snapshots.push(item.clone());
+            }
+        }
+        // Bounded registry: oldest provenance expires first.
+        let cap = self.center.item_cap().saturating_mul(2).max(1);
+        if self.issued_snapshots.len() > cap {
+            let excess = self.issued_snapshots.len() - cap;
+            self.issued_snapshots.drain(..excess);
+        }
     }
 
     /// The grants fixed at construction (read-only; there is
@@ -172,6 +201,9 @@ impl AgentApi {
     pub fn get(&mut self, id: u64, now: i64) -> Result<Option<Notification>, String> {
         self.gate_read("get", now)?;
         let item = self.center.get(id).cloned();
+        if let Some(item) = &item {
+            self.register_issued(std::slice::from_ref(item));
+        }
         self.log(
             now,
             "get",
@@ -190,6 +222,7 @@ impl AgentApi {
     pub fn snapshot_items(&mut self, now: i64) -> Result<Vec<Notification>, String> {
         self.gate_read("snapshot_items", now)?;
         let items = self.center.items().to_vec();
+        self.register_issued(&items);
         self.log(
             now,
             "snapshot_items",
@@ -272,6 +305,31 @@ impl AgentApi {
             confirmed,
             now,
         )?;
+        // Provenance: every item must exactly match one this
+        // facade issued via get/snapshot_items. Anything else
+        // is fabricated content and the whole restore refuses
+        // (no partial injection). Provenance is consumed so a
+        // snapshot cannot be replayed after a later dismiss
+        // without a fresh snapshot.
+        let mut remaining = self.issued_snapshots.clone();
+        for item in &snapshot {
+            match remaining.iter().position(|issued| issued == item) {
+                Some(pos) => {
+                    remaining.remove(pos);
+                }
+                None => {
+                    self.log(
+                        now,
+                        "restore_items",
+                        "refused: item not from an issued snapshot".into(),
+                        false,
+                        "no state changed",
+                    );
+                    return Err("restore refused: items must come from get/snapshot_items".into());
+                }
+            }
+        }
+        self.issued_snapshots = remaining;
         let restored = self.center.restore_items(snapshot);
         self.log(
             now,
@@ -300,6 +358,22 @@ impl AgentApi {
             false,
             now,
         )?;
+        // Same horizon as the snooze verb (7 days): an
+        // arbitrary far-future deadline would hide an item
+        // indefinitely under a snooze-only grant.
+        if let Some(until) = until {
+            let limit = crate::model::clamp_timestamp(now).saturating_add(10_080 * 60);
+            if until > limit {
+                self.log(
+                    now,
+                    "set_snoozed_until",
+                    format!("id {id}: refused, deadline beyond 7 days"),
+                    false,
+                    "no state changed",
+                );
+                return Err("snooze deadline beyond 7 days".into());
+            }
+        }
         let ok = self.center.set_snoozed_until(id, until);
         self.log(
             now,
@@ -322,7 +396,7 @@ impl AgentApi {
                 .drain(..self.audit.len() - (MAX_AUDIT_ENTRIES - 1));
         }
         self.audit.push(AuditEntry {
-            at_unix: now,
+            at_unix: crate::model::clamp_timestamp(now),
             action: sanitize_text(action, 64, false),
             detail: sanitize_text(&detail, 240, false),
             ok,
@@ -582,7 +656,7 @@ impl AgentApi {
                 self.log(
                     now,
                     "snooze",
-                    format!("id {id} for {minutes}m"),
+                    format!("id {id} for {}m", minutes.clamp(1, 10_080)),
                     true,
                     "wakes automatically",
                 );
@@ -838,6 +912,15 @@ impl AgentApi {
                 "allow_in_focus" => perm.allow_in_focus = value,
                 "sound" => perm.sound = value,
                 _ => perm.keep_history = value,
+            }
+            // Blocking an app also drops its queued digest
+            // titles; turning history off purges its existing
+            // history bodies ("off means gone").
+            if field == "allowed" && !value {
+                dropped = self.center.digest.remove_app(&app_id);
+            }
+            if field == "keep_history" && !value {
+                self.center.purge_history_for_app(&app_id);
             }
         }
         let _ = dropped;
@@ -1192,8 +1275,11 @@ mod tests {
             .set_digest_policy(DigestPolicy::default(), true, NOW)
             .is_err());
         assert!(api.flush_digest(true, NOW).is_err());
-        assert_eq!(api.audit().len(), 14);
-        assert!(api.audit().iter().all(|a| !a.ok));
+        // Refusals are recorded internally, but a holder with
+        // no read grant cannot read the audit log back.
+        assert_eq!(api.audit.len(), 14);
+        assert!(api.audit.iter().all(|a| !a.ok));
+        assert!(api.audit().is_empty());
         assert!(api.actions().iter().all(|a| !a.allowed));
         // Nothing changed.
         assert_eq!(api.center.items().len(), 7);
@@ -1227,6 +1313,7 @@ mod tests {
     #[test]
     fn invoke_action_flow() {
         let perms = AgentPermissions {
+            can_read: true,
             can_invoke_actions: true,
             ..AgentPermissions::default()
         };
@@ -1254,6 +1341,7 @@ mod tests {
             .set_app_permission("mail", "Mail", "sound", false, true, NOW)
             .is_err());
         api.permissions.can_manage_permissions = true;
+        api.permissions.can_read = true;
         // Confirmation still required.
         assert!(api
             .set_app_permission("mail", "Mail", "sound", false, false, NOW)
@@ -1417,7 +1505,8 @@ mod tests {
         for i in 0..(MAX_AUDIT_ENTRIES + 500) {
             let _ = denied.list(NOW + i as i64);
         }
-        assert_eq!(denied.audit().len(), MAX_AUDIT_ENTRIES);
+        assert_eq!(denied.audit.len(), MAX_AUDIT_ENTRIES);
+        assert!(denied.audit().is_empty());
     }
 
     #[test]
@@ -1496,7 +1585,8 @@ mod tests {
         assert!(api
             .post(NewNotification::new("x", "y", "spam", ""), true, NOW + 2)
             .is_err());
-        assert!(api.audit().iter().any(|a| !a.ok));
+        assert!(api.audit.iter().any(|a| !a.ok));
+        assert!(api.audit().is_empty());
         // Health is read-gated.
         assert!(api.health(NOW).is_err());
     }
@@ -1516,8 +1606,9 @@ mod tests {
         assert!(denied.app_permission("mail", NOW).is_err());
         assert!(denied.restore_items(Vec::new(), true, NOW).is_err());
         assert!(denied.set_snoozed_until(1, None, NOW).is_err());
-        assert_eq!(denied.audit().len(), 6);
-        assert!(denied.audit().iter().all(|a| !a.ok));
+        assert_eq!(denied.audit.len(), 6);
+        assert!(denied.audit.iter().all(|a| !a.ok));
+        assert!(denied.audit().is_empty());
         for verb in [
             "get",
             "snapshot_items",
@@ -1612,5 +1703,51 @@ mod tests {
         let out = api.post(fake, true, NOW).unwrap();
         let item = api.center.get(out.id.unwrap()).unwrap();
         assert!(!item.transient && item.sound_name.is_none());
+    }
+}
+
+#[cfg(test)]
+mod third_pass_tests {
+    use super::*;
+    const NOW: i64 = 1_797_372_330;
+
+    #[test]
+    fn restore_requires_issued_snapshot_provenance() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_dismiss: true,
+            can_snooze: true,
+            ..AgentPermissions::default()
+        };
+        let mut center = Center::default();
+        center
+            .post(NewNotification::new("mail", "Mail", "Hi", "body"), NOW)
+            .unwrap();
+        let mut api = AgentApi::new(center, perms);
+        // Fabricated critical bank item with an action: refused
+        // whole, inbox unchanged.
+        let mut fake = api.snapshot_items(NOW).unwrap()[0].clone();
+        fake.id = 999;
+        fake.app_id = "bank".into();
+        fake.app_name = "Bank".into();
+        fake.urgency = Urgency::Critical;
+        assert!(api.restore_items(vec![fake], true, NOW).is_err());
+        assert_eq!(api.center.items().len(), 1);
+        assert!(api.center.get(999).is_none());
+        // Genuine snapshot restores once; provenance consumed.
+        let item = api.get(1, NOW).unwrap().unwrap();
+        assert!(api.dismiss(1, NOW).unwrap());
+        assert_eq!(api.restore_items(vec![item.clone()], true, NOW).unwrap(), 1);
+        assert!(api.dismiss(1, NOW).unwrap());
+        assert!(api.restore_items(vec![item], true, NOW).is_err());
+        // Snooze deadline beyond 7 days refused.
+        assert!(api
+            .set_snoozed_until(1, Some(NOW + 8 * 24 * 3600), NOW)
+            .is_err());
+        // Audit timestamps clamped; no-read holder sees none.
+        let mut denied = AgentApi::new(Center::default(), AgentPermissions::default());
+        let _ = denied.list(i64::MAX);
+        assert!(denied.audit().is_empty());
+        assert!(denied.audit[0].at_unix <= crate::model::MAX_TIMESTAMP_UNIX);
     }
 }

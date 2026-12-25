@@ -78,7 +78,9 @@ use crate::model::{sanitize_text, Center, CloseReason, NewNotification};
 /// queues: a hostile bus client must not grow server memory
 /// or flood the event log / signal queue.
 pub const MAX_NOTIFY_ACTIONS: usize = 16; // flat key/label strings
-pub const MAX_NOTIFY_HINTS: usize = 64;
+/// Hard cap on hint entries scanned per Notify (consumed
+/// hints buried past it are rejected whole, never defaulted).
+pub const MAX_NOTIFY_HINTS: usize = 4096;
 pub const MAX_EVENT_LOG: usize = 256;
 pub const MAX_PENDING_SIGNALS: usize = 1024;
 use crate::platform_bridge::{
@@ -209,16 +211,6 @@ fn as_str(v: &Value) -> Option<&str> {
         Value::String(s) => Some(s),
         _ => None,
     }
-}
-
-fn hint<'a>(hints: &'a [Value], key: &str) -> Option<&'a Value> {
-    hints.iter().find_map(|item| match item {
-        Value::DictEntry(k, v) if as_str(k) == Some(key) => match &**v {
-            Value::Variant { value, .. } => Some(&**value),
-            other => Some(other),
-        },
-        _ => None,
-    })
 }
 
 /// Bus-daemon-reported credentials for one sender connection:
@@ -429,6 +421,7 @@ pub const MAX_CACHED_CREDENTIALS: usize = 512;
 /// colliding local id: the old id may then name a different
 /// (disk) notification, which the original sender must not
 /// suddenly own.
+#[derive(Clone)]
 struct OwnerRecord {
     sender: String,
     app_id: String,
@@ -436,16 +429,66 @@ struct OwnerRecord {
     // Body/actions are part of the identity: a merge collision
     // that keeps app/title/created but swaps the body (or its
     // actions) is a different notification, and ownership must
-    // not transfer to it.
+    // not transfer to it. Urgency/expiry/source/category/
+    // group/transient bind too: differing only there is still
+    // a different notification.
     body: String,
     actions: Vec<(String, String)>,
     created_unix: i64,
+    urgency: crate::model::Urgency,
+    expires_unix: Option<i64>,
+    source: crate::model::Source,
+    category: Option<String>,
+    group_key: Option<String>,
+    transient: bool,
+}
+
+impl OwnerRecord {
+    fn of(sender: &str, item: &crate::model::Notification) -> Self {
+        OwnerRecord {
+            sender: sender.to_string(),
+            app_id: item.app_id.clone(),
+            title: item.title.clone(),
+            body: item.body.clone(),
+            actions: item
+                .actions
+                .iter()
+                .map(|a| (a.id.clone(), a.label.clone()))
+                .collect(),
+            created_unix: item.created_unix,
+            urgency: item.urgency,
+            expires_unix: item.expires_unix,
+            source: item.source,
+            category: item.category.clone(),
+            group_key: item.group_key.clone(),
+            transient: item.transient,
+        }
+    }
+
+    fn matches(&self, item: &crate::model::Notification) -> bool {
+        self.app_id == item.app_id
+            && self.title == item.title
+            && self.body == item.body
+            && self.actions
+                == item
+                    .actions
+                    .iter()
+                    .map(|a| (a.id.clone(), a.label.clone()))
+                    .collect::<Vec<_>>()
+            && self.created_unix == item.created_unix
+            && self.urgency == item.urgency
+            && self.expires_unix == item.expires_unix
+            && self.source == item.source
+            && self.category == item.category
+            && self.group_key == item.group_key
+            && self.transient == item.transient
+    }
 }
 
 pub struct NotificationServer {
     pub center: Center,
     pending_signals: Vec<OutgoingSignal>,
-    resident_ids: HashSet<u64>,
+    resident_ids: HashMap<u64, OwnerRecord>,
     /// Live notification id -> bus-authenticated unique sender
     /// name of the connection that created it. Session-scoped:
     /// unique names are meaningless across server restarts, so
@@ -471,7 +514,7 @@ impl Default for NotificationServer {
         NotificationServer {
             center: Center::default(),
             pending_signals: Vec::new(),
-            resident_ids: HashSet::new(),
+            resident_ids: HashMap::new(),
             owners: HashMap::new(),
             credentials: HashMap::new(),
             event_log: Vec::new(),
@@ -567,25 +610,20 @@ impl NotificationServer {
     /// maps stay bounded by the live inbox.
     pub fn retain_live(&mut self) {
         let live: HashSet<u64> = self.center.items().iter().map(|n| n.id).collect();
-        self.resident_ids.retain(|id| live.contains(id));
+        self.resident_ids.retain(|id, _| live.contains(id));
         self.owners.retain(|id, _| live.contains(id));
     }
 
     fn sender_owns(&self, id: u64, sender: &str) -> bool {
         match (self.owners.get(&id), self.center.get(id)) {
-            (Some(owner), Some(item)) => {
-                owner.sender == sender
-                    && owner.app_id == item.app_id
-                    && owner.title == item.title
-                    && owner.body == item.body
-                    && owner.actions
-                        == item
-                            .actions
-                            .iter()
-                            .map(|a| (a.id.clone(), a.label.clone()))
-                            .collect::<Vec<_>>()
-                    && owner.created_unix == item.created_unix
-            }
+            (Some(owner), Some(item)) => owner.sender == sender && owner.matches(item),
+            _ => false,
+        }
+    }
+
+    fn is_resident(&self, id: u64) -> bool {
+        match (self.resident_ids.get(&id), self.center.get(id)) {
+            (Some(record), Some(item)) => record.matches(item),
             _ => false,
         }
     }
@@ -607,7 +645,7 @@ impl NotificationServer {
                 sanitize_text(action_id, 64, false)
             ));
         }
-        if self.resident_ids.contains(&id) && action_id != "default" {
+        if self.is_resident(id) && action_id != "default" {
             self.push_signal(OutgoingSignal {
                 member: "ActionInvoked",
                 args: vec![
@@ -704,11 +742,14 @@ impl NotificationServer {
         // Bound hint scanning: consumed hints buried past a
         // generous cap are rejected whole rather than
         // scanned unbounded (amplification) or defaulted.
-        if hints.len() > 4096 {
+        if hints.len() > MAX_NOTIFY_HINTS {
             return invalid_args("Notify hints exceed the entry cap");
         }
         let expire_timeout_ms = match &args[7] {
-            Value::Int32(v) => *v,
+            Value::Int32(v) if *v >= -1 => *v,
+            Value::Int32(_) => {
+                return invalid_args("Notify expire_timeout must be -1, 0, or positive")
+            }
             _ => return invalid_args("Notify expire_timeout must be int32"),
         };
         // The hints argument is a{sv}: non-dict items,
@@ -729,52 +770,58 @@ impl NotificationServer {
             "suppress-sound",
             "sound-name",
         ];
-        let mut seen_consumed: Vec<&str> = Vec::new();
+        // One pass collects consumed hint values (later
+        // lookups are map hits, not rescans of up to 4096
+        // entries per hint).
+        let mut consumed: HashMap<&str, &Value> = HashMap::new();
         for item in hints {
-            let Value::DictEntry(k, _) = item else {
+            let Value::DictEntry(k, v) = item else {
                 return invalid_args("Notify hints must be a{sv}");
             };
             let Some(key) = as_str(k) else {
                 return invalid_args("Notify hint keys must be strings");
             };
             if CONSUMED_HINTS.contains(&key) {
-                if seen_consumed.contains(&key) {
+                if consumed.insert(key, v).is_some() {
                     return invalid_args("Notify hints contain a duplicate consumed key");
                 }
-                seen_consumed.push(key);
             }
         }
+        let hint = |key: &str| match consumed.get(key).copied() {
+            Some(Value::Variant { value, .. }) => Some(&**value),
+            other => other,
+        };
         // Wrong-typed consumed hints are InvalidArgs, never
         // silently defaulted (a string "critical" must not
         // quietly become normal, nor a byte urgency be dropped).
         for (key, ok) in [
             (
                 "urgency",
-                matches!(hint(hints, "urgency"), None | Some(Value::Byte(0..=2))),
+                matches!(hint("urgency"), None | Some(Value::Byte(0..=2))),
             ),
             (
                 "category",
-                matches!(hint(hints, "category"), None | Some(Value::String(_))),
+                matches!(hint("category"), None | Some(Value::String(_))),
             ),
             (
                 "desktop-entry",
-                matches!(hint(hints, "desktop-entry"), None | Some(Value::String(_))),
+                matches!(hint("desktop-entry"), None | Some(Value::String(_))),
             ),
             (
                 "transient",
-                matches!(hint(hints, "transient"), None | Some(Value::Bool(_))),
+                matches!(hint("transient"), None | Some(Value::Bool(_))),
             ),
             (
                 "resident",
-                matches!(hint(hints, "resident"), None | Some(Value::Bool(_))),
+                matches!(hint("resident"), None | Some(Value::Bool(_))),
             ),
             (
                 "suppress-sound",
-                matches!(hint(hints, "suppress-sound"), None | Some(Value::Bool(_))),
+                matches!(hint("suppress-sound"), None | Some(Value::Bool(_))),
             ),
             (
                 "sound-name",
-                matches!(hint(hints, "sound-name"), None | Some(Value::String(_))),
+                matches!(hint("sound-name"), None | Some(Value::String(_))),
             ),
         ] {
             if !ok {
@@ -791,19 +838,17 @@ impl NotificationServer {
             summary: bounded(summary, 512),
             body: bounded(body, 8192),
             action_pairs,
-            urgency_hint: match hint(hints, "urgency") {
+            urgency_hint: match hint("urgency") {
                 Some(Value::Byte(b)) => Some(*b),
                 _ => None,
             },
-            category_hint: hint(hints, "category")
-                .and_then(as_str)
-                .map(|c| bounded(c, 256)),
+            category_hint: hint("category").and_then(as_str).map(|c| bounded(c, 256)),
             expire_timeout_ms,
         };
         let mut new = dbus_notify_to_new(&params);
         // desktop-entry is the stable app identity when present;
         // app_name is display text that may be localized.
-        let desktop_entry = hint(hints, "desktop-entry")
+        let desktop_entry = hint("desktop-entry")
             .and_then(as_str)
             .map(|entry| crate::platform_bridge::bounded(entry, 256))
             .filter(|entry| !entry.trim().is_empty());
@@ -817,16 +862,16 @@ impl NotificationServer {
         // rejected (the freedesktop spec has no authentication
         // and proxies legitimately post for other apps).
         let identity = apply_sender_identity(&mut new, desktop_entry.as_deref(), credentials);
-        let transient = matches!(hint(hints, "transient"), Some(Value::Bool(true)));
+        let transient = matches!(hint("transient"), Some(Value::Bool(true)));
         // Actually honor it: live only, never store/history.
         new.transient = transient;
-        let resident = matches!(hint(hints, "resident"), Some(Value::Bool(true)));
+        let resident = matches!(hint("resident"), Some(Value::Bool(true)));
         // Sound hints feed the recorded sound decision,
         // which the attached sound engine plays below: the
         // sender may ask for silence or name a theme sound,
         // the per-app setting and focus still win.
-        new.suppress_sound = matches!(hint(hints, "suppress-sound"), Some(Value::Bool(true)));
-        new.sound_name = hint(hints, "sound-name")
+        new.suppress_sound = matches!(hint("suppress-sound"), Some(Value::Bool(true)));
+        new.sound_name = hint("sound-name")
             .and_then(as_str)
             .map(|n| crate::platform_bridge::bounded(n, 256));
         // Only the creating connection may replace its live
@@ -852,26 +897,13 @@ impl NotificationServer {
                 let id = outcome.id.unwrap_or(0);
                 if id != 0 {
                     if let Some(item) = self.center.get(id) {
-                        self.owners.insert(
-                            id,
-                            OwnerRecord {
-                                sender: sender.to_string(),
-                                app_id: item.app_id.clone(),
-                                title: item.title.clone(),
-                                body: item.body.clone(),
-                                actions: item
-                                    .actions
-                                    .iter()
-                                    .map(|a| (a.id.clone(), a.label.clone()))
-                                    .collect(),
-                                created_unix: item.created_unix,
-                            },
-                        );
-                    }
-                    if resident {
-                        self.resident_ids.insert(id);
-                    } else {
-                        self.resident_ids.remove(&id);
+                        let record = OwnerRecord::of(sender, item);
+                        if resident {
+                            self.resident_ids.insert(id, record.clone());
+                        } else {
+                            self.resident_ids.remove(&id);
+                        }
+                        self.owners.insert(id, record);
                     }
                     // Redacted log: id + app slug + delivery,
                     // never the summary (message content).
@@ -1120,6 +1152,13 @@ pub mod transport {
         if parse_proc_stat_start_time(&start_after)? != start_before {
             return None;
         }
+        // Start time does not change across execve: read the
+        // exe again so a process that exec'd a different
+        // binary mid-resolution is not attributed the old one.
+        let exe_again = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        if exe_again != exe {
+            return None;
+        }
         let exe = exe.to_string_lossy().into_owned();
         if exe.is_empty() || exe.len() > 4096 {
             None
@@ -1171,7 +1210,9 @@ pub mod transport {
 
     /// One serve iteration: wait up to `timeout` for a call,
     /// reply, emit queued signals, expire due notifications.
-    /// Returns true if a message was handled.
+    /// Returns true only if center state mutated (a Notify/
+    /// Close that changed something, or expiries), so callers
+    /// persist on change, not on read-only call flooding.
     pub fn serve_once(
         server: &mut NotificationServer,
         conn: &mut Connection,
@@ -1181,7 +1222,7 @@ pub mod transport {
         let msg = conn
             .recv_message(timeout)
             .map_err(|e| format!("session bus read failed: {e}"))?;
-        let mut handled = false;
+        let log_before = server.event_log.len();
         if let Some(msg) = msg {
             // Exact destination check: a call addressed to a
             // different unique connection is not ours, even
@@ -1192,24 +1233,20 @@ pub mod transport {
                 Some(dest) => dest == DBUS_INTERFACE || dest == conn.unique_name(),
             };
             if for_us {
-                handled = true;
                 // Verify a Notify sender's app-identity claim
-                // against its bus-reported PID/executable
-                // (cached per connection). Resolution failure
-                // is fail-closed unverified, not a serve error.
+                // against its bus-reported PID/executable,
+                // resolved fresh per Notify: a connection can
+                // be inherited across fork+exec, so a cached
+                // executable identity would launder the new
+                // binary under the old one's verification.
+                // Resolution failure is fail-closed unverified,
+                // not a serve error.
                 let credentials = if msg.fields.interface.as_deref() == Some(DBUS_INTERFACE)
                     && msg.fields.member.as_deref() == Some("Notify")
                 {
                     match msg.fields.sender.as_deref() {
                         Some(sender) if is_unique_sender_name(sender) => {
-                            match server.cached_sender_credentials(sender) {
-                                Some(cached) => cached,
-                                None => {
-                                    let resolved = resolve_sender_credentials(conn, sender);
-                                    server.store_sender_credentials(sender, resolved.clone());
-                                    resolved
-                                }
-                            }
+                            resolve_sender_credentials(conn, sender)
                         }
                         _ => None,
                     }
@@ -1249,7 +1286,8 @@ pub mod transport {
                 }
             }
         }
-        server.expire_due(now_unix);
+        let expired = server.expire_due(now_unix);
+        let mutated = expired > 0 || server.event_log.len() != log_before;
         for signal in server.drain_signals() {
             conn.send_signal(
                 DBUS_OBJECT_PATH,
@@ -1259,7 +1297,7 @@ pub mod transport {
             )
             .map_err(|e| format!("signal send failed: {e}"))?;
         }
-        Ok(handled)
+        Ok(mutated)
     }
 }
 
@@ -2122,7 +2160,7 @@ mod proof163_tests {
         }
         // A consumed hint buried past many unknown hints is
         // honored, never silently defaulted.
-        let mut hints: Vec<(Value, Value)> = (0..MAX_NOTIFY_HINTS)
+        let mut hints: Vec<(Value, Value)> = (0..64)
             .map(|i| hint_pair(&format!("x-{i}"), Value::Bool(true)))
             .collect();
         hints.push(hint_pair("transient", Value::Bool(true)));

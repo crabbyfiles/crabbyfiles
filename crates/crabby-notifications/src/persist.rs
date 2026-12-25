@@ -18,8 +18,9 @@
 //! former check-to-rename race window is closed between
 //! cooperating writers. Honest limits: the lock is advisory
 //! (a non-cooperating writer — an old binary, a hand edit —
-//! can still rename underneath us, which the fingerprint
-//! re-check then detects and merges on retry), it relies on
+//! can still rename underneath us between the fingerprint
+//! re-check and our rename; that final window is a known
+//! residual, not detected), it relies on
 //! the filesystem honouring `flock`/`LockFileEx` (local
 //! filesystems do; some network shares are best-effort), and
 //! a same-user process that unlinks/recreates the lock file
@@ -248,12 +249,23 @@ pub fn serialize(center: &Center) -> String {
     let mut out = String::new();
     out.push_str(HEADER);
     out.push('\n');
+    // An invalid hand-set quiet window must not poison the
+    // whole focus row on reload (DND silently lost): write
+    // the default window, keep the focus mode.
+    let quiet = if center.quiet_hours.start_min >= 1440
+        || center.quiet_hours.end_min >= 1440
+        || center.quiet_hours.start_min == center.quiet_hours.end_min
+    {
+        QuietHours::default()
+    } else {
+        center.quiet_hours
+    };
     out.push_str(&format!(
         "focus\t{}\t{}\t{}\t{}\n",
         center.focus.tag(),
-        center.quiet_hours.start_min,
-        center.quiet_hours.end_min,
-        u8::from(center.quiet_hours.enabled)
+        quiet.start_min,
+        quiet.end_min,
+        u8::from(quiet.enabled)
     ));
     // Focus schedules: `schedule` lines after `focus`. Older
     // stores have none; older binaries skip the unknown line
@@ -447,7 +459,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
     }
     let mut items = Vec::new();
     let mut history = Vec::new();
-    let mut permissions = Vec::new();
+    let mut permissions: Vec<AppPermission> = Vec::new();
     let mut focus = FocusMode::Off;
     let mut quiet = QuietHours::default();
     let mut schedules = ScheduleSet::new();
@@ -458,9 +470,38 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
     let mut digest_optouts: Vec<String> = Vec::new();
     let mut sound_offs: Vec<String> = Vec::new();
     let mut item_sounds: Vec<(u64, SoundDecision, Option<String>)> = Vec::new();
+    // Legit stores have at most ~2,954 lines (every capped
+    // kind full). A 4 MiB file of tiny lines is a CPU/
+    // allocation wedge inside the store lock; refuse it
+    // whole (fail closed) rather than truncating rows.
+    const MAX_STORE_LINES: usize = 4096;
+    let mut line_count = 0usize;
     for line in lines {
-        if line.len() > MAX_STORE_LINE_BYTES {
+        line_count += 1;
+        if line_count > MAX_STORE_LINES {
+            return Err(format!(
+                "store exceeds {MAX_STORE_LINES} line cap; refusing"
+            ));
+        }
+        if line.len() > MAX_STORE_LINE_BYTES || line.is_empty() {
             continue; // hostile/corrupt line: skip, never split it
+        }
+        // Skip unknown kinds before allocating field vectors.
+        let kind = line.split('\t').next().unwrap_or("");
+        if !matches!(
+            kind,
+            "focus"
+                | "schedule"
+                | "digestcfg"
+                | "digest"
+                | "digestoptout"
+                | "soundoff"
+                | "itemsound"
+                | "app"
+                | "item"
+                | "hist"
+        ) {
+            continue;
         }
         // Bounded field count: legit lines have at most 15.
         let f: Vec<&str> = line.split('\t').take(20).collect();
@@ -483,9 +524,12 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                     parse_canon::<u16>(f[3]),
                     parse_bool(f[4]),
                 ) {
+                    // Focus mode parses independently of quiet
+                    // window validity: a corrupt window falls
+                    // back to the default, DND itself survives.
+                    seen_focus = true;
+                    focus = mode;
                     if start < 1440 && end < 1440 && start != end {
-                        seen_focus = true;
-                        focus = mode;
                         quiet = QuietHours {
                             start_min: start,
                             end_min: end,
@@ -494,7 +538,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                     }
                 }
             }
-            Some("schedule") if f.len() == 7 => {
+            Some("schedule") if f.len() == 7 && schedules.len() < 16 => {
                 // Invalid rows (bad mode/days/times, duplicate
                 // name, over cap) are skipped, never fatal,
                 // like every other malformed line.
@@ -638,21 +682,13 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                     item_sounds.push(row);
                 }
             }
-            Some("app") if f.len() == 7 && permissions.len() < MAX_PERMISSIONS => {
+            Some("app") if f.len() == 7 => {
                 let (Some(app_id), Some(app_name)) =
                     (clean_exact(f[1], 512, 128), clean_exact(f[2], 256, 60))
                 else {
                     continue;
                 };
-                // Empty/duplicate permission rows are dropped: a
-                // later duplicate must not shadow the stored
-                // (possibly blocked) row for the same app.
-                if app_id.is_empty()
-                    || app_name.is_empty()
-                    || permissions
-                        .iter()
-                        .any(|p: &AppPermission| p.app_id == app_id)
-                {
+                if app_id.is_empty() || app_name.is_empty() {
                     continue;
                 }
                 let (Some(allowed), Some(banners), Some(allow_in_focus), Some(keep_history)) = (
@@ -663,16 +699,26 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                 ) else {
                     continue;
                 };
-                permissions.push(AppPermission {
-                    app_id,
-                    app_name,
-                    allowed,
-                    banners,
-                    allow_in_focus,
-                    keep_history,
-                    digest: true,
-                    sound: true,
-                })
+                // Duplicate rows merge restrictively (AND every
+                // grant): first-row-wins let row order silently
+                // unblock an app.
+                if let Some(existing) = permissions.iter_mut().find(|p| p.app_id == app_id) {
+                    existing.allowed &= allowed;
+                    existing.banners &= banners;
+                    existing.allow_in_focus &= allow_in_focus;
+                    existing.keep_history &= keep_history;
+                } else if permissions.len() < MAX_PERMISSIONS {
+                    permissions.push(AppPermission {
+                        app_id,
+                        app_name,
+                        allowed,
+                        banners,
+                        allow_in_focus,
+                        keep_history,
+                        digest: true,
+                        sound: true,
+                    });
+                }
             }
             Some("item") if f.len() == 15 && items.len() < DEFAULT_MAX_ITEMS => {
                 // Actions judged whole: a malformed, duplicate,
@@ -862,7 +908,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
 /// Every existing component of `parent` must be a plain
 /// directory (macOS canonical /tmp, /var, /etc links exempt),
 /// so temp+rename cannot be redirected through a symlink.
-fn check_parent_components(parent: &Path) -> Result<(), String> {
+pub(crate) fn check_parent_components(parent: &Path) -> Result<(), String> {
     let mut cur = std::path::PathBuf::new();
     for comp in parent.components() {
         cur.push(comp.as_os_str());
@@ -892,6 +938,20 @@ fn check_parent_components(parent: &Path) -> Result<(), String> {
                 "store directory component is not a directory: {}",
                 cur.display()
             ));
+        }
+        // An other-writable (non-sticky) component lets any
+        // local user plant/replace the store, lock or temp
+        // files. Sticky dirs (/tmp) keep rename protection.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = md.permissions().mode();
+            if mode & 0o002 != 0 && mode & 0o1000 == 0 {
+                return Err(format!(
+                    "store directory component is other-writable: {}",
+                    cur.display()
+                ));
+            }
         }
     }
     Ok(())
@@ -989,6 +1049,16 @@ pub fn acquire_store_lock_with_timeout(
         let meta = file
             .metadata()
             .map_err(|e| format!("stat store lock {}: {e}", lock_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o022 != 0 {
+                return Err(format!(
+                    "store lock {} is group/other-writable; refusing",
+                    lock_path.display()
+                ));
+            }
+        }
         if !meta.is_file() {
             return Err(format!(
                 "store lock {} is not a regular file; refusing",
@@ -1101,13 +1171,35 @@ pub(crate) fn save_locked(center: &Center, path: &Path) -> Result<(), String> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "notifications".into());
+    // Short hashed temp stem: a store filename near NAME_MAX
+    // must still save, and the hash keeps one store's sweep
+    // from touching another store's temp in the same dir.
+    let stem_hash = fingerprint_bytes(stem.as_bytes()).1;
+    // Sweep crash residue: a killed writer leaves a full copy
+    // of the store in its temp file. Callers hold the store
+    // lock, so no cooperating writer owns these names now.
+    if let Some(dir) = parent {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with(&format!(".{stem_hash:016x}.tmp-"))
+                    || name.starts_with(&format!(".{stem}.tmp-"))
+                {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let mut last_err = String::new();
     for attempt in 0..16u32 {
-        let tmp_name = format!(".{stem}.tmp-{}-{nonce}-{attempt}", std::process::id());
+        let tmp_name = format!(
+            ".{stem_hash:016x}.tmp-{}-{nonce}-{attempt}",
+            std::process::id()
+        );
         let tmp = parent
             .map(|p| p.join(&tmp_name))
             .unwrap_or_else(|| tmp_name.into());
@@ -1194,6 +1286,18 @@ fn open_store_file(path: &Path) -> Result<std::fs::File, StoreOpenError> {
             "{} is not a regular file",
             path.display()
         )));
+    }
+    // A group/other-writable store could have been planted or
+    // edited by another local user; writer output is 0600.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o022 != 0 {
+            return Err(StoreOpenError::Other(format!(
+                "{} is group/other-writable; refusing",
+                path.display()
+            )));
+        }
     }
     if meta.len() > MAX_STORE_BYTES {
         return Err(StoreOpenError::Other(format!(
@@ -1285,22 +1389,35 @@ fn merge_keyed<T: Clone + PartialEq>(
     key: impl Fn(&T) -> String,
     conflict: impl Fn(&T, &T) -> T,
 ) -> Vec<T> {
+    // Precompute keys once into maps: key() allocates, and
+    // rescanning per comparison made merge quadratic with an
+    // allocation per step on hand-grown row sets.
+    fn index<'a, T>(
+        rows: &'a [T],
+        key: &impl Fn(&T) -> String,
+    ) -> std::collections::HashMap<String, &'a T> {
+        let mut map = std::collections::HashMap::new();
+        for row in rows {
+            map.entry(key(row)).or_insert(row);
+        }
+        map
+    }
+    let (base_map, local_map, disk_map) =
+        (index(base, &key), index(local, &key), index(disk, &key));
     let mut keys: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for row in disk.iter().chain(local.iter()).chain(base.iter()) {
         let k = key(row);
-        if !keys.contains(&k) {
+        if seen.insert(k.clone()) {
             keys.push(k);
         }
-    }
-    fn find<'a, T>(rows: &'a [T], k: &str, key: &impl Fn(&T) -> String) -> Option<&'a T> {
-        rows.iter().find(|r| key(r) == k)
     }
     let mut out = Vec::new();
     for k in &keys {
         let (b, l, d) = (
-            find(base, k, &key),
-            find(local, k, &key),
-            find(disk, k, &key),
+            base_map.get(k).copied(),
+            local_map.get(k).copied(),
+            disk_map.get(k).copied(),
         );
         let chosen = match (b, l, d) {
             _ if l == d => l.cloned(),
@@ -1489,7 +1606,16 @@ pub fn merge_centers(base: &Center, local: &Center, disk: &Center) -> Center {
     if permissions.len() > MAX_PERMISSIONS {
         // Keep the most restrictive rows: dropping a blocked
         // row would silently unblock that app.
-        permissions.sort_by_key(|p| (p.allowed, p.banners, p.allow_in_focus, p.digest, p.sound));
+        permissions.sort_by_key(|p| {
+            (
+                p.allowed,
+                p.banners,
+                p.allow_in_focus,
+                p.keep_history,
+                p.digest,
+                p.sound,
+            )
+        });
         permissions.truncate(MAX_PERMISSIONS);
     }
     permissions.sort_by(|a, b| {
@@ -1536,6 +1662,23 @@ pub fn merge_centers(base: &Center, local: &Center, disk: &Center) -> Center {
         },
     );
 
+    // Truncation keeps the most restrictive schedules:
+    // enabled first, DND before Focus, so a merged enabled
+    // DND window is never the one dropped past the cap.
+    let mut schedules = schedules;
+    schedules.sort_by(|a, b| {
+        b.enabled
+            .cmp(&a.enabled)
+            .then_with(|| {
+                let rank = |m: FocusMode| match m {
+                    FocusMode::DoNotDisturb => 0,
+                    FocusMode::Focus => 1,
+                    FocusMode::Off => 2,
+                };
+                rank(a.mode).cmp(&rank(b.mode))
+            })
+            .then_with(|| a.name.cmp(&b.name))
+    });
     let mut merged = local.clone();
     merged.restore(items, history, permissions, focus, quiet);
     let mut set = ScheduleSet::new();
@@ -1639,8 +1782,14 @@ impl StoreSync {
                 continue; // raced an external writer; merge again
             }
             save_locked(local, &self.path)?;
-            self.fingerprint = Some(fingerprint_bytes(serialize(local).as_bytes()));
-            self.base = local.clone();
+            let text = serialize(local);
+            self.fingerprint = Some(fingerprint_bytes(text.as_bytes()));
+            // Base is what actually landed on disk, not the
+            // local center: transient items and serialize-
+            // sanitized fields are absent from the file, and
+            // keeping them in base made the next external
+            // write look like a deletion of live-only items.
+            self.base = deserialize(&text).unwrap_or_else(|_| local.clone());
             return Ok(());
         }
         Err("notification store kept changing under concurrent writers; retry".into())
@@ -2280,10 +2429,12 @@ mod proof141_tests {
         assert!(deserialize(&format!("{HEADER}\r\nfocus\tdnd\t1320\t420\t1\r\n")).is_err());
         let text = format!("{HEADER}\nfocus\tdnd\t1320\t420\t1\r\n");
         assert_eq!(deserialize(&text).unwrap().focus, FocusMode::Off);
-        // Empty quiet window (start == end) is not a real window.
+        // Empty quiet window (start == end) is not a real
+        // window, but it must not destroy the focus mode:
+        // DND survives, quiet falls back to the default.
         let text = format!("{HEADER}\nfocus\tdnd\t1320\t1320\t1\n");
         let c = deserialize(&text).unwrap();
-        assert_eq!(c.focus, FocusMode::Off);
+        assert_eq!(c.focus, FocusMode::DoNotDisturb);
         assert!(!c.quiet_hours.enabled);
     }
     #[test]
@@ -2517,5 +2668,67 @@ mod proof141_tests {
             assert_ne!(e.urgency, Urgency::Critical);
             assert!(e.queued_unix <= NOW + 7 * 24 * 3600);
         }
+    }
+}
+
+#[cfg(test)]
+mod third_pass_tests {
+    use super::*;
+    use crate::model::NewNotification;
+    const NOW: i64 = 1_797_372_330;
+
+    fn temp_store(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-notif-third-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("notifications.crabby")
+    }
+
+    #[test]
+    fn transient_item_survives_external_write_merge() {
+        let store = temp_store("transient");
+        let (mut center, mut sync) = StoreSync::open(&store).unwrap();
+        let mut transient = NewNotification::new("otp", "OTP", "code 123456", "");
+        transient.transient = true;
+        center.post(transient, NOW).unwrap();
+        sync.save(&mut center).unwrap();
+        // External writer posts to the same store.
+        let mut external = load(&store).unwrap();
+        external
+            .post(NewNotification::new("mail", "Mail", "Hi", ""), NOW + 1)
+            .unwrap();
+        save(&external, &store).unwrap();
+        assert!(sync.reload_if_changed(&mut center).unwrap());
+        assert!(
+            center.items().iter().any(|n| n.app_id == "otp"),
+            "live-only transient must not be merged away: {:?}",
+            center.items()
+        );
+        assert!(center.items().iter().any(|n| n.app_id == "mail"));
+        let _ = std::fs::remove_dir_all(store.parent().unwrap());
+    }
+
+    #[test]
+    fn line_cap_and_duplicate_app_rows_and_temp_sweep() {
+        let mut text = String::from(HEADER);
+        text.push('\n');
+        for _ in 0..5000 {
+            text.push_str("x\n");
+        }
+        assert!(deserialize(&text).is_err());
+        let text = format!("{HEADER}\napp\tmail\tMail\t1\t1\t1\t1\napp\tmail\tMail\t0\t1\t1\t1\n");
+        let c = deserialize(&text).unwrap();
+        assert!(!c.permission("mail").unwrap().allowed);
+        // Crash-residue temp swept on save; long filename saves.
+        let store = temp_store("sweep");
+        let dir = store.parent().unwrap().to_path_buf();
+        std::fs::write(dir.join(".notifications.crabby.tmp-1-2-0"), b"secret").unwrap();
+        save(&Center::default(), &store).unwrap();
+        assert!(!dir.join(".notifications.crabby.tmp-1-2-0").exists());
+        let long = dir.join(format!("{}.crabby", "a".repeat(240)));
+        save(&Center::default(), &long).unwrap();
+        assert!(load(&long).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

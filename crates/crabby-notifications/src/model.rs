@@ -875,12 +875,27 @@ impl Center {
         // its size, drop invalid/duplicate ids, and re-sanitize
         // every text field so a crafted snapshot cannot smuggle
         // oversized or bidi-spoofed content past `post`.
-        let mut restored = 0;
-        for mut item in snapshot.into_iter().rev().take(self.item_cap()) {
+        // Snapshot order is newest-first (as `items()` yields).
+        // Select the newest *valid* rows up to the room left:
+        // truncating before validity filtering let invalid rows
+        // evict valid ones, and reversing first restored the
+        // oldest slice of an oversized snapshot. Scan is bounded
+        // at 4x the cap so a hostile snapshot stays linear-ish.
+        let room = self.item_cap().saturating_sub(self.items.len());
+        if room == 0 {
+            return 0;
+        }
+        let live_ids: std::collections::HashSet<u64> = self.items.iter().map(|n| n.id).collect();
+        let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let mut chosen: Vec<Notification> = Vec::new();
+        for mut item in snapshot.into_iter().take(self.item_cap().saturating_mul(4)) {
+            if chosen.len() >= room {
+                break;
+            }
             if item.id == 0
                 || item.id > MAX_NOTIFICATION_ID
-                || self.items.iter().any(|n| n.id == item.id)
-                || self.items.len() >= self.item_cap()
+                || live_ids.contains(&item.id)
+                || !seen.insert(item.id)
             {
                 continue;
             }
@@ -929,9 +944,12 @@ impl Center {
                     continue;
                 }
             }
+            chosen.push(item);
+        }
+        let restored = chosen.len();
+        for item in chosen.into_iter().rev() {
             self.history.retain(|h| h.id != item.id);
             self.items.insert(0, item);
-            restored += 1;
         }
         restored
     }
@@ -943,6 +961,10 @@ impl Center {
         match self.items.iter_mut().find(|n| n.id == id) {
             Some(item) => {
                 item.snoozed_until_unix = until.map(clamp_timestamp);
+                if until.is_some() {
+                    // Handled by snoozing: no longer "missed".
+                    self.digest.remove(id);
+                }
                 true
             }
             None => false,
@@ -1099,8 +1121,14 @@ impl Center {
         if self.focus != FocusMode::Off {
             return None;
         }
+        // An invalid hand-set clock must not be modulo-repaired
+        // into a fabricated transition the center itself does
+        // not consider active.
+        if self.weekday > 6 || self.minute_of_day >= 1440 {
+            return None;
+        }
         let current = self.effective_focus();
-        let start = u32::from(self.weekday % 7) * 1440 + u32::from(self.minute_of_day % 1440);
+        let start = u32::from(self.weekday) * 1440 + u32::from(self.minute_of_day);
         for delta in 1..=7 * 1440u32 {
             let t = start + delta;
             let mode = self.effective_focus_at(((t / 1440) % 7) as u8, (t % 1440) as u16);
@@ -1277,11 +1305,16 @@ impl Center {
         if let Some(rid) = new.replaces_id {
             // Only the owning app may replace its live item;
             // another poster naming the id gets a fresh item.
-            if let Some(existing) = self
+            if let Some(pos) = self
                 .items
-                .iter_mut()
-                .find(|n| n.id == rid && n.app_id == app_id)
+                .iter()
+                .position(|n| n.id == rid && n.app_id == app_id)
             {
+                // Fresh content is the newest item: move it to
+                // the front so group visibility, list order and
+                // cap eviction agree with its new created_unix.
+                let mut moved = self.items.remove(pos);
+                let existing = &mut moved;
                 existing.app_id = app_id;
                 existing.app_name = app_name;
                 existing.title = title;
@@ -1298,6 +1331,7 @@ impl Center {
                 existing.transient = new.transient;
                 existing.sound_name = sound_name;
                 existing.sound = sound.clone();
+                self.items.insert(0, moved);
                 self.sync_digest(rid, &delivery, new.transient, now_unix);
                 return Ok(PostOutcome {
                     id: Some(rid),
@@ -1531,6 +1565,11 @@ impl Center {
     pub fn deliver_due_digest(&mut self, now_unix: i64, force: bool) -> DigestOutcome {
         let now_unix = clamp_timestamp(now_unix);
         self.digest.prune(now_unix);
+        // Revalidate against current permissions/state: an app
+        // blocked or opted out after queueing (or an item since
+        // read/snoozed/transient) must not have its title
+        // bannered by the summary.
+        self.prune_digest_to_live();
         if self.digest.is_empty() {
             return DigestOutcome::Empty;
         }
@@ -1566,6 +1605,50 @@ impl Center {
             }
             self.permission_mut(DIGEST_APP_ID, DIGEST_APP_NAME);
         }
+        // Preflight the summary post: a non-critical summary
+        // cannot displace an all-critical full inbox, and
+        // draining first would lose the queued titles while
+        // reporting delivery. Keep the queue intact instead.
+        let summary_critical = self
+            .digest
+            .entries()
+            .iter()
+            .any(|e| e.urgency == Urgency::Critical);
+        // Simulate post's eviction: it must make room for the
+        // summary from non-critical items (critical only for a
+        // critical summary). An over-cap inbox (cap lowered)
+        // can need more evictions than exist.
+        let evictions_needed = (self.items.len() + 1).saturating_sub(self.item_cap());
+        let evictable = self
+            .items
+            .iter()
+            .filter(|n| summary_critical || n.urgency != Urgency::Critical)
+            .count();
+        if evictions_needed > evictable {
+            return DigestOutcome::Suppressed {
+                summary: crate::digest::DigestSummary {
+                    generated_unix: now_unix,
+                    total: self.digest.len(),
+                    critical: 0,
+                    oldest_unix: self
+                        .digest
+                        .entries()
+                        .iter()
+                        .map(|e| e.queued_unix)
+                        .min()
+                        .unwrap_or(now_unix),
+                    newest_unix: self
+                        .digest
+                        .entries()
+                        .iter()
+                        .map(|e| e.queued_unix)
+                        .max()
+                        .unwrap_or(now_unix),
+                    groups: Vec::new(),
+                },
+                why: "inbox is full of critical notifications; digest kept queued".into(),
+            };
+        }
         let Some(summary) = self.digest.take_due(now_unix, true) else {
             return DigestOutcome::Empty;
         };
@@ -1583,7 +1666,11 @@ impl Center {
         .urgency(urgency)
         .category("digest");
         match self.post(new, now_unix) {
-            Ok(outcome) => DigestOutcome::Delivered { summary, outcome },
+            Ok(outcome) if outcome.id.is_some() => DigestOutcome::Delivered { summary, outcome },
+            Ok(outcome) => DigestOutcome::Suppressed {
+                summary,
+                why: outcome.delivery.label(),
+            },
             // Title/app are constants and the body is bounded,
             // so post cannot refuse; keep the summary visible
             // to the caller rather than dropping it silently.
@@ -1606,8 +1693,11 @@ impl Center {
                 let item = self.items.iter().find(|n| n.id == e.notification_id)?;
                 if item.read
                     || item.transient
+                    || item.snoozed_until_unix.is_some()
                     || item.app_id == DIGEST_APP_ID
-                    || self.permission(&item.app_id).is_some_and(|p| !p.digest)
+                    || self
+                        .permission(&item.app_id)
+                        .is_some_and(|p| !p.digest || !p.allowed)
                     || (self.permission(&item.app_id).is_none()
                         && self.permissions.len() >= MAX_PERMISSIONS)
                 {
@@ -1649,10 +1739,14 @@ impl Center {
             self.next_id = self.next_id.saturating_add(1);
             return id;
         }
+        let used: std::collections::HashSet<u64> = self
+            .items
+            .iter()
+            .map(|n| n.id)
+            .chain(self.history.iter().map(|h| h.id))
+            .collect();
         let mut candidate = 1u64;
-        while self.items.iter().any(|n| n.id == candidate)
-            || self.history.iter().any(|h| h.id == candidate)
-        {
+        while used.contains(&candidate) {
             candidate += 1;
         }
         self.next_id = candidate.saturating_add(1);
@@ -1711,6 +1805,46 @@ impl Center {
         self.history.truncate(self.history_cap());
     }
 
+    /// Record a bulk close as one block. `closed` is in live
+    /// (newest-first) order; inserting entries one by one at
+    /// index 0 reversed them, so history truncation dropped
+    /// the newest closed items instead of the oldest.
+    fn record_closed_block(
+        &mut self,
+        closed: Vec<Notification>,
+        now_unix: i64,
+        reason: CloseReason,
+    ) {
+        let mut block: Vec<HistoryEntry> = Vec::new();
+        for n in closed {
+            if n.transient {
+                continue;
+            }
+            let keep = self
+                .permission(&n.app_id)
+                .map(|p| p.keep_history)
+                .unwrap_or(true);
+            if !keep {
+                continue;
+            }
+            block.push(HistoryEntry {
+                id: n.id,
+                app_id: n.app_id,
+                app_name: n.app_name,
+                title: n.title,
+                body: n.body,
+                urgency: n.urgency,
+                created_unix: clamp_timestamp(n.created_unix),
+                closed_unix: clamp_timestamp(now_unix),
+                reason: reason.clone(),
+                source: n.source,
+            });
+        }
+        block.append(&mut self.history);
+        block.truncate(self.history_cap());
+        self.history = block;
+    }
+
     fn close(&mut self, id: u64, now_unix: i64, reason: CloseReason) -> bool {
         if let Some(idx) = self.items.iter().position(|n| n.id == id) {
             let n = self.items.remove(idx);
@@ -1760,32 +1894,36 @@ impl Center {
     /// Clear every live item. Critical items survive unless
     /// `include_critical` is set (the GUI asks first).
     pub fn clear_all(&mut self, now_unix: i64, include_critical: bool) -> usize {
-        let mut cleared = 0;
+        let mut closed: Vec<Notification> = Vec::new();
         let mut i = 0;
         while i < self.items.len() {
             if include_critical || self.items[i].urgency != Urgency::Critical {
                 let n = self.items.remove(i);
                 self.digest.remove(n.id);
-                self.record_closed(n, now_unix, CloseReason::Cleared);
-                cleared += 1;
+                closed.push(n);
             } else {
                 i += 1;
             }
         }
+        let cleared = closed.len();
+        self.record_closed_block(closed, now_unix, CloseReason::Cleared);
         cleared
     }
 
     pub fn clear_group(&mut self, app_id: &str, now_unix: i64) -> usize {
-        let ids: Vec<u64> = self
-            .items
-            .iter()
-            .filter(|n| n.app_id == app_id)
-            .map(|n| n.id)
-            .collect();
-        let n = ids.len();
-        for id in ids {
-            self.close(id, now_unix, CloseReason::Cleared);
+        let mut closed: Vec<Notification> = Vec::new();
+        let mut i = 0;
+        while i < self.items.len() {
+            if self.items[i].app_id == app_id {
+                let n = self.items.remove(i);
+                self.digest.remove(n.id);
+                closed.push(n);
+            } else {
+                i += 1;
+            }
         }
+        let n = closed.len();
+        self.record_closed_block(closed, now_unix, CloseReason::Cleared);
         n
     }
 
@@ -1793,6 +1931,15 @@ impl Center {
         let n = self.history.len();
         self.history.clear();
         n
+    }
+
+    /// Drop every history entry for one app (keep_history
+    /// turned off: existing bodies go too, not just future
+    /// ones). Returns how many were purged.
+    pub fn purge_history_for_app(&mut self, app_id: &str) -> usize {
+        let before = self.history.len();
+        self.history.retain(|h| h.app_id != app_id);
+        before - self.history.len()
     }
 
     /// Snooze for `minutes` (clamped 1..=10080). Snoozed items
@@ -1808,6 +1955,8 @@ impl Center {
             .ok_or_else(|| format!("no live notification with id {id}"))?;
         n.snoozed_until_unix = Some(until);
         n.read = true;
+        // Explicitly handled: not "missed" for the digest.
+        self.digest.remove(id);
         Ok(until)
     }
 
@@ -1834,15 +1983,19 @@ impl Center {
     /// Like [`Center::expire_due`] but returns the expired ids,
     /// so the D-Bus server can emit `NotificationClosed` per id.
     pub fn expire_due_ids(&mut self, now_unix: i64) -> Vec<u64> {
-        let ids: Vec<u64> = self
-            .items
-            .iter()
-            .filter(|n| n.is_expired(now_unix))
-            .map(|n| n.id)
-            .collect();
-        for id in &ids {
-            self.close(*id, now_unix, CloseReason::Expired);
+        let mut closed: Vec<Notification> = Vec::new();
+        let mut i = 0;
+        while i < self.items.len() {
+            if self.items[i].is_expired(now_unix) {
+                let n = self.items.remove(i);
+                self.digest.remove(n.id);
+                closed.push(n);
+            } else {
+                i += 1;
+            }
         }
+        let ids: Vec<u64> = closed.iter().map(|n| n.id).collect();
+        self.record_closed_block(closed, now_unix, CloseReason::Expired);
         ids
     }
 
@@ -1909,7 +2062,7 @@ impl Center {
             .chars()
             .take(256)
             .collect::<String>()
-            .to_ascii_lowercase();
+            .to_lowercase();
         if q.is_empty() {
             return self.items.iter().collect();
         }
@@ -1918,7 +2071,7 @@ impl Center {
                 .chars()
                 .take(max_chars)
                 .collect::<String>()
-                .to_ascii_lowercase()
+                .to_lowercase()
                 .contains(q)
         }
         self.items
@@ -1948,7 +2101,7 @@ impl Center {
         let mut seen_ids = std::collections::HashSet::new();
         let mut items: Vec<Notification> = items
             .into_iter()
-            .take(self.item_cap())
+            .take(self.item_cap().saturating_mul(4))
             .filter(|n| n.id >= 1 && n.id <= MAX_NOTIFICATION_ID && seen_ids.insert(n.id))
             .collect();
         for n in &mut items {
@@ -1978,10 +2131,11 @@ impl Center {
                 && !n.title.is_empty()
                 && n.expires_unix.is_none_or(|exp| exp >= n.created_unix)
         });
+        items.truncate(self.item_cap());
         let mut seen_hist = std::collections::HashSet::new();
         let mut history: Vec<HistoryEntry> = history
             .into_iter()
-            .take(self.history_cap())
+            .take(self.history_cap().saturating_mul(4))
             .filter(|h| h.id >= 1 && h.id <= MAX_NOTIFICATION_ID && seen_hist.insert(h.id))
             .collect();
         for h in &mut history {
@@ -2017,16 +2171,27 @@ impl Center {
                 }
                 && !live_ids.contains(&h.id)
         });
-        let mut seen_apps = std::collections::HashSet::new();
+        history.truncate(self.history_cap());
         let mut deduped: Vec<AppPermission> = Vec::new();
         // Dedupe before capping (bounded scan): duplicate or
         // empty rows must not consume slots and push a real
-        // (possibly blocked) row past the cap.
+        // (possibly blocked) row past the cap. Duplicates merge
+        // restrictively (AND every grant): first-row-wins let
+        // row order silently unblock an app.
         for mut p in permissions.into_iter().take(MAX_PERMISSIONS * 4) {
             p.app_id = sanitize_text(&p.app_id, 128, false);
             p.app_name = sanitize_text(&p.app_name, 60, false);
-            if !p.app_id.is_empty() && !p.app_name.is_empty() && seen_apps.insert(p.app_id.clone())
-            {
+            if p.app_id.is_empty() || p.app_name.is_empty() {
+                continue;
+            }
+            if let Some(existing) = deduped.iter_mut().find(|e| e.app_id == p.app_id) {
+                existing.allowed &= p.allowed;
+                existing.banners &= p.banners;
+                existing.allow_in_focus &= p.allow_in_focus;
+                existing.keep_history &= p.keep_history;
+                existing.digest &= p.digest;
+                existing.sound &= p.sound;
+            } else {
                 deduped.push(p);
             }
         }
@@ -3101,5 +3266,112 @@ mod proof177_tests {
         assert!(sched.label().contains("invalid"), "{}", sched.label());
         assert_eq!(days_label(0x80), "No days");
         assert_eq!(days_label(0xFF), "Every day");
+    }
+}
+
+#[cfg(test)]
+mod third_pass_tests {
+    use super::*;
+    const NOW: i64 = 1_797_372_330;
+
+    fn post(c: &mut Center, app: &str, title: &str, urgency: Urgency, at: i64) -> u64 {
+        c.post(
+            NewNotification::new(app, app, title, "body").urgency(urgency),
+            at,
+        )
+        .unwrap()
+        .id
+        .unwrap()
+    }
+
+    #[test]
+    fn blocked_or_snoozed_titles_never_banner_via_digest() {
+        let mut c = Center::default();
+        c.focus = FocusMode::DoNotDisturb;
+        let id = post(&mut c, "chat", "secret title", Urgency::Normal, NOW);
+        assert_eq!(c.digest.len(), 1);
+        c.permission_mut("chat", "chat").allowed = false;
+        c.focus = FocusMode::Off;
+        assert!(matches!(
+            c.deliver_due_digest(NOW + 7200, true),
+            DigestOutcome::Empty
+        ));
+        assert!(c.get(id).is_some());
+        // Snoozing a silenced item removes it from the digest.
+        let mut c = Center::default();
+        c.focus = FocusMode::DoNotDisturb;
+        let id = post(&mut c, "chat", "later", Urgency::Normal, NOW);
+        c.snooze(id, 60, NOW).unwrap();
+        assert_eq!(c.digest.len(), 0);
+    }
+
+    #[test]
+    fn digest_delivery_never_claims_delivered_without_summary() {
+        // Full inbox, queued silenced item, cap lowered: the
+        // summary either lands as a live item or the outcome
+        // says suppressed -- never Delivered with no summary.
+        let mut c = Center::default();
+        c.max_items = 2;
+        c.focus = FocusMode::DoNotDisturb;
+        post(&mut c, "chat", "missed", Urgency::Normal, NOW);
+        c.focus = FocusMode::Off;
+        post(&mut c, "sys", "critical", Urgency::Critical, NOW + 1);
+        c.max_items = 1;
+        let outcome = c.deliver_due_digest(NOW + 7200, true);
+        match &outcome {
+            DigestOutcome::Delivered { outcome, .. } => {
+                assert!(outcome.id.is_some());
+                assert!(c.get(outcome.id.unwrap()).is_some());
+            }
+            DigestOutcome::Suppressed { .. } => {
+                assert_eq!(c.digest.len(), 1, "queue kept, not drained");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bulk_close_history_newest_first_and_replacement_front() {
+        let mut c = Center::default();
+        c.max_history = 2;
+        let a = post(&mut c, "x", "A", Urgency::Normal, NOW);
+        let b = post(&mut c, "x", "B", Urgency::Normal, NOW + 1);
+        let d = post(&mut c, "x", "C", Urgency::Normal, NOW + 2);
+        assert_eq!(c.clear_all(NOW + 3, true), 3);
+        let hist: Vec<u64> = c.history().iter().map(|h| h.id).collect();
+        assert_eq!(hist, vec![d, b], "newest kept, oldest truncated");
+        let _ = a;
+        // Replacement moves to front.
+        let mut c = Center::default();
+        let a = post(&mut c, "x", "A", Urgency::Normal, NOW);
+        let _b = post(&mut c, "x", "B", Urgency::Normal, NOW + 1);
+        let mut repl = NewNotification::new("x", "x", "A2", "body");
+        repl.replaces_id = Some(a);
+        c.post(repl, NOW + 2).unwrap();
+        assert_eq!(c.items()[0].id, a);
+        assert_eq!(c.items()[0].title, "A2");
+    }
+
+    #[test]
+    fn restore_duplicate_permissions_restrictive_and_search_unicode() {
+        let mut c = Center::default();
+        let mut blocked = AppPermission::new("mail", "Mail");
+        blocked.allowed = false;
+        blocked.sound = false;
+        c.restore(
+            Vec::new(),
+            Vec::new(),
+            vec![AppPermission::new("mail", "Mail"), blocked],
+            FocusMode::Off,
+            QuietHours::default(),
+        );
+        let p = c.permission("mail").unwrap();
+        assert!(!p.allowed && !p.sound);
+        let mut c = Center::default();
+        post(&mut c, "cafe", "café open", Urgency::Normal, NOW);
+        assert_eq!(c.search("CAFÉ").len(), 1);
+        c.weekday = 7;
+        c.minute_of_day = 2040;
+        assert!(c.next_focus_transition().is_none());
     }
 }

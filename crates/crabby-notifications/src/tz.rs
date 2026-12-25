@@ -887,8 +887,16 @@ pub fn valid_zone_name(name: &str) -> bool {
 pub fn zoneinfo_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Ok(dir) = std::env::var("TZDIR") {
-        let p = PathBuf::from(dir);
-        if p.is_absolute() {
+        let p = PathBuf::from(&dir);
+        // Clean absolute spelling only: `..`/`.` components
+        // would let TZDIR escape the zone-name validation.
+        let clean = p.is_absolute()
+            && dir.len() > 1
+            && !dir.ends_with('/')
+            && !dir.contains("//")
+            && !dir.chars().any(|c| c.is_control())
+            && !dir.split('/').any(|c| c == "." || c == "..");
+        if clean {
             roots.push(p);
         }
     }
@@ -903,10 +911,23 @@ pub fn zoneinfo_roots() -> Vec<PathBuf> {
 }
 
 fn read_tzif_file(path: &Path) -> Option<TimeZone> {
-    // Open once and read bounded from the handle: a file
-    // swapped/grown after a metadata check (or a FIFO)
-    // must not allocate unbounded or block forever.
-    let mut file = std::fs::File::open(path).ok()?;
+    // Open once, non-blocking, and read bounded from the
+    // handle: a FIFO zone file must refuse promptly, never
+    // block clock discovery forever (the is_file check below
+    // only runs after open returns). No O_NOFOLLOW:
+    // /etc/localtime is legitimately a symlink.
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let flags = 0o4000; // O_NONBLOCK
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let flags = 0x0004;
+        opts.custom_flags(flags);
+    }
+    let mut file = opts.open(path).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > MAX_TZIF_BYTES as u64 {
         return None;
@@ -990,9 +1011,10 @@ impl LocalClock {
     /// (EDT, UTC-04:00)` or `UTC-05:00 (fixed offset)`.
     pub fn label_at(&self, unix_secs: i64) -> String {
         match self {
-            Self::FixedOffsetMin(min) => {
-                format!("{} (fixed offset)", format_utc_offset(min * 60))
-            }
+            Self::FixedOffsetMin(min) => format!(
+                "{} (fixed offset)",
+                format_utc_offset((*min).clamp(-14 * 60, 14 * 60) * 60)
+            ),
             Self::Zone(zone) => {
                 let at = zone.offset_at(unix_secs);
                 match zone.name() {
@@ -1460,5 +1482,37 @@ mod tests {
         }
         assert_eq!(days_from_civil(1970, 1, 1), 0);
         assert!(is_leap_year(2000) && !is_leap_year(1900) && is_leap_year(2024));
+    }
+}
+
+#[cfg(test)]
+mod third_pass_tests {
+    use super::*;
+
+    #[test]
+    fn fifo_zone_file_refuses_promptly_and_label_clamps() {
+        #[cfg(unix)]
+        {
+            let dir =
+                std::env::temp_dir().join(format!("crabby-notif-tz-third-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            // mkfifo via /usr/bin/mkfifo if present; the open
+            // must return (None) rather than block.
+            let fifo = dir.join("UTC");
+            if std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+            {
+                assert!(load_zone_named("UTC", &[dir.clone()]).is_none());
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert_eq!(
+            LocalClock::FixedOffsetMin(i32::MAX).label_at(0),
+            "UTC+14:00 (fixed offset)"
+        );
     }
 }

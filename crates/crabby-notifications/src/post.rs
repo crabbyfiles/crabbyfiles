@@ -29,7 +29,8 @@ pub const COALESCE_WINDOW_SECS: i64 = 60;
 pub const STORE_ENV: &str = "CRABBY_NOTIFICATIONS_STORE";
 
 /// Default shared store: `$CRABBY_NOTIFICATIONS_STORE` (an
-/// explicit path, honoured as given), else
+/// explicit path, held to the same clean-absolute-spelling
+/// rule as the bases below), else
 /// `$XDG_DATA_HOME/crabby/notifications.crabby`, else
 /// `~/.local/share/crabby/notifications.crabby`. XDG/HOME
 /// bases must be absolute (relative XDG is invalid per
@@ -50,9 +51,6 @@ pub fn default_store_path_from(
     xdg_data_home: Option<PathBuf>,
     home: Option<PathBuf>,
 ) -> Option<PathBuf> {
-    if let Some(p) = store_env.filter(|p| !p.as_os_str().is_empty()) {
-        return Some(p);
-    }
     // A base must be a clean absolute directory spelling:
     // root alone, `.`/`..` components, doubled/trailing
     // separators, or control/format/Unicode-whitespace chars
@@ -79,6 +77,13 @@ pub fn default_store_path_from(
         }
         !text.split(['/', '\\']).any(|c| c == "." || c == "..")
     };
+    // The env override is not exempt: a relative value would
+    // write into the cwd (contradicting the no-cwd-fallback
+    // rule) and control characters would forge log lines.
+    // An invalid override falls through to the bases.
+    if let Some(p) = store_env.filter(|p| !p.as_os_str().is_empty() && absolute(p)) {
+        return Some(p);
+    }
     if let Some(x) = xdg_data_home.filter(absolute) {
         return Some(x.join("crabby/notifications.crabby"));
     }
@@ -637,6 +642,30 @@ mod proof177_tests {
             Some(PathBuf::from(
                 "/home/u/.local/share/crabby/notifications.crabby"
             ))
+        );
+    }
+}
+
+#[cfg(test)]
+mod third_pass_tests {
+    use super::*;
+
+    #[test]
+    fn env_store_override_validated_like_bases() {
+        for bad in [
+            "relative/path.crabby",
+            "/tmp/a\nb.crabby",
+            "/tmp/../etc/x.crabby",
+        ] {
+            assert_eq!(
+                default_store_path_from(Some(PathBuf::from(bad)), None, None),
+                None,
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            default_store_path_from(Some(PathBuf::from("/home/u/store.crabby")), None, None),
+            Some(PathBuf::from("/home/u/store.crabby"))
         );
     }
 }

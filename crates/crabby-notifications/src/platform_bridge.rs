@@ -175,6 +175,9 @@ pub fn dbus_notify_to_new(params: &DBusNotifyParams) -> NewNotification {
         -1 => None,   // server default TTL
         0 => Some(0), // never expires
         ms if ms > 0 => Some(((ms as i64) + 999) / 1000),
+        // Below -1 is invalid per spec; the D-Bus dispatch
+        // rejects it, direct callers get the server default
+        // rather than a fabricated never-expires.
         _ => None,
     };
     // Flat pairs: [key, label, key, label, ...]; a dangling
@@ -572,11 +575,16 @@ pub fn windows_toast_xml(n: &Notification) -> String {
     if !n.actions.is_empty() {
         xml.push_str("<actions>");
         for a in n.actions.iter().take(crate::model::MAX_ACTIONS) {
+            // Percent-encode ':'/'%' in the action id so the
+            // colon-delimited arguments stay unambiguous.
+            let encoded = sanitize_text(&a.id, 64, false)
+                .replace('%', "%25")
+                .replace(':', "%3A");
             xml.push_str(&format!(
                 "<action content=\"{}\" arguments=\"crabby-notifications:{}:{}\"/>",
                 xml_escape(&sanitize_text(&a.label, 40, false)),
                 n.id,
-                xml_escape(&sanitize_text(&a.id, 64, false))
+                xml_escape(&encoded)
             ));
         }
         xml.push_str("</actions>");
@@ -611,11 +619,15 @@ pub fn mac_payload(n: &Notification) -> MacPayload {
         identifier: format!("crabby-notifications-{}", n.id),
         title: sanitize_text(&n.title, crate::model::MAX_TITLE_CHARS, false),
         body: sanitize_text(&n.body, crate::model::MAX_BODY_CHARS, true),
+        // Sender category is namespaced under crabby. so it
+        // cannot collide with reserved/system categories.
         category_identifier: n
             .category
             .as_deref()
-            .map(|c| sanitize_text(c, 128, false))
+            .map(|c| sanitize_text(c, 100, false))
             .filter(|c| !c.is_empty())
+            .map(|c| format!("crabby.{}", slugify_app_id(&c)))
+            .filter(|c| c.len() > "crabby.".len())
             .unwrap_or_else(|| "crabby.default".into()),
         interruption_level: match n.urgency {
             Urgency::Low => "passive",

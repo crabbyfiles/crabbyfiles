@@ -223,7 +223,7 @@ pub fn digest_next_sleep_secs(tick: &DigestTick, now_unix: i64, poll_secs: u64) 
         return poll;
     }
     match tick.status.next_due_unix {
-        Some(due) if due > now_unix => poll.min((due - now_unix) as u64).max(1),
+        Some(due) if due > now_unix => poll.min(due.saturating_sub(now_unix).max(0) as u64).max(1),
         _ => poll,
     }
 }
@@ -259,8 +259,13 @@ pub struct DigestDaemonLock {
 /// one-shot tick it may start before the first post).
 pub fn acquire_digest_daemon_lock(store: &Path) -> Result<DigestDaemonLock, String> {
     if let Some(parent) = store.parent().filter(|p| !p.as_os_str().is_empty()) {
+        // Same parent-symlink discipline as the store lock:
+        // create_dir_all alone would follow a planted link
+        // and create the lock in the target tree.
+        persist::check_parent_components(parent)?;
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+        persist::check_parent_components(parent)?;
     }
     let lock_path = digest_daemon_lock_path(store);
     match std::fs::symlink_metadata(&lock_path) {
@@ -307,7 +312,32 @@ pub fn acquire_digest_daemon_lock(store: &Path) -> Result<DigestDaemonLock, Stri
         ));
     }
     match file.try_lock() {
-        Ok(()) => Ok(DigestDaemonLock { _file: file }),
+        Ok(()) => {
+            // The path must still name the inode we locked; a
+            // replaced lock file would let a second daemon
+            // lock the new inode and both would run.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let meta = file
+                    .metadata()
+                    .map_err(|e| format!("stat digest daemon lock {}: {e}", lock_path.display()))?;
+                let still_ours = std::fs::symlink_metadata(&lock_path)
+                    .map(|m| {
+                        !m.file_type().is_symlink()
+                            && m.dev() == meta.dev()
+                            && m.ino() == meta.ino()
+                    })
+                    .unwrap_or(false);
+                if !still_ours {
+                    return Err(format!(
+                        "digest daemon lock {} was replaced; retry",
+                        lock_path.display()
+                    ));
+                }
+            }
+            Ok(DigestDaemonLock { _file: file })
+        }
         Err(std::fs::TryLockError::WouldBlock) => Err(format!(
             "another digest daemon already holds {}; not starting a second one",
             lock_path.display()
@@ -336,10 +366,14 @@ pub fn run_digest_daemon(
     let _guard = acquire_digest_daemon_lock(store)?;
     let poll = poll_secs.clamp(MIN_DIGEST_POLL_SECS, MAX_DIGEST_POLL_SECS);
     log(&format!(
-        "digest daemon started store={} poll_secs={poll} (Ctrl-C stops)",
-        store.display()
+        "digest daemon started store={:?} poll_secs={poll} (Ctrl-C stops)",
+        store.display().to_string()
     ));
-    let mut clock = resolve_clock()?;
+    // Seed inside the loop's error handling: a first
+    // resolution failure retries with backoff instead of
+    // exiting, per the documented behavior. Until a clock
+    // resolves, ticks use UTC fixed offset.
+    let mut clock = LocalClock::FixedOffsetMin(0);
     let mut last_clock_error: Option<String> = None;
     let mut last_tick_error: Option<String> = None;
     let mut consecutive_errors: u32 = 0;
