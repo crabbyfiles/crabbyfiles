@@ -1110,8 +1110,10 @@ fn nearest_in(rgb: [f32; 3], palette: &[u32]) -> u32 {
     best
 }
 
-/// Quantize to `palette` (at most 1024 colours; alpha of the
-/// palette entries is ignored, canvas alpha is preserved and
+/// Quantize to `palette` (at most 1024 colours; palette
+/// entries are display swatches — semi-transparent is its
+/// colour over white, transparent canonicalises to black,
+/// proof31 cf. palette proof30 — canvas alpha is preserved and
 /// fully transparent pixels are untouched) using `method`.
 /// `strength` scales the ordered threshold spread (0..=1;
 /// ignored by error diffusion, where 1 is the honest
@@ -1140,6 +1142,22 @@ pub fn quantize_dithered(
     if (canvas.pixels.len() as u64).saturating_mul(palette.len() as u64) > MAX_DITHER_WORK {
         return 0;
     }
+    // Palette entries are display swatches (proof31):
+    // semi-transparent composites over white, transparent
+    // has no colour to keep and canonicalises to black —
+    // straight/hidden RGB must not snap pixels to a colour
+    // nobody sees.
+    let palette_owned: Vec<u32> = palette
+        .iter()
+        .map(|&c| {
+            if c >> 24 == 0 {
+                0xff00_0000
+            } else {
+                blend_over(0xffff_ffff, c)
+            }
+        })
+        .collect();
+    let palette: &[u32] = &palette_owned;
     let (w, h) = (canvas.width as i32, canvas.height as i32);
     let strength = strength;
     let mut changed = 0usize;

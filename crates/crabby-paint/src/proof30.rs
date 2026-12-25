@@ -65,7 +65,17 @@ mod tests {
             b[at..at + 4].copy_from_slice(*sig);
             b[at + 4..at + 8].copy_from_slice(&(off as u32).to_be_bytes());
             b[at + 8..at + 12].copy_from_slice(&16u32.to_be_bytes());
-            b[off..off + 4].copy_from_slice(b"desc");
+            // Element type the tag carries (proof31).
+            let ty: &[u8; 4] = match *sig {
+                b"desc" => b"desc",
+                b"cprt" => b"text",
+                b"wtpt" | b"rXYZ" | b"gXYZ" | b"bXYZ" => b"XYZ ",
+                b"rTRC" | b"gTRC" | b"bTRC" | b"kTRC" => b"curv",
+                b"A2B0" | b"B2A0" => b"mft2",
+                b"ncl2" => b"ncl2",
+                _ => b"desc",
+            };
+            b[off..off + 4].copy_from_slice(ty);
         }
         b
     }

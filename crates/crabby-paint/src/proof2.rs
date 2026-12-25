@@ -742,7 +742,7 @@ mod tests {
     #[test]
     fn metadata_inspectors_validate() {
         // ICC declared size must match; tag data after table.
-        let mut icc = vec![0u8; 132 + 9 * 12 + 16];
+        let mut icc = vec![0u8; 132 + 9 * 12 + 9 * 16];
         let size = icc.len() as u32;
         icc[0..4].copy_from_slice(&size.to_be_bytes());
         // Proof round 11 (chief-call): header signatures
@@ -760,21 +760,31 @@ mod tests {
         {
             icc[68 + i * 4..72 + i * 4].copy_from_slice(&v.to_be_bytes());
         }
-        // Required mntr/RGB tag set (proof30), sharing
-        // one identical element at 240.
+        // Required mntr/RGB tag set (proof30), each tag
+        // with its own element of the type that tag
+        // carries (proof31).
         icc[128..132].copy_from_slice(&9u32.to_be_bytes());
-        for (i, sig) in [
-            b"desc", b"cprt", b"wtpt", b"rXYZ", b"gXYZ", b"bXYZ", b"rTRC", b"gTRC", b"bTRC",
+        for (i, (sig, ty)) in [
+            (b"desc" as &[u8; 4], b"desc" as &[u8; 4]),
+            (b"cprt", b"text"),
+            (b"wtpt", b"XYZ "),
+            (b"rXYZ", b"XYZ "),
+            (b"gXYZ", b"XYZ "),
+            (b"bXYZ", b"XYZ "),
+            (b"rTRC", b"curv"),
+            (b"gTRC", b"curv"),
+            (b"bTRC", b"curv"),
         ]
         .iter()
         .enumerate()
         {
             let at = 132 + i * 12;
+            let off = 240 + i * 16;
             icc[at..at + 4].copy_from_slice(*sig);
-            icc[at + 4..at + 8].copy_from_slice(&240u32.to_be_bytes());
+            icc[at + 4..at + 8].copy_from_slice(&(off as u32).to_be_bytes());
             icc[at + 8..at + 12].copy_from_slice(&16u32.to_be_bytes());
+            icc[off..off + 4].copy_from_slice(*ty);
         }
-        icc[240..244].copy_from_slice(b"desc"); // tag element type (proof29)
         assert!(parse_icc(&icc).is_ok());
         let mut bad = icc.clone();
         bad[0..4].copy_from_slice(&9999u32.to_be_bytes());

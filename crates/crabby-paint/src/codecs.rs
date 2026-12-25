@@ -1157,6 +1157,8 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                 | b"sBIT"
                 | b"hIST"
                 | b"cICP"
+                | b"mDCv"
+                | b"cLLI"
         ) {
             if seen_singletons.contains(&kind) {
                 return Err(format!("PNG has a duplicate {name} chunk"));
@@ -1188,6 +1190,14 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
         }
         if kind == b"sPLT" && seen_idat {
             return Err("PNG sPLT chunk is out of order".into());
+        }
+        // HDR chunks precede PLTE/IDAT like cICP, and
+        // eXIf precedes IDAT (proof31).
+        if matches!(kind, b"mDCv" | b"cLLI") && (seen_plte || seen_idat) {
+            return Err(format!("PNG {name} chunk is out of order"));
+        }
+        if kind == b"eXIf" && seen_idat {
+            return Err("PNG eXIf chunk is out of order".into());
         }
         let superseded: [&[u8]; 4] = [b"gAMA", b"cHRM", b"sRGB", b"iCCP"];
         if (kind == b"cICP" && superseded.iter().any(|k| seen_singletons.contains(k)))
@@ -1388,6 +1398,36 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                 );
                 if !primaries_ok || !transfer_ok || data[2] != 0 || data[3] > 1 {
                     return Err("PNG cICP code points are invalid".into());
+                }
+            }
+            b"mDCv" if len == 24 => {
+                // Mastering display colour volume (proof31):
+                // 8 chromaticities (R,G,B,white; 0.00002
+                // units, x>0, y>0, x+y<=1 — BT.2020 red
+                // sums to exactly 1) then max/min
+                // luminance (0.0001 cd/m^2, max > min).
+                for i in 0..4 {
+                    let x = u16::from_be_bytes([data[i * 4], data[i * 4 + 1]]) as u32;
+                    let y = u16::from_be_bytes([data[i * 4 + 2], data[i * 4 + 3]]) as u32;
+                    if x == 0 || y == 0 || x + y > 50_000 {
+                        return Err("PNG mDCv chromaticity is impossible".into());
+                    }
+                }
+                let max_lum = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
+                let min_lum = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
+                if max_lum <= min_lum {
+                    return Err("PNG mDCv luminance range is empty".into());
+                }
+            }
+            b"cLLI" if len == 8 => {
+                // Content light level (proof31): maxCLL and
+                // maxFALL (0.0001 cd/m^2); a frame average
+                // cannot exceed the content maximum, and
+                // both-zero is no measurement.
+                let max_cll = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                let max_fall = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+                if max_cll == 0 || max_fall > max_cll {
+                    return Err("PNG cLLI light levels are inconsistent".into());
                 }
             }
             b"pHYs" if len == 9 => {
@@ -1668,7 +1708,7 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                 }
                 return Ok(meta);
             }
-            b"pHYs" | b"gAMA" | b"sRGB" | b"cHRM" | b"tIME" | b"cICP" => {
+            b"pHYs" | b"gAMA" | b"sRGB" | b"cHRM" | b"tIME" | b"cICP" | b"mDCv" | b"cLLI" => {
                 return Err(format!("PNG {name} chunk has the wrong length"));
             }
             _ => {}
