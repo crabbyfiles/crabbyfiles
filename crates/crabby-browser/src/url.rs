@@ -414,10 +414,13 @@ fn modifier_letter_ascii(c: char) -> Option<char> {
 /// domain-to-ASCII performs before IDNA/IP parsing:
 /// ideographic dots (U+3002, U+FF61; U+FF0E is covered by
 /// the fullwidth range) to `.`, fullwidth ASCII
-/// (U+FF01..=U+FF5E) to ASCII, the small hyphen-minus
-/// U+FE63 to `-` (the one small-form punctuation whose
-/// ASCII form is a valid label character; neighbours
-/// such as U+FE62 small plus stay refused), and the
+/// (U+FF01..=U+FF5E) to ASCII, the small-form
+/// punctuation U+FE62/U+FE63/U+FE66/U+FE69 to
+/// `+`/`-`/`=`/`$` (the small forms whose ASCII forms
+/// are not WHATWG forbidden host code points and are
+/// valid label characters here; neighbours mapping
+/// to forbidden code points, such as U+FE5F `#` and
+/// U+FE6B `@`, stay refused), and the
 /// enclosed/script
 /// forms that map to plain ASCII alphanumerics (circled
 /// digits U+2460..=U+2473 and U+24EA, circled numbers
@@ -503,12 +506,17 @@ fn decode_host_spelling(host: &str) -> Option<String> {
             '\u{ff01}'..='\u{ff5e}' => {
                 mapped.push(char::from_u32(c as u32 - 0xff01 + 0x21).unwrap_or(c))
             }
-            // Small hyphen-minus maps to `-`, a valid
-            // label character, so it canonicalizes like
-            // the fullwidth hyphen-minus above (its
-            // small-form neighbours map to punctuation
-            // the label rules refuse, and stay unmapped).
+            // Small plus/hyphen-minus/equals/dollar map
+            // to `+`/`-`/`=`/`$`, none of them a WHATWG
+            // forbidden host code point, so each
+            // canonicalizes like its fullwidth form
+            // above (their small-form neighbours map to
+            // forbidden punctuation the label rules
+            // refuse, and stay unmapped).
+            '\u{fe62}' => mapped.push('+'),
             '\u{fe63}' => mapped.push('-'),
+            '\u{fe66}' => mapped.push('='),
+            '\u{fe69}' => mapped.push('$'),
             // Circled digits 1..=20, then circled zero.
             '\u{2460}'..='\u{2473}' => {
                 mapped.push_str(&(c as u32 - 0x2460 + 1).to_string());
@@ -824,7 +832,12 @@ pub fn preprocess_url_input(input: &str) -> String {
 /// Host validity for an absolute URL authority: no empty or
 /// over-long labels, no leading/trailing hyphen label, no
 /// percent/underscore/control/space bytes that resolvers and
-/// origin comparisons would interpret differently. Non-ASCII
+/// origin comparisons would interpret differently. The
+/// punctuation `+`, `=` and `$` is allowed in labels: none
+/// is a WHATWG forbidden host code point, and UTS46 maps
+/// their fullwidth/small-form spellings onto them, so
+/// refusing them would split one host into two origins.
+/// Non-ASCII
 /// (IDNA-pending) labels stay allowed as typed, labeled gap.
 /// IPv6 literals (containing `:`) must parse as an address.
 fn host_is_valid(host: &str) -> bool {
@@ -870,7 +883,9 @@ fn host_is_valid(host: &str) -> bool {
             && label.len() <= 63
             && !label.starts_with('-')
             && !label.ends_with('-')
-            && label.chars().all(|c| c.is_alphanumeric() || c == '-')
+            && label
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '-' | '+' | '=' | '$'))
     })
 }
 
@@ -3317,10 +3332,10 @@ mod tests {
         // (Verified against Node v24's WHATWG URL
         // parser: internal, doubled, in the TLD, as an
         // `xn--` prefix, and percent-encoded UTF-8 all
-        // canonicalize as below. Neighbours U+FE62
-        // small plus and U+FE64 small less-than do not
-        // map to `-` and stay refused here, like other
-        // non-alphanumeric-ASCII forms.)
+        // canonicalize as below. Neighbour U+FE64
+        // small less-than maps to forbidden `<` and
+        // stays refused here; U+FE62 small plus maps
+        // to `+` and is covered by the next test.)
         for (raw, host) in [
             ("https://a\u{fe63}b.example.com/a", "a-b.example.com"),
             (
@@ -3352,9 +3367,67 @@ mod tests {
             "https://\u{fe63}a.example.com/a",
             "https://a\u{fe63}.example.com/a",
             "https://\u{fe63}.example.com/a",
-            // Neighbours do not map to `-`.
-            "https://a\u{fe62}b.example.com/a",
+            // Neighbour maps to forbidden `<`, not `-`.
             "https://a\u{fe64}b.example.com/a",
+        ] {
+            assert!(parse_absolute(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn small_plus_equals_dollar_host_spellings_canonicalize() {
+        // U+FE62 SMALL PLUS SIGN, U+FE66 SMALL EQUALS
+        // SIGN and U+FE69 SMALL DOLLAR SIGN map to `+`,
+        // `=` and `$` under UTS46 domain-to-ASCII, and
+        // none of those is a WHATWG forbidden host code
+        // point, so each spelling is the same host as
+        // its ASCII form, never a distinct origin.
+        // (Verified against Node v24.22.1's WHATWG URL
+        // parser: internal, leading, trailing, sole
+        // label, in the TLD, and percent-encoded UTF-8
+        // all canonicalize as below, as do the plain
+        // ASCII and fullwidth spellings. The other
+        // small-form punctuation below maps to
+        // forbidden host code points -- U+FE5F `#`,
+        // U+FE64 `<`, U+FE65 `>`, U+FE68 `\`, U+FE6A
+        // `%`, U+FE6B `@`; U+FE67 is unassigned -- and
+        // Node throws for every one, so they stay
+        // refused here.)
+        for (raw, host) in [
+            ("https://a\u{fe62}b.example.com/a", "a+b.example.com"),
+            ("https://a\u{fe66}b.example.com/a", "a=b.example.com"),
+            ("https://a\u{fe69}b.example.com/a", "a$b.example.com"),
+            ("https://\u{fe62}a.example.com/a", "+a.example.com"),
+            ("https://a\u{fe66}.example.com/a", "a=.example.com"),
+            ("https://\u{fe69}.example.com/a", "$.example.com"),
+            ("https://example.c\u{fe62}om/a", "example.c+om"),
+            // Percent-encoded UTF-8 decodes, then maps.
+            ("https://a%ef%b9%a2b.example.com/a", "a+b.example.com"),
+            ("https://a%ef%b9%a6b.example.com/a", "a=b.example.com"),
+            ("https://a%ef%b9%a9b.example.com/a", "a$b.example.com"),
+            // The ASCII and fullwidth spellings are the
+            // same hosts, not distinct origins.
+            ("https://a+b.example.com/a", "a+b.example.com"),
+            ("https://a=b.example.com/a", "a=b.example.com"),
+            ("https://a$b.example.com/a", "a$b.example.com"),
+            ("https://a\u{ff0b}b.example.com/a", "a+b.example.com"),
+            ("https://a\u{ff1d}b.example.com/a", "a=b.example.com"),
+            ("https://a\u{ff04}b.example.com/a", "a$b.example.com"),
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, host, "{raw}");
+            assert!(!u.is_local(), "{raw}");
+        }
+        // Small-form neighbours mapping to forbidden
+        // host code points stay refused, as in Node.
+        for bad in [
+            "https://a\u{fe5f}b.example.com/a",
+            "https://a\u{fe64}b.example.com/a",
+            "https://a\u{fe65}b.example.com/a",
+            "https://a\u{fe67}b.example.com/a",
+            "https://a\u{fe68}b.example.com/a",
+            "https://a\u{fe6a}b.example.com/a",
+            "https://a\u{fe6b}b.example.com/a",
         ] {
             assert!(parse_absolute(bad).is_none(), "{bad}");
         }
