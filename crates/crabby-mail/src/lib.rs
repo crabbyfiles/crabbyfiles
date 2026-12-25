@@ -12028,4 +12028,130 @@ mod address_list_corpus_912_tests {
             assert_eq!(emails(&raw), expected, "input {raw:?}");
         }
     }
+
+    /// Issue #912 follow-up: a complete bare mailbox followed
+    /// by closed trailing material (a display tag and/or a
+    /// quoted string) is still a complete entry, so an
+    /// unterminated comment/quote/tag opened after that
+    /// material must resync and keep its neighbours, exactly
+    /// as one opened directly after the mailbox does. The
+    /// broken entry keeps its closed reading (trailing tag /
+    /// quoted material after a bare mailbox is refused); a
+    /// quoted local part containing a space is a complete
+    /// mailbox too. With no complete mailbox before the
+    /// trailing material, the unterminated tail stays
+    /// untrusted exactly as the corpus above pins.
+    #[test]
+    fn issue912_complete_entry_before_trailing_constructs_resyncs() {
+        let cases: &[(&str, &[&str])] = &[
+            // Closed trailing tag / quoted string, then an
+            // unterminated comment or quote: entry refused as
+            // closed, neighbours recovered.
+            (
+                "maya@example.com [EXTERNAL] (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@example.com [EXTERNAL] \"tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@example.com \"Maya Chen\" (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@example.com [Ops, Team] (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@example.com [[Ops] Team] (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@example.com [EXTERNAL] \"tag\" (note, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                r#"maya@example.com "ta\"g" (tag, sam@example.com"#,
+                &["sam@example.com"],
+            ),
+            // Closed trailing material, then an unterminated
+            // display tag: same resync as a tag opened
+            // directly after the mailbox.
+            (
+                "maya@example.com \"tag\" [Ops, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@example.com [EXTERNAL] \"tag\" [Ops, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // A quoted local part containing a space is a
+            // complete mailbox: it parses before a comment,
+            // and a tag after it resyncs.
+            (
+                "\"a b\"@example.com (tag, sam@example.com",
+                &["\"a b\"@example.com", "sam@example.com"],
+            ),
+            (
+                "\"a b\"@example.com [Ops, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // No complete mailbox before the trailing
+            // material: the unterminated tail stays untrusted.
+            ("Maya [EXTERNAL] (tag, sam@example.com", &[]),
+            ("\"Maya Chen\" (tag, sam@example.com", &[]),
+            ("[EXTERNAL] (tag, sam@example.com", &[]),
+            // Closed comment data is never extracted, and a
+            // closed comment after trailing material is
+            // unchanged.
+            (
+                "maya@example.com [EXTERNAL] (see sam@example.com, lee@example.com), bob@example.com",
+                &["bob@example.com"],
+            ),
+            (
+                "maya@example.com [EXTERNAL] (tag), sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@example.com [EXTERNAL], sam@example.com",
+                &["sam@example.com"],
+            ),
+            // No separator inside the unterminated tail:
+            // dropped whole.
+            ("maya@example.com [EXTERNAL] (tag", &[]),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(emails(raw), *expected, "input {raw:?}");
+        }
+        // Seeded placement: whichever closed trailing
+        // construct follows the mailbox, the entries after
+        // the separator inside the unterminated comment
+        // survive and the broken entry stays refused.
+        let trailing = ["[EXTERNAL]", "\"tag\"", "[EXTERNAL] \"tag\""];
+        let mut state: u64 = 0x9120_2026_1841;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..64 {
+            let before = (next() % 5) as usize;
+            let after = 1 + (next() % 5) as usize;
+            let tag = trailing[(next() % trailing.len() as u64) as usize];
+            let mut raw = String::new();
+            let mut expected: Vec<String> = Vec::new();
+            for i in 0..before {
+                raw.push_str(&format!("pre{i}@example.com, "));
+                expected.push(format!("pre{i}@example.com"));
+            }
+            raw.push_str(&format!("maya@example.com {tag} (note"));
+            for i in 0..after {
+                raw.push_str(&format!(", post{i}@example.com"));
+                expected.push(format!("post{i}@example.com"));
+            }
+            assert_eq!(emails(&raw), expected, "input {raw:?}");
+        }
+    }
 }
