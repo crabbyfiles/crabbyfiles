@@ -1472,6 +1472,36 @@ pub(crate) fn compatibility_fold_char(c: char, out: &mut String) -> bool {
         '\u{1f23a}' => Some("\u{55b6}"),
         '\u{1f250}' => Some("\u{5f97}"),
         '\u{1f251}' => Some("\u{53ef}"),
+        // Squared word symbols and parenthesized/circled
+        // ideographs render as the plain word/kanji.
+        '\u{1f18e}' => Some("ab"),
+        '\u{1f191}' => Some("cl"),
+        '\u{1f192}' => Some("cool"),
+        '\u{1f193}' => Some("free"),
+        '\u{1f194}' => Some("id"),
+        '\u{1f195}' => Some("new"),
+        '\u{1f196}' => Some("ng"),
+        '\u{1f197}' => Some("ok"),
+        '\u{1f198}' => Some("sos"),
+        '\u{1f199}' => Some("up!"),
+        '\u{1f19a}' => Some("vs"),
+        '\u{3231}' => Some("(\u{682a})"),
+        '\u{3232}' => Some("(\u{6709})"),
+        '\u{3239}' => Some("(\u{4ee3})"),
+        '\u{32a3}' => Some("\u{6b63}"),
+        '\u{32a4}' => Some("\u{4e0a}"),
+        '\u{32a5}' => Some("\u{4e2d}"),
+        '\u{32a6}' => Some("\u{4e0b}"),
+        '\u{32a7}' => Some("\u{5de6}"),
+        '\u{32a8}' => Some("\u{53f3}"),
+        '\u{32a9}' => Some("\u{533b}"),
+        '\u{32aa}' => Some("\u{5b97}"),
+        '\u{32ab}' => Some("\u{5b66}"),
+        '\u{32ac}' => Some("\u{76e3}"),
+        '\u{32ad}' => Some("\u{4f01}"),
+        '\u{32ae}' => Some("\u{8cc7}"),
+        '\u{32af}' => Some("\u{5354}"),
+        '\u{32b0}' => Some("\u{591c}"),
         '\u{2155}' => Some("1/5"),
         '\u{2156}' => Some("2/5"),
         '\u{2157}' => Some("3/5"),
@@ -2489,6 +2519,22 @@ pub fn looks_like_nested_archive(name: &str) -> bool {
         ".upk",
         ".xlam",
         ".ppam",
+        ".mtz",
+        ".hwt",
+        ".lottie",
+        ".skp",
+        ".amf",
+        ".reality",
+        ".litematic",
+        ".mca",
+        ".ncf",
+        ".mst",
+        ".tot",
+        ".sin",
+        ".ozip",
+        ".ofp",
+        ".pac",
+        ".scriv",
     ];
     if EXTS.iter().any(|e| lower.ends_with(e)) {
         return true;
@@ -3105,6 +3151,17 @@ pub(crate) fn windows_hostile_name(name: &str) -> bool {
                     | "shimx64.efi"
                     | "wpsettings.dat"
                     | "bootstat.dat"
+                    | "grubx64.efi"
+                    | "mmx64.efi"
+                    | "fbx64.efi"
+                    | "shellx64.efi"
+                    | "systemd-bootx64.efi"
+                    | "memtest86.efi"
+                    | ".apdisk"
+                    | ".lsoverride"
+                    | "recentfilecache.bcf"
+                    | "grldr"
+                    | "bootsect.dos"
                         | "win.ini"
                         | "system.ini"
                         | "folder.htt"
@@ -3168,6 +3225,7 @@ pub(crate) fn windows_hostile_name(name: &str) -> bool {
                     | "webcache"
                     | ".trash-1000"
                     | ".trash"
+                    | ".quarantine"
                 )
                 // NTFS metadata files and Windows setup
                 // planting directories at the root.
