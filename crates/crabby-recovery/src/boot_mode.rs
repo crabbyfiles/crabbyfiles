@@ -304,7 +304,68 @@ fn dangerous_synonym(key: &str, value: Option<&str>) -> Option<bool> {
             | "from"
             | "changes"
             | "rw"
+            // Initramfs/casper/live-boot shell, network-fetch
+            // and writable-root spellings: each hands the
+            // session a shell, a fetched rootfs, or storage
+            // the recovery plan promised not to touch.
+            | "break"
+            | "url"
+            | "findiso"
+            | "iso-scan/filename"
+            | "nfsroot"
+            | "home"
+            | "changes-ro"
+            | "ip"
+            | "bootif"
     ) {
+        return Some(false);
+    }
+    // systemd.* / rd.* are open-ended control namespaces
+    // (systemd.run=, systemd.wants=, systemd.mask=,
+    // rd.neednet=, rd.live.* ...): fail closed on the whole
+    // prefix except the unit keys judged below and a small
+    // allowlist of inert diagnostics. Enumerating dangerous
+    // members one by one kept missing the next spelling.
+    if (key.starts_with("systemd.") || key.starts_with("rd."))
+        && !matches!(
+            key.as_str(),
+            "systemd.unit"
+                | "systemd.default_unit"
+                | "systemd.log_level"
+                | "systemd.log_target"
+                | "systemd.show_status"
+                | "rd.info"
+                | "rd.debug"
+        )
+    {
+        // rd.live.overlay-style spellings are persistence.
+        let persistence_like = key.split(['.', '-', '_']).any(|part| {
+            matches!(
+                part,
+                "persistent"
+                    | "persistence"
+                    | "persist"
+                    | "overlay"
+                    | "overlayfs"
+                    | "cow"
+                    | "cowdevice"
+                    | "cowfile"
+                    | "cowlabel"
+                    | "union"
+                    | "unionfs"
+                    | "aufs"
+            )
+        });
+        return Some(persistence_like);
+    }
+    // rootflags=rw / subvol= mounts the root writable or a
+    // different subvolume than the recovery entry planned.
+    if key == "rootflags"
+        && value.as_deref().is_some_and(|v| {
+            v.split(',')
+                .any(|f| f == "rw" || f.starts_with("subvol=") || f.starts_with("subvolid="))
+        })
+    {
         return Some(false);
     }
     if key == "root"
@@ -425,22 +486,42 @@ pub fn boot_status_from_cmdline(input: &str) -> BootStatus {
             if persistence_like {
                 persistence = true;
             }
-            let token = match value {
-                Some(v) => format!("{key}={v}"),
-                None => key.clone(),
-            };
-            dangerous.push(token.chars().take(64).collect());
+            // Key name only: values can carry URL userinfo or
+            // other secrets (fetch=https://user:pass@...) and
+            // findings are rendered to text/JSON verbatim.
+            dangerous.push(key.chars().take(64).collect());
         }
-        // Known keys match case-insensitively: `Persistence`
-        // or `BOOT=live` must not slip past the gate on
-        // spelling (failing closed costs nothing here).
-        match key.to_ascii_lowercase().as_str() {
+        // Persistence keys match case-insensitively (failing
+        // closed costs nothing), but boot=/crabby.* are exact:
+        // kernel/live-boot/hook matching is case-sensitive, so
+        // BOOT=LIVE or CRABBY.RECOVERY=1 invents a recovery
+        // boot nothing else honours. A case variant is
+        // ambiguous evidence: Inconsistent, never Recovery.
+        let canonical = key.to_ascii_lowercase();
+        if matches!(
+            canonical.as_str(),
+            "boot" | "crabby.smoke" | "crabby.recovery"
+        ) && key.as_str() != canonical
+        {
+            inconsistent = true;
+            findings.push(format!(
+                "{key} is a case variant of {canonical}; boot flags are case-sensitive, refusing to guess the boot mode"
+            ));
+            continue;
+        }
+        match canonical.as_str() {
             "boot" => {
-                if value
+                if value.as_deref() == Some("live") {
+                    live = true;
+                } else if value
                     .as_deref()
                     .is_some_and(|v| v.eq_ignore_ascii_case("live"))
                 {
-                    live = true;
+                    inconsistent = true;
+                    findings.push(
+                        "boot= value is a case variant of live; refusing to guess the boot mode"
+                            .into(),
+                    );
                 }
                 boot_values.push(value.clone().unwrap_or_default());
             }
@@ -470,7 +551,7 @@ pub fn boot_status_from_cmdline(input: &str) -> BootStatus {
                         "{key} needs a non-empty value; refusing to guess the boot mode"
                     ));
                 }
-                if key == "persistence-encryption"
+                if canonical == "persistence-encryption"
                     && !matches!(value.as_deref(), Some("none" | "luks"))
                 {
                     inconsistent = true;
@@ -482,7 +563,7 @@ pub fn boot_status_from_cmdline(input: &str) -> BootStatus {
                 if let Some(v) = value {
                     if persistence_options
                         .iter()
-                        .any(|(k, prev)| *k == key.as_str() && prev != v)
+                        .any(|(k, prev)| *k == canonical.as_str() && prev != v)
                     {
                         inconsistent = true;
                         findings.push(format!(
@@ -490,7 +571,7 @@ pub fn boot_status_from_cmdline(input: &str) -> BootStatus {
                         ));
                     }
                     persistence_options.push((
-                        match key.as_str() {
+                        match canonical.as_str() {
                             "persistence-encryption" => "persistence-encryption",
                             "persistence-media" => "persistence-media",
                             "persistence-path" => "persistence-path",
@@ -520,7 +601,7 @@ pub fn boot_status_from_cmdline(input: &str) -> BootStatus {
     if smoke_values.iter().any(|v| v != "1" && v != "0") {
         inconsistent = true;
         findings.push(format!(
-            "crabby.smoke has unrecognized value(s) {smoke_values:?}; only =1 or =0 are defined"
+            "crabby.smoke has unrecognized value(s); only =1 or =0 are defined"
         ));
     }
     if smoke && smoke_values.iter().any(|v| v == "0") {
@@ -538,7 +619,7 @@ pub fn boot_status_from_cmdline(input: &str) -> BootStatus {
     if !recovery_ambiguous.is_empty() {
         inconsistent = true;
         findings.push(format!(
-            "crabby.recovery has unrecognized value(s) {recovery_ambiguous:?}; only =1 or =0 are defined"
+            "crabby.recovery has unrecognized value(s); only =1 or =0 are defined"
         ));
     }
     if recovery_on && recovery_off {
@@ -579,7 +660,7 @@ pub fn boot_status_from_cmdline(input: &str) -> BootStatus {
     if boot_values.len() > 1 && boot_values.iter().any(|v| Some(v) != boot_values.first()) {
         inconsistent = true;
         findings.push(format!(
-            "multiple different boot= values {boot_values:?}; refusing to guess the boot mode"
+            "multiple different boot= values; refusing to guess the boot mode"
         ));
     }
     if persistence && no_persistence {
@@ -595,7 +676,7 @@ pub fn boot_status_from_cmdline(input: &str) -> BootStatus {
     if roots.len() > 1 && roots.iter().any(|r| Some(r) != root.as_ref()) {
         inconsistent = true;
         findings.push(format!(
-            "multiple different root= values {roots:?}; refusing to guess the root device"
+            "multiple different root= values; refusing to guess the root device"
         ));
     }
 
@@ -667,7 +748,7 @@ impl BootStatus {
             yes_no(self.smoke)
         ));
         if let Some(root) = &self.root {
-            out.push_str(&format!("root=: {}\n", sanitize_text(root)));
+            out.push_str(&format!("root=: {}\n", sanitize_text(&redact_root(root))));
         }
         for f in &self.findings {
             out.push_str(&format!("finding: {}\n", sanitize_text(f)));
@@ -701,7 +782,7 @@ impl BootStatus {
             self.smoke,
             list(&self.recovery_values),
             match &self.root {
-                Some(r) => format!("\"{}\"", escape_json(r)),
+                Some(r) => format!("\"{}\"", escape_json(&redact_root(r))),
                 None => "null".to_string(),
             },
             list(&self.findings),
@@ -709,6 +790,18 @@ impl BootStatus {
             list(&self.refusals),
         )
     }
+}
+
+/// Root values can carry URL userinfo (root=nfs://user:pass@h)
+/// and unbounded length: render scheme/host/path only, capped.
+fn redact_root(root: &str) -> String {
+    let mut out = root.to_string();
+    if let Some((scheme, rest)) = out.clone().split_once("://") {
+        if let Some((_, host)) = rest.rsplit_once('@') {
+            out = format!("{scheme}://{host}");
+        }
+    }
+    out.chars().take(128).collect()
 }
 
 fn yes_no(b: bool) -> &'static str {
@@ -1115,5 +1208,58 @@ mod recovery4_tests {
             boot_status_from_cmdline("boot=live crabby.recovery=1 quiet").mode,
             BootMode::Recovery
         );
+    }
+}
+
+#[cfg(test)]
+mod recovery5_tests {
+    use super::*;
+    #[test]
+    fn dangerous_synonyms_prefixes_and_case_variants() {
+        for p in [
+            "systemd.run=/bin/sh",
+            "systemd.wants=evil.service",
+            "systemd.mask=display-manager.service",
+            "break=top",
+            "url=https://example.invalid/fs.squashfs",
+            "findiso=/x.iso",
+            "iso-scan/filename=/x.iso",
+            "nfsroot=10.0.0.1:/srv",
+            "rd.neednet=1 ip=dhcp",
+            "home=/dev/sda2",
+            "changes-ro=/x",
+            "root=/dev/sda2 rootflags=rw,subvol=@",
+        ] {
+            let st = boot_status_from_cmdline(&format!("boot=live crabby.recovery=1 {p}"));
+            assert_eq!(st.mode, BootMode::Inconsistent, "{p}");
+        }
+        for p in ["systemd.log_level=debug", "rd.info"] {
+            let st = boot_status_from_cmdline(&format!("boot=live crabby.recovery=1 {p}"));
+            assert_eq!(st.mode, BootMode::Recovery, "{p}");
+        }
+        for c in [
+            "boot=live CRABBY.RECOVERY=1",
+            "BOOT=LIVE crabby.recovery=1",
+            "boot=LIVE crabby.recovery=1",
+            "boot=live crabby.recovery=1 PERSISTENCE-ENCRYPTION=rot13",
+            "boot=live crabby.recovery=1 persistence-label=b Persistence-Label=a",
+        ] {
+            assert_eq!(
+                boot_status_from_cmdline(c).mode,
+                BootMode::Inconsistent,
+                "{c}"
+            );
+        }
+        let st = boot_status_from_cmdline(
+            "boot=live crabby.recovery=1 fetch=https://user:secret@example.invalid/x",
+        );
+        assert!(
+            !st.findings.join(" ").contains("secret"),
+            "{:?}",
+            st.findings
+        );
+        let st = boot_status_from_cmdline("root=https://user:secret@example.invalid/x");
+        assert!(!st.render_text().contains("secret"));
+        assert!(!st.render_json().contains("secret"));
     }
 }

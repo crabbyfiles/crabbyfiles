@@ -139,6 +139,16 @@ impl Locale {
             Locale::Es => "es",
         }
     }
+    /// System locale only (LC_ALL/LC_MESSAGES/LANG), for
+    /// callers that layer explicit/persisted choices above it.
+    pub fn from_system_env() -> Locale {
+        Self::from_vars(
+            None,
+            std::env::var("LC_ALL").ok().as_deref(),
+            std::env::var("LC_MESSAGES").ok().as_deref(),
+            std::env::var("LANG").ok().as_deref(),
+        )
+    }
     pub fn from_env() -> Locale {
         Self::from_vars(
             std::env::var("CRABBY_RECOVERY_LOCALE").ok().as_deref(),

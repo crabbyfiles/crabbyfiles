@@ -132,6 +132,36 @@ impl Manifest {
             .filter(|e| e.sha256_hex.as_deref().is_some_and(valid_sha256_hex))
             .count()
     }
+    /// Canonical content digest over considered entries:
+    /// same snapshot id with a different digest is a
+    /// different snapshot, however times/counts line up.
+    fn content_digest(&self) -> String {
+        let mut rows: Vec<String> = self
+            .considered()
+            .iter()
+            .map(|e| {
+                format!(
+                    "{}:{}|{}|{}|{}:{}",
+                    e.path.len(),
+                    e.path,
+                    e.size_bytes,
+                    e.modified_unix,
+                    e.sha256_hex.as_deref().map(|h| h.len()).unwrap_or(0),
+                    e.sha256_hex.as_deref().unwrap_or("")
+                )
+            })
+            .collect();
+        rows.sort();
+        sha256_hex(
+            format!(
+                "{}|{}|{}",
+                self.created_unix,
+                self.entries.len(),
+                rows.join("\n")
+            )
+            .as_bytes(),
+        )
+    }
     fn by_path(&self) -> BTreeMap<&str, &ManifestEntry> {
         // First occurrence wins; duplicates are reported via
         // duplicate_paths(), not collapsed silently.
@@ -152,6 +182,44 @@ impl Manifest {
 /// verify and plan_restore read these sets, never the capped
 /// lists — capping a report must not un-refuse the entries
 /// past the cap.
+
+/// Aliases that are a proper component-prefix of another
+/// alias, or have such an ancestor. Sorted-stack scan:
+/// hashing every ancestor prefix of every alias was
+/// quadratic in path length (~16 GiB of prefix hashing for
+/// 4096 deep 4 KiB paths).
+fn ancestor_collision_aliases<'a>(
+    aliases: impl Iterator<Item = &'a String>,
+) -> std::collections::HashSet<String> {
+    let mut sorted: Vec<&str> = aliases.map(|a| a.as_str()).collect();
+    // Component-wise order, not byte order: "a-b/c" sorts
+    // between "a" and "a/b" bytewise ('-' < '/') and would
+    // evict the ancestor from the stack before its children.
+    sorted.sort_by(|x, y| x.split('/').cmp(y.split('/')));
+    sorted.dedup();
+    let mut involved: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut stack: Vec<&str> = Vec::new();
+    for alias in sorted {
+        while let Some(top) = stack.last() {
+            if alias.len() > top.len()
+                && alias.starts_with(top)
+                && alias.as_bytes()[top.len()] == b'/'
+            {
+                break;
+            }
+            stack.pop();
+        }
+        if !stack.is_empty() {
+            for ancestor in &stack {
+                involved.insert((*ancestor).to_string());
+            }
+            involved.insert(alias.to_string());
+        }
+        stack.push(alias);
+    }
+    involved
+}
+
 struct ManifestAudit {
     entries_truncated: bool,
     duplicate_paths: Vec<String>,
@@ -193,18 +261,7 @@ impl ManifestAudit {
             .collect();
         // Ancestor collisions: an alias that is a proper
         // component-prefix of another alias.
-        let mut ancestor_aliases: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
-        for alias in alias_counts.keys() {
-            let mut rest = alias.as_str();
-            while let Some(i) = rest.rfind('/') {
-                rest = &rest[..i];
-                if alias_counts.contains_key(rest) {
-                    ancestor_aliases.insert(rest.to_string());
-                    ancestor_aliases.insert(alias.clone());
-                }
-            }
-        }
+        let ancestor_aliases = ancestor_collision_aliases(alias_counts.keys());
         let mut duplicate_refs: std::collections::HashSet<&str> = std::collections::HashSet::new();
         let mut invalid_refs: std::collections::HashSet<&str> = std::collections::HashSet::new();
         let mut malformed_refs: std::collections::HashSet<&str> = std::collections::HashSet::new();
@@ -447,6 +504,31 @@ pub fn manifest_path_ok(path: &str) -> bool {
             return false;
         }
     }
+    // Canonical-decomposition families the alias fold does
+    // not cover (Latin Extended Additional, Greek Extended,
+    // Hangul syllables/jamo, Indic precomposed nukta forms):
+    // a decomposed twin aliases these on APFS while folding
+    // to a distinct key here. Fail closed.
+    if path.chars().any(|c| {
+        matches!(c,
+            '\u{1e00}'..='\u{1fff}'
+            | '\u{1100}'..='\u{11ff}'
+            | '\u{ac00}'..='\u{d7af}'
+            | '\u{958}'..='\u{95f}'
+            | '\u{9dc}'..='\u{9dd}'
+            | '\u{a33}' | '\u{a36}' | '\u{a59}'..='\u{a5e}'
+            | '\u{b5c}'..='\u{b5d}')
+            // Combining marks outside the folded ranges.
+            || matches!(c,
+                '\u{483}'..='\u{489}' | '\u{591}'..='\u{5bd}' | '\u{5bf}'
+                | '\u{5c1}'..='\u{5c2}' | '\u{5c4}'..='\u{5c7}'
+                | '\u{610}'..='\u{61a}' | '\u{64b}'..='\u{65f}' | '\u{670}'
+                | '\u{6d6}'..='\u{6dc}' | '\u{900}'..='\u{902}' | '\u{93a}'
+                | '\u{93c}' | '\u{941}'..='\u{948}' | '\u{94d}'
+                | '\u{951}'..='\u{957}' | '\u{962}'..='\u{963}')
+    }) {
+        return false;
+    }
     // No empty, `.` or `..` components, no trailing dot/space
     // (Windows strips them, aliasing another file), no reserved
     // device names, no over-long components.
@@ -598,6 +680,12 @@ impl ManifestDiff {
         if self.ancestor_count > 0 {
             out.push_str(&format!("; {} ancestor-collision", self.ancestor_count));
         }
+        if !self.identity_blockers.is_empty() {
+            out.push_str(&format!(
+                "; {} identity blocker(s)",
+                self.identity_blockers.len()
+            ));
+        }
         if self.truncated {
             out.push_str("; report truncated (counts exact for examined entries)");
         }
@@ -709,17 +797,7 @@ pub fn diff_manifests(older: &Manifest, newer: &Manifest) -> ManifestDiff {
             duplicate_refs.extend(spellings.iter().copied());
         }
     }
-    let mut ancestor_aliases: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for alias in alias_spellings.keys() {
-        let mut rest = alias.as_str();
-        while let Some(i) = rest.rfind('/') {
-            rest = &rest[..i];
-            if alias_spellings.contains_key(rest) {
-                ancestor_aliases.insert(rest.to_string());
-                ancestor_aliases.insert(alias.clone());
-            }
-        }
-    }
+    let ancestor_aliases = ancestor_collision_aliases(alias_spellings.keys());
     let mut ancestor_refs: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for (alias, spellings) in &alias_spellings {
         if ancestor_aliases.contains(alias) {
@@ -793,11 +871,10 @@ pub fn diff_manifests(older: &Manifest, newer: &Manifest) -> ManifestDiff {
             }
             if !older.snapshot_id.trim().is_empty()
                 && older.snapshot_id == newer.snapshot_id
-                && older.created_unix != newer.created_unix
+                && older.content_digest() != newer.content_digest()
             {
                 blockers.push(
-                    "both manifests claim the same snapshot id with different creation times"
-                        .to_string(),
+                    "both manifests claim the same snapshot id with different contents".to_string(),
                 );
             }
             blockers
@@ -871,6 +948,12 @@ impl VerifyReport {
             self.invalid_count,
             self.ancestor_count
         );
+        if !self.identity_blockers.is_empty() {
+            out.push_str(&format!(
+                "; {} identity blocker(s)",
+                self.identity_blockers.len()
+            ));
+        }
         if self.truncated {
             out.push_str("; report truncated (counts exact for examined entries)");
         }
@@ -928,8 +1011,11 @@ pub fn verify_manifest(manifest: &Manifest, actual: &BTreeMap<String, Vec<u8>>) 
         .iter()
         .map(|e| e.path.as_str())
         .collect();
+    // Bounded scan: an oversized actual map is truncated
+    // evidence, not a licence to build an unbounded set.
     let extra_refs: std::collections::HashSet<&str> = actual
         .keys()
+        .take(MAX_MANIFEST_ENTRIES)
         .map(|k| k.as_str())
         .filter(|k| !manifest_paths.contains(k))
         .collect();
@@ -1164,7 +1250,9 @@ pub fn plan_retention(
                 || p.provider_id
                     .chars()
                     .any(|c| c.is_control() || crate::is_format_char(c))
-                || p.id.chars().any(|c| c.is_control())
+                || p.id
+                    .chars()
+                    .any(|c| c.is_control() || crate::is_format_char(c))
                 || id_counts
                     .get(&(provider_key[*i].clone(), normalized))
                     .copied()
@@ -1284,7 +1372,7 @@ pub fn plan_retention(
             (true, "Manual restore point (always kept)".to_string())
         } else if rank < policy.keep_last {
             (true, format!("Within newest {} points", policy.keep_last))
-        } else if age_days <= daily_window {
+        } else if daily_window > 0 && age_days <= daily_window {
             let day_bucket = (provider_key[idx].as_str(), created.div_euclid(day));
             if kept_days.contains(&day_bucket) {
                 (
@@ -1295,7 +1383,7 @@ pub fn plan_retention(
                 kept_days.insert(day_bucket);
                 (true, "Daily keeper".to_string())
             }
-        } else if age_days <= weekly_window {
+        } else if policy.keep_weekly_weeks > 0 && age_days <= weekly_window {
             let week_bucket = (provider_key[idx].as_str(), created.div_euclid(day * 7));
             if kept_weeks.contains(&week_bucket) {
                 (
@@ -1366,7 +1454,7 @@ pub fn plan_restore(target: &Manifest, current: Option<&Manifest>) -> RestorePla
     let mut steps = vec![
         format!(
             "Verify {} checksums in snapshot {} before touching anything",
-            target.checksummed_entries(),
+            0,
             sanitize_text(&target.snapshot_id.chars().take(256).collect::<String>())
         ),
         "Create a fresh pre-restore snapshot of the current state".to_string(),
@@ -1400,21 +1488,27 @@ pub fn plan_restore(target: &Manifest, current: Option<&Manifest>) -> RestorePla
                 cross_refused_aliases.insert(alias.clone());
             }
         }
-        for alias in spellings.keys() {
-            let mut rest = alias.as_str();
-            while let Some(i) = rest.rfind('/') {
-                rest = &rest[..i];
-                if spellings.contains_key(rest) {
-                    cross_refused_aliases.insert(rest.to_string());
-                    cross_refused_aliases.insert(alias.clone());
-                }
-            }
-        }
+        cross_refused_aliases.extend(ancestor_collision_aliases(spellings.keys()));
     }
     let cross_refuses = |entry: &ManifestEntry| {
         entry.path.len() <= MAX_MANIFEST_PATH_BYTES
             && cross_refused_aliases.contains(&path_alias_key(&entry.path))
     };
+    // Checksum step counts only entries the plan would
+    // actually write-check: refused/malformed excluded.
+    let verify_count = target
+        .considered()
+        .iter()
+        .filter(|e| {
+            !target_audit.refuses(e)
+                && !cross_refuses(e)
+                && e.sha256_hex.as_deref().is_some_and(valid_sha256_hex)
+        })
+        .count();
+    steps[0] = format!(
+        "Verify {verify_count} checksums in snapshot {} before touching anything",
+        sanitize_text(&target.snapshot_id.chars().take(256).collect::<String>())
+    );
     let (files_to_restore, files_to_remove, bytes_to_write) = match current {
         Some(current) => {
             let current_audit = current_audit.as_ref().unwrap();
@@ -1519,7 +1613,11 @@ pub fn plan_restore(target: &Manifest, current: Option<&Manifest>) -> RestorePla
             sanitize_text(&target_audit.malformed_paths[0])
         ));
     }
-    let unverifiable = target.considered().len() - target.checksummed_entries();
+    let unverifiable = target
+        .considered()
+        .iter()
+        .filter(|e| e.sha256_hex.is_none())
+        .count();
     if unverifiable > 0 {
         blockers.push(format!(
             "{unverifiable} file(s) have no recorded checksum and cannot be integrity-checked"
@@ -1546,8 +1644,32 @@ pub fn plan_restore(target: &Manifest, current: Option<&Manifest>) -> RestorePla
             sanitize_text(&target_audit.ancestor_paths[0])
         ));
     }
+    if target
+        .considered()
+        .iter()
+        .any(|e| e.modified_unix > target.created_unix.saturating_add(86_400))
+    {
+        blockers.push(
+            "A target entry was modified after the snapshot was created; the manifest does not describe one point in time"
+                .to_string(),
+        );
+    }
+    if target.snapshot_id.chars().count() > 256
+        || current.is_some_and(|c| c.snapshot_id.chars().count() > 256)
+    {
+        blockers.push(
+            "A snapshot id exceeds 256 characters and would be truncated in this plan; identity cannot be bound exactly"
+                .to_string(),
+        );
+    }
     if let Some(current) = current {
         let current_audit = current_audit.as_ref().unwrap();
+        if current.entries.is_empty() {
+            blockers.push(
+                "Current-state manifest is empty: removals are unknown, not proven none"
+                    .to_string(),
+            );
+        }
         if current.snapshot_id.trim().is_empty()
             || !sane_point_time(current.created_unix, now_unix())
         {
@@ -1581,8 +1703,7 @@ pub fn plan_restore(target: &Manifest, current: Option<&Manifest>) -> RestorePla
         }
         if !current.snapshot_id.trim().is_empty()
             && current.snapshot_id == target.snapshot_id
-            && (current.created_unix != target.created_unix
-                || current.entries.len() != target.entries.len())
+            && current.content_digest() != target.content_digest()
         {
             blockers.push(
                 "Target and current manifests claim the same snapshot id with different contents; which state is which cannot be verified".to_string(),
@@ -1608,7 +1729,7 @@ pub fn plan_restore(target: &Manifest, current: Option<&Manifest>) -> RestorePla
         steps,
         files_to_restore,
         files_to_remove,
-        removals_unknown: current.is_none(),
+        removals_unknown: current.is_none_or(|c| c.entries.is_empty()),
         target_created_unix: target.created_unix,
         current_snapshot_id: current
             .map(|c| sanitize_text(&c.snapshot_id.chars().take(256).collect::<String>())),
@@ -2585,5 +2706,95 @@ mod recovery4_tests {
         assert!(!manifest_path_ok("\u{3b1}\u{301}.txt"));
         assert!(!manifest_path_ok("\u{3ac}.txt"));
         assert!(manifest_path_ok("\u{3b1}.txt"));
+    }
+}
+
+#[cfg(test)]
+mod recovery5_tests {
+    use super::*;
+    fn m(id: &str, files: &[(&str, &[u8], i64)]) -> Manifest {
+        Manifest {
+            snapshot_id: id.into(),
+            created_unix: 1_700_000_000,
+            entries: files
+                .iter()
+                .map(|(p, c, t)| ManifestEntry::from_contents(p, c, *t))
+                .collect(),
+        }
+    }
+    #[test]
+    fn identity_alias_and_zero_window_honesty() {
+        // Same id/time/count, different content: blocker.
+        let a = m("snap", &[("a", b"1", 1)]);
+        let b = m("snap", &[("b", b"2", 1)]);
+        let d = diff_manifests(&a, &b);
+        assert!(!d.identity_blockers.is_empty());
+        assert!(d.summary().contains("identity blocker"));
+        let plan = plan_restore(&a, Some(&b));
+        assert!(
+            plan.blockers.iter().any(|x| x.contains("same snapshot id")),
+            "{:?}",
+            plan.blockers
+        );
+        // Empty current: removals unknown, blocker.
+        let empty = m("cur", &[]);
+        let plan = plan_restore(&a, Some(&empty));
+        assert!(plan.removals_unknown);
+        assert!(
+            plan.blockers.iter().any(|x| x.contains("empty")),
+            "{:?}",
+            plan.blockers
+        );
+        // Post-creation modified target entry blocks.
+        let late = m("snap", &[("a", b"1", 1_700_000_000 + 200_000)]);
+        let plan = plan_restore(&late, None);
+        assert!(
+            plan.blockers.iter().any(|x| x.contains("modified after")),
+            "{:?}",
+            plan.blockers
+        );
+        // Canonical-decomposition families fail closed.
+        for p in [
+            "\u{1ea1}.txt",
+            "\u{ac00}.txt",
+            "\u{1f00}.txt",
+            "\u{958}.txt",
+        ] {
+            assert!(!manifest_path_ok(p), "{p:?}");
+        }
+        // Ancestor stack cases.
+        let keys: Vec<String> = ["a", "a/b", "a/b/c", "a/c", "ab", "a-b/c"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let inv = ancestor_collision_aliases(keys.iter());
+        for k in ["a", "a/b", "a/b/c", "a/c"] {
+            assert!(inv.contains(k), "{k}");
+        }
+        assert!(!inv.contains("ab") && !inv.contains("a-b/c"));
+        // Zero windows keep nothing via daily/weekly.
+        let now = 1_700_000_000i64;
+        let mk = |id: &str, age: i64| RestorePoint {
+            id: id.into(),
+            provider_id: "timeshift".into(),
+            label: id.into(),
+            created_unix: Some(now - age),
+            created_label: String::new(),
+            kind: SnapshotKind::Scheduled,
+            size_bytes: None,
+            description: String::new(),
+            verified: false,
+            tags: Vec::new(),
+        };
+        let pts = vec![mk("new", 3600), mk("old", 7200)];
+        let pol = RetentionPolicy {
+            keep_last: 0,
+            keep_daily_days: 0,
+            keep_weekly_weeks: 0,
+        };
+        let dec = plan_retention(&pts, &pol, now);
+        // Newest always kept; the other must not be a daily keeper.
+        assert!(dec.iter().filter(|d| !d.keep).count() >= 1, "{dec:?}");
+        assert!(!dec.iter().any(|d| d.reason.contains("Daily keeper")));
     }
 }

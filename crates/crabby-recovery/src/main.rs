@@ -72,6 +72,9 @@ impl Text {
             cache: RefCell::new(HashMap::new()),
         }
     }
+    fn has_font(&self) -> bool {
+        self.font.is_some()
+    }
     fn width(&self, s: &str, size: f32) -> f32 {
         let size = size * crabby_suite_ui::current_density().text();
         let s = gui_clean(s);
@@ -224,6 +227,7 @@ enum Dialog {
 enum Field {
     Label,
     Phrase,
+    Admin,
 }
 
 struct App {
@@ -646,7 +650,7 @@ fn chip(
 
 fn button(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str, style: ButtonStyle) {
     let t = &app.theme;
-    let hovered = r.contains(app.hover);
+    let hovered = style != ButtonStyle::DangerDisabled && r.contains(app.hover);
     let pal = suite::palette(t.kind);
     let style = match style {
         ButtonStyle::Primary => suite::Btn::Accent,
@@ -2313,8 +2317,8 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             p.border(
                 bx,
                 6.0,
-                1.0,
-                if app.create_admin {
+                if app.focus == Field::Admin { 2.5 } else { 1.0 },
+                if app.focus == Field::Admin || app.create_admin {
                     BRAND
                 } else {
                     t.border.with_alpha(255)
@@ -2705,6 +2709,15 @@ fn theme_from(choice: ThemeChoice) -> Theme {
     }
 }
 
+/// stderr twin of write_stdout: a closed/full stderr must
+/// not panic over the intended exit code.
+fn write_stderr(text: &str) {
+    use std::io::Write;
+    let mut err = std::io::stderr().lock();
+    let _ = err.write_all(text.as_bytes());
+    let _ = err.flush();
+}
+
 fn write_stdout(text: &str) {
     use std::io::Write;
     let mut out = std::io::stdout().lock();
@@ -3052,12 +3065,16 @@ fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
 }
 
 fn render_png(app: &App, text: &Text, path: &str) {
+    if !text.has_font() {
+        write_stderr("crabby-recovery: no UI font available; refusing to render unlabelled UI\n");
+        std::process::exit(1);
+    }
     let (w, h) = (1180u32, 800u32);
     let mut fb = Framebuffer::new(w, h);
     draw(app, text, &mut fb, w as f32, h as f32, 1.0);
     let png = encode_png_argb(fb.pixels(), w, h);
     if let Err(e) = write_render_png(path, &png) {
-        eprintln!("crabby-recovery: {}", echo_capped(&e));
+        write_stderr(&format!("crabby-recovery: {}\n", echo_capped(&e)));
         // I/O failure is exit 1; 2 is reserved for usage.
         std::process::exit(1);
     }
@@ -3124,7 +3141,7 @@ fn validate_modes_and_env(
     }
     let rendering = args.render.is_some() || render_env.is_some();
     let one_shot = args.boot_status || args.export_csv || args.once || args.json;
-    if prefs_env_invalid && !rendering && !one_shot {
+    if prefs_env_invalid && !rendering && !one_shot && !args.demo {
         return Err(
             "CRABBY_RECOVERY_PREFS must be an absolute path ending in /prefs.txt (try --help)"
                 .into(),
@@ -3191,14 +3208,14 @@ fn main() {
     let argv = match utf8_args(std::env::args_os().skip(1)) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("crabby-recovery: {e}");
+            write_stderr(&format!("crabby-recovery: {e}\n"));
             std::process::exit(2);
         }
     };
     let args = match parse_args(argv.into_iter()) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("crabby-recovery: {}", echo_capped(&e));
+            write_stderr(&format!("crabby-recovery: {}\n", echo_capped(&e)));
             std::process::exit(2);
         }
     };
@@ -3212,7 +3229,7 @@ fn main() {
     ) {
         Ok(env) => env,
         Err(e) => {
-            eprintln!("crabby-recovery: {}", echo_capped(&e));
+            write_stderr(&format!("crabby-recovery: {}\n", echo_capped(&e)));
             std::process::exit(2);
         }
     };
@@ -3292,7 +3309,17 @@ fn main() {
     let section_ephemeral = args.section.is_some();
     let locale_ephemeral = args.locale.is_some() || env.locale.is_some();
     let choice = args.theme.or(env.theme).unwrap_or(prefs.theme);
-    let locale = args.locale.or(env.locale).unwrap_or(prefs.locale);
+    // HELP precedence: CLI, persisted pref, Crabby env,
+    // system locale. Persisted En is indistinguishable from
+    // the default, so env/system fill only that case; an
+    // explicit non-En pref stays authoritative.
+    let locale = args.locale.unwrap_or_else(|| {
+        if prefs.locale != Locale::En {
+            prefs.locale
+        } else {
+            env.locale.unwrap_or_else(Locale::from_system_env)
+        }
+    });
     let mut app = App::new(
         theme_from(choice),
         args.demo,
@@ -3317,12 +3344,15 @@ fn main() {
             "reset" => match app.state.reset_options.first() {
                 Some(first) => app.dialog = Some(Dialog::Reset(first.id.clone())),
                 None => {
-                    eprintln!("crabby-recovery: --dialog reset but no reset options exist");
+                    write_stderr("crabby-recovery: --dialog reset but no reset options exist\n");
                     std::process::exit(1);
                 }
             },
             other => {
-                eprintln!("crabby-recovery: unknown --dialog {}", echo_capped(other));
+                write_stderr(&format!(
+                    "crabby-recovery: unknown --dialog {}\n",
+                    echo_capped(other)
+                ));
                 std::process::exit(2);
             }
         }
@@ -3334,6 +3364,10 @@ fn main() {
         return;
     }
 
+    if !text.has_font() {
+        write_stderr("crabby-recovery: no UI font available; refusing to show unlabelled UI\n");
+        std::process::exit(1);
+    }
     let config = WindowConfig {
         title: "Crabby Recovery".into(),
         width: 1180,
@@ -3342,7 +3376,10 @@ fn main() {
     let mut window = match create_window(&config) {
         Ok(w) => w,
         Err(e) => {
-            eprintln!("crabby-recovery: {}", echo_capped(&e.to_string()));
+            write_stderr(&format!(
+                "crabby-recovery: {}\n",
+                echo_capped(&e.to_string())
+            ));
             std::process::exit(1);
         }
     };
@@ -3385,10 +3422,11 @@ fn main() {
                     // with the startup snapshot.
                     if to_save != prefs {
                         if let Err(e) = to_save.save() {
-                            eprintln!(
-                                "crabby-recovery: could not save preferences: {}",
+                            write_stderr(&format!(
+                                "crabby-recovery: could not save preferences: {}
+",
                                 echo_capped(&e)
-                            );
+                            ));
                             std::process::exit(1);
                         }
                     }
@@ -3434,6 +3472,7 @@ fn main() {
                             app.create_phrase.extend(s.chars().take(take));
                             app.touch_create_confirmation();
                         }
+                        Field::Admin => {}
                     }
                     app.dialog_result = None;
                 } else {
@@ -3452,9 +3491,13 @@ fn main() {
                 }
                 Key::Tab => {
                     if matches!(app.dialog, Some(Dialog::Create)) {
-                        app.focus = match app.focus {
-                            Field::Label => Field::Phrase,
-                            Field::Phrase => Field::Label,
+                        app.focus = match (app.focus, modifiers.shift) {
+                            (Field::Label, false) => Field::Phrase,
+                            (Field::Phrase, false) => Field::Admin,
+                            (Field::Admin, false) => Field::Label,
+                            (Field::Label, true) => Field::Admin,
+                            (Field::Admin, true) => Field::Phrase,
+                            (Field::Phrase, true) => Field::Label,
                         };
                     } else if app.dialog.is_none() {
                         let (hits, _) = build_hits(&app, w as f32, h as f32);
@@ -3480,13 +3523,33 @@ fn main() {
                                 app.create_phrase.pop();
                                 app.touch_create_confirmation();
                             }
+                            Field::Admin => {}
                         }
                         app.dialog_result = None;
                     }
                 }
+                Key::Char(' ')
+                    if matches!(app.dialog, Some(Dialog::Create)) && app.focus == Field::Admin =>
+                {
+                    app.create_admin = !app.create_admin;
+                    if app.create_admin {
+                        app.touch_create_confirmation();
+                    }
+                    app.dialog_result = None;
+                }
                 Key::Enter => {
                     if matches!(app.dialog, Some(Dialog::Create)) {
-                        app.review_create_plan();
+                        match app.focus {
+                            Field::Label => app.focus = Field::Phrase,
+                            Field::Admin => {
+                                app.create_admin = !app.create_admin;
+                                if app.create_admin {
+                                    app.touch_create_confirmation();
+                                }
+                                app.dialog_result = None;
+                            }
+                            Field::Phrase => app.review_create_plan(),
+                        }
                     } else if app.dialog.is_none() {
                         if let A11yKeyOutcome::Activate(id) = app.a11y.handle_key(A11yKey::Enter) {
                             let (_, rects) = build_hits(&app, w as f32, h as f32);
@@ -3776,5 +3839,18 @@ mod hardening_tests {
             "{}",
             resp.data.to_string()
         );
+    }
+}
+
+#[cfg(test)]
+mod recovery5_tests {
+    use super::*;
+    #[test]
+    fn demo_ignores_invalid_prefs_env() {
+        let mut args = Args::default();
+        args.demo = true;
+        assert!(validate_modes_and_env(&args, None, None, None, None, true).is_ok());
+        args.demo = false;
+        assert!(validate_modes_and_env(&args, None, None, None, None, true).is_err());
     }
 }
