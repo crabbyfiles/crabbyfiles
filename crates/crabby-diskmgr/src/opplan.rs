@@ -1120,6 +1120,22 @@ fn sort_preview(preview: &mut [PreviewRange]) {
     preview.sort_by_key(|p| (p.range.first_lba, p.index.unwrap_or(u32::MAX)));
 }
 
+/// Duplicate partition indices make "#N" ambiguous: delete/resize
+/// must block rather than first-wins on one entry while the
+/// preview removes both.
+fn duplicate_index_blocker(table: &PartitionTable, index: u32, blockers: &mut Vec<PlanIssue>) {
+    let hits = table.partitions.iter().filter(|p| p.index == index).count();
+    if hits > 1 {
+        blockers.push(PlanIssue::new(
+            "ambiguous-partition-index",
+            format!(
+                "partition index #{index} appears {hits} times in the table; \
+                 refusing to guess which entry is the target"
+            ),
+        ));
+    }
+}
+
 /// Blockers that apply to any operation on this table/geometry.
 /// `overlap_blocks` is false for delete, where only an overlap
 /// involving the target itself blocks (deleting one side of an
@@ -1352,10 +1368,14 @@ pub fn plan_create_with_options(
         &mut blockers,
         &mut warnings,
     );
-    if request.name.chars().any(|c| c.is_control()) {
+    if request
+        .name
+        .chars()
+        .any(|c| c.is_control() || crate::is_format_spoof(c))
+    {
         blockers.push(PlanIssue::new(
             "invalid-name",
-            "partition name contains control characters".into(),
+            "partition name contains control or format characters".into(),
         ));
     }
     if analysis.table_kind.is_gpt_family()
@@ -1657,6 +1677,7 @@ pub fn plan_delete(
             format!("partition #{} or its disk is read-only", request.index),
         ));
     }
+    duplicate_index_blocker(table, request.index, &mut blockers);
     let target = table.partitions.iter().find(|p| p.index == request.index);
     let mut freed: Option<SectorRange> = None;
     let mut after = before.clone();
@@ -1893,6 +1914,7 @@ pub fn plan_resize(
         ));
     }
 
+    duplicate_index_blocker(table, request.index, &mut blockers);
     let target = table.partitions.iter().find(|p| p.index == request.index);
     let mut kind = PlanKind::NoChange;
     let mut resulting: Option<SectorRange> = None;
@@ -2938,6 +2960,20 @@ mod tests {
         assert!(plan.has_blocker("existing-overlap"));
     }
 
+    #[test]
+    fn duplicate_index_blocks_delete_and_resize() {
+        let t = table(
+            "GPT",
+            vec![
+                tp(1, 2048, 43_007, "Linux filesystem"),
+                tp(1, 45_056, 86_015, "Linux filesystem"),
+            ],
+        );
+        let del = plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(1));
+        assert!(!del.feasible && del.has_blocker("ambiguous-partition-index"));
+        let res = plan_resize(&t, DISK, SECTOR, &ResizeRequest::new(1, 10 * MIB));
+        assert!(!res.feasible && res.has_blocker("ambiguous-partition-index"));
+    }
     #[test]
     fn delete_feasible_merges_adjacent_gaps() {
         let t = gpt_two();
