@@ -367,6 +367,17 @@ pub fn beta_function(a: f64, b: f64) -> Option<f64> {
     // at beta(500,500) the log is ~-693, whose spacing
     // is 1.1e-13. Huge parameters keep the scaled
     // Stirling form in ln_beta.
+    if a > 1e6 && b > 0.0 && a <= 1e12 && b <= 1e12 || b > 1e6 && a > 0.0 && a <= 1e12 && b <= 1e12
+    {
+        // Past the BigFloat band the f64 Stirling log's
+        // spacing put beta(2e6, 2) 1.3e-15 relative off;
+        // the DD log beta absorbs the ~a ln a terms
+        // (proof30).
+        let ln = ln_beta_dd(a, b);
+        if (-745.0..=709.0).contains(&ln.hi) {
+            return fin(ln.exp());
+        }
+    }
     if a > 0.0 && b > 0.0 && a <= 1e6 && b <= 1e6 {
         if let Some(ln) = ln_beta_big(a, b) {
             if let Some(ln_f64) = ln.to_f64() {
@@ -701,6 +712,37 @@ pub(crate) fn regularized_incomplete_beta_xy(x: f64, y: f64, a: f64, b: f64) -> 
             .sub(&bigfloat_ln(&bf(shape)?)?)
     };
     let big_front = a.max(b) >= 32.0 && a <= 1e6 && b <= 1e6;
+    // Past the BigFloat band the f64 Stirling front's
+    // shape*ln1p terms put I_0.499(5e6, 5e6) 1.4e-12
+    // relative off (proof30); the same log front in
+    // double-double absorbs the ~a ln a cancelling
+    // terms up to shapes of 1e12. Huge shapes keep the
+    // scaled Stirling form.
+    // Both shapes >= 32: with a small shape the
+    // ln_front_minus expansions below are the accurate
+    // route (their -lgamma(b + 1) + b ln a combination
+    // avoids the ~19-magnitude cancellation the direct
+    // DD front still carries at b ~ 5e-9, proof30
+    // regression on proof19's disparate-df case).
+    let dd_front = !big_front && a.min(b) >= 32.0 && a <= 1e12 && b <= 1e12;
+    let ln_front_dd = |shape: f64| -> crate::numeric::Dd {
+        use crate::numeric::Dd;
+        let ln_x_dd = if y < 0.5 {
+            Dd::from(1.0).sub(Dd::from(y)).ln()
+        } else {
+            Dd::from(x).ln()
+        };
+        let ln_y_dd = if x < 0.5 {
+            Dd::from(1.0).sub(Dd::from(x)).ln()
+        } else {
+            Dd::from(y).ln()
+        };
+        ln_beta_dd(a, b)
+            .neg()
+            .add(Dd::from(a).mul(ln_x_dd))
+            .add(Dd::from(b).mul(ln_y_dd))
+            .sub(Dd::from(shape).ln())
+    };
     // Hypergeometric series route for a small shape on
     // the small-x side: I_x(a,b) = exp(ln_front(a)) *
     // 2F1(a+b, 1; a+1; x), terms positive. The continued
@@ -740,6 +782,10 @@ pub(crate) fn regularized_incomplete_beta_xy(x: f64, y: f64, a: f64, b: f64) -> 
                 } else {
                     bigfloat_exp(&ln_value)?.to_f64()?
                 }
+            } else if dd_front {
+                ln_front_dd(a)
+                    .add(crate::numeric::Dd::from(series).ln())
+                    .exp()
             } else {
                 (ln_front_minus(a)? + series.ln()).exp()
             };
@@ -751,20 +797,31 @@ pub(crate) fn regularized_incomplete_beta_xy(x: f64, y: f64, a: f64, b: f64) -> 
             // Complement I_y(b, a) by series; recover the
             // value through -expm1(ln complement) when the
             // complement is near 1.
-            let ln_complement = if big_front {
-                use crate::leap14::{bigfloat_ln, BigFloat};
-                ln_front_big(b)?
-                    .add(&bigfloat_ln(&BigFloat::from_f64(series, BIG_PREC)?)?)?
-                    .to_f64()?
+            let value = if dd_front {
+                let ln_complement = ln_front_dd(b).add(crate::numeric::Dd::from(series).ln());
+                if ln_complement.hi > -1.0 {
+                    -ln_complement.expm1_dd().value()
+                } else if ln_complement.hi < -745.0 {
+                    1.0
+                } else {
+                    1.0 - ln_complement.exp()
+                }
             } else {
-                ln_front_minus(b)? + series.ln()
-            };
-            let value = if ln_complement > -1.0 {
-                -ln_complement.exp_m1()
-            } else if ln_complement < -745.0 {
-                1.0
-            } else {
-                1.0 - ln_complement.exp()
+                let ln_complement = if big_front {
+                    use crate::leap14::{bigfloat_ln, BigFloat};
+                    ln_front_big(b)?
+                        .add(&bigfloat_ln(&BigFloat::from_f64(series, BIG_PREC)?)?)?
+                        .to_f64()?
+                } else {
+                    ln_front_minus(b)? + series.ln()
+                };
+                if ln_complement > -1.0 {
+                    -ln_complement.exp_m1()
+                } else if ln_complement < -745.0 {
+                    1.0
+                } else {
+                    1.0 - ln_complement.exp()
+                }
             };
             return fin(value.clamp(0.0, 1.0));
         }
@@ -787,6 +844,8 @@ pub(crate) fn regularized_incomplete_beta_xy(x: f64, y: f64, a: f64, b: f64) -> 
             } else {
                 bigfloat_exp(&ln_value)?.to_f64()?
             }
+        } else if dd_front {
+            ln_front_dd(a).add(crate::numeric::Dd::from(cf).ln()).exp()
         } else {
             (ln_front_minus(a)? + cf.ln()).exp()
         }
@@ -807,11 +866,20 @@ pub(crate) fn regularized_incomplete_beta_xy(x: f64, y: f64, a: f64, b: f64) -> 
             } else {
                 1.0 - bigfloat_exp(&ln_complement)?.to_f64()?
             }
+        } else if dd_front {
+            let ln_complement = ln_front_dd(b).add(crate::numeric::Dd::from(cf).ln());
+            if ln_complement.hi > -1.0 {
+                // Complement near 1: 1 - exp(ln_complement)
+                // cancels the tiny CDF away.
+                -ln_complement.expm1_dd().value()
+            } else if ln_complement.hi < -745.0 {
+                1.0
+            } else {
+                1.0 - ln_complement.exp()
+            }
         } else {
             let ln_complement = ln_front_minus(b)? + cf.ln();
             if ln_complement > -1.0 {
-                // Complement near 1: 1 - exp(ln_complement)
-                // cancels the tiny CDF away.
                 -ln_complement.exp_m1()
             } else {
                 1.0 - ln_complement.exp()
@@ -875,46 +943,35 @@ fn ln_gamma_front(a: f64, x: f64, plus_one: bool) -> Option<f64> {
 }
 
 /// `factor * exp(ln front factor)` for the gamma kernel.
-/// For moderate a the log front factor and the
-/// exponentiation run in BigFloat: in f64 the direct
-/// form cancels ~a ln a terms below the a = 256
-/// Stirling switch (P(100,100) was 1.6e-13 relative
-/// off, proof27), and even the combined form's f64 log
-/// spacing caps accuracy once a is large. Outside the
-/// moderate band the f64 Stirling-combined form (whose
-/// terms are already combined) serves.
+/// Below the Wilson-Hilferty switch (a < 1e7) the log
+/// front factor runs in double-double: in f64 the direct
+/// form cancels ~a ln a terms (P(100,100) was 1.6e-13
+/// relative off, proof27), the small-shape form cancels
+/// ~x-magnitude terms (Q(1/2, 50) 3.7e-15, proof29), and
+/// past the old 1e6 BigFloat band the Stirling-combined
+/// form's a*ln1p((x-a)/a) term spacing put P(5e6, a-1e4)
+/// 1.2e-12 relative off (proof30). DD's ~106 bits absorb
+/// the ~1e8-magnitude cancelling terms at a = 1e7 with
+/// orders of magnitude to spare, at a fraction of the
+/// BigFloat kernel's cost. At a >= 1e7 the caller uses
+/// Wilson-Hilferty and never reaches here.
 fn gamma_front_times(a: f64, x: f64, plus_one: bool, factor: f64) -> Option<f64> {
-    if a < 32.0 && factor > 0.0 && x > 0.0 {
-        // Double-double log front factor: the f64 form
-        // cancels ~x-magnitude terms (Q(1/2, 50) was
-        // 3.7e-15 relative off, proof29).
+    if a < 1e7 && factor > 0.0 && x > 0.0 {
         use crate::numeric::Dd;
-        let shape = if plus_one { a + 1.0 } else { a };
+        let shape = if plus_one {
+            Dd::from(a).add(Dd::from(1.0))
+        } else {
+            Dd::from(a)
+        };
         let ln_value = Dd::from(a)
             .mul(Dd::from(x).ln())
             .sub(Dd::from(x))
-            .sub(ln_gamma_dd(Dd::from(shape)))
+            .sub(ln_gamma_dd(shape))
             .add(Dd::from(factor).ln());
         if ln_value.hi < -745.0 {
             return Some(0.0);
         }
         return fin(ln_value.exp());
-    }
-    if (32.0..=1e6).contains(&a) && factor > 0.0 {
-        use crate::leap14::{bigfloat_exp, bigfloat_ln, BigFloat};
-        let bf = |v: f64| BigFloat::from_f64(v, BIG_PREC);
-        let shape = if plus_one { a + 1.0 } else { a };
-        let ln_value = bf(a)?
-            .mul(&bigfloat_ln(&bf(x)?)?)?
-            .sub(&bf(x)?)?
-            .sub(&ln_gamma_big(shape)?)?
-            .add(&bigfloat_ln(&bf(factor)?)?)?;
-        // As in the beta front factor: a log below -745
-        // underflows to 0 (bigfloat_exp refuses it).
-        if ln_value.to_f64().map_or(false, |v| v < -745.0) {
-            return Some(0.0);
-        }
-        return bigfloat_exp(&ln_value)?.to_f64();
     }
     fin(factor * ln_gamma_front(a, x, plus_one)?.exp())
 }
@@ -943,9 +1000,13 @@ pub fn regularized_gamma_p(a: f64, x: f64) -> Option<f64> {
         // sum starts at 1/a, which overflows for subnormal a
         // (gammainc(5e-324, 1) is 1, not a refusal). With
         // a*sum the front factor uses lgamma(a + 1).
-        let mut ap = a;
-        let mut sum = 1.0;
-        let mut delta = 1.0;
+        // Series in double-double: the f64 delta
+        // recurrence's per-step rounding accumulates over
+        // the O(sqrt(a)) terms at large shape (proof30).
+        use crate::numeric::Dd;
+        let mut ap = Dd::from(a);
+        let mut sum = Dd::from(1.0);
+        let mut delta = Dd::from(1.0);
         // Terms needed grow as O(sqrt(a)) near x = a: the
         // flat 10_000 cap silently truncated at a = 9.9e6
         // (just below the Wilson-Hilferty switch), returning
@@ -953,28 +1014,19 @@ pub fn regularized_gamma_p(a: f64, x: f64) -> Option<f64> {
         // rather than return an unconverged sum.
         let cap = 10_000 + (24.0 * a.sqrt()) as usize;
         let mut converged = false;
-        // Neumaier compensation: the plain sum's rounding
-        // was part of the 1e-13-level error at a = 100.
-        let mut compensation = 0.0;
         for _ in 0..cap {
-            ap += 1.0;
-            delta *= x / ap;
-            let next = sum + delta;
-            if sum.abs() >= delta.abs() {
-                compensation += (sum - next) + delta;
-            } else {
-                compensation += (delta - next) + sum;
-            }
-            sum = next;
-            if delta.abs() < sum.abs() * 1e-16 {
+            ap = ap.add(Dd::from(1.0));
+            delta = delta.mul(Dd::from(x).div(ap));
+            sum = sum.add(delta);
+            if delta.hi.abs() < sum.hi.abs() * 1e-33 {
                 converged = true;
                 break;
             }
         }
-        if !converged {
+        if !converged || !sum.is_finite() {
             return None;
         }
-        let value = gamma_front_times(a, x, true, sum + compensation)?;
+        let value = gamma_front_times(a, x, true, sum.value())?;
         fin(value.clamp(0.0, 1.0))
     } else {
         Some(1.0 - regularized_gamma_q_cf(a, x)?)
@@ -1557,9 +1609,11 @@ pub fn beta_pdf(x: f64, a: f64, b: f64) -> Option<f64> {
     // f64 forms below still cancelled when one shape was
     // below the Stirling switch or the log itself was
     // large (beta_pdf(0.99, 500, 5) was 4e-15 relative
-    // off, proof28); 1-x is formed in DD so
-    // (b-1) ln(1-x) keeps full precision at small x.
-    if a <= 1e6 && b <= 1e6 {
+    // off, proof28; past the old 1e6 band the Stirling
+    // form was 1.6e-15 off at (5e6, 5e6), proof30);
+    // 1-x is formed in DD so (b-1) ln(1-x) keeps full
+    // precision at small x.
+    if a <= 1e12 && b <= 1e12 {
         use crate::numeric::Dd;
         let ln = Dd::from(a)
             .sub(Dd::from(1.0))
@@ -1676,8 +1730,10 @@ pub fn gamma_pdf(x: f64, shape: f64, scale: f64) -> Option<f64> {
     // (proof28: the combined Stirling form's
     // shape*bracket term put gamma_pdf(1000, 450, 2)
     // 1.9e-14 relative off, and below the switch the
-    // lgamma form cancels likewise).
-    if shape <= 1e6 {
+    // lgamma form cancels likewise; proof30 extends
+    // the band past 1e6, where the Stirling form was
+    // 6.8e-16 off at shape 5e6).
+    if shape <= 1e12 {
         use crate::numeric::Dd;
         let ln = Dd::from(shape)
             .sub(Dd::from(1.0))
@@ -1869,13 +1925,14 @@ pub fn student_t_pdf(t: f64, df: f64) -> Option<f64> {
     if !(positive(df) && t.is_finite()) {
         return None;
     }
-    if df <= 1e7 && (t * t / df).is_finite() {
+    if df <= 1e12 && (t * t / df).is_finite() {
         // Log density in double-double: the f64 form's
         // ln1p(t^2/df) rounding is amplified by df/2
         // (1.8e-15 relative off at df = 1e5, t = 3,
-        // proof29), and lgamma differences cancel below
-        // df = 32. Huge df / t keep the scaled forms
-        // below.
+        // proof29; 1.4e-14 at df = 1e8 past the old
+        // 1e7 band, proof30), and lgamma differences
+        // cancel below df = 32. Huge df / t keep the
+        // scaled forms below.
         use crate::numeric::Dd;
         let half_ln_two_pi = Dd {
             hi: 0.918_938_533_204_672_8,
@@ -3118,6 +3175,44 @@ pub fn bond_yield(
     // flows are summed in scaled arithmetic and compared
     // by magnitude (all terms are non-negative here).
     let price_cmp = |y: f64| -> std::cmp::Ordering {
+        // Compare the double-double price against the
+        // target, not its f64 rounding: the rounded
+        // price's spacing capped a ~1e-9 yield 3.7e-10
+        // relative off (proof30). Overflow of the DD
+        // sums (deeply negative yield) falls through to
+        // the scaled comparison below.
+        if coupon_rate <= 1e6 {
+            use crate::numeric::Dd;
+            let m = periods_per_year as f64;
+            let coupon = Dd::from(coupon_rate).mul_f64(100.0).div_f64(m);
+            let disc_step = Dd::from(1.0).div(Dd::from(1.0).add(Dd::from(y).div_f64(m)));
+            let mut total = Dd::from(0.0);
+            let mut disc = Dd::from(1.0);
+            let mut overflow = false;
+            for t in 1..=periods {
+                disc = disc.mul(disc_step);
+                let cash = if t == periods {
+                    coupon.add(Dd::from(100.0))
+                } else {
+                    coupon
+                };
+                total = total.add(cash.mul(disc));
+                if !total.is_finite() {
+                    overflow = true;
+                    break;
+                }
+            }
+            if !overflow {
+                let diff = total.sub(Dd::from(price));
+                return if diff.hi > 0.0 || (diff.hi == 0.0 && diff.lo > 0.0) {
+                    std::cmp::Ordering::Greater
+                } else if diff.hi < 0.0 || (diff.hi == 0.0 && diff.lo < 0.0) {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Equal
+                };
+            }
+        }
         if let Some(b) = bond_analytics(coupon_rate, y, periods, periods_per_year) {
             return b.price.total_cmp(&price);
         }
@@ -3193,6 +3288,32 @@ pub fn xnpv(rate: f64, flows: &[(Date, f64)]) -> Option<f64> {
         return None;
     }
     let base = flows[0].0.to_days();
+    // Double-double sum with DD discount factors: the
+    // f64 form's powf rounding and accumulation put two
+    // cancelling level flows 1.4e-13 relative off, and
+    // xirr's bisection on it inherited 8.6e-11 at a
+    // ~1e-6 rate (proof30). ln(1 + rate) is formed in
+    // DD so a tiny rate is not rounded against 1.
+    // Overflow of a discount factor (rate near -1 over
+    // long horizons) falls through to the f64 form,
+    // whose non-finite total refuses as before.
+    use crate::numeric::Dd;
+    let ln_discount = Dd::from(1.0).add(Dd::from(rate)).ln();
+    let mut total_dd = Dd::from(0.0);
+    let mut dd_ok = true;
+    for (date, value) in flows {
+        let days = date.to_days().checked_sub(base)?;
+        let years = Dd::from(days as f64).div_f64(365.0);
+        let term = Dd::from(*value).mul(years.mul(ln_discount).neg().exp_dd());
+        total_dd = total_dd.add(term);
+        if !total_dd.is_finite() {
+            dd_ok = false;
+            break;
+        }
+    }
+    if dd_ok {
+        return fin(total_dd.value());
+    }
     let mut total = 0.0;
     for (date, value) in flows {
         let years = date.to_days().checked_sub(base)? as f64 / 365.0;

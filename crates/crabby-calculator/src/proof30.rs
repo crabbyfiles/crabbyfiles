@@ -254,7 +254,12 @@ fn proof30_bond_yield_price_rounding() {
 #[test]
 fn proof30_black76_otm_put_simpson() {
     let q = black76(ExoticKind::Put, 100.0, 50.0, 0.2, 1.0, 0.95).unwrap();
-    rel_close(q.price, 0.000_895_953_633_671_268_4, 2e-14, "black76 put OTM");
+    rel_close(
+        q.price,
+        0.000_895_953_633_671_268_4,
+        2e-14,
+        "black76 put OTM",
+    );
 }
 
 // bivariate_normal_cdf integrated with a flat 1e-13

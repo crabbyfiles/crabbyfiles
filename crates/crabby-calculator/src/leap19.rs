@@ -2085,34 +2085,67 @@ pub fn spherical_bessel_j(n: usize, x: f64) -> Option<f64> {
     if x <= 1.0 {
         // Power series j_n = x^n/(2n+1)!! * (1 - x^2/(2(2n+3))
         // + ...): the closed forms cancel/overflow at tiny x
-        // (j_1(5e-324) was NaN, not ~0).
-        let mut lead = if n == 0 { 1.0 } else { x / 3.0 };
+        // (j_1(5e-324) was NaN, not ~0). Double-double: the
+        // f64 lead product accumulates a rounding per
+        // factor at large n (proof30).
+        use crate::numeric::Dd;
+        let x_dd = Dd::from(x);
+        let mut lead = if n == 0 {
+            Dd::from(1.0)
+        } else {
+            x_dd.div_f64(3.0)
+        };
         for k in 2..=n {
-            lead *= x / (2 * k + 1) as f64;
+            lead = lead.mul(x_dd.div_f64((2 * k + 1) as f64));
         }
-        let mut factor = 1.0;
-        let mut term = 1.0;
+        let mut factor = Dd::from(1.0);
+        let mut term = Dd::from(1.0);
         for m in 1..100usize {
-            term *= -x * x / (2.0 * m as f64 * (2 * n + 2 * m + 1) as f64);
-            factor += term;
-            if term.abs() < 1e-18 {
+            term = term.mul(
+                x_dd.mul(x_dd)
+                    .div_f64(-(2.0 * m as f64 * (2 * n + 2 * m + 1) as f64)),
+            );
+            factor = factor.add(term);
+            if term.hi.abs() < 1e-33 {
                 break;
             }
         }
-        let result = sign * lead * factor;
+        let result = sign * lead.mul(factor).value();
         return if result.is_finite() {
             Some(result)
         } else {
             None
         };
     }
-    if n == 0 {
-        return Some(sign * x.sin() / x);
-    }
-    if n == 1 {
-        // Closed form; Miller normalisation loses ~1e-8
-        // absolute at large x.
-        return Some(sign * (x.sin() / (x * x) - x.cos() / x));
+    if n == 0 || n == 1 {
+        // Closed forms in double-double (proof30): the
+        // f64 j_1 form's sin/x^2 - cos/x cancellation read
+        // exactly 0 at the represented first root of
+        // tan x = x, against the true -7.2e-18. Past
+        // x = 1e6 the DD argument reduction loses
+        // accuracy and libm seeds serve, as in the
+        // upward recurrence below.
+        use crate::numeric::Dd;
+        let x_dd = Dd::from(x);
+        let (sin_dd, cos_dd) = if x <= 1e6 {
+            Dd::sin_cos_reduced(x)
+        } else {
+            (Dd::from(x.sin()), Dd::from(x.cos()))
+        };
+        let value = if n == 0 {
+            sin_dd.div(x_dd)
+        } else {
+            // (sin/x - cos)/x, not sin/x^2 - cos/x: x^2
+            // overflows at huge x (j_1(1e308) is a
+            // subnormal, not a refusal).
+            sin_dd.div(x_dd).sub(cos_dd).div(x_dd)
+        };
+        let result = sign * value.value();
+        return if result.is_finite() {
+            Some(result)
+        } else {
+            None
+        };
     }
     if (n as f64) <= x {
         // Upward recurrence from the j0/j1 closed forms is
@@ -2130,7 +2163,7 @@ pub fn spherical_bessel_j(n: usize, x: f64) -> Option<f64> {
             (Dd::from(x.sin()), Dd::from(x.cos()))
         };
         let mut j_prev = sin_dd.div(x_dd);
-        let mut j_cur = sin_dd.div(x_dd.mul(x_dd)).sub(cos_dd.div(x_dd));
+        let mut j_cur = sin_dd.div(x_dd).sub(cos_dd).div(x_dd);
         for k in 1..n {
             let j_next = j_cur.mul_f64((2 * k + 1) as f64).div(x_dd).sub(j_prev);
             j_prev = j_cur;
@@ -2149,12 +2182,17 @@ pub fn spherical_bessel_j(n: usize, x: f64) -> Option<f64> {
     // left the recurrence unconverged for large x
     // (j_5(500) had the wrong sign). This branch has
     // n > x, so x < 65536 here and this is ~131k cheap steps.
+    // Double-double recurrence and normalisation: the f64
+    // form accumulated 1.6e-14 relative error by
+    // j_1000(500) (proof30).
+    use crate::numeric::Dd;
     let start = n + 30 + x as usize;
-    let mut j_next = 0.0; // j_{k+1}
-    let mut j_cur = 1.0; // j_k (unnormalised)
-    let mut j_n = 0.0;
-    let mut j_0 = 0.0;
-    let mut j_1 = 0.0;
+    let x_dd = Dd::from(x);
+    let mut j_next = Dd::from(0.0); // j_{k+1}
+    let mut j_cur = Dd::from(1.0); // j_k (unnormalised)
+    let mut j_n = Dd::from(0.0);
+    let mut j_0 = Dd::from(0.0);
+    let mut j_1 = Dd::from(0.0);
     for k in (0..=start).rev() {
         if k == n {
             j_n = j_cur;
@@ -2166,28 +2204,29 @@ pub fn spherical_bessel_j(n: usize, x: f64) -> Option<f64> {
             j_0 = j_cur;
             break;
         }
-        let j_prev = (2 * k + 1) as f64 / x * j_cur - j_next;
+        let j_prev = j_cur.mul_f64((2 * k + 1) as f64).div(x_dd).sub(j_next);
         j_next = j_cur;
         j_cur = j_prev;
         // Rescale to avoid overflow for small x.
-        if j_cur.abs() > 1e200 {
-            j_cur *= 1e-200;
-            j_next *= 1e-200;
-            j_n *= 1e-200;
-            j_1 *= 1e-200;
+        if j_cur.hi.abs() > 1e200 {
+            j_cur = j_cur.mul_f64(1e-200);
+            j_next = j_next.mul_f64(1e-200);
+            j_n = j_n.mul_f64(1e-200);
+            j_1 = j_1.mul_f64(1e-200);
         }
     }
-    let j0_true = x.sin() / x;
-    let j1_true = x.sin() / (x * x) - x.cos() / x;
-    let (ref_unnorm, ref_true) = if j0_true.abs() >= j1_true.abs() {
+    let (sin_dd, cos_dd) = Dd::sin_cos_reduced(x);
+    let j0_true = sin_dd.div(x_dd);
+    let j1_true = sin_dd.div(x_dd).sub(cos_dd).div(x_dd);
+    let (ref_unnorm, ref_true) = if j0_true.hi.abs() >= j1_true.hi.abs() {
         (j_0, j0_true)
     } else {
         (j_1, j1_true)
     };
-    if ref_unnorm == 0.0 || !ref_unnorm.is_finite() {
+    if ref_unnorm.hi == 0.0 || !ref_unnorm.is_finite() {
         return None;
     }
-    let result = sign * j_n * (ref_true / ref_unnorm);
+    let result = sign * j_n.mul(ref_true.div(ref_unnorm)).value();
     if result.is_finite() {
         Some(result)
     } else {
@@ -2227,7 +2266,9 @@ pub fn spherical_bessel_y(n: usize, x: f64) -> Option<f64> {
         let r = sign * y_prev.value();
         return if r.is_finite() { Some(r) } else { None };
     }
-    let mut y_cur = cos_dd.div(x_dd.mul(x_dd)).neg().sub(sin_dd.div(x_dd)); // y_1
+    // y_1 = -(cos/x + sin)/x factored: x^2 overflows at
+    // huge x.
+    let mut y_cur = cos_dd.div(x_dd).add(sin_dd).div(x_dd).neg();
     if n == 1 {
         let r = sign * y_cur.value();
         return if r.is_finite() { Some(r) } else { None };

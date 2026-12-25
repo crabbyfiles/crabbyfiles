@@ -272,9 +272,9 @@ mod proof28;
 #[cfg(test)]
 mod proof29;
 #[cfg(test)]
-mod proof30;
-#[cfg(test)]
 mod proof3;
+#[cfg(test)]
+mod proof30;
 #[cfg(test)]
 mod proof4;
 #[cfg(test)]
