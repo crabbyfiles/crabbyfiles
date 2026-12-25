@@ -103,8 +103,8 @@ impl ConfigValue {
         // folded — they stay lowercase-only, so no
         // protected/reserved key gains an alias. The full
         // kind names the editor UI labels these with
-        // (`string:`/`number:`/`boolean:`, kind_label) are
-        // the same framing token spelled out.
+        // (`string:`/`number:`/`boolean:`/`string list:`,
+        // kind_label) are the same framing token spelled out.
         match kind.to_ascii_lowercase().as_str() {
             // str:/list: are exact to end of line; num:/bool:
             // have no whitespace-bearing form, so hand-edited
@@ -119,7 +119,7 @@ impl ConfigValue {
                 "false" => Some(ConfigValue::Bool(false)),
                 _ => None,
             },
-            "list" => {
+            "list" | "string list" => {
                 if rest.is_empty() {
                     return Some(ConfigValue::List(Vec::new()));
                 }
@@ -1228,6 +1228,65 @@ mod tests {
             tree.get("ui.theme"),
             Some(&ConfigValue::Str("dark".into())),
             "full-name duplicate overrode the first value"
+        );
+        assert_eq!(tree.get("system.version"), None);
+        assert_eq!(tree.entries.len(), 1);
+        assert_eq!(skipped, 6);
+    }
+
+    #[test]
+    fn chief2041_string_list_kind_name_round_trip() {
+        // Full kind names (#1159) accepted the editor UI
+        // labels String / Number / Boolean spelled out, but
+        // List's label is two words (`String list`,
+        // kind_label), so the same hand editor writing
+        // `string list:a|b` still counted corrupt and the
+        // setting was lost. The label spelled out is the
+        // same unambiguous framing token before the colon:
+        // it is never data, the list payload after the colon
+        // stays byte-exact, and paths stay lowercase-only.
+        let (tree, skipped) = ConfigTree::import(
+            "ui.recent=string list:A|b \n\
+             ui.spaced=String List: a|b\n\
+             ui.empty=string list:\n\
+             ui.one_empty=string list:%00",
+        )
+        .unwrap();
+        assert_eq!(skipped, 0, "string-list lines counted corrupt");
+        assert_eq!(
+            tree.get("ui.recent"),
+            Some(&ConfigValue::List(vec!["A".into(), "b ".into()])),
+            "string list payload must stay exact"
+        );
+        assert_eq!(
+            tree.get("ui.spaced"),
+            Some(&ConfigValue::List(vec![" a".into(), "b".into()])),
+            "string list payload space eaten as framing"
+        );
+        assert_eq!(tree.get("ui.empty"), Some(&ConfigValue::List(Vec::new())));
+        assert_eq!(
+            tree.get("ui.one_empty"),
+            Some(&ConfigValue::List(vec!["".into()]))
+        );
+        // Full-name tolerance must not become a bypass: a
+        // string-list duplicate still counts (first wins),
+        // protected/reserved lines still refuse, near-miss
+        // kinds stay corrupt, and a space before the kind
+        // colon stays corrupt as pinned before.
+        let (tree, skipped) = ConfigTree::import(
+            "ui.recent=string list:a|b\n\
+             ui.recent=list:c|d\n\
+             system.version=string list:a\n\
+             config_editor.show_protected.x=string list:a\n\
+             ui.a=string lists:a\n\
+             ui.b=list string:a\n\
+             ui.c=string list :a",
+        )
+        .unwrap();
+        assert_eq!(
+            tree.get("ui.recent"),
+            Some(&ConfigValue::List(vec!["a".into(), "b".into()])),
+            "string-list duplicate overrode the first value"
         );
         assert_eq!(tree.get("system.version"), None);
         assert_eq!(tree.entries.len(), 1);
