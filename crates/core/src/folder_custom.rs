@@ -492,12 +492,13 @@ pub fn classify_icon_path(path: &str, theme_names: bool) -> IconKind {
         return IconKind::EnvVarFile;
     }
     let bytes = path.as_bytes();
+    // A drive letter binds even without a separator: the
+    // drive-relative form (`C:icon.ico`) resolves against
+    // that drive's current directory, not this folder, so it
+    // is reported with the absolute forms that leave it.
     if path.starts_with('/')
         || path.starts_with('\\')
-        || (bytes.len() >= 3
-            && bytes[0].is_ascii_alphabetic()
-            && bytes[1] == b':'
-            && (bytes[2] == b'\\' || bytes[2] == b'/'))
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
     {
         return IconKind::AbsoluteFile;
     }
@@ -510,17 +511,31 @@ pub fn classify_icon_path(path: &str, theme_names: bool) -> IconKind {
         return IconKind::ThemeName;
     }
     // Relative: does lexical normalization stay inside?
+    // Win32 strips trailing dots and spaces from each
+    // component, so a component spelled with only dots and
+    // spaces (`.. `, `.. .`) can resolve as the parent
+    // directory; count it as one rather than reporting the
+    // path contained. A single dot (`. `) is the current
+    // directory, and an all-spaces component strips to
+    // nothing. Ordinary names ending in a dot or space
+    // (`my folder.`) still count as a level inside.
     let mut depth: i64 = 0;
     for component in path.split(['/', '\\']) {
-        match component {
-            "" | "." => {}
-            ".." => {
-                depth -= 1;
-                if depth < 0 {
-                    return IconKind::EscapingFile;
+        if component.is_empty() {
+            continue;
+        }
+        if component.chars().all(|c| c == '.' || c == ' ') {
+            match component.matches('.').count() {
+                0 | 1 => {}
+                _ => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return IconKind::EscapingFile;
+                    }
                 }
             }
-            _ => depth += 1,
+        } else {
+            depth += 1;
         }
     }
     IconKind::RelativeFile
@@ -1212,6 +1227,53 @@ mod tests {
         let icon = parse_icon_resource("my,icons\\a.ico", false).unwrap();
         assert_eq!(icon.path, "my,icons\\a.ico");
         assert_eq!(icon.index, 0);
+    }
+
+    #[test]
+    fn chief1241_icon_classification_windows_normalized_escape() {
+        // Win32 strips trailing dots/spaces from each path
+        // component, so `.. ` and `.. .` resolve as the parent
+        // directory even though they are not spelled `..`.
+        // A planted desktop.ini must not report such an icon
+        // as contained in the folder.
+        for path in [
+            ".. /icon.ico",
+            ".. ./icon.ico",
+            "..\\ /icon.ico",
+            "sub/.. /.. /icon.ico",
+        ] {
+            assert_eq!(
+                classify_icon_path(path, false),
+                IconKind::EscapingFile,
+                "{path}"
+            );
+            assert!(classify_icon_path(path, false).leaves_folder(), "{path}");
+        }
+        // Parent steps that stay inside remain relative, as do
+        // ordinary names that merely end in a dot or space.
+        for path in ["sub/.. /icon.ico", ". /icon.ico", "my folder./icon.ico"] {
+            assert_eq!(
+                classify_icon_path(path, false),
+                IconKind::RelativeFile,
+                "{path}"
+            );
+        }
+        // Drive-relative paths (`C:icon.ico`) resolve against
+        // the current directory of that drive, not this folder.
+        for path in ["C:icon.ico", "C:..\\icon.ico", "c:icons\\a.ico"] {
+            assert_eq!(
+                classify_icon_path(path, false),
+                IconKind::AbsoluteFile,
+                "{path}"
+            );
+            assert!(classify_icon_path(path, false).leaves_folder(), "{path}");
+        }
+        // End to end: the planted desktop.ini spelling binds
+        // as escaping, never as a contained relative file.
+        let parsed = parse_desktop_ini(b"[.ShellClassInfo]\nIconResource=.. /evil.ico,0\n");
+        let icon = parsed.icon.unwrap();
+        assert_eq!(icon.kind, IconKind::EscapingFile);
+        assert!(icon.kind.leaves_folder());
     }
 
     #[test]
