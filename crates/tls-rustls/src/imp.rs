@@ -57,17 +57,18 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// AEAD confidentiality limit for one traffic key, by suite
 /// (RFC 8446 §5.5; draft-irtf-cfrg-aead-limits): AES-GCM suites
 /// get 2^24 records, ChaCha20-Poly1305 effectively the whole
-/// 64-bit sequence space.
+/// 64-bit sequence space. Fail closed for everything else
+/// (AES-CCM, CBC, PSK, or a suite added upstream later): the
+/// conservative 2^24 cap only ever rekeys (TLS 1.3) or fails
+/// (TLS 1.2) earlier than necessary, while an unlimited default
+/// would silently encrypt past a real AEAD limit under one key.
 pub fn confidentiality_limit(suite: rustls::CipherSuite) -> u64 {
     use rustls::CipherSuite::*;
     match suite {
-        TLS13_AES_128_GCM_SHA256
-        | TLS13_AES_256_GCM_SHA384
-        | TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
-        | TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
-        | TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
-        | TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 => 1 << 24,
-        _ => u64::MAX,
+        TLS13_CHACHA20_POLY1305_SHA256
+        | TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+        | TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 => u64::MAX,
+        _ => 1 << 24,
     }
 }
 
@@ -154,7 +155,11 @@ pub fn roots_from_pem_bundle(pem: &[u8]) -> (RootCertStore, usize, usize) {
     // malformed-block count, so deriving `skipped` only from
     // blocks it returns would silently hide malformed, oversized,
     // duplicate, and over-cap certificates from the caller.
-    let markers = count_pem_markers(pem, "CERTIFICATE");
+    // The marker scan itself is bounded: a caller handing us a
+    // huge slice must not turn the count into an unbounded scan
+    // (for inputs past the scan bound, `skipped` is a lower
+    // bound, never an overstatement of what was trusted).
+    let markers = count_pem_markers(&pem[..pem.len().min(8 * 1024 * 1024)], "CERTIFICATE");
     let mut roots = RootCertStore::empty();
     let mut added = 0;
     if pem.len() > 4 * 1024 * 1024 {
@@ -264,6 +269,14 @@ pub fn client_config_with_versions(
         .with_no_client_auth();
     config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     config.check_selected_alpn = true;
+    // Pin the safe defaults explicitly so a future rustls
+    // default change cannot silently enable them: SNI always
+    // sent (name-only prototype; see validate_host), no secret
+    // extraction, and no key logging (SSLKEYLOGFILE is never
+    // consulted — session keys do not leave the process).
+    config.enable_sni = true;
+    config.enable_secret_extraction = false;
+    config.key_log = Arc::new(rustls::NoKeyLog {});
     // No resumption, no 0-RTT: session tickets/PSKs are a
     // tracking and replay surface this client does not need
     // (the shipped TLS client has neither), and enabling them
@@ -358,13 +371,17 @@ pub fn server_config_from_pem(
             "private key label does not match key format".into(),
         ));
     }
+    // Clone the owned key out of our buffer, then wipe our
+    // copy: the PEM-decoded secret should not linger in freed
+    // heap beyond the copy rustls itself holds.
+    let owned_key = PrivateKeyDer::try_from(key.as_slice()).map(|k| k.clone_key());
+    let mut key = key;
+    key.iter_mut().for_each(|b| *b = 0);
+    let owned_key = owned_key.map_err(|e| Error::Invalid(e.to_string()))?;
     let mut config = ServerConfig::builder_with_provider(Arc::new(provider()))
         .with_protocol_versions(versions)?
         .with_no_client_auth()
-        .with_single_cert(
-            certs,
-            PrivateKeyDer::try_from(key).map_err(|e| Error::Invalid(e.to_string()))?,
-        )?;
+        .with_single_cert(certs, owned_key)?;
     // No resumption of either flavour and no 0-RTT, matching
     // the client: TLS 1.3 tickets off, TLS 1.2 session-id
     // storage explicitly disabled (not just builder default),
@@ -372,6 +389,16 @@ pub fn server_config_from_pem(
     config.send_tls13_tickets = 0;
     config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
     config.max_early_data_size = 0;
+    // Server preference wins for TLS 1.2 suite selection (a
+    // client must not force the weakest mutually supported
+    // suite), Extended Master Secret is required from clients
+    // just as our client requires it from servers (the builder
+    // default is FIPS-only), and the safe defaults are pinned
+    // as on the client: no secret extraction, no key logging.
+    config.ignore_client_order = true;
+    config.require_ems = true;
+    config.enable_secret_extraction = false;
+    config.key_log = Arc::new(rustls::NoKeyLog {});
     Ok(Arc::new(config))
 }
 
@@ -418,18 +445,30 @@ impl PrototypeTlsStream {
     pub fn shutdown(&mut self) -> Result<()> {
         self.inner.conn.send_close_notify();
         // Bounded: a peer that never reads must not wedge
-        // shutdown forever on a blocking socket.
-        self.inner
-            .sock
-            .set_write_timeout(Some(Duration::from_secs(5)))?;
-        let mut written = 0usize;
-        while self.inner.conn.wants_write() {
-            written += self.inner.conn.write_tls(&mut self.inner.sock)?;
-            if written > 64 * 1024 {
-                break;
+        // shutdown forever on a blocking socket. Zero-progress
+        // writes are capped too (a write returning Ok(0) with
+        // data still pending would otherwise spin), and the
+        // socket shutdown is attempted even if flushing the
+        // close_notify fails.
+        let flush = (|| -> io::Result<()> {
+            self.inner
+                .sock
+                .set_write_timeout(Some(Duration::from_secs(5)))?;
+            let mut written = 0usize;
+            let mut stalled = 0usize;
+            while self.inner.conn.wants_write() {
+                let n = self.inner.conn.write_tls(&mut self.inner.sock)?;
+                written += n;
+                stalled = if n == 0 { stalled + 1 } else { 0 };
+                if written > 64 * 1024 || stalled > 100 {
+                    break;
+                }
             }
-        }
-        self.inner.sock.shutdown(std::net::Shutdown::Both)?;
+            Ok(())
+        })();
+        let shut = self.inner.sock.shutdown(std::net::Shutdown::Both);
+        flush?;
+        shut?;
         Ok(())
     }
 }
@@ -552,6 +591,7 @@ fn handshake_over(
     let mut stream = PrototypeTlsStream {
         inner: StreamOwned::new(conn, sock),
     };
+    let mut stalled = 0usize;
     while stream.inner.conn.is_handshaking() {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -562,11 +602,26 @@ fn handshake_over(
         }
         stream.inner.sock.set_read_timeout(Some(remaining))?;
         stream.inner.sock.set_write_timeout(Some(remaining))?;
-        stream
+        let (read, written) = stream
             .inner
             .conn
             .complete_io(&mut stream.inner.sock)
             .map_err(Error::Io)?;
+        // complete_io blocks on the socket, so repeated
+        // zero-progress returns mean a stuck state machine,
+        // not a slow peer; cap them instead of spinning until
+        // the deadline.
+        stalled = if read == 0 && written == 0 {
+            stalled + 1
+        } else {
+            0
+        };
+        if stalled > 100 {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "tls handshake made no progress",
+            )));
+        }
     }
     // The handshake deadline must not leak into the data phase
     // as a surprise idle timeout; callers set their own via
@@ -632,6 +687,15 @@ fn validate_versions(versions: &[&'static SupportedProtocolVersion]) -> Result<(
     }
     if versions.len() == 2 && versions[0].version == versions[1].version {
         return Err(Error::Invalid("duplicate protocol version".into()));
+    }
+    // Preference order must be newest first: a reversed list
+    // would offer TLS 1.2 ahead of TLS 1.3 and invite
+    // downgrade to the weaker protocol when both are enabled.
+    // (Pinning a single version for interop tests stays legal.)
+    if versions.len() == 2 && u16::from(versions[0].version) < u16::from(versions[1].version) {
+        return Err(Error::Invalid(
+            "protocol versions must be newest first".into(),
+        ));
     }
     Ok(())
 }

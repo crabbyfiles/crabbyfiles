@@ -225,6 +225,18 @@ fn provider_aes_gcm_suites_have_record_limits() {
         confidentiality_limit(TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256),
         u64::MAX
     );
+    // Fail closed for suites outside the provider's list: an
+    // AES-CCM/CBC/PSK suite (or one added upstream later) must
+    // get the conservative cap, never an unlimited default.
+    assert_eq!(confidentiality_limit(TLS13_AES_128_CCM_SHA256), 1 << 24);
+    assert_eq!(
+        confidentiality_limit(TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA),
+        1 << 24
+    );
+    assert_eq!(
+        confidentiality_limit(TLS_PSK_WITH_AES_128_GCM_SHA256),
+        1 << 24
+    );
     // And the provider actually carries the corrected suites
     // (same names/order as the pinned list above).
     let names: Vec<String> = provider()
@@ -247,6 +259,22 @@ fn client_config_rejects_bad_alpn_and_disables_resumption() {
     assert!(!config.enable_early_data, "0-RTT must stay off");
     assert!(config.check_selected_alpn);
     assert!(config.require_ems, "TLS 1.2 EMS must be required");
+    assert!(config.enable_sni, "SNI must stay on");
+    assert!(
+        !config.enable_secret_extraction,
+        "secret extraction must stay off"
+    );
+}
+
+#[test]
+fn reversed_version_preference_rejected() {
+    // Offering TLS 1.2 ahead of TLS 1.3 invites downgrade when
+    // both are enabled; pinning one version stays legal.
+    let (roots, _, _) = roots_from_pem_bundle(CA_PEM);
+    assert!(client_config_with_versions(roots, &[], &[&TLS12, &TLS13]).is_err());
+    assert!(server_config_from_pem(RSA_LEAF_PEM, RSA_KEY_PEM, &[&TLS12, &TLS13]).is_err());
+    let (roots, _, _) = roots_from_pem_bundle(CA_PEM);
+    assert!(client_config_with_versions(roots, &[], V12).is_ok());
 }
 
 #[test]
@@ -332,6 +360,11 @@ fn server_config_rejects_ambiguous_pem() {
     let config = server_config_from_pem(RSA_LEAF_PEM, RSA_KEY_PEM, V13).expect("server config");
     assert_eq!(config.send_tls13_tickets, 0);
     assert_eq!(config.max_early_data_size, 0);
+    // Server suite preference wins and EMS is required from
+    // clients (builder defaults are client-order / FIPS-only).
+    assert!(config.ignore_client_order);
+    assert!(config.require_ems);
+    assert!(!config.enable_secret_extraction);
 }
 
 #[test]
