@@ -2218,6 +2218,10 @@ fn has_secret_setter_call(text: &str) -> bool {
         return false;
     }
     let bytes = text.as_bytes();
+    // Repeated identifiers (prose, hostile repeats) share
+    // one strength computation (proof19).
+    let mut strength_cache: std::collections::HashMap<&str, Option<SecretKeyStrength>> =
+        std::collections::HashMap::new();
     let mut i = 0;
     while i < bytes.len() {
         if !matches!(bytes[i], b'"' | b'\'') {
@@ -3273,6 +3277,11 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
         "national_insurance",
         "bank-account",
         "bank_account",
+        // Round-30 glued/space labels with no
+        // space-separated marker substring.
+        "credit-card",
+        "credit_card",
+        "health insurance",
     ];
     let gated = match ctx {
         Some(ctx) => ctx.contains_any(GATE),
@@ -3814,9 +3823,54 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
             }
             if matches!(word(i), "password" | "passphrase" | "pin")
                 && word(i + 1) == "to"
-                && word(i + 2) == "type"
+                && matches!(word(i + 2), "type" | "input")
                 && word(i + 3) == "is"
                 && value_ok(i + 4)
+            {
+                return true;
+            }
+            // Round-30 verb forms: `unlock (it) by
+            // entering/typing/using X`, `log/sign in by
+            // using X`, `enter/type/use X when
+            // asked/prompted for it`, `log/sign in by
+            // entering/typing the pin/passcode/code X`
+            // (and `password to input is X` above). Same
+            // value guard, so `unlock by entering your
+            // email`, `sign in by using your account` and
+            // `type carefully when asked for it` stay
+            // visible.
+            if word(i) == "unlock"
+                && ((word(i + 1) == "by"
+                    && matches!(word(i + 2), "entering" | "typing" | "using")
+                    && value_ok(i + 3)
+                    && i + 4 == tokens.len())
+                    || (word(i + 1) == "it"
+                        && word(i + 2) == "by"
+                        && matches!(word(i + 3), "entering" | "typing" | "using")
+                        && value_ok(i + 4)
+                        && i + 5 == tokens.len()))
+            {
+                return true;
+            }
+            if matches!(word(i), "log" | "sign")
+                && word(i + 1) == "in"
+                && word(i + 2) == "by"
+                && ((word(i + 3) == "using" && value_ok(i + 4) && i + 5 == tokens.len())
+                    || (matches!(word(i + 3), "entering" | "typing")
+                        && word(i + 4) == "the"
+                        && matches!(word(i + 5), "pin" | "passcode" | "code")
+                        && value_ok(i + 6)
+                        && i + 7 == tokens.len()))
+            {
+                return true;
+            }
+            if matches!(word(i), "enter" | "type" | "use")
+                && value_ok(i + 1)
+                && word(i + 2) == "when"
+                && matches!(word(i + 3), "asked" | "prompted")
+                && word(i + 4) == "for"
+                && word(i + 5) == "it"
+                && i + 6 == tokens.len()
             {
                 return true;
             }
@@ -4071,9 +4125,11 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                 | ("bike", "lock", "combination") => Some((3, 0)),
                 ("credit", "card", "number") => Some((3, 8)),
                 ("gift", "card", "number") => Some((3, 3)),
-                ("health", "insurance", "number") => Some((3, 3)),
+                ("health", "insurance", "number") | ("health", "insurance", "id") => {
+                    Some((3, 3))
+                }
                 ("medical", "record", "number") => Some((3, 3)),
-                ("bank", "account", "number") => Some((3, 3)),
+                ("bank", "account", "number") | ("bank", "account", "id") => Some((3, 3)),
                 ("national", "insurance", "number") => Some((3, 6)),
                 ("social", "security", "number") => Some((3, 7)),
                 ("driving", "licence", "number") | ("driving", "license", "number") => Some((3, 5)),
@@ -4306,7 +4362,7 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                 ("member", "number", _) | ("customer", "number", _) | ("policy", "number", _) => {
                     Some((2, 3))
                 }
-                ("card", "number", _) => Some((2, 8)),
+                ("card", "number", _) | ("credit", "card", _) => Some((2, 8)),
                 ("bank", "account", _)
                 | ("insurance", "number", _)
                 | ("student", "id", _)
@@ -4521,6 +4577,11 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                         | "health_insurance_number"
                         | "bank-account-number"
                         | "bank_account_number"
+                        // Round-30 glued id labels.
+                        | "health-insurance-id"
+                        | "health_insurance_id"
+                        | "bank-account-id"
+                        | "bank_account_id"
                 ) =>
                 {
                     Some((1, 3))
@@ -4573,7 +4634,14 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                 }
                 _ if matches!(
                     word(i),
-                    "card-number" | "card_number" | "credit-card-number" | "credit_card_number"
+                    "card-number"
+                        | "card_number"
+                        | "credit-card-number"
+                        | "credit_card_number"
+                        // Round-30 glued label without
+                        // the -number tail.
+                        | "credit-card"
+                        | "credit_card"
                 ) => Some((1, 8)),
                 // Round-28 glued licence labels, same
                 // value kind as their space-separated
@@ -4593,6 +4661,12 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                         | "driving_licence_number"
                         | "driving-license-number"
                         | "driving_license_number"
+                        // Round-30 glued labels without
+                        // the -number tail.
+                        | "driving-licence"
+                        | "driving_licence"
+                        | "driving-license"
+                        | "driving_license"
                 ) =>
                 {
                     Some((1, 5))
@@ -9336,6 +9410,35 @@ fn plain_url_slug(t: &str) -> bool {
                 {
                     return false;
                 }
+                // Plain-alpha code on an auth path
+                // (proof21) is not a plain slug either.
+                if matches!(key, "code" | "key")
+                    && value.len() >= 9
+                    && value.bytes().all(|b| b.is_ascii_alphabetic())
+                    && rest
+                        .split(['?', '#'])
+                        .next()
+                        .unwrap_or(rest)
+                        .split('/')
+                        .any(|seg| {
+                            matches!(
+                                seg,
+                                "magic"
+                                    | "reset"
+                                    | "auth"
+                                    | "verify"
+                                    | "confirm"
+                                    | "activate"
+                                    | "login"
+                                    | "invite"
+                                    | "magic-link"
+                                    | "password-reset"
+                                    | "reset-password"
+                            )
+                        })
+                {
+                    return false;
+                }
             }
         }
     }
@@ -10030,6 +10133,137 @@ fn looks_sensitive_core(text: &str, ctx: Option<&ScanContext>) -> bool {
                         return true;
                     }
                 }
+            }
+        }
+        // Presigned/OAuth query secrets embedded in prose
+        // (`?sig=<long>`, `?code=<long>`): the path scan
+        // above never sees the query (proof19). Short
+        // values (`sig=2`, `code=home`) stay visible.
+        if let Some((_, query)) = token.split_once('?') {
+            let query = query.split('#').next().unwrap_or(query);
+            for param in query.split('&') {
+                if let Some((name, value)) = param.split_once('=') {
+                    let value = value.trim_end_matches(['.', ',', ';']);
+                    if matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "sig" | "code" | "signature" | "key"
+                    ) && ((value.len() >= 16
+                        && value.bytes().any(|b| b.is_ascii_digit())
+                        && value.bytes().any(|b| b.is_ascii_alphabetic()))
+                        // Plain-alpha code on an auth path
+                        // (proof21): `/magic?code=huntertwo`
+                        // is a bearer link; the same parameter
+                        // on a search/help path is navigation.
+                        || ((name.eq_ignore_ascii_case("code")
+                            || name.eq_ignore_ascii_case("key"))
+                            && value.len() >= 9
+                            && value.bytes().all(|b| b.is_ascii_alphabetic())
+                            && segments.iter().any(|seg| {
+                                matches!(
+                                    seg.to_ascii_lowercase().as_str(),
+                                    "magic"
+                                        | "reset"
+                                        | "auth"
+                                        | "verify"
+                                        | "confirm"
+                                        | "activate"
+                                        | "login"
+                                        | "invite"
+                                        | "magic-link"
+                                        | "password-reset"
+                                        | "reset-password"
+                                )
+                            })))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    // Token-bearing URL paths embedded in prose
+    // (`go https://example.com/invite/abc123def456 now`):
+    // the whole-text slug exemption does not apply inside a
+    // sentence, so scan each URL-shaped token directly.
+    // Plain slugs (`/invite/friends`) stay visible; secret query
+    // params embedded in prose are stripped by the link/share
+    // redactors, and a bare URL carrying one is already
+    // sensitive via the slug exemption above.
+    for token in t.split_whitespace() {
+        let token = token.trim_matches(['"', '\'', '`', ',', ';', '(', ')', '<', '>', '[', ']']);
+        let Some((_, rest)) = token.split_once("://") else {
+            continue;
+        };
+        let path = rest.split(['?', '#']).next().unwrap_or(rest);
+        let segments: Vec<&str> = path.split('/').collect();
+        // Webhook URLs are credentials in themselves:
+        // Slack `hooks.slack.com/services/T…/B…/<token>`
+        // and Discord `/api/webhooks/<id>/<token>`, in
+        // prose as much as whole-text (proof19).
+        let lower_token = token.to_ascii_lowercase();
+        if lower_token.contains("hooks.slack.com/services/")
+            && segments
+                .last()
+                .is_some_and(|last| last.len() >= 16 && last.bytes().any(|b| b.is_ascii_digit()))
+        {
+            return true;
+        }
+        if (lower_token.contains("discord.com/api/webhooks/")
+            || lower_token.contains("discordapp.com/api/webhooks/"))
+            && segments.last().is_some_and(|last| last.len() >= 20)
+        {
+            return true;
+        }
+        for pair in segments.windows(2) {
+            let value = pair[1].trim_end_matches(['.', ',', ';']);
+            if matches!(
+                pair[0].to_ascii_lowercase().as_str(),
+                "reset"
+                    | "password"
+                    | "token"
+                    | "secret"
+                    | "session"
+                    | "auth"
+                    | "invite"
+                    | "verify"
+                    | "magic"
+                    | "confirm"
+                    | "unsubscribe"
+                    | "activate"
+                    | "claim"
+                    // Hyphenated magic-link segments are
+                    // the same bearer links (proof19);
+                    // dictionary slugs after them carry
+                    // no digit and stay visible.
+                    | "password-reset"
+                    | "reset-password"
+                    | "verify-email"
+                    | "confirm-email"
+                    | "activate-account"
+                    | "magic-link"
+                    | "login"
+                    | "join"
+                    | "share"
+                    | "download"
+            ) && ((value.len() >= 8
+                && value.bytes().any(|b| b.is_ascii_digit())
+                && value.bytes().any(|b| b.is_ascii_alphabetic())
+                // Dictionary slugs (`help-article-2024`)
+                // are articles, not bearer tokens.
+                && !value.split('-').all(|seg| {
+                    !seg.is_empty()
+                        && (seg.bytes().all(|b| b.is_ascii_alphabetic())
+                            || seg.bytes().all(|b| b.is_ascii_digit()))
+                }))
+                // Plain-alpha bearer segment (proof21):
+                // one long unbroken alphabetic token after
+                // a token-bearing segment is a credential,
+                // not a slug (`/reset/instructions` and
+                // hyphenated dictionary slugs stay visible).
+                || (value.len() >= 18
+                    && value.bytes().all(|b| b.is_ascii_alphabetic())))
+            {
+                return true;
             }
         }
         // Presigned/OAuth query secrets embedded in prose
