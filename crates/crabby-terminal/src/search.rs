@@ -496,11 +496,11 @@ pub fn highlight_spans(matches: &[SearchMatch], current: Option<usize>) -> Vec<H
         .iter()
         .take(MAX_PLAIN_MATCHES)
         .enumerate()
-        .filter(|(_, m)| m.len > 0 && m.col <= MAX_LINE_CHARS)
+        .filter(|(_, m)| m.len > 0 && m.col < MAX_LINE_CHARS)
         .map(|(i, m)| HighlightSpan {
             line: m.line,
             start: m.col,
-            end: m.col.saturating_add(m.len.min(MAX_LINE_CHARS)),
+            end: m.col.saturating_add(m.len).min(MAX_LINE_CHARS),
             current: current == Some(i),
         })
         .collect();
@@ -550,10 +550,9 @@ pub fn spans_on_line(spans: &[HighlightSpan], line: usize) -> &[HighlightSpan] {
 /// can produce abutting but not overlapping matches; a caller
 /// merging two queries could), the first covering match wins.
 pub fn match_at(matches: &[SearchMatch], line: usize, col: usize) -> Option<usize> {
-    matches
-        .iter()
-        .take(MAX_PLAIN_MATCHES)
-        .position(|m| m.line == line && col >= m.col && col < m.col.saturating_add(m.len))
+    matches.iter().take(MAX_PLAIN_MATCHES).position(|m| {
+        m.line == line && col >= m.col && col < m.col.saturating_add(m.len).min(MAX_LINE_CHARS)
+    })
 }
 
 /// Per-line match counts, sorted by line: the density strip

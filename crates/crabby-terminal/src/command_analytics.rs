@@ -110,7 +110,19 @@ pub struct DurationStats {
 
 /// The full analytics report. Contains no command text and
 /// no arguments — only program basenames and counts.
-#[derive(Clone, Debug, PartialEq, Eq)]
+// Debug carries counts only (proof28).
+impl std::fmt::Debug for CommandReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommandReport")
+            .field("total", &self.total)
+            .field("top_programs", &self.top_programs.len())
+            .field("redacted_commands", &self.redacted_commands)
+            .field("truncated_input", &self.truncated_input)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct CommandReport {
     pub total: usize,
     pub finished: usize,
@@ -240,6 +252,31 @@ const SECRET_MARKERS: &[&str] = &[
     "basic ",
     "x-auth",
     "auth:",
+    // Aligned with redact/env segment names (proof28):
+    // DB_PASS/MYSQL_PWD/AUTH/SESSION/SENTRY_DSN and the
+    // concatenated *key forms displayed verbatim.
+    "_pass",
+    "pass=",
+    "_pwd",
+    "pwd=",
+    "auth=",
+    "_auth",
+    "session=",
+    "_session",
+    "dsn",
+    "signingkey",
+    "authkey",
+    "masterkey",
+    "webhook",
+    "mnemonic",
+    "salt=",
+    "_salt",
+    "otp=",
+    "_otp",
+    "code_verifier",
+    "?code=",
+    "&code=",
+    "#code=",
 ];
 
 /// Command prefix examined by analytics extractors. Past
@@ -294,13 +331,56 @@ pub fn contains_secret_marker(command: &str) -> bool {
 /// supplement). Deliberately narrow: a bare `-u admin`
 /// or `ssh -p 22` is not a credential.
 fn credential_shape(command: &str) -> bool {
+    // Bare prefixed tokens (proof28): no marker word,
+    // but the shape is a credential wherever it appears.
+    const PREFIXES: &[&str] = &[
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "xapp-",
+        "xoxe-",
+        "sk_live_",
+        "rk_live_",
+        "sk-",
+        "hf_",
+        "npm_",
+        "pypi-",
+        "dop_v1_",
+        "shpat_",
+        "AKIA",
+        "ASIA",
+        "AIza",
+        "ya29.",
+    ];
+    for prefix in PREFIXES {
+        let mut rest = command;
+        while let Some(idx) = rest.find(prefix) {
+            let token: String = rest[idx..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                .collect();
+            if token.len() >= prefix.len() + 16 {
+                return true;
+            }
+            rest = &rest[idx + prefix.len()..];
+        }
+    }
     // Every URL in the command, not just the first
     // (proof 19: a credentialed second URL leaked).
     let mut rest = command;
     while let Some((_, after)) = rest.split_once("://") {
         let authority = after.split('/').next().unwrap_or(after);
         if let Some((userinfo, _)) = authority.rsplit_once('@') {
-            if userinfo.contains(':') {
+            // Token-as-username is the standard clone-URL
+            // credential (proof28, as env_model proof23);
+            // any non-empty userinfo masks.
+            if !userinfo.is_empty() {
                 return true;
             }
         }

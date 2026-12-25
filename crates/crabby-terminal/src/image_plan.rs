@@ -599,7 +599,19 @@ impl Default for ImageRequest {
 }
 
 /// A sized, protocol-chosen image plan.
-#[derive(Clone, Debug, PartialEq, Eq)]
+// Debug carries counts/lengths only (proof28).
+impl std::fmt::Debug for ImagePlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImagePlan")
+            .field("protocol", &self.protocol)
+            .field("cols", &self.cols)
+            .field("rows", &self.rows)
+            .field("warnings", &self.warnings.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct ImagePlan {
     pub protocol: ImageProtocol,
     pub display_w_px: u32,

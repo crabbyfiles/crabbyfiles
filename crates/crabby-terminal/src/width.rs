@@ -74,9 +74,9 @@ pub fn char_width(c: char, ambiguous: Ambiguous) -> usize {
 /// and combining marks add nothing. This is the number a grid
 /// column budget should be checked against.
 pub fn str_width(text: &str, ambiguous: Ambiguous) -> usize {
-    clusters(text)
-        .iter()
-        .map(|&(start, end)| cluster_width(&text[start..end], ambiguous))
+    // Streaming ranges (proof28): no whole-input Vec.
+    cluster_ranges(text)
+        .map(|(start, end)| cluster_width(&text[start..end], ambiguous))
         .sum()
 }
 
@@ -90,19 +90,24 @@ pub fn cluster_width(cluster: &str, ambiguous: Ambiguous) -> usize {
     let Some(base) = chars.next() else {
         return 0;
     };
-    let rest: Vec<char> = chars.collect();
-    let has_vs16 = rest.iter().any(|&c| c == '\u{FE0F}');
-    // proof21: a trailing ZWJ joins nothing; only a ZWJ
-    // followed by another scalar in the cluster is a join.
-    let has_zwj = rest
-        .iter()
-        .enumerate()
-        .any(|(i, &c)| c == '\u{200D}' && i + 1 < rest.len());
-    let has_modifier = rest
-        .iter()
-        .any(|&c| (0x1F3FB..=0x1F3FF).contains(&(c as u32)));
+    // Iterator checks, no collected Vec (proof28).
+    let mut has_vs16 = false;
+    let mut has_zwj = false;
+    let mut has_modifier = false;
+    let mut is_keycap = false;
+    let mut widest_rest = 0usize;
+    let mut prev_zwj = false;
+    for c in chars {
+        if prev_zwj {
+            has_zwj = true;
+        }
+        prev_zwj = c == '\u{200D}';
+        has_vs16 |= c == '\u{FE0F}';
+        has_modifier |= (0x1F3FB..=0x1F3FF).contains(&(c as u32));
+        is_keycap |= c == '\u{20E3}';
+        widest_rest = widest_rest.max(char_width(c, ambiguous));
+    }
     let is_flag = is_regional_indicator(base as u32);
-    let is_keycap = rest.iter().any(|&c| c == '\u{20E3}');
     if is_flag || is_keycap || has_zwj || has_modifier {
         return 2;
     }
@@ -115,11 +120,7 @@ pub fn cluster_width(cluster: &str, ambiguous: Ambiguous) -> usize {
         // glyph into its cluster; the visible glyph still
         // occupies its cells (proof15). Measure the widest
         // scalar in the cluster instead of swallowing it.
-        return rest
-            .iter()
-            .map(|&c| char_width(c, ambiguous))
-            .max()
-            .unwrap_or(0);
+        return widest_rest;
     }
     base_width
 }
@@ -263,16 +264,25 @@ pub fn truncate_to_width(
     ellipsis: &str,
     ambiguous: Ambiguous,
 ) -> String {
-    if str_width(text, ambiguous) <= max_cells {
-        return text.to_string();
-    }
     let ellipsis_width = str_width(ellipsis, ambiguous);
     if max_cells <= ellipsis_width {
+        // Still need to know whether the text fits whole:
+        // bounded scan, stop past the budget (proof28).
+        let mut total = 0usize;
+        for (s, e) in cluster_ranges(text) {
+            total += cluster_width(&text[s..e], ambiguous);
+            if total > max_cells {
+                break;
+            }
+        }
+        if total <= max_cells {
+            return text.to_string();
+        }
         // No room for content + ellipsis: show a prefix of the
         // ellipsis that fits, so the truncation is still signalled.
         let mut out = String::new();
         let mut used = 0;
-        for (s, e) in clusters(ellipsis) {
+        for (s, e) in cluster_ranges(ellipsis) {
             let w = cluster_width(&ellipsis[s..e], ambiguous);
             if used + w > max_cells {
                 break;
@@ -282,17 +292,32 @@ pub fn truncate_to_width(
         }
         return out;
     }
+    // Single pass (proof28): build the budget prefix
+    // while counting total width, stopping once the
+    // text is known not to fit.
     let budget = max_cells - ellipsis_width;
     let mut out = String::new();
-    let mut used = 0;
-    for (s, e) in clusters(text) {
+    let mut used = 0usize;
+    let mut total = 0usize;
+    let mut prefix_open = true;
+    for (s, e) in cluster_ranges(text) {
         let cluster = &text[s..e];
         let w = cluster_width(cluster, ambiguous);
-        if used + w > budget {
+        total += w;
+        if prefix_open {
+            if used + w > budget {
+                prefix_open = false;
+            } else {
+                out.push_str(cluster);
+                used += w;
+            }
+        }
+        if total > max_cells && !prefix_open {
             break;
         }
-        out.push_str(cluster);
-        used += w;
+    }
+    if total <= max_cells {
+        return text.to_string();
     }
     out.push_str(ellipsis);
     out

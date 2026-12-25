@@ -764,8 +764,22 @@ impl ScanReport {
     /// not scanned may contain anything, and padding past the
     /// caps must not launder a clipboard query into a clean
     /// gate result (proof round 6).
+    /// Sequences must tile `[0, bytes_scanned)` exactly:
+    /// a forged/inconsistent report must not launder
+    /// unscanned bytes into Benign (proof28).
+    fn coverage_ok(&self) -> bool {
+        let mut pos = 0usize;
+        for s in &self.sequences {
+            if s.start != pos || s.end <= s.start || s.end > self.bytes_scanned {
+                return false;
+            }
+            pos = s.end;
+        }
+        pos == self.bytes_scanned
+    }
+
     pub fn max_risk(&self) -> Risk {
-        if self.truncated_input {
+        if self.truncated_input || !self.coverage_ok() {
             return Risk::Malformed;
         }
         self.sequences
@@ -778,7 +792,9 @@ impl ScanReport {
     pub fn has_sensitive(&self) -> bool {
         // Truncated: the unscanned tail may be sensitive;
         // fail closed like `max_risk`.
-        self.truncated_input || self.sequences.iter().any(|s| s.risk() == Risk::Sensitive)
+        self.truncated_input
+            || !self.coverage_ok()
+            || self.sequences.iter().any(|s| s.risk() == Risk::Sensitive)
     }
 
     pub fn malformed_count(&self) -> usize {

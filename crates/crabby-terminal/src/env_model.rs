@@ -167,6 +167,8 @@ pub fn name_looks_secret(name: &str) -> bool {
                 | "HMAC"
                 | "OTP"
                 | "PIN"
+                | "SIG"
+                | "VERIFIER"
         )
     }) {
         return true;
@@ -200,6 +202,9 @@ pub fn name_looks_secret(name: &str) -> bool {
         "WEBHOOK",
         "RECOVERY",
         "MASTERKEY",
+        "SIGNINGKEY",
+        "AUTHKEY",
+        "SESSIONKEY",
     ]
     .iter()
     .any(|needle| upper.contains(needle))
@@ -228,6 +233,12 @@ pub fn value_looks_secret(value: &str) -> bool {
         "dop_v1_",
         "shpat_",
         "AKIA",
+        "ASIA",
+        "ABIA",
+        "ACCA",
+        "xapp-",
+        "xoxe-",
+        "ya29.",
         "AIza",
         "-----BEGIN",
         "eyJ",
@@ -289,16 +300,16 @@ pub fn value_looks_secret(value: &str) -> bool {
         {
             return true;
         }
-        // Credential-looking query parameters (proof23).
-        if let Some((_, query)) = after_scheme.split_once('?') {
-            let query = query.split('#').next().unwrap_or(query);
-            for pair in query.split('&') {
+        // Credential-looking query/fragment parameters
+        // (proof23; fragment + OAuth code= proof28).
+        for part in after_scheme.split(['?', '#']).skip(1) {
+            for pair in part.split('&') {
                 if let Some((name, val)) = pair.split_once('=') {
                     let name = name.to_ascii_lowercase();
                     if !val.is_empty()
                         && [
                             "api_key", "apikey", "token", "password", "passwd", "secret", "auth",
-                            "key",
+                            "key", "code", "bearer",
                         ]
                         .iter()
                         .any(|n| name == *n || name.ends_with(&format!("_{n}")))
@@ -415,7 +426,17 @@ impl std::fmt::Debug for EnvSet {
 /// `dropped` means the overlay was refused atomically —
 /// nothing was applied — rather than half-applied with the
 /// drops silent (proof16 supplement).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+// Debug carries counts/lengths only (proof28).
+impl std::fmt::Debug for OverlayReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OverlayReport")
+            .field("changed", &self.changed.len())
+            .field("dropped", &self.dropped.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct OverlayReport {
     pub changed: Vec<String>,
     pub dropped: Vec<String>,
@@ -787,7 +808,17 @@ impl EnvSet {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+// Debug carries counts/lengths only (proof28).
+impl std::fmt::Debug for DotenvReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DotenvReport")
+            .field("errors", &self.errors.len())
+            .field("duplicates", &self.duplicates.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct DotenvReport {
     pub set: EnvSet,
     /// (1-based line, reason) for every rejected line.
@@ -930,7 +961,17 @@ pub const MAX_PATH_ENTRIES: usize = 512;
 pub const MAX_PATH_ENTRY_BYTES: usize = 4096;
 
 /// A `PATH`-style separator list with safe editing.
-#[derive(Clone, Debug, PartialEq, Eq)]
+// Debug carries counts/lengths only (proof28).
+impl std::fmt::Debug for PathList {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PathList")
+            .field("entries", &self.entries.len())
+            .field("truncated", &self.truncated)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct PathList {
     entries: Vec<String>,
     separator: char,

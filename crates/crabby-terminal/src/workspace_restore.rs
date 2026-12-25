@@ -47,7 +47,20 @@ pub const EST_BYTES_PER_SHELL: u64 = 24 * 1024 * 1024;
 pub const SPAWN_STAGGER_MS: u64 = 50;
 
 /// Caller-known facts about the machine restoring onto.
-#[derive(Clone, Debug, Default)]
+// Debug carries counts/lengths only (proof28).
+impl std::fmt::Debug for RestoreFacts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RestoreFacts")
+            .field("existing_dirs", &self.existing_dirs.len())
+            .field("fallback_len", &self.fallback_dir.as_os_str().len())
+            .field("installed_profiles", &self.installed_profiles.len())
+            .field("immediate_cap", &self.immediate_cap)
+            .field("lazy", &self.lazy)
+            .finish()
+    }
+}
+
+#[derive(Clone, Default)]
 pub struct RestoreFacts {
     /// Directories known to exist (exact paths from the file).
     pub existing_dirs: BTreeSet<PathBuf>,
@@ -74,7 +87,32 @@ impl RestoreFacts {
 }
 
 /// What happens to one saved tab.
-#[derive(Clone, Debug, PartialEq, Eq)]
+// Debug carries the variant + cwd length only (proof28).
+impl std::fmt::Debug for TabAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TabAction::SpawnNow { cwd } => f
+                .debug_struct("SpawnNow")
+                .field("cwd_len", &cwd.as_os_str().len())
+                .finish(),
+            TabAction::SpawnNowFallback { cwd } => f
+                .debug_struct("SpawnNowFallback")
+                .field("cwd_len", &cwd.as_os_str().len())
+                .finish(),
+            TabAction::Defer { cwd, fallback } => f
+                .debug_struct("Defer")
+                .field("cwd_len", &cwd.as_os_str().len())
+                .field("fallback", fallback)
+                .finish(),
+            TabAction::Skip { reason } => f
+                .debug_struct("Skip")
+                .field("reason_len", &reason.len())
+                .finish(),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub enum TabAction {
     /// Spawn now in the saved directory.
     SpawnNow { cwd: PathBuf },
@@ -104,7 +142,20 @@ impl TabAction {
 }
 
 /// One planned tab, in spawn order.
-#[derive(Clone, Debug, PartialEq, Eq)]
+// Debug carries counts/lengths only (proof28).
+impl std::fmt::Debug for PlannedTab {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlannedTab")
+            .field("saved_index", &self.saved_index)
+            .field("profile", &self.profile)
+            .field("action", &self.action)
+            .field("custom_title", &self.custom_title)
+            .field("is_active", &self.is_active)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct PlannedTab {
     /// Index in the saved session (stable identity for the UI).
     pub saved_index: usize,
@@ -133,7 +184,21 @@ pub enum RestoreStep {
 }
 
 /// The full plan.
-#[derive(Clone, Debug, PartialEq)]
+// Debug carries counts/lengths only (proof28).
+impl std::fmt::Debug for RestorePlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RestorePlan")
+            .field("tabs", &self.tabs.len())
+            .field("steps", &self.steps.len())
+            .field("spawn_now", &self.spawn_now)
+            .field("deferred", &self.deferred)
+            .field("skipped", &self.skipped)
+            .field("warnings", &self.warnings.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct RestorePlan {
     /// Tabs in spawn order (active first, then saved order).
     pub tabs: Vec<PlannedTab>,
@@ -179,7 +244,9 @@ pub fn plan_restore(state: &SessionState, facts: &RestoreFacts) -> Result<Restor
     order.extend((0..usable).filter(|i| *i != active));
 
     let mut tabs: Vec<PlannedTab> = Vec::new();
-    let mut seen: Vec<(ProfileKind, PathBuf)> = Vec::new();
+    // Dedupe key: capped prefix + length (proof28), so
+    // forged mega-cwds are not cloned/compared whole.
+    let mut seen: Vec<(ProfileKind, usize, Vec<u8>)> = Vec::new();
     let mut spawn_now = 0usize;
     for &index in &order {
         let tab = &state.tabs[index];
@@ -191,7 +258,7 @@ pub fn plan_restore(state: &SessionState, facts: &RestoreFacts) -> Result<Restor
                 if (index != active && (facts.lazy || spawn_now >= immediate_cap))
                     || spawn_now >= immediate_cap =>
             {
-                let fallback = !facts.existing_dirs.contains(&tab.cwd);
+                let fallback = !cwd_usable(&tab.cwd, facts);
                 TabAction::Defer { cwd, fallback }
             }
             other => other,
@@ -270,11 +337,14 @@ pub fn plan_restore(state: &SessionState, facts: &RestoreFacts) -> Result<Restor
         .any(|t| t.saved_index == active && t.action.spawns_now());
     let mut split_spawns = 0usize;
     if let Some(split) = &state.split {
-        if !facts.installed_profiles.contains(&split.secondary.profile) {
-            warnings.push("split pane skipped: its profile is not installed".into());
-        } else if !split.secondary.cwd.is_absolute()
-            || !facts.existing_dirs.contains(&split.secondary.cwd)
+        if !facts
+            .installed_profiles
+            .iter()
+            .take(64)
+            .any(|p| *p == split.secondary.profile)
         {
+            warnings.push("split pane skipped: its profile is not installed".into());
+        } else if !cwd_usable(&split.secondary.cwd, facts) {
             // The split step carries no cwd, so the executor
             // would spawn in the saved (gone) directory; the
             // plan cannot express a fallback split, so skip
@@ -322,40 +392,61 @@ pub fn plan_restore(state: &SessionState, facts: &RestoreFacts) -> Result<Restor
     })
 }
 
+/// A cwd the planner may spawn in: parser-capped length,
+/// absolute, known to exist (proof28: forged 100KB cwds
+/// were cloned into the plan and compared whole).
+fn cwd_usable(cwd: &std::path::Path, facts: &RestoreFacts) -> bool {
+    cwd.as_os_str().len() <= crate::persistence::MAX_CWD_BYTES
+        && cwd.is_absolute()
+        && facts.existing_dirs.contains(cwd)
+}
+
 fn decide(
     tab: &TabState,
     facts: &RestoreFacts,
-    seen: &mut Vec<(ProfileKind, PathBuf)>,
+    seen: &mut Vec<(ProfileKind, usize, Vec<u8>)>,
     warnings: &mut Vec<String>,
     index: usize,
 ) -> TabAction {
-    if !facts.installed_profiles.contains(&tab.profile) {
+    // Examined cap: two profile kinds exist, a forged
+    // installed list was scanned per tab.
+    if !facts
+        .installed_profiles
+        .iter()
+        .take(64)
+        .any(|p| *p == tab.profile)
+    {
         return TabAction::Skip {
             reason: format!("profile {} is not installed", tab.profile.label()),
         };
     }
-    if seen
-        .iter()
-        .any(|(p, cwd)| *p == tab.profile && *cwd == tab.cwd)
-    {
+    let key = (
+        tab.profile,
+        tab.cwd.as_os_str().len(),
+        tab.cwd
+            .as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .take(512)
+            .copied()
+            .collect::<Vec<u8>>(),
+    );
+    if seen.contains(&key) {
         warnings.push(format!(
             "tab {index} duplicates an earlier tab (same profile and directory); kept, \
              duplicates are often intentional"
         ));
     }
-    seen.push((tab.profile, tab.cwd.clone()));
+    seen.push(key);
     // Absolute only, like the fallback (proof24): a
     // relative saved cwd spawned wherever the process cwd
     // happened to point while the plan claimed the saved
     // directory.
-    if tab.cwd.is_absolute() && facts.existing_dirs.contains(&tab.cwd) {
+    if cwd_usable(&tab.cwd, facts) {
         TabAction::SpawnNow {
             cwd: tab.cwd.clone(),
         }
-    } else if facts.fallback_dir.as_os_str().is_empty()
-        || !facts.fallback_dir.is_absolute()
-        || !facts.existing_dirs.contains(&facts.fallback_dir)
-    {
+    } else if !cwd_usable(&facts.fallback_dir, facts) {
         // An empty fallback is not a directory: spawning
         // there would silently use the process cwd. A
         // relative or not-known-to-exist fallback is the

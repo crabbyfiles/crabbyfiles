@@ -367,7 +367,18 @@ impl Default for ColorScheme {
 }
 
 /// One color's validation result.
-#[derive(Clone, Debug, PartialEq)]
+// Debug carries counts/lengths only (proof28).
+impl std::fmt::Debug for ColorCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ColorCheck")
+            .field("name_len", &self.name.len())
+            .field("ratio", &self.ratio)
+            .field("passes", &self.passes)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct ColorCheck {
     /// `foreground`, `ansi-blue`, `selection`, …
     pub name: String,
@@ -379,7 +390,17 @@ pub struct ColorCheck {
 }
 
 /// A scheme validation report.
-#[derive(Clone, Debug, PartialEq)]
+// Debug carries counts/lengths only (proof28).
+impl std::fmt::Debug for SchemeReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SchemeReport")
+            .field("checks", &self.checks.len())
+            .field("min_ratio", &self.min_ratio)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct SchemeReport {
     pub checks: Vec<ColorCheck>,
     pub min_ratio: f32,
@@ -545,7 +566,17 @@ impl ColorScheme {
 
 /// Result of parsing scheme text: the scheme (starting from
 /// the default, with parsed keys applied) plus warnings.
-#[derive(Clone, Debug, PartialEq, Eq)]
+// Debug carries counts/lengths only (proof28).
+impl std::fmt::Debug for ParsedScheme {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParsedScheme")
+            .field("warnings", &self.warnings.len())
+            .field("applied", &self.applied)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct ParsedScheme {
     pub scheme: ColorScheme,
     pub warnings: Vec<String>,

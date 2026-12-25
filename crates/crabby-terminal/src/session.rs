@@ -1497,7 +1497,7 @@ impl BellScanner {
             b'[' => BellState::Csi,
             b']' => BellState::Osc,
             b'P' | b'X' | b'^' | b'_' => BellState::Str,
-            b'(' | b')' | b'*' | b'+' | b'#' => BellState::Charset,
+            b'(' | b')' | b'*' | b'+' | b'#' | b'-' | b'.' | b'/' => BellState::Charset,
             // ESC ESC is a dead escape in the grid (the
             // second ESC is the escape's final byte), so
             // what follows is ground text.
@@ -1827,7 +1827,7 @@ fn scan_osc(
                 consume_csi!();
                 continue;
             }
-            b'(' | b')' | b'*' | b'+' | b'#' => {
+            b'(' | b')' | b'*' | b'+' | b'#' | b'-' | b'.' | b'/' => {
                 // Charset designate: one more byte, which the
                 // grid consumes even if it is ESC.
                 if i + 2 >= buf.len() {

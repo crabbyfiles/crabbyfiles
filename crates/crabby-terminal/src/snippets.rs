@@ -88,6 +88,9 @@ impl std::fmt::Debug for Snippet {
 
 impl Snippet {
     pub fn new(name: &str, body: &str) -> Result<Self, String> {
+        if name.len() > 1024 {
+            return Err("snippet name must be 1..=80 chars".to_string());
+        }
         let name = name.trim();
         if name.is_empty() || name.chars().count() > 80 {
             return Err("snippet name must be 1..=80 chars".to_string());
@@ -139,7 +142,16 @@ impl Snippet {
 
     pub fn with_tags(mut self, tags: &[&str]) -> Result<Self, String> {
         let mut clean: Vec<String> = Vec::new();
+        // Examined + length pre-checks (proof28): a
+        // megabyte tag was lowercased whole before the
+        // 32-char refusal; duplicate floods ran unbounded.
+        if tags.len() > 4096 {
+            return Err("at most 16 tags per snippet".to_string());
+        }
         for tag in tags {
+            if tag.len() > 256 {
+                return Err("tag must be 1..=32 chars".to_string());
+            }
             let tag = tag.trim().to_ascii_lowercase();
             if tag.is_empty() || tag.chars().count() > 32 {
                 return Err("tag must be 1..=32 chars".to_string());
@@ -473,8 +485,14 @@ pub fn expand(
         if out.len() > MAX_EXPANSION_BYTES {
             return Err("snippet expansion exceeds size cap".to_string());
         }
-        match values.iter().find(|(k, _)| *k == ph.name) {
+        match values.iter().take(1024).find(|(k, _)| *k == ph.name) {
             Some((_, value)) => {
+                // Length pre-check (proof28): a megabyte
+                // value was scanned/copied/quoted whole
+                // before the expansion cap refused it.
+                if value.len() > MAX_EXPANSION_BYTES {
+                    return Err("snippet expansion exceeds size cap".to_string());
+                }
                 if value.contains('\0') {
                     return Err(format!("value for '{}' contains NUL", ph.name));
                 }
@@ -600,7 +618,18 @@ pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i64> {
     Some(score)
 }
 
-#[derive(Clone, Debug, PartialEq)]
+// Debug carries counts/lengths only (proof28).
+impl std::fmt::Debug for PaletteHit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PaletteHit")
+            .field("name_len", &self.name.len())
+            .field("score", &self.score)
+            .field("frecency", &self.frecency)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct PaletteHit {
     pub name: String,
     pub score: i64,
@@ -640,6 +669,9 @@ impl SnippetLibrary {
         // `Snippet::new`/`with_tags` would have refused
         // (proof round 9). The stored snippet is the
         // normalised one; frecency is preserved.
+        if snippet.tags.len() > 4096 {
+            return Err("at most 16 tags per snippet".to_string());
+        }
         let tag_refs: Vec<&str> = snippet.tags.iter().map(|s| s.as_str()).collect();
         let mut clean = Snippet::new(&snippet.name, &snippet.body)?.with_tags(&tag_refs)?;
         clean.description = clean_description(&snippet.description)?;

@@ -370,7 +370,11 @@ impl CharsetState {
                 Some(self.g[slot].map_gl(byte))
             }
             0xa0..=0xff => {
-                let slot = if self.gr <= 3 { self.gr } else { 1 };
+                let slot = if (1..=3).contains(&self.gr) {
+                    self.gr
+                } else {
+                    1
+                };
                 Some(self.g[slot].map_gr(byte))
             }
             _ => None,

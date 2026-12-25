@@ -509,6 +509,13 @@ fn bare_host_port(col: usize, token: &str) -> Option<Link> {
                     .rsplit('.')
                     .next()
                     .is_some_and(|t| t.len() >= 2 && t.chars().all(|c| c.is_alphabetic()))
+                && host.len() <= 253
+                && host.split('.').all(|label| {
+                    !label.is_empty()
+                        && label.len() <= 63
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                })
                 && host
                     .chars()
                     .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-')));
@@ -698,6 +705,11 @@ impl Osc8 {
     }
     /// `id=` parameter, used by programs to join wrapped links.
     pub fn id(&self) -> Option<&str> {
+        // Forged params past the parser cap (proof28):
+        // fail closed instead of scanning whole.
+        if self.params.len() > 1024 {
+            return None;
+        }
         self.params.split(':').find_map(|kv| kv.strip_prefix("id="))
     }
 }

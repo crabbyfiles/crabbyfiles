@@ -706,6 +706,9 @@ pub enum Preset {
 
 impl Preset {
     pub fn from_name(name: &str) -> Option<Self> {
+        if name.len() > 64 {
+            return None;
+        }
         match name.to_ascii_lowercase().as_str() {
             "even-horizontal" => Some(Self::EvenHorizontal),
             "even-vertical" => Some(Self::EvenVertical),
@@ -950,13 +953,12 @@ pub fn split_pane(
     validate_tiling(&next)?;
     for id in [target, new_id] {
         let r = next.find(id).ok_or("split lost a pane")?;
-        let axis = match dir {
-            Dir::Horizontal => r.w,
-            Dir::Vertical => r.h,
-        };
-        if axis < MIN_PANE_CELLS {
+        // Both dimensions (proof28): the cross axis was
+        // unchecked, so a 1-row pane split into slivers.
+        if r.w < MIN_PANE_CELLS || r.h < MIN_PANE_CELLS {
             return Err(format!(
-                "split leaves pane {id} at {axis} cells (minimum {MIN_PANE_CELLS})"
+                "split leaves pane {id} at {}x{} cells (minimum {MIN_PANE_CELLS})",
+                r.w, r.h
             ));
         }
     }
