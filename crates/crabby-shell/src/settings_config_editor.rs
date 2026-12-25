@@ -101,7 +101,10 @@ impl ConfigValue {
         // before the colon is folded, so a str:/list:
         // payload after it stays byte-exact. Paths are not
         // folded — they stay lowercase-only, so no
-        // protected/reserved key gains an alias.
+        // protected/reserved key gains an alias. The full
+        // kind names the editor UI labels these with
+        // (`string:`/`number:`/`boolean:`, kind_label) are
+        // the same framing token spelled out.
         match kind.to_ascii_lowercase().as_str() {
             // str:/list: are exact to end of line; num:/bool:
             // have no whitespace-bearing form, so hand-edited
@@ -109,9 +112,9 @@ impl ConfigValue {
             // `bool:\ttrue`) is framing and stays tolerated
             // there. Whitespace inside the payload still
             // fails the parse/match below.
-            "str" => Some(ConfigValue::Str(unesc(rest))),
-            "num" => rest.trim().parse().ok().map(ConfigValue::Number),
-            "bool" => match rest.trim().to_ascii_lowercase().as_str() {
+            "str" | "string" => Some(ConfigValue::Str(unesc(rest))),
+            "num" | "number" => rest.trim().parse().ok().map(ConfigValue::Number),
+            "bool" | "boolean" => match rest.trim().to_ascii_lowercase().as_str() {
                 "true" => Some(ConfigValue::Bool(true)),
                 "false" => Some(ConfigValue::Bool(false)),
                 _ => None,
@@ -553,12 +556,24 @@ impl ConfigEditorSettings {
             match line.trim().split_once('=').map(|(k, v)| (k.trim_end(), v)) {
                 // Bool case folds here exactly as in
                 // ConfigValue::from_text, or `=False` would
-                // flip the pref back to its default.
+                // flip the pref back to its default. The
+                // kind prefix every tree line carries is
+                // tolerated here too (`=bool:false`): this
+                // line is the odd one out in our own export,
+                // and copying that format onto it must not
+                // flip the pref either.
                 Some(("config_editor.show_protected", v)) => {
-                    match v.trim().to_ascii_lowercase().as_str() {
+                    let v = v.trim();
+                    let lower = v.to_ascii_lowercase();
+                    let bool_text = ["bool:", "boolean:"]
+                        .iter()
+                        .find(|p| lower.starts_with(**p))
+                        .map(|p| v[p.len()..].trim())
+                        .unwrap_or(v);
+                    match bool_text.to_ascii_lowercase().as_str() {
                         "true" | "false" if !seen_wrapper => {
                             seen_wrapper = true;
-                            s.show_protected = v.trim().eq_ignore_ascii_case("true");
+                            s.show_protected = bool_text.eq_ignore_ascii_case("true");
                         }
                         _ => skipped += 1,
                     }
@@ -1185,6 +1200,15 @@ mod tests {
             settings.tree.get("ui.offset"),
             Some(&ConfigValue::Number(-3))
         );
+        // The wrapper accepts the full kind name too, and a
+        // duplicate wrapper line still counts (first wins).
+        let (settings, skipped) = ConfigEditorSettings::from_text_counted(
+            "config_editor.show_protected=boolean:false\n\
+             config_editor.show_protected=bool:true",
+        )
+        .unwrap();
+        assert!(!settings.show_protected, "duplicate wrapper flipped pref");
+        assert_eq!(skipped, 1);
         // Full-name tolerance must not become a bypass: a
         // full-name duplicate still counts (first wins),
         // full-name protected/reserved lines still refuse,
