@@ -154,19 +154,23 @@ fn scaled_prod_div23(numerators: &[f64], denominators: &[f64]) -> f64 {
 }
 
 #[allow(dead_code)]
+/// (mantissa in [1, 2), exponent) for finite nonzero.
+fn decompose23(value: f64) -> (f64, i32) {
+    let mut value = value;
+    let mut adjust = 0i32;
+    if value.abs() < f64::MIN_POSITIVE {
+        value *= 1.844_674_407_370_955_2e19; // 2^64, exact
+        adjust = -64;
+    }
+    let bits = value.abs().to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as i32 - 1023 + adjust;
+    let mantissa = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | (1023u64 << 52));
+    (mantissa, exponent)
+}
+
 fn scaled_prod_div_exp23(numerators: &[f64], denominators: &[f64], exp_offset: i32) -> f64 {
     fn decompose(value: f64) -> (f64, i32) {
-        // (mantissa in [1, 2), exponent) for finite nonzero.
-        let mut value = value;
-        let mut adjust = 0i32;
-        if value.abs() < f64::MIN_POSITIVE {
-            value *= 1.844_674_407_370_955_2e19; // 2^64, exact
-            adjust = -64;
-        }
-        let bits = value.abs().to_bits();
-        let exponent = ((bits >> 52) & 0x7ff) as i32 - 1023 + adjust;
-        let mantissa = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | (1023u64 << 52));
-        (mantissa, exponent)
+        decompose23(value)
     }
     let mut sign = 1.0f64;
     let mut mantissa = 1.0f64;
@@ -268,6 +272,63 @@ fn log_ratio23(a: f64, b: f64) -> f64 {
     } else {
         a.ln() - b.ln()
     }
+}
+
+/// `base^q` for positive `base` as `(mantissa, exponent)`
+/// with value `mantissa * 2^exponent`: the formed power
+/// under/overflows although a prefactor can restore
+/// range, and `q * ln(base)` rounds on a grid coarser
+/// than the result when `|ln(base)|` is large. The
+/// mantissa power and the exact product `q * exponent`
+/// (split by `fma`) keep both parts accurate (proof 31).
+fn scaled_pow23(base: f64, q: f64) -> (f64, i32) {
+    let (mantissa, exponent) = decompose23(base);
+    let product = q * exponent as f64;
+    let residual = q.mul_add(exponent as f64, -product);
+    let mut offset = product.floor();
+    let mut fraction = product - offset + residual;
+    if fraction < 0.0 {
+        fraction += 1.0;
+        offset -= 1.0;
+    } else if fraction >= 1.0 {
+        fraction -= 1.0;
+        offset += 1.0;
+    }
+    (mantissa.powf(q) * fraction.exp2(), offset as i32)
+}
+
+/// Double-double arithmetic (hi + lo, about 106 bits)
+/// for the two places where an f64 intermediate's own
+/// rounding is the error: a difference of squares that
+/// cancels (bulk modulus) and a remaining fraction
+/// `1 - elapsed/lifetime` near 1 (Hawking mass-after),
+/// where the lifetime coefficient itself must be known
+/// far past f64 precision (proof 31).
+fn two_prod23(a: f64, b: f64) -> (f64, f64) {
+    let product = a * b;
+    (product, a.mul_add(b, -product))
+}
+
+fn two_sum23(a: f64, b: f64) -> (f64, f64) {
+    let sum = a + b;
+    let bb = sum - a;
+    (sum, (a - (sum - bb)) + (b - bb))
+}
+
+fn dd_norm23(hi: f64, lo: f64) -> (f64, f64) {
+    two_sum23(hi, lo)
+}
+
+fn dd_mul23(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let (product, residual) = two_prod23(a.0, b.0);
+    dd_norm23(product, residual + (a.0 * b.1 + a.1 * b.0))
+}
+
+fn dd_div23(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let q1 = a.0 / b.0;
+    let (product, residual) = two_prod23(q1, b.0);
+    let remainder = (a.0 - product) + (a.1 - residual - q1 * b.1);
+    dd_norm23(q1, remainder / b.0)
 }
 
 /// A bounded integer argument, checked before any cast so
@@ -3533,6 +3594,34 @@ pub fn hawking_mass_after23(mass_kg: f64, elapsed_secs: f64) -> Option<f64> {
     let coeff = 5120.0 * std::f64::consts::PI * GRAVITATIONAL_CONSTANT23 * GRAVITATIONAL_CONSTANT23
         / HBAR23
         / SPEED_OF_LIGHT23.powi(4);
+    // Near full evaporation the formed fraction rounds
+    // on the grid near 1 and `1 - fraction` inherits
+    // that absolute error (and the f64 coefficient's own
+    // rounding is larger still), so the remaining
+    // fraction is formed in double-double from the
+    // exact constants when the elapsed time is within a
+    // factor of two of the lifetime (proof 31). Pi is
+    // carried past f64 for the same reason.
+    let pi_dd = (std::f64::consts::PI, 1.224_646_799_147_353_2e-16);
+    let g_squared = two_prod23(GRAVITATIONAL_CONSTANT23, GRAVITATIONAL_CONSTANT23);
+    let numerator = dd_mul23(dd_mul23((5120.0, 0.0), pi_dd), g_squared);
+    let c_squared = two_prod23(SPEED_OF_LIGHT23, SPEED_OF_LIGHT23);
+    let denominator = dd_mul23((HBAR23, 0.0), dd_mul23(c_squared, c_squared));
+    let coeff_dd = dd_div23(numerator, denominator);
+    let mass_squared = two_prod23(mass_kg, mass_kg);
+    let lifetime = dd_mul23(coeff_dd, dd_mul23(mass_squared, (mass_kg, 0.0)));
+    if lifetime.0.is_finite()
+        && lifetime.0 >= f64::MIN_POSITIVE
+        && elapsed_secs >= 0.5 * lifetime.0
+        && elapsed_secs <= 2.0 * lifetime.0
+    {
+        let remaining = (lifetime.0 - elapsed_secs) + lifetime.1;
+        if remaining <= 0.0 {
+            return Some(0.0);
+        }
+        let remaining_fraction = dd_div23((remaining, 0.0), lifetime);
+        return ok23(mass_kg * (remaining_fraction.0 + remaining_fraction.1).cbrt());
+    }
     let fraction = scaled_prod_div23(&[elapsed_secs], &[coeff, mass_kg, mass_kg, mass_kg]);
     if fraction >= 1.0 {
         return Some(0.0);
@@ -3848,14 +3937,24 @@ pub fn bondi_accretion_rate23(
     if density_kg_m3 == 0.0 {
         return Some(0.0);
     }
-    // hypot + sequential division: c_s^2 underflows for a
-    // tiny sound speed (0/0 at zero density), and M^2
-    // overflows at the mass cap.
+    // Scaled: G * M lands deep subnormal although the
+    // equally tiny speed makes GM/speed tame, and M^2
+    // overflows at the mass cap (proof 31; hypot keeps
+    // c_s^2 from underflowing for a tiny sound speed).
     let speed = sound_speed_m_s.hypot(relative_velocity_m_s);
-    let gm_over_speed = GRAVITATIONAL_CONSTANT23 * mass_kg / speed;
-    ok23(
-        4.0 * std::f64::consts::PI * lambda * gm_over_speed * gm_over_speed * density_kg_m3 / speed,
-    )
+    ok23(scaled_prod_div23(
+        &[
+            4.0,
+            std::f64::consts::PI,
+            lambda,
+            density_kg_m3,
+            GRAVITATIONAL_CONSTANT23,
+            mass_kg,
+            GRAVITATIONAL_CONSTANT23,
+            mass_kg,
+        ],
+        &[speed, speed, speed],
+    ))
 }
 
 /// Radiative cooling time `1.5 k_B T / (n Lambda)`, seconds,
@@ -3906,7 +4005,13 @@ pub fn roche_limit_rigid23(
     {
         return None;
     }
-    ok23(1.26 * primary_radius_m * primary_density_kg_m3.cbrt() / satellite_density_kg_m3.cbrt())
+    // Scaled: the formed product underflows although
+    // dividing by the equally tiny satellite cube root
+    // restores range (proof 31).
+    ok23(scaled_prod_div23(
+        &[1.26, primary_radius_m, primary_density_kg_m3.cbrt()],
+        &[satellite_density_kg_m3.cbrt()],
+    ))
 }
 
 /// Fluid Roche limit
@@ -3922,7 +4027,11 @@ pub fn roche_limit_fluid23(
     {
         return None;
     }
-    ok23(2.44 * primary_radius_m * primary_density_kg_m3.cbrt() / satellite_density_kg_m3.cbrt())
+    // Scaled, as in roche_limit_rigid23 (proof 31).
+    ok23(scaled_prod_div23(
+        &[2.44, primary_radius_m, primary_density_kg_m3.cbrt()],
+        &[satellite_density_kg_m3.cbrt()],
+    ))
 }
 
 /// Hill radius `a (m / (3 M))^(1/3)`, metres.
@@ -3937,7 +4046,13 @@ pub fn hill_radius23(
     {
         return None;
     }
-    ok23(semimajor_axis_m * body_mass_kg.cbrt() / (3.0 * central_mass_kg).cbrt())
+    // Scaled: a * cbrt(body) underflows although
+    // dividing by the equally tiny cbrt(3 central)
+    // restores range (proof 31).
+    ok23(scaled_prod_div23(
+        &[semimajor_axis_m, body_mass_kg.cbrt()],
+        &[3.0_f64.cbrt(), central_mass_kg.cbrt()],
+    ))
 }
 
 /// Tidal disruption radius
@@ -3953,7 +4068,13 @@ pub fn tidal_disruption_radius23(
     {
         return None;
     }
-    ok23(star_radius_m * hole_mass_kg.cbrt() / star_mass_kg.cbrt())
+    // Scaled: R * cbrt(hole) underflows although
+    // dividing by the equally tiny cbrt(star) restores
+    // range (proof 31).
+    ok23(scaled_prod_div23(
+        &[star_radius_m, hole_mass_kg.cbrt()],
+        &[star_mass_kg.cbrt()],
+    ))
 }
 
 /// Breakup (critical) rotation period of a self-gravitating
@@ -3968,10 +4089,23 @@ pub fn synchrotron_cooling_time23(lorentz_gamma: f64, magnetic_field_t: f64) -> 
     if !positive23(lorentz_gamma, 1.0e15) || !positive23(magnetic_field_t, 1.0e12) {
         return None;
     }
-    ok23(
-        3.0 * VACUUM_PERMEABILITY23 * ELECTRON_MASS23 * SPEED_OF_LIGHT23
-            / (2.0 * THOMSON_CROSS_SECTION23 * lorentz_gamma * magnetic_field_t * magnetic_field_t),
-    )
+    // Scaled: the formed denominator underflows although
+    // B^2 restores range (proof 31).
+    ok23(scaled_prod_div23(
+        &[
+            3.0,
+            VACUUM_PERMEABILITY23,
+            ELECTRON_MASS23,
+            SPEED_OF_LIGHT23,
+        ],
+        &[
+            2.0,
+            THOMSON_CROSS_SECTION23,
+            lorentz_gamma,
+            magnetic_field_t,
+            magnetic_field_t,
+        ],
+    ))
 }
 
 /// Inverse-Compton cooling time
@@ -3983,10 +4117,17 @@ pub fn inverse_compton_cooling_time23(
     if !positive23(lorentz_gamma, 1.0e15) || !positive23(radiation_energy_density_j_m3, 1.0e30) {
         return None;
     }
-    ok23(
-        3.0 * ELECTRON_MASS23 * SPEED_OF_LIGHT23
-            / (4.0 * THOMSON_CROSS_SECTION23 * lorentz_gamma * radiation_energy_density_j_m3),
-    )
+    // Scaled: the formed denominator underflows although
+    // the radiation density restores range (proof 31).
+    ok23(scaled_prod_div23(
+        &[3.0, ELECTRON_MASS23, SPEED_OF_LIGHT23],
+        &[
+            4.0,
+            THOMSON_CROSS_SECTION23,
+            lorentz_gamma,
+            radiation_energy_density_j_m3,
+        ],
+    ))
 }
 
 /// Gyro (cyclotron) frequency `|q| B / (2 pi m)`, Hz.
@@ -4137,8 +4278,9 @@ pub fn poisson_from_vp_vs_ratio23(ratio: f64) -> Option<f64> {
     if !positive23(ratio, 1.0e6) || ratio < 2.0 / 3.0_f64.sqrt() {
         return None;
     }
-    let r2 = ratio * ratio;
-    ok23((r2 - 2.0) / (2.0 * (r2 - 1.0)))
+    // fma: r^2 - 2 cancels against the rounded square
+    // near r = sqrt(2) (proof 31).
+    ok23(ratio.mul_add(ratio, -2.0) / (2.0 * ratio.mul_add(ratio, -1.0)))
 }
 
 /// Shear modulus from S-wave speed, `mu = rho vs^2`, Pa.
@@ -4160,11 +4302,46 @@ pub fn bulk_modulus_from_wave_speeds23(
     {
         return None;
     }
-    let value = density_kg_m3 * (vp_m_s * vp_m_s - (4.0 / 3.0) * vs_m_s * vs_m_s);
-    if value < 0.0 {
+    // Speeds scaled by a power of two (exact) so the
+    // squares never land subnormal, and 3 vp^2 - 4 vs^2
+    // summed as an exact expansion with compensation:
+    // the plain difference cancels near vp = 2 vs/sqrt(3)
+    // and the formed squares lose their grid error to
+    // the density at tiny speeds (proof 31).
+    let (_, exponent) = decompose23(vp_m_s.max(vs_m_s));
+    let scale = 2.0_f64.powi(-exponent);
+    let vp = vp_m_s * scale;
+    let vs = vs_m_s * scale;
+    let (vp_sq, vp_residual) = two_prod23(vp, vp);
+    let (vs_sq, vs_residual) = two_prod23(vs, vs);
+    let tripled = 3.0 * vp_sq;
+    let components = [
+        tripled,
+        3.0_f64.mul_add(vp_sq, -tripled),
+        3.0 * vp_residual,
+        -4.0 * vs_sq,
+        -4.0 * vs_residual,
+    ];
+    let mut sum = 0.0;
+    let mut compensation = 0.0;
+    for component in components {
+        let next = sum + component;
+        if sum.abs() >= component.abs() {
+            compensation += (sum - next) + component;
+        } else {
+            compensation += (component - next) + sum;
+        }
+        sum = next;
+    }
+    let difference = (sum + compensation) / 3.0;
+    if difference < 0.0 {
         return None;
     }
-    ok23(value)
+    ok23(scaled_prod_div_exp23(
+        &[density_kg_m3, difference],
+        &[],
+        2 * exponent,
+    ))
 }
 
 /// Young's modulus `E = 2 mu (1 + nu)`, Pa.
@@ -4181,7 +4358,9 @@ pub fn rayleigh_wave_speed23(vs_m_s: f64, poisson_ratio: f64) -> Option<f64> {
     if !positive23(vs_m_s, 1.0e6) || !finite_in23(poisson_ratio, -0.9, 0.499) {
         return None;
     }
-    let factor = (0.862 + 1.14 * poisson_ratio) / (1.0 + poisson_ratio);
+    // fma: the numerator cancels near nu = -0.862/1.14
+    // (proof 31).
+    let factor = 1.14_f64.mul_add(poisson_ratio, 0.862) / (1.0 + poisson_ratio);
     if factor <= 0.0 {
         // Strongly auxetic nu drives the approximation
         // negative; refuse rather than report it.
@@ -4258,15 +4437,33 @@ pub fn omori_cumulative23(k: f64, c: f64, p: f64, elapsed: f64) -> Option<f64> {
     if k == 0.0 {
         return Some(0.0);
     }
-    // K c^(1-p) expm1((1-p) ln((t+c)/c)) / (1-p): the
-    // power difference cancels as p -> 1, and the log
-    // ratio keeps t << c honest.
+    // K ((t+c)^q - c^q) / q with q = 1 - p, factored by
+    // the larger power so the expm1 factor stays in
+    // [0, 1] and the power itself is formed scaled:
+    // c^q under/overflowed and expm1(q ln((t+c)/c))
+    // overflowed although the cumulative count is tame
+    // (proof 31). The log ratio keeps t << c and
+    // p -> 1 honest.
     let q = 1.0 - p;
     let log_ratio = log_ratio23(elapsed + c, c);
     if q == 0.0 {
         return ok23(k * log_ratio);
     }
-    ok23(k * (q * log_ratio).exp_m1() / q * c.powf(q))
+    if q > 0.0 {
+        let (mantissa, exponent) = scaled_pow23(elapsed + c, q);
+        ok23(scaled_prod_div_exp23(
+            &[k, -(-q * log_ratio).exp_m1(), mantissa],
+            &[q],
+            exponent,
+        ))
+    } else {
+        let (mantissa, exponent) = scaled_pow23(c, q);
+        ok23(scaled_prod_div_exp23(
+            &[k, (q * log_ratio).exp_m1() / q, mantissa],
+            &[],
+            exponent,
+        ))
+    }
 }
 
 /// Seismic moment from moment magnitude,
@@ -4318,7 +4515,13 @@ pub fn brune_corner_freq23(
     {
         return None;
     }
-    ok23(0.49 * vs_m_s * stress_drop_pa.cbrt() / seismic_moment_n_m.cbrt())
+    // Scaled: 0.49 * vs * cbrt(stress_drop) underflows
+    // although dividing by the equally tiny cbrt(M0)
+    // restores range (proof 31).
+    ok23(scaled_prod_div23(
+        &[0.49, vs_m_s, stress_drop_pa.cbrt()],
+        &[seismic_moment_n_m.cbrt()],
+    ))
 }
 
 /// Rupture duration estimate `length / (0.8 vs)`, seconds,
@@ -4335,7 +4538,9 @@ pub fn tsunami_speed23(depth_m: f64) -> Option<f64> {
     if !nonnegative23(depth_m, 1.0e6) {
         return None;
     }
-    ok23((STANDARD_GRAVITY23 * depth_m).sqrt())
+    // Root split: g * h lands deep subnormal although
+    // its root is normal (proof 31).
+    ok23(STANDARD_GRAVITY23.sqrt() * depth_m.sqrt())
 }
 
 /// Tsunami travel time over a distance at uniform depth.
@@ -4384,25 +4589,40 @@ pub fn ocean_wavenumber23(period_secs: f64, depth_m: f64) -> Option<f64> {
     if !positive23(period_secs, 1.0e9) || !positive23(depth_m, 1.0e6) {
         return None;
     }
-    let omega = 2.0 * std::f64::consts::PI / period_secs;
-    let target = omega * omega;
-    // k lies between the shallow and deep limits scaled up.
-    let mut lo = 1.0e-12_f64;
-    let mut hi = (target / STANDARD_GRAVITY23).max(omega / (STANDARD_GRAVITY23 * depth_m).sqrt());
-    hi = hi.max(1.0e-9) * 4.0 + 1.0e-9;
-    let f = |k: f64| STANDARD_GRAVITY23 * k * (k * depth_m).tanh();
-    if f(hi) < target {
-        return None;
-    }
+    // Bisect on ln k: the formed omega^2 overflowed for
+    // a tiny period although the deep-water wavenumber
+    // omega^2/g is representable (proof 31). The deep
+    // bound omega^2/g and the shallow bound
+    // omega/sqrt(g h) are both lower bounds for k
+    // (tanh x <= min(1, x)), and twice the larger is an
+    // upper bound, so ln k is bracketed within ln 2.
+    let ln_omega = std::f64::consts::TAU.ln() - period_secs.ln();
+    let ln_g = STANDARD_GRAVITY23.ln();
+    let ln_depth = depth_m.ln();
+    let mut lo = (2.0 * ln_omega - ln_g).max(ln_omega - 0.5 * (ln_g + ln_depth));
+    let mut hi = lo + std::f64::consts::LN_2;
+    let residual = |ln_k: f64| {
+        // ln(g k tanh(k h)) - 2 ln omega, with ln tanh
+        // formed stably at both ends.
+        let y = ln_k + ln_depth;
+        let ln_tanh = if y > 20.0 {
+            0.0
+        } else if y < -20.0 {
+            y
+        } else {
+            y.exp().tanh().ln()
+        };
+        ln_g + ln_k + ln_tanh - 2.0 * ln_omega
+    };
     for _ in 0..200 {
         let mid = 0.5 * (lo + hi);
-        if f(mid) < target {
+        if residual(mid) < 0.0 {
             lo = mid;
         } else {
             hi = mid;
         }
     }
-    ok23(0.5 * (lo + hi))
+    ok23((0.5 * (lo + hi)).exp())
 }
 
 /// Ocean wavelength from period and depth via the solved
@@ -4463,10 +4683,25 @@ pub fn wave_power_per_crest23(
     height_m: f64,
     group_speed_m_s: f64,
 ) -> Option<f64> {
-    if !nonnegative23(group_speed_m_s, 1.0e6) {
+    if !positive23(density_kg_m3, 1.0e6)
+        || !nonnegative23(height_m, 1.0e6)
+        || !nonnegative23(group_speed_m_s, 1.0e6)
+    {
         return None;
     }
-    ok23(wave_energy_density23(density_kg_m3, height_m)? * group_speed_m_s)
+    // Scaled directly: the formed energy density lands
+    // subnormal although the group speed restores range
+    // (proof 31). Same caps as the energy-density verb.
+    ok23(scaled_prod_div23(
+        &[
+            density_kg_m3,
+            STANDARD_GRAVITY23,
+            height_m,
+            height_m,
+            group_speed_m_s,
+        ],
+        &[8.0],
+    ))
 }
 
 /// Seiche (Merian) period of a closed basin,
@@ -4632,7 +4867,9 @@ pub fn ekman_depth23(eddy_viscosity_m2_s: f64, latitude_deg: f64) -> Option<f64>
     if f == 0.0 {
         return None;
     }
-    ok23((2.0 * eddy_viscosity_m2_s / f.abs()).sqrt())
+    // Root split: 2 nu / |f| lands subnormal although
+    // its root is normal (proof 31).
+    ok23(2.0_f64.sqrt() * eddy_viscosity_m2_s.sqrt() / f.abs().sqrt())
 }
 
 /// Ekman volume transport per unit width
@@ -4666,7 +4903,13 @@ pub fn ekman_transport23(
     if f == 0.0 {
         return None;
     }
-    ok23(wind_stress_pa / (density_kg_m3 * f.abs()))
+    // Scaled: rho * |f| lands deep subnormal although
+    // the equally tiny stress makes the quotient tame
+    // (proof 31).
+    ok23(scaled_prod_div23(
+        &[wind_stress_pa],
+        &[density_kg_m3, f.abs()],
+    ))
 }
 
 /// Geostrophic wind speed from a pressure gradient,
@@ -4700,7 +4943,11 @@ pub fn geostrophic_wind23(
     if f == 0.0 {
         return None;
     }
-    ok23(pressure_gradient_pa_m.abs() / (density_kg_m3 * f.abs()))
+    // Scaled, as in ekman_transport23 (proof 31).
+    ok23(scaled_prod_div23(
+        &[pressure_gradient_pa_m.abs()],
+        &[density_kg_m3, f.abs()],
+    ))
 }
 
 /// Brunt-Vaisala frequency
@@ -4710,7 +4957,9 @@ pub fn brunt_vaisala_freq23(potential_temperature_k: f64, dtheta_dz_k_m: f64) ->
     if !positive23(potential_temperature_k, 1.0e6) || !nonnegative23(dtheta_dz_k_m, 1.0e6) {
         return None;
     }
-    ok23((STANDARD_GRAVITY23 / potential_temperature_k * dtheta_dz_k_m).sqrt())
+    // Root split: (g/theta) * dtheta/dz under/overflowed
+    // although its root is tame (proof 31).
+    ok23(STANDARD_GRAVITY23.sqrt() * dtheta_dz_k_m.sqrt() / potential_temperature_k.sqrt())
 }
 
 /// Brunt-Vaisala period `2 pi / N`, seconds.
@@ -4789,7 +5038,12 @@ pub fn consolidation_time_factor23(
     {
         return None;
     }
-    ok23(coeff_consolidation_m2_s * elapsed_secs / (drainage_path_m * drainage_path_m))
+    // Scaled: cv * t and H^2 both underflow although
+    // their ratio is tame (proof 31).
+    ok23(scaled_prod_div23(
+        &[coeff_consolidation_m2_s, elapsed_secs],
+        &[drainage_path_m, drainage_path_m],
+    ))
 }
 
 /// Average degree of consolidation from the time factor,
@@ -4799,7 +5053,9 @@ pub fn degree_of_consolidation23(time_factor: f64) -> Option<f64> {
     if !nonnegative23(time_factor, 1.0e12) {
         return None;
     }
-    let early = (4.0 * time_factor / std::f64::consts::PI).sqrt();
+    // Root split: 4 Tv / pi lands deep subnormal
+    // although its root is normal (proof 31).
+    let early = (4.0 / std::f64::consts::PI).sqrt() * time_factor.sqrt();
     let late = 1.0
         - (8.0 / (std::f64::consts::PI * std::f64::consts::PI))
             * (-std::f64::consts::PI * std::f64::consts::PI * time_factor / 4.0).exp();
@@ -4866,10 +5122,19 @@ pub fn seepage_velocity23(
     gradient: f64,
     effective_porosity: f64,
 ) -> Option<f64> {
-    if !positive23(effective_porosity, 1.0) {
+    if !nonnegative23(hydraulic_conductivity_m_s, 1.0e9)
+        || !finite_in23(gradient, -1.0e6, 1.0e6)
+        || !positive23(effective_porosity, 1.0)
+    {
         return None;
     }
-    ok23(darcy_flux23(hydraulic_conductivity_m_s, gradient)? / effective_porosity)
+    // Scaled directly: the formed Darcy flux lands deep
+    // subnormal although the tiny porosity restores
+    // range (proof 31). Same caps as the flux verb.
+    ok23(scaled_prod_div23(
+        &[hydraulic_conductivity_m_s, gradient],
+        &[effective_porosity],
+    ))
 }
 
 /// Groundwater travel time over a distance at the seepage
@@ -4880,14 +5145,24 @@ pub fn groundwater_travel_time23(
     gradient: f64,
     effective_porosity: f64,
 ) -> Option<f64> {
-    if !nonnegative23(distance_m, 1.0e9) {
+    if !nonnegative23(distance_m, 1.0e9)
+        || !nonnegative23(hydraulic_conductivity_m_s, 1.0e9)
+        || !finite_in23(gradient, -1.0e6, 1.0e6)
+        || !positive23(effective_porosity, 1.0)
+    {
         return None;
     }
-    let v = seepage_velocity23(hydraulic_conductivity_m_s, gradient, effective_porosity)?;
-    if v <= 0.0 {
+    if hydraulic_conductivity_m_s == 0.0 || gradient <= 0.0 {
         return None;
     }
-    ok23(distance_m / v)
+    // Scaled directly: the formed seepage velocity lands
+    // deep subnormal although distance/velocity is tame
+    // (proof 31). Same caps and refusals as the seepage
+    // verb (a non-positive velocity refuses).
+    ok23(scaled_prod_div23(
+        &[distance_m, effective_porosity],
+        &[hydraulic_conductivity_m_s, gradient],
+    ))
 }
 
 /// Aquifer transmissivity `T = K b`, m^2/s.
@@ -4914,12 +5189,17 @@ pub fn shields_parameter23(
     {
         return None;
     }
-    ok23(
-        bed_shear_pa
-            / ((sediment_density_kg_m3 - fluid_density_kg_m3)
-                * STANDARD_GRAVITY23
-                * grain_diameter_m),
-    )
+    // Scaled: the formed denominator lands deep
+    // subnormal although the equally tiny shear makes
+    // theta tame (proof 31).
+    ok23(scaled_prod_div23(
+        &[bed_shear_pa],
+        &[
+            sediment_density_kg_m3 - fluid_density_kg_m3,
+            STANDARD_GRAVITY23,
+            grain_diameter_m,
+        ],
+    ))
 }
 
 /// Rouse number `w_s / (kappa u_*)` for suspended sediment
@@ -4935,7 +5215,13 @@ pub fn rouse_number23(
     {
         return None;
     }
-    ok23(settling_velocity_m_s / (von_karman * shear_velocity_m_s))
+    // Scaled: kappa * u* lands deep subnormal although
+    // the equally tiny settling velocity makes the
+    // ratio tame (proof 31).
+    ok23(scaled_prod_div23(
+        &[settling_velocity_m_s],
+        &[von_karman, shear_velocity_m_s],
+    ))
 }
 
 #[cfg(test)]
