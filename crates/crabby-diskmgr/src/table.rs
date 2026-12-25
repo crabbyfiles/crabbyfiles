@@ -6,6 +6,13 @@
 pub struct TablePartition {
     pub index: u32,
     pub type_name: String,
+    /// Raw type identity: GPT type GUID (uppercase) or MBR type
+    /// byte formatted like `"0x83"`. Empty only for hand-built
+    /// fixtures that do not know it.
+    pub raw_type: String,
+    /// GPT attribute bits (bit 0 required, 1 hidden, 2
+    /// no-automount); 0 for MBR.
+    pub attributes: u64,
     pub first_lba: u64,
     pub last_lba: u64,
     pub name: String,
@@ -21,10 +28,26 @@ impl TablePartition {
         }
     }
 }
+/// GPT header geometry exactly as parsed; the planner must use
+/// this (not a conventional 128x128 assumption) for usable range
+/// and slot capacity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GptGeometry {
+    pub entry_count: u32,
+    pub entry_size: u32,
+    pub entries_lba: u64,
+    pub first_usable_lba: u64,
+    pub last_usable_lba: u64,
+    pub alternate_lba: u64,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartitionTable {
     pub kind: &'static str, // "GPT" | "MBR" | "hybrid"
     pub disk_guid: Option<String>,
+    /// `Some` for GPT/hybrid tables parsed from a GPT header;
+    /// `None` for MBR (and hand-built GPT fixtures, which the
+    /// planner refuses to create on).
+    pub gpt_geometry: Option<GptGeometry>,
     pub partitions: Vec<TablePartition>,
     pub header_crc_ok: Option<bool>,
     pub entries_crc_ok: Option<bool>,
@@ -66,7 +89,9 @@ fn guid_str(b: &[u8]) -> String {
     )
 }
 pub fn gpt_type_name(guid: &str) -> &'static str {
-    match guid {
+    // Canonicalise case: a lowercase ESP GUID is still ESP.
+    let upper = guid.to_ascii_uppercase();
+    match upper.as_str() {
         "C12A7328-F81F-11D2-BA4B-00A0C93EC93B" => "EFI System",
         "0FC63DAF-8483-4772-8E79-3D69D8477DE4" => "Linux filesystem",
         "0657FD6D-A4AB-43C4-84E5-0933C84B4F4F" => "Linux swap",
@@ -87,6 +112,7 @@ pub fn mbr_type_name(t: u8) -> &'static str {
         0x04 | 0x06 | 0x0e => "FAT16",
         0x07 => "NTFS/exFAT",
         0x0b | 0x0c => "FAT32",
+        0x05 | 0x0f | 0x85 => "Extended (logical container)",
         0x82 => "Linux swap",
         0x83 => "Linux",
         0x8e => "Linux LVM",
@@ -96,23 +122,34 @@ pub fn mbr_type_name(t: u8) -> &'static str {
         _ => "Unknown type",
     }
 }
+/// Cap on individually reported overlaps; the total count is
+/// still reported so a hostile 4096-entry table cannot mint
+/// millions of warning strings.
+pub const MAX_REPORTED_OVERLAPS: usize = 64;
 fn overlap_warnings(parts: &[TablePartition], kind: &str) -> Vec<String> {
     let mut sorted: Vec<&TablePartition> =
         parts.iter().filter(|p| p.last_lba >= p.first_lba).collect();
-    sorted.sort_by_key(|p| p.first_lba);
+    sorted.sort_by_key(|p| (p.first_lba, p.index));
     let mut out = Vec::new();
-    for w in sorted.windows(2) {
-        if w[1].first_lba <= w[0].last_lba {
-            out.push(format!(
-                "{kind} partitions #{} and #{} overlap ({}..{} vs {}..{})",
-                w[0].index,
-                w[1].index,
-                w[0].first_lba,
-                w[0].last_lba,
-                w[1].first_lba,
-                w[1].last_lba
-            ));
+    let mut total = 0usize;
+    for (i, a) in sorted.iter().enumerate() {
+        for b in &sorted[i + 1..] {
+            if b.first_lba > a.last_lba {
+                break;
+            }
+            total += 1;
+            if out.len() < MAX_REPORTED_OVERLAPS {
+                out.push(format!(
+                    "{kind} partitions #{} and #{} overlap ({}..{} vs {}..{})",
+                    a.index, b.index, a.first_lba, a.last_lba, b.first_lba, b.last_lba
+                ));
+            }
         }
+    }
+    if total > MAX_REPORTED_OVERLAPS {
+        out.push(format!(
+            "{kind} overlap report truncated: {total} overlapping pair(s) in total, first {MAX_REPORTED_OVERLAPS} shown"
+        ));
     }
     out
 }
@@ -130,6 +167,7 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
     let mut mbr_parts = Vec::new();
     let mut mbr_warnings: Vec<String> = Vec::new();
     let mut protective = false;
+    let mut protective_count = 0usize;
     let mut bootable_count = 0usize;
     for i in 0..4 {
         let e = &data[446 + i * 16..446 + (i + 1) * 16];
@@ -147,9 +185,22 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
         }
         if ty == 0xee {
             protective = true;
+            protective_count += 1;
+            if e[0] == 0x80 {
+                mbr_warnings.push(format!(
+                    "GPT protective MBR entry {} is marked bootable",
+                    i + 1
+                ));
+            }
         }
         let first = u32::from_le_bytes(e[8..12].try_into().unwrap()) as u64;
         let count = u32::from_le_bytes(e[12..16].try_into().unwrap()) as u64;
+        if ty == 0xee && count == 1 {
+            mbr_warnings.push(format!(
+                "GPT protective MBR entry {} covers only 1 sector; a protective entry must cover the disk (implausible count)",
+                i + 1
+            ));
+        }
         if e[0] == 0x80 {
             bootable_count += 1;
         }
@@ -177,12 +228,19 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
         mbr_parts.push(TablePartition {
             index: i as u32 + 1,
             type_name: mbr_type_name(ty).into(),
+            raw_type: format!("0x{ty:02x}"),
+            attributes: 0,
             first_lba: first,
             last_lba: first + count.saturating_sub(1),
             name: String::new(),
             unique_guid: None,
             bootable: e[0] == 0x80,
         });
+    }
+    if protective_count > 1 {
+        mbr_warnings.push(format!(
+            "{protective_count} GPT protective MBR entries (0xee); exactly one is expected"
+        ));
     }
     if bootable_count > 1 {
         mbr_warnings.push(format!("{bootable_count} MBR entries marked bootable"));
@@ -361,6 +419,8 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
                     parts.push(TablePartition {
                         index: i as u32 + 1,
                         type_name: gpt_type_name(&tg).into(),
+                        raw_type: tg,
+                        attributes: attrs,
                         first_lba,
                         last_lba,
                         name: crate::sanitize_untrusted(&String::from_utf16_lossy(&name_units), 36),
@@ -388,6 +448,14 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
         return Some(PartitionTable {
             kind: if hybrid { "hybrid" } else { "GPT" },
             disk_guid: Some(guid_str(&h[56..72])),
+            gpt_geometry: Some(GptGeometry {
+                entry_count: num as u32,
+                entry_size: entry_size as u32,
+                entries_lba,
+                first_usable_lba: first_usable,
+                last_usable_lba: last_usable,
+                alternate_lba,
+            }),
             partitions: parts,
             header_crc_ok,
             entries_crc_ok,
@@ -401,6 +469,7 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
     Some(PartitionTable {
         kind: "MBR",
         disk_guid: None,
+        gpt_geometry: None,
         partitions: mbr_parts,
         header_crc_ok: None,
         entries_crc_ok: None,
@@ -1749,5 +1818,75 @@ mod proof168_tests {
         );
         assert!(label_filled("fr", "more_disks", &[]).contains("{n}"));
         assert_eq!(label_filled("fr", "cancel", &[]), "Annuler");
+    }
+}
+
+#[cfg(test)]
+mod audit_geometry_tests {
+    use super::*;
+    #[test]
+    fn gpt_geometry_raw_type_and_attributes_preserved() {
+        let mut img = super::tests::gpt_image();
+        img[1024 + 48] = 0b111; // required|hidden|no-automount
+        let t = parse_partition_table(&img, 512).unwrap();
+        let g = t.gpt_geometry.expect("geometry");
+        assert_eq!((g.entry_count, g.entry_size, g.entries_lba), (128, 128, 2));
+        assert_eq!((g.first_usable_lba, g.last_usable_lba), (34, 100_000));
+        assert_eq!(
+            t.partitions[0].raw_type,
+            "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
+        );
+        assert_eq!(t.partitions[0].attributes, 0b111);
+        assert_eq!(
+            gpt_type_name("c12a7328-f81f-11d2-ba4b-00a0c93ec93b"),
+            "EFI System"
+        );
+    }
+    #[test]
+    fn mbr_extended_and_protective_warnings() {
+        let mut img = vec![0u8; 512];
+        img[510] = 0x55;
+        img[511] = 0xaa;
+        img[446 + 4] = 0x0f;
+        img[446 + 8..446 + 12].copy_from_slice(&2048u32.to_le_bytes());
+        img[446 + 12..446 + 16].copy_from_slice(&100_000u32.to_le_bytes());
+        let t = parse_partition_table(&img, 512).unwrap();
+        assert_eq!(t.partitions[0].type_name, "Extended (logical container)");
+        assert_eq!(t.partitions[0].raw_type, "0x0f");
+        assert_eq!(t.partitions[0].attributes, 0);
+        assert_eq!(t.gpt_geometry, None);
+        // Duplicate, bootable, 1-sector protective entry.
+        let mut img = super::tests::gpt_image();
+        img[462] = 0x80;
+        img[462 + 4] = 0xee;
+        img[462 + 8..462 + 12].copy_from_slice(&1u32.to_le_bytes());
+        img[462 + 12..462 + 16].copy_from_slice(&1u32.to_le_bytes());
+        let t = parse_partition_table(&img, 512).unwrap();
+        for needle in ["protective MBR entries", "marked bootable", "only 1 sector"] {
+            assert!(
+                t.warnings.iter().any(|w| w.contains(needle)),
+                "{needle}: {:?}",
+                t.warnings
+            );
+        }
+    }
+    #[test]
+    fn overlap_warnings_bounded() {
+        let parts: Vec<TablePartition> = (1..=200)
+            .map(|i| TablePartition {
+                index: i,
+                type_name: "Linux filesystem".into(),
+                raw_type: String::new(),
+                attributes: 0,
+                first_lba: 2048,
+                last_lba: 4095,
+                name: String::new(),
+                unique_guid: None,
+                bootable: false,
+            })
+            .collect();
+        let w = overlap_warnings(&parts, "GPT");
+        assert_eq!(w.len(), MAX_REPORTED_OVERLAPS + 1);
+        assert!(w.last().unwrap().contains("19900"));
     }
 }

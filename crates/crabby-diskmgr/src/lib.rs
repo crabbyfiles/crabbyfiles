@@ -479,13 +479,25 @@ impl Volume {
     }
 }
 
+/// Warning prefix marking a snapshot whose mount knowledge is
+/// incomplete (mount table unreadable, truncated, over the line
+/// cap, or containing records that could not be parsed). Such a
+/// snapshot must never be read as "everything not listed is
+/// unmounted": mutations fail closed while it is present. The
+/// marker rides in `warnings` so the snapshot struct shape (and
+/// every existing constructor/host) is unchanged.
+pub const MOUNT_KNOWLEDGE_INCOMPLETE_PREFIX: &str = "mount-knowledge-incomplete:";
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DiskSnapshot {
     /// Unix seconds when this snapshot was captured (0 = unknown,
     /// e.g. a hand-built fixture). See `freshness_label`.
     pub captured_at: i64,
     pub disks: Vec<Disk>,
-    /// Non-pseudo mounted volumes, de-duplicated by mount point.
+    /// Non-pseudo mounted volumes, de-duplicated by mount point
+    /// (topmost mount wins for display; shadowed/stacked and
+    /// file-bind mounts are still retained on the owning
+    /// partition/disk `mount_points`).
     pub volumes: Vec<Volume>,
     /// Honest platform note (e.g. why the list is empty off Linux).
     pub note: String,
@@ -493,6 +505,22 @@ pub struct DiskSnapshot {
 }
 
 impl DiskSnapshot {
+    /// False when the mount table could not be read completely:
+    /// absence of a mount point then means "unknown", never
+    /// "unmounted", and mutations must fail closed.
+    pub fn mount_knowledge_complete(&self) -> bool {
+        !self
+            .warnings
+            .iter()
+            .any(|w| w.starts_with(MOUNT_KNOWLEDGE_INCOMPLETE_PREFIX))
+    }
+    /// Mark mount knowledge incomplete (idempotent per reason).
+    pub fn mark_mount_knowledge_incomplete(&mut self, reason: &str) {
+        let warning = format!("{MOUNT_KNOWLEDGE_INCOMPLETE_PREFIX} {reason}");
+        if !self.warnings.contains(&warning) {
+            self.warnings.push(warning);
+        }
+    }
     pub fn freshness_label(&self, now: i64, max_age_secs: i64) -> String {
         freshness_label(self.captured_at, now, max_age_secs)
     }
@@ -614,8 +642,52 @@ pub fn partition_number(partition: &str) -> Option<u32> {
     rest.parse().ok()
 }
 
+/// Escape a mount point/source for display: tab/newline (legal in
+/// mount points, octal-escaped by the kernel) and other control
+/// or format characters must not break lines or spoof the UI.
+/// The stored value stays exact; only rendering is escaped.
+pub fn escape_mount_display(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\t' => out.push_str("\\011"),
+            '\n' => out.push_str("\\012"),
+            '\r' => out.push_str("\\015"),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_control() || is_format_spoof(c) => {
+                out.push_str(&format!("\\u{{{:x}}}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Join mount points for display, escaped (see above).
+pub fn display_mounts(mounts: &[String]) -> String {
+    mounts
+        .iter()
+        .map(|m| escape_mount_display(m))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Mount points whose unmount/format must always be refused.
+/// Whole subtrees count: a separate filesystem on `/home/alice`,
+/// `/var/lib/docker`, `/root/data` or `/efi/...` is system state
+/// just as much as the parent mount. Removable-media locations
+/// are the exception and are never system mounts.
 pub fn is_system_mount(path: &str) -> bool {
+    // Removable exceptions first: /run/media is under /run.
+    for removable in ["/run/media", "/media", "/mnt"] {
+        if path == removable
+            || path
+                .strip_prefix(removable)
+                .is_some_and(|rest| rest.starts_with('/'))
+        {
+            return false;
+        }
+    }
     const SYSTEM: &[&str] = &[
         "/",
         "/boot",
@@ -631,15 +703,15 @@ pub fn is_system_mount(path: &str) -> bool {
         "/dev",
         "/run",
     ];
-    SYSTEM.contains(&path)
-        || is_windows_system_mount(path)
-        || path == "/System/Volumes/Data"
-        || path.starts_with("/boot/")
-        || path.starts_with("/usr/")
-        || path.starts_with("/etc/")
-        || path.starts_with("/sys/")
-        || path.starts_with("/proc/")
-        || path.starts_with("/dev/")
+    if SYSTEM.contains(&path) || is_windows_system_mount(path) || path == "/System/Volumes/Data" {
+        return true;
+    }
+    [
+        "/boot/", "/efi/", "/usr/", "/var/", "/etc/", "/home/", "/root/", "/sys/", "/proc/",
+        "/dev/", "/run/",
+    ]
+    .iter()
+    .any(|prefix| path.starts_with(prefix))
 }
 
 /// `C:\` (or whichever drive holds %SystemRoot%) must never be
@@ -780,17 +852,60 @@ pub fn unescape_mount_field(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Maximum `/proc/mounts` records parsed; more than this means
+/// mount knowledge is incomplete, not silently truncated.
+pub const MAX_MOUNT_RECORDS: usize = 8192;
+
+/// A mount source/point field as the kernel reports it: tab and
+/// newline are legal (octal-escaped in the record) and are
+/// retained exactly; other control/format characters are not a
+/// kernel mount field and refuse the record.
+fn clean_mount_field(s: &str) -> bool {
+    s.len() <= 4096
+        && s.chars()
+            .all(|c| c == '\t' || c == '\n' || (!c.is_control() && !is_format_spoof(c)))
+}
+
 /// Parse `/proc/mounts` (source target fstype options dump pass).
+/// Stacked/shadowed mounts are all retained, in kernel order
+/// (last on a point is the visible one); callers that display
+/// volumes de-duplicate, but device mount state must see every
+/// layer. Use [`parse_proc_mounts_checked`] when completeness
+/// matters (it always does before a mutation).
 pub fn parse_proc_mounts(text: &str) -> Vec<Volume> {
+    parse_proc_mounts_checked(text).0
+}
+
+/// Like [`parse_proc_mounts`], plus whether the table was read
+/// completely: `false` when there were more than
+/// [`MAX_MOUNT_RECORDS`] lines or any non-empty line could not
+/// be parsed (a skipped record could be the mount that makes a
+/// target a system mount, so skipping is never "unmounted").
+pub fn parse_proc_mounts_checked(text: &str) -> (Vec<Volume>, bool) {
     let mut out = Vec::new();
-    for line in text.split('\n').take(8192) {
+    let mut complete = true;
+    let mut lines = text.split('\n');
+    // One trailing empty segment is the final newline, not a record.
+    let mut seen = 0usize;
+    for line in lines.by_ref() {
+        if line.is_empty() {
+            continue;
+        }
+        seen += 1;
+        if seen > MAX_MOUNT_RECORDS {
+            complete = false;
+            break;
+        }
         // Kernel shape only (proof168): single ASCII spaces, no
         // leading/trailing padding, tab/NBSP/CR mint no record.
+        // (Escaped \011/\012 inside a field are fine: they are
+        // backslash sequences in the record, decoded below.)
         if line.starts_with(' ')
             || line.ends_with(' ')
             || line.contains("  ")
             || line.chars().any(|c| c != ' ' && c.is_whitespace())
         {
+            complete = false;
             continue;
         }
         let f: Vec<&str> = line.split(' ').collect();
@@ -803,20 +918,20 @@ pub fn parse_proc_mounts(text: &str) -> Vec<Volume> {
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
             || f[3].split(',').any(|o| o.is_empty())
         {
+            complete = false;
             continue;
         }
         let source = unescape_mount_field(f[0]);
         let mount_point = unescape_mount_field(f[1]);
         if source.is_empty()
-            || source.len() > 4096
-            || mount_point.len() > 4096
             || !mount_point.starts_with('/')
             || mount_point.contains("//")
             || (mount_point.len() > 1 && mount_point.ends_with('/'))
             || mount_point.split('/').any(|c| c == "." || c == "..")
-            || sanitize_untrusted(&source, 4097) != source
-            || sanitize_untrusted(&mount_point, 4097) != mount_point
+            || !clean_mount_field(&source)
+            || !clean_mount_field(&mount_point)
         {
+            complete = false;
             continue;
         }
         let options = f[3].to_string();
@@ -827,10 +942,10 @@ pub fn parse_proc_mounts(text: &str) -> Vec<Volume> {
             .filter(|o| matches!(*o, "ro" | "rw"))
             .last()
             == Some("ro");
-        // Stacked mounts: the last mount on a point is the visible
-        // one; an earlier shadowed mount must not be reported as
-        // the live volume.
-        out.retain(|v: &Volume| v.mount_point != mount_point);
+        // Stacked mounts are retained in order: the last mount on
+        // a point is the visible volume, but a shadowed earlier
+        // mount is still a mount of its device (it reappears when
+        // the top layer unmounts, and it may be a system mount).
         out.push(Volume {
             source,
             mount_point,
@@ -840,7 +955,7 @@ pub fn parse_proc_mounts(text: &str) -> Vec<Volume> {
             usage: None,
         });
     }
-    out
+    (out, complete)
 }
 
 /// sysfs `size` files count 512-byte sectors regardless of the
@@ -933,36 +1048,84 @@ pub fn assemble_snapshot(
     uuids: &HashMap<String, String>,
     usage_for: &dyn Fn(&str) -> Option<Usage>,
 ) -> DiskSnapshot {
-    // Volumes: drop pseudo filesystems, de-duplicate mount points
-    // (bind mounts / overmounts: keep the last, which is on top),
-    // attach usage.
+    let mut warnings: Vec<String> = Vec::new();
+    // Attach usage to every mount first; attribution below uses
+    // the full list, display volumes are de-duplicated from it.
+    let mut mounts = mounts;
+    for v in &mut mounts {
+        if v.usage.is_none() {
+            v.usage = usage_for(&v.mount_point);
+        }
+    }
+    // Volumes for display: drop pseudo filesystems and single-file
+    // bind mounts (/etc/hosts and friends are not volumes), and
+    // de-duplicate mount points keeping the last (topmost) layer.
+    // Shadowed and file-bind mounts are NOT dropped from device
+    // mount state: attribution below reads `mounts`, not `volumes`.
     let mut by_mount: HashMap<String, Volume> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
-    for mut v in mounts {
+    for v in &mounts {
         if v.is_pseudo() {
+            continue;
+        }
+        if std::fs::metadata(&v.mount_point).is_ok_and(|m| m.is_file()) {
             continue;
         }
         if !by_mount.contains_key(&v.mount_point) {
             order.push(v.mount_point.clone());
         }
-        v.usage = usage_for(&v.mount_point);
-        by_mount.insert(v.mount_point.clone(), v);
+        by_mount.insert(v.mount_point.clone(), v.clone());
     }
     let mut volumes: Vec<Volume> = order.iter().filter_map(|m| by_mount.remove(m)).collect();
     volumes.sort_by(|a, b| a.mount_point.cmp(&b.mount_point));
 
     // Index mounts by the kernel device they came from, resolving
-    // /dev/<name> and /dev/mapper/<mapper-name> spellings.
-    let mapper_to_kernel: HashMap<String, String> = devices
-        .iter()
-        .filter_map(|d| d.mapper_name.clone().map(|m| (m, d.name.clone())))
-        .collect();
+    // /dev/<name> and /dev/mapper/<mapper-name> spellings. A
+    // mapper name claimed by two devices is ambiguous: attribute
+    // its mounts to neither (first/last-wins could mark the wrong
+    // device mounted — or, worse, the right one unmounted).
+    let mut mapper_to_kernel: HashMap<String, String> = HashMap::new();
+    let mut ambiguous_mappers: Vec<String> = Vec::new();
+    for d in &devices {
+        if let Some(m) = &d.mapper_name {
+            match mapper_to_kernel.get(m) {
+                Some(existing) if existing != &d.name => {
+                    if !ambiguous_mappers.contains(m) {
+                        ambiguous_mappers.push(m.clone());
+                    }
+                }
+                _ => {
+                    mapper_to_kernel.insert(m.clone(), d.name.clone());
+                }
+            }
+        }
+    }
+    for m in &ambiguous_mappers {
+        mapper_to_kernel.remove(m);
+        warnings.push(format!(
+            "duplicate mapper name {m:?} claimed by multiple devices; \
+             its mounts are not attributed to any device"
+        ));
+    }
     let mut mounts_by_device: HashMap<String, Vec<&Volume>> = HashMap::new();
-    for v in &volumes {
+    for v in &mounts {
         if let Some(kernel) = kernel_name_for_source(&v.source, &mapper_to_kernel) {
             mounts_by_device.entry(kernel).or_default().push(v);
         }
     }
+
+    // Distinct mount points per device, kernel order preserved.
+    let distinct_points = |ms: Option<&Vec<&Volume>>| -> Vec<String> {
+        let mut pts: Vec<String> = Vec::new();
+        if let Some(ms) = ms {
+            for v in ms {
+                if !pts.contains(&v.mount_point) {
+                    pts.push(v.mount_point.clone());
+                }
+            }
+        }
+        pts
+    };
 
     let mut disks: Vec<Disk> = Vec::new();
     for dev in devices {
@@ -981,13 +1144,12 @@ pub fn assemble_snapshot(
                     number: partition_number(&rp.name),
                     size_bytes: rp.size_bytes,
                     start_sector: rp.start_sector,
-                    filesystem: ms.and_then(|m| m.first()).map(|v| v.filesystem.clone()),
+                    // Topmost (last) mount describes the visible fs.
+                    filesystem: ms.and_then(|m| m.last()).map(|v| v.filesystem.clone()),
                     label: labels.get(&rp.name).cloned(),
                     uuid: uuids.get(&rp.name).cloned(),
-                    mount_points: ms
-                        .map(|m| m.iter().map(|v| v.mount_point.clone()).collect())
-                        .unwrap_or_default(),
-                    usage: ms.and_then(|m| m.first()).and_then(|v| v.usage),
+                    mount_points: distinct_points(ms),
+                    usage: ms.and_then(|m| m.last()).and_then(|v| v.usage),
                     read_only: rp.read_only,
                 }
             })
@@ -1006,11 +1168,9 @@ pub fn assemble_snapshot(
             read_only: dev.read_only,
             rotational: dev.rotational,
             partitions,
-            mount_points: own
-                .map(|m| m.iter().map(|v| v.mount_point.clone()).collect())
-                .unwrap_or_default(),
-            filesystem: own.and_then(|m| m.first()).map(|v| v.filesystem.clone()),
-            usage: own.and_then(|m| m.first()).and_then(|v| v.usage),
+            mount_points: distinct_points(own),
+            filesystem: own.and_then(|m| m.last()).map(|v| v.filesystem.clone()),
+            usage: own.and_then(|m| m.last()).and_then(|v| v.usage),
             health: match dev.health_signals {
                 Some(sig) if !sig.is_empty() => Health::Signals(sig),
                 _ => Health::Unknown(
@@ -1032,7 +1192,7 @@ pub fn assemble_snapshot(
         disks,
         volumes,
         note: String::new(),
-        warnings: Vec::new(),
+        warnings,
     }
 }
 
@@ -1054,25 +1214,50 @@ pub fn kernel_name_for_source(
 
 #[cfg(target_os = "linux")]
 fn sample_linux() -> DiskSnapshot {
-    let mut mounts = read_bounded_text(std::path::Path::new("/proc/mounts"), 4 * 1024 * 1024)
-        .map(|s| parse_proc_mounts(&s))
-        .unwrap_or_default();
-    // Drop single-file bind mounts (/etc/hosts and friends): they
-    // are not volumes a disk tool should list, and they would
-    // otherwise flood the volume list in containers.
-    mounts.retain(|v| {
-        std::fs::metadata(&v.mount_point)
-            .map(|m| m.is_dir())
-            .unwrap_or(true)
-    });
-    let labels = read_disk_by("label");
-    let uuids = read_disk_by("uuid");
+    // Mount knowledge must be complete or explicitly incomplete:
+    // unreadable, byte-truncated (cap+1 probe), over the record
+    // cap, or unparseable records all fail mutations closed
+    // instead of reading as "unmounted". File-bind mounts are
+    // kept here; assembly excludes them from display volumes but
+    // retains them in device mount state.
+    let mut incomplete_reasons: Vec<String> = Vec::new();
+    let mounts =
+        match read_bounded_text_checked(std::path::Path::new("/proc/mounts"), 4 * 1024 * 1024) {
+            Some((text, truncated)) => {
+                if truncated {
+                    incomplete_reasons.push("/proc/mounts exceeds the 4 MiB read cap".into());
+                }
+                let (mounts, complete) = parse_proc_mounts_checked(&text);
+                if !complete {
+                    incomplete_reasons.push(format!(
+                        "/proc/mounts has more than {MAX_MOUNT_RECORDS} records or \
+                     records that could not be parsed"
+                    ));
+                }
+                mounts
+            }
+            None => {
+                incomplete_reasons.push("/proc/mounts is unreadable".into());
+                Vec::new()
+            }
+        };
+    let (labels, labels_truncated) = read_disk_by("label");
+    let (uuids, uuids_truncated) = read_disk_by("uuid");
+    if labels_truncated || uuids_truncated {
+        incomplete_reasons.push("/dev/disk/by-label or by-uuid listing was truncated".into());
+    }
 
     let mut devices = Vec::new();
     let mut warnings = Vec::new();
     match std::fs::read_dir("/sys/block") {
         Ok(rd) => {
-            for entry in rd.flatten().take(8192) {
+            let mut count = 0usize;
+            for entry in rd.flatten() {
+                count += 1;
+                if count > 8192 {
+                    incomplete_reasons.push("/sys/block has more than 8192 entries".into());
+                    break;
+                }
                 let name = entry.file_name().to_string_lossy().into_owned();
                 devices.push(read_sysfs_device(&name));
             }
@@ -1082,16 +1267,27 @@ fn sample_linux() -> DiskSnapshot {
             warnings.push(format!(
                 "/sys/block unreadable ({e}); using /proc/partitions"
             ));
-            if let Some(text) =
-                read_bounded_text(std::path::Path::new("/proc/partitions"), 4 * 1024 * 1024)
-            {
-                devices = devices_from_proc_partitions(&parse_proc_partitions(&text));
+            match read_bounded_text_checked(
+                std::path::Path::new("/proc/partitions"),
+                4 * 1024 * 1024,
+            ) {
+                Some((text, truncated)) => {
+                    if truncated {
+                        incomplete_reasons
+                            .push("/proc/partitions exceeds the 4 MiB read cap".into());
+                    }
+                    devices = devices_from_proc_partitions(&parse_proc_partitions(&text));
+                }
+                None => incomplete_reasons.push("/proc/partitions is unreadable".into()),
             }
         }
     }
 
     let mut snap = assemble_snapshot(devices, mounts, &labels, &uuids, &|mp| statvfs_usage(mp));
-    snap.warnings = warnings;
+    snap.warnings.extend(warnings);
+    for reason in incomplete_reasons {
+        snap.mark_mount_knowledge_incomplete(&reason);
+    }
     if snap.disks.is_empty() {
         snap.note = "No block devices found under /sys/block.".into();
     }
@@ -1220,11 +1416,18 @@ pub fn nvme_controller_name(name: &str) -> Option<String> {
 /// Reverse map kernel name -> label/uuid from /dev/disk/by-<kind>
 /// symlinks (targets look like `../../sda1`).
 #[cfg(target_os = "linux")]
-fn read_disk_by(kind: &str) -> HashMap<String, String> {
+fn read_disk_by(kind: &str) -> (HashMap<String, String>, bool) {
     let mut map = HashMap::new();
+    let mut truncated = false;
     let dir = format!("/dev/disk/by-{kind}");
     if let Ok(rd) = std::fs::read_dir(&dir) {
-        for entry in rd.flatten().take(8192) {
+        let mut count = 0usize;
+        for entry in rd.flatten() {
+            count += 1;
+            if count > 8192 {
+                truncated = true;
+                break;
+            }
             let value = sanitize_untrusted(&entry.file_name().to_string_lossy(), 256);
             if let Ok(target) = std::fs::read_link(entry.path()) {
                 if let Some(kernel) = target
@@ -1236,7 +1439,7 @@ fn read_disk_by(kind: &str) -> HashMap<String, String> {
             }
         }
     }
-    map
+    (map, truncated)
 }
 
 /// Usage of a mounted path via statvfs(2). Linux only; other
@@ -1350,8 +1553,11 @@ pub fn partition_map(disk: &Disk) -> Vec<MapSegment> {
                 "Unallocated".into()
             },
             size_bytes: unalloc.max(
-                disk.size_bytes
-                    .saturating_sub(disk.partitions.iter().map(|p| p.size_bytes).sum::<u64>()),
+                disk.size_bytes.saturating_sub(
+                    disk.partitions
+                        .iter()
+                        .fold(0u64, |a, p| a.saturating_add(p.size_bytes)),
+                ),
             ),
             fraction: (unalloc as f64 / disk.size_bytes as f64) as f32,
         });
@@ -1524,10 +1730,21 @@ pub fn actions_for_partition(disk: &Disk, part: &Partition) -> Vec<ActionDescrip
     let mut out = Vec::new();
     // Mount / unmount: the only runnable mutations.
     if part.is_mounted() {
+        let distinct: std::collections::HashSet<&String> = part.mount_points.iter().collect();
         let perm = if part.has_system_mount() {
             Permission::Denied(format!(
                 "{} is a system mount and must stay mounted",
-                part.mount_points.join(", ")
+                display_mounts(&part.mount_points)
+            ))
+        } else if distinct.len() > 1 {
+            // udisksctl unmount -b names a device, not a mount
+            // point: with several mounts it cannot say which one
+            // the user meant, so refuse rather than guess.
+            Permission::Denied(format!(
+                "{} is mounted at {} places ({}); unmount cannot name one mount point",
+                part.name,
+                distinct.len(),
+                display_mounts(&part.mount_points)
             ))
         } else {
             Permission::RequiresConfirmation
@@ -1541,7 +1758,7 @@ pub fn actions_for_partition(disk: &Disk, part: &Partition) -> Vec<ActionDescrip
             explanation: format!(
                 "Unmount {} from {} via udisksctl (polkit decides). Open files will block it.",
                 part.device_path(),
-                part.mount_points.join(", ")
+                display_mounts(&part.mount_points)
             ),
         });
     } else {
@@ -1594,13 +1811,20 @@ pub fn actions_for_partition(disk: &Disk, part: &Partition) -> Vec<ActionDescrip
             Permission::Denied(format!(
                 "{} is mounted ({}); unmount it before renaming its label",
                 part.name,
-                part.mount_points.join(", ")
+                display_mounts(&part.mount_points)
             ))
         } else if part.has_system_mount() {
             Permission::Denied(format!(
                 "{} holds a system mount ({}); its label is not renamed from here",
                 part.name,
-                part.mount_points.join(", ")
+                display_mounts(&part.mount_points)
+            ))
+        } else if label_limit_bytes(part.filesystem.as_deref()).is_none() {
+            // Without a known filesystem the label rules (length,
+            // illegal characters) cannot be checked; fail closed.
+            Permission::Denied(format!(
+                "filesystem of {} is unknown; label rules cannot be verified",
+                part.name
             ))
         } else {
             Permission::RequiresConfirmation
@@ -1615,7 +1839,7 @@ pub fn actions_for_partition(disk: &Disk, part: &Partition) -> Vec<ActionDescrip
         Some(format!(
             "{} holds a system mount ({})",
             part.name,
-            part.mount_points.join(", ")
+            display_mounts(&part.mount_points)
         ))
     } else if part.is_mounted() {
         // A mounted data partition is not a destructive target:
@@ -1625,7 +1849,7 @@ pub fn actions_for_partition(disk: &Disk, part: &Partition) -> Vec<ActionDescrip
         Some(format!(
             "{} is mounted ({}); unmount it before any destructive action",
             part.name,
-            part.mount_points.join(", ")
+            display_mounts(&part.mount_points)
         ))
     } else if disk.read_only || part.read_only {
         Some(format!("{} is read-only", part.name))
@@ -1694,12 +1918,13 @@ pub fn actions_for_volume(volume: &Volume) -> Vec<ActionDescriptor> {
     let perm = if volume.is_system() {
         Permission::Denied(format!(
             "{} is a system mount and must stay mounted",
-            volume.mount_point
+            escape_mount_display(&volume.mount_point)
         ))
     } else if !clean_block_source(&volume.source) {
         Permission::Denied(format!(
             "{} is not a plain block-device mount (source {})",
-            volume.mount_point, volume.source
+            escape_mount_display(&volume.mount_point),
+            escape_mount_display(&volume.source)
         ))
     } else {
         Permission::RequiresConfirmation
@@ -1712,7 +1937,8 @@ pub fn actions_for_volume(volume: &Volume) -> Vec<ActionDescriptor> {
         requires_typed_confirmation: false,
         explanation: format!(
             "Unmount {} ({}) via udisksctl (polkit decides).",
-            volume.mount_point, volume.source
+            escape_mount_display(&volume.mount_point),
+            escape_mount_display(&volume.source)
         ),
     }]
 }
@@ -1825,12 +2051,54 @@ pub fn udisks_block_object_path(device_name: &str) -> Option<String> {
     Some(out)
 }
 
+/// Byte limit for a filesystem label, or `None` when the
+/// filesystem is unknown/unrecognised — then label rules cannot
+/// be verified and a label change must be refused, not guessed.
+pub fn label_limit_bytes(filesystem: Option<&str>) -> Option<usize> {
+    match filesystem.map(|f| f.to_ascii_lowercase()).as_deref() {
+        Some("vfat" | "fat" | "fat12" | "fat16" | "fat32") => Some(11),
+        // exFAT volume labels hold 11 UTF-16 code units.
+        Some("exfat") => Some(11),
+        Some("ext2" | "ext3" | "ext4") => Some(16),
+        Some("xfs") => Some(12),
+        Some("ntfs") => Some(32),
+        Some("btrfs") => Some(256),
+        Some("f2fs") => Some(512),
+        Some("jfs" | "reiserfs") => Some(16),
+        Some("nilfs2") => Some(80),
+        _ => None,
+    }
+}
+
+fn is_fat_or_ntfs(filesystem: Option<&str>) -> bool {
+    matches!(
+        filesystem.map(|f| f.to_ascii_lowercase()).as_deref(),
+        Some("vfat" | "fat" | "fat12" | "fat16" | "fat32" | "exfat" | "ntfs")
+    )
+}
+
 /// Validate a proposed filesystem label against the target
-/// filesystem's real limits. Returns the trimmed label.
+/// filesystem's real limits. Returns the trimmed label. Unknown
+/// filesystems are refused: their rules cannot be verified.
 pub fn validate_label(filesystem: Option<&str>, label: &str) -> Result<String, String> {
+    let Some(max_bytes) = label_limit_bytes(filesystem) else {
+        return Err(format!(
+            "filesystem {} is unknown; refusing to change its label \
+             without verified label rules",
+            filesystem.unwrap_or("(unknown)")
+        ));
+    };
     let label = label.trim();
     if label.is_empty() {
         return Err("label must not be empty".into());
+    }
+    if label == "." || label == ".." {
+        return Err("label must not be \".\" or \"..\"".into());
+    }
+    if label.starts_with('-') {
+        // Option-shaped labels are refused everywhere: some tool
+        // in the chain will eventually parse one as a flag.
+        return Err("label must not start with '-'".into());
     }
     if label
         .chars()
@@ -1838,14 +2106,28 @@ pub fn validate_label(filesystem: Option<&str>, label: &str) -> Result<String, S
     {
         return Err("label contains control, format, or path characters".into());
     }
-    let max_bytes = match filesystem.map(|f| f.to_ascii_lowercase()).as_deref() {
-        Some("vfat" | "fat" | "fat32" | "exfat") => 11,
-        Some("ext2" | "ext3" | "ext4") => 16,
-        Some("xfs") => 12,
-        Some("ntfs") => 32,
-        Some("btrfs") => 256,
-        _ => 64,
-    };
+    if is_fat_or_ntfs(filesystem) {
+        if let Some(c) = label
+            .chars()
+            .find(|c| matches!(c, '*' | '?' | '<' | '>' | '|' | ':' | '"'))
+        {
+            return Err(format!("label contains {c:?}, illegal in FAT/NTFS labels"));
+        }
+        if label.ends_with('.') {
+            return Err("FAT/NTFS labels must not end with '.'".into());
+        }
+        // Windows reserved device names, with or without an
+        // extension ("CON", "con.txt", "LPT1" ...).
+        let stem = label.split('.').next().unwrap_or(label);
+        let upper = stem.to_ascii_uppercase();
+        let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || (upper.len() == 4
+                && (upper.starts_with("COM") || upper.starts_with("LPT"))
+                && upper.as_bytes()[3].is_ascii_digit());
+        if reserved {
+            return Err(format!("{stem:?} is a reserved device name"));
+        }
+    }
     if label.len() > max_bytes {
         return Err(format!(
             "label is {} bytes; {} allows at most {max_bytes}",
@@ -1856,6 +2138,38 @@ pub fn validate_label(filesystem: Option<&str>, label: &str) -> Result<String, S
     Ok(label.to_string())
 }
 
+/// Classify a UDisks2 Filesystem reply by its exact expected
+/// shape: `Check` returns exactly one Bool, `SetLabel` returns
+/// nothing. Anything else is a failure, never a success — a
+/// reply we cannot interpret proves nothing about the device.
+#[cfg(unix)]
+fn udisks_reply_outcome(
+    method: &str,
+    label: Option<&str>,
+    reply: &[platform::dbus::Value],
+) -> Result<String, ActionError> {
+    use platform::dbus::Value as V;
+    match (method, reply) {
+        ("Check", [V::Bool(true)]) => {
+            Ok("Filesystem check passed (UDisks2 Check: consistent)".into())
+        }
+        ("Check", [V::Bool(false)]) => Err(ActionError::ExecutionFailed(
+            "filesystem check reported inconsistencies (UDisks2 Check returned false); \
+             repair is not run automatically"
+                .into(),
+        )),
+        ("SetLabel", []) => Ok(format!(
+            "Label set to {:?} via UDisks2",
+            label.unwrap_or_default()
+        )),
+        _ => Err(ActionError::ExecutionFailed(format!(
+            "UDisks2 {method} returned an unexpected reply shape ({} value(s)); \
+             treating it as failure",
+            reply.len()
+        ))),
+    }
+}
+
 #[cfg(unix)]
 fn run_udisks_filesystem_call(
     object_path: &str,
@@ -1864,13 +2178,14 @@ fn run_udisks_filesystem_call(
 ) -> Result<String, ActionError> {
     use platform::dbus::Value as V;
     use std::time::Duration;
-    let addresses = match std::env::var("DBUS_SYSTEM_BUS_ADDRESS") {
-        Ok(addr) if !addr.is_empty() => platform::dbus_client::parse_bus_addresses(&addr)
-            .map_err(|e| ActionError::ExecutionFailed(format!("bad system bus address: {e}")))?,
-        _ => vec![platform::dbus_client::BusAddress::UnixPath(
-            "/run/dbus/system_bus_socket".into(),
-        )],
-    };
+    // Always the default system bus address. The
+    // DBUS_SYSTEM_BUS_ADDRESS environment override is ignored on
+    // purpose: an inherited environment must not be able to
+    // redirect privileged filesystem calls to a fake bus that
+    // answers "success".
+    let addresses = vec![platform::dbus_client::BusAddress::UnixPath(
+        "/run/dbus/system_bus_socket".into(),
+    )];
     let mut conn = platform::dbus_client::Connection::connect_any(&addresses).map_err(|e| {
         ActionError::ExecutionFailed(format!(
             "no system bus for UDisks2 ({e}); is dbus/udisks2 installed?"
@@ -1898,20 +2213,7 @@ fn run_udisks_filesystem_call(
             timeout,
         )
         .map_err(|e| ActionError::ExecutionFailed(format!("UDisks2 {method} failed: {e}")))?;
-    Ok(match (method, reply.first()) {
-        ("Check", Some(V::Bool(true))) => {
-            "Filesystem check passed (UDisks2 Check: consistent)".into()
-        }
-        ("Check", Some(V::Bool(false))) => {
-            return Err(ActionError::ExecutionFailed(
-                "filesystem check reported inconsistencies (UDisks2 Check returned false); \
-                 repair is not run automatically"
-                    .into(),
-            ))
-        }
-        ("SetLabel", _) => format!("Label set to {:?} via UDisks2", label.unwrap_or_default()),
-        _ => format!("UDisks2 {method} succeeded"),
-    })
+    udisks_reply_outcome(method, label, &reply)
 }
 
 #[cfg(not(unix))]
@@ -2003,7 +2305,14 @@ impl AuditLog {
                 )
             })
             .collect();
-        format!("[{}]", items.join(","))
+        // Object, not a bare array: the dropped count is part of
+        // the audit record, so a truncated log cannot masquerade
+        // as a complete one.
+        format!(
+            "{{\"dropped\":{},\"entries\":[{}]}}",
+            self.dropped,
+            items.join(",")
+        )
     }
 }
 
@@ -2037,9 +2346,12 @@ pub struct TargetIdentity {
     /// Volume mount source (volumes only).
     pub source: Option<String>,
     /// Partition layout fingerprint (disks only): one
-    /// `name:size:start:label:uuid` entry per partition, sorted.
-    /// A repartitioned disk under the same kernel name is a
-    /// different target.
+    /// length-prefixed-field entry per partition, sorted. Fields
+    /// are length-prefixed so values containing the separator
+    /// (a label `a:b` vs label `a` + uuid `b:...`) can never
+    /// collide into the same fingerprint. A repartitioned or
+    /// relabelled disk under the same kernel name is a different
+    /// target.
     pub layout: Vec<String>,
 }
 
@@ -2047,6 +2359,47 @@ fn sorted_mounts(m: &[String]) -> Vec<String> {
     let mut v = m.to_vec();
     v.sort();
     v.dedup();
+    v
+}
+
+/// Length-prefixed field encoding for fingerprints: `len:value`,
+/// with `None` as `-` (distinct from `Some("")` = `0:`).
+fn lp_field(v: Option<&str>) -> String {
+    match v {
+        Some(s) => format!("{}:{}", s.len(), s),
+        None => "-".to_string(),
+    }
+}
+
+fn layout_fingerprint(disk: &Disk) -> Vec<String> {
+    let mut v: Vec<String> = disk
+        .partitions
+        .iter()
+        .map(|p| {
+            let mounts = sorted_mounts(&p.mount_points);
+            let mut entry = String::new();
+            for field in [
+                lp_field(Some(&p.name)),
+                lp_field(Some(&p.size_bytes.to_string())),
+                lp_field(p.start_sector.map(|n| n.to_string()).as_deref()),
+                lp_field(p.number.map(|n| n.to_string()).as_deref()),
+                lp_field(p.filesystem.as_deref()),
+                lp_field(p.label.as_deref()),
+                lp_field(p.uuid.as_deref()),
+                lp_field(Some(if p.read_only { "ro" } else { "rw" })),
+                lp_field(Some(&mounts.len().to_string())),
+            ] {
+                entry.push_str(&field);
+                entry.push('|');
+            }
+            for m in &mounts {
+                entry.push_str(&lp_field(Some(m)));
+                entry.push('|');
+            }
+            entry
+        })
+        .collect();
+    v.sort();
     v
 }
 
@@ -2109,8 +2462,19 @@ pub fn capture_target_identity(
             number: u32::try_from(disk.partitions.len()).ok(),
             start_sector: None,
             filesystem: disk.filesystem.clone(),
-            label: None,
-            uuid: None,
+            // Label/UUID where the model carries them: a
+            // single-partition disk's filesystem identity. (A
+            // partition-less device's label/uuid are not in the
+            // snapshot model; its layout/mount/model fields still
+            // bind the confirmation.)
+            label: match disk.partitions.as_slice() {
+                [only] => only.label.clone(),
+                _ => None,
+            },
+            uuid: match disk.partitions.as_slice() {
+                [only] => only.uuid.clone(),
+                _ => None,
+            },
             mount_points: sorted_mounts(
                 &disk
                     .mount_points
@@ -2124,42 +2488,83 @@ pub fn capture_target_identity(
                     .collect::<Vec<_>>(),
             ),
             source: None,
-            layout: {
-                let mut v: Vec<String> = disk
-                    .partitions
-                    .iter()
-                    .map(|p| {
-                        format!(
-                            "{}:{}:{}:{}:{}",
-                            p.name,
-                            p.size_bytes,
-                            p.start_sector.map(|n| n.to_string()).unwrap_or_default(),
-                            p.label.as_deref().unwrap_or(""),
-                            p.uuid.as_deref().unwrap_or("")
-                        )
-                    })
-                    .collect();
-                v.sort();
-                v
-            },
+            layout: layout_fingerprint(disk),
         });
     }
     if let Some(v) = vol_hits.first() {
+        // Bind the volume to its device where the snapshot can:
+        // a unique partition/disk mounted here from this source
+        // contributes size/model/label/UUID. Several matches
+        // (stacked mounts, duplicate mapper names) are ambiguous
+        // and refuse; no match leaves those fields unknown.
+        let part_matches: Vec<(&Disk, &Partition)> = snapshot
+            .disks
+            .iter()
+            .flat_map(|d| d.partitions.iter().map(move |p| (d, p)))
+            .filter(|(_, p)| {
+                p.mount_points.contains(&v.mount_point) && v.source == format!("/dev/{}", p.name)
+            })
+            .collect();
+        let disk_matches: Vec<&Disk> = snapshot
+            .disks
+            .iter()
+            .filter(|d| {
+                d.mount_points.contains(&v.mount_point)
+                    && (v.source == d.device_path() || v.source == format!("/dev/{}", d.name))
+            })
+            .collect();
+        if part_matches.len() + disk_matches.len() > 1 {
+            return Err(ActionError::Denied(format!(
+                "volume {id:?} matches multiple devices in this snapshot; refusing to guess"
+            )));
+        }
+        let (parent, size_bytes, model, vendor, mapper_name, removable, label, uuid) =
+            if let Some((disk, part)) = part_matches.first() {
+                (
+                    Some(disk.name.clone()),
+                    part.size_bytes,
+                    disk.model.clone(),
+                    disk.vendor.clone(),
+                    disk.mapper_name.clone(),
+                    Some(disk.removable),
+                    part.label.clone(),
+                    part.uuid.clone(),
+                )
+            } else if let Some(disk) = disk_matches.first() {
+                (
+                    None,
+                    disk.size_bytes,
+                    disk.model.clone(),
+                    disk.vendor.clone(),
+                    disk.mapper_name.clone(),
+                    Some(disk.removable),
+                    match disk.partitions.as_slice() {
+                        [only] => only.label.clone(),
+                        _ => None,
+                    },
+                    match disk.partitions.as_slice() {
+                        [only] => only.uuid.clone(),
+                        _ => None,
+                    },
+                )
+            } else {
+                (None, 0, None, None, None, None, None, None)
+            };
         return Ok(TargetIdentity {
             target_id: id.to_string(),
             target_kind: "volume",
-            parent: None,
-            size_bytes: 0,
-            model: None,
-            vendor: None,
-            mapper_name: None,
-            removable: None,
+            parent,
+            size_bytes,
+            model,
+            vendor,
+            mapper_name,
+            removable,
             read_only: v.read_only,
             number: None,
             start_sector: None,
             filesystem: Some(v.filesystem.clone()),
-            label: None,
-            uuid: None,
+            label,
+            uuid,
             mount_points: vec![v.mount_point.clone()],
             source: Some(v.source.clone()),
             layout: Vec::new(),
@@ -2286,7 +2691,15 @@ impl DiskManager {
             .iter()
             .filter(|d| d.health.needs_attention())
             .count();
-        format!("{disks} disks, {parts} partitions, {vols} mounted volumes, {attention} needing attention")
+        let incomplete = if self.snapshot.mount_knowledge_complete() {
+            ""
+        } else {
+            ", mount knowledge incomplete (mutations refused)"
+        };
+        format!(
+            "{disks} disks, {parts} partitions, {vols} mounted volumes, \
+             {attention} needing attention{incomplete}"
+        )
     }
     pub fn list_disks(&self) -> &[Disk] {
         &self.snapshot.disks
@@ -2310,6 +2723,151 @@ impl DiskManager {
         }
         self.snapshot.usage_at(id)
     }
+    /// Reason every mutation on `id` must fail closed, if any:
+    /// incomplete mount knowledge (absence of a mount is unknown,
+    /// not unmounted) or a duplicate mapper name (the device
+    /// path cannot be attributed to one device).
+    fn mutation_block_reason(&self, id: &str) -> Option<String> {
+        if !self.snapshot.mount_knowledge_complete() {
+            let detail = self
+                .snapshot
+                .warnings
+                .iter()
+                .find(|w| w.starts_with(MOUNT_KNOWLEDGE_INCOMPLETE_PREFIX))
+                .cloned()
+                .unwrap_or_default();
+            return Some(format!(
+                "mount knowledge is incomplete ({detail}); refusing to treat \
+                 unlisted mounts as unmounted"
+            ));
+        }
+        let mapper_of_target: Option<&str> = if let Some((disk, _)) = self.get_partition(id) {
+            disk.mapper_name.as_deref()
+        } else if let Some(disk) = self.get_disk(id) {
+            disk.mapper_name.as_deref()
+        } else if let Some(v) = self.snapshot.volumes.iter().find(|v| v.mount_point == id) {
+            v.source.strip_prefix("/dev/mapper/")
+        } else {
+            None
+        };
+        if let Some(mapper) = mapper_of_target {
+            let claims = self
+                .snapshot
+                .disks
+                .iter()
+                .filter(|d| d.mapper_name.as_deref() == Some(mapper))
+                .count();
+            if claims > 1 {
+                return Some(format!(
+                    "mapper name {mapper:?} is claimed by {claims} devices; \
+                     refusing ambiguous attribution"
+                ));
+            }
+        }
+        None
+    }
+
+    /// Reason an unmount of `id` cannot name one mount: the
+    /// device is mounted at several points, or several devices
+    /// are stacked on the point (udisksctl -b names a device,
+    /// never a mount point or a layer).
+    fn unmount_block_reason(&self, id: &str) -> Option<String> {
+        if let Some((_, part)) = self.get_partition(id) {
+            let distinct: std::collections::HashSet<&String> = part.mount_points.iter().collect();
+            if distinct.len() > 1 {
+                return Some(format!(
+                    "{} is mounted at {} places ({}); unmount cannot name one mount point",
+                    part.name,
+                    distinct.len(),
+                    display_mounts(&part.mount_points)
+                ));
+            }
+            if let Some(point) = part.mount_points.first() {
+                let others = self
+                    .snapshot
+                    .disks
+                    .iter()
+                    .flat_map(|d| {
+                        d.partitions
+                            .iter()
+                            .filter(|p| p.name != part.name)
+                            .map(|p| p.mount_points.contains(point))
+                            .chain(std::iter::once(d.mount_points.contains(point)))
+                    })
+                    .filter(|hit| *hit)
+                    .count();
+                if others > 0 {
+                    return Some(format!(
+                        "{} is stacked with another device on {}; \
+                         unmount cannot name one layer",
+                        part.name,
+                        escape_mount_display(point)
+                    ));
+                }
+            }
+            return None;
+        }
+        if let Some(disk) = self.get_disk(id) {
+            let distinct: std::collections::HashSet<&String> = disk.mount_points.iter().collect();
+            if distinct.len() > 1 {
+                return Some(format!(
+                    "{} is mounted at {} places ({}); unmount cannot name one mount point",
+                    disk.name,
+                    distinct.len(),
+                    display_mounts(&disk.mount_points)
+                ));
+            }
+            return None;
+        }
+        if let Some(v) = self.snapshot.volumes.iter().find(|v| v.mount_point == id) {
+            let same_source_points: std::collections::HashSet<&String> = self
+                .snapshot
+                .volumes
+                .iter()
+                .filter(|o| o.source == v.source)
+                .map(|o| &o.mount_point)
+                .collect();
+            if same_source_points.len() > 1 {
+                return Some(format!(
+                    "{} is mounted at {} places; unmount cannot name one mount point",
+                    escape_mount_display(&v.source),
+                    same_source_points.len()
+                ));
+            }
+            // Device-side state sees shadowed/file-bind mounts the
+            // de-duplicated volume list does not.
+            let device_points: Vec<&Vec<String>> = self
+                .snapshot
+                .disks
+                .iter()
+                .flat_map(|d| {
+                    d.partitions
+                        .iter()
+                        .map(|p| &p.mount_points)
+                        .chain(std::iter::once(&d.mount_points))
+                })
+                .filter(|pts| pts.contains(&v.mount_point))
+                .collect();
+            if device_points
+                .iter()
+                .any(|pts| pts.iter().collect::<std::collections::HashSet<_>>().len() > 1)
+            {
+                return Some(format!(
+                    "the device at {} has multiple mount points; \
+                     unmount cannot name one mount point",
+                    escape_mount_display(&v.mount_point)
+                ));
+            }
+            if device_points.len() > 1 {
+                return Some(format!(
+                    "multiple devices are stacked on {}; unmount cannot name one layer",
+                    escape_mount_display(&v.mount_point)
+                ));
+            }
+        }
+        None
+    }
+
     /// Actions for a disk, partition, or mount point id.
     pub fn actions_for(&self, id: &str) -> Result<Vec<ActionDescriptor>, ActionError> {
         // Wrong-target guard: an id naming more than one disk,
@@ -2336,16 +2894,29 @@ impl DiskManager {
                  {part_hits} partition(s), {vol_hits} volume(s)); refusing to guess"
             )));
         }
-        if let Some((disk, part)) = self.get_partition(id) {
-            return Ok(actions_for_partition(disk, part));
+        let mut actions = if let Some((disk, part)) = self.get_partition(id) {
+            actions_for_partition(disk, part)
+        } else if let Some(disk) = self.get_disk(id) {
+            actions_for_disk(disk)
+        } else if let Some(v) = self.snapshot.volumes.iter().find(|v| v.mount_point == id) {
+            actions_for_volume(v)
+        } else {
+            return Err(ActionError::UnknownTarget(id.to_string()));
+        };
+        if let Some(reason) = self.mutation_block_reason(id) {
+            for a in &mut actions {
+                if a.kind != ActionKind::Refresh {
+                    a.permission = Permission::Denied(reason.clone());
+                }
+            }
+        } else if let Some(reason) = self.unmount_block_reason(id) {
+            for a in &mut actions {
+                if a.kind == ActionKind::Unmount {
+                    a.permission = Permission::Denied(reason.clone());
+                }
+            }
         }
-        if let Some(disk) = self.get_disk(id) {
-            return Ok(actions_for_disk(disk));
-        }
-        if let Some(v) = self.snapshot.volumes.iter().find(|v| v.mount_point == id) {
-            return Ok(actions_for_volume(v));
-        }
-        Err(ActionError::UnknownTarget(id.to_string()))
+        Ok(actions)
     }
 
     /// Validate a request and return its plan without running it.
@@ -2389,6 +2960,16 @@ impl DiskManager {
                 summary: "Refresh disk snapshot".into(),
                 transport: PlanTransport::Argv,
             });
+        }
+        // Fail closed before anything else: incomplete mount
+        // knowledge / ambiguous mapper / unnameable unmount.
+        if let Some(reason) = self.mutation_block_reason(&req.target_id) {
+            return Err(ActionError::Denied(reason));
+        }
+        if req.kind == ActionKind::Unmount {
+            if let Some(reason) = self.unmount_block_reason(&req.target_id) {
+                return Err(ActionError::Denied(reason));
+            }
         }
         let descriptor = self
             .actions_for(&req.target_id)?
@@ -2555,11 +3136,24 @@ impl DiskManager {
             return Err(err);
         }
         // Identity confirmed against the current snapshot, before
-        // any re-sample replaces it.
+        // any re-sample replaces it. Unknown/ambiguous targets
+        // are audited like every other refused attempt.
         let expected_identity = if req.kind == ActionKind::Refresh {
             None
         } else {
-            Some(capture_target_identity(&self.snapshot, &req.target_id)?)
+            match capture_target_identity(&self.snapshot, &req.target_id) {
+                Ok(identity) => Some(identity),
+                Err(e) => {
+                    self.audit.record(
+                        &req.actor,
+                        req.kind.id(),
+                        &req.target_id,
+                        "refused",
+                        &e.to_string(),
+                    );
+                    return Err(e);
+                }
+            }
         };
         let plan = self.plan(req)?;
         if req.dry_run {
@@ -2664,32 +3258,72 @@ fn check_typed_confirmation(req: &ActionRequest) -> Result<(), ActionError> {
     }
 }
 
+/// Cap + sanitize subprocess output before it reaches a status
+/// line, an audit entry, or an agent: control/bidi/format
+/// characters are stripped (newline/tab kept), length is capped
+/// with an explicit marker.
+fn sanitize_subprocess_output(bytes: &[u8]) -> String {
+    const CAP: usize = 8192;
+    let text = String::from_utf8_lossy(bytes);
+    let mut out = String::new();
+    let mut truncated = false;
+    for c in text.chars() {
+        if c == '\n' || c == '\t' || (!c.is_control() && !is_format_spoof(c)) {
+            if out.chars().count() >= CAP {
+                truncated = true;
+                break;
+            }
+            out.push(c);
+        }
+    }
+    let mut out = out.trim().to_string();
+    if truncated {
+        out.push_str("\n[output capped]");
+    }
+    out
+}
+
 fn run_argv(argv: &[String]) -> Result<String, ActionError> {
     let (prog, args) = argv.split_first().expect("argv checked non-empty");
     // udisksctl may wait on polkit auth: generous deadline, bounded
     // drained output, pinned PATH/cleared env (session bus kept).
-    match run_bounded_cmd(prog, args, std::time::Duration::from_secs(120), 1024 * 1024) {
+    match run_bounded_cmd(prog, args, std::time::Duration::from_secs(120), 64 * 1024) {
         Ok(o) if o.timed_out => Err(ActionError::ExecutionFailed(format!(
-            "{prog} timed out after 120s"
+            "{prog} timed out after 120s{}",
+            if o.truncated {
+                " (output was truncated)"
+            } else {
+                ""
+            }
         ))),
         Ok(o) if o.status.success() => {
-            let out = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            Ok(if out.is_empty() {
+            let out = sanitize_subprocess_output(&o.stdout);
+            let mut result = if out.is_empty() {
                 format!("{} succeeded", argv.join(" "))
             } else {
                 out
-            })
+            };
+            if o.truncated {
+                // Surface truncation: the visible output is not
+                // the whole of what the helper said.
+                result.push_str("\n[helper output truncated at 64 KiB]");
+            }
+            Ok(result)
         }
         Ok(o) => {
-            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
-            let out = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            Err(ActionError::ExecutionFailed(if !err.is_empty() {
+            let err = sanitize_subprocess_output(&o.stderr);
+            let out = sanitize_subprocess_output(&o.stdout);
+            let mut msg = if !err.is_empty() {
                 err
             } else if !out.is_empty() {
                 out
             } else {
                 format!("{} exited with {}", prog, o.status)
-            }))
+            };
+            if o.truncated {
+                msg.push_str("\n[helper output truncated at 64 KiB]");
+            }
+            Err(ActionError::ExecutionFailed(msg))
         }
         Err(e) => Err(ActionError::ExecutionFailed(format!(
             "could not run {prog} ({e}); is udisks2 installed?"
@@ -2709,7 +3343,28 @@ pub fn json_str(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            // C0, DEL, C1, line/paragraph separators, and the
+            // bidi/format-spoof set are escaped: raw, they break
+            // log lines and let a label impersonate another
+            // string in terminals and JSON viewers.
+            c if (c as u32) < 0x20
+                || (0x7f..=0x9f).contains(&(c as u32))
+                || matches!(c, '\u{2028}' | '\u{2029}')
+                || is_format_spoof(c) =>
+            {
+                let n = c as u32;
+                if n <= 0xffff {
+                    out.push_str(&format!("\\u{n:04x}"));
+                } else {
+                    // JSON \u escapes are UTF-16 code units.
+                    let v = n - 0x1_0000;
+                    out.push_str(&format!(
+                        "\\u{:04x}\\u{:04x}",
+                        0xd800 + (v >> 10),
+                        0xdc00 + (v & 0x3ff)
+                    ));
+                }
+            }
             c => out.push(c),
         }
     }
@@ -2804,9 +3459,10 @@ pub fn snapshot_to_json(snap: &DiskSnapshot) -> String {
         })
         .collect();
     format!(
-        "{{\"note\":{},\"warnings\":{},\"total_capacity_bytes\":{},\"disks\":[{}],\"volumes\":[{}]}}",
+        "{{\"note\":{},\"warnings\":{},\"mount_knowledge_complete\":{},\"total_capacity_bytes\":{},\"disks\":[{}],\"volumes\":[{}]}}",
         json_str(&snap.note),
         json_str_list(&snap.warnings),
+        snap.mount_knowledge_complete(),
         snap.total_capacity_bytes(),
         disks.join(","),
         volumes.join(","),
@@ -2853,10 +3509,24 @@ pub fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<
     .collect()
 }
 
-/// Refuse a render destination written through a symlink: the file
-/// itself and every existing parent component must be plain
-/// (macOS canonical /tmp, /var, /etc links exempt).
+/// Refuse a render destination that is not a new `.png` file, or
+/// is written through a symlink: the file must not already exist
+/// and every existing parent component must be plain (macOS
+/// canonical /tmp, /var, /etc links exempt).
 pub fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
+    // A render destination is a new .png file: anything else
+    // (other extensions, an existing file, a hard link to a
+    // victim) is refused rather than clobbered.
+    let is_png = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+    if !is_png {
+        return Err(format!(
+            "refusing render destination without a .png extension: {}",
+            path.display()
+        ));
+    }
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(format!(
@@ -2864,6 +3534,21 @@ pub fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
                 path.display()
             ));
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if meta.nlink() != 1 {
+                return Err(format!(
+                    "refusing hard-linked render destination {} ({} links)",
+                    path.display(),
+                    meta.nlink()
+                ));
+            }
+        }
+        return Err(format!(
+            "refusing to overwrite existing render destination {}",
+            path.display()
+        ));
     }
     let mut cur = path.parent();
     while let Some(dir) = cur {
@@ -2899,43 +3584,104 @@ pub fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Write a render PNG through the destination guard; errors, never panics.
+/// Write a render PNG through the destination guard; errors,
+/// never panics. The destination must be a new `.png` file:
+/// bytes go to an O_EXCL temp file (mode 0600 on unix) in the
+/// same directory and are linked into place without clobbering,
+/// so a failed or raced write leaves no partial destination and
+/// never overwrites an existing file.
 pub fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
     let dest = std::path::Path::new(path);
     check_render_destination(dest)?;
-    if let Some(parent) = dest.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("create render parent: {e}"))?;
-            check_render_destination(dest)?;
+    let parent = match dest.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    };
+    std::fs::create_dir_all(&parent).map_err(|e| format!("create render parent: {e}"))?;
+    check_render_destination(dest)?;
+
+    // Unique temp name in the destination directory (same
+    // filesystem, so the final link is atomic). O_EXCL creation
+    // means a pre-planted symlink at the temp name is refused,
+    // never followed.
+    static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut temp_path = None;
+    let mut temp_file = None;
+    for _ in 0..64 {
+        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let candidate = parent.join(format!(
+            ".crabby-diskmgr-render-{}-{seq}-{nanos}.tmp",
+            std::process::id()
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(f) => {
+                temp_path = Some(candidate);
+                temp_file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("write screenshot png: {e}")),
         }
     }
-    // Open no-follow so a destination swapped to a symlink after
-    // the check cannot redirect the write; verify the handle is
-    // a regular file, then fsync.
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        #[cfg(target_os = "macos")]
-        let nofollow = 0x0100; // O_NOFOLLOW
-        #[cfg(not(target_os = "macos"))]
-        let nofollow = 0o400000; // O_NOFOLLOW (Linux)
-        opts.custom_flags(nofollow);
-    }
-    let mut f = opts
-        .open(dest)
-        .map_err(|e| format!("write screenshot png: {e}"))?;
-    if !f.metadata().map(|m| m.is_file()).unwrap_or(false) {
-        return Err(format!(
-            "refusing non-regular render destination {}",
-            dest.display()
-        ));
+    let (temp_path, mut f) = match (temp_path, temp_file) {
+        (Some(p), Some(f)) => (p, f),
+        _ => return Err("write screenshot png: could not create a temp file".into()),
+    };
+    let cleanup = |f: std::fs::File| {
+        drop(f);
+        let _ = std::fs::remove_file(&temp_path);
+    };
+    // The handle must be a plain single-link regular file.
+    let meta_ok = f.metadata().is_ok_and(|m| {
+        m.is_file() && {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                m.nlink() == 1
+            }
+            #[cfg(not(unix))]
+            {
+                true
+            }
+        }
+    });
+    if !meta_ok {
+        cleanup(f);
+        return Err("refusing non-regular render temp file".into());
     }
     use std::io::Write as _;
-    f.write_all(png)
-        .and_then(|()| f.sync_all())
-        .map_err(|e| format!("write screenshot png: {e}"))
+    if let Err(e) = f.write_all(png).and_then(|()| f.sync_all()) {
+        cleanup(f);
+        return Err(format!("write screenshot png: {e}"));
+    }
+    drop(f);
+    // Link into place: hard-link creation fails if the
+    // destination appeared since the check, so nothing is ever
+    // clobbered. Then drop the temp name (back to one link).
+    match std::fs::hard_link(&temp_path, dest) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&temp_path);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&temp_path);
+            Err(format!(
+                "refusing to overwrite render destination {}: {e}",
+                dest.display()
+            ))
+        }
+    }
 }
 
 /// In-memory audit retention cap (oldest dropped, counted).
@@ -3066,6 +3812,16 @@ pub fn read_bounded_text(path: &std::path::Path, cap: usize) -> Option<String> {
     read_bounded_bytes(path, cap).map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
+/// Like [`read_bounded_text`], plus whether the file was longer
+/// than `cap` (probed by reading cap+1 bytes): truncated input
+/// must be reported as incomplete, never parsed as whole.
+pub fn read_bounded_text_checked(path: &std::path::Path, cap: usize) -> Option<(String, bool)> {
+    let mut buf = read_bounded_bytes(path, cap.saturating_add(1))?;
+    let truncated = buf.len() > cap;
+    buf.truncate(cap);
+    Some((String::from_utf8_lossy(&buf).into_owned(), truncated))
+}
+
 /// Output of a bounded subprocess run.
 #[allow(dead_code)]
 #[derive(Debug)]
@@ -3123,17 +3879,42 @@ fn drain_capped<R: std::io::Read + Send + 'static>(
     rx
 }
 
+/// A candidate helper binary is trusted only when its canonical
+/// path is a root-owned, non-group/world-writable, executable
+/// regular file. A symlink into a user-writable location fails.
+#[cfg(unix)]
+fn trusted_prog_file(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::MetadataExt as _;
+    let canonical = std::fs::canonicalize(path).ok()?;
+    let meta = std::fs::metadata(&canonical).ok()?;
+    if meta.is_file() && meta.uid() == 0 && meta.mode() & 0o022 == 0 && meta.mode() & 0o111 != 0 {
+        Some(canonical)
+    } else {
+        None
+    }
+}
+
 /// Resolve a bare program name in trusted system dirs only.
 /// The child PATH is pinned, but `Command::new("udisksctl")`
 /// resolution must not depend on the parent's PATH either: a
 /// planted `~/bin/udisksctl` must never be the binary that
-/// talks to polkit. Absolute paths pass through (tests/tools);
+/// talks to polkit. `/usr/local` is deliberately not searched
+/// (locally installed, often user-writable on dev machines),
+/// and every candidate must be a root-owned, non-writable
+/// canonical executable. Absolute paths get the same check;
 /// relative paths with separators are refused.
 #[cfg(not(windows))]
 fn resolve_trusted_prog(prog: &str) -> std::io::Result<std::path::PathBuf> {
     let path = std::path::Path::new(prog);
     if path.is_absolute() {
-        return Ok(path.to_path_buf());
+        #[cfg(unix)]
+        if let Some(trusted) = trusted_prog_file(path) {
+            return Ok(trusted);
+        }
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refusing untrusted absolute program path {prog:?}"),
+        ));
     }
     if prog.contains('/') || prog.is_empty() {
         return Err(std::io::Error::new(
@@ -3141,22 +3922,20 @@ fn resolve_trusted_prog(prog: &str) -> std::io::Result<std::path::PathBuf> {
             format!("refusing relative program path {prog:?}"),
         ));
     }
-    for dir in [
-        "/usr/sbin",
-        "/sbin",
-        "/usr/bin",
-        "/bin",
-        "/usr/local/sbin",
-        "/usr/local/bin",
-    ] {
+    for dir in ["/usr/sbin", "/sbin", "/usr/bin", "/bin"] {
         let cand = std::path::Path::new(dir).join(prog);
+        #[cfg(unix)]
+        if let Some(trusted) = trusted_prog_file(&cand) {
+            return Ok(trusted);
+        }
+        #[cfg(not(unix))]
         if cand.is_file() {
             return Ok(cand);
         }
     }
     Err(std::io::Error::new(
         std::io::ErrorKind::NotFound,
-        format!("{prog} not found in trusted system directories"),
+        format!("{prog} not found as a trusted binary in system directories"),
     ))
 }
 
@@ -3494,6 +4273,11 @@ pub fn parse_args<I: Iterator<Item = String>>(it: I) -> Result<Args, String> {
         if v.is_empty() {
             return Err(format!("{name} needs a non-empty value"));
         }
+        // Separate values get the same length cap as inline
+        // `--flag=value` arguments (which the main loop caps).
+        if v.len() > 8192 {
+            return Err(format!("{name} value is oversized"));
+        }
         Ok(v)
     }
     let mut a = Args::default();
@@ -3559,6 +4343,29 @@ pub fn parse_args<I: Iterator<Item = String>>(it: I) -> Result<Args, String> {
             "--actions" => a.actions_for = Some(take_value(inline, &mut it, "--actions")?),
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
+    }
+    // Primary modes are mutually exclusive: silently picking one
+    // of --json/--render/--fstab/--table/--actions/--once/--help
+    // would hide that the caller asked for two different things.
+    // (--theme/--locale are modifiers, not modes.)
+    let modes: Vec<&str> = [
+        (a.help, "--help"),
+        (a.once, "--once"),
+        (a.json, "--json"),
+        (a.fstab, "--fstab"),
+        (a.render.is_some(), "--render"),
+        (a.table_for.is_some(), "--table"),
+        (a.actions_for.is_some(), "--actions"),
+    ]
+    .into_iter()
+    .filter(|(on, _)| *on)
+    .map(|(_, name)| name)
+    .collect();
+    if modes.len() > 1 {
+        return Err(format!(
+            "{} are mutually exclusive; give only one primary mode",
+            modes.join(" and ")
+        ));
     }
     Ok(a)
 }
@@ -3644,9 +4451,28 @@ fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
 /// fixed-Huffman DEFLATE compressor: screenshot-sized output with
 /// zero dependencies, readable by every PNG decoder.
 pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
+    // Checked dimensions/caps/exact pixel count: zero, huge, or
+    // mismatched input is an empty vec, never a panic or an
+    // unbounded allocation.
+    const MAX_DIM: u32 = 16_384;
+    const MAX_PIXELS: usize = 32 * 1024 * 1024;
+    if width == 0 || height == 0 || width > MAX_DIM || height > MAX_DIM {
+        return Vec::new();
+    }
     let (w, h) = (width as usize, height as usize);
-    let stride = w * 3;
-    let mut raw = Vec::with_capacity(h * (1 + stride));
+    let Some(pixel_count) = w.checked_mul(h) else {
+        return Vec::new();
+    };
+    if pixel_count > MAX_PIXELS || pixels.len() != pixel_count {
+        return Vec::new();
+    }
+    let Some(stride) = w.checked_mul(3) else {
+        return Vec::new();
+    };
+    let Some(raw_len) = h.checked_mul(stride + 1) else {
+        return Vec::new();
+    };
+    let mut raw = Vec::with_capacity(raw_len);
     let mut prev = vec![0u8; stride];
     for y in 0..h {
         let mut row = vec![0u8; stride];
@@ -4152,6 +4978,15 @@ mod tests {
         req.confirmed = true;
         assert!(matches!(mgr.plan(&req), Err(ActionError::Denied(_))));
         req.new_label = Some("  DATA  ".into());
+        // Unknown filesystem: label rules cannot be verified.
+        assert!(matches!(mgr.plan(&req), Err(ActionError::Denied(_))));
+        for d in &mut mgr.snapshot.disks {
+            for part in &mut d.partitions {
+                if part.name == "nvme0n1p3" {
+                    part.filesystem = Some("ext4".into());
+                }
+            }
+        }
         let plan = mgr.plan(&req).unwrap();
         assert!(matches!(
             plan.transport,
@@ -4246,14 +5081,15 @@ mod tests {
         let a = parse_args(["--theme", "dark", "--once"].into_iter().map(String::from)).unwrap();
         assert_eq!(a.theme, Some(ThemeChoice::Dark));
         assert!(a.once);
-        let a = parse_args(
+        let a = parse_args(["--render=/tmp/x.png"].into_iter().map(String::from)).unwrap();
+        assert_eq!(a.render.as_deref(), Some("/tmp/x.png"));
+        // Primary modes are mutually exclusive.
+        assert!(parse_args(
             ["--render=/tmp/x.png", "--json"]
                 .into_iter()
-                .map(String::from),
+                .map(String::from)
         )
-        .unwrap();
-        assert_eq!(a.render.as_deref(), Some("/tmp/x.png"));
-        assert!(a.json);
+        .is_err());
         let a = parse_args(["--actions", "sda1"].into_iter().map(String::from)).unwrap();
         assert_eq!(a.actions_for.as_deref(), Some("sda1"));
         assert!(parse_args(["--nope"].into_iter().map(String::from)).is_err());
@@ -4529,10 +5365,12 @@ mod proof90_tests {
         assert!(table::parse_fstab("UUID=x /mnt/../etc ext4 defaults 0 1\n").is_empty());
         assert!(table::parse_fstab("UUID=x // ext4 defaults 0 1\n").is_empty());
         assert_eq!(table::parse_fstab("UUID=x / ext4 defaults 0 1\n").len(), 1);
+        // Stacked mounts are retained in kernel order (last is
+        // the visible layer); device state must see both.
         let m = parse_proc_mounts("/dev/sda1 / ext4 ro 0 1\n/dev/sdb1 / ext4 rw 0 1\n");
-        assert_eq!(m.len(), 1, "{m:?}");
-        assert_eq!(m[0].source, "/dev/sdb1");
-        assert!(!m[0].read_only);
+        assert_eq!(m.len(), 2, "{m:?}");
+        assert_eq!(m[1].source, "/dev/sdb1");
+        assert!(!m[1].read_only);
     }
 }
 
@@ -4616,5 +5454,514 @@ mod proof168_tests {
         ] {
             assert!(parse_proc_mounts(bad).is_empty(), "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod audit_disk3_lib_tests {
+    use super::*;
+
+    fn disk(name: &str, mapper: Option<&str>, parts: Vec<Partition>) -> Disk {
+        Disk {
+            name: name.into(),
+            kind: classify_disk(name),
+            model: None,
+            vendor: None,
+            mapper_name: mapper.map(str::to_string),
+            size_bytes: 1 << 30,
+            removable: false,
+            read_only: false,
+            rotational: None,
+            partitions: parts,
+            mount_points: Vec::new(),
+            filesystem: None,
+            usage: None,
+            health: Health::Unknown("fixture".into()),
+        }
+    }
+
+    fn part(name: &str, parent: &str, mounts: &[&str]) -> Partition {
+        Partition {
+            name: name.into(),
+            parent: parent.into(),
+            size_bytes: 1 << 29,
+            filesystem: Some("ext4".into()),
+            mount_points: mounts.iter().map(|m| m.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn mount_knowledge_incomplete_fails_closed() {
+        // Over the record cap, and unparseable records: incomplete.
+        let many = "/dev/sda1 /mnt/x ext4 rw 0 0\n".repeat(MAX_MOUNT_RECORDS + 1);
+        let (_, complete) = parse_proc_mounts_checked(&many);
+        assert!(!complete);
+        let (_, complete) = parse_proc_mounts_checked("/dev/sda1 / ext4 rw 0 1\nnot a record\n");
+        assert!(!complete);
+        let (_, complete) = parse_proc_mounts_checked("/dev/sda1 / ext4 rw 0 1\n");
+        assert!(complete);
+
+        // Tab/newline mount points are retained exactly, escaped
+        // only for display.
+        let (mounts, complete) =
+            parse_proc_mounts_checked("/dev/sdb1 /run/media/a\\011b\\012c ext4 rw 0 0\n");
+        assert!(complete);
+        assert_eq!(mounts[0].mount_point, "/run/media/a\tb\nc");
+        assert_eq!(
+            escape_mount_display(&mounts[0].mount_point),
+            "/run/media/a\\011b\\012c"
+        );
+
+        // Incomplete snapshot: every mutation denied, never
+        // read as "unmounted".
+        let mut snap = DiskSnapshot {
+            disks: vec![disk("sdb", None, vec![part("sdb1", "sdb", &[])])],
+            ..Default::default()
+        };
+        snap.mark_mount_knowledge_incomplete("/proc/mounts is unreadable");
+        assert!(!snap.mount_knowledge_complete());
+        assert!(snapshot_to_json(&snap).contains("\"mount_knowledge_complete\":false"));
+        let mut mgr = DiskManager::with_snapshot(snap);
+        for kind in [
+            ActionKind::Mount,
+            ActionKind::Unmount,
+            ActionKind::CheckFilesystem,
+            ActionKind::ChangeLabel,
+        ] {
+            let mut req = ActionRequest::new(kind, "sdb1", "test");
+            req.confirmed = true;
+            req.new_label = Some("DATA".into());
+            assert!(
+                matches!(mgr.plan(&req), Err(ActionError::Denied(_))),
+                "{kind:?} must fail closed"
+            );
+        }
+        assert!(mgr
+            .actions_for("sdb1")
+            .unwrap()
+            .iter()
+            .all(|a| !a.permission.is_runnable()));
+
+        // Fresh sample turning incomplete refuses execution.
+        let good = DiskSnapshot {
+            disks: vec![disk(
+                "sdb",
+                None,
+                vec![part("sdb1", "sdb", &["/run/media/x"])],
+            )],
+            ..Default::default()
+        };
+        let mut mgr = DiskManager::with_snapshot(good.clone());
+        let mut req = ActionRequest::new(ActionKind::Unmount, "sdb1", "test");
+        req.confirmed = true;
+        let err = mgr
+            .execute_with_sampler(&req, || {
+                let mut s = good.clone();
+                s.mark_mount_knowledge_incomplete("truncated");
+                s
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("incomplete"), "{err}");
+    }
+
+    #[test]
+    fn bounded_read_detects_truncation_cap_plus_one() {
+        let dir = std::env::temp_dir().join(format!("crabby-disk3-bounded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mounts");
+        std::fs::write(&path, "12345").unwrap();
+        assert_eq!(
+            read_bounded_text_checked(&path, 5),
+            Some(("12345".into(), false))
+        );
+        assert_eq!(
+            read_bounded_text_checked(&path, 4),
+            Some(("1234".into(), true))
+        );
+        assert_eq!(read_bounded_text_checked(&dir.join("nope"), 4), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stacked_and_file_bind_mounts_retained_in_device_state() {
+        let devices = vec![
+            RawDevice {
+                name: "sda".into(),
+                size_bytes: 1 << 30,
+                partitions: vec![RawPartition {
+                    name: "sda1".into(),
+                    size_bytes: 1 << 29,
+                    start_sector: None,
+                    read_only: false,
+                }],
+                ..Default::default()
+            },
+            RawDevice {
+                name: "sdb".into(),
+                size_bytes: 1 << 30,
+                partitions: vec![RawPartition {
+                    name: "sdb1".into(),
+                    size_bytes: 1 << 29,
+                    start_sector: None,
+                    read_only: false,
+                }],
+                ..Default::default()
+            },
+        ];
+        // sda1 shadowed under sdb1 on /data, plus a file-bind of
+        // sda1 on a real file (this crate's Cargo.toml).
+        let file_bind = format!("{}/Cargo.toml", env!("CARGO_MANIFEST_DIR"));
+        let mounts = parse_proc_mounts(&format!(
+            "/dev/sda1 /data ext4 rw 0 0\n\
+             /dev/sdb1 /data ext4 rw 0 0\n\
+             /dev/sda1 {file_bind} ext4 rw 0 0\n"
+        ));
+        let snap = assemble_snapshot(devices, mounts, &HashMap::new(), &HashMap::new(), &|_| None);
+        let (_, a) = snap.find_partition("sda1").unwrap();
+        assert!(a.mount_points.contains(&"/data".to_string()), "{a:?}");
+        assert!(a.mount_points.contains(&file_bind), "{a:?}");
+        // Display volumes: topmost /data only, no file-bind row.
+        assert_eq!(snap.volumes.len(), 1);
+        assert_eq!(snap.volumes[0].source, "/dev/sdb1");
+    }
+
+    #[test]
+    fn layout_fingerprint_length_prefixed_no_colon_collision() {
+        let mk = |label: &str, uuid: &str| {
+            let mut p = part("sda1", "sda", &[]);
+            p.label = Some(label.into());
+            p.uuid = Some(uuid.into());
+            DiskSnapshot {
+                disks: vec![disk("sda", None, vec![p])],
+                ..Default::default()
+            }
+        };
+        // Colon-joined these would collide: "a:b" + "c" vs "a" + "b:c".
+        let one = capture_target_identity(&mk("a:b", "c"), "sda").unwrap();
+        let two = capture_target_identity(&mk("a", "b:c"), "sda").unwrap();
+        assert_ne!(one.layout, two.layout);
+        assert_eq!(one.label.as_deref(), Some("a:b"));
+        assert_eq!(one.uuid.as_deref(), Some("c"));
+        // Volume identity binds label/uuid via its device.
+        let mut p = part("sdb1", "sdb", &["/run/media/x"]);
+        p.label = Some("USB".into());
+        p.uuid = Some("1234-ABCD".into());
+        let snap = DiskSnapshot {
+            disks: vec![disk("sdb", None, vec![p])],
+            volumes: vec![Volume {
+                source: "/dev/sdb1".into(),
+                mount_point: "/run/media/x".into(),
+                filesystem: "exfat".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let vol = capture_target_identity(&snap, "/run/media/x").unwrap();
+        assert_eq!(vol.label.as_deref(), Some("USB"));
+        assert_eq!(vol.uuid.as_deref(), Some("1234-ABCD"));
+        assert_eq!(vol.parent.as_deref(), Some("sdb"));
+    }
+
+    #[test]
+    fn unmount_refused_for_multiple_mount_points() {
+        let snap = DiskSnapshot {
+            disks: vec![disk(
+                "sdb",
+                None,
+                vec![part("sdb1", "sdb", &["/run/media/a", "/mnt/b"])],
+            )],
+            volumes: vec![
+                Volume {
+                    source: "/dev/sdb1".into(),
+                    mount_point: "/run/media/a".into(),
+                    filesystem: "ext4".into(),
+                    ..Default::default()
+                },
+                Volume {
+                    source: "/dev/sdb1".into(),
+                    mount_point: "/mnt/b".into(),
+                    filesystem: "ext4".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let mut mgr = DiskManager::with_snapshot(snap);
+        for target in ["sdb1", "/run/media/a"] {
+            let mut req = ActionRequest::new(ActionKind::Unmount, target, "test");
+            req.confirmed = true;
+            assert!(
+                matches!(mgr.plan(&req), Err(ActionError::Denied(_))),
+                "{target}"
+            );
+            assert!(mgr
+                .actions_for(target)
+                .unwrap()
+                .iter()
+                .find(|a| a.kind == ActionKind::Unmount)
+                .is_some_and(|a| matches!(a.permission, Permission::Denied(_))));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn udisks_reply_exact_shape_only() {
+        use platform::dbus::Value as V;
+        assert!(udisks_reply_outcome("Check", None, &[V::Bool(true)]).is_ok());
+        assert!(udisks_reply_outcome("Check", None, &[V::Bool(false)]).is_err());
+        // Non-Bool / extra values / empty: failure, not success.
+        assert!(udisks_reply_outcome("Check", None, &[V::UInt32(1)]).is_err());
+        assert!(udisks_reply_outcome("Check", None, &[V::Bool(true), V::Bool(true)]).is_err());
+        assert!(udisks_reply_outcome("Check", None, &[]).is_err());
+        assert!(udisks_reply_outcome("SetLabel", Some("DATA"), &[]).is_ok());
+        assert!(udisks_reply_outcome("SetLabel", Some("DATA"), &[V::Bool(true)]).is_err());
+        assert!(udisks_reply_outcome("Repair", None, &[]).is_err());
+    }
+
+    #[test]
+    fn render_png_no_clobber_png_only_mode_0600() {
+        let base = std::env::temp_dir().join(format!("crabby-disk3-render-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let dest = base.join("shot.png");
+        assert!(write_render_png(dest.to_str().unwrap(), b"png-bytes").is_ok());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"png-bytes");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let meta = std::fs::metadata(&dest).unwrap();
+            assert_eq!(meta.mode() & 0o777, 0o600);
+            assert_eq!(meta.nlink(), 1);
+        }
+        // Existing destination refused, bytes intact, no temp left.
+        assert!(write_render_png(dest.to_str().unwrap(), b"evil").is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"png-bytes");
+        // Non-.png refused.
+        assert!(write_render_png(base.join("shot.txt").to_str().unwrap(), b"x").is_err());
+        assert!(write_render_png(base.join("shot").to_str().unwrap(), b"x").is_err());
+        #[cfg(unix)]
+        {
+            // Hard-linked destination refused; victim intact.
+            let victim = base.join("victim.png");
+            std::fs::write(&victim, b"keep").unwrap();
+            let linked = base.join("linked.png");
+            std::fs::hard_link(&victim, &linked).unwrap();
+            assert!(write_render_png(linked.to_str().unwrap(), b"evil").is_err());
+            assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(&base)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cli_modes_mutually_exclusive_and_values_capped() {
+        let parse = |v: &[&str]| parse_args(v.iter().map(|s| s.to_string()));
+        for combo in [
+            vec!["--json", "--once"],
+            vec!["--json", "--render", "x.png"],
+            vec!["--fstab", "--table", "/dev/sda"],
+            vec!["--actions", "sda1", "--once"],
+            vec!["--help", "--json"],
+            vec!["--help", "--render", "x.png"],
+            vec!["--table", "/dev/sda", "--actions", "sda1"],
+        ] {
+            assert!(parse(&combo).is_err(), "{combo:?}");
+        }
+        // Modifiers still combine with one mode.
+        assert!(parse(&["--theme", "dark", "--locale", "fr", "--json"]).is_ok());
+        // Separate flag values are length-capped like inline ones.
+        let big = "x".repeat(8193);
+        assert!(parse_args(["--render".to_string(), big.clone()].into_iter()).is_err());
+        assert!(parse_args([format!("--render={big}")].into_iter()).is_err());
+        assert!(parse_args(["--actions".to_string(), big].into_iter()).is_err());
+    }
+
+    #[test]
+    fn png_encoder_checked_and_partition_map_saturates() {
+        assert!(encode_png_argb(&[], 0, 10).is_empty());
+        assert!(encode_png_argb(&[], 10, 0).is_empty());
+        assert!(encode_png_argb(&[], u32::MAX, u32::MAX).is_empty());
+        assert!(encode_png_argb(&[0xff000000], 2, 1).is_empty());
+        assert!(encode_png_argb(&[0xff000000; 3], 2, 1).is_empty());
+        assert!(!encode_png_argb(&[0xff000000; 2], 2, 1).is_empty());
+        let mut d = disk(
+            "sda",
+            None,
+            vec![part("sda1", "sda", &[]), part("sda2", "sda", &[])],
+        );
+        d.size_bytes = u64::MAX;
+        d.partitions[0].size_bytes = u64::MAX;
+        d.partitions[1].size_bytes = u64::MAX;
+        let segs = partition_map(&d);
+        assert!(segs.iter().all(|s| s.fraction.is_finite()));
+    }
+
+    #[test]
+    fn duplicate_mapper_ambiguous_and_system_subtrees() {
+        let devices = vec![
+            RawDevice {
+                name: "dm-0".into(),
+                size_bytes: 1 << 30,
+                mapper_name: Some("vg-home".into()),
+                ..Default::default()
+            },
+            RawDevice {
+                name: "dm-1".into(),
+                size_bytes: 1 << 30,
+                mapper_name: Some("vg-home".into()),
+                ..Default::default()
+            },
+        ];
+        let mounts = parse_proc_mounts("/dev/mapper/vg-home /home ext4 rw 0 0\n");
+        let snap = assemble_snapshot(devices, mounts, &HashMap::new(), &HashMap::new(), &|_| None);
+        // Attributed to neither; warning recorded.
+        assert!(snap.disks.iter().all(|d| d.mount_points.is_empty()));
+        assert!(snap.warnings.iter().any(|w| w.contains("duplicate mapper")));
+        let mut mgr = DiskManager::with_snapshot(snap);
+        let mut req = ActionRequest::new(ActionKind::Mount, "dm-0", "test");
+        req.confirmed = true;
+        assert!(matches!(mgr.plan(&req), Err(ActionError::Denied(_))));
+
+        for sys in [
+            "/home/alice",
+            "/var/lib/docker",
+            "/root/data",
+            "/efi/boot",
+            "/home",
+            "/var",
+        ] {
+            assert!(is_system_mount(sys), "{sys}");
+        }
+        for removable in [
+            "/run/media/user/USB",
+            "/media/usb",
+            "/mnt/data",
+            "/media",
+            "/mnt",
+        ] {
+            assert!(!is_system_mount(removable), "{removable}");
+        }
+        // Prefix boundary: /home2 is not /home.
+        assert!(!is_system_mount("/home2/alice"));
+        assert!(!is_system_mount("/var2/lib"));
+    }
+
+    #[test]
+    fn label_validation_fat_ntfs_reserved_unknown() {
+        for c in ['*', '?', '<', '>', '|', ':', '"'] {
+            assert!(
+                validate_label(Some("vfat"), &format!("DA{c}TA")).is_err(),
+                "{c}"
+            );
+            assert!(
+                validate_label(Some("ntfs"), &format!("DA{c}TA")).is_err(),
+                "{c}"
+            );
+        }
+        for reserved in ["CON", "con.txt", "PRN", "AUX", "NUL", "COM1", "lpt9"] {
+            assert!(
+                validate_label(Some("ntfs"), reserved).is_err(),
+                "{reserved}"
+            );
+        }
+        for bad in [".", "..", "-DATA"] {
+            assert!(validate_label(Some("ext4"), bad).is_err(), "{bad}");
+            assert!(validate_label(Some("vfat"), bad).is_err(), "{bad}");
+        }
+        // Unknown filesystem refused outright.
+        assert!(validate_label(None, "DATA").is_err());
+        assert!(validate_label(Some("mysteryfs"), "DATA").is_err());
+        assert!(validate_label(Some("ext4"), "DATA").is_ok());
+        assert!(validate_label(Some("ntfs"), "My Disk").is_ok());
+    }
+
+    #[test]
+    fn audit_unknown_and_ambiguous_execute_recorded_dropped_in_json() {
+        let mut mgr = DiskManager::with_snapshot(DiskSnapshot::default());
+        let mut req = ActionRequest::new(ActionKind::Mount, "nope0", "test");
+        req.confirmed = true;
+        assert!(matches!(
+            mgr.execute_with_sampler(&req, DiskSnapshot::default),
+            Err(ActionError::UnknownTarget(_))
+        ));
+        assert_eq!(mgr.audit.entries().len(), 1);
+        assert_eq!(mgr.audit.entries()[0].outcome, "refused");
+
+        let snap = DiskSnapshot {
+            disks: vec![
+                disk("sda", None, vec![part("sda1", "sda", &[])]),
+                disk("sdb", None, vec![part("sda1", "sdb", &[])]),
+            ],
+            ..Default::default()
+        };
+        let mut mgr = DiskManager::with_snapshot(snap);
+        let mut req = ActionRequest::new(ActionKind::Mount, "sda1", "test");
+        req.confirmed = true;
+        assert!(mgr
+            .execute_with_sampler(&req, DiskSnapshot::default)
+            .is_err());
+        assert_eq!(mgr.audit.entries().len(), 1);
+
+        let mut log = AuditLog::new();
+        for _ in 0..(AUDIT_CAP + 3) {
+            log.record("a", "mount", "sda1", "refused", "x");
+        }
+        let json = log.to_json();
+        assert!(json.contains("\"dropped\":3"), "{json:.80}");
+        assert!(json.contains("\"entries\":["));
+    }
+
+    #[test]
+    fn json_str_escapes_del_c1_separators_bidi() {
+        let s = json_str("a\u{7f}b\u{85}c\u{2028}d\u{2029}e\u{202e}f\u{2066}g\u{61c}h");
+        for raw in [
+            '\u{7f}', '\u{85}', '\u{2028}', '\u{2029}', '\u{202e}', '\u{2066}', '\u{61c}',
+        ] {
+            assert!(!s.contains(raw), "{s:?}");
+        }
+        assert!(s.contains("\\u007f") && s.contains("\\u0085"));
+        assert!(s.contains("\\u2028") && s.contains("\\u2029") && s.contains("\\u202e"));
+        // Astral format char escapes as a surrogate pair.
+        assert!(json_str("\u{e0001}").contains("\\udb40\\udc01"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trusted_helper_no_usr_local_and_output_sanitized() {
+        // A binary that exists only in /usr/local/bin must not
+        // resolve through the trusted search.
+        for name in ["clang", "lld", "wasm-ld"] {
+            let local = format!("/usr/local/bin/{name}");
+            let in_system = ["/usr/sbin", "/sbin", "/usr/bin", "/bin"]
+                .iter()
+                .any(|d| std::path::Path::new(&format!("{d}/{name}")).exists());
+            if std::path::Path::new(&local).exists() && !in_system {
+                assert!(resolve_trusted_prog(name).is_err(), "{name}");
+            }
+        }
+        // Sanitized, capped subprocess output.
+        let dirty = sanitize_subprocess_output(b"ok\x1b[31mred\xe2\x80\xaeevil\n");
+        assert!(
+            !dirty.contains('\x1b') && !dirty.contains('\u{202e}'),
+            "{dirty:?}"
+        );
+        let big = sanitize_subprocess_output(&vec![b'x'; 100_000]);
+        assert!(big.chars().count() <= 8192 + 32 && big.contains("capped"));
+        // Truncation is surfaced in the run_argv result.
+        let out = run_argv(&[
+            "sh".into(),
+            "-c".into(),
+            "i=0; while [ $i -lt 5000 ]; do echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; i=$((i+1)); done"
+                .into(),
+        ])
+        .unwrap();
+        assert!(out.contains("truncated"), "{:.120}", out);
     }
 }

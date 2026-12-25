@@ -57,7 +57,13 @@ fn clean_text(s: &str) -> bool {
 }
 
 fn valid_usage(u: Usage) -> Option<Usage> {
-    (u.total_bytes > 0 && u.free_bytes <= u.total_bytes && u.available_bytes <= u.total_bytes)
+    // Available (free usable by this user) can never exceed free,
+    // and neither can exceed total; anything else is not a
+    // measurement.
+    (u.total_bytes > 0
+        && u.free_bytes <= u.total_bytes
+        && u.available_bytes <= u.total_bytes
+        && u.available_bytes <= u.free_bytes)
         .then_some(u)
 }
 
@@ -98,15 +104,18 @@ pub fn snapshot_from_windows_volumes(volumes: Vec<WindowsVolume>) -> DiskSnapsho
         let size = usage.map(|u| u.total_bytes).unwrap_or(0);
         let label = clean_text(&v.label).then(|| v.label.clone());
         let filesystem = clean_text(&v.filesystem).then(|| v.filesystem.clone());
+        // CD-ROM (drive_type 5) is read-only media.
+        let read_only = v.drive_type == 5;
         disks.push(Disk {
             name: v.letter.clone(),
             kind: windows_drive_kind(v.drive_type),
-            model: label.clone(),
+            // The volume label is not a hardware model.
+            model: None,
             vendor: None,
             mapper_name: None,
             size_bytes: size,
             removable: v.drive_type == 2,
-            read_only: false,
+            read_only,
             rotational: None,
             partitions: vec![Partition {
                 name: v.letter.clone(),
@@ -116,10 +125,11 @@ pub fn snapshot_from_windows_volumes(volumes: Vec<WindowsVolume>) -> DiskSnapsho
                 start_sector: None,
                 filesystem: filesystem.clone(),
                 label,
-                uuid: v.serial.map(|s| format!("{s:08X}")),
+                // Serial 0 is "no serial reported", not an identity.
+                uuid: v.serial.filter(|s| *s != 0).map(|s| format!("{s:08X}")),
                 mount_points: vec![mount.clone()],
                 usage,
-                read_only: false,
+                read_only,
             }],
             mount_points: vec![mount.clone()],
             filesystem: filesystem.clone(),
@@ -131,7 +141,7 @@ pub fn snapshot_from_windows_volumes(volumes: Vec<WindowsVolume>) -> DiskSnapsho
             mount_point: mount,
             filesystem: filesystem.unwrap_or_default(),
             options: String::new(),
-            read_only: false,
+            read_only,
             usage,
         });
     }
@@ -154,7 +164,12 @@ pub fn snapshot_from_windows_volumes(volumes: Vec<WindowsVolume>) -> DiskSnapsho
 pub fn parse_diskutil_size(number: &str, unit: &str) -> Option<u64> {
     // ASCII padding only: NBSP/format padding is not diskutil.
     let number = number.trim_matches(|c| c == ' ' || c == '\t');
-    let number = number.strip_prefix('*').unwrap_or(number);
+    // diskutil marks whole-disk sizes with `*` and synthesized
+    // container sizes with `+`; both are size prefixes, not signs.
+    let number = number
+        .strip_prefix('*')
+        .or_else(|| number.strip_prefix('+'))
+        .unwrap_or(number);
     // diskutil prints plain decimal (no sign/exponent/NaN/inf);
     // anything else is a different writer, not a size.
     let (int, frac) = match number.split_once('.') {
@@ -193,14 +208,28 @@ pub fn parse_diskutil_size(number: &str, unit: &str) -> Option<u64> {
 /// Parse `diskutil list` into disks with partitions. Sizes are the
 /// printed (rounded, decimal) values; `diskutil info` refines usage
 /// for mounted volumes in [`snapshot_from_diskutil`].
+///
+/// Fail-closed context handling: a garbage or blank line (indented
+/// or not) poisons the current disk context, so following rows
+/// cannot attach to a disk they may not belong to; only a fresh
+/// canonical `/dev/diskN (...):` header re-establishes context.
+/// Row numbers within a disk must strictly increase.
 pub fn parse_diskutil_list(text: &str) -> Vec<Disk> {
     let mut disks: Vec<Disk> = Vec::new();
-    // Current disk index; None after a non-canonical header so its
-    // rows cannot attach to the previous disk (proof131).
+    // Current disk index; None after a non-canonical header or a
+    // garbage/blank line so its rows cannot attach to the previous
+    // disk (proof131).
     let mut current: Option<usize> = None;
     let mut whole_row_seen: Vec<bool> = Vec::new();
+    let mut last_row: Option<u32> = None;
     for raw in text.lines().take(65_536) {
-        if raw.is_empty() {
+        if raw.is_empty() || raw.trim_matches(' ').is_empty() {
+            // Blank (or blank-indented) line: separator at best,
+            // context poison either way. A following header
+            // re-establishes context; bare rows after a blank do
+            // not attach to the previous disk.
+            current = None;
+            last_row = None;
             continue;
         }
         if raw.starts_with("/dev/") {
@@ -223,6 +252,7 @@ pub fn parse_diskutil_list(text: &str) -> Vec<Disk> {
                 };
                 Some((name.to_string(), kind, removable))
             })();
+            last_row = None;
             current = match parsed {
                 Some((name, kind, removable))
                     if !disks.iter().any(|d| d.name == name) && disks.len() < 1024 =>
@@ -252,58 +282,81 @@ pub fn parse_diskutil_list(text: &str) -> Vec<Disk> {
         }
         // Partition rows are indented three spaces:
         // "   0:      GUID_partition_scheme   *500.3 GB   disk0"
+        // Anything else while a disk context is open is garbage
+        // and poisons it; garbage with no context is just skipped.
         let Some(idx) = current else { continue };
         let Some(line) = raw.strip_prefix("   ") else {
             current = None;
+            last_row = None;
             continue;
         };
-        let Some((num, rest)) = line.split_once(':') else {
-            continue;
-        };
-        // diskutil prints plain row numbers; "+1"/"01" are another
-        // writer and must not mint rows (incl. the whole-disk row).
-        if num.is_empty()
-            || !num.bytes().all(|b| b.is_ascii_digit())
-            || (num.len() > 1 && num.starts_with('0'))
-        {
+        // Column header row, exactly as diskutil prints it.
+        if let Some(rest) = line.strip_prefix("#:") {
+            let tokens: Vec<&str> = rest.split(' ').filter(|t| !t.is_empty()).collect();
+            if tokens == ["TYPE", "NAME", "SIZE", "IDENTIFIER"] && last_row.is_none() {
+                continue;
+            }
+            current = None;
+            last_row = None;
             continue;
         }
-        let Ok(number) = num.parse::<u32>() else {
+        let parsed_row = (|| {
+            let (num, rest) = line.split_once(':')?;
+            // diskutil prints plain row numbers; "+1"/"01" are another
+            // writer and must not mint rows (incl. the whole-disk row).
+            if num.is_empty()
+                || !num.bytes().all(|b| b.is_ascii_digit())
+                || (num.len() > 1 && num.starts_with('0'))
+            {
+                return None;
+            }
+            let number = num.parse::<u32>().ok()?;
+            // Row numbers must strictly increase within a disk.
+            if last_row.is_some_and(|last| number <= last) {
+                return None;
+            }
+            // ASCII-space columns only; format/NBSP/tab-bearing rows and
+            // trailing padding are not diskutil output.
+            if rest.is_empty()
+                || !rest.starts_with(' ')
+                || rest.ends_with(' ')
+                || rest.chars().any(|c| c.is_whitespace() && c != ' ')
+                || crate::sanitize_untrusted(rest, rest.chars().count() + 1) != rest
+            {
+                return None;
+            }
+            let tokens: Vec<&str> = rest.split(' ').filter(|t| !t.is_empty()).collect();
+            if tokens.len() < 4 {
+                return None;
+            }
+            let identifier = tokens[tokens.len() - 1];
+            let size = parse_diskutil_size(tokens[tokens.len() - 3], tokens[tokens.len() - 2])
+                .filter(|n| *n > 0)?;
+            let type_and_name = tokens[..tokens.len() - 3].join(" ");
+            let (fs_type, label) = match type_and_name.split_once(' ') {
+                Some((t, n)) => (t.to_string(), Some(n.to_string())),
+                None => (type_and_name.clone(), None),
+            };
+            if !clean_text(&fs_type) || label.as_deref().is_some_and(|l| l != "-" && !clean_text(l))
+            {
+                return None;
+            }
+            Some((number, identifier.to_string(), size, fs_type, label))
+        })();
+        let Some((number, identifier, size, fs_type, label)) = parsed_row else {
+            // Garbage indented line poisons the disk context.
+            current = None;
+            last_row = None;
             continue;
         };
-        // ASCII-space columns only; format/NBSP/tab-bearing rows and
-        // trailing padding are not diskutil output.
-        if rest.is_empty()
-            || !rest.starts_with(' ')
-            || rest.ends_with(' ')
-            || rest.chars().any(|c| c.is_whitespace() && c != ' ')
-            || crate::sanitize_untrusted(rest, rest.chars().count() + 1) != rest
-        {
-            continue;
-        }
-        let tokens: Vec<&str> = rest.split(' ').filter(|t| !t.is_empty()).collect();
-        if tokens.len() < 4 {
-            continue;
-        }
-        let identifier = tokens[tokens.len() - 1];
-        let Some(size) = parse_diskutil_size(tokens[tokens.len() - 3], tokens[tokens.len() - 2])
-            .filter(|n| *n > 0)
-        else {
-            continue;
-        };
-        let type_and_name = tokens[..tokens.len() - 3].join(" ");
-        let (fs_type, label) = match type_and_name.split_once(' ') {
-            Some((t, n)) => (t.to_string(), Some(n.to_string())),
-            None => (type_and_name.clone(), None),
-        };
-        if !clean_text(&fs_type) || label.as_deref().is_some_and(|l| l != "-" && !clean_text(l)) {
-            continue;
-        }
+        last_row = Some(number);
         let disk = &mut disks[idx];
         if number == 0 {
             // Whole-disk row (partition scheme): sets disk size,
             // once, for this disk's own identifier only.
             if whole_row_seen[idx] || identifier != disk.name {
+                current = None;
+                last_row = None;
                 continue;
             }
             whole_row_seen[idx] = true;
@@ -313,7 +366,7 @@ pub fn parse_diskutil_list(text: &str) -> Vec<Disk> {
             }
             continue;
         }
-        if !disk_identifier(identifier, true)
+        if !disk_identifier(&identifier, true)
             || !identifier.starts_with(&disk.name)
             || identifier[disk.name.len()..].strip_prefix('s').is_none()
             || disk
@@ -322,10 +375,12 @@ pub fn parse_diskutil_list(text: &str) -> Vec<Disk> {
                 .any(|p| p.number == Some(number) || p.name == identifier)
             || disk.partitions.len() >= 1024
         {
+            current = None;
+            last_row = None;
             continue;
         }
         disk.partitions.push(Partition {
-            name: identifier.to_string(),
+            name: identifier,
             parent: disk.name.clone(),
             number: Some(number),
             size_bytes: size,
@@ -363,20 +418,22 @@ pub struct DiskutilInfo {
 }
 
 /// Extract the exact byte count from a diskutil size field like
-/// "500.3 GB (500277792768 Bytes) (exactly 977105264 512-Byte-Units)".
+/// "500.3 GB (500277792768 Bytes) (exactly 977105064 512-Byte-Units)".
 /// The whole field must have that shape (proof131): leading junk or
 /// trailing text mints no byte count.
 fn exact_bytes(value: &str) -> Option<u64> {
     let (printed, rest) = value.split_once(" (")?;
     let (num, unit) = printed.split_once(' ')?;
-    parse_diskutil_size(num, unit)?;
+    let printed_bytes = parse_diskutil_size(num, unit)?;
     let (grouped, tail) = rest.split_once(" Bytes)")?;
-    if !tail.is_empty() {
+    let units = if tail.is_empty() {
+        None
+    } else {
         let units = tail
             .strip_prefix(" (exactly ")?
             .strip_suffix(" 512-Byte-Units)")?;
-        crate::canonical_u64(units)?;
-    }
+        Some(crate::canonical_u64(units)?)
+    };
     // Grouping, when present, must be exact thousands groups with
     // no leading zero; `1,00,0` / `01,000` are not 1000.
     if grouped.contains(',') {
@@ -390,7 +447,37 @@ fn exact_bytes(value: &str) -> Option<u64> {
             return None;
         }
     }
-    crate::canonical_u64(&grouped.replace(',', ""))
+    let exact = crate::canonical_u64(&grouped.replace(',', ""))?;
+    // Cross-check all three representations. The 512-byte-unit
+    // count must reproduce the exact bytes precisely, and the
+    // printed rounded size must agree with the exact bytes to
+    // within half a unit of its last printed decimal place
+    // (500.3 GB may stand for 500277792768 bytes; 1 GB may not
+    // stand for 1000 bytes).
+    if let Some(units) = units {
+        if units.checked_mul(512)? != exact {
+            return None;
+        }
+    }
+    let mult: f64 = match unit {
+        "B" => 1.0,
+        "KB" => 1e3,
+        "MB" => 1e6,
+        "GB" => 1e9,
+        "TB" => 1e12,
+        "PB" => 1e15,
+        _ => return None,
+    };
+    let digits = num
+        .strip_prefix('*')
+        .or_else(|| num.strip_prefix('+'))
+        .unwrap_or(num);
+    let decimals = digits.split_once('.').map_or(0, |(_, f)| f.len());
+    let step = mult / 10f64.powi(decimals as i32);
+    if (printed_bytes as f64 - exact as f64).abs() > step / 2.0 + 1.0 {
+        return None;
+    }
+    Some(exact)
 }
 
 fn clean_value(s: &str) -> bool {
@@ -403,12 +490,14 @@ fn clean_value(s: &str) -> bool {
 }
 
 fn canonical_uuid(s: &str) -> bool {
+    // The all-zero UUID is "no UUID reported", not an identity.
     let groups: Vec<&str> = s.split('-').collect();
     groups.len() == 5
         && [8, 4, 4, 4, 12]
             .iter()
             .zip(&groups)
             .all(|(len, g)| g.len() == *len && g.bytes().all(|b| b.is_ascii_hexdigit()))
+        && s.bytes().any(|b| b != b'0' && b != b'-')
 }
 
 fn canonical_mount(s: &str) -> bool {
@@ -420,23 +509,56 @@ fn canonical_mount(s: &str) -> bool {
 }
 
 /// Parse `diskutil info disk0s2` key: value output.
+///
+/// Read-only state fails closed: `read_only` is true unless a
+/// canonical `Read-Only Media: No` / `Read-Only Volume: No` was
+/// seen and no read-only mention was non-canonical, conflicting,
+/// or `Yes`. Missing, duplicated-with-conflict, or malformed
+/// read-only rows are unknown, and unknown is represented as
+/// read-only rather than writable.
 pub fn parse_diskutil_info(text: &str) -> DiskutilInfo {
-    let mut info = DiskutilInfo::default();
+    let mut info = DiskutilInfo {
+        read_only: true,
+        ..Default::default()
+    };
     let mut seen: Vec<String> = Vec::new();
+    // Read-only evidence: canonical No per distinct key, any
+    // canonical Yes, and poison from any non-canonical or
+    // conflicting mention.
+    let mut ro_no: Vec<&'static str> = Vec::new();
+    let mut ro_yes = false;
+    let mut ro_poison = false;
     for raw in text.lines().take(512) {
+        // Any line that presents itself as a read-only row but is
+        // not in canonical shape poisons the read-only state,
+        // wherever it appears and whatever canonical rows say.
+        let trimmed = raw.trim_start_matches([' ', '\t']);
+        let lower = trimmed.to_ascii_lowercase();
+        let presents_read_only = lower.starts_with("read-only") || lower.starts_with("read only");
         // Canonical shape (proof131): three-space indent with the
         // value aligned at column 30, or the unindented `Key: value`
         // shorthand. Padded keys, tabs, and unspaced separators are
         // another writer.
         let (indent, line) = match raw.strip_prefix("   ") {
             Some(line) => (3, line),
-            None if raw.starts_with(|c: char| c.is_whitespace()) => continue,
+            None if raw.starts_with(|c: char| c.is_whitespace()) => {
+                if presents_read_only {
+                    ro_poison = true;
+                }
+                continue;
+            }
             None => (0, raw),
         };
         let Some((key, rest)) = line.split_once(':') else {
+            if presents_read_only {
+                ro_poison = true;
+            }
             continue;
         };
         if !rest.starts_with(' ') {
+            if presents_read_only {
+                ro_poison = true;
+            }
             continue;
         }
         let spaces = rest.len() - rest.trim_start_matches(' ').len();
@@ -444,23 +566,59 @@ pub fn parse_diskutil_info(text: &str) -> DiskutilInfo {
         // value to the diskutil column (~30); 2-space padding is
         // neither.
         if spaces != 1 && indent + key.len() + 1 + spaces < 27 {
+            if presents_read_only {
+                ro_poison = true;
+            }
             continue;
         }
         let value = rest.trim_start_matches(' ');
         if !clean_text(key) || value.is_empty() || value.ends_with(' ') {
-            // A non-canonical read-only row is unknown, not "No".
-            if matches!(key, "Read-Only Media" | "Read-Only Volume")
-                && !seen.iter().any(|s| s == key)
-            {
-                seen.push(key.to_string());
-                info.read_only = true;
+            if presents_read_only {
+                ro_poison = true;
             }
             continue;
         }
+        if matches!(key, "Read-Only Media" | "Read-Only Volume") {
+            // Exact Yes/No only; anything else is unknown and
+            // fails closed. A duplicate of the same key with a
+            // conflicting value poisons; Media and Volume are
+            // distinct facts and either Yes wins.
+            let slot: &'static str = if key == "Read-Only Media" {
+                "Read-Only Media"
+            } else {
+                "Read-Only Volume"
+            };
+            match value {
+                "No" => {
+                    if ro_yes && seen.iter().any(|s| s == slot) {
+                        ro_poison = true;
+                    }
+                    if !ro_no.contains(&slot) {
+                        ro_no.push(slot);
+                    }
+                }
+                "Yes" => {
+                    if ro_no.contains(&slot) {
+                        ro_poison = true;
+                    }
+                    ro_yes = true;
+                }
+                _ => ro_poison = true,
+            }
+            if !seen.iter().any(|s| s == slot) {
+                seen.push(slot.to_string());
+            }
+            continue;
+        }
+        if presents_read_only {
+            // A read-only-looking key that is not one of the two
+            // canonical keys (wrong case, "Read Only", extra
+            // words) is a non-canonical mention.
+            ro_poison = true;
+            continue;
+        }
         // First wins per slot (total/free/uuid aliases share one):
-        // an appended duplicate cannot rewrite identity. Read-Only
-        // Media/Volume are distinct facts, so each gets its own
-        // slot and either Yes wins.
+        // an appended duplicate cannot rewrite identity.
         let slot = match key {
             "Volume Total Space" | "Disk Size" => "total",
             "Volume Free Space" | "Container Free Space" => "free",
@@ -491,24 +649,55 @@ pub fn parse_diskutil_info(text: &str) -> DiskutilInfo {
             "Volume UUID" | "Disk / Partition UUID" if canonical_uuid(value) => {
                 info.uuid = Some(value.to_string());
             }
-            "Read-Only Media" | "Read-Only Volume" => {
-                // Exact Yes/No only; anything else is unknown and
-                // fails closed to read-only.
-                if value != "No" {
-                    info.read_only = true;
-                }
-            }
             _ => {}
         }
     }
+    info.read_only = ro_poison || ro_yes || ro_no.is_empty();
     info
 }
 
 /// Assemble a macOS snapshot from `diskutil list` text plus per-device
 /// `diskutil info` texts. Pure.
+///
+/// Duplicate mount points or UUIDs across infos poison those
+/// claims (neither side is trusted) and are reported in
+/// `warnings`; an all-zero UUID is rejected; zero parsed disks
+/// is warned rather than presented as an empty-but-healthy Mac.
 pub fn snapshot_from_diskutil(list_text: &str, infos: &[DiskutilInfo]) -> DiskSnapshot {
     let mut disks = parse_diskutil_list(list_text);
     let mut volumes = Vec::new();
+    let mut warnings = Vec::new();
+    if disks.is_empty() {
+        warnings.push(
+            "diskutil list parsed zero disks; enumeration may have failed or changed format".into(),
+        );
+    }
+    // Poison sets: mount points / UUIDs claimed by more than one
+    // distinct device identifier.
+    let mut mount_claims: Vec<(&str, &str)> = Vec::new();
+    let mut uuid_claims: Vec<(&str, &str)> = Vec::new();
+    for info in infos {
+        if let Some(mount) = info.mount_point.as_deref() {
+            mount_claims.push((mount, info.identifier.as_str()));
+        }
+        if let Some(uuid) = info.uuid.as_deref() {
+            if canonical_uuid(uuid) {
+                uuid_claims.push((uuid, info.identifier.as_str()));
+            }
+        }
+    }
+    let duplicated = |claims: &[(&str, &str)], value: &str| {
+        let mut ids: Vec<&str> = claims
+            .iter()
+            .filter(|(v, _)| *v == value)
+            .map(|(_, id)| *id)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.len() > 1
+    };
+    let mut warned_mounts: Vec<String> = Vec::new();
+    let mut warned_uuids: Vec<String> = Vec::new();
     for disk in &mut disks {
         for part in &mut disk.partitions {
             // Duplicate infos for one identifier poison it.
@@ -525,7 +714,21 @@ pub fn snapshot_from_diskutil(list_text: &str, infos: &[DiskutilInfo]) -> DiskSn
             if info.volume_name.is_some() {
                 part.label = info.volume_name.clone();
             }
-            part.uuid = info.uuid.clone();
+            part.uuid = match info.uuid.as_deref() {
+                Some(uuid) if canonical_uuid(uuid) && !duplicated(&uuid_claims, uuid) => {
+                    Some(uuid.to_string())
+                }
+                Some(uuid) => {
+                    if !warned_uuids.iter().any(|w| w == uuid) {
+                        warned_uuids.push(uuid.to_string());
+                        warnings.push(format!(
+                            "duplicate or invalid UUID {uuid} claimed by multiple devices; UUID not trusted"
+                        ));
+                    }
+                    None
+                }
+                None => None,
+            };
             part.read_only = info.read_only;
             if let (Some(total), Some(free)) = (info.total_bytes, info.free_bytes) {
                 part.usage = valid_usage(Usage {
@@ -536,6 +739,15 @@ pub fn snapshot_from_diskutil(list_text: &str, infos: &[DiskutilInfo]) -> DiskSn
             }
             if let Some(mount) = &info.mount_point {
                 if !mount.is_empty() {
+                    if duplicated(&mount_claims, mount) {
+                        if !warned_mounts.iter().any(|w| w == mount) {
+                            warned_mounts.push(mount.clone());
+                            warnings.push(format!(
+                                "duplicate mount point {mount} claimed by multiple devices; mount not trusted"
+                            ));
+                        }
+                        continue;
+                    }
                     part.mount_points = vec![mount.clone()];
                     volumes.push(Volume {
                         source: format!("/dev/{}", part.name),
@@ -562,11 +774,18 @@ pub fn snapshot_from_diskutil(list_text: &str, infos: &[DiskutilInfo]) -> DiskSn
         disks,
         volumes,
         note: "macOS disks via diskutil list/info (unverified on hardware).".into(),
-        warnings: Vec::new(),
+        warnings,
     }
 }
 
 // ---------- execution ----------
+
+/// diskutil output must be UTF-8; lossy conversion would repair
+/// corrupt bytes into plausible-looking names/mount points.
+#[cfg(any(target_os = "macos", test))]
+fn utf8_output(bytes: Vec<u8>) -> Option<String> {
+    String::from_utf8(bytes).ok()
+}
 
 #[cfg(target_os = "macos")]
 pub(crate) fn sample_macos() -> DiskSnapshot {
@@ -581,7 +800,11 @@ pub(crate) fn sample_macos() -> DiskSnapshot {
         // Truncated output is a partial device list: parsing it
         // as complete could hide the very disk a confirmation
         // names. Refuse it like a failed run.
-        (out.success() && !out.truncated).then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        if out.success() && !out.truncated {
+            utf8_output(out.stdout)
+        } else {
+            None
+        }
     };
     let Some(list) = run(&["list"]) else {
         return DiskSnapshot {
@@ -622,6 +845,10 @@ pub(crate) fn sample_macos() -> DiskSnapshot {
         }
     }
     let mut snap = snapshot_from_diskutil(&list, &infos);
+    if snap.disks.is_empty() && !snap.warnings.iter().any(|w| w.contains("zero disks")) {
+        snap.warnings
+            .push("diskutil list parsed zero disks; no disks are shown rather than guessed".into());
+    }
     if skipped > 0 {
         snap.warnings.push(format!(
             "{skipped} diskutil info result(s) missing, capped, truncated, or              mismatched; mount/read-only state for those devices is unmeasured"
@@ -890,10 +1117,11 @@ mod proof39_tests {
         assert_eq!(parse_diskutil_size("999999999999999999", "PB"), None);
         assert_eq!(parse_diskutil_size("500.3", "GB"), Some(500_300_000_000));
         // Duplicate identity keys: first wins, appended cannot rewrite.
-        let info = parse_diskutil_info("Device Identifier: disk0s1\nDevice Identifier: disk9s9\nVolume Name: Data\nVolume Name: Evil\nRead-Only Volume: No\nRead-Only Volume: Yes\nVolume Total Space: 1 GB (1000 Bytes)\nVolume Total Space: 9 GB (9000 Bytes)\n");
+        let info = parse_diskutil_info("Device Identifier: disk0s1\nDevice Identifier: disk9s9\nVolume Name: Data\nVolume Name: Evil\nRead-Only Volume: No\nRead-Only Volume: Yes\nVolume Total Space: 1.0 KB (1000 Bytes)\nVolume Total Space: 9.0 KB (9000 Bytes)\n");
         assert_eq!(info.identifier, "disk0s1");
         assert_eq!(info.volume_name.as_deref(), Some("Data"));
-        assert!(!info.read_only);
+        // Duplicate conflicting read-only rows fail closed.
+        assert!(info.read_only);
         assert_eq!(info.total_bytes, Some(1000));
         // Exact bytes: malformed grouping refused, not reinterpreted.
         assert_eq!(
@@ -901,7 +1129,7 @@ mod proof39_tests {
             None
         );
         assert_eq!(
-            parse_diskutil_info("Disk Size: 1 GB (1,000 Bytes)\n").total_bytes,
+            parse_diskutil_info("Disk Size: 1.0 KB (1,000 Bytes)\n").total_bytes,
             Some(1000)
         );
     }
@@ -1081,5 +1309,231 @@ mod proof131_tests {
         assert_eq!(snap.disks.len(), 1);
         assert_eq!(snap.disks[0].name, "D:");
         assert!(!snap.disks[0].removable);
+    }
+}
+
+#[cfg(test)]
+mod audit_disk3_tests {
+    use super::*;
+
+    #[test]
+    fn windows_model_serial_cdrom_and_available() {
+        let snap = snapshot_from_windows_volumes(vec![
+            WindowsVolume {
+                letter: "C:".into(),
+                label: "Windows".into(),
+                filesystem: "NTFS".into(),
+                drive_type: 3,
+                usage: Some(Usage {
+                    total_bytes: 1000,
+                    free_bytes: 400,
+                    available_bytes: 500, // available > free: rejected
+                }),
+                serial: Some(0),
+            },
+            WindowsVolume {
+                letter: "D:".into(),
+                label: "Install Disc".into(),
+                filesystem: "UDF".into(),
+                drive_type: 5, // CD-ROM
+                usage: Some(Usage {
+                    total_bytes: 1000,
+                    free_bytes: 0,
+                    available_bytes: 0,
+                }),
+                serial: Some(0xABCD),
+            },
+        ]);
+        // Label is not a model; serial 0 mints no UUID; the
+        // available>free usage is rejected.
+        assert_eq!(snap.disks[0].model, None);
+        assert_eq!(
+            snap.disks[0].partitions[0].label.as_deref(),
+            Some("Windows")
+        );
+        assert_eq!(snap.disks[0].partitions[0].uuid, None);
+        assert_eq!(snap.disks[0].usage, None);
+        assert_eq!(snap.volumes[0].usage, None);
+        // CD-ROM is read-only at disk, partition and volume level.
+        assert!(snap.disks[1].read_only);
+        assert!(snap.disks[1].partitions[0].read_only);
+        assert!(snap.volumes[1].read_only);
+        assert_eq!(
+            snap.disks[1].partitions[0].uuid.as_deref(),
+            Some("0000ABCD")
+        );
+    }
+
+    #[test]
+    fn diskutil_read_only_fail_closed() {
+        // Missing read-only rows: unknown, represented read-only.
+        assert!(parse_diskutil_info("Device Identifier: disk0s1\n").read_only);
+        assert!(parse_diskutil_info("").read_only);
+        // Canonical No (either key) is writable.
+        assert!(!parse_diskutil_info("Read-Only Volume: No\n").read_only);
+        assert!(!parse_diskutil_info("Read-Only Media: No\n").read_only);
+        assert!(!parse_diskutil_info("Read-Only Media: No\nRead-Only Volume: No\n").read_only);
+        // Duplicate conflicting, in either order, fails closed.
+        assert!(parse_diskutil_info("Read-Only Volume: No\nRead-Only Volume: Yes\n").read_only);
+        assert!(parse_diskutil_info("Read-Only Volume: Yes\nRead-Only Volume: No\n").read_only);
+        // Non-canonical mentions poison even beside a canonical No.
+        for bad in [
+            "Read-Only Volume: No\nread-only volume: No\n",
+            "Read-Only Volume: No\nRead Only Volume: No\n",
+            "Read-Only Volume: No\nRead-Only Volume : No\n",
+            "Read-Only Volume: No\nRead-Only Volume:  No\n",
+            "Read-Only Volume: No\n\tRead-Only Volume: No\n",
+            "Read-Only Volume: No\nRead-Only Volume: maybe\n",
+            "Read-Only Volume: No\nRead-Only Firmware: No\n",
+        ] {
+            assert!(parse_diskutil_info(bad).read_only, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn diskutil_size_cross_checks_and_zero_uuid() {
+        // Printed vs exact mismatch rejected.
+        assert_eq!(
+            parse_diskutil_info("Disk Size: 1 GB (1000 Bytes)\n").total_bytes,
+            None
+        );
+        assert_eq!(
+            parse_diskutil_info("Disk Size: 500.3 GB (1000 Bytes)\n").total_bytes,
+            None
+        );
+        // Units must reproduce exact bytes.
+        assert_eq!(
+            parse_diskutil_info(
+                "Disk Size: 1.0 GB (1000000000 Bytes) (exactly 1953126 512-Byte-Units)\n"
+            )
+            .total_bytes,
+            None
+        );
+        assert_eq!(
+            parse_diskutil_info(
+                "Disk Size: 1.0 GB (1000000000 Bytes) (exactly 1953125 512-Byte-Units)\n"
+            )
+            .total_bytes,
+            Some(1_000_000_000)
+        );
+        // Rounded printed size within half a last-place unit.
+        assert_eq!(
+            parse_diskutil_info(
+                "Disk Size: 500.3 GB (500277792768 Bytes) (exactly 977105064 512-Byte-Units)\n"
+            )
+            .total_bytes,
+            Some(500_277_792_768)
+        );
+        // All-zero UUID rejected.
+        assert_eq!(
+            parse_diskutil_info("Volume UUID: 00000000-0000-0000-0000-000000000000\n").uuid,
+            None
+        );
+        // +size prefix accepted (synthesized containers).
+        assert_eq!(parse_diskutil_size("+494.4", "GB"), Some(494_400_000_000));
+    }
+
+    const LIST: &str = "\
+/dev/disk0 (internal, physical):
+   #:                       TYPE NAME                    SIZE       IDENTIFIER
+   0:      GUID_partition_scheme                        *500.3 GB   disk0
+   1:             Apple_APFS_ISC Container disk1         524.3 MB   disk0s1
+   2:                 Apple_APFS Container disk3         494.4 GB   disk0s2
+";
+
+    #[test]
+    fn diskutil_list_poison_and_row_order() {
+        let disks = parse_diskutil_list(LIST);
+        assert_eq!(disks[0].partitions.len(), 2);
+        // Garbage indented line poisons: the following valid row
+        // must not attach to disk0.
+        let poisoned = LIST.replace("   2:", "   garbage line here\n   2:");
+        let disks = parse_diskutil_list(&poisoned);
+        assert_eq!(disks.len(), 1);
+        assert_eq!(disks[0].partitions.len(), 1, "{:?}", disks[0].partitions);
+        // Blank indented line poisons likewise.
+        let poisoned = LIST.replace("   2:", "   \n   2:");
+        assert_eq!(parse_diskutil_list(&poisoned)[0].partitions.len(), 1);
+        // Blank line then bare rows: no attachment to previous disk.
+        let poisoned = LIST.replace("   2:", "\n   2:");
+        assert_eq!(parse_diskutil_list(&poisoned)[0].partitions.len(), 1);
+        // Row numbers must increase: 2 then 1 poisons at the 1.
+        let out_of_order = "\
+/dev/disk0 (internal, physical):
+   0:      GUID_partition_scheme                        *500.3 GB   disk0
+   2:                 Apple_APFS Container disk3         494.4 GB   disk0s2
+   1:             Apple_APFS_ISC Container disk1         524.3 MB   disk0s1
+   3:        Apple_APFS_Recovery Container disk2         5.4 GB     disk0s3
+";
+        let disks = parse_diskutil_list(out_of_order);
+        assert_eq!(disks[0].partitions.len(), 1);
+        assert_eq!(disks[0].partitions[0].name, "disk0s2");
+        // A fresh header after garbage re-establishes context, and
+        // the +size whole-disk row sets the synthesized size.
+        let recovered = format!(
+            "{LIST}   garbage\n/dev/disk3 (synthesized):\n   0:      APFS Container Scheme -                      +494.4 GB   disk3\n   1:                APFS Volume Macintosh HD            15.1 GB    disk3s1\n"
+        );
+        let disks = parse_diskutil_list(&recovered);
+        assert_eq!(disks.len(), 2);
+        assert_eq!(disks[1].size_bytes, 494_400_000_000);
+        assert_eq!(disks[1].partitions.len(), 1);
+    }
+
+    #[test]
+    fn diskutil_snapshot_duplicate_mount_uuid_and_zero_disks() {
+        let list = "\
+/dev/disk0 (internal, physical):
+   0:      GUID_partition_scheme                        *500.3 GB   disk0
+   1:                 Apple_APFS Container disk3         494.4 GB   disk0s2
+   2:                 Apple_APFS Container disk4         10.0 GB    disk0s3
+";
+        let info = |id: &str, uuid: &str| {
+            parse_diskutil_info(&format!(
+                "Device Identifier: {id}\nMount Point: /Volumes/Data\nFile System Personality: APFS\nVolume UUID: {uuid}\nRead-Only Volume: No\n"
+            ))
+        };
+        // Same mount point claimed by two devices: neither volume
+        // is trusted, and the snapshot warns.
+        let snap = snapshot_from_diskutil(
+            list,
+            &[
+                info("disk0s2", "11111111-1111-1111-1111-111111111111"),
+                info("disk0s3", "22222222-2222-2222-2222-222222222222"),
+            ],
+        );
+        assert!(snap.volumes.is_empty(), "{:?}", snap.volumes);
+        assert!(
+            snap.warnings.iter().any(|w| w.contains("mount point")),
+            "{:?}",
+            snap.warnings
+        );
+        // Same UUID claimed by two devices: UUID poisoned.
+        let mut a = info("disk0s2", "11111111-1111-1111-1111-111111111111");
+        let mut b = info("disk0s3", "11111111-1111-1111-1111-111111111111");
+        a.mount_point = Some("/Volumes/A".into());
+        b.mount_point = Some("/Volumes/B".into());
+        let snap = snapshot_from_diskutil(list, &[a, b]);
+        assert_eq!(snap.volumes.len(), 2);
+        for disk in &snap.disks {
+            for part in &disk.partitions {
+                assert_eq!(part.uuid, None, "{}", part.name);
+            }
+        }
+        assert!(
+            snap.warnings.iter().any(|w| w.contains("UUID")),
+            "{:?}",
+            snap.warnings
+        );
+        // Zero disks parsed warns.
+        let snap = snapshot_from_diskutil("garbage\n", &[]);
+        assert!(snap.disks.is_empty());
+        assert!(
+            snap.warnings.iter().any(|w| w.contains("zero disks")),
+            "{:?}",
+            snap.warnings
+        );
+        // Non-UTF8 diskutil output is refused, not lossy-repaired.
+        assert_eq!(utf8_output(vec![0xff, 0xfe]), None);
+        assert_eq!(utf8_output(b"disk0".to_vec()).as_deref(), Some("disk0"));
     }
 }

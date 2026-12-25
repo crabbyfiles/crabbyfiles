@@ -54,6 +54,11 @@ impl Default for RingBuffer {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiskIo {
     pub name: String,
+    /// Kernel device identity (`major:minor` from diskstats). A name
+    /// can be reused by a different device after removal/reattach;
+    /// rates must not be computed across an identity change.
+    pub major: u32,
+    pub minor: u32,
     pub reads: u64,
     pub sectors_read: u64,
     pub writes: u64,
@@ -69,19 +74,47 @@ impl DiskIo {
         self.sectors_written.saturating_mul(512)
     }
     pub fn is_whole_disk(&self) -> bool {
-        let n = &self.name;
+        let n = self.name.as_str();
         if n.starts_with("loop") || n.starts_with("ram") || n.starts_with("dm-") {
             return false;
         }
-        if n.starts_with("nvme") || n.starts_with("mmcblk") {
-            return !n.contains('p');
+        // Digit-ending whole-disk families: nbd0, sr0, md0, pmem0,
+        // zram0 are whole disks even though they end in a digit;
+        // their partitions carry a `p<N>` suffix (nbd0p1, md0p1,
+        // pmem0p1). The bare family name with no number is not a
+        // device.
+        for family in ["nbd", "sr", "md", "pmem", "zram"] {
+            if let Some(rest) = n.strip_prefix(family) {
+                return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+            }
+        }
+        if let Some(rest) = n.strip_prefix("mmcblk") {
+            // mmcblk0 is whole; mmcblk0p1 is a partition and the
+            // boot/rpmb areas (mmcblk0boot0, mmcblk0rpmb) are not
+            // the user-area disk and must not be totalled as one.
+            return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+        }
+        if let Some(rest) = n.strip_prefix("nvme") {
+            // nvme0n1 whole, nvme0n1p1 partition, nvme0 is only a
+            // controller, not a namespace disk.
+            let Some((ctrl, ns)) = rest.split_once('n') else {
+                return false;
+            };
+            return !ctrl.is_empty()
+                && ctrl.bytes().all(|b| b.is_ascii_digit())
+                && !ns.is_empty()
+                && ns.bytes().all(|b| b.is_ascii_digit());
         }
         !n.chars().last().is_some_and(|c| c.is_ascii_digit())
     }
 }
 pub fn parse_diskstats(text: &str) -> Vec<DiskIo> {
     let mut out: Vec<DiskIo> = Vec::new();
+    let mut seen_names: HashSet<&str> = HashSet::new();
     for line in text.split('\n').take(8192) {
+        if line.len() > 4096 {
+            continue;
+        }
         // Kernel shape only (proof143): ASCII-space separators with
         // optional leading padding; tab/NBSP/CR/trailing padding
         // mint no record.
@@ -93,17 +126,20 @@ pub fn parse_diskstats(text: &str) -> Vec<DiskIo> {
         }
         let f: Vec<&str> = line.split(' ').filter(|x| !x.is_empty()).collect();
         if !(14..=20).contains(&f.len())
-            || crate::canonical_u64(f[0]).is_none()
-            || crate::canonical_u64(f[1]).is_none()
+            || crate::canonical_u64(f[0]).is_none_or(|v| v > u32::MAX as u64)
+            || crate::canonical_u64(f[1]).is_none_or(|v| v > u32::MAX as u64)
             || !crate::clean_device_name(f[2])
-            || out.iter().any(|d| d.name == f[2])
+            || seen_names.contains(f[2])
             || f[3..].iter().any(|v| crate::canonical_u64(v).is_none())
         {
             continue;
         }
         let num = |i: usize| crate::canonical_u64(f[i]).unwrap_or(0);
+        seen_names.insert(f[2]);
         out.push(DiskIo {
             name: f[2].to_string(),
+            major: num(0) as u32,
+            minor: num(1) as u32,
             reads: num(3),
             sectors_read: num(5),
             writes: num(7),
@@ -136,11 +172,23 @@ pub struct DiskIoRate {
     /// Average queue depth proxy: weighted_io_ms delta / wall ms.
     pub avg_queue: f32,
 }
+/// Plausibility ceiling for a byte rate (1 TB/s). A computed rate
+/// above it, or a non-finite one, is rejected as 0 rather than
+/// clamped into a believable-looking number: the counters or the
+/// interval are not trustworthy.
+const MAX_RATE_BPS: f64 = 1e12;
 fn rate(now: u64, prev: u64, dt: f64) -> f64 {
+    rate_capped(now, prev, dt, MAX_RATE_BPS)
+}
+fn rate_capped(now: u64, prev: u64, dt: f64, max: f64) -> f64 {
     if now < prev || !dt.is_finite() || dt <= 0.0 {
-        0.0
+        return 0.0;
+    }
+    let r = (now - prev) as f64 / dt;
+    if r.is_finite() && r <= max {
+        r
     } else {
-        (now - prev) as f64 / dt
+        0.0
     }
 }
 
@@ -159,11 +207,12 @@ impl IoTracker {
     pub fn update(&mut self, now: &[DiskIo], dt_secs: f32) {
         // A non-positive/non-finite interval has no honest rate:
         // clamping it to a floor would mint inflated throughput.
-        let dt = if dt_secs.is_finite() && dt_secs > 0.0 {
-            dt_secs as f64
-        } else {
-            0.0
-        };
+        // Intervals under 1 ms are likewise rejected: counter
+        // granularity over such a window mints absurd rates. The
+        // baseline still advances, so the next honest interval is
+        // measured from the newest counters.
+        let dt_valid = dt_secs.is_finite() && dt_secs >= 0.001;
+        let dt = if dt_valid { dt_secs as f64 } else { 0.0 };
         // Duplicate device rows: first wins, never double-counted
         // in rates, totals or the next sample's baseline.
         let mut seen: HashSet<&str> = HashSet::new();
@@ -175,7 +224,14 @@ impl IoTracker {
             .iter()
             .copied()
             .map(|d| {
-                let p = self.prev.get(&d.name);
+                // Identity change under a reused name (device
+                // removed, another attached as the same name):
+                // reset the baseline instead of diffing counters
+                // from two different devices.
+                let p = self
+                    .prev
+                    .get(&d.name)
+                    .filter(|p| p.major == d.major && p.minor == d.minor);
                 DiskIoRate {
                     name: d.name.clone(),
                     read_bps: p
@@ -184,16 +240,23 @@ impl IoTracker {
                     write_bps: p
                         .map(|p| rate(d.write_bytes(), p.write_bytes(), dt))
                         .unwrap_or(0.0),
+                    // io_ms advances at most 1000 ms per wall
+                    // second for one device; a faster advance is
+                    // rejected, not clamped to a busy-looking 100%.
                     busy_pct: p
-                        .map(|p| (rate(d.io_ms, p.io_ms, dt) / 10.0).min(100.0) as f32)
+                        .map(|p| (rate_capped(d.io_ms, p.io_ms, dt, 1000.0) / 10.0) as f32)
                         .unwrap_or(0.0),
+                    // Queue-depth proxy ceiling: 100k average queue.
                     avg_queue: p
-                        .map(|p| (rate(d.weighted_io_ms, p.weighted_io_ms, dt) / 1000.0) as f32)
+                        .map(|p| {
+                            (rate_capped(d.weighted_io_ms, p.weighted_io_ms, dt, 1e8) / 1000.0)
+                                as f32
+                        })
                         .unwrap_or(0.0),
                 }
             })
             .collect();
-        if self.primed {
+        if self.primed && dt_valid {
             self.read_history.push(self.total_read_bps());
             self.write_history.push(self.total_write_bps());
         }
@@ -259,12 +322,116 @@ impl MountInfo {
 }
 /// Parse mountinfo. Optional fields sit between mount options and
 /// the ` - ` separator; paths use octal escapes (`\040` = space).
+///
+/// Hostile-input bounds: line length, field count and option-token
+/// count are capped before allocation, and duplicate mount ids are
+/// checked with a hash set (a linear scan per line is a quadratic
+/// DoS on a crafted file). Secret-bearing option values and source
+/// userinfo are redacted, and contradictory option pairs
+/// (suid/nosuid, exec/noexec, dev/nodev, sync/async, ro/rw) reject
+/// the record rather than guessing which side won.
 pub fn parse_mountinfo(text: &str) -> Vec<MountInfo> {
+    const MAX_LINE: usize = 16_384;
+    const MAX_OPTION_TOKENS: usize = 128;
+    fn clean_abs_path(s: &str) -> bool {
+        s.len() <= 4096
+            && (s == "/"
+                || (s.starts_with('/')
+                    && !s.ends_with('/')
+                    && !s.contains("//")
+                    && s.split('/').all(|c| c != "." && c != "..")))
+            && crate::sanitize_untrusted(s, s.chars().count()) == s
+    }
+    fn option_tokens(s: &str) -> Option<Vec<&str>> {
+        if s.is_empty() || s.len() > 4096 {
+            return None;
+        }
+        // Bounded collect: a comma flood mints no huge token vec.
+        let toks: Vec<&str> = s.split(',').take(MAX_OPTION_TOKENS + 1).collect();
+        if toks.len() > MAX_OPTION_TOKENS
+            || toks.iter().any(|t| {
+                t.is_empty()
+                    || t.len() > 1024
+                    || !t
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "._-=:/+@%".contains(c))
+            })
+        {
+            return None;
+        }
+        let mut seen: HashSet<&str> = HashSet::new();
+        if toks.iter().any(|t| !seen.insert(t)) {
+            return None;
+        }
+        Some(toks)
+    }
+    fn contradictory(toks: &[&str]) -> bool {
+        [
+            ("ro", "rw"),
+            ("suid", "nosuid"),
+            ("exec", "noexec"),
+            ("dev", "nodev"),
+            ("sync", "async"),
+        ]
+        .iter()
+        .any(|(a, b)| toks.contains(a) && toks.contains(b))
+    }
+    fn redact_options(s: &str) -> String {
+        s.split(',')
+            .map(|t| match t.split_once('=') {
+                Some((k, _)) => {
+                    let key = k.to_ascii_lowercase();
+                    if ["password", "passwd", "pass", "secret", "token"]
+                        .iter()
+                        .any(|needle| key.contains(needle))
+                    {
+                        format!("{k}=***")
+                    } else {
+                        t.to_string()
+                    }
+                }
+                None => t.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+    fn redact_source_userinfo(source: &str) -> String {
+        // scheme://user:pass@host/... and //user:pass@host/share
+        let authority_start = if let Some(i) = source.find("://") {
+            Some(i + 3)
+        } else if source.starts_with("//") {
+            Some(2)
+        } else {
+            None
+        };
+        if let Some(start) = authority_start {
+            let rest = &source[start..];
+            let authority_end = rest.find('/').unwrap_or(rest.len());
+            if let Some(at) = rest[..authority_end].rfind('@') {
+                return format!("{}***{}", &source[..start], &rest[at..]);
+            }
+            return source.to_string();
+        }
+        // user:pass@host or user@host:/export (no scheme, no
+        // leading slash): userinfo is everything before the last
+        // '@' that precedes any '/' or the path ':'.
+        if !source.starts_with('/') {
+            if let Some(at) = source.rfind('@') {
+                let before = &source[..at];
+                if !before.contains('/') {
+                    return format!("***{}", &source[at..]);
+                }
+            }
+        }
+        source.to_string()
+    }
     let mut out: Vec<MountInfo> = Vec::new();
+    let mut seen_ids: HashSet<u32> = HashSet::new();
     for line in text.split('\n').take(8192) {
         // Kernel shape only (proof143): single ASCII spaces, no
         // leading/trailing padding, tab/NBSP/CR mint no record.
-        if line.starts_with(' ')
+        if line.len() > MAX_LINE
+            || line.starts_with(' ')
             || line.ends_with(' ')
             || line.contains("  ")
             || line.chars().any(|c| c != ' ' && c.is_whitespace())
@@ -274,8 +441,13 @@ pub fn parse_mountinfo(text: &str) -> Vec<MountInfo> {
         let Some((head, tail)) = line.split_once(" - ") else {
             continue;
         };
-        let h: Vec<&str> = head.split(' ').collect();
-        let t: Vec<&str> = tail.split(' ').collect();
+        // Bounded field collects: 6 fixed + at most 4 optional
+        // head fields, exactly 3 tail fields.
+        let h: Vec<&str> = head.split(' ').take(11).collect();
+        let t: Vec<&str> = tail.split(' ').take(4).collect();
+        if h.len() < 6 || h.len() > 10 || t.len() != 3 {
+            continue;
+        }
         let ids = (
             h.first()
                 .and_then(|v| crate::canonical_u64(v))
@@ -296,92 +468,63 @@ pub fn parse_mountinfo(text: &str) -> Vec<MountInfo> {
         // Optional fields are a closed grammar (shared/master/
         // propagate_from peer ids, unbindable), each kind at most
         // once; junk there means the record is not kernel-shaped.
-        let mut opt_kinds: Vec<&str> = Vec::new();
-        let optional_ok = h.len() >= 6
-            && h[6..].iter().all(|f| {
-                let (kind, id_ok) = if *f == "unbindable" {
-                    ("unbindable", true)
-                } else if let Some((k, v)) = f.split_once(':') {
-                    (
-                        k,
-                        matches!(k, "shared" | "master" | "propagate_from")
-                            && crate::canonical_u64(v)
-                                .is_some_and(|n| n > 0 && n <= u32::MAX as u64),
-                    )
-                } else {
-                    (*f, false)
-                };
-                id_ok && !opt_kinds.contains(&kind) && {
-                    opt_kinds.push(kind);
-                    true
-                }
-            });
-        fn clean_abs_path(s: &str) -> bool {
-            (s == "/"
-                || (s.starts_with('/')
-                    && !s.ends_with('/')
-                    && !s.contains("//")
-                    && s.split('/').all(|c| c != "." && c != "..")))
-                && crate::sanitize_untrusted(s, s.chars().count()) == s
-        }
-        fn options_ok(s: &str) -> bool {
-            let toks: Vec<&str> = s.split(',').collect();
-            !toks.is_empty()
-                && toks.iter().all(|t| {
-                    !t.is_empty()
-                        && t.chars()
-                            .all(|c| c.is_ascii_alphanumeric() || "._-=:/+".contains(c))
-                })
-                && {
-                    let mut seen: Vec<&str> = Vec::new();
-                    toks.iter().all(|t| {
-                        !seen.contains(t) && {
-                            seen.push(t);
-                            true
-                        }
-                    })
-                }
-                && !(toks.contains(&"ro") && toks.contains(&"rw"))
-        }
-        let root = crate::unescape_mount_field(h.get(3).copied().unwrap_or(""));
-        let mount_point = crate::unescape_mount_field(h.get(4).copied().unwrap_or(""));
-        let source = crate::unescape_mount_field(t.get(1).copied().unwrap_or(""));
-        let fs_ok = t.first().is_some_and(|fs| {
-            !fs.is_empty()
-                && fs.len() <= 64
-                && fs
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "._-+".contains(c))
+        let mut opt_kinds: HashSet<&str> = HashSet::new();
+        let optional_ok = h[6..].iter().all(|f| {
+            let (kind, id_ok) = if *f == "unbindable" {
+                ("unbindable", true)
+            } else if let Some((k, v)) = f.split_once(':') {
+                (
+                    k,
+                    matches!(k, "shared" | "master" | "propagate_from")
+                        && crate::canonical_u64(v).is_some_and(|n| n > 0 && n <= u32::MAX as u64),
+                )
+            } else {
+                (*f, false)
+            };
+            id_ok && opt_kinds.insert(kind)
         });
+        let root = crate::unescape_mount_field(h[3]);
+        let mount_point = crate::unescape_mount_field(h[4]);
+        let source = crate::unescape_mount_field(t[1]);
+        let fs_ok = !t[0].is_empty()
+            && t[0].len() <= 64
+            && t[0]
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-+".contains(c));
         let source_ok = !source.is_empty()
             && source.len() <= 4096
             && crate::sanitize_untrusted(&source, source.chars().count()) == source;
-        if h.len() < 6
-            || t.len() != 3
-            || ids.0.is_none()
+        let (Some(opts), Some(super_opts)) = (option_tokens(h[5]), option_tokens(t[2])) else {
+            continue;
+        };
+        // Contradictions count across both option lists: suid in
+        // mount options with nosuid in super options is still a
+        // record that disagrees with itself.
+        let combined: Vec<&str> = opts.iter().chain(super_opts.iter()).copied().collect();
+        if ids.0.is_none()
             || ids.1.is_none()
             || !major_minor_ok
             || !optional_ok
             || !fs_ok
             || !source_ok
-            || !options_ok(h[5])
-            || !options_ok(t[2])
-            || out.iter().any(|m| Some(m.mount_id) == ids.0)
+            || contradictory(&combined)
+            || seen_ids.contains(&ids.0.unwrap_or(0))
             || !clean_abs_path(&mount_point)
             || !clean_abs_path(&root)
         {
             continue;
         }
+        seen_ids.insert(ids.0.unwrap_or(0));
         out.push(MountInfo {
             mount_id: ids.0.unwrap_or(0),
             parent_id: ids.1.unwrap_or(0),
             major_minor: h[2].to_string(),
             root,
             mount_point,
-            options: h[5].to_string(),
+            options: redact_options(h[5]),
             filesystem: t[0].to_string(),
-            source,
-            super_options: t[2].to_string(),
+            source: redact_source_userinfo(&source),
+            super_options: redact_options(t[2]),
         });
     }
     out
@@ -489,18 +632,63 @@ impl CapacitySummary {
         }
     }
 }
-/// Sum mounted-volume usage, de-duplicated by source device so bind
-/// mounts / container overlays of one volume are counted once.
+fn valid_usage(u: Usage) -> Option<Usage> {
+    // available/free above total is not a measurement; skipping
+    // the row (without marking its source seen) lets a later
+    // honest row for the same volume still count.
+    (u.total_bytes > 0 && u.free_bytes <= u.total_bytes && u.available_bytes <= u.total_bytes)
+        .then_some(u)
+}
+
+/// De-duplication identity for a volume row. Bind mounts of one
+/// device share its source and count once, but `overlay` is not
+/// an identity: distinct overlay mounts (containers) all report
+/// source `overlay`, so they de-duplicate by mount point instead
+/// and distinct overlays each count.
+fn volume_dedupe_key(v: &Volume) -> String {
+    if v.filesystem == "overlay" || v.source == "overlay" || v.source.is_empty() {
+        format!("overlay\0{}", v.mount_point)
+    } else {
+        v.source.clone()
+    }
+}
+
+/// One row per de-duplicated volume, preferring a row with valid
+/// measured usage over an earlier usage-less/invalid row for the
+/// same volume (a usage-less first row must not poison a later
+/// measured one).
+fn selected_volumes(snap: &DiskSnapshot) -> Vec<&Volume> {
+    let mut order: Vec<&Volume> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    for v in &snap.volumes {
+        if v.is_pseudo() {
+            continue;
+        }
+        let key = volume_dedupe_key(v);
+        match index.get(&key) {
+            None => {
+                index.insert(key, order.len());
+                order.push(v);
+            }
+            Some(&i) => {
+                let current_valid = order[i].usage.and_then(valid_usage).is_some();
+                if !current_valid && v.usage.and_then(valid_usage).is_some() {
+                    order[i] = v;
+                }
+            }
+        }
+    }
+    order
+}
+
+/// Sum mounted-volume usage, de-duplicated so bind mounts of one
+/// volume are counted once while distinct overlays each count.
 /// Pseudo filesystems are excluded (snapshot already filters them,
 /// but be defensive for hand-built snapshots in tests/callers).
 pub fn capacity_summary(snap: &DiskSnapshot) -> CapacitySummary {
-    let mut seen: HashSet<&str> = HashSet::new();
     let mut s = CapacitySummary::default();
-    for v in &snap.volumes {
-        if v.is_pseudo() || !seen.insert(v.source.as_str()) {
-            continue;
-        }
-        if let Some(u) = v.usage {
+    for v in selected_volumes(snap) {
+        if let Some(u) = v.usage.and_then(valid_usage) {
             s.volumes += 1;
             s.total_bytes = s.total_bytes.saturating_add(u.total_bytes);
             s.used_bytes = s.used_bytes.saturating_add(u.used_bytes());
@@ -517,15 +705,15 @@ pub fn capacity_summary(snap: &DiskSnapshot) -> CapacitySummary {
 /// Filesystem mix: (fs, volume count, total bytes), largest first.
 pub fn filesystem_mix(snap: &DiskSnapshot) -> Vec<(String, usize, u64)> {
     let mut map: HashMap<String, (usize, u64)> = HashMap::new();
-    let mut seen: HashSet<&str> = HashSet::new();
-    for v in &snap.volumes {
-        if v.is_pseudo() || !seen.insert(v.source.as_str()) {
-            continue;
-        }
+    for v in selected_volumes(snap) {
         let e = map.entry(v.filesystem.clone()).or_default();
         e.0 += 1;
-        e.1 =
-            e.1.saturating_add(v.usage.map(|u: Usage| u.total_bytes).unwrap_or(0));
+        e.1 = e.1.saturating_add(
+            v.usage
+                .and_then(valid_usage)
+                .map(|u: Usage| u.total_bytes)
+                .unwrap_or(0),
+        );
     }
     let mut out: Vec<_> = map.into_iter().map(|(f, (c, b))| (f, c, b)).collect();
     out.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
@@ -774,5 +962,179 @@ mod proof143_tests {
         ] {
             assert!(parse_mountinfo(&bad).is_empty(), "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod audit_disk3_tests {
+    use super::*;
+
+    fn io(name: &str) -> DiskIo {
+        DiskIo {
+            name: name.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn whole_disk_families_and_mmc_areas() {
+        for whole in [
+            "sda", "vda", "nvme0n1", "mmcblk0", "nbd0", "nbd15", "sr0", "md0", "md127", "pmem0",
+            "zram0",
+        ] {
+            assert!(io(whole).is_whole_disk(), "{whole}");
+        }
+        for part in [
+            "sda1",
+            "nvme0n1p1",
+            "nvme0",
+            "mmcblk0p1",
+            "mmcblk0boot0",
+            "mmcblk0boot1",
+            "mmcblk0rpmb",
+            "nbd0p1",
+            "md0p1",
+            "pmem0p1",
+            "loop0",
+            "ram0",
+            "dm-0",
+        ] {
+            assert!(!io(part).is_whole_disk(), "{part}");
+        }
+    }
+
+    #[test]
+    fn io_tracker_identity_tiny_dt_and_huge_rates() {
+        let base = "8 0 sda 1000 0 80000 500 2000 0 160000 900 0 1200 1400\n";
+        let mut t = IoTracker::new();
+        t.update(&parse_diskstats(base), 1.0);
+        // Same name, different major:minor, higher counters: the
+        // baseline resets, no cross-device rate is minted.
+        let swapped = "8 16 sda 1000 0 999999 500 2000 0 160000 900 0 1200 1400\n";
+        t.update(&parse_diskstats(swapped), 1.0);
+        assert_eq!(t.total_read_bps(), 0.0);
+        assert_eq!(t.rates[0].read_bps, 0.0);
+        // Next interval diffs against the new device's counters.
+        let mut now = parse_diskstats(swapped);
+        now[0].sectors_read += 2048;
+        t.update(&now, 1.0);
+        assert_eq!(t.total_read_bps(), 1024.0 * 1024.0);
+        // Tiny dt rejected, and no history sample is minted.
+        let hist = t.read_history.len();
+        let mut now2 = now.clone();
+        now2[0].sectors_read += 2048;
+        t.update(&now2, 0.0005);
+        assert_eq!(t.total_read_bps(), 0.0);
+        assert_eq!(t.read_history.len(), hist);
+        // Absurd byte rate rejected as 0, not clamped.
+        let mut now3 = now2.clone();
+        now3[0].sectors_read = u64::MAX / 512;
+        now3[0].io_ms += 60_000; // >1000 ms per wall second
+        t.update(&now3, 1.0);
+        assert_eq!(t.rate_for("sda").unwrap().read_bps, 0.0);
+        assert_eq!(t.rate_for("sda").unwrap().busy_pct, 0.0);
+        // Major/minor are stored from diskstats.
+        let parsed = parse_diskstats(base);
+        assert_eq!((parsed[0].major, parsed[0].minor), (8, 0));
+    }
+
+    #[test]
+    fn mountinfo_caps_redaction_and_contradictions() {
+        // Secret option values and source userinfo are redacted.
+        let text = "36 25 0:40 / /mnt/share rw,relatime shared:1 - cifs //alice:hunter2@server/share rw,password=hunter2,secret=abc,token=xyz,pass=pw\n";
+        let v = parse_mountinfo(text);
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert!(
+            !v[0].super_options.contains("hunter2"),
+            "{}",
+            v[0].super_options
+        );
+        assert!(!v[0].super_options.contains("abc"));
+        assert!(!v[0].super_options.contains("xyz"));
+        assert!(v[0].super_options.contains("password=***"));
+        assert_eq!(v[0].source, "//***@server/share");
+        let v =
+            parse_mountinfo("36 25 0:40 / /mnt rw shared:1 - nfs bob:secretpw@host:/export rw\n");
+        assert_eq!(v[0].source, "***@host:/export");
+        // Contradictory pairs reject, including across the two
+        // option lists.
+        for (opts, sup) in [
+            ("rw,suid,nosuid", "rw"),
+            ("rw,exec", "rw,noexec"),
+            ("rw,dev,nodev", "rw"),
+            ("rw,sync,async", "rw"),
+            ("ro", "rw"),
+        ] {
+            let line = format!("36 25 8:1 / / {opts} shared:1 - ext4 /dev/sda1 {sup}\n");
+            assert!(parse_mountinfo(&line).is_empty(), "{line}");
+        }
+        // Token flood and over-long lines mint no record.
+        let many = (0..300)
+            .map(|i| format!("opt{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let line = format!("36 25 8:1 / / rw,{many} shared:1 - ext4 /dev/sda1 rw\n");
+        assert!(parse_mountinfo(&line).is_empty());
+        let long = format!(
+            "36 25 8:1 / /{} rw shared:1 - ext4 /dev/sda1 rw\n",
+            "a".repeat(20_000)
+        );
+        assert!(parse_mountinfo(&long).is_empty());
+        // Field flood in the head mints no record.
+        let fields = format!(
+            "36 25 8:1 / / rw {} - ext4 /dev/sda1 rw\n",
+            "shared:1 ".repeat(50).trim_end()
+        );
+        assert!(parse_mountinfo(&fields).is_empty());
+        // Duplicate mount ids still de-duplicated (hash set path).
+        let one = "36 25 8:1 / / rw shared:1 - ext4 /dev/sda1 rw\n";
+        assert_eq!(parse_mountinfo(&format!("{one}{one}")).len(), 1);
+    }
+
+    fn vol2(mp: &str, src: &str, fs: &str, usage: Option<Usage>) -> Volume {
+        Volume {
+            mount_point: mp.into(),
+            source: src.into(),
+            filesystem: fs.into(),
+            usage,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn capacity_usageless_first_and_overlay_dedupe() {
+        let usage = |total: u64, free: u64, avail: u64| {
+            Some(Usage {
+                total_bytes: total,
+                free_bytes: free,
+                available_bytes: avail,
+            })
+        };
+        let snap = DiskSnapshot {
+            volumes: vec![
+                // Usage-less first row must not poison the
+                // measured row for the same source.
+                vol2("/", "/dev/sda1", "ext4", None),
+                vol2("/bind", "/dev/sda1", "ext4", usage(1000, 100, 100)),
+                // Invalid usage (available > total) is skipped and
+                // does not poison the later honest row.
+                vol2("/bad", "/dev/sdb1", "xfs", usage(1000, 100, 2000)),
+                vol2("/data", "/dev/sdb1", "xfs", usage(2000, 500, 500)),
+                // Distinct overlays sharing source `overlay` each
+                // count; a repeat of the same mount does not.
+                vol2("/c1", "overlay", "overlay", usage(3000, 1000, 1000)),
+                vol2("/c2", "overlay", "overlay", usage(4000, 1000, 1000)),
+                vol2("/c1", "overlay", "overlay", usage(3000, 1000, 1000)),
+            ],
+            ..Default::default()
+        };
+        let s = capacity_summary(&snap);
+        assert_eq!(s.volumes, 4, "{s:?}");
+        assert_eq!(s.total_bytes, 1000 + 2000 + 3000 + 4000);
+        let mix = filesystem_mix(&snap);
+        let overlay = mix.iter().find(|(f, _, _)| f == "overlay").unwrap();
+        assert_eq!((overlay.1, overlay.2), (2, 7000));
+        let ext4 = mix.iter().find(|(f, _, _)| f == "ext4").unwrap();
+        assert_eq!((ext4.1, ext4.2), (1, 1000));
     }
 }
