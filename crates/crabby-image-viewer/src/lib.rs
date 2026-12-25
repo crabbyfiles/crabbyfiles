@@ -65,6 +65,7 @@
 //! - [`proof27`]: hostile/false-ready depth round 27.
 //! - [`proof28`]: hostile/false-ready depth round 28.
 //! - [`proof29`]: hostile/false-ready depth round 29.
+//! - [`proof31`]: hostile/false-ready depth round 31.
 //! - [`hostile`]: strict structural audit (false-ready /
 //!   hostile-input findings per container) plus the seeded
 //!   mutation/truncation corpus harness over every parser.
@@ -116,6 +117,7 @@ pub mod proof28;
 pub mod proof29;
 pub mod proof3;
 pub mod proof30;
+pub mod proof31;
 pub mod proof4;
 pub mod proof5;
 pub mod proof6;
@@ -261,138 +263,6 @@ pub fn unsupported_bmff_brand(data: &[u8]) -> Option<&'static str> {
     None
 }
 
-/// GIF bytes after the 0x3B trailer (proof29), and a
-/// missing trailer (proof30): audit errors on both and
-/// the animation preflight already refuses, but the
-/// render still decoder ignored appended data and
-/// claimed a truncated stream as a clean still. Walk
-/// blocks/sub-blocks only; anything the walk cannot
-/// account for is left to the decoder's own verdict.
-fn gif_trailing_bytes(data: &[u8]) -> bool {
-    if data.len() < 13 || !(data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a")) {
-        return false;
-    }
-    let packed = data[10];
-    let mut pos = 13usize;
-    if packed & 0x80 != 0 {
-        pos += 3 * (1usize << ((packed & 0x07) + 1));
-    }
-    let sub_blocks = |mut pos: usize| -> Option<usize> {
-        loop {
-            let n = *data.get(pos)? as usize;
-            pos += 1;
-            if n == 0 {
-                return Some(pos);
-            }
-            pos = pos.checked_add(n)?;
-            if pos > data.len() {
-                return None;
-            }
-        }
-    };
-    while pos < data.len() {
-        match data[pos] {
-            0x3B => return pos + 1 != data.len(),
-            0x21 => {
-                // Extension: label, then sub-blocks.
-                let Some(next) = sub_blocks(pos + 2) else {
-                    return false;
-                };
-                pos = next;
-            }
-            0x2C => {
-                // Image descriptor, optional local colour
-                // table, LZW minimum code size, sub-blocks.
-                let Some(&ipacked) = data.get(pos + 9) else {
-                    return false;
-                };
-                let mut at = pos + 10;
-                if ipacked & 0x80 != 0 {
-                    at += 3 * (1usize << ((ipacked & 0x07) + 1));
-                }
-                let Some(next) = sub_blocks(at + 1) else {
-                    return false;
-                };
-                pos = next;
-            }
-            _ => return false,
-        }
-    }
-    // The walk consumed whole blocks to exactly EOF
-    // without meeting the trailer: truncated, not clean.
-    pos == data.len()
-}
-
-/// BMP bytes after the pixel array (proof29): audit
-/// errors on unaccounted trailing payload and every
-/// own-decoder format refuses it, but the render decoder
-/// ignored it. Only the uncompressed form audit accounts
-/// exactly is judged here; a declared V5 profile extent
-/// covering the trailing range accounts for it, exactly
-/// as in audit. Anything else is the decoder's verdict.
-fn bmp_trailing_bytes(data: &[u8]) -> bool {
-    if data.len() < 54 || !data.starts_with(b"BM") {
-        return false;
-    }
-    let le32 = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
-    let le16 = |at: usize| u16::from_le_bytes(data[at..at + 2].try_into().unwrap());
-    let dib = le32(14);
-    if !matches!(dib, 40 | 52 | 56 | 108 | 124) || data.len() < 14 + dib as usize {
-        return false;
-    }
-    let width = le32(18) as i32;
-    let height = le32(22) as i32;
-    let bpp = le16(28);
-    if width <= 0
-        || height == 0
-        || height == i32::MIN
-        || le16(26) != 1
-        || !matches!(bpp, 1 | 4 | 8 | 16 | 24 | 32)
-        || le32(30) != 0
-    {
-        return false;
-    }
-    // Header size fields that disagree with the file
-    // (proof30): bfSize and biSizeImage are exact when
-    // nonzero, and the reserved bytes are zero. Audit
-    // errors on all three; the render decoder ignored
-    // them and claimed the still as clean.
-    let declared = le32(2) as u64;
-    if (declared != 0 && declared != data.len() as u64) || data[6..10].iter().any(|&b| b != 0) {
-        return true;
-    }
-    let pixel_offset = le32(10) as u64;
-    let stride = ((width as u64 * bpp as u64).div_ceil(32)) * 4;
-    let Some(pixel_end) = stride
-        .checked_mul(height.unsigned_abs() as u64)
-        .and_then(|need| pixel_offset.checked_add(need))
-    else {
-        return false;
-    };
-    let size_image = le32(34) as u64;
-    if size_image != 0 && size_image != pixel_end - pixel_offset {
-        return true;
-    }
-    if pixel_end >= data.len() as u64 {
-        return false;
-    }
-    if dib == 124 {
-        // Declared V5 profile range accounting for the
-        // trailing bytes, mirroring audit's extent check.
-        let profile_at = 14 + le32(14 + 112) as u64;
-        let profile_len = le32(14 + 116) as u64;
-        if profile_len > 0
-            && profile_at >= 14 + dib as u64
-            && profile_at + profile_len <= data.len() as u64
-            && pixel_end >= profile_at
-            && data.len() as u64 <= profile_at + profile_len
-        {
-            return false;
-        }
-    }
-    true
-}
-
 /// Structural-completeness gates for the render-decoder
 /// formats (proof30, continuing proof29's GIF/BMP
 /// trailing-byte gates): a container the audit errors on
@@ -402,7 +272,44 @@ fn bmp_trailing_bytes(data: &[u8]) -> bool {
 /// after PNG IEND / JPEG EOI stay tolerated (audit
 /// warning only), and anything a gate cannot account for
 /// is left to the decoder's own verdict.
+///
+/// GIF and BMP joined PNM under the full audit in
+/// proof31: like PNM they carry no EXIF/XMP payload to
+/// spare (a GIF comment extension audits as info, a BMP
+/// V5 profile is a colour claim the colour reader
+/// already rejects when inexact), and the animation
+/// preflight already refuses the GIF shapes the audit
+/// errors on. Extension/GCE/loop/header lies, LZW
+/// inexactness, BMP padding/palette/gap/header-claim
+/// lies all rendered as clean stills before.
 fn still_gate_refusal(data: &[u8]) -> Option<String> {
+    if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        let report = hostile::audit_gif(data);
+        if report.has_errors() {
+            return Some(format!("GIF: {}", report.summary()));
+        }
+        return None;
+    }
+    // BMP has no magic beyond "BM", which a TGA header can
+    // also start with: only claim the audit gate for a
+    // known DIB header size, exactly the shapes the old
+    // trailing-byte gate judged. Core-header and other
+    // DIB sizes stay the decoder's verdict (it refuses
+    // them), and a BM-prefixed TGA still reaches the TGA
+    // fallback.
+    if data.len() >= 18
+        && data.starts_with(b"BM")
+        && matches!(
+            u32::from_le_bytes(data[14..18].try_into().unwrap()),
+            40 | 52 | 56 | 108 | 124
+        )
+    {
+        let report = hostile::audit_bmp(data);
+        if report.has_errors() {
+            return Some(format!("BMP: {}", report.summary()));
+        }
+        return None;
+    }
     // PNM carries no metadata payload, so the audit is
     // the whole story: trailing samples, samples over
     // maxval, and a CRLF/comment separator that shifts
@@ -579,10 +486,6 @@ fn decode_still_page_raw(data: &[u8], page: usize) -> Result<Image, String> {
         }
     } else if tiff::is_tiff(data) {
         tiff::decode_tiff_page(data, page)
-    } else if page == 0 && gif_trailing_bytes(data) {
-        Err("GIF: trailing bytes after the trailer, or trailer missing".into())
-    } else if page == 0 && bmp_trailing_bytes(data) {
-        Err("BMP: trailing bytes after the pixel array, or header size fields disagree".into())
     } else if page == 0 {
         if let Some(refusal) = still_gate_refusal(data) {
             return Err(refusal);
