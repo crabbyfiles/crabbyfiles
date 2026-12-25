@@ -1336,7 +1336,10 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// contradicting a floating-point sample),
 /// TransferRange states
 /// three SHORT black/white pairs (black below
-/// white), ClipPath a BYTE clipping path,
+/// white, for the three colour components, so
+/// never beside fewer than three samples or a
+/// one-component photometric), ClipPath a BYTE
+/// clipping path,
 /// X/YClipPathUnits one positive LONG each,
 /// Indexed one SHORT (1 stating pixels indexing
 /// the ColorMap although the photometric is not
@@ -1489,6 +1492,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let mut new_subfile_value: Option<u32> = None;
         let mut subfile_value: Option<u16> = None;
         let mut ink_tag = false;
+        let mut transfer_range_stated = false;
         for i in 0..count {
             let entry = at + 2 + 12 * i;
             let tag = u16_at(entry);
@@ -2279,8 +2283,11 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 // black/white pair expanding the
                 // TransferFunction range for each of
                 // the three colour components, each
-                // black below its white.
+                // black below its white; agreement
+                // with a stated sample count or
+                // photometric is checked below.
                 0x0156 => {
+                    transfer_range_stated = true;
                     let v = shorts(value);
                     if ty == 3 {
                         component_values.extend(v.iter().copied());
@@ -3252,6 +3259,18 @@ fn png_exif_exact(data: &[u8]) -> bool {
             }
         }
         if transfer_count == Some(768)
+            && (spp_value.is_some_and(|spp| spp < 3)
+                || components.is_some_and(|components| components != 3))
+        {
+            return false;
+        }
+        // TransferRange likewise states the three
+        // colour components' black/white pairs, so
+        // beside fewer than three stated samples, or
+        // a one-component photometric, it states
+        // components the other tags deny. Alone it
+        // states as before.
+        if transfer_range_stated
             && (spp_value.is_some_and(|spp| spp < 3)
                 || components.is_some_and(|components| components != 3))
         {
@@ -6438,7 +6457,8 @@ fn icc_tag_element_exact(
 /// trailing-space-padded signatures or zero, the
 /// version minor/bugfix byte is BCD, a version 2
 /// profile states no version 4 element type
-/// (mluc/mAB/mBA/para/clro/clrt/ncl2/psei/dict/cicp),
+/// (mluc/mAB/mBA/para/clro/clrt/ncl2/psei/dict/cicp)
+/// and a pre-4.3 version 4 profile no psei element,
 /// the creation
 /// date is a real calendar date, and a non-zero
 /// profile ID is the MD5 of the profile with flags,
@@ -6633,9 +6653,11 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
         // version 4.4, so a version 2 profile states
         // no element of those types, whichever tag
         // carries it (its named-colour list is the
-        // ncol form; the minor-version axis within
-        // version 4 stays unpinned).
-        if profile[8] == 2
+        // ncol form), and a version 4 profile stating
+        // an earlier minor version than 4.3 states no
+        // psei element. The dict/cicp minor-version
+        // axis stays unpinned: they state at 4.3.
+        if (profile[8] == 2
             && matches!(
                 &profile[offset..offset + 4],
                 b"mluc"
@@ -6648,7 +6670,8 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
                     | b"psei"
                     | b"dict"
                     | b"cicp"
-            )
+            ))
+            || (profile[8] == 4 && profile[9] >> 4 < 3 && &profile[offset..offset + 4] == b"psei")
         {
             return None;
         }
@@ -41291,10 +41314,7 @@ mod proof223b_tests {
             .filter(|(got, want, _)| got != want)
             .map(|(_, _, label)| *label)
             .collect();
-        assert!(
-            bad.is_empty(),
-            "HEIF ICC psei version cases wrong: {bad:?}"
-        );
+        assert!(bad.is_empty(), "HEIF ICC psei version cases wrong: {bad:?}");
     }
 
     #[test]
@@ -41398,5 +41418,4 @@ mod proof223b_tests {
             "PNG eXIf TransferRange component cases wrong: {bad:?}"
         );
     }
-
 }
