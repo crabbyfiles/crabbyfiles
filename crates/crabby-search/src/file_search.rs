@@ -150,16 +150,32 @@ impl IndexedFilesProvider {
     ) -> Result<Self, IndexError> {
         let options = overlay_index_options(Some(&cache_path));
         let mut warning = None;
-        let loaded = match FileIndex::load(&cache_path) {
-            Ok(index) if index.roots() == roots.as_slice() => Some(index),
-            Ok(_) => {
-                warning = Some("cache was built for different roots".to_string());
-                None
-            }
-            Err(IndexError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => {
-                warning = Some(format!("cache unusable: {e}"));
-                None
+        // Never hand a FIFO/device cache path to the loader:
+        // opening it could block forever. A non-regular
+        // cache is rebuilt (and save_cache refuses to
+        // replace it), never read.
+        let cache_is_regular = match std::fs::metadata(&cache_path) {
+            Ok(m) => m.is_file(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        };
+        if !cache_is_regular {
+            warning = Some("cache path is not a regular file".to_string());
+        }
+        let loaded = if !cache_is_regular {
+            None
+        } else {
+            match FileIndex::load(&cache_path) {
+                Ok(index) if index.roots() == roots.as_slice() => Some(index),
+                Ok(_) => {
+                    warning = Some("cache was built for different roots".to_string());
+                    None
+                }
+                Err(IndexError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    warning = Some(format!("cache unusable: {e}"));
+                    None
+                }
             }
         };
         if let Some(mut index) = loaded {
@@ -373,6 +389,21 @@ impl IndexedFilesProvider {
 }
 
 fn save_cache(index: &FileIndex, cache_path: &Path) -> (bool, Option<String>) {
+    // Refuse to replace a non-regular cache path (FIFO,
+    // device, directory): the core save would clobber or
+    // block on it. A symlink is left to the core's atomic
+    // rename, which replaces the link, not its target.
+    if let Ok(meta) = std::fs::symlink_metadata(cache_path) {
+        if !meta.is_file() && !meta.file_type().is_symlink() {
+            return (
+                false,
+                Some(format!(
+                    "index cache not saved: {} is not a regular file",
+                    cache_path.display()
+                )),
+            );
+        }
+    }
     match index.save(cache_path) {
         Ok(()) => (true, None),
         Err(e) => (false, Some(format!("index cache not saved: {e}"))),
@@ -755,11 +786,30 @@ impl SavedSearchStore {
         store
     }
     /// Atomic save (temp sibling + rename), creating parents.
+    /// Refuses a symlink or non-regular destination
+    /// (rename would silently destroy the link/FIFO).
+    /// Foreign regular files are the handle-level rule in
+    /// `saved_searches`; direct save remains the explicit
+    /// replacement/recovery path.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
             }
+        }
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "saved-searches path {} is not a regular file; refusing to replace it",
+                        path.display()
+                    ),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
         // Unique temp sibling: `with_extension("tmp")` made
         // `a.crabby` and `a.json` share one temp file and
@@ -813,7 +863,7 @@ impl SavedSearchStore {
         // Bounded read (1 MiB is far past 200 max-length
         // entries): a hostile or runaway file is truncated,
         // and the partial last line fails validation.
-        match std::fs::File::open(path) {
+        match crate::store_paths::open_regular_file(path) {
             Ok(file) => {
                 // Valid-prefix decode: invalid/truncated UTF-8
                 // in a hostile tail must not lose valid entries
@@ -1170,5 +1220,47 @@ mod chief0025_lane5_tests {
         assert!(store.upsert("Recent\u{a0}PDFs", "ext:pdf", 1).is_err());
         assert!(store.upsert("Recent PDFs", "ext:\u{3000}pdf", 1).is_err());
         assert!(store.upsert("Recent PDFs", "ext:pdf", 1).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod search2_store_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_store_save_refuses_symlink_destination() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-search-search2-store-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "keep").unwrap();
+        let link = dir.join("saved.crabby");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        let store = SavedSearchStore::default();
+        assert!(store.save(&link).is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_store_load_fifo_fails_fast() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-search-search2-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("saved.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo available on unix test hosts");
+        assert!(status.success());
+        assert!(SavedSearchStore::load_or_empty(&fifo).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

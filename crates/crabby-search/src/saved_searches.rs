@@ -114,7 +114,10 @@ enum LoadOutcome {
 
 fn load_store(path: &Path) -> LoadOutcome {
     use std::io::Read;
-    match std::fs::File::open(path) {
+    // Non-blocking regular-file open: a FIFO swapped in at
+    // the store path must read as unreadable, not hang the
+    // refresh on every query.
+    match crate::store_paths::open_regular_file(path) {
         Ok(file) => {
             let mut bytes = Vec::new();
             if file.take(MAX_STORE_BYTES).read_to_end(&mut bytes).is_err() {

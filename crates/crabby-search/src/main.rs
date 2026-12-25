@@ -48,7 +48,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use chrome::{Btn, Hits, Pal, Text, CRAB};
-use crabby_search::index_executor::{manifest_path_for, HostTick, IndexHost, ManagedRoot};
+use crabby_search::index_executor::{manifest_path_for_root, HostTick, IndexHost, ManagedRoot};
 use crabby_search::index_maintenance::{MaintenanceConditions, MaintenancePolicy, RootKind};
 use crabby_search::model::{relative_time, Category, Engine, History, ScoredItem, SourceStatus};
 use crabby_search::overlay_chips::{
@@ -179,7 +179,7 @@ impl App {
             // must not be slurped whole at startup.
             use std::io::Read;
             let mut bytes = Vec::new();
-            if std::fs::File::open(path)
+            if crabby_search::store_paths::open_regular_file(path)
                 .and_then(|f| f.take(4 * 1024 * 1024).read_to_end(&mut bytes))
                 .is_ok()
             {
@@ -1674,15 +1674,28 @@ fn build_index_host(scan_root: Option<PathBuf>, state_dir: PathBuf) -> IndexHost
         Some(root) => vec![root],
         None => crabby_search::providers::home_document_roots(),
     };
+    // Distinct roots can share a basename (`~/a/Documents`
+    // and `~/b/Documents`): identical labels would make the
+    // planner ignore the second root as a duplicate, and
+    // identical manifest paths would make them overwrite
+    // each other's index. Disambiguate the label and key
+    // the manifest filename to the full root path.
+    let mut seen_labels: std::collections::HashSet<String> = Default::default();
     let managed: Vec<ManagedRoot> = roots
         .into_iter()
         .map(|root| {
-            let label = root
+            let base = root
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| "root".into());
-            let manifest = manifest_path_for(&state_dir, &label);
+            let mut label = base.clone();
+            let mut n = 2;
+            while !seen_labels.insert(label.to_ascii_lowercase()) {
+                label = format!("{base} ({n})");
+                n += 1;
+            }
+            let manifest = manifest_path_for_root(&state_dir, &label, &root);
             ManagedRoot::open(&label, RootKind::Documents, root, manifest)
         })
         .collect();
