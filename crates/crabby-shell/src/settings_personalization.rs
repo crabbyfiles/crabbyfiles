@@ -235,9 +235,10 @@ const ICON_EXTENSIONS: [&str; 5] = ["png", "svg", "ico", "icns", "webp"];
 
 /// Pure (no filesystem access) validation of a user/agent-supplied
 /// image path. Rules, all deliberate:
-/// * absolute (`/…`, `C:\…`, `\\server\…`) or `~/…` only — a relative
+/// * absolute (`/…`, `C:\…`) or `~/…` only — a relative
 ///   path would mean different files depending on the shell's CWD;
-/// * no `..` component, no URL scheme, no control characters — an
+/// * no UNC/network prefix (`//host/…`, `\\host\…`), no `..`
+///   component, no URL scheme, no control characters — an
 ///   agent must not be able to point the wallpaper at a network fetch
 ///   or walk out of a folder the user picked;
 /// * extension must be an image type the shell can plausibly decode.
@@ -282,12 +283,24 @@ pub fn validate_image_path(
         );
         return;
     }
+    // UNC/network paths (`//host/share`, `\\host\share`, and the
+    // mixed-slash spellings) are not local files: accepting one
+    // would let a wallpaper/icon point at a network fetch.
+    if p.starts_with("//") || p.starts_with("\\\\") || p.starts_with("/\\") || p.starts_with("\\/")
+    {
+        err(
+            errors,
+            field,
+            "network_path",
+            "network (UNC) paths are not allowed; pick a local file".into(),
+        );
+        return;
+    }
     let windows_abs = p.len() >= 3
         && p.as_bytes()[0].is_ascii_alphabetic()
         && p.as_bytes()[1] == b':'
         && (p.as_bytes()[2] == b'\\' || p.as_bytes()[2] == b'/');
-    let absolute =
-        p.starts_with('/') || p.starts_with("~/") || p.starts_with("\\\\") || windows_abs;
+    let absolute = p.starts_with('/') || p.starts_with("~/") || windows_abs;
     if !absolute {
         err(
             errors,
@@ -327,16 +340,24 @@ pub fn validate_image_path(
 
 /// Folder variant (slideshow source): same path rules, no extension.
 pub fn validate_folder_path(errors: &mut Vec<ValidationError>, field: &'static str, path: &str) {
+    // An empty folder (or bare "~") is not a slideshow source
+    // (proof26): probing "/.crabby-probe.png" made it validate.
+    let folder = path.trim().trim_end_matches(['/', '\\']);
+    if folder.is_empty() || folder == "~" {
+        err(errors, field, "empty_path", "folder path is empty".into());
+        return;
+    }
     // Reuse the image checks by probing with a dummy image suffix,
-    // then drop the extension error if that is all that fired.
-    let probe = format!(
-        "{}/.crabby-probe.png",
-        path.trim().trim_end_matches(['/', '\\'])
-    );
+    // then drop only the extension error this probe added — never
+    // a pre-existing error from an earlier field (proof26).
+    let probe = format!("{folder}/.crabby-probe.png");
     let before = errors.len();
     validate_image_path(errors, field, &probe, false);
-    errors.retain(|e| e.code != "bad_extension");
-    let _ = before;
+    let kept: Vec<ValidationError> = errors
+        .drain(before..)
+        .filter(|e| e.code != "bad_extension")
+        .collect();
+    errors.extend(kept);
 }
 
 /// Honest existence readout (the only filesystem touch in validation
@@ -6938,5 +6959,50 @@ mod exec_tests {
         );
         assert_eq!(out.status, ExecStatus::Failed);
         assert!(out.message.contains("1/5 applied"), "{}", out.message);
+    }
+}
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_wallpaper_unc_network_path_is_not_a_local_file() {
+        for path in [
+            "//evil.example/share/wall.png",
+            r"\\evil.example\share\wall.png",
+        ] {
+            let mut errors = Vec::new();
+            validate_image_path(&mut errors, "wallpaper", path, false);
+            assert!(!errors.is_empty(), "UNC/network path accepted: {path}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_folder_validation_keeps_prior_errors_and_rejects_empty() {
+        let mut errors = vec![ValidationError {
+            field: "wallpaper",
+            code: "bad_extension",
+            message: "earlier field".into(),
+        }];
+        validate_folder_path(&mut errors, "slideshow_folder", "~/Pictures/Wallpapers");
+        assert_eq!(
+            errors.len(),
+            1,
+            "folder validation erased a pre-existing bad_extension error"
+        );
+        assert_eq!(errors[0].field, "wallpaper");
+        for empty in ["", "~", "   "] {
+            let mut errors = Vec::new();
+            validate_folder_path(&mut errors, "slideshow_folder", empty);
+            assert!(
+                !errors.is_empty(),
+                "empty folder {empty:?} validated as a slideshow source"
+            );
+        }
     }
 }

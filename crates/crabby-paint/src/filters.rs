@@ -20,17 +20,19 @@
 //! - **Unsharp mask** ([`unsharp_mask`]) with radius /
 //!   amount / threshold, and **high-pass** ([`high_pass`]).
 //!
-//! Honest limits: filters act on straight (non-premultiplied)
-//! RGB and preserve the centre alpha, so a hard alpha edge
-//! can bleed colour from transparent pixels — composite
-//! first for production work; bilateral/Kuwahara are
+//! Honest limits: filters act on premultiplied RGB and
+//! preserve the centre alpha (proof27: semi-transparent
+//! colour no longer bleeds at full straight-RGB strength,
+//! the cliff against the alpha-0 special case);
+//! bilateral/Kuwahara are
 //! O(pixels × window²) with radius capped accordingly;
 //! diffusion stability requires the step clamp applied here
 //! (γ ≤ 0.25 for the 4-neighbour scheme).
 //!
 //! Hostile-input rules: inconsistent canvases refused,
 //! kernels validated (odd, bounded, finite), parameters
-//! clamped/sanitised, work bounded by [`MAX_FILTER_WORK`],
+//! refused out of range (proof round 23), work bounded
+//! by [`MAX_FILTER_WORK`],
 //! no panics, deterministic.
 
 use crate::canvas::Canvas;
@@ -65,15 +67,25 @@ fn usable(canvas: &Canvas) -> bool {
 }
 
 fn rgb(px: u32) -> [f32; 3] {
+    // Premultiplied: stored RGB under alpha 0 is
+    // invisible, and alpha-1 white must not bleed into
+    // filtered neighbours at full strength (proof27).
+    let a = (px >> 24) as f32 / 255.0;
     [
-        ((px >> 16) & 0xff) as f32,
-        ((px >> 8) & 0xff) as f32,
-        (px & 0xff) as f32,
+        ((px >> 16) & 0xff) as f32 * a,
+        ((px >> 8) & 0xff) as f32 * a,
+        (px & 0xff) as f32 * a,
     ]
 }
 
 fn pack(alpha: u32, c: [f32; 3]) -> u32 {
-    let q = |v: f32| v.round().clamp(0.0, 255.0) as u32;
+    if alpha == 0 {
+        return 0; // canonical transparent
+    }
+    // `c` is premultiplied; unpremultiply by the centre
+    // alpha being preserved.
+    let a = alpha as f32 / 255.0;
+    let q = |v: f32| (v / a).round().clamp(0.0, 255.0) as u32;
     (alpha << 24) | (q(c[0]) << 16) | (q(c[1]) << 8) | q(c[2])
 }
 
@@ -108,7 +120,8 @@ fn sample(canvas: &Canvas, x: i32, y: i32, edge: EdgeMode) -> u32 {
 }
 
 /// Convolve with a row-major `kw × kh` kernel (both odd,
-/// ≤ [`MAX_KERNEL_SIDE`], all finite). `divisor` 0 or
+/// each side ≤ 49 so separable Gaussian support fits,
+/// area ≤ [`MAX_KERNEL_SIDE`]², all finite). `divisor` 0 or
 /// non-finite means "sum of kernel, or 1 if that is ~0".
 /// `bias` is added after division (emboss-style).
 pub fn convolve(
@@ -125,8 +138,9 @@ pub fn convolve(
         || kh == 0
         || kw % 2 == 0
         || kh % 2 == 0
-        || kw > MAX_KERNEL_SIDE
-        || kh > MAX_KERNEL_SIDE
+        || kw > 49
+        || kh > 49
+        || kw * kh > MAX_KERNEL_SIDE * MAX_KERNEL_SIDE
         || kernel.len() != kw * kh
         || kernel.iter().any(|v| !v.is_finite())
     {
@@ -135,8 +149,21 @@ pub fn convolve(
     if canvas.pixels.len() as u64 * (kw * kh) as u64 > MAX_FILTER_WORK {
         return None;
     }
+    // Scale the kernel by its largest tap before any
+    // summing: finite-but-huge taps (3e38) summed to inf
+    // (divisor inf -> bias-only output) or inf-inf=NaN
+    // (black), and tiny taps underflowed the same way.
+    // Scaling kernel and divisor by the same factor is
+    // exact; bias is added after division, unscaled.
+    let scale = kernel.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let kernel: Vec<f32> = if scale > 0.0 && scale != 1.0 {
+        kernel.iter().map(|v| v / scale).collect()
+    } else {
+        kernel.to_vec()
+    };
+    let kernel = &kernel[..];
     let divisor = if divisor.is_finite() && divisor != 0.0 {
-        divisor
+        divisor / scale.max(f32::MIN_POSITIVE)
     } else {
         let sum: f32 = kernel.iter().sum();
         if sum.abs() > 1e-9 {
@@ -145,11 +172,18 @@ pub fn convolve(
             1.0
         }
     };
-    let bias = if bias.is_finite() {
-        bias.clamp(-255.0, 255.0)
+    let divisor = if divisor.is_finite() && divisor != 0.0 {
+        divisor
+    } else if divisor.is_infinite() {
+        // Divisor dwarfed the kernel: output is bias only,
+        // represented exactly by an infinite divisor.
+        divisor
     } else {
-        0.0
+        1.0
     };
+    if !bias.is_finite() || !(-255.0..=255.0).contains(&bias) {
+        return None;
+    }
     let (rx, ry) = ((kw / 2) as i32, (kh / 2) as i32);
     let (w, h) = (canvas.width as i32, canvas.height as i32);
     let mut out = canvas.clone();
@@ -169,6 +203,9 @@ pub fn convolve(
                 }
             }
             let centre = canvas.pixels[(y * w + x) as usize];
+            // Bias is a straight-RGB offset; in
+            // premultiplied space it scales with alpha.
+            let bias = bias * (centre >> 24) as f32 / 255.0;
             out.pixels[(y * w + x) as usize] = pack(
                 centre >> 24,
                 [
@@ -183,8 +220,9 @@ pub fn convolve(
 }
 
 /// Separable convolution: horizontal 1D kernel then
-/// vertical (each odd length ≤ [`MAX_KERNEL_SIDE`],
-/// normalised by their own sums when a sum is non-zero).
+/// vertical (each odd length ≤ 49, the honest support of
+/// [`gaussian_kernel_1d`] at sigma 8; normalised by their
+/// own sums when a sum is non-zero).
 pub fn convolve_separable(
     canvas: &Canvas,
     kernel_x: &[f32],
@@ -192,18 +230,19 @@ pub fn convolve_separable(
     edge: EdgeMode,
 ) -> Option<Canvas> {
     let norm = |k: &[f32]| -> Option<Vec<f32>> {
-        if k.is_empty()
-            || k.len() % 2 == 0
-            || k.len() > MAX_KERNEL_SIDE
-            || k.iter().any(|v| !v.is_finite())
-        {
+        if k.is_empty() || k.len() % 2 == 0 || k.len() > 49 || k.iter().any(|v| !v.is_finite()) {
             return None;
         }
-        let sum: f32 = k.iter().sum();
+        let scale = k.iter().fold(0f32, |m, v| m.max(v.abs()));
+        if scale == 0.0 {
+            return Some(k.to_vec());
+        }
+        let scaled: Vec<f32> = k.iter().map(|v| v / scale).collect();
+        let sum: f32 = scaled.iter().sum();
         Some(if sum.abs() > 1e-9 {
-            k.iter().map(|v| v / sum).collect()
+            scaled.iter().map(|v| v / sum).collect()
         } else {
-            k.to_vec()
+            scaled
         })
     };
     let kx = norm(kernel_x)?;
@@ -212,23 +251,27 @@ pub fn convolve_separable(
     convolve(&horiz, &ky, 1, ky.len(), 1.0, 0.0, edge)
 }
 
-/// Box-blur kernel `(2r+1)²`, radius clamped so the side
-/// fits [`MAX_KERNEL_SIDE`].
+/// Box-blur kernel `(2r+1)²`; radius past 7 (side past
+/// [`MAX_KERNEL_SIDE`]) refuses as the empty kernel.
 pub fn box_kernel(radius: u32) -> (Vec<f32>, usize) {
-    let r = radius.min(7) as usize;
+    if radius > 7 {
+        return (Vec::new(), 0);
+    }
+    let r = radius as usize;
     let side = 2 * r + 1;
     (vec![1.0; side * side], side)
 }
 
-/// 1D Gaussian kernel for `sigma` (radius = ceil(3σ),
-/// capped); pair with [`convolve_separable`].
+/// 1D Gaussian kernel for `sigma` in `0.1..=8.0` (radius =
+/// ceil(3σ), so sigma 8 is 49 taps); out-of-range sigma
+/// refuses as the empty kernel. The radius was clamped
+/// to 7, silently returning an effective sigma ~4 kernel
+/// for sigma 8 (proof27). Pair with [`convolve_separable`].
 pub fn gaussian_kernel_1d(sigma: f32) -> Vec<f32> {
-    let sigma = if sigma.is_finite() {
-        sigma.clamp(0.1, 8.0)
-    } else {
-        1.0
-    };
-    let r = ((sigma * 3.0).ceil() as i32).clamp(1, 7);
+    if !(0.1..=8.0).contains(&sigma) {
+        return Vec::new();
+    }
+    let r = ((sigma * 3.0).ceil() as i32).max(1);
     (-r..=r)
         .map(|i| (-(i as f32).powi(2) / (2.0 * sigma * sigma)).exp())
         .collect()
@@ -249,18 +292,20 @@ pub fn laplacian_kernel() -> [f32; 9] {
     [0.0, -1.0, 0.0, -1.0, 4.0, -1.0, 0.0, -1.0, 0.0]
 }
 
-/// Motion-blur kernel: `length` taps along `angle_deg`
-/// (0 = horizontal), as a square kernel with side =
-/// smallest odd ≥ length (capped). Taps are placed by
+/// Motion-blur kernel: `length` taps (1..=[`MAX_KERNEL_SIDE`])
+/// along `angle_deg` (0 = horizontal), as a square kernel
+/// with side = smallest odd ≥ length. Out-of-range length
+/// or a non-finite angle refuses as the empty kernel;
+/// finite angles reduce modulo 360. Taps are placed by
 /// rounding the line positions; weights are uniform.
 pub fn motion_blur_kernel(length: u32, angle_deg: f32) -> (Vec<f32>, usize) {
-    let length = length.clamp(1, MAX_KERNEL_SIDE as u32);
+    if length == 0 || length > MAX_KERNEL_SIDE as u32 || !angle_deg.is_finite() {
+        return (Vec::new(), 0);
+    }
     let side = if length % 2 == 1 { length } else { length + 1 } as usize;
-    let angle = if angle_deg.is_finite() {
-        angle_deg
-    } else {
-        0.0
-    };
+    // Reduce first: 1e38 degrees to_radians() is inf,
+    // sin/cos NaN, kernel collapses to identity.
+    let angle = angle_deg.rem_euclid(360.0);
     let (sin, cos) = angle.to_radians().sin_cos();
     let mut kernel = vec![0f32; side * side];
     let centre = (side / 2) as i32;
@@ -297,20 +342,22 @@ pub fn bilateral(
     sigma_space: f32,
     sigma_color: f32,
 ) -> Option<Canvas> {
-    let radius = radius.clamp(1, MAX_FILTER_RADIUS);
+    // Validate before the radius-0 identity shortcut:
+    // invalid sigmas were laundered into a successful
+    // clone (proof26).
+    if radius > MAX_FILTER_RADIUS
+        || !(0.1..=64.0).contains(&sigma_space)
+        || !(1.0..=512.0).contains(&sigma_color)
+    {
+        return None;
+    }
+    if radius == 0 {
+        return usable(canvas).then(|| canvas.clone());
+    }
     if !window_work_ok(canvas, radius) {
         return None;
     }
-    let ss = if sigma_space.is_finite() {
-        sigma_space.clamp(0.1, 64.0)
-    } else {
-        radius as f32
-    };
-    let sc = if sigma_color.is_finite() {
-        sigma_color.clamp(1.0, 512.0)
-    } else {
-        32.0
-    };
+    let (ss, sc) = (sigma_space, sigma_color);
     let (w, h) = (canvas.width as i32, canvas.height as i32);
     let r = radius as i32;
     let mut out = canvas.clone();
@@ -340,9 +387,9 @@ pub fn bilateral(
 
 /// Perona–Malik anisotropic diffusion: `iterations` steps
 /// of edge-stopping smoothing. `kappa` is the gradient
-/// magnitude (per channel, 0..255) above which diffusion
-/// is suppressed; `gamma` is the step size, clamped to the
-/// stable range (0, 0.25].
+/// magnitude (per channel, 1..=255) above which diffusion
+/// is suppressed; `gamma` is the step size in the stable
+/// range 0.01..=0.25. Out-of-range parameters refuse.
 pub fn anisotropic_diffusion(
     canvas: &Canvas,
     iterations: u32,
@@ -352,20 +399,20 @@ pub fn anisotropic_diffusion(
     if !usable(canvas) {
         return None;
     }
-    let iterations = iterations.clamp(1, MAX_DIFFUSION_ITERATIONS);
+    // Validate before the iterations-0 identity shortcut
+    // (proof26).
+    if iterations > MAX_DIFFUSION_ITERATIONS
+        || !(1.0..=255.0).contains(&kappa)
+        || !(0.01..=0.25).contains(&gamma)
+    {
+        return None;
+    }
+    if iterations == 0 {
+        return Some(canvas.clone());
+    }
     if canvas.pixels.len() as u64 * iterations as u64 > MAX_FILTER_WORK {
         return None;
     }
-    let kappa = if kappa.is_finite() {
-        kappa.clamp(1.0, 255.0)
-    } else {
-        30.0
-    };
-    let gamma = if gamma.is_finite() {
-        gamma.clamp(0.01, 0.25)
-    } else {
-        0.2
-    };
     let (w, h) = (canvas.width as usize, canvas.height as usize);
     let mut cur: Vec<[f32; 3]> = canvas.pixels.iter().map(|&p| rgb(p)).collect();
     for _ in 0..iterations {
@@ -401,7 +448,12 @@ pub fn anisotropic_diffusion(
 /// lowest-variance quadrant of the `(2r+1)²` window —
 /// flattens texture while keeping edges crisp (painterly).
 pub fn kuwahara(canvas: &Canvas, radius: u32) -> Option<Canvas> {
-    let radius = radius.clamp(1, MAX_FILTER_RADIUS);
+    if radius == 0 {
+        return usable(canvas).then(|| canvas.clone());
+    }
+    if radius > MAX_FILTER_RADIUS {
+        return None;
+    }
     if !window_work_ok(canvas, radius) {
         return None;
     }
@@ -450,20 +502,14 @@ fn gaussian_blur(canvas: &Canvas, radius: u32) -> Option<Canvas> {
 /// the difference exceeds `threshold` (per channel), else
 /// unchanged — sharpens edges without amplifying grain.
 pub fn unsharp_mask(canvas: &Canvas, radius: u32, amount: f32, threshold: f32) -> Option<Canvas> {
-    if !usable(canvas) {
+    if !usable(canvas)
+        || radius == 0
+        || radius > MAX_FILTER_RADIUS
+        || !(0.0..=10.0).contains(&amount)
+        || !(0.0..=255.0).contains(&threshold)
+    {
         return None;
     }
-    let radius = radius.clamp(1, MAX_FILTER_RADIUS);
-    let amount = if amount.is_finite() {
-        amount.clamp(0.0, 10.0)
-    } else {
-        1.0
-    };
-    let threshold = if threshold.is_finite() {
-        threshold.clamp(0.0, 255.0)
-    } else {
-        0.0
-    };
     let blurred = gaussian_blur(canvas, radius)?;
     let mut out = canvas.clone();
     for (px, &b) in out.pixels.iter_mut().zip(blurred.pixels.iter()) {
@@ -485,19 +531,22 @@ pub fn unsharp_mask(canvas: &Canvas, radius: u32, amount: f32, threshold: f32) -
 /// High-pass: `128 + (in − blur)` — mid-grey where flat,
 /// the detail layer for frequency-separation retouching.
 pub fn high_pass(canvas: &Canvas, radius: u32) -> Option<Canvas> {
-    if !usable(canvas) {
+    if !usable(canvas) || radius == 0 || radius > MAX_FILTER_RADIUS {
         return None;
     }
-    let blurred = gaussian_blur(canvas, radius.clamp(1, MAX_FILTER_RADIUS))?;
+    let blurred = gaussian_blur(canvas, radius)?;
     let mut out = canvas.clone();
     for (px, &b) in out.pixels.iter_mut().zip(blurred.pixels.iter()) {
         let (c, bc) = (rgb(*px), rgb(b));
+        // The 128 detail offset is straight RGB; scale
+        // it into premultiplied space (proof27).
+        let offset = 128.0 * (*px >> 24) as f32 / 255.0;
         *px = pack(
             *px >> 24,
             [
-                128.0 + c[0] - bc[0],
-                128.0 + c[1] - bc[1],
-                128.0 + c[2] - bc[2],
+                offset + c[0] - bc[0],
+                offset + c[1] - bc[1],
+                offset + c[2] - bc[2],
             ],
         );
     }
@@ -696,7 +745,7 @@ mod tests {
             pixels: vec![0; 1],
         };
         assert!(bilateral(&bad, 2, 1.0, 10.0).is_none());
-        assert!(kuwahara(&c, u32::MAX).is_some(), "radius clamps");
-        assert!(anisotropic_diffusion(&c, u32::MAX, f32::NAN, f32::NAN).is_some());
+        assert!(kuwahara(&c, u32::MAX).is_none(), "radius refuses");
+        assert!(anisotropic_diffusion(&c, u32::MAX, f32::NAN, f32::NAN).is_none());
     }
 }

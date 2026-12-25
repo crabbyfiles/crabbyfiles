@@ -47,7 +47,20 @@ pub const EST_BYTES_PER_SHELL: u64 = 24 * 1024 * 1024;
 pub const SPAWN_STAGGER_MS: u64 = 50;
 
 /// Caller-known facts about the machine restoring onto.
-#[derive(Clone, Debug, Default)]
+// Debug carries counts/lengths only (proof28).
+impl std::fmt::Debug for RestoreFacts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RestoreFacts")
+            .field("existing_dirs", &self.existing_dirs.len())
+            .field("fallback_len", &self.fallback_dir.as_os_str().len())
+            .field("installed_profiles", &self.installed_profiles.len())
+            .field("immediate_cap", &self.immediate_cap)
+            .field("lazy", &self.lazy)
+            .finish()
+    }
+}
+
+#[derive(Clone, Default)]
 pub struct RestoreFacts {
     /// Directories known to exist (exact paths from the file).
     pub existing_dirs: BTreeSet<PathBuf>,
@@ -74,7 +87,32 @@ impl RestoreFacts {
 }
 
 /// What happens to one saved tab.
-#[derive(Clone, Debug, PartialEq, Eq)]
+// Debug carries the variant + cwd length only (proof28).
+impl std::fmt::Debug for TabAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TabAction::SpawnNow { cwd } => f
+                .debug_struct("SpawnNow")
+                .field("cwd_len", &cwd.as_os_str().len())
+                .finish(),
+            TabAction::SpawnNowFallback { cwd } => f
+                .debug_struct("SpawnNowFallback")
+                .field("cwd_len", &cwd.as_os_str().len())
+                .finish(),
+            TabAction::Defer { cwd, fallback } => f
+                .debug_struct("Defer")
+                .field("cwd_len", &cwd.as_os_str().len())
+                .field("fallback", fallback)
+                .finish(),
+            TabAction::Skip { reason } => f
+                .debug_struct("Skip")
+                .field("reason_len", &reason.len())
+                .finish(),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub enum TabAction {
     /// Spawn now in the saved directory.
     SpawnNow { cwd: PathBuf },
@@ -104,7 +142,20 @@ impl TabAction {
 }
 
 /// One planned tab, in spawn order.
-#[derive(Clone, Debug, PartialEq, Eq)]
+// Debug carries counts/lengths only (proof28).
+impl std::fmt::Debug for PlannedTab {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlannedTab")
+            .field("saved_index", &self.saved_index)
+            .field("profile", &self.profile)
+            .field("action", &self.action)
+            .field("custom_title", &self.custom_title)
+            .field("is_active", &self.is_active)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct PlannedTab {
     /// Index in the saved session (stable identity for the UI).
     pub saved_index: usize,
@@ -133,7 +184,21 @@ pub enum RestoreStep {
 }
 
 /// The full plan.
-#[derive(Clone, Debug, PartialEq)]
+// Debug carries counts/lengths only (proof28).
+impl std::fmt::Debug for RestorePlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RestorePlan")
+            .field("tabs", &self.tabs.len())
+            .field("steps", &self.steps.len())
+            .field("spawn_now", &self.spawn_now)
+            .field("deferred", &self.deferred)
+            .field("skipped", &self.skipped)
+            .field("warnings", &self.warnings.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct RestorePlan {
     /// Tabs in spawn order (active first, then saved order).
     pub tabs: Vec<PlannedTab>,
@@ -169,7 +234,9 @@ pub fn plan_restore(state: &SessionState, facts: &RestoreFacts) -> Result<Restor
             state.active
         ));
     }
-    let immediate_cap = facts.immediate_cap.max(1);
+    // Cap 0 means spawn nothing immediately (proof 20);
+    // it was silently raised to 1.
+    let immediate_cap = facts.immediate_cap;
 
     // Spawn order: active first (the user is looking at it),
     // then the rest in saved order.
@@ -177,7 +244,9 @@ pub fn plan_restore(state: &SessionState, facts: &RestoreFacts) -> Result<Restor
     order.extend((0..usable).filter(|i| *i != active));
 
     let mut tabs: Vec<PlannedTab> = Vec::new();
-    let mut seen: Vec<(ProfileKind, PathBuf)> = Vec::new();
+    // Dedupe key: capped prefix + length (proof28), so
+    // forged mega-cwds are not cloned/compared whole.
+    let mut seen: Vec<(ProfileKind, usize, Vec<u8>)> = Vec::new();
     let mut spawn_now = 0usize;
     for &index in &order {
         let tab = &state.tabs[index];
@@ -186,9 +255,10 @@ pub fn plan_restore(state: &SessionState, facts: &RestoreFacts) -> Result<Restor
             // Phase assignment: active always spawns now;
             // others spawn now only within cap and when not lazy.
             TabAction::SpawnNow { cwd } | TabAction::SpawnNowFallback { cwd }
-                if index != active && (facts.lazy || spawn_now >= immediate_cap) =>
+                if (index != active && (facts.lazy || spawn_now >= immediate_cap))
+                    || spawn_now >= immediate_cap =>
             {
-                let fallback = !facts.existing_dirs.contains(&tab.cwd);
+                let fallback = !cwd_usable(&tab.cwd, facts);
                 TabAction::Defer { cwd, fallback }
             }
             other => other,
@@ -209,19 +279,12 @@ pub fn plan_restore(state: &SessionState, facts: &RestoreFacts) -> Result<Restor
             is_active: index == active,
         });
     }
-    // Tabs past MAX_TABS are reported as skipped, not vanished.
-    for index in usable..total {
-        tabs.push(PlannedTab {
-            saved_index: index,
-            profile: state.tabs[index].profile,
-            action: TabAction::Skip {
-                reason: format!("beyond {MAX_TABS}-tab restore cap"),
-            },
-            custom_title: state.tabs[index].custom_title,
-            is_active: false,
-            stagger_ms: 0,
-        });
-    }
+    // Tabs past MAX_TABS are counted as skipped (the
+    // warning above names the cap), not materialised: a
+    // hostile/forged session with a million tabs must not
+    // turn into a million plan entries with formatted
+    // reasons. `tabs` holds only the considered prefix.
+    let excess_skipped = total - usable;
 
     let deferred = tabs
         .iter()
@@ -230,7 +293,8 @@ pub fn plan_restore(state: &SessionState, facts: &RestoreFacts) -> Result<Restor
     let skipped = tabs
         .iter()
         .filter(|t| matches!(t.action, TabAction::Skip { .. }))
-        .count();
+        .count()
+        + excess_skipped;
     let fallback_cwds = tabs
         .iter()
         .filter(|t| {
@@ -262,17 +326,59 @@ pub fn plan_restore(state: &SessionState, facts: &RestoreFacts) -> Result<Restor
             TabAction::Skip { .. } => {}
         }
     }
+    // The split secondary is a real shell spawned now: it
+    // counts toward spawn_now / the memory estimate (and
+    // therefore the confirmation threshold), and it only
+    // restores when its primary (the active tab) actually
+    // spawns — a split with no primary is an orphan shell
+    // the plan used to emit while reporting spawn_now=0.
+    let active_spawns = tabs
+        .iter()
+        .any(|t| t.saved_index == active && t.action.spawns_now());
+    let mut split_spawns = 0usize;
     if let Some(split) = &state.split {
-        if facts.installed_profiles.contains(&split.secondary.profile) {
+        if !facts
+            .installed_profiles
+            .iter()
+            .take(64)
+            .any(|p| *p == split.secondary.profile)
+        {
+            warnings.push("split pane skipped: its profile is not installed".into());
+        } else if !cwd_usable(&split.secondary.cwd, facts) {
+            // The split step carries no cwd, so the executor
+            // would spawn in the saved (gone) directory; the
+            // plan cannot express a fallback split, so skip
+            // it honestly instead (proof 12).
+            warnings.push("split pane skipped: its saved directory is gone".into());
+        } else if spawn_now >= immediate_cap {
+            warnings.push("split pane skipped: immediate spawn cap reached".into());
+        } else if !active_spawns {
+            warnings.push("split pane skipped: its primary tab is not being restored".into());
+        } else {
             steps.push(RestoreStep::RestoreSplit {
                 secondary_saved_profile: split.secondary.profile,
             });
-        } else {
-            warnings.push("split pane skipped: its profile is not installed".into());
+            split_spawns = 1;
         }
     }
-    steps.push(RestoreStep::ActivateTab(active));
+    // Activate the active tab only if it was created;
+    // otherwise activate the first created tab, and when
+    // nothing was created there is nothing to activate.
+    // (Activating a skipped tab is a false-ready step the
+    // executor would have to guess at.)
+    let activate = tabs
+        .iter()
+        .find(|t| t.saved_index == active && !matches!(t.action, TabAction::Skip { .. }))
+        .or_else(|| {
+            tabs.iter()
+                .find(|t| !matches!(t.action, TabAction::Skip { .. }))
+        })
+        .map(|t| t.saved_index);
+    if let Some(index) = activate {
+        steps.push(RestoreStep::ActivateTab(index));
+    }
 
+    let spawn_now = spawn_now + split_spawns;
     let shells_total = spawn_now + deferred;
     Ok(RestorePlan {
         tabs,
@@ -286,31 +392,68 @@ pub fn plan_restore(state: &SessionState, facts: &RestoreFacts) -> Result<Restor
     })
 }
 
+/// A cwd the planner may spawn in: parser-capped length,
+/// absolute, known to exist (proof28: forged 100KB cwds
+/// were cloned into the plan and compared whole).
+fn cwd_usable(cwd: &std::path::Path, facts: &RestoreFacts) -> bool {
+    cwd.as_os_str().len() <= crate::persistence::MAX_CWD_BYTES
+        && cwd.is_absolute()
+        && facts.existing_dirs.contains(cwd)
+}
+
 fn decide(
     tab: &TabState,
     facts: &RestoreFacts,
-    seen: &mut Vec<(ProfileKind, PathBuf)>,
+    seen: &mut Vec<(ProfileKind, usize, Vec<u8>)>,
     warnings: &mut Vec<String>,
     index: usize,
 ) -> TabAction {
-    if !facts.installed_profiles.contains(&tab.profile) {
+    // Examined cap: two profile kinds exist, a forged
+    // installed list was scanned per tab.
+    if !facts
+        .installed_profiles
+        .iter()
+        .take(64)
+        .any(|p| *p == tab.profile)
+    {
         return TabAction::Skip {
             reason: format!("profile {} is not installed", tab.profile.label()),
         };
     }
-    if seen
-        .iter()
-        .any(|(p, cwd)| *p == tab.profile && *cwd == tab.cwd)
-    {
+    let key = (
+        tab.profile,
+        tab.cwd.as_os_str().len(),
+        tab.cwd
+            .as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .take(512)
+            .copied()
+            .collect::<Vec<u8>>(),
+    );
+    if seen.contains(&key) {
         warnings.push(format!(
             "tab {index} duplicates an earlier tab (same profile and directory); kept, \
              duplicates are often intentional"
         ));
     }
-    seen.push((tab.profile, tab.cwd.clone()));
-    if facts.existing_dirs.contains(&tab.cwd) {
+    seen.push(key);
+    // Absolute only, like the fallback (proof24): a
+    // relative saved cwd spawned wherever the process cwd
+    // happened to point while the plan claimed the saved
+    // directory.
+    if cwd_usable(&tab.cwd, facts) {
         TabAction::SpawnNow {
             cwd: tab.cwd.clone(),
+        }
+    } else if !cwd_usable(&facts.fallback_dir, facts) {
+        // An empty fallback is not a directory: spawning
+        // there would silently use the process cwd. A
+        // relative or not-known-to-exist fallback is the
+        // same false-ready spawn (proof 20): callers list
+        // the fallback in existing_dirs when it exists.
+        TabAction::Skip {
+            reason: "saved directory is gone and no existing fallback directory is set".into(),
         }
     } else {
         TabAction::SpawnNowFallback {
@@ -333,27 +476,81 @@ pub struct SessionDiff {
 }
 
 pub fn diff_sessions(current: &SessionState, saved: &SessionState) -> SessionDiff {
-    // Multiset comparison on (profile, cwd): duplicates count.
-    let mut pool: Vec<(ProfileKind, &PathBuf)> =
-        current.tabs.iter().map(|t| (t.profile, &t.cwd)).collect();
-    let mut kept = 0usize;
-    for tab in &saved.tabs {
-        if let Some(pos) = pool
-            .iter()
-            .position(|(p, cwd)| *p == tab.profile && *cwd == &tab.cwd)
-        {
-            pool.remove(pos);
-            kept += 1;
+    // Multiset comparison on (profile, cwd, title):
+    // duplicates count, counts stay exact past MAX_TABS
+    // (proof8). Work per tab is bounded (proof27): keys
+    // hash/compare only a capped cwd/title prefix plus
+    // lengths, and distinct keys are capped — the old
+    // sort compared whole forged cwds O(n log n) times.
+    // Tabs differing only past the prefix compare equal
+    // here (chief-call).
+    fn key(t: &TabState) -> (bool, String, usize, String, bool, usize) {
+        (
+            matches!(t.profile, ProfileKind::PowerShell),
+            t.cwd.to_string_lossy().chars().take(256).collect(),
+            t.cwd.as_os_str().len(),
+            t.title.chars().take(128).collect(),
+            t.custom_title,
+            t.title.len(),
+        )
+    }
+    const MAX_DISTINCT_KEYS: usize = 8192;
+    let mut counts: std::collections::HashMap<_, (usize, usize)> = std::collections::HashMap::new();
+    let (mut overflow_cur, mut overflow_saved) = (0usize, 0usize);
+    for t in &current.tabs {
+        let k = key(t);
+        if let Some(entry) = counts.get_mut(&k) {
+            entry.0 += 1;
+        } else if counts.len() < MAX_DISTINCT_KEYS {
+            counts.insert(k, (1, 0));
+        } else {
+            overflow_cur += 1;
         }
     }
+    for t in &saved.tabs {
+        let k = key(t);
+        if let Some(entry) = counts.get_mut(&k) {
+            entry.1 += 1;
+        } else if counts.len() < MAX_DISTINCT_KEYS {
+            counts.insert(k, (0, 1));
+        } else {
+            overflow_saved += 1;
+        }
+    }
+    let kept: usize = counts
+        .values()
+        .map(|(cur, saved)| (*cur).min(*saved))
+        .sum::<usize>()
+        + overflow_cur.min(overflow_saved);
     SessionDiff {
         tabs_kept: kept,
         tabs_added: saved.tabs.len() - kept,
         tabs_removed: current.tabs.len() - kept,
         theme_changes: current.theme != saved.theme,
-        font_changes: (current.font_size - saved.font_size).abs() > f32::EPSILON,
-        split_changes: current.split.is_some() != saved.split.is_some(),
-        active_changes: current.active != saved.active,
+        font_changes: (crate::persistence::clamp_font_size(current.font_size)
+            - crate::persistence::clamp_font_size(saved.font_size))
+        .abs()
+            > f32::EPSILON,
+        split_changes: match (&current.split, &saved.split) {
+            (None, None) => false,
+            (Some(a), Some(b)) => {
+                a.secondary.profile != b.secondary.profile
+                    || key(&a.secondary) != key(&b.secondary)
+                    || a.layout.orientation != b.layout.orientation
+                    || a.layout.focus != b.layout.focus
+                    || a.layout.ratio != b.layout.ratio
+            }
+            _ => true,
+        },
+        active_changes: current.active != saved.active
+            || match (
+                current.tabs.get(current.active),
+                saved.tabs.get(saved.active),
+            ) {
+                (Some(a), Some(b)) => key(a) != key(b),
+                (None, None) => false,
+                _ => true,
+            },
     }
 }
 
@@ -361,7 +558,57 @@ pub fn diff_sessions(current: &SessionState, saved: &SessionState) -> SessionDif
 /// single-tab defaults restore silently; anything that spawns
 /// several shells or discards current tabs prompts.
 pub fn needs_confirmation(diff: &SessionDiff, plan: &RestorePlan) -> bool {
-    diff.tabs_removed > 0 || plan.spawn_now > 4 || plan.skipped > 0 || plan.fallback_cwds > 0
+    // Recompute from steps/tabs: a forged plan whose counts
+    // say "nothing" while its steps spawn ten shells must
+    // still prompt (proof 12).
+    let spawn_steps = plan
+        .steps
+        .iter()
+        .filter(|s| {
+            matches!(
+                s,
+                RestoreStep::SpawnTab(_) | RestoreStep::RestoreSplit { .. }
+            )
+        })
+        .count();
+    let skipped = plan
+        .tabs
+        .iter()
+        .filter(|t| matches!(t.action, TabAction::Skip { .. }))
+        .count();
+    let fallback = plan
+        .tabs
+        .iter()
+        .filter(|t| {
+            matches!(t.action, TabAction::SpawnNowFallback { .. })
+                || matches!(t.action, TabAction::Defer { fallback: true, .. })
+        })
+        .count();
+    // tabs[*].action is a third spawn claim an executor
+    // may trust; count it too (proof 19).
+    let tab_spawns = plan.tabs.iter().filter(|t| t.action.spawns_now()).count();
+    // Deferred tabs are still shells (proof22):
+    // relabelling spawns as deferred bypassed the
+    // >4-shell confirmation. Chief-call: total shells.
+    let deferred_steps = plan
+        .steps
+        .iter()
+        .filter(|s| matches!(s, RestoreStep::CreateDeferredTab(_)))
+        .count();
+    let deferred_tabs = plan
+        .tabs
+        .iter()
+        .filter(|t| matches!(t.action, TabAction::Defer { .. }))
+        .count();
+    let shells = plan
+        .spawn_now
+        .max(spawn_steps)
+        .max(tab_spawns)
+        .saturating_add(plan.deferred.max(deferred_steps).max(deferred_tabs));
+    diff.tabs_removed > 0
+        || shells > 4
+        || plan.skipped.max(skipped) > 0
+        || plan.fallback_cwds.max(fallback) > 0
 }
 
 /// Content-light summary (counts only).
@@ -375,9 +622,16 @@ pub fn summary(plan: &RestorePlan) -> String {
         plan.fallback_cwds,
         plan.est_memory_bytes / (1024 * 1024)
     );
-    for warning in &plan.warnings {
+    // Forged warnings are sanitised and bounded
+    // (proof15): this summary is a counts-only surface,
+    // not an escape/bidi echo, and must not grow with
+    // a forged warning list.
+    for warning in plan.warnings.iter().take(8) {
         out.push_str("; warning: ");
-        out.push_str(warning);
+        out.push_str(&crate::host_osc::sanitize_host_text(warning, 160));
+    }
+    if plan.warnings.len() > 8 {
+        out.push_str(&format!("; +{} more warning(s)", plan.warnings.len() - 8));
     }
     out
 }
@@ -426,7 +680,8 @@ mod tests {
     #[test]
     fn missing_cwd_falls_back_with_warning() {
         let state = SessionState::new(vec![tab(ProfileKind::Bash, "/gone")], 0);
-        let plan = plan_restore(&state, &facts(&[])).expect("plan");
+        // The fallback must be known to exist (proof 20).
+        let plan = plan_restore(&state, &facts(&["/home/user"])).expect("plan");
         assert!(matches!(
             plan.tabs[0].action,
             TabAction::SpawnNowFallback { .. }
