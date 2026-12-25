@@ -26,13 +26,14 @@ pub struct SplitVolume {
     pub base_name: String,
 }
 
-const ARCHIVE_EXTS: [&str; 75] = [
+const ARCHIVE_EXTS: [&str; 79] = [
     "zip", "7z", "rar", "tar", "gz", "xz", "bz2", "zst", "zstd", "tgz", "cbz", "cbr", "iso", "deb",
     "cpio", "cab", "rpm", "lz4", "ar", "jar", "war", "ear", "apk", "epub", "txz", "tbz2", "tbz",
     "tlz", "dmg", "img", "whl", "nupkg", "crate", "gem", "msi", "xar", "wim", "ova", "br", "docx",
     "zipx", "ipa", "tzst", "tlz4", "zpaq", "ace", "arj", "lzh", "vhdx", "vmdk", "snupkg", "appx",
     "msix", "xapk", "egg", "conda", "snap", "pkg", "esd", "squashfs", "box", "lzma", "lzo", "apex",
-    "capex", "msu", "xbps", "pk3", "pk4", "vpk", "chm", "ddeb", "mobi", "fb2", "lit",
+    "capex", "msu", "xbps", "pk3", "pk4", "vpk", "chm", "ddeb", "mobi", "fb2", "lit", "azw",
+    "asar", "nsp", "chd",
 ];
 
 pub(crate) fn has_archive_ext(name: &str) -> bool {
@@ -71,29 +72,49 @@ pub fn detect_split_volume(file_name: &str) -> Option<SplitVolume> {
     // Fullwidth dot/digit/letter spellings and Unicode
     // trailing spaces are the volume name other
     // toolchains normalize; judge the normalized form.
-    let normalized: String = file_name
-        .chars()
-        .map(|c| match c {
+    let mut normalized = String::with_capacity(file_name.len());
+    for c in file_name.chars() {
+        let cp = c as u32;
+        // Circled numbers past nine and keycap sequences
+        // spell multi-digit (or decorated-digit) volume
+        // numbers a one-char map cannot carry.
+        if (0x2469..=0x2473).contains(&cp) {
+            normalized.push_str(&(cp - 0x2469 + 10).to_string());
+            continue;
+        }
+        if (0x3251..=0x325f).contains(&cp) || (0x32b1..=0x32bf).contains(&cp) {
+            let base = if cp >= 0x32b1 {
+                0x32b1 - 36
+            } else {
+                0x3251 - 21
+            };
+            normalized.push_str(&(cp - base).to_string());
+            continue;
+        }
+        if matches!(c, '\u{fe0f}' | '\u{20e3}') {
+            continue;
+        }
+        normalized.push(match c {
             '\u{ff0e}' | '\u{fe52}' | '\u{2024}' => '.',
-            '\u{ff10}'..='\u{ff19}' => char::from_u32(c as u32 - 0xff10 + '0' as u32).unwrap_or(c),
-            '\u{2080}'..='\u{2089}' => char::from_u32(c as u32 - 0x2080 + '0' as u32).unwrap_or(c),
-            '\u{ff21}'..='\u{ff3a}' => char::from_u32(c as u32 - 0xff21 + 'A' as u32).unwrap_or(c),
-            '\u{ff41}'..='\u{ff5a}' => char::from_u32(c as u32 - 0xff41 + 'a' as u32).unwrap_or(c),
+            '\u{ff10}'..='\u{ff19}' => char::from_u32(cp - 0xff10 + '0' as u32).unwrap_or(c),
+            '\u{2080}'..='\u{2089}' => char::from_u32(cp - 0x2080 + '0' as u32).unwrap_or(c),
+            '\u{ff21}'..='\u{ff3a}' => char::from_u32(cp - 0xff21 + 'A' as u32).unwrap_or(c),
+            '\u{ff41}'..='\u{ff5a}' => char::from_u32(cp - 0xff41 + 'a' as u32).unwrap_or(c),
             '\u{2070}' => '0',
             '\u{00b9}' => '1',
             '\u{00b2}' => '2',
             '\u{00b3}' => '3',
-            '\u{2074}'..='\u{2079}' => char::from_u32(c as u32 - 0x2074 + '4' as u32).unwrap_or(c),
+            '\u{2074}'..='\u{2079}' => char::from_u32(cp - 0x2074 + '4' as u32).unwrap_or(c),
             '\u{24ea}' => '0',
-            '\u{2460}'..='\u{2468}' => char::from_u32(c as u32 - 0x2460 + '1' as u32).unwrap_or(c),
-            '\u{2474}'..='\u{247c}' => char::from_u32(c as u32 - 0x2474 + '1' as u32).unwrap_or(c),
-            '\u{24f5}'..='\u{24fd}' => char::from_u32(c as u32 - 0x24f5 + '1' as u32).unwrap_or(c),
-            '\u{2776}'..='\u{277f}' => char::from_u32(c as u32 - 0x2776 + '1' as u32).unwrap_or(c),
-            '\u{2780}'..='\u{2789}' => char::from_u32(c as u32 - 0x2780 + '1' as u32).unwrap_or(c),
+            '\u{2460}'..='\u{2468}' => char::from_u32(cp - 0x2460 + '1' as u32).unwrap_or(c),
+            '\u{2474}'..='\u{247c}' => char::from_u32(cp - 0x2474 + '1' as u32).unwrap_or(c),
+            '\u{24f5}'..='\u{24fd}' => char::from_u32(cp - 0x24f5 + '1' as u32).unwrap_or(c),
+            '\u{2776}'..='\u{277f}' => char::from_u32(cp - 0x2776 + '1' as u32).unwrap_or(c),
+            '\u{2780}'..='\u{2789}' => char::from_u32(cp - 0x2780 + '1' as u32).unwrap_or(c),
             '\u{00a0}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}' => ' ',
             _ => c,
-        })
-        .collect();
+        });
+    }
     let name = normalized
         .rsplit(['/', '\\'])
         .next()

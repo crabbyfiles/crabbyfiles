@@ -1358,6 +1358,55 @@ pub(crate) fn compatibility_fold_char(c: char, out: &mut String) -> bool {
         '\u{33cf}' => Some("kt"),
         '\u{33d0}' => Some("lm"),
         '\u{33d5}' => Some("ppm"),
+        // Remaining square-unit spellings, the circled
+        // numbers past twenty, and letterlike abbreviations
+        // render as the plain spelling.
+        '\u{3394}' => Some("thz"),
+        '\u{3397}' => Some("dl"),
+        '\u{3398}' => Some("kl"),
+        '\u{3399}' => Some("fm"),
+        '\u{339a}' => Some("nm"),
+        '\u{33a3}' => Some("mm3"),
+        '\u{33a4}' => Some("cm3"),
+        '\u{33a6}' => Some("km3"),
+        '\u{33ab}' => Some("mpa"),
+        '\u{33ac}' => Some("gpa"),
+        '\u{33ad}' => Some("rad"),
+        '\u{33b0}' => Some("ps"),
+        '\u{33b1}' => Some("ns"),
+        '\u{33b4}' => Some("pv"),
+        '\u{33b5}' => Some("nv"),
+        '\u{33bd}' => Some("mw"),
+        '\u{3388}' => Some("cal"),
+        '\u{3389}' => Some("kcal"),
+        '\u{338a}' => Some("pf"),
+        '\u{338b}' => Some("nf"),
+        '\u{3372}' => Some("da"),
+        '\u{3373}' => Some("au"),
+        '\u{3374}' => Some("bar"),
+        '\u{3375}' => Some("ov"),
+        '\u{3376}' => Some("pc"),
+        '\u{3377}' => Some("dm"),
+        '\u{3378}' => Some("dm2"),
+        '\u{3379}' => Some("dm3"),
+        '\u{337a}' => Some("iu"),
+        '\u{3380}' => Some("pa"),
+        '\u{3381}' => Some("na"),
+        '\u{3383}' => Some("ma"),
+        '\u{3384}' => Some("ka"),
+        '\u{33ff}' => Some("gal"),
+        '\u{32cc}' => Some("hg"),
+        '\u{32cd}' => Some("erg"),
+        '\u{32ce}' => Some("ev"),
+        '\u{32cf}' => Some("ltd"),
+        '\u{213b}' => Some("fax"),
+        '\u{33d9}' => Some("ppm"),
+        '\u{33a7}' => Some("m/s"),
+        '\u{33a8}' => Some("m/s2"),
+        '\u{33ae}' => Some("rad/s"),
+        '\u{33c6}' => Some("c/kg"),
+        '\u{33de}' => Some("v/m"),
+        '\u{33df}' => Some("a/m"),
         '\u{2155}' => Some("1/5"),
         '\u{2156}' => Some("2/5"),
         '\u{2157}' => Some("3/5"),
@@ -1566,6 +1615,16 @@ pub(crate) fn compatibility_fold_char(c: char, out: &mut String) -> bool {
     }
     if (0x2474..=0x2487).contains(&cp) {
         out.push_str(&(cp - 0x2474 + 1).to_string());
+        return true;
+    }
+    if (0x3251..=0x325f).contains(&cp) || (0x32b1..=0x32bf).contains(&cp) {
+        // Circled numbers twenty-one through fifty.
+        let base = if cp >= 0x32b1 {
+            0x32b1 - 36
+        } else {
+            0x3251 - 21
+        };
+        out.push_str(&(cp - base).to_string());
         return true;
     }
     if (0x2776..=0x277f).contains(&cp) {
@@ -2219,6 +2278,32 @@ pub fn looks_like_nested_archive(name: &str) -> bool {
         ".woz",
         ".2mg",
         ".sna",
+        ".azw",
+        ".azw4",
+        ".tipa",
+        ".mpkg",
+        ".msm",
+        ".asar",
+        ".rpa",
+        ".xp3",
+        ".nsp",
+        ".xci",
+        ".wbfs",
+        ".rvz",
+        ".chd",
+        ".pbp",
+        ".3ds",
+        ".cci",
+        ".unity3d",
+        ".assetbundle",
+        ".pvm",
+        ".utm",
+        ".taz",
+        ".s7z",
+        ".zoo",
+        ".sit",
+        ".pea",
+        ".lrz",
     ];
     if EXTS.iter().any(|e| lower.ends_with(e)) {
         return true;
@@ -2803,7 +2888,29 @@ pub(crate) fn windows_hostile_name(name: &str) -> bool {
                         | "iconcache.db"
                         | "ntuser.dat.log"
                         | "usrclass.dat"
+                        | "usrclass.dat.log"
+                        | "ntuser.dat.log1"
+                        | "ntuser.dat.log2"
+                        | ".metadata_never_index"
+                        | ".hotfiles.btree"
+                        | ".applehfs"
+                        | ".disk_label"
+                        | ".com.apple.timemachine.donotpresent"
                 )
+                // Explorer thumbnail/icon caches carry a
+                // size suffix (`thumbcache_96.db`).
+                || comp
+                    .trim_end_matches(['.', ' '])
+                    .to_ascii_lowercase()
+                    .strip_suffix(".db")
+                    .is_some_and(|stem| {
+                        ["thumbcache_", "iconcache_"].iter().any(|prefix| {
+                            stem.strip_prefix(prefix).is_some_and(|digits| {
+                                !digits.is_empty()
+                                    && digits.bytes().all(|b| b.is_ascii_digit())
+                            })
+                        })
+                    })
                 || (comp
                     .trim_end_matches(['.', ' '])
                     .to_ascii_lowercase()
@@ -2834,6 +2941,11 @@ pub(crate) fn windows_hostile_name(name: &str) -> bool {
                     | "local settings"
                     | "application data"
                     | "start menu"
+                    | ".vol"
+                    | "recent"
+                    | "sendto"
+                    | "nethood"
+                    | "printhood"
                 )
                 // NTFS metadata files and Windows setup
                 // planting directories at the root.
@@ -2885,6 +2997,9 @@ pub(crate) fn windows_hostile_name(name: &str) -> bool {
                             | "dumpstack.log"
                             | "dumpstack.log.tmp"
                         | "documents and settings"
+                        | "syswow64"
+                        | "system32"
+                        | "inetpub"
                     ))
                 || mixed_homoglyph
                 || comp.len() > 255
