@@ -18163,6 +18163,57 @@ fn is_interim_status(status: u16) -> bool {
     (100..200).contains(&status) && status != 101
 }
 
+/// RFC 9110 section 5.6.2 `tchar`: the characters a token
+/// (field name, transfer-coding) may contain.
+fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+/// One header field line, strictly: `field-name ":" OWS
+/// field-value OWS` (RFC 9110 section 5.1). The name is a
+/// token with no whitespace before the colon (RFC 9112
+/// section 5.1: whitespace there is a smuggling shape other
+/// recipients reject or ignore, so honouring a trimmed
+/// `Content-Length :` here would frame this body differently
+/// from them), a line starting with SP/HTAB is obsolete line
+/// folding -- rejected, as RFC 9112 section 5.2 allows,
+/// rather than unfolded or, worse, reinterpreted as a field
+/// of its own (a folded ` Transfer-Encoding: chunked` must
+/// not become framing) -- a colon-less line is malformed,
+/// not droppable, and control bytes other than HTAB are not
+/// field content (a form feed must not trim into validity).
+/// Non-ASCII bytes stay: obs-text is legal field content.
+fn parse_field_line(line: &str) -> Option<(&str, &str)> {
+    if line.starts_with([' ', '\t']) {
+        return None;
+    }
+    let (name, value) = line.split_once(':')?;
+    if name.is_empty() || !name.bytes().all(is_tchar) {
+        return None;
+    }
+    if value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+        return None;
+    }
+    Some((name, value.trim_matches([' ', '\t'])))
+}
+
 /// How a response's Transfer-Encoding fields frame its body.
 enum TransferFraming {
     /// No transfer coding: Content-Length or EOF frames it.
@@ -18205,31 +18256,9 @@ fn transfer_framing<'a>(values: impl Iterator<Item = &'a str>) -> TransferFramin
     // transfer-coding is a token (RFC 9110 section 5.6.2);
     // anything else (spaces, parameters, separators) is not a
     // coding to interpret leniently.
-    let is_token = |coding: &str| {
-        coding.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(
-                    b,
-                    b'!' | b'#'
-                        | b'$'
-                        | b'%'
-                        | b'&'
-                        | b'\''
-                        | b'*'
-                        | b'+'
-                        | b'-'
-                        | b'.'
-                        | b'^'
-                        | b'_'
-                        | b'`'
-                        | b'|'
-                        | b'~'
-                )
-        })
-    };
     if codings == ["chunked"] {
         TransferFraming::Chunked
-    } else if let Some(bad) = codings.iter().find(|coding| !is_token(coding)) {
+    } else if let Some(bad) = codings.iter().find(|coding| !coding.bytes().all(is_tchar)) {
         TransferFraming::Unsupported(format!("invalid Transfer-Encoding coding: {bad:?}"))
     } else {
         TransferFraming::Unsupported(format!(
@@ -18259,6 +18288,19 @@ fn response_complete(raw: &[u8]) -> bool {
         }
         break (split, head, status);
     };
+    // A malformed field line (obs-fold, whitespace before
+    // the colon, no colon, control bytes) is decided by the
+    // head alone, exactly like an unsupported coding below:
+    // stop reading so `parse_http_response` can reject it
+    // instead of waiting for a body framed by a field it
+    // will not honour, or for EOF on a keep-alive socket.
+    if head
+        .lines()
+        .skip(1)
+        .any(|line| parse_field_line(line).is_none())
+    {
+        return true;
+    }
     // 101/204/304 end at the empty line whatever framing
     // headers claim (RFC 9112 section 6.3); a 304's
     // Content-Length is the would-be length, not wire bytes.
@@ -18271,9 +18313,8 @@ fn response_complete(raw: &[u8]) -> bool {
     // inside some other field's value is not framing, and a
     // lookalike coding (`chunked2`) is not chunked either.
     let framing = transfer_framing(head.lines().filter_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        name.trim_ascii()
-            .eq_ignore_ascii_case("transfer-encoding")
+        let (name, value) = parse_field_line(line)?;
+        name.eq_ignore_ascii_case("transfer-encoding")
             .then_some(value)
     }));
     match framing {
@@ -18292,9 +18333,11 @@ fn response_complete(raw: &[u8]) -> bool {
         TransferFraming::Absent => {}
     }
     for line in head.lines() {
-        if let Some(value) = line.strip_prefix("content-length:") {
-            if let Ok(len) = value.trim().parse::<usize>() {
-                return body_len >= len;
+        if let Some((name, value)) = parse_field_line(line) {
+            if name.eq_ignore_ascii_case("content-length") {
+                if let Ok(len) = value.parse::<usize>() {
+                    return body_len >= len;
+                }
             }
         }
     }
@@ -18356,12 +18399,21 @@ pub fn parse_http_response(raw: &[u8]) -> FetchResult<HttpResponse> {
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| FetchError::Io(format!("bad HTTP status line: {status_line:?}")))?;
     let reason = parts.next().unwrap_or("").to_string();
-    let headers: Vec<(String, String)> = lines
-        .filter_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            Some((name.trim().to_string(), value.trim().to_string()))
-        })
-        .collect();
+    // Every field line must be well-formed (see
+    // `parse_field_line`): trimming a name into validity or
+    // dropping a colon-less line would let this client frame
+    // and interpret the response differently from any
+    // intermediary that rejects or ignores the same bytes.
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for line in lines {
+        let (name, value) = parse_field_line(line).ok_or_else(|| {
+            FetchError::Io(format!(
+                "malformed HTTP header line: {:?}",
+                line.chars().take(80).collect::<String>()
+            ))
+        })?;
+        headers.push((name.to_string(), value.to_string()));
+    }
     let mut body = raw[split + 4..].to_vec();
     // Content-Length is 1*DIGIT (RFC 9110 section 8.6), and a
     // response carrying conflicting values -- separate fields
@@ -19691,6 +19743,73 @@ mod tests {
             let resp = parse_http_response(raw.as_bytes()).unwrap();
             assert_eq!(resp.body, b"hello", "{head}");
         }
+    }
+
+    #[test]
+    fn http_response_rejects_malformed_field_lines() {
+        // A field line is `field-name ":" OWS field-value OWS`
+        // (RFC 9110 section 5.1, RFC 9112 section 5): the name
+        // is a token with no whitespace before the colon, and
+        // obsolete line folding (a continuation line starting
+        // with SP/HTAB) must be rejected or unfolded, never
+        // reinterpreted. Trimming/dropping instead creates
+        // parser differentials an intermediary can smuggle
+        // through: a folded line promoted to a real
+        // Transfer-Encoding field, a `Content-Length :` this
+        // client honours while a proxy ignores or rejects it,
+        // or a colon-less line silently vanishing.
+        for head in [
+            // Obs-fold: the continuation is part of X-Note,
+            // not a Transfer-Encoding field of its own.
+            "X-Note: a\r\n Transfer-Encoding: chunked",
+            // Obs-fold continuation of Content-Length.
+            "Content-Length: 5\r\n 44",
+            // Whitespace between field name and colon.
+            "Content-Length : 5",
+            "Content-Length\t: 5",
+            // No colon at all: not a field line to drop.
+            "GarbageLine\r\nContent-Length: 5",
+            // Empty and non-token field names.
+            ": 5\r\nContent-Length: 5",
+            "Content Length: 5",
+            "X@Y: 1\r\nContent-Length: 5",
+            // Control bytes are not field content (only HTAB
+            // is); a form feed must not trim into validity.
+            "X-Note: a\u{1}b\r\nContent-Length: 5",
+            "X-Note: a\u{7f}b\r\nContent-Length: 5",
+            "Location: \u{c}/elsewhere\r\nContent-Length: 5",
+        ] {
+            let raw = format!("HTTP/1.1 200 OK\r\n{head}\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
+            assert!(
+                parse_http_response(raw.as_bytes()).is_err(),
+                "{head:?} must be rejected"
+            );
+        }
+        // The read loop must agree: a malformed field line is
+        // decided by the head alone, so stop reading and let
+        // the parser reject it instead of waiting for a body
+        // framed by a field this client will not honour (or
+        // for EOF on a keep-alive connection).
+        assert!(response_complete(
+            b"HTTP/1.1 200 OK\r\nContent-Length : 5\r\n\r\n"
+        ));
+        assert!(response_complete(
+            b"HTTP/1.1 200 OK\r\nX-Note: a\r\n Transfer-Encoding: chunked\r\n\r\n"
+        ));
+        // Well-formed lines still parse: empty values, HTAB
+        // optional whitespace, every tchar in a name, and
+        // non-ASCII (obs-text) in a value.
+        let resp = parse_http_response(
+            "HTTP/1.1 200 OK\r\nX-Empty:\r\nX-Tab:\t value \t\r\n\
+             X-Weird!#$%&'*+-.^_`|~: 1\r\nX-Note: café\r\n\
+             Content-Length: 5\r\n\r\nhello"
+                .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(resp.header("x-empty"), Some(""));
+        assert_eq!(resp.header("x-tab"), Some("value"));
+        assert_eq!(resp.header("x-note"), Some("café"));
+        assert_eq!(resp.body, b"hello");
     }
 
     #[test]
