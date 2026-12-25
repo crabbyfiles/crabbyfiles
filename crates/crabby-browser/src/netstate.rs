@@ -626,11 +626,19 @@ impl CookieJar {
                 // RFC 6265 Max-Age grammar: optional `-`, then
                 // digits only. `+60`, `60s`, `6.0` are invalid
                 // attributes to ignore (Expires may still apply),
-                // not numbers to be lenient about.
+                // not numbers to be lenient about. A digit string
+                // too large for i64 saturates at the lifetime
+                // cap instead of vanishing: an oversized negative
+                // value is still a deletion, never a session
+                // cookie, and an oversized positive still wins
+                // over Expires.
                 "max-age" => {
-                    let digits = val.strip_prefix('-').unwrap_or(&val);
-                    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
-                        max_age = val.parse::<i64>().ok();
+                    let (negative, digits) = match val.strip_prefix('-') {
+                        Some(d) => (true, d),
+                        None => (false, val.as_str()),
+                    };
+                    if let Some(secs) = saturating_delta_seconds(digits, MAX_COOKIE_LIFETIME_SECS) {
+                        max_age = Some(if negative { -secs } else { secs });
                     }
                 }
                 "expires" => expires = parse_http_date(&val),
@@ -1302,12 +1310,25 @@ impl RequestCacheDirectives {
                     "max-stale" => {
                         // Bare max-stale accepts any staleness;
                         // a bounded one keeps the tightest bound.
-                        let bound = arg.as_deref().and_then(|v| delta_seconds(Some(v)));
-                        out.max_stale = Some(match (out.max_stale, bound) {
-                            (Some(Some(old)), Some(n)) => Some(old.min(n)),
-                            (Some(existing), _) => existing,
-                            (None, b) => b,
-                        });
+                        // A present-but-invalid bound (`max-stale=abc`)
+                        // is an ignored directive, never the bare
+                        // form: a typo must not widen to any staleness.
+                        match arg.as_deref() {
+                            None => {
+                                if out.max_stale.is_none() {
+                                    out.max_stale = Some(None);
+                                }
+                            }
+                            Some(v) => {
+                                if let Some(n) = delta_seconds(Some(v)) {
+                                    out.max_stale = Some(match out.max_stale {
+                                        Some(Some(old)) => Some(old.min(n)),
+                                        Some(existing) => existing,
+                                        None => Some(n),
+                                    });
+                                }
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -1426,11 +1447,31 @@ struct CacheControl {
 /// year. A malformed value (`-5`, `6.0`, `60s`) invalidates
 /// that directive, never the whole header.
 fn delta_seconds(arg: Option<&str>) -> Option<i64> {
-    let v = arg?;
-    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+    saturating_delta_seconds(arg?, 366 * 86400)
+}
+
+/// Digits-only delta-seconds with a saturating fold: RFC 9111
+/// 1.2.2 requires a value larger than the recipient can
+/// represent to be taken as the greatest representable value,
+/// so an oversized digit string caps at `cap` instead of
+/// failing to parse and reading as an absent directive (the
+/// same treatment HSTS max-age already gets). Shared by
+/// Cache-Control directives, the `Age` header, and cookie
+/// Max-Age (which passes its own cap and sign).
+fn saturating_delta_seconds(digits: &str, cap: i64) -> Option<i64> {
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    v.parse::<i64>().ok().map(|n| n.min(366 * 86400))
+    let mut secs: i64 = 0;
+    for digit in digits.bytes() {
+        secs = secs
+            .saturating_mul(10)
+            .saturating_add(i64::from(digit - b'0'));
+        if secs >= cap {
+            return Some(cap);
+        }
+    }
+    Some(secs)
 }
 
 /// Parse every `Cache-Control` field line as one list.
@@ -1511,19 +1552,19 @@ fn freshness_lifetime(headers: &[(String, String)], stored_at: i64) -> (i64, boo
     let cc = parse_cache_control(headers);
     let date0 = header_value(headers, "date").and_then(parse_http_date);
     let apparent0 = date0.map_or(0, |d| (stored_at - d).max(0));
+    // Age is delta-seconds: an oversized value saturates
+    // (ancient), never reads as 0 (freshly generated).
     let age0 = header_value(headers, "age")
-        .and_then(|v| v.trim().parse::<i64>().ok())
-        .unwrap_or(0)
-        .max(0);
+        .and_then(|v| delta_seconds(Some(v.trim())))
+        .unwrap_or(0);
     if cc.no_cache {
         return (0, true, apparent0.max(age0));
     }
     let date = header_value(headers, "date").and_then(parse_http_date);
     let apparent_age = date.map_or(0, |d| (stored_at - d).max(0));
     let age_header = header_value(headers, "age")
-        .and_then(|v| v.trim().parse::<i64>().ok())
-        .unwrap_or(0)
-        .max(0);
+        .and_then(|v| delta_seconds(Some(v.trim())))
+        .unwrap_or(0);
     let corrected_age = apparent_age.max(age_header);
     if let Some(max_age) = cc.max_age {
         return (
@@ -3857,6 +3898,76 @@ mod tests {
             .cookie_header("https://example.com/app/other", &ctx_nav(), NOW)
             .unwrap()
             .contains("p=1"));
+    }
+
+    #[test]
+    fn oversized_delta_seconds_saturate_never_vanish() {
+        // RFC 9111 1.2.2: a delta-seconds larger than the
+        // recipient can represent is taken as the greatest
+        // representable value, not as an absent directive.
+        // RFC 6265bis Max-Age is the same grammar with an
+        // optional `-`. An i64 parse that fails on overflow
+        // must not turn a deletion into a session cookie, a
+        // capped lifetime into an Expires deletion, an
+        // ancient Age into 0, or a bounded max-stale into a
+        // bare (unbounded) one.
+        const HUGE: &str = "99999999999999999999999";
+        let mut jar = CookieJar::new();
+        assert!(jar.store_from_header("https://example.com/", "a=1; Path=/", &ctx_nav(), NOW));
+        assert!(jar.store_from_header(
+            "https://example.com/",
+            &format!("a=; Max-Age=-{HUGE}; Path=/"),
+            &ctx_nav(),
+            NOW
+        ));
+        assert_eq!(jar.len(), 0, "oversized negative Max-Age still deletes");
+        // Oversized positive Max-Age wins over a past Expires
+        // (Max-Age precedence) and is capped at 400 days.
+        assert!(jar.store_from_header(
+            "https://example.com/",
+            &format!("b=2; Max-Age={HUGE}; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/"),
+            &ctx_nav(),
+            NOW
+        ));
+        assert!(jar
+            .cookie_header("https://example.com/", &ctx_nav(), NOW + 3600)
+            .is_some_and(|h| h.contains("b=2")));
+        assert!(jar
+            .cookie_header(
+                "https://example.com/",
+                &ctx_nav(),
+                NOW + MAX_COOKIE_LIFETIME_SECS + 1
+            )
+            .map(|h| !h.contains("b=2"))
+            .unwrap_or(true));
+        // Response Cache-Control: oversized max-age caps at a
+        // year instead of falling through to Expires/heuristic.
+        let cc = parse_cache_control(&headers(&[("Cache-Control", &format!("max-age={HUGE}"))]));
+        assert_eq!(cc.max_age, Some(366 * 86400));
+        // Oversized Age means the response is ancient, never
+        // freshly generated: no remaining freshness.
+        let (lifetime, _, age) = freshness_lifetime(
+            &headers(&[("Cache-Control", "max-age=3600"), ("Age", HUGE)]),
+            NOW,
+        );
+        assert_eq!(lifetime, 0);
+        assert!(age >= 3600, "age {age}");
+        // Legitimate values are untouched.
+        let (lifetime, _, age) = freshness_lifetime(
+            &headers(&[("Cache-Control", "max-age=3600"), ("Age", "30")]),
+            NOW,
+        );
+        assert_eq!((lifetime, age), (3570, 30));
+        // Request max-stale: oversized stays bounded, and a
+        // present-but-invalid bound is ignored, never read
+        // as the bare (any-staleness) form.
+        let d = RequestCacheDirectives::parse(&headers(&[(
+            "Cache-Control",
+            &format!("max-stale={HUGE}"),
+        )]));
+        assert_eq!(d.max_stale, Some(Some(366 * 86400)));
+        let d = RequestCacheDirectives::parse(&headers(&[("Cache-Control", "max-stale=abc")]));
+        assert_eq!(d.max_stale, None);
     }
 
     #[test]
