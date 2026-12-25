@@ -136,10 +136,11 @@ impl ConfigValue {
             // parse/match below.
             "str" | "string" => Some(ConfigValue::Str(unesc(rest))),
             // A leading Unicode minus U+2212 (copied from
-            // rendered docs/web) or a fullwidth sign
-            // U+FF0D/U+FF0B (typed/pasted with CJK input,
-            // like the other fullwidth framing) is the
-            // sign: after the trim/comment-strip the
+            // rendered docs/web), a fullwidth sign
+            // U+FF0D/U+FF0B, or a small-form sign
+            // U+FE63/U+FE62 (typed/pasted with CJK input,
+            // like the other fullwidth/small-form framing)
+            // is the sign: after the trim/comment-strip the
             // payload must be an optionally signed digit
             // run, so it is unambiguous. Doubled/mixed/
             // non-leading forms, a space after the sign,
@@ -149,10 +150,12 @@ impl ConfigValue {
                 match payload
                     .strip_prefix('\u{2212}')
                     .or_else(|| payload.strip_prefix('\u{ff0d}'))
+                    .or_else(|| payload.strip_prefix('\u{fe63}'))
                     .map(|digits| format!("-{digits}"))
                     .or_else(|| {
                         payload
                             .strip_prefix('\u{ff0b}')
+                            .or_else(|| payload.strip_prefix('\u{fe62}'))
                             .map(|digits| format!("+{digits}"))
                     }) {
                     Some(signed) => signed.parse().ok(),
@@ -483,11 +486,14 @@ impl ConfigTree {
             // settings.ini, systemd units): a `;` line can
             // never be data — no valid path starts with it —
             // so it is the same uncounted framing as `#`,
-            // not a corrupt line. The fullwidth forms of
-            // both markers (U+FF03/U+FF1B, CJK input like
-            // the fullwidth `=`/`:` separators) are the
-            // same framing for the same reason.
-            if line.is_empty() || line.starts_with(['#', ';', '\u{ff03}', '\u{ff1b}']) {
+            // not a corrupt line. The fullwidth and
+            // small-form variants of both markers
+            // (U+FF03/U+FF1B, U+FE5F/U+FE54, CJK input like
+            // the fullwidth/small-form `=`/`:` separators)
+            // are the same framing for the same reason.
+            if line.is_empty()
+                || line.starts_with(['#', ';', '\u{ff03}', '\u{ff1b}', '\u{fe5f}', '\u{fe54}'])
+            {
                 continue;
             }
             let ok = (|| {
@@ -520,10 +526,11 @@ impl ConfigTree {
 
 /// Split at the first of `separators`, skipping the
 /// separator itself. The fullwidth forms U+FF1D (`=`) and
-/// U+FF1A (`:`) are the same framing typed/pasted with CJK
-/// input: a valid path contains neither, no kind token
-/// contains either colon form, and the first separator-form
-/// on the line is the framing one, so either form inside a
+/// U+FF1A (`:`) and the small-form variants U+FE66/U+FE55
+/// are the same framing typed/pasted with CJK input: a
+/// valid path contains none of them, no kind token
+/// contains any colon form, and the first separator-form
+/// on the line is the framing one, so any form inside a
 /// str:/list: payload (after the ASCII separator) stays
 /// data. Near-misses (U+2248, U+2236) stay corrupt.
 fn split_first_separator<'a>(text: &'a str, separators: &[char]) -> Option<(&'a str, &'a str)> {
@@ -533,11 +540,11 @@ fn split_first_separator<'a>(text: &'a str, separators: &[char]) -> Option<(&'a 
 }
 
 fn split_key_value(line: &str) -> Option<(&str, &str)> {
-    split_first_separator(line, &['=', '\u{ff1d}'])
+    split_first_separator(line, &['=', '\u{ff1d}', '\u{fe66}'])
 }
 
 fn split_kind_colon(text: &str) -> Option<(&str, &str)> {
-    split_first_separator(text, &[':', '\u{ff1a}'])
+    split_first_separator(text, &[':', '\u{ff1a}', '\u{fe55}'])
 }
 
 /// Fold fullwidth ASCII letters (U+FF21..=U+FF3A,
@@ -579,14 +586,17 @@ fn config_lines(text: &str) -> impl Iterator<Item = &str> {
 /// starts the comment: a glued `num:5#note`/`num:5;note`
 /// stays corrupt, and an empty payload before the comment
 /// (`num: # note`) still fails its parse. The fullwidth
-/// marker forms U+FF03/U+FF1B are the same framing (a
-/// scalar payload can never contain them either). Never
-/// applied to str:/list:, where all markers are data.
+/// marker forms U+FF03/U+FF1B and small-form variants
+/// U+FE5F/U+FE54 are the same framing (a scalar payload
+/// can never contain them either). Never applied to
+/// str:/list:, where all markers are data.
 fn strip_scalar_comment(rest: &str) -> &str {
     let mut prev: Option<char> = None;
     for (i, c) in rest.char_indices() {
-        if matches!(c, '#' | ';' | '\u{ff03}' | '\u{ff1b}')
-            && prev.is_some_and(|p| p.is_whitespace())
+        if matches!(
+            c,
+            '#' | ';' | '\u{ff03}' | '\u{ff1b}' | '\u{fe5f}' | '\u{fe54}'
+        ) && prev.is_some_and(|p| p.is_whitespace())
         {
             return &rest[..i];
         }
@@ -2268,6 +2278,96 @@ mod tests {
         assert_eq!(tree.get("system.version"), None);
         assert_eq!(tree.entries.len(), 1);
         assert_eq!(skipped, 8);
+    }
+
+    #[test]
+    fn chief0711_small_form_framing_round_trip() {
+        // The fullwidth (<wide>) forms of every framing
+        // character import like their ASCII form: `=`/`:`/
+        // `#`/`;` separators and comment markers, the kind
+        // token's letters, and the number sign. Their
+        // small-form (<small>) compatibility variants from
+        // the same CJK typography block — ﹦ U+FE66, ﹕
+        // U+FE55, ﹟ U+FE5F, ﹔ U+FE54, ﹣ U+FE63, ﹢ U+FE62
+        // — are not: the line counted corrupt and the
+        // setting was lost, on the wrapper line silently
+        // flipping the pref back to its default. Each is
+        // the same character in small form, never data in
+        // framing position (no valid path/kind/scalar
+        // contains one, and the first separator-form on
+        // the line is the framing one), so the str:/list:
+        // payload after the ASCII separator stays
+        // byte-exact below, small forms included.
+        let (settings, skipped) = ConfigEditorSettings::from_text_counted(
+            "\u{fe5f} hand-edited export\n\
+             config_editor.show_protected\u{fe66}bool\u{fe55}false \u{fe5f} hidden\n\
+               \u{fe54} sizes below\n\
+             ui.size\u{fe66}num\u{fe55}\u{fe63}5 \u{fe54} size\n\
+             ui.big=number: \u{fe62}42\n\
+             ui.glass=bool:true \u{fe5f} glass on\n\
+             ui.theme=str:dark \u{fe5f} not a comment\n\
+             ui.recent=list:a|b \u{fe54} also data\n\
+             ui.expr=str:x\u{fe66}y\u{fe55}z",
+        )
+        .unwrap();
+        assert_eq!(skipped, 0, "small-form lines counted corrupt");
+        assert!(!settings.show_protected, "wrapper pref lost to small forms");
+        assert_eq!(settings.tree.get("ui.size"), Some(&ConfigValue::Number(-5)));
+        assert_eq!(settings.tree.get("ui.big"), Some(&ConfigValue::Number(42)));
+        assert_eq!(
+            settings.tree.get("ui.glass"),
+            Some(&ConfigValue::Bool(true))
+        );
+        assert_eq!(
+            settings.tree.get("ui.theme"),
+            Some(&ConfigValue::Str("dark \u{fe5f} not a comment".into())),
+            "str: payload must stay exact"
+        );
+        assert_eq!(
+            settings.tree.get("ui.recent"),
+            Some(&ConfigValue::List(vec![
+                "a".into(),
+                "b \u{fe54} also data".into()
+            ])),
+            "list: payload must stay exact"
+        );
+        assert_eq!(
+            settings.tree.get("ui.expr"),
+            Some(&ConfigValue::Str("x\u{fe66}y\u{fe55}z".into())),
+            "small forms in payload are data, not separators"
+        );
+        // Tolerance must not become a bypass: a small-form
+        // duplicate still counts (first wins), protected/
+        // reserved lines still refuse, a comment fabricates
+        // no following key, and glued markers, doubled/
+        // non-leading signs, a space after the sign, and
+        // the near-miss almost-equal/ratio signs stay
+        // corrupt as pinned for the fullwidth forms.
+        let (tree, skipped) = ConfigTree::import(
+            "ui.size=num:\u{fe63}5\n\
+             ui.size\u{fe66}num\u{fe55}9\n\
+             system.version\u{fe66}num\u{fe55}1\n\
+             config_editor.show_protected.x=bool\u{fe55}true\n\
+             ui.a=num:5 \u{fe5f} ui.glass=bool:true\n\
+             ui.b=num:5\u{fe5f}glued\n\
+             ui.c=bool:true\u{fe54}glued\n\
+             ui.d=num:\u{fe63}\u{fe63}5\n\
+             ui.e=num:5\u{fe63}\n\
+             ui.f=num:\u{fe62} 5\n\
+             ui.g\u{2248}num:5\n\
+             ui.h=num\u{2236}5",
+        )
+        .unwrap();
+        assert_eq!(
+            tree.get("ui.size"),
+            Some(&ConfigValue::Number(-5)),
+            "small-form duplicate overrode the first value"
+        );
+        assert_eq!(tree.get("ui.a"), Some(&ConfigValue::Number(5)));
+        assert_eq!(tree.get("ui.glass"), None, "comment fabricated a key");
+        assert_eq!(tree.get("system.version"), None);
+        assert_eq!(tree.entries.len(), 2);
+        assert_eq!(skipped, 10);
     }
 
     #[test]
