@@ -1333,6 +1333,29 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
     // bool would leave an inner label (`Outer: Inner: a@x;`)
     // as data and lose the inner group's first member.
     let mut group_depth = 0i32;
+    // Whether any '@' has been consumed since the current
+    // entry began (in a comment or encoded-word too, where
+    // it may not reach `cur`: a false positive only costs
+    // the full check). Completeness and bare-mailbox-token
+    // checks below both require a mailbox, hence an '@',
+    // in `cur` (a closed angle-addr is the one exception,
+    // and it short-circuits), so with neither this nor
+    // `angle_closed` set they are known false without
+    // rescanning `cur`. Without the gate, a hostile run of
+    // '[' re-ran those whole-entry checks per bracket.
+    let mut cur_may_have_at = false;
+    // The previous consumed char was a '[' at which the
+    // entry was judged incomplete (and neither parsed nor
+    // ended in a valid mailbox token). Consecutive '['
+    // only append '[' to `cur`, which cannot complete an
+    // incomplete entry: nothing strips off a trailing '[',
+    // no parsed address, valid last token, quoted-local
+    // suffix, or angle mailbox ends in '[', earlier
+    // cut-at-'['/quote fallbacks gain only '[' in their
+    // suffix, and the new cut's prefix is the entry just
+    // judged. So the rest of a bracket run needs no
+    // recheck. Cleared by any other consumed char.
+    let mut bracket_run_incomplete = false;
     // Strip closed trailing display tags / quoted strings
     // (`maya@example.com [EXTERNAL] "tag"` -> the mailbox),
     // so completeness below is judged on the entry before
@@ -1458,6 +1481,38 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
         }
         s
     }
+    // Necessary condition for `Address::parse` to succeed,
+    // checked before paying for it on a long hostile entry:
+    // a parsed address ends (modulo trailing space/tab) in
+    // '>' (angle-addr), an alphanumeric or ']' (bare
+    // mailbox: named domain or domain literal), or ')'
+    // (trailing comment). Anything else — a trailing '[',
+    // '"' or '(' construct that never closed — refuses.
+    fn address_parse_may_succeed(raw: &str) -> bool {
+        raw.trim_end_matches([' ', '\t'])
+            .chars()
+            .next_back()
+            .is_some_and(|ch| ch == '>' || ch == ']' || ch == ')' || ch.is_alphanumeric())
+    }
+    // Whether the last space/tab-delimited token is a valid
+    // mailbox, scanning back from the end only: a token
+    // longer than the mailbox byte cap cannot be valid, so
+    // a hostile entry is never rescanned whole for this.
+    fn last_token_is_valid_email(raw: &str) -> bool {
+        let bytes = raw.as_bytes();
+        let mut end = bytes.len();
+        while end > 0 && (bytes[end - 1] == b' ' || bytes[end - 1] == b'\t') {
+            end -= 1;
+        }
+        let mut start = end;
+        while start > 0 && bytes[start - 1] != b' ' && bytes[start - 1] != b'\t' {
+            start -= 1;
+            if end - start > mailbox::MAX_MAILBOX_BYTES {
+                return false;
+            }
+        }
+        start < end && is_valid_email(&raw[start..end])
+    }
     // Whether the entry read so far is complete enough that
     // a comment/quote/tag opening now is trailing material,
     // not part of the entry still being read. Closed
@@ -1470,11 +1525,8 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
             return true;
         }
         let stripped = strip_trailing_constructs(cur);
-        if Address::parse(stripped).is_some()
-            || stripped
-                .split([' ', '\t'])
-                .rfind(|token| !token.is_empty())
-                .is_some_and(is_valid_email)
+        if (address_parse_may_succeed(stripped) && Address::parse(stripped).is_some())
+            || last_token_is_valid_email(stripped)
         {
             return true;
         }
@@ -1483,12 +1535,19 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
         // mailbox even though neither the whole entry nor
         // its last whitespace token parses: the suffix from
         // the opening quote does.
-        if stripped
-            .char_indices()
-            .filter(|(_, ch)| *ch == '"')
-            .any(|(i, _)| Address::parse(&stripped[i..]).is_some())
-        {
-            return true;
+        // Every suffix ends where `stripped` ends and must
+        // carry the mailbox '@', so both gates are checked
+        // once instead of per quote.
+        if address_parse_may_succeed(stripped) {
+            if let Some(last_at) = stripped.rfind('@') {
+                if stripped
+                    .char_indices()
+                    .filter(|(i, ch)| *ch == '"' && *i < last_at)
+                    .any(|(i, _)| Address::parse(&stripped[i..]).is_some())
+                {
+                    return true;
+                }
+            }
         }
         // A complete mailbox after '<' whose '>' has not
         // arrived yet (`Maya <maya@example.com`, also with a
@@ -1517,16 +1576,25 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
         // bracket that would make it another entry. As
         // above, this only records a resync point: the
         // entry itself keeps its closed reading.
+        // Only a cut after the last separator/angle can
+        // leave a suffix free of them, and its prefix must
+        // carry the mailbox '@': both are settled once here
+        // instead of rescanning the suffix (and reparsing
+        // the prefix) for every '[' in a hostile run, which
+        // made this check quadratic in the entry length.
+        let last_separator_or_angle = cur.rfind([',', ';', '<', '>']);
+        let first_at = cur.find('@');
         cur.char_indices()
             .filter(|(_, ch)| *ch == '[' || *ch == '"')
             .any(|(i, _)| {
-                let (prefix, suffix) = cur.split_at(i);
-                !suffix.contains([',', ';', '<', '>'])
-                    && (Address::parse(prefix).is_some()
-                        || prefix
-                            .split([' ', '\t'])
-                            .rfind(|token| !token.is_empty())
-                            .is_some_and(is_valid_email))
+                if last_separator_or_angle.is_some_and(|bad| i <= bad)
+                    || first_at.is_none_or(|at| i <= at)
+                {
+                    return false;
+                }
+                let prefix = &cur[..i];
+                (address_parse_may_succeed(prefix) && Address::parse(prefix).is_some())
+                    || last_token_is_valid_email(prefix)
             })
     }
     // Whether some complete mailbox token appears anywhere
@@ -1594,6 +1662,7 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
                 suffix.char_indices().any(|(i, ch)| {
                     i > 0
                         && (ch == ' ' || ch == '\t' || ch == '(' || ch == '"' || ch == '[')
+                        && address_parse_may_succeed(&suffix[..i])
                         && Address::parse(&suffix[..i]).is_some()
                 })
             })
@@ -1633,6 +1702,12 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
     while idx < chars.len() {
         let ch = chars[idx];
         idx += 1;
+        if ch == '@' {
+            cur_may_have_at = true;
+        }
+        if ch != '[' {
+            bracket_run_incomplete = false;
+        }
         // A well-formed encoded-word is one phrase token:
         // specials in its payload are encoded-text, never
         // list separators, group labels, angles, comments,
@@ -1641,6 +1716,9 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
         if comment_depth == 0 && !in_quotes && ch == '=' {
             if let Some(len) = encoded_word_len(&chars[idx - 1..]) {
                 let word: String = chars[idx - 1..idx - 1 + len].iter().collect();
+                if word.contains('@') {
+                    cur_may_have_at = true;
+                }
                 if let Some((_, _, _, tail)) = &mut resync {
                     tail.push_str(&word);
                 }
@@ -1732,8 +1810,8 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
         if ch == '\\' && !in_quotes {
             if let Some(&next) = chars.get(idx) {
                 if matches!(next, '\\' | '"' | '(' | ',' | ';')
-                    && !entry_is_complete(&cur, angle_closed)
-                    && !entry_has_bare_mailbox_token(&cur)
+                    && !((angle_closed || cur_may_have_at) && entry_is_complete(&cur, angle_closed))
+                    && !(cur_may_have_at && entry_has_bare_mailbox_token(&cur))
                 {
                     // The backslash already reached any
                     // recorded tail above; the escaped char
@@ -1777,8 +1855,9 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
                 if in_quotes {
                     // Closed: its separators were data.
                     resync = None;
-                } else if entry_is_complete(&cur, angle_closed)
-                    || entry_has_bare_mailbox_token(&cur)
+                } else if ((angle_closed || cur_may_have_at)
+                    && entry_is_complete(&cur, angle_closed))
+                    || (cur_may_have_at && entry_has_bare_mailbox_token(&cur))
                 {
                     // Trailing quote after a complete entry
                     // (or after words following a complete
@@ -1795,8 +1874,19 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
             }
             '[' if !in_quotes => {
                 let domain_literal = cur.trim_end_matches([' ', '\t']).ends_with('@');
-                if !domain_literal && entry_is_complete(&cur, angle_closed) {
-                    tag_after_mailbox = true;
+                // Once set, `tag_after_mailbox` needs no
+                // recheck; a bracket run judged incomplete
+                // at its first '[' needs none either (see
+                // `bracket_run_incomplete`).
+                if !domain_literal && !tag_after_mailbox && !bracket_run_incomplete {
+                    if (angle_closed || cur_may_have_at) && entry_is_complete(&cur, angle_closed) {
+                        tag_after_mailbox = true;
+                    } else if !cur_may_have_at {
+                        bracket_run_incomplete = true;
+                    } else {
+                        bracket_run_incomplete =
+                            Address::parse(&cur).is_none() && !last_token_is_valid_email(&cur);
+                    }
                 }
                 if bracket_stack.len() < 8 {
                     bracket_stack.push(domain_literal);
@@ -1813,7 +1903,9 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
                 cur.push(ch);
             }
             '(' if !in_quotes && bracket_stack.is_empty() => {
-                if entry_is_complete(&cur, angle_closed) || entry_has_bare_mailbox_token(&cur) {
+                if ((angle_closed || cur_may_have_at) && entry_is_complete(&cur, angle_closed))
+                    || (cur_may_have_at && entry_has_bare_mailbox_token(&cur))
+                {
                     // Trailing comment after a complete entry
                     // (or after words following a complete
                     // mailbox token, as for a trailing quote
@@ -1872,6 +1964,7 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
                     cur.clear();
                     angle_closed = false;
                     tag_after_mailbox = false;
+                    cur_may_have_at = false;
                     resync = None;
                     tag_resync = None;
                     group_depth += 1;
@@ -1908,15 +2001,21 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
                         && (angle_closed
                             || tag_after_mailbox
                             || (tag_resync.is_none()
-                                && (entry_is_complete(&cur, angle_closed)
-                                    || entry_has_bare_mailbox_token(&cur)))))
+                                && (((angle_closed || cur_may_have_at)
+                                    && entry_is_complete(&cur, angle_closed))
+                                    || (cur_may_have_at
+                                        && entry_has_bare_mailbox_token(&cur))))))
                         || (depth > 0
                             && !angle_closed
                             && tag_resync.is_none()
                             && ((!tag_after_mailbox
-                                && (entry_is_complete(&cur, angle_closed)
-                                    || entry_has_bare_mailbox_token(&cur)))
-                                || (tag_after_mailbox && entry_has_bare_mailbox_token(&cur))))) =>
+                                && (((angle_closed || cur_may_have_at)
+                                    && entry_is_complete(&cur, angle_closed))
+                                    || (cur_may_have_at
+                                        && entry_has_bare_mailbox_token(&cur))))
+                                || (tag_after_mailbox
+                                    && cur_may_have_at
+                                    && entry_has_bare_mailbox_token(&cur))))) =>
             {
                 if tag_resync.is_none() {
                     tag_resync = Some((cur.clone(), String::new()));
@@ -1947,6 +2046,7 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
                 }
                 angle_closed = false;
                 tag_after_mailbox = false;
+                cur_may_have_at = false;
                 resync = None;
                 tag_resync = None;
                 group_depth = (group_depth - 1).max(0);
@@ -1978,6 +2078,7 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
                 }
                 angle_closed = false;
                 tag_after_mailbox = false;
+                cur_may_have_at = false;
                 resync = None;
                 tag_resync = None;
                 if parts.len() >= MAX_ADDRESSES_PER_FIELD {
@@ -12237,6 +12338,42 @@ mod address_list_corpus_912_tests {
         // Far past the 64Ki-char scan bound: still capped.
         let huge = "a@x.com,".repeat(20_000);
         assert_eq!(parse_address_list(&huge).len(), MAX_ADDRESSES_PER_FIELD);
+    }
+
+    /// Issue #912 follow-up: a hostile run of '[' must not
+    /// blow up super-quadratically. No wall-clock assertion
+    /// (flaky); the large cases simply have to complete with
+    /// the same reading as their small analogues, which on
+    /// the unfixed scanner they effectively never reach.
+    #[test]
+    fn issue912_hostile_bracket_run_completes() {
+        for run in [8usize, 2_000, 20_000] {
+            let brackets = "[".repeat(run);
+            // Unterminated tags with no mailbox: refused whole.
+            assert!(emails(&brackets).is_empty(), "run {run}");
+            assert!(emails(&format!("@{brackets}")).is_empty(), "run {run}");
+            // A completed neighbour before the run survives.
+            assert_eq!(
+                emails(&format!("maya@example.com, {brackets}")),
+                ["maya@example.com"],
+                "run {run}"
+            );
+            // An unterminated tag after a complete entry is
+            // refused whole, but the neighbour after its first
+            // separator is recovered, however long the run.
+            assert_eq!(
+                emails(&format!("maya@example.com [{brackets}, sam@example.com")),
+                ["sam@example.com"],
+                "run {run}"
+            );
+            assert_eq!(
+                emails(&format!(
+                    "[EXTERNAL maya@example.com [{brackets}, sam@example.com"
+                )),
+                ["sam@example.com"],
+                "run {run}"
+            );
+        }
     }
 
     #[test]
