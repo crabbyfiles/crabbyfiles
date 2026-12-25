@@ -55,6 +55,12 @@ pub enum TextObjectKind {
 
 impl TextObjectKind {
     pub fn from_name(s: &str) -> Option<TextObjectKind> {
+        // iW/aW are case-significant (vim): lowercasing first
+        // made them unreachable and returned Word (proof13).
+        match s.trim() {
+            "iW" | "aW" => return Some(TextObjectKind::BigWord),
+            _ => {}
+        }
         Some(match s.trim().to_ascii_lowercase().as_str() {
             "word" | "iw" | "aw" => TextObjectKind::Word,
             "bigword" | "big_word" | "iW" | "aW" => TextObjectKind::BigWord,
@@ -119,8 +125,8 @@ pub fn text_object(
 ) -> Option<(usize, usize)> {
     let caret = clamp_boundary(text, caret);
     match kind {
-        TextObjectKind::Word => word_object(text, caret, false),
-        TextObjectKind::BigWord => word_object(text, caret, true),
+        TextObjectKind::Word => word_object(text, caret, false, scope),
+        TextObjectKind::BigWord => word_object(text, caret, true, scope),
         TextObjectKind::Sentence => sentence_object(text, caret, scope),
         TextObjectKind::Paragraph => paragraph_object(text, caret, scope),
         TextObjectKind::SingleQuote => quote_object(text, caret, '\'', scope),
@@ -134,7 +140,7 @@ pub fn text_object(
     }
 }
 
-fn word_object(text: &str, caret: usize, big: bool) -> Option<(usize, usize)> {
+fn word_object(text: &str, caret: usize, big: bool, scope: Scope) -> Option<(usize, usize)> {
     if text.is_empty() {
         return None;
     }
@@ -176,6 +182,29 @@ fn word_object(text: &str, caret: usize, big: bool) -> Option<(usize, usize)> {
         }
         end += c.len_utf8();
     }
+    if scope == Scope::Around && want != 0 {
+        // Vim `aw`/`aW` (proof16: scope was dropped, making
+        // Around identical to Inner): include the trailing
+        // whitespace run, or the leading one when there is
+        // no trailing whitespace (last word on the line).
+        let mut extended = end;
+        for c in text[end..].chars() {
+            if !c.is_whitespace() || c == '\n' {
+                break;
+            }
+            extended += c.len_utf8();
+        }
+        if extended > end {
+            end = extended;
+        } else {
+            for (i, c) in text[..start].char_indices().rev() {
+                if !c.is_whitespace() || c == '\n' {
+                    break;
+                }
+                start = i;
+            }
+        }
+    }
     Some((start, end))
 }
 
@@ -208,10 +237,15 @@ fn sentence_ends(text: &str) -> Vec<usize> {
             }
             // Decimal numbers and abbreviations (only for '.').
             if ch == '.' {
+                // Bounded scan (abbreviations <= 6 chars,
+                // initials 1): scanning the whole prefix
+                // per dot made "a.a.a..." quadratic with
+                // an allocation per dot.
                 let prev_word: String = text[..i]
                     .chars()
                     .rev()
                     .take_while(|c| c.is_alphanumeric() || *c == '.')
+                    .take(7)
                     .collect::<Vec<_>>()
                     .into_iter()
                     .rev()
@@ -418,6 +452,27 @@ fn bracket_object(
     // Scan left for the innermost unmatched opener before (or
     // at) the caret, then right for its closer. A caret on
     // the opener itself counts as inside.
+    // Caret directly on an opener: that pair is the object,
+    // even when enclosed by an outer pair (proof26).
+    if text[caret.min(text.len())..].starts_with(open) {
+        let open_at = caret.min(text.len());
+        let mut depth = 0usize;
+        for (i, c) in text[open_at..].char_indices() {
+            if c == open {
+                depth += 1;
+            } else if c == close {
+                depth -= 1;
+                if depth == 0 {
+                    let close_at = open_at + i;
+                    return Some(match scope {
+                        Scope::Inner => (open_at + open.len_utf8(), close_at),
+                        Scope::Around => (open_at, close_at + close.len_utf8()),
+                    });
+                }
+            }
+        }
+        return None;
+    }
     let mut depth = 0usize;
     let mut open_at: Option<usize> = None;
     for (i, c) in text[..caret.min(text.len())].char_indices().rev() {
@@ -510,6 +565,10 @@ fn tag_object(text: &str, caret: usize, scope: Scope) -> Option<(usize, usize)> 
     // innermost one containing the caret (in its content or
     // its tags).
     let mut stack: Vec<(String, usize, usize)> = Vec::new(); // name, open_start, open_end
+                                                             // Open-tag counts: a mismatched closer must not rescan
+                                                             // the whole stack (closers x depth on a tag flood).
+    let mut open_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     let mut best: Option<TagSpan> = None;
     let mut i = 0usize;
     while i < text.len() {
@@ -528,8 +587,18 @@ fn tag_object(text: &str, caret: usize, scope: Scope) -> Option<(usize, usize)> 
                     // Pop to the matching opener, if any;
                     // unmatched openers above it are abandoned
                     // (malformed nesting degrades, not panics).
-                    if let Some(pos) = stack.iter().rposition(|(n, _, _)| *n == name) {
+                    let found = if open_counts.get(&name).copied().unwrap_or(0) > 0 {
+                        stack.iter().rposition(|(n, _, _)| *n == name)
+                    } else {
+                        None
+                    };
+                    if let Some(pos) = found {
                         let (_, open_start, open_end) = stack[pos].clone();
+                        for (n, _, _) in &stack[pos..] {
+                            if let Some(c) = open_counts.get_mut(n) {
+                                *c -= 1;
+                            }
+                        }
                         stack.truncate(pos);
                         let span = TagSpan {
                             open_start,
@@ -551,6 +620,7 @@ fn tag_object(text: &str, caret: usize, scope: Scope) -> Option<(usize, usize)> 
                     }
                 } else if !self_closing && !crate::emmet::is_void(&name) {
                     if stack.len() < 512 {
+                        *open_counts.entry(name.clone()).or_insert(0) += 1;
                         stack.push((name, i, end));
                     }
                 }
@@ -861,7 +931,10 @@ mod tests {
     fn expand_first_step_is_word() {
         let text = "hello world";
         assert_eq!(expand_selection(text, (2, 2)), Some((0, 5)));
-        assert_eq!(expand_selection(text, (0, 5)), Some((0, 11)));
+        // Around-word is a real rung since proof16 (aw
+        // includes the trailing space).
+        assert_eq!(expand_selection(text, (0, 5)), Some((0, 6)));
+        assert_eq!(expand_selection(text, (0, 6)), Some((0, 11)));
         assert_eq!(expand_selection(text, (0, 11)), None);
         assert_eq!(expand_selection("", (0, 0)), None);
     }
@@ -904,5 +977,40 @@ mod tests {
         }
         assert!(expand_selection(text, (5, usize::MAX)).is_some());
         assert!(expand_selection(text, (usize::MAX, 0)).is_none());
+    }
+
+    #[test]
+    fn proof5_sentence_object_dot_flood_is_linear() {
+        // "a.a.a..." made sentence_ends rescan the whole prefix
+        // for every dot (quadratic + allocation per dot).
+        let text = "a.".repeat(100_000);
+        let obj = text_object(&text, 0, TextObjectKind::Sentence, Scope::Inner);
+        assert!(obj.is_some());
+    }
+    #[test]
+    fn proof7_tag_object_mismatched_closer_flood() {
+        // Each mismatched closer rescanned the (512-deep) open
+        // stack: closers x depth work on a tag flood.
+        let mut text = "<div>".repeat(512);
+        text.push_str(&"</span>".repeat(240_000));
+        let _ = text_object(&text, 0, TextObjectKind::Tag, Scope::Inner);
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_big_word_names_not_lowercased_away() {
+        assert_eq!(
+            TextObjectKind::from_name("iW"),
+            Some(TextObjectKind::BigWord)
+        );
+        assert_eq!(
+            TextObjectKind::from_name("aW"),
+            Some(TextObjectKind::BigWord)
+        );
+        assert_eq!(TextObjectKind::from_name("iw"), Some(TextObjectKind::Word));
+        assert_eq!(TextObjectKind::from_name("aw"), Some(TextObjectKind::Word));
     }
 }

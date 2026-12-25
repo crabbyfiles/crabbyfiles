@@ -257,6 +257,7 @@ const fn sib_args(program: &'static str, args: &'static [&'static str]) -> Mappi
 const fn page(page: &'static str, anchor: &'static str) -> Mapping {
     Mapping::Settings { page, anchor }
 }
+#[allow(dead_code)]
 const fn gap(reason: &'static str) -> Mapping {
     Mapping::NotImplemented { reason }
 }
@@ -1774,7 +1775,8 @@ impl UserState {
         self.recent.retain(|id| id != applet_id);
         self.recent.push_front(applet_id.to_string());
         self.recent.truncate(MAX_RECENT);
-        *self.launch_counts.entry(applet_id.to_string()).or_insert(0) += 1;
+        let count = self.launch_counts.entry(applet_id.to_string()).or_insert(0);
+        *count = count.saturating_add(1);
         Ok(())
     }
 
@@ -1810,13 +1812,36 @@ impl UserState {
     pub fn serialize(&self) -> String {
         let mut out = String::from("# crabby control panel state v1\n");
         out.push_str(&format!("view={}\n", self.view.slug()));
-        for id in &self.favourites {
+        // Only catalogue ids are emitted (proof26): a forged
+        // pub-field id containing a newline injected whole store
+        // lines (e.g. view=) that deserialize then honored.
+        for id in self
+            .favourites
+            .iter()
+            .filter(|id| applet(id).is_some())
+            .take(MAX_FAVOURITES)
+        {
             out.push_str(&format!("favourite={id}\n"));
         }
-        for id in &self.recent {
+        let mut seen_recent: Vec<&str> = Vec::new();
+        for id in self
+            .recent
+            .iter()
+            .filter(|id| {
+                applet(id).is_some() && !seen_recent.contains(&id.as_str()) && {
+                    seen_recent.push(id.as_str());
+                    true
+                }
+            })
+            .take(MAX_RECENT)
+        {
             out.push_str(&format!("recent={id}\n"));
         }
-        for (id, n) in &self.launch_counts {
+        for (id, n) in self
+            .launch_counts
+            .iter()
+            .filter(|(id, _)| applet(id).is_some())
+        {
             out.push_str(&format!("count={id}:{n}\n"));
         }
         out
@@ -1827,6 +1852,10 @@ impl UserState {
     /// only a wholly non-text input is the caller's problem.
     pub fn deserialize(text: &str) -> UserState {
         let mut st = UserState::default();
+        // Duplicate view lines: first wins (proof30), like
+        // launch counts below; favourite/recent repeat by
+        // design (per-identity dedupe at insert).
+        let mut seen_view = false;
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -1837,25 +1866,39 @@ impl UserState {
             };
             match key.trim() {
                 "view" => {
-                    if let Some(v) = ViewMode::from_slug(value.trim()) {
-                        st.view = v;
+                    if !seen_view {
+                        seen_view = true;
+                        if let Some(v) = ViewMode::from_slug(value.trim()) {
+                            st.view = v;
+                        }
                     }
                 }
+                // Unknown ids are dropped at insert time, not
+                // after the caps fill: otherwise a run of unknown
+                // ids crowds out later known favourites/recents.
                 "favourite" => {
-                    if st.favourites.len() < MAX_FAVOURITES {
-                        st.favourites.insert(value.trim().to_string());
+                    let id = value.trim();
+                    if applet(id).is_some() && st.favourites.len() < MAX_FAVOURITES {
+                        st.favourites.insert(id.to_string());
                     }
                 }
                 "recent" => {
                     let id = value.trim().to_string();
-                    if !st.recent.contains(&id) && st.recent.len() < MAX_RECENT {
+                    if applet(&id).is_some()
+                        && !st.recent.contains(&id)
+                        && st.recent.len() < MAX_RECENT
+                    {
                         st.recent.push_back(id);
                     }
                 }
                 "count" => {
                     if let Some((id, n)) = value.trim().rsplit_once(':') {
-                        if let Ok(n) = n.parse::<u32>() {
-                            st.launch_counts.insert(id.to_string(), n);
+                        if applet(id).is_some() {
+                            if let Ok(n) = n.parse::<u32>() {
+                                // First wins: an appended twin must
+                                // not rewrite the recorded count.
+                                st.launch_counts.entry(id.to_string()).or_insert(n);
+                            }
                         }
                     }
                 }
@@ -1917,11 +1960,14 @@ impl CredentialMeta {
         if hint.is_empty() {
             return "(no username hint)".to_string();
         }
+        // First *char*, never first byte: `&hint[..1]` panics
+        // on a multi-byte first character.
+        let first = hint.chars().next().unwrap_or('*');
         match hint.split_once('@') {
-            Some((local, domain)) if local.len() > 1 => {
-                format!("{}***@{}", &local[..1], domain)
+            Some((local, domain)) if local.chars().count() > 1 => {
+                format!("{first}***@{domain}")
             }
-            _ if hint.len() > 2 => format!("{}***", &hint[..1]),
+            _ if hint.chars().count() > 2 => format!("{first}***"),
             _ => "***".to_string(),
         }
     }
@@ -2826,5 +2872,92 @@ mod tests {
                 a.id
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    fn meta(hint: &str) -> CredentialMeta {
+        CredentialMeta {
+            id: "x".into(),
+            kind: CredentialKind::Generic,
+            target: "example.com".into(),
+            username_hint: hint.into(),
+            created_unix: 0,
+            modified_unix: 0,
+            has_secret: false,
+        }
+    }
+    #[test]
+    fn redacted_username_multibyte_first_char_never_panics() {
+        assert_eq!(
+            meta("\u{e9}lise@example.com").redacted_username(),
+            "\u{e9}***@example.com"
+        );
+        assert_eq!(meta("\u{e9}\u{e9}\u{e9}").redacted_username(), "\u{e9}***");
+        assert_eq!(meta("\u{1f600}abc").redacted_username(), "\u{1f600}***");
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+
+    #[test]
+    fn proof15_unknown_favourites_must_not_crowd_out_known() {
+        // Unknown ids must not consume the favourites/recent caps
+        // before pruning, crowding out a later known applet.
+        let mut text = String::new();
+        for i in 0..MAX_FAVOURITES {
+            text.push_str(&format!("favourite=unknown-{i}\n"));
+        }
+        text.push_str("favourite=sound\n");
+        for i in 0..MAX_RECENT {
+            text.push_str(&format!("recent=unknown-{i}\n"));
+        }
+        text.push_str("recent=sound\n");
+        let st = UserState::deserialize(&text);
+        assert!(
+            st.favourites.contains("sound"),
+            "unknown favourites crowded out sound: {:?}",
+            st.favourites
+        );
+        assert!(
+            st.recent.iter().any(|id| id == "sound"),
+            "unknown recents crowded out sound: {:?}",
+            st.recent
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_forged_user_state_cannot_inject_view_line() {
+        let mut st = UserState::default();
+        st.favourites.insert("sound\nview=large-icons".into());
+        st.recent.push_back("sound\nview=large-icons".into());
+        st.launch_counts.insert("sound\nview=large-icons".into(), 3);
+        st.launch_counts.insert("sound".into(), u32::MAX);
+        let reloaded = UserState::deserialize(&st.serialize());
+        assert_eq!(
+            reloaded.view,
+            ViewMode::Category,
+            "forged favourite id injected a view= line on serialize"
+        );
+        assert!(reloaded.favourites.is_empty());
+        assert!(reloaded.recent.is_empty());
+        // A forged maxed count must not panic the next launch.
+        let mut st2 = reloaded;
+        assert!(st2.record_launch("sound").is_ok());
+        assert_eq!(st2.launch_counts["sound"], u32::MAX);
+    }
+    #[test]
+    fn proof30_applet_state_duplicate_view_first_wins() {
+        let st = UserState::deserialize("view=category\nview=large-icons\n");
+        assert_eq!(st.view, ViewMode::Category, "duplicate rewrote view mode");
     }
 }
