@@ -786,15 +786,27 @@ impl ProblemAssessment {
 }
 
 fn property_ci<'a>(d: &'a Device, keys: &[&str]) -> Option<&'a str> {
-    d.properties.iter().find_map(|(k, v)| {
-        keys.iter()
-            .any(|want| k.eq_ignore_ascii_case(want))
-            .then_some(v.as_str())
-    })
+    // Duplicate/alias keys carrying different values are
+    // ambiguous evidence, not first-wins (proof168): a second
+    // "Error code" must not be silently shadowed by "Problem
+    // code", nor a conflicting Signature by Driver signed.
+    let mut found: Option<&str> = None;
+    for (k, v) in &d.properties {
+        if keys.iter().any(|want| k.eq_ignore_ascii_case(want)) {
+            match found {
+                None => found = Some(v.as_str()),
+                Some(prev) if prev == v.as_str() => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    found
 }
 
 fn truthy(s: &str) -> Option<bool> {
-    match s.trim().to_ascii_lowercase().as_str() {
+    // Exact value only (case-insensitive): padded/NBSP/format
+    // spellings are not enumeration's boolean (proof168).
+    match s.to_ascii_lowercase().as_str() {
         "yes" | "true" | "1" | "required" | "signed" => Some(true),
         "no" | "false" | "0" | "not required" | "unsigned" => Some(false),
         _ => None,
@@ -806,20 +818,59 @@ fn truthy(s: &str) -> Option<bool> {
 /// `None` when absent or unparseable — never a guessed code.
 pub fn reported_problem_code(d: &Device) -> Option<u32> {
     let raw = property_ci(d, &["Problem code", "ProblemCode", "CM_PROB", "Error code"])?;
-    let t = raw.trim();
+    // ASCII padding only: NBSP/format padding is not enumeration's
+    // spelling, and format chars anywhere refuse the value.
+    if raw.chars().any(|c| {
+        c.is_control()
+            || (c as u32 & 0xffff) >= 0xfffe
+            || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+        | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
+    }) {
+        return None;
+    }
+    let t = raw.trim_matches(|c| c == ' ' || c == '\t');
     let t = t
         .strip_prefix("Code ")
         .or_else(|| t.strip_prefix("code "))
-        .unwrap_or(t)
-        .trim();
-    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        return u32::from_str_radix(hex.trim(), 16).ok();
-    }
-    // A bare number only; "28 (drivers not installed)" keeps its
-    // leading number, anything else is not a code we can trust.
-    let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() || digits.len() != t.len() && !t[digits.len()..].starts_with([' ', '(']) {
+        .unwrap_or(t);
+    if t.starts_with(' ') || t.starts_with('\t') {
         return None;
+    }
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        // Hex digits only: from_str_radix would accept a leading
+        // '+', and inner padding is not a code.
+        if hex.is_empty()
+            || hex.len() > 8
+            || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+            || (hex.len() > 1 && hex.starts_with('0'))
+        {
+            return None;
+        }
+        return u32::from_str_radix(hex, 16).ok();
+    }
+    // Canonical decimal, optionally followed by one balanced
+    // parenthetical: "28 (drivers not installed)".
+    let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() || (digits.len() > 1 && digits.starts_with('0')) || digits.len() > 10 {
+        return None;
+    }
+    let rest = &t[digits.len()..];
+    if !rest.is_empty() {
+        let inner = rest.strip_prefix(" (").and_then(|r| r.strip_suffix(')'))?;
+        if inner.is_empty()
+            || inner.contains(['(', ')'])
+            || inner.chars().any(|c| c.is_ascii_digit())
+        {
+            // "0 (device failed, code 43)" is contradictory evidence,
+            // not a clean code 0.
+            return None;
+        }
     }
     digits.parse().ok()
 }
@@ -831,24 +882,48 @@ fn restart_required(d: &Device) -> bool {
 }
 
 fn driver_not_applicable(d: &Device) -> bool {
+    // Category and bus must agree: a spoofed bus="cpu" on a Network
+    // device must not exempt it from needing a driver.
     matches!(d.category, Category::Processors | Category::Firmware)
-        || d.bus == "cpu"
-        || d.bus == "dmi"
+        && matches!(
+            d.bus.as_str(),
+            "cpu" | "dmi" | "system_profiler" | "windows" | "acpi" | "platform"
+        )
 }
 
 /// Scan free-text error/detail properties for a few unambiguous
 /// phrases. Only used for `Unknown` status, and always labelled
 /// inferred; absence of a phrase yields no code.
 fn inferred_code_from_text(d: &Device) -> Option<u32> {
+    // Capped haystack: truncate each value to the remaining
+    // budget before lowercasing, and bound the property scan, so
+    // a hostile record cannot make assessment quadratic/unbounded.
     let mut hay = String::new();
-    for (k, v) in &d.properties {
-        let k = k.to_ascii_lowercase();
+    for (k, v) in d.properties.iter().take(256) {
+        if hay.len() >= 8192 {
+            break;
+        }
+        let mut kend = k.len().min(128);
+        while kend > 0 && !k.is_char_boundary(kend) {
+            kend -= 1;
+        }
+        let k = k[..kend].to_ascii_lowercase();
         if k.contains("error") || k.contains("problem") || k.contains("detail") {
-            hay.push_str(&v.to_ascii_lowercase());
+            let room = 8192usize.saturating_sub(hay.len());
+            let mut end = room.min(v.len());
+            while end > 0 && !v.is_char_boundary(end) {
+                end -= 1;
+            }
+            hay.push_str(&v[..end].to_ascii_lowercase());
             hay.push('\n');
         }
     }
-    if hay.is_empty() {
+    if hay.is_empty()
+        || hay.contains("did not fail")
+        || hay.contains("not failed")
+        || hay.contains("no problem")
+        || hay.contains("working properly")
+    {
         return None;
     }
     if hay.contains("cannot start") || hay.contains("failed to start") {
@@ -914,8 +989,44 @@ fn assessment_from_code(
 /// Assess one device: reported code if enumeration recorded one,
 /// otherwise an explicitly-labelled inference from status and
 /// properties.
+fn problem_evidence_ambiguous(d: &Device) -> bool {
+    // Early exit at the second distinct value: ambiguity is
+    // decided there, however many properties follow.
+    let keys = ["Problem code", "ProblemCode", "CM_PROB", "Error code"];
+    let mut first: Option<&str> = None;
+    for (k, v) in &d.properties {
+        if keys.iter().any(|w| k.eq_ignore_ascii_case(w)) {
+            match first {
+                None => first = Some(v.as_str()),
+                Some(f) if f == v.as_str() => {}
+                Some(_) => return true,
+            }
+        }
+    }
+    false
+}
 pub fn assess_device(d: &Device) -> ProblemAssessment {
+    if problem_evidence_ambiguous(d) {
+        return ProblemAssessment {
+            device_id: d.id.clone(), device_name: d.name.clone(),
+            source: AssessmentSource::Reported, code: None,
+            severity: Severity::Warning,
+            headline: "Conflicting problem codes reported".into(),
+            explanation: "Enumeration recorded conflicting problem-code properties; neither copy is trusted, so this is not reported as working properly.".into(),
+            remediation: vec!["Check the OS device properties / event log to resolve the conflict.".into()],
+        };
+    }
     if let Some(code) = reported_problem_code(d) {
+        if code == 0 && d.status != Status::Working {
+            return ProblemAssessment {
+                device_id: d.id.clone(), device_name: d.name.clone(),
+                source: AssessmentSource::Reported, code: Some(0),
+                severity: Severity::Warning,
+                headline: "Problem code 0 conflicts with device status".into(),
+                explanation: format!("Enumeration reported code 0 but status is {}; the contradiction is not resolved in the device's favour.", d.status.label()),
+                remediation: vec!["Refresh enumeration and check the OS device properties.".into()],
+            };
+        }
         if code == 0 {
             return ProblemAssessment {
                 device_id: d.id.clone(),
@@ -928,12 +1039,25 @@ pub fn assess_device(d: &Device) -> ProblemAssessment {
                 remediation: vec!["No action needed.".into()],
             };
         }
-        return assessment_from_code(
+        let mut a = assessment_from_code(
             d,
             AssessmentSource::Reported,
             code,
             "Enumeration reported this problem code.",
         );
+        if d.status == Status::Working {
+            // A non-zero problem code on a working device is a
+            // contradiction: neither "working properly" nor the
+            // code's full severity is claimed. The code is retained.
+            a.severity = Severity::Warning;
+            a.headline = format!("Problem code {code} conflicts with working status");
+            a.explanation = format!(
+                "Enumeration reported problem code {code} but status is {}; the contradiction is not resolved in the device's favour. {}",
+                d.status.label(),
+                a.explanation
+            );
+        }
+        return a;
     }
     match d.status {
         Status::Working if restart_required(d) => assessment_from_code(
@@ -1037,6 +1161,9 @@ pub fn assess_devices(devices: &[Device]) -> Vec<ProblemAssessment> {
 #[derive(Clone, Debug)]
 pub struct DriverVersion {
     parts: Vec<u32>,
+    /// Lowercased letter suffix on the last component ("" if none).
+    /// Material for ordering: 1.2.3 < 1.2.3a < 1.2.3b.
+    suffix: String,
     original: String,
 }
 
@@ -1048,14 +1175,37 @@ impl DriverVersion {
     /// words — is `None`, never a guessed version.
     pub fn parse(raw: &str) -> Option<DriverVersion> {
         let original = raw.trim();
-        if original.is_empty() {
+        if original.is_empty() || original.len() > 128 {
             return None;
         }
         let body = original
             .strip_prefix('v')
             .or_else(|| original.strip_prefix('V'))
             .unwrap_or(original);
-        let body = body.split('+').next().unwrap_or(body).trim();
+        // No internal whitespace anywhere ("1 . 2", "v 1.2" are not
+        // versions), and +build metadata, when present, is a single
+        // non-empty [0-9A-Za-z.-] tail.
+        if original.chars().any(|c| c.is_whitespace()) {
+            return None;
+        }
+        let body = match body.split_once('+') {
+            Some((head, build)) => {
+                // Build metadata: dot-separated non-empty
+                // [0-9A-Za-z-] identifiers ("+..", "+-" are junk).
+                if build.is_empty()
+                    || build.len() > 64
+                    || build.split('.').any(|id| {
+                        id.is_empty()
+                            || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                            || id.bytes().all(|b| b == b'-')
+                    })
+                {
+                    return None;
+                }
+                head
+            }
+            None => body,
+        };
         if body.is_empty() {
             return None;
         }
@@ -1064,8 +1214,9 @@ impl DriverVersion {
             return None;
         }
         let mut parts = Vec::with_capacity(components.len());
+        let mut version_suffix = String::new();
         for (idx, comp) in components.iter().enumerate() {
-            let comp = comp.trim();
+            let comp = *comp;
             if comp.is_empty() {
                 return None;
             }
@@ -1076,15 +1227,23 @@ impl DriverVersion {
             let suffix = &comp[digits.len()..];
             // Only the last component may carry a letter suffix, and
             // it must be letters only ("3a", not "3-4" or "3 rc1").
-            if !suffix.is_empty()
-                && (idx + 1 != components.len() || !suffix.chars().all(|c| c.is_ascii_alphabetic()))
+            if digits.len() > 10
+                || suffix.len() > 16
+                || (!suffix.is_empty()
+                    && (idx + 1 != components.len()
+                        || !suffix.chars().all(|c| c.is_ascii_alphabetic())))
             {
                 return None;
+            }
+            let comp_suffix = &comp[digits.len()..];
+            if idx + 1 == components.len() {
+                version_suffix = comp_suffix.to_ascii_lowercase();
             }
             parts.push(digits.parse::<u32>().ok()?);
         }
         Some(DriverVersion {
             parts,
+            suffix: version_suffix,
             original: original.to_string(),
         })
     }
@@ -1095,16 +1254,24 @@ impl DriverVersion {
     pub fn original(&self) -> &str {
         &self.original
     }
-    /// Normalized dotted form (`1.02.0` -> `1.2.0`).
+    /// Normalized dotted form (`1.02.0` -> `1.2.0`), including the
+    /// letter suffix (`1.02.0a` -> `1.2.0a`): the suffix is
+    /// material for ordering, so dropping it would conflate
+    /// distinct builds.
     pub fn normalized(&self) -> String {
-        self.parts
+        let mut out = self
+            .parts
             .iter()
             .map(|p| p.to_string())
             .collect::<Vec<_>>()
-            .join(".")
+            .join(".");
+        out.push_str(&self.suffix);
+        out
     }
     pub fn is_zero(&self) -> bool {
-        self.parts.iter().all(|p| *p == 0)
+        // A suffixed build (0.0a) is a distinct driver build, not
+        // the zero version.
+        self.suffix.is_empty() && self.parts.iter().all(|p| *p == 0)
     }
 }
 
@@ -1130,7 +1297,7 @@ impl Ord for DriverVersion {
                 ord => return ord,
             }
         }
-        Ordering::Equal
+        self.suffix.cmp(&other.suffix)
     }
 }
 impl std::fmt::Display for DriverVersion {
@@ -1143,9 +1310,9 @@ impl std::fmt::Display for DriverVersion {
 /// derived ordering chronological.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DriverDate {
-    pub year: u16,
-    pub month: u8,
-    pub day: u8,
+    year: u16,
+    month: u8,
+    day: u8,
 }
 
 fn days_in_month(year: u16, month: u8) -> Option<u8> {
@@ -1165,6 +1332,22 @@ fn days_in_month(year: u16, month: u8) -> Option<u8> {
 }
 
 impl DriverDate {
+    pub fn year(&self) -> u16 {
+        self.year
+    }
+    pub fn month(&self) -> u8 {
+        self.month
+    }
+    pub fn day(&self) -> u8 {
+        self.day
+    }
+    /// Always true for values built through `new`/`parse` (the
+    /// fields are private so an invalid date cannot be assembled
+    /// by struct literal).
+    pub fn is_valid(&self) -> bool {
+        DriverDate::new(self.year, self.month, self.day) == Some(*self)
+    }
+
     pub fn new(year: u16, month: u8, day: u8) -> Option<DriverDate> {
         if !(1970..=2100).contains(&year) {
             return None;
@@ -1180,11 +1363,36 @@ impl DriverDate {
     /// driver-date spelling), or `D Mon YYYY` / `Mon D, YYYY`.
     /// Ambiguous or invalid dates are `None`.
     pub fn parse(raw: &str) -> Option<DriverDate> {
-        let t = raw.trim();
-        if t.is_empty() {
+        // ASCII padding only: Unicode trim/split would silently
+        // repair NBSP/format-padded spellings enumeration never
+        // emits, and format chars anywhere refuse the value
+        // (canonical extended set, proof103).
+        let t = raw.trim_matches(|c| c == ' ' || c == '\t');
+        if t.is_empty()
+            || t.chars().any(|c| {
+                c.is_control()
+                    || (c as u32 & 0xffff) >= 0xfffe
+                    || (c.is_whitespace() && !matches!(c, ' ' | '\t'))
+                    || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+        | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
+            })
+        {
             return None;
         }
-        // Numeric forms.
+        // Numeric forms with canonical zero-padded fields and
+        // range-checked casts (257 must not wrap to month 1).
+        fn num(s: &str, widths: &[usize]) -> Option<u32> {
+            if !widths.contains(&s.len()) || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            s.parse().ok()
+        }
         let sep = if t.contains('-') {
             Some('-')
         } else if t.contains('/') {
@@ -1194,52 +1402,64 @@ impl DriverDate {
         };
         if let Some(sep) = sep {
             let fields: Vec<&str> = t.split(sep).collect();
-            if fields.len() == 3
-                && fields
-                    .iter()
-                    .all(|f| f.trim().chars().all(|c| c.is_ascii_digit()) && !f.trim().is_empty())
-            {
-                let n: Vec<u32> = fields
-                    .iter()
-                    .map(|f| f.trim().parse().ok())
-                    .collect::<Option<Vec<_>>>()?;
-                return if fields[0].trim().len() == 4 {
-                    DriverDate::new(n[0] as u16, n[1] as u8, n[2] as u8)
-                } else if fields[2].trim().len() == 4 {
-                    // MM/DD/YYYY (documented assumption; Windows
-                    // driver dates use this order).
-                    DriverDate::new(n[2] as u16, n[0] as u8, n[1] as u8)
-                } else {
-                    None
-                };
+            if fields.len() == 3 {
+                // YYYY-MM-DD (also YYYY/MM/DD) or MM/DD/YYYY.
+                if fields[0].len() == 4 {
+                    return DriverDate::new(
+                        u16::try_from(num(fields[0], &[4])?).ok()?,
+                        u8::try_from(num(fields[1], &[2])?).ok()?,
+                        u8::try_from(num(fields[2], &[2])?).ok()?,
+                    );
+                }
+                if fields[2].len() == 4 && sep == '/' {
+                    return DriverDate::new(
+                        u16::try_from(num(fields[2], &[4])?).ok()?,
+                        u8::try_from(num(fields[0], &[2])?).ok()?,
+                        u8::try_from(num(fields[1], &[2])?).ok()?,
+                    );
+                }
+                return None;
             }
         }
-        // "12 Jan 2024" / "Jan 12, 2024".
+        // "12 Jan 2024" / "Jan 12, 2024": full month name or its
+        // exact 3-letter abbreviation, never a prefix of a word.
         let months = [
-            "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+            ("jan", "january"),
+            ("feb", "february"),
+            ("mar", "march"),
+            ("apr", "april"),
+            ("may", "may"),
+            ("jun", "june"),
+            ("jul", "july"),
+            ("aug", "august"),
+            ("sep", "september"),
+            ("oct", "october"),
+            ("nov", "november"),
+            ("dec", "december"),
         ];
         let cleaned = t.replace(',', " ");
-        let toks: Vec<&str> = cleaned.split_whitespace().collect();
+        let toks: Vec<&str> = cleaned
+            .split(|c| c == ' ' || c == '\t')
+            .filter(|s| !s.is_empty())
+            .collect();
         if toks.len() == 3 {
             let month_of = |s: &str| {
                 let s = s.to_ascii_lowercase();
                 months
                     .iter()
-                    .position(|m| s.starts_with(m))
+                    .position(|(abbr, full)| s == *abbr || s == *full)
                     .map(|i| (i + 1) as u8)
             };
-            if let (Some(m), Ok(day), Ok(year)) = (
-                month_of(toks[1]),
-                toks[0].parse::<u8>(),
-                toks[2].parse::<u16>(),
-            ) {
+            let day = |s: &str| num(s, &[1, 2]).and_then(|v| u8::try_from(v).ok());
+            let year = |s: &str| num(s, &[4]).and_then(|v| u16::try_from(v).ok());
+            if let (Some(m), Some(day), Some(year)) =
+                (month_of(toks[1]), day(toks[0]), year(toks[2]))
+            {
                 return DriverDate::new(year, m, day);
             }
-            if let (Some(m), Ok(day), Ok(year)) = (
-                month_of(toks[0]),
-                toks[1].parse::<u8>(),
-                toks[2].parse::<u16>(),
-            ) {
+            if let (Some(m), Some(day), Some(year)) =
+                (month_of(toks[0]), day(toks[1]), year(toks[2]))
+            {
                 return DriverDate::new(year, m, day);
             }
         }
@@ -1285,16 +1505,16 @@ impl DriverSnapshot {
     /// device's properties (`Driver version`, `Driver date`,
     /// `Driver signed`/`Signature`, `Driver provider`).
     pub fn from_device(d: &Device) -> DriverSnapshot {
-        let signed = property_ci(d, &["Driver signed", "Signed", "Signature"]).and_then(|v| {
-            let v = v.to_ascii_lowercase();
-            if v.contains("unsigned") || v.contains("not signed") {
-                Some(false)
-            } else if v.contains("signed") {
-                Some(true)
-            } else {
-                truthy(&v)
-            }
-        });
+        // Exact signed vocabulary only (proof168): substring
+        // matching read "signed: no"/"self-signed" as signed.
+        let signed =
+            property_ci(d, &["Driver signed", "Signed", "Signature"]).and_then(|v| {
+                match v.to_ascii_lowercase().as_str() {
+                    "signed" | "yes" | "true" | "1" => Some(true),
+                    "unsigned" | "not signed" | "no" | "false" | "0" => Some(false),
+                    _ => None,
+                }
+            });
         DriverSnapshot {
             version: property_ci(d, &["Driver version", "Version"]).and_then(DriverVersion::parse),
             date: property_ci(d, &["Driver date", "Date"]).and_then(DriverDate::parse),
@@ -1502,6 +1722,11 @@ pub fn plan_driver_change(
     if current.signed == Some(false) {
         reasons.push("Current driver is unsigned.".into());
     }
+    if current.signed.is_none() && candidate.signed.is_some() {
+        warnings.push(
+            "Current driver signature is unknown; a signature change cannot be ruled out.".into(),
+        );
+    }
     if let (Some(a), Some(b)) = (&current.provider, &candidate.provider) {
         if !a.eq_ignore_ascii_case(b) {
             warnings.push(format!(
@@ -1539,23 +1764,52 @@ pub fn plan_driver_change(
             DriverChangeKind::Rollback
         }
         Some(Ordering::Equal) => {
-            let signature_improves =
-                current.signed == Some(false) && candidate.signed == Some(true);
-            if signature_improves {
-                reasons.push(
-                    "Same version, but the candidate is signed and the current driver is not."
-                        .into(),
-                );
-                DriverChangeKind::ReinstallSameVersion
-            } else if date_order == Some(Ordering::Greater) {
-                reasons.push("Same version with a newer package date (repackaged driver).".into());
-                DriverChangeKind::ReinstallSameVersion
-            } else if date_order == Some(Ordering::Less) {
-                reasons.push("Same version with an older package date.".into());
-                DriverChangeKind::ReinstallSameVersion
-            } else {
+            // NoOp only when everything material is known to be
+            // the same. A signature regression, a provider change,
+            // or unknown signature/date cannot be reported as
+            // "nothing would change".
+            let provider_changes = match (&current.provider, &candidate.provider) {
+                (Some(a), Some(b)) => !a.eq_ignore_ascii_case(b),
+                _ => false,
+            };
+            let mut material: Vec<&str> = Vec::new();
+            match (current.signed, candidate.signed) {
+                (Some(false), Some(true)) => {
+                    material.push("the candidate is signed and the current driver is not")
+                }
+                (Some(true), Some(false)) => {
+                    material.push("the candidate is unsigned and the current driver is signed (signature regression)");
+                    warnings.push(
+                        "Same version, but the candidate's signature regresses from signed to unsigned."
+                            .into(),
+                    );
+                }
+                (Some(_), Some(_)) => {}
+                _ => material.push("signature state is unknown on at least one side"),
+            }
+            match date_order {
+                Some(Ordering::Greater) => {
+                    material.push("a newer package date (repackaged driver)")
+                }
+                Some(Ordering::Less) => material.push("an older package date"),
+                Some(Ordering::Equal) => {}
+                None => {
+                    material.push("package date is unknown on at least one side");
+                    warnings.push(
+                        "Same version, but a package date is unknown; a repackaged driver cannot be ruled out."
+                            .into(),
+                    );
+                }
+            }
+            if provider_changes {
+                material.push("a different provider");
+            }
+            if material.is_empty() {
                 reasons.push("Candidate version equals the current version.".into());
                 DriverChangeKind::NoOp
+            } else {
+                reasons.push(format!("Same version, but {}.", material.join("; ")));
+                DriverChangeKind::ReinstallSameVersion
             }
         }
     };
@@ -1631,6 +1885,14 @@ pub fn plan_driver_change(
                 "Verify the candidate matches this hardware",
                 "Confirm hardware IDs and provider before installing; a wrong-model driver can break the device.",
             ));
+            if candidate.signed.is_none() {
+                steps.push(step(
+                    RemediationKind::Investigate,
+                    Severity::Warning,
+                    "Verify the candidate signature",
+                    "Signature state is unknown and must not be assumed signed; verify it before installing.",
+                ));
+            }
             steps.push(step(
                 RemediationKind::Investigate,
                 Severity::Info,
@@ -1976,17 +2238,20 @@ pub fn remediation_plan(devices: &[Device]) -> RemediationPlan {
     // Deduplicate by (device id, kind, title), keeping the worst severity
     // (and, on a tie, the first detail seen).
     let mut deduped: Vec<PlanStep> = Vec::new();
+    let mut index: std::collections::HashMap<(Option<String>, RemediationKind, String), usize> =
+        std::collections::HashMap::new();
     for s in steps {
-        match deduped
-            .iter_mut()
-            .find(|e| e.device_id == s.device_id && e.kind == s.kind && e.title == s.title)
-        {
-            Some(existing) => {
-                if s.severity > existing.severity {
-                    *existing = s;
+        let key = (s.device_id.clone(), s.kind, s.title.clone());
+        match index.get(&key) {
+            Some(&i) => {
+                if s.severity > deduped[i].severity {
+                    deduped[i] = s;
                 }
             }
-            None => deduped.push(s),
+            None => {
+                index.insert(key, deduped.len());
+                deduped.push(s);
+            }
         }
     }
     // Worst first; kind order breaks ties; title keeps it stable
@@ -2003,7 +2268,7 @@ pub fn remediation_plan(devices: &[Device]) -> RemediationPlan {
         duplicate_groups: duplicates.len(),
         ..Default::default()
     };
-    let mut affected: Vec<String> = Vec::new();
+    let mut affected: std::collections::HashSet<String> = std::collections::HashSet::new();
     for s in &deduped {
         match s.kind {
             RemediationKind::EnableDevice => counts.enable += 1,
@@ -2012,9 +2277,7 @@ pub fn remediation_plan(devices: &[Device]) -> RemediationPlan {
             RemediationKind::Investigate => counts.investigate += 1,
         }
         if let Some(id) = &s.device_id {
-            if !affected.contains(id) {
-                affected.push(id.clone());
-            }
+            affected.insert(id.clone());
         }
     }
     counts.affected_devices = affected.len();
@@ -2198,9 +2461,10 @@ mod tests {
         assert_eq!(a.severity, Severity::Warning);
         assert!(a.explanation.contains("not guessed"));
 
+        // Code 0 with Unknown status is a contradiction, not Ok.
         d.properties[0].1 = "0".into();
         let a = assess_device(&d);
-        assert_eq!(a.severity, Severity::Ok);
+        assert_eq!(a.severity, Severity::Warning);
         assert_eq!(a.code, Some(0));
     }
 
@@ -2292,7 +2556,8 @@ mod tests {
         assert!(v("1.2") < v("1.2.1"));
         assert!(v("2.0") > v("1.9.9.9"));
         assert!(v("10.0") > v("9.9"));
-        assert_eq!(v("1.2.3a"), v("1.2.3"));
+        // Proof55: letter suffix is material, not ignored.
+        assert!(v("1.2.3a") > v("1.2.3"));
         assert_eq!(v("2024.01.15").cmp(&v("2023.12.31")), Ordering::Greater);
     }
 
@@ -2597,5 +2862,329 @@ mod tests {
         assert_eq!(plan.steps.len(), 1);
         assert_eq!(plan.steps[0].kind, RemediationKind::EnableDevice);
         assert_eq!(plan.steps[0].source, AssessmentSource::Reported);
+    }
+    #[test]
+    fn proof38_driver_version_strict_shape() {
+        for bad in [
+            "1 . 2",
+            "1.2+",
+            "1.2+a+b",
+            "1.2+bad build",
+            "1.2 +build",
+            "v 1.2",
+            "1.2-3",
+        ] {
+            assert_eq!(DriverVersion::parse(bad), None, "{bad:?}");
+        }
+        assert!(DriverVersion::parse("1.2.3a+build.5").is_some());
+    }
+}
+
+#[cfg(test)]
+mod proof55_tests {
+    use super::*;
+    #[test]
+    fn proof55_driver_date_no_wrap_or_month_prefix() {
+        for bad in [
+            "2024-257-01",
+            "2024-01-257",
+            "257/01/2024",
+            "Marathon 5, 2024",
+            "5 Janu 2024",
+            "2024 - 01 - 01",
+            "+5 Jan 2024",
+        ] {
+            assert_eq!(DriverDate::parse(bad), None, "{bad}");
+        }
+        assert!(DriverDate::parse("5 January 2024").is_some());
+        assert!(DriverDate::parse("January 5, 2024").is_some());
+    }
+    #[test]
+    fn proof55_version_suffix_and_build_strict() {
+        assert!(DriverVersion::parse("1.2.3+..").is_none());
+        assert!(DriverVersion::parse("1.2.3+-").is_none());
+        assert!(DriverVersion::parse("1.2.3+build..1").is_none());
+        // Letter suffix is material: 3a != 3b, and both differ from bare 3.
+        let a = DriverVersion::parse("1.2.3a").unwrap();
+        let b = DriverVersion::parse("1.2.3b").unwrap();
+        let bare = DriverVersion::parse("1.2.3").unwrap();
+        assert!(a < b);
+        assert_ne!(a, bare);
+    }
+}
+
+#[cfg(test)]
+mod proof103_tests {
+    use super::*;
+    #[test]
+    fn proof103_problem_code_and_date_format_spoof_refused() {
+        let mut d = Device {
+            id: "pci:9".into(),
+            name: "NIC".into(),
+            category: Category::Network,
+            status: Status::Unknown,
+            manufacturer: None,
+            driver: None,
+            bus: "pci".into(),
+            location: "slot".into(),
+            sysfs_path: None,
+            properties: vec![("Problem code".into(), "28\u{e0001}".into())],
+        };
+        assert_eq!(reported_problem_code(&d), None);
+        d.properties[0].1 = "\u{1bca0}28".into();
+        assert_eq!(reported_problem_code(&d), None);
+        for bad in [
+            "15 Jan\u{034f} 2024",
+            "\u{00a0}2024-01-15",
+            "2024-01-15\u{2028}",
+            "Jan 15, 2024\u{e0100}",
+        ] {
+            assert_eq!(DriverDate::parse(bad), None, "{bad:?}");
+        }
+        assert!(DriverDate::parse("2024-01-15").is_some());
+    }
+}
+
+#[cfg(test)]
+mod proof109_tests {
+    use super::*;
+    #[test]
+    fn proof109_canonical_parity_extra_format_set() {
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert_eq!(DriverDate::parse(&format!("2026-01-01{c}")), None, "{c:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof168_tests {
+    use super::*;
+    fn dev_with(props: Vec<(&str, &str)>) -> Device {
+        Device {
+            id: "pci:1".into(),
+            name: "Dev".into(),
+            category: Category::Network,
+            status: Status::Unknown,
+            manufacturer: None,
+            driver: None,
+            bus: "pci".into(),
+            location: "slot".into(),
+            sysfs_path: None,
+            properties: props
+                .into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect(),
+        }
+    }
+    #[test]
+    fn proof168_signed_exact_and_duplicate_props_ambiguous() {
+        for (v, want) in [
+            ("signed", Some(true)),
+            ("Signed", Some(true)),
+            ("unsigned", Some(false)),
+            ("not signed", Some(false)),
+            ("yes", Some(true)),
+            ("no", Some(false)),
+            ("signed: no", None),
+            ("signed=false", None),
+            ("self-signed", None),
+            ("signature verified", None),
+            (" signed", None),
+            ("signed ", None),
+            ("\u{00a0}signed", None),
+            ("signed\u{200b}", None),
+            ("not unsigned", None),
+        ] {
+            let d = dev_with(vec![("Driver signed", v)]);
+            assert_eq!(DriverSnapshot::from_device(&d).signed, want, "{v:?}");
+        }
+        // Duplicate/alias properties with differing values are ambiguous, not first-wins.
+        let d = dev_with(vec![("Problem code", "28"), ("Error code", "10")]);
+        assert_eq!(reported_problem_code(&d), None);
+        let d = dev_with(vec![("Problem code", "28"), ("problem code", "28")]);
+        assert_eq!(reported_problem_code(&d), Some(28));
+        let d = dev_with(vec![("Driver signed", "signed"), ("Signature", "unsigned")]);
+        assert_eq!(DriverSnapshot::from_device(&d).signed, None);
+        // Padded truthy values mint nothing.
+        for v in [" yes", "yes ", "\u{00a0}yes", "yes\u{200b}"] {
+            assert_eq!(truthy(v), None, "{v:?}");
+        }
+        assert_eq!(truthy("Yes"), Some(true));
+    }
+}
+
+#[cfg(test)]
+mod devmgr2_tests {
+    use super::*;
+    fn d(props: Vec<(&str, &str)>, status: Status) -> Device {
+        Device {
+            id: "x:1".into(),
+            name: "N".into(),
+            category: Category::Network,
+            status,
+            manufacturer: None,
+            driver: None,
+            bus: "usb".into(),
+            location: "L".into(),
+            sysfs_path: None,
+            properties: props
+                .into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect(),
+        }
+    }
+    #[test]
+    fn conflicting_codes_not_working() {
+        let a = assess_device(&d(
+            vec![("Problem code", "0"), ("Error code", "43")],
+            Status::Working,
+        ));
+        assert_eq!(a.severity, Severity::Warning);
+        let b = assess_device(&d(
+            vec![("Problem code", "0 (device failed, code 43)")],
+            Status::Working,
+        ));
+        assert_ne!(b.headline, "No problem reported");
+        let c = assess_device(&d(vec![("Problem code", "0")], Status::Disabled));
+        assert_eq!(c.severity, Severity::Warning);
+    }
+    #[test]
+    fn spoofed_cpu_bus_not_exempt() {
+        let mut dev = d(vec![], Status::NoDriver);
+        dev.bus = "cpu".into();
+        assert!(!driver_not_applicable(&dev));
+    }
+}
+
+#[cfg(test)]
+mod devmgr3_tests {
+    use super::*;
+
+    fn dev(status: Status, code: Option<&str>) -> Device {
+        Device {
+            id: "pci:1".into(),
+            name: "Widget".into(),
+            category: Category::Network,
+            status,
+            manufacturer: Some("Acme".into()),
+            driver: Some("acme_drv".into()),
+            bus: "pci".into(),
+            location: "Slot 1".into(),
+            sysfs_path: None,
+            properties: code
+                .map(|c| vec![("Problem code".into(), c.into())])
+                .unwrap_or_default(),
+        }
+    }
+
+    fn snap(
+        version: Option<&str>,
+        date: Option<&str>,
+        signed: Option<bool>,
+        provider: Option<&str>,
+    ) -> DriverSnapshot {
+        DriverSnapshot::new(version, date, signed, provider)
+    }
+
+    #[test]
+    fn assessment_code_status_contradictions_warn() {
+        let a = assess_device(&dev(Status::Unknown, Some("0")));
+        assert_eq!(a.severity, Severity::Warning);
+        assert_eq!(a.code, Some(0));
+        let a = assess_device(&dev(Status::Working, Some("0")));
+        assert_eq!(a.severity, Severity::Ok);
+        assert_eq!(a.code, Some(0));
+        // Non-zero code + Working: Warning, code retained.
+        let a = assess_device(&dev(Status::Working, Some("43")));
+        assert_eq!(a.severity, Severity::Warning);
+        assert_eq!(a.code, Some(43));
+        assert!(a.is_problem());
+    }
+
+    #[test]
+    fn same_version_material_changes_are_not_noop() {
+        let cur = snap(Some("1.2"), Some("2024-01-01"), Some(true), Some("Acme"));
+        // Signature regression (with explicit unsigned override).
+        let cand = snap(Some("1.2"), Some("2024-01-01"), Some(false), Some("Acme"));
+        let plan = plan_driver_change(
+            &cur,
+            &cand,
+            DriverChangeOptions {
+                allow_unsigned: true,
+            },
+        );
+        assert_eq!(plan.kind, DriverChangeKind::ReinstallSameVersion);
+        assert_ne!(plan.verdict, PlanVerdict::NoOp);
+        // Without the override it is blocked, still not a NoOp kind.
+        let plan = plan_driver_change(&cur, &cand, DriverChangeOptions::default());
+        assert_eq!(plan.kind, DriverChangeKind::ReinstallSameVersion);
+        assert_eq!(plan.verdict, PlanVerdict::Blocked);
+        // Provider change.
+        let cand = snap(
+            Some("1.2"),
+            Some("2024-01-01"),
+            Some(true),
+            Some("OtherCorp"),
+        );
+        let plan = plan_driver_change(&cur, &cand, DriverChangeOptions::default());
+        assert_eq!(plan.kind, DriverChangeKind::ReinstallSameVersion);
+        assert_ne!(plan.verdict, PlanVerdict::NoOp);
+        // Unknown candidate date.
+        let cand = snap(Some("1.2"), None, Some(true), Some("Acme"));
+        let plan = plan_driver_change(&cur, &cand, DriverChangeOptions::default());
+        assert_eq!(plan.kind, DriverChangeKind::ReinstallSameVersion);
+        assert_ne!(plan.verdict, PlanVerdict::NoOp);
+        // Unknown candidate signature.
+        let cand = snap(Some("1.2"), Some("2024-01-01"), None, Some("Acme"));
+        let plan = plan_driver_change(&cur, &cand, DriverChangeOptions::default());
+        assert_eq!(plan.kind, DriverChangeKind::ReinstallSameVersion);
+        assert_ne!(plan.verdict, PlanVerdict::NoOp);
+        // Everything known and equal is still a NoOp.
+        let plan = plan_driver_change(&cur, &cur.clone(), DriverChangeOptions::default());
+        assert_eq!(plan.kind, DriverChangeKind::NoOp);
+        assert_eq!(plan.verdict, PlanVerdict::NoOp);
+    }
+
+    #[test]
+    fn unknown_signature_update_gets_verify_step_before_install() {
+        let cur = snap(Some("1.0"), Some("2023-01-01"), Some(true), Some("Acme"));
+        let cand = snap(Some("2.0"), Some("2024-01-01"), None, Some("Acme"));
+        let plan = plan_driver_change(&cur, &cand, DriverChangeOptions::default());
+        assert_eq!(plan.kind, DriverChangeKind::Update);
+        let verify = plan
+            .steps
+            .iter()
+            .position(|s| s.title.contains("Verify the candidate signature"))
+            .expect("signature verify step");
+        let install = plan
+            .steps
+            .iter()
+            .position(|s| s.kind == RemediationKind::InstallDriver)
+            .expect("install step");
+        assert!(verify < install);
+    }
+
+    #[test]
+    fn normalized_includes_suffix_and_date_accessors() {
+        assert_eq!(
+            DriverVersion::parse("1.02.0a").unwrap().normalized(),
+            "1.2.0a"
+        );
+        assert_eq!(DriverVersion::parse("1.2.3").unwrap().normalized(), "1.2.3");
+        let d = DriverDate::parse("2024-02-29").unwrap();
+        assert_eq!((d.year(), d.month(), d.day()), (2024, 2, 29));
+        assert!(d.is_valid());
+        assert_eq!(DriverDate::new(2023, 2, 29), None);
     }
 }

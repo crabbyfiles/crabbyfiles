@@ -177,7 +177,8 @@ str_enum!(
     (Wpa3, "wpa3"),
     (Wpa2Wpa3, "wpa2-wpa3"),
     (Wpa2Enterprise, "wpa2-enterprise"),
-    (Wpa3Enterprise, "wpa3-enterprise")
+    (Wpa3Enterprise, "wpa3-enterprise"),
+    (Unknown, "unknown")
 );
 str_enum!(
     MacRandomization,
@@ -228,8 +229,13 @@ str_enum!(
 
 impl WifiSecurity {
     /// WEP/open networks deserve a warning in the UI, not silent parity.
+    /// Unknown (proof32) warns too: unrecognized security is
+    /// never presented as a known-strong scheme.
     pub fn is_weak(self) -> bool {
-        matches!(self, WifiSecurity::Open | WifiSecurity::Wep)
+        matches!(
+            self,
+            WifiSecurity::Open | WifiSecurity::Wep | WifiSecurity::Unknown
+        )
     }
 }
 
@@ -1464,6 +1470,34 @@ impl NetworkSettings {
         if saw_vpn {
             cfg.vpn_profiles = vpns.into_values().collect();
         }
+        // Duplicate identities are ambiguous (proof31):
+        // normalize() would silently drop one definition
+        // (possibly the stronger security/endpoint), so
+        // record an issue before it dedupes.
+        {
+            let mut ssids: Vec<&str> = Vec::new();
+            for w in &cfg.saved_wifi {
+                if ssids.contains(&w.ssid.as_str()) {
+                    issues.push(ValidationError::new(
+                        "wifi.saved",
+                        &format!("duplicate saved network {:?}", w.ssid),
+                    ));
+                } else {
+                    ssids.push(w.ssid.as_str());
+                }
+            }
+            let mut ids: Vec<&str> = Vec::new();
+            for v in &cfg.vpn_profiles {
+                if ids.contains(&v.id.as_str()) {
+                    issues.push(ValidationError::new(
+                        "vpn.profile",
+                        &format!("duplicate VPN profile {:?}", v.id),
+                    ));
+                } else {
+                    ids.push(v.id.as_str());
+                }
+            }
+        }
         cfg.normalize();
         issues.extend(cfg.validate());
         (cfg, issues)
@@ -1724,36 +1758,120 @@ pub fn parse_proc_net_dev(text: &str) -> BTreeMap<String, InterfaceCounters> {
 /// Default IPv4 gateway from `/proc/net/route` (little-endian hex).
 /// Returns (interface, gateway).
 pub fn parse_default_gateway_v4(text: &str) -> Option<(String, String)> {
-    for line in text.lines().skip(1) {
+    // A real default route: destination and mask all-zero,
+    // 8-hex gateway, UP+GATEWAY flags, canonical metric, and
+    // the lowest metric wins (ties via different gateways are
+    // ambiguous). Only the actual header line is skipped, so
+    // a headerless file keeps its first route.
+    let canonical = |v: &str| {
+        !v.is_empty()
+            && v.bytes().all(|b| b.is_ascii_digit())
+            && !(v.len() > 1 && v.starts_with('0'))
+    };
+    let mut best: Option<(u32, String, String)> = None;
+    let mut ambiguous = false;
+    for line in text.lines().take(65_536) {
         let f: Vec<&str> = line.split_whitespace().collect();
-        if f.len() >= 3 && f[1] == "00000000" && f[2] != "00000000" {
-            let v = u32::from_str_radix(f[2], 16).ok()?;
-            let gw = Ipv4Addr::new(
-                (v & 0xff) as u8,
-                ((v >> 8) & 0xff) as u8,
-                ((v >> 16) & 0xff) as u8,
-                ((v >> 24) & 0xff) as u8,
-            );
-            return Some((f[0].to_string(), gw.to_string()));
+        if f.len() != 11 || f[0] == "Iface" {
+            continue;
+        }
+        if f[1] != "00000000" || f[7] != "00000000" {
+            continue;
+        }
+        if f[2].len() != 8
+            || !f[2].bytes().all(|b| b.is_ascii_hexdigit())
+            || f[2] == "00000000"
+            || f[3].len() != 4
+            || !f[3].bytes().all(|b| b.is_ascii_hexdigit())
+            || !canonical(f[6])
+            || f[0].is_empty()
+            || f[0].len() > 32
+            || !f[0]
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':'))
+        {
+            continue;
+        }
+        let flags = u32::from_str_radix(f[3], 16).ok()?;
+        if flags & 0x3 != 0x3 {
+            continue;
+        }
+        let metric: u32 = f[6].parse().ok()?;
+        let v = u32::from_str_radix(f[2], 16).ok()?;
+        let gw = Ipv4Addr::new(
+            (v & 0xff) as u8,
+            ((v >> 8) & 0xff) as u8,
+            ((v >> 16) & 0xff) as u8,
+            ((v >> 24) & 0xff) as u8,
+        )
+        .to_string();
+        match &best {
+            None => best = Some((metric, f[0].to_string(), gw)),
+            Some((m, _, _)) if metric < *m => {
+                best = Some((metric, f[0].to_string(), gw));
+                ambiguous = false;
+            }
+            Some((m, iface, prev_gw)) if metric == *m && (iface != f[0] || *prev_gw != gw) => {
+                ambiguous = true;
+            }
+            _ => {}
         }
     }
-    None
+    if ambiguous {
+        None
+    } else {
+        best.map(|(_, iface, gw)| (iface, gw))
+    }
 }
 
 /// Default IPv6 gateway from `/proc/net/ipv6_route`: destination and
 /// next-hop are 32 hex chars; default route destination is all zeros.
 pub fn parse_default_gateway_v6(text: &str) -> Option<String> {
-    for line in text.lines() {
+    let mut best: Option<(u32, String)> = None;
+    let mut ambiguous = false;
+    for line in text.lines().take(65_536) {
         let f: Vec<&str> = line.split_whitespace().collect();
-        if f.len() >= 10 && f[0].chars().all(|c| c == '0') && f[1] == "00" {
-            if let Some(addr) = parse_hex_ipv6(f[4]) {
-                if addr != Ipv6Addr::UNSPECIFIED {
-                    return Some(addr.to_string());
-                }
+        if f.len() != 10 {
+            continue;
+        }
+        // Exact kernel shape: 32-hex dest/source/next-hop,
+        // zero prefix lengths, 8-hex metric/flags.
+        if f[0].len() != 32
+            || !f[0].bytes().all(|c| c == b'0')
+            || f[1] != "00"
+            || f[2].len() != 32
+            || !f[2].bytes().all(|b| b.is_ascii_hexdigit())
+            || f[3] != "00"
+            || f[5].len() != 8
+            || !f[5].bytes().all(|b| b.is_ascii_hexdigit())
+            || f[8].len() != 8
+            || !f[8].bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            continue;
+        }
+        let Some(addr) = parse_hex_ipv6(f[4]) else {
+            continue;
+        };
+        if addr == Ipv6Addr::UNSPECIFIED {
+            continue;
+        }
+        let metric = u32::from_str_radix(f[5], 16).ok()?;
+        let gw = addr.to_string();
+        match &best {
+            None => best = Some((metric, gw)),
+            Some((m, _)) if metric < *m => {
+                best = Some((metric, gw));
+                ambiguous = false;
             }
+            Some((m, prev)) if metric == *m && *prev != gw => ambiguous = true,
+            _ => {}
         }
     }
-    None
+    if ambiguous {
+        None
+    } else {
+        best.map(|(_, gw)| gw)
+    }
 }
 
 fn parse_hex_ipv6(hex: &str) -> Option<Ipv6Addr> {
@@ -1767,15 +1885,31 @@ fn parse_hex_ipv6(hex: &str) -> Option<Ipv6Addr> {
 /// flags iface. Returns (iface, "addr/prefix") pairs.
 pub fn parse_if_inet6(text: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    for line in text.lines() {
+    for line in text.lines().take(65_536) {
         let f: Vec<&str> = line.split_whitespace().collect();
-        if f.len() < 6 {
+        if f.len() != 6
+            || f[1].len() != 2
+            || f[2].len() != 2
+            || f[3].len() != 2
+            || f[4].len() != 2
+            || ![f[1], f[2], f[3], f[4]]
+                .iter()
+                .all(|v| v.bytes().all(|b| b.is_ascii_hexdigit()))
+            || f[5].is_empty()
+            || f[5].len() > 32
+        {
             continue;
         }
         let (Some(addr), Ok(prefix)) = (parse_hex_ipv6(f[0]), u32::from_str_radix(f[2], 16)) else {
             continue;
         };
-        out.push((f[5].to_string(), format!("{addr}/{prefix}")));
+        if prefix > 128 {
+            continue;
+        }
+        let pair = (f[5].to_string(), format!("{addr}/{prefix}"));
+        if !out.contains(&pair) {
+            out.push(pair);
+        }
     }
     out
 }
@@ -3646,23 +3780,39 @@ pub fn split_nmcli_terse(line: &str) -> Vec<String> {
 }
 
 fn security_from_nmcli(s: &str) -> WifiSecurity {
+    // Whole-token matching (proof32): garbage SECURITY is
+    // Unknown, never WPA2 by fallthrough, and a suffixed
+    // token (WPA2FOO) is not the scheme it prefixes.
     let up = s.to_ascii_uppercase();
-    if up.is_empty() || up == "--" {
-        WifiSecurity::Open
-    } else if up.contains("802.1X") {
-        if up.contains("WPA3") {
+    let tokens: Vec<&str> = up.split_whitespace().collect();
+    if tokens.is_empty() || tokens == ["--"] {
+        return WifiSecurity::Open;
+    }
+    const KNOWN: [&str; 7] = ["WPA1", "WPA2", "WPA3", "WEP", "802.1X", "SAE", "--"];
+    if tokens.iter().any(|t| !KNOWN.contains(t)) {
+        return WifiSecurity::Unknown;
+    }
+    let has = |t: &str| tokens.contains(&t);
+    if has("802.1X") {
+        if has("WPA3") {
             WifiSecurity::Wpa3Enterprise
-        } else {
+        } else if has("WPA2") || has("WPA1") {
             WifiSecurity::Wpa2Enterprise
+        } else {
+            WifiSecurity::Unknown
         }
-    } else if up.contains("WPA3") && up.contains("WPA2") {
+    } else if has("WPA3") && has("WPA2") {
         WifiSecurity::Wpa2Wpa3
-    } else if up.contains("WPA3") || up.contains("SAE") {
+    } else if has("WPA3") || has("SAE") {
         WifiSecurity::Wpa3
-    } else if up.contains("WEP") && !up.contains("WPA") {
+    } else if has("WPA2") {
+        WifiSecurity::Wpa2
+    } else if has("WEP") && !has("WPA1") {
         WifiSecurity::Wep
     } else {
-        WifiSecurity::Wpa2
+        // WPA1-only has no variant; label it Unknown rather
+        // than upgrading it to WPA2.
+        WifiSecurity::Unknown
     }
 }
 
@@ -3687,7 +3837,13 @@ pub fn parse_nmcli_wifi_list(stdout: &str) -> Vec<WifiNetwork> {
         if f.len() < 7 || f[1].is_empty() {
             continue;
         }
-        let pct: Option<i32> = f[3].trim().parse().ok();
+        // Out-of-range SIGNAL is unknown, never clamped to
+        // strongest (proof32, mirroring the iw path).
+        let pct: Option<i32> = f[3]
+            .trim()
+            .parse::<i32>()
+            .ok()
+            .filter(|p| (0..=100).contains(p));
         let freq: u32 = f[5]
             .trim()
             .trim_end_matches("MHz")
@@ -3697,9 +3853,13 @@ pub fn parse_nmcli_wifi_list(stdout: &str) -> Vec<WifiNetwork> {
         let net = WifiNetwork {
             ssid: f[1].clone(),
             bssid: (!f[2].is_empty()).then(|| f[2].clone()),
-            signal_dbm: pct.map(|p| p.clamp(0, 100) / 2 - 100),
-            signal_percent: pct.map(|p| p.clamp(0, 100) as u8),
-            channel: f[4].trim().parse().ok(),
+            signal_dbm: pct.map(|p| p / 2 - 100),
+            signal_percent: pct.map(|p| p as u8),
+            channel: f[4]
+                .trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|c| (1..=233).contains(c)),
             band: band_from_freq_mhz(freq),
             security: security_from_nmcli(&f[6]),
             connected: f[0].trim() == "*",
@@ -3782,17 +3942,25 @@ pub fn parse_iw_scan(stdout: &str) -> Vec<WifiNetwork> {
         if let Some(v) = t.strip_prefix("SSID:") {
             n.ssid = v.trim().to_string();
         } else if let Some(v) = t.strip_prefix("signal:") {
+            // Non-finite/implausible dBm is unknown (proof31):
+            // NaN cast to 0 and inf to i32::MAX, both sorting
+            // as the strongest network.
             n.signal_dbm = v
                 .split_whitespace()
                 .next()
                 .and_then(|x| x.parse::<f32>().ok())
+                .filter(|x| x.is_finite() && (-127.0..=0.0).contains(x))
                 .map(|x| x.round() as i32);
         } else if let Some(v) = t.strip_prefix("freq:") {
             if let Ok(freq) = v.trim().parse::<u32>() {
                 n.band = band_from_freq_mhz(freq);
             }
         } else if t.starts_with("DS Parameter set: channel") {
-            n.channel = t.rsplit(' ').next().and_then(|x| x.parse().ok());
+            n.channel = t
+                .rsplit(' ')
+                .next()
+                .and_then(|x| x.parse::<u16>().ok())
+                .filter(|c| (1..=233).contains(c));
         } else if t.starts_with("capability:") {
             privacy = t.contains("Privacy");
         } else if t.starts_with("RSN:") {
@@ -3993,8 +4161,10 @@ fn radio_apply(
     if let Ok(out) = run_argv(runner, attempted, &["nmcli", "radio", what]) {
         if out.success {
             let reported = out.stdout.trim().to_ascii_lowercase();
-            let enabled = reported.starts_with("enabled") || reported == "on";
-            let disabled = reported.starts_with("disabled") || reported == "off";
+            // Exact vocabulary only (proof24): "enabled-ish"
+            // or "enabled\njunk" is not evidence.
+            let enabled = matches!(reported.as_str(), "enabled" | "on");
+            let disabled = matches!(reported.as_str(), "disabled" | "off");
             if (on && disabled) || (!on && enabled) {
                 return BackendOutcome::new(
                     BackendStatus::Failed,
@@ -4011,6 +4181,15 @@ fn radio_apply(
                     attempted.clone(),
                 );
             }
+            // Successful probe, garbage answer: fail closed
+            // rather than Applied with no read-back.
+            return BackendOutcome::new(
+                BackendStatus::Failed,
+                format!(
+                    "radio {what} {state} ran but read-back was unrecognised ({reported:?}); not claiming success"
+                ),
+                attempted.clone(),
+            );
         }
     }
     BackendOutcome::new(
@@ -5792,5 +5971,151 @@ mod executor_tests {
         );
         assert_eq!(out.status, BackendStatus::Refused);
         assert!(out.message.contains("never runs sudo"));
+    }
+}
+
+#[cfg(test)]
+mod proof10_tests {
+    use super::*;
+
+    const HDR: &str = "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n";
+
+    #[test]
+    fn proof10_default_gateway_requires_real_default_route() {
+        // Mask /32 + no flags: not a default route.
+        let t = format!("{HDR}eth0 00000000 0101A8C0 0000 0 0 999 FFFFFFFF 0 0 0\n");
+        assert_eq!(parse_default_gateway_v4(&t), None);
+        // Short gateway hex is not a canonical address field.
+        let t = format!("{HDR}eth0 00000000 1 0003 0 0 100 00000000 0 0 0\n");
+        assert_eq!(parse_default_gateway_v4(&t), None);
+        // Lowest metric wins, not first row.
+        let t = format!(
+            "{HDR}eth0 00000000 0101A8C0 0003 0 0 600 00000000 0 0 0\n\
+             wlan0 00000000 0201A8C0 0003 0 0 100 00000000 0 0 0\n"
+        );
+        assert_eq!(
+            parse_default_gateway_v4(&t),
+            Some(("wlan0".to_string(), "192.168.1.2".to_string()))
+        );
+        // Headerless file: first data row is not eaten as a header,
+        // and a header-looking junk row cannot become a gateway.
+        let t = "eth0 00000000 0101A8C0 0003 0 0 100 00000000 0 0 0\n";
+        assert_eq!(
+            parse_default_gateway_v4(t),
+            Some(("eth0".to_string(), "192.168.1.1".to_string()))
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof10b_tests {
+    use super::*;
+    #[test]
+    fn proof10_ipv6_route_exact_shape() {
+        let gw = "fe800000000000000000000000000001";
+        let ok = format!(
+            "{z} 00 {z} 00 {gw} 00000400 0 0 00000003 eth0\n",
+            z = "0".repeat(32)
+        );
+        assert!(parse_default_gateway_v6(&ok).is_some(), "{ok}");
+        // Short destination field is not the all-zero default.
+        let short = format!(
+            "0 00 {z} 00 {gw} 00000400 0 0 00000003 eth0\n",
+            z = "0".repeat(32)
+        );
+        assert_eq!(parse_default_gateway_v6(&short), None);
+        // Extra trailing field / non-hex metric.
+        let extra = format!("{} junk\n", ok.trim_end());
+        assert_eq!(parse_default_gateway_v6(&extra), None);
+        // if_inet6 prefix beyond 128 is not an address row.
+        let addr = "fe800000000000000000000000000001";
+        assert!(parse_if_inet6(&format!("{addr} 02 40 20 80 eth0\n")).len() == 1);
+        assert!(parse_if_inet6(&format!("{addr} 02 ff 20 80 eth0\n")).is_empty());
+        assert!(parse_if_inet6(&format!("{addr} 02 40 20 80 eth0 junk\n")).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, MockRunner};
+    #[test]
+    fn proof24_radio_readback_exact_vocabulary() {
+        for reported in ["enabled-ish", "enabled\njunk", "disabledx"] {
+            let runner = MockRunner::new()
+                .on(&["nmcli", "radio", "wifi", "on"], CommandOutput::ok(""))
+                .on(
+                    &["nmcli", "radio", "wifi"],
+                    CommandOutput::ok(format!("{reported}\n")),
+                );
+            let out = apply_agent_action_with(&AgentAction::SetWifiEnabled(true), &runner);
+            assert_eq!(
+                out.status,
+                BackendStatus::Failed,
+                "read-back {reported:?} claimed applied: {}",
+                out.message
+            );
+        }
+    }
+
+    #[test]
+    fn proof31_iw_scan_nonfinite_signal_and_bad_channel_not_strongest() {
+        let out = "BSS aa:bb:cc:dd:ee:ff(on wlan0)\n\tsignal: NaN dBm\n\tDS Parameter set: channel 99999\n\tSSID: Evil\n\
+                   BSS 11:22:33:44:55:66(on wlan0)\n\tsignal: inf dBm\n\tDS Parameter set: channel 0\n\tSSID: Evil2\n\
+                   BSS 22:33:44:55:66:77(on wlan0)\n\tsignal: -60.00 dBm\n\tDS Parameter set: channel 6\n\tSSID: Real\n";
+        let nets = parse_iw_scan(out);
+        let evil = nets.iter().find(|n| n.ssid == "Evil").expect("evil listed");
+        assert_eq!(evil.signal_dbm, None, "NaN signal became 0 dBm (strongest)");
+        assert_eq!(evil.channel, None, "channel 99999 retained");
+        let evil2 = nets
+            .iter()
+            .find(|n| n.ssid == "Evil2")
+            .expect("evil2 listed");
+        assert_eq!(evil2.signal_dbm, None, "inf signal became i32::MAX");
+        assert_eq!(evil2.channel, None, "channel 0 retained");
+        assert_eq!(
+            nets[0].ssid, "Real",
+            "hostile entries sorted ahead of a real network"
+        );
+    }
+
+    #[test]
+    fn proof31_network_duplicate_wifi_and_vpn_identities_refused() {
+        let wifi = "[network]\nsaved_wifi.0.ssid = \"Home\"\nsaved_wifi.0.security = \"open\"\nsaved_wifi.1.ssid = \"Home\"\nsaved_wifi.1.security = \"wpa3\"\n";
+        assert!(
+            NetworkSettings::parse(wifi).is_err(),
+            "duplicate SSID silently dropped the wpa3 definition"
+        );
+        let vpn = "[vpn]\nprofile.0.id = \"work\"\nprofile.0.name = \"Work\"\nprofile.0.kind = \"wireguard\"\nprofile.0.endpoint = \"a.example.com\"\nprofile.1.id = \"work\"\nprofile.1.name = \"Work2\"\nprofile.1.kind = \"wireguard\"\nprofile.1.endpoint = \"evil.example.com\"\n";
+        assert!(
+            NetworkSettings::parse(vpn).is_err(),
+            "duplicate VPN id silently dropped an endpoint"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof32_tests {
+    use super::*;
+
+    #[test]
+    fn proof32_nmcli_wifi_huge_signal_and_garbage_security_not_strongest() {
+        let nets = parse_nmcli_wifi_list(
+            ":Evil:AA\\:BB\\:CC\\:DD\\:EE\\:FF:999:0:2437 MHz:BANANA\n:Real:11\\:22\\:33\\:44\\:55\\:66:40:6:2437 MHz:WPA2\n",
+        );
+        assert_eq!(
+            nets.first().map(|n| n.ssid.as_str()),
+            Some("Real"),
+            "forged entry sorted strongest: {nets:?}"
+        );
+        let evil = nets.iter().find(|n| n.ssid == "Evil").expect("evil listed");
+        assert_eq!(evil.signal_percent, None, "SIGNAL 999 clamped: {evil:?}");
+        assert_eq!(evil.signal_dbm, None);
+        assert_eq!(evil.channel, None, "channel 0 presented as real: {evil:?}");
+        assert_ne!(
+            evil.security,
+            WifiSecurity::Wpa2,
+            "garbage SECURITY read as WPA2: {evil:?}"
+        );
     }
 }

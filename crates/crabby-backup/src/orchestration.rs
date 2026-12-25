@@ -153,6 +153,40 @@ impl JobOrchestration {
 }
 
 impl JobNode {
+    /// Shape bounds for one node (planner blockers, not
+    /// panics). cpu/io 0 keeps its documented meaning
+    /// (unknown, treated as 1); past the per-job cap refuses.
+    pub fn validate(&self) -> Result<(), String> {
+        if !id_ok(&self.job_id) {
+            return Err(format!("bad job id {:?}", self.job_id));
+        }
+        if !(-10_000..=10_000).contains(&self.priority) {
+            return Err(format!(
+                "{} priority {} outside -10000..=10000",
+                self.job_id, self.priority
+            ));
+        }
+        if self.cpu_units > 1024 || self.io_units > 1024 {
+            return Err(format!(
+                "{} cpu/io units {}/{} over 1024",
+                self.job_id, self.cpu_units, self.io_units
+            ));
+        }
+        if self.depends_on.len() > 64 {
+            return Err(format!("{} lists more than 64 dependencies", self.job_id));
+        }
+        for dep in &self.depends_on {
+            if !id_ok(dep) {
+                return Err(format!("{} has bad dependency job id {dep:?}", self.job_id));
+            }
+        }
+        if let Some(group) = &self.exclusive_group {
+            if !id_ok(group) {
+                return Err(format!("{} has bad exclusive group {group:?}", self.job_id));
+            }
+        }
+        Ok(())
+    }
     pub fn new(job_id: impl Into<String>) -> Self {
         Self {
             job_id: job_id.into(),
@@ -170,11 +204,12 @@ impl JobNode {
 }
 
 /// What a dependent does when a dependency fails.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FailurePolicy {
     /// Skip dependents of failed jobs, transitively. The
     /// safe default: backing up a stale export is worse
     /// than not backing it up, because it looks fresh.
+    #[default]
     SkipDependents,
     /// Run dependents anyway (independent content that only
     /// preferred the dependency to go first).
@@ -194,6 +229,33 @@ pub struct OrchestrationPolicy {
     /// Seconds overdue per +1 effective priority; 0 disables.
     pub aging_secs_per_point: u64,
     pub failure_policy: FailurePolicy,
+}
+
+impl OrchestrationPolicy {
+    /// Shape bounds for a policy. Budgets far past any real
+    /// machine are refused as blockers by the planner instead
+    /// of overflowing wave arithmetic.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_parallel == 0 || self.max_parallel > MAX_ORCHESTRATION_JOBS {
+            return Err(format!(
+                "policy budgets must be non-zero: max_parallel {} outside 1..={MAX_ORCHESTRATION_JOBS}",
+                self.max_parallel
+            ));
+        }
+        if self.cpu_budget == 0 || self.cpu_budget > 1_048_576 {
+            return Err(format!(
+                "cpu_budget {} outside 1..=1048576",
+                self.cpu_budget
+            ));
+        }
+        if self.io_budget == 0 || self.io_budget > 1_048_576 {
+            return Err(format!(
+                "policy budgets must be non-zero: io_budget {} outside 1..=1048576",
+                self.io_budget
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Default for OrchestrationPolicy {
@@ -243,6 +305,9 @@ pub struct DeferredJob {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OrchestrationPlan {
+    /// Policy the plan was built under; part of the
+    /// fingerprint, so a policy change stales a confirmation.
+    pub policy: OrchestrationPolicy,
     pub waves: Vec<Wave>,
     pub deferred: Vec<DeferredJob>,
     /// Configuration errors no wave can fix (cycles, a job
@@ -259,7 +324,9 @@ pub struct OrchestrationPlan {
 
 impl OrchestrationPlan {
     pub fn planned_count(&self) -> usize {
-        self.waves.iter().map(|w| w.jobs.len()).sum()
+        self.waves
+            .iter()
+            .fold(0usize, |a, w| a.saturating_add(w.jobs.len()))
     }
     pub fn can_run(&self) -> bool {
         self.blockers.is_empty() && self.planned_count() > 0
@@ -270,26 +337,73 @@ impl OrchestrationPlan {
     /// FNV-1a over canonical lines; this is a change detector,
     /// not a security digest.
     pub fn fingerprint(&self) -> String {
+        // Length-prefixed canonical fields over the complete
+        // plan + policy: waves (index, cpu/io, estimates),
+        // every planned job field, deferred reasons, blockers,
+        // totals, critical path, and every policy knob. The old
+        // fingerprint omitted cpu/io, blockers, deferred
+        // reasons and the policy entirely, so materially
+        // different plans confirmed under one token. Values
+        // change versus older builds; re-plan to re-confirm.
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         let mut mix = |bytes: &[u8]| {
+            for b in &(bytes.len() as u64).to_le_bytes() {
+                hash ^= u64::from(*b);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
             for b in bytes {
                 hash ^= u64::from(*b);
                 hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
             }
         };
+        let policy = &self.policy;
+        mix(format!(
+            "policy {} {} {} {} {:?} {:?} {} {:?}",
+            policy.now_unix,
+            policy.max_parallel,
+            policy.cpu_budget,
+            policy.io_budget,
+            policy.byte_budget,
+            policy.window_secs,
+            policy.aging_secs_per_point,
+            policy.failure_policy
+        )
+        .as_bytes());
         for wave in &self.waves {
-            mix(format!("wave {}\n", wave.index).as_bytes());
+            mix(format!(
+                "wave {} {} {} {} {}",
+                wave.index, wave.cpu_units, wave.io_units, wave.est_bytes, wave.est_secs
+            )
+            .as_bytes());
             for job in &wave.jobs {
                 mix(format!(
-                    "{}|{}|{}|{}\n",
-                    job.job_id, job.effective_priority, job.est_bytes, job.est_secs
+                    "job {} {} {} {} {} {} {} {}",
+                    job.job_id,
+                    job.effective_priority,
+                    job.aging_bonus,
+                    job.est_bytes,
+                    job.est_secs,
+                    job.cpu_units,
+                    job.io_units,
+                    job.reason
                 )
                 .as_bytes());
             }
         }
         for d in &self.deferred {
-            mix(format!("deferred {}\n", d.job_id).as_bytes());
+            mix(format!("deferred {} {}", d.job_id, d.reason).as_bytes());
         }
+        for b in &self.blockers {
+            mix(format!("blocker {b}").as_bytes());
+        }
+        mix(format!(
+            "totals {} {} {} {}",
+            self.total_est_bytes,
+            self.makespan_secs,
+            self.critical_path_secs,
+            self.critical_path.join("\0")
+        )
+        .as_bytes());
         format!("{hash:016x}")
     }
     pub fn report_text(&self) -> String {
@@ -334,6 +448,82 @@ impl OrchestrationPlan {
         }
         out.push_str(&format!("fingerprint {}\n", self.fingerprint()));
         out
+    }
+}
+
+impl OrchestrationPlan {
+    /// Bounded display lines for GUI/agent surfaces
+    /// (Leap-30): summary, one line per wave, deferred and
+    /// blockers with reasons, critical path. Exact counts
+    /// stay in the summary even when rows are bounded.
+    pub fn report_lines(&self, max_rows: usize) -> Vec<String> {
+        let mut lines = vec![format!(
+            "{} job(s) in {} wave(s), {} deferred, {} blocker(s); makespan {}s, critical path {}s",
+            self.planned_count(),
+            self.waves.len(),
+            self.deferred.len(),
+            self.blockers.len(),
+            self.makespan_secs,
+            self.critical_path_secs
+        )];
+        if !self.critical_path.is_empty() {
+            lines.push(format!(
+                "critical path: {}",
+                self.critical_path.join(" -> ")
+            ));
+        }
+        for wave in &self.waves {
+            if lines.len() >= max_rows {
+                break;
+            }
+            lines.push(format!(
+                "wave {}: {} (cpu {}, io {}, est {}s)",
+                wave.index + 1,
+                wave.jobs
+                    .iter()
+                    .map(|j| j.job_id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                wave.cpu_units,
+                wave.io_units,
+                wave.est_secs
+            ));
+        }
+        for d in &self.deferred {
+            if lines.len() >= max_rows {
+                break;
+            }
+            lines.push(format!("deferred {}: {}", d.job_id, d.reason));
+        }
+        for b in &self.blockers {
+            if lines.len() >= max_rows {
+                break;
+            }
+            lines.push(format!("blocker: {b}"));
+        }
+        lines.push(format!("plan fingerprint {}", self.fingerprint()));
+        lines
+    }
+}
+
+impl OutcomeSimulation {
+    /// Display lines for a what-if failure simulation
+    /// (Leap-30 GUI/agent): who succeeds, who is skipped
+    /// with root cause, and the exact rerun set.
+    pub fn report_lines(&self, failed_job: &str) -> Vec<String> {
+        let mut lines = vec![format!(
+            "if {failed_job} fails: {} succeed, {} skipped, rerun {} job(s)",
+            self.succeeded.len(),
+            self.skipped.len(),
+            self.rerun.len()
+        )];
+        for s in &self.skipped {
+            lines.push(format!("skipped {}: {}", s.job_id, s.reason));
+        }
+        if !self.rerun.is_empty() {
+            lines.push(format!("rerun set: {}", self.rerun.join(", ")));
+        }
+        lines
     }
 }
 
@@ -448,7 +638,10 @@ fn critical_path(nodes: &BTreeMap<&str, &JobNode>) -> (Vec<String>, u64) {
 
 /// Build the wave plan. See module docs for the discipline.
 pub fn plan_orchestration(nodes: &[JobNode], policy: &OrchestrationPolicy) -> OrchestrationPlan {
-    let mut plan = OrchestrationPlan::default();
+    let mut plan = OrchestrationPlan {
+        policy: policy.clone(),
+        ..OrchestrationPlan::default()
+    };
     if nodes.len() > MAX_ORCHESTRATION_JOBS {
         plan.blockers.push(format!(
             "{} jobs exceeds the {MAX_ORCHESTRATION_JOBS} cap",
@@ -456,12 +649,21 @@ pub fn plan_orchestration(nodes: &[JobNode], policy: &OrchestrationPolicy) -> Or
         ));
         return plan;
     }
-    if policy.max_parallel == 0 || policy.cpu_budget == 0 || policy.io_budget == 0 {
-        plan.blockers
-            .push("policy budgets must be non-zero (max_parallel, cpu_budget, io_budget)".into());
+    if let Err(e) = policy.validate() {
+        plan.blockers.push(e);
         return plan;
     }
-    let edges: usize = nodes.iter().map(|n| n.depends_on.len()).sum();
+    for node in nodes {
+        if let Err(e) = node.validate() {
+            plan.blockers.push(e);
+        }
+    }
+    if !plan.blockers.is_empty() {
+        return plan;
+    }
+    let edges: usize = nodes
+        .iter()
+        .fold(0usize, |a, n| a.saturating_add(n.depends_on.len()));
     if edges > MAX_ORCHESTRATION_EDGES {
         plan.blockers.push(format!(
             "{edges} dependency edges exceeds the {MAX_ORCHESTRATION_EDGES} cap"
@@ -469,9 +671,18 @@ pub fn plan_orchestration(nodes: &[JobNode], policy: &OrchestrationPolicy) -> Or
         return plan;
     }
     let mut by_id: BTreeMap<&str, &JobNode> = BTreeMap::new();
+    let mut folded_ids: BTreeSet<String> = BTreeSet::new();
     for node in nodes {
         if !id_ok(&node.job_id) {
             plan.blockers.push(format!("bad job id {:?}", node.job_id));
+        }
+        // Case-fold duplicates: job folders collide on
+        // case-insensitive filesystems (proof100).
+        if !folded_ids.insert(node.job_id.to_ascii_lowercase())
+            && !by_id.contains_key(node.job_id.as_str())
+        {
+            plan.blockers
+                .push(format!("duplicate job id {}", node.job_id));
         }
         if by_id.insert(node.job_id.as_str(), node).is_some() {
             plan.blockers
@@ -590,7 +801,7 @@ pub fn plan_orchestration(nodes: &[JobNode], policy: &OrchestrationPolicy) -> Or
             index: plan.waves.len(),
             ..Wave::default()
         };
-        let mut groups_in_wave: BTreeSet<&str> = BTreeSet::new();
+        let mut groups_in_wave: BTreeSet<String> = BTreeSet::new();
         let mut window_full = false;
         for node in ready {
             if wave.jobs.len() >= policy.max_parallel {
@@ -598,11 +809,21 @@ pub fn plan_orchestration(nodes: &[JobNode], policy: &OrchestrationPolicy) -> Or
             }
             let cpu = node.cpu_units.max(1);
             let io = node.io_units.max(1);
-            if wave.cpu_units + cpu > policy.cpu_budget || wave.io_units + io > policy.io_budget {
+            if wave
+                .cpu_units
+                .checked_add(cpu)
+                .is_none_or(|v| v > policy.cpu_budget)
+                || wave
+                    .io_units
+                    .checked_add(io)
+                    .is_none_or(|v| v > policy.io_budget)
+            {
                 continue; // a smaller job later may still fit
             }
+            // Case-fold: "Disk1"/"disk1" is one disk spelled
+            // twice and must never share a wave (proof100).
             if let Some(group) = node.exclusive_group.as_deref() {
-                if groups_in_wave.contains(group) {
+                if groups_in_wave.contains(&group.to_ascii_lowercase()) {
                     continue;
                 }
             }
@@ -616,7 +837,7 @@ pub fn plan_orchestration(nodes: &[JobNode], policy: &OrchestrationPolicy) -> Or
                         node.job_id.clone(),
                         format!(
                             "byte budget {budget} would be exceeded ({} already planned)",
-                            spent_bytes + wave.est_bytes
+                            spent_bytes.saturating_add(wave.est_bytes)
                         ),
                     );
                     continue;
@@ -644,7 +865,7 @@ pub fn plan_orchestration(nodes: &[JobNode], policy: &OrchestrationPolicy) -> Or
                 }
             }
             if let Some(group) = node.exclusive_group.as_deref() {
-                groups_in_wave.insert(group);
+                groups_in_wave.insert(group.to_ascii_lowercase());
             }
             let bonus = aging_bonus(node, policy);
             let reason = if node.depends_on.is_empty() {
@@ -659,8 +880,8 @@ pub fn plan_orchestration(nodes: &[JobNode], policy: &OrchestrationPolicy) -> Or
                     node.depends_on.join(", ")
                 )
             };
-            wave.cpu_units += cpu;
-            wave.io_units += io;
+            wave.cpu_units = wave.cpu_units.saturating_add(cpu);
+            wave.io_units = wave.io_units.saturating_add(io);
             wave.est_bytes = wave.est_bytes.saturating_add(node.est_bytes);
             wave.est_secs = wave.est_secs.max(node.est_secs.max(1));
             wave.jobs.push(PlannedJob {
@@ -1029,6 +1250,84 @@ mod tests {
     }
 
     #[test]
+    fn fingerprint_covers_policy_cpu_io_blockers_and_deferred_reasons() {
+        let mut a = node("a");
+        a.cpu_units = 1;
+        let base = plan_orchestration(&[a.clone()], &policy());
+        // Policy-only change (same waves) changes fingerprint.
+        let mut p2 = policy();
+        p2.cpu_budget = 8;
+        assert_ne!(
+            plan_orchestration(&[a.clone()], &p2).fingerprint(),
+            base.fingerprint()
+        );
+        let mut p3 = policy();
+        p3.failure_policy = FailurePolicy::RunDependents;
+        assert_ne!(
+            plan_orchestration(&[a.clone()], &p3).fingerprint(),
+            base.fingerprint()
+        );
+        // cpu/io change changes fingerprint.
+        let mut b = a.clone();
+        b.cpu_units = 2;
+        b.io_units = 2;
+        assert_ne!(
+            plan_orchestration(&[b], &policy()).fingerprint(),
+            base.fingerprint()
+        );
+        // Blocker-only difference.
+        let mut bad = node("bad");
+        bad.cpu_units = 5000;
+        let blocked = plan_orchestration(&[bad], &policy());
+        assert!(!blocked.blockers.is_empty());
+        assert_ne!(blocked.fingerprint(), base.fingerprint());
+        // Deferred reason difference (disabled vs byte budget).
+        let mut off = node("off");
+        off.enabled = false;
+        let d1 = plan_orchestration(&[off], &policy());
+        let mut pricey = node("off");
+        pricey.est_bytes = 10;
+        let mut p4 = policy();
+        p4.byte_budget = Some(1);
+        let d2 = plan_orchestration(&[pricey], &p4);
+        assert_ne!(d1.fingerprint(), d2.fingerprint());
+    }
+
+    #[test]
+    fn invalid_nodes_and_policy_are_blockers_not_overflows() {
+        let mut huge = node("huge");
+        huge.cpu_units = u32::MAX;
+        huge.io_units = u32::MAX;
+        huge.priority = i32::MAX;
+        let plan = plan_orchestration(&[huge], &policy());
+        assert!(!plan.blockers.is_empty(), "{plan:?}");
+        assert!(!plan.can_run());
+        let mut p = policy();
+        p.cpu_budget = u32::MAX;
+        p.max_parallel = usize::MAX;
+        let plan = plan_orchestration(&[node("a")], &p);
+        assert!(!plan.blockers.is_empty());
+        // Wave arithmetic with maximal validated budgets fits.
+        let mut p = policy();
+        p.cpu_budget = 1_048_576;
+        p.io_budget = 1_048_576;
+        p.max_parallel = MAX_ORCHESTRATION_JOBS;
+        let nodes: Vec<JobNode> = (0..10)
+            .map(|i| {
+                let mut n = node(&format!("j{i}"));
+                n.cpu_units = 1024;
+                n.io_units = 1024;
+                n.est_bytes = u64::MAX;
+                n.est_secs = u64::MAX;
+                n
+            })
+            .collect();
+        let plan = plan_orchestration(&nodes, &p);
+        assert_eq!(plan.planned_count(), 10, "{:?}", plan.blockers);
+        assert_eq!(plan.total_est_bytes, u64::MAX, "saturating, not wrapping");
+    }
+
+    #[test]
     fn fingerprint_is_stable_and_sensitive() {
         let nodes = vec![node("a"), node("b")];
         let one = plan_orchestration(&nodes, &policy());
@@ -1070,5 +1369,22 @@ mod tests {
         // priority takes big first, then small (cpu 1) fits.
         assert_eq!(wave_ids(&plan, 0), vec!["big", "small"]);
         assert_eq!(wave_ids(&plan, 1), vec!["med"]);
+    }
+    #[test]
+    fn report_lines_bounded_with_exact_summary() {
+        let mut b = node("b");
+        b.depends_on = vec!["a".into()];
+        let nodes = vec![node("a"), b, node("side")];
+        let p = policy();
+        let plan = plan_orchestration(&nodes, &p);
+        let lines = plan.report_lines(3);
+        assert!(lines[0].contains("3 job(s)"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("wave 1:")));
+        assert!(lines.last().unwrap().contains("fingerprint"));
+        let outcomes = BTreeMap::from([("a".to_string(), SimulatedOutcome::Failed)]);
+        let sim = simulate_outcomes(&plan, &nodes, &outcomes, &p);
+        let lines = sim.report_lines("a");
+        assert!(lines[0].contains("if a fails"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("rerun set: a, b")));
     }
 }
