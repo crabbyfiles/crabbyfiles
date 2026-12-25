@@ -272,7 +272,17 @@ impl WriterSectionsBook {
         Ok(book)
     }
     /// Record one entry, or a named step (see module docs).
+    /// Transactional: a refused record leaves the book unchanged.
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
+        // Run on a candidate clone and swap in only on success, so a
+        // record or step refused by book-level validation leaves the
+        // book unchanged instead of sticking the pushed/updated entry.
+        let mut candidate = self.clone();
+        let lines = candidate.apply_record_candidate(spec)?;
+        *self = candidate;
+        Ok(lines)
+    }
+    fn apply_record_candidate(&mut self, spec: &str) -> Result<Vec<String>, String> {
         let spec = spec.trim();
         if let Some(rest) = spec.strip_prefix("set-header:") {
             let Some((name, text)) = rest.split_once(':') else {
