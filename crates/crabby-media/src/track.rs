@@ -44267,4 +44267,367 @@ mod proof223b_tests {
             "PNG eXIf subject centre pixel dimension agreement cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof314_png_exif_sensitivity_ratings_agreement() {
+        // SensitivityType states which ISO 12232
+        // parameter(s) PhotographicSensitivity
+        // (0x8827) records, and so how many values
+        // it states: one for SOS, REI, or ISO speed
+        // alone, two for a named pair, three for
+        // all three, in SOS, REI, ISO order. Beside
+        // a stated type, a ratings count naming a
+        // different number of parameters, or a
+        // ratings value disagreeing with the stated
+        // StandardOutputSensitivity,
+        // RecommendedExposureIndex, or ISOSpeed tag
+        // for the same parameter, states a
+        // sensitivity the other tags deny. Either
+        // alone, beside type 0 (unknown), agreeing
+        // counts and values, and a saturated 0xFFFF
+        // rating (stating no exact value here),
+        // they state as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        // IFD0 states only the Exif pointer (at 26);
+        // the Exif entries state in tag order
+        // (ratings, type, then the sensitivity
+        // tags), values past four bytes external
+        // after the Exif IFD.
+        let exif = |entries: &[(u16, u16, Vec<u8>)]| {
+            let mut at = 26 + 2 + 12 * entries.len() + 4;
+            let mut built = Vec::new();
+            let mut extra = Vec::new();
+            for (tag, ty, bytes) in entries {
+                let unit = if *ty == 3 { 2 } else { 4 };
+                let count = (bytes.len() / unit) as u32;
+                if bytes.len() <= 4 {
+                    let mut field = [0u8; 4];
+                    field[..bytes.len()].copy_from_slice(bytes);
+                    built.push(entry(*tag, *ty, count, field));
+                } else {
+                    built.push(entry(*tag, *ty, count, (at as u32).to_le_bytes()));
+                    extra.extend_from_slice(bytes);
+                    at += bytes.len();
+                }
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&1u16.to_le_bytes());
+            d.extend_from_slice(&entry(0x8769, 4, 1, 26u32.to_le_bytes()));
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&(built.len() as u16).to_le_bytes());
+            for e in &built {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&extra);
+            rgb(d)
+        };
+        let ratings = |values: &[u16]| {
+            let mut bytes = Vec::new();
+            for value in values {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            (0x8827u16, 3u16, bytes)
+        };
+        let sens_type = |v: u16| (0x8830u16, 3u16, v.to_le_bytes().to_vec());
+        let sos = |v: u32| (0x8831u16, 4u16, v.to_le_bytes().to_vec());
+        let rei = |v: u32| (0x8832u16, 4u16, v.to_le_bytes().to_vec());
+        let iso = |v: u32| (0x8833u16, 4u16, v.to_le_bytes().to_vec());
+        for (png, label) in [
+            (exif(&[ratings(&[100])]), "pin: ratings alone"),
+            (
+                exif(&[ratings(&[100, 200, 400])]),
+                "pin: three ratings alone",
+            ),
+            (
+                exif(&[ratings(&[100, 200]), sens_type(0)]),
+                "pin: two ratings beside unknown type",
+            ),
+            (
+                exif(&[ratings(&[100]), sens_type(1), sos(100)]),
+                "pin: type SOS rating agrees",
+            ),
+            (
+                exif(&[ratings(&[200]), sens_type(2), rei(200)]),
+                "pin: type REI rating agrees",
+            ),
+            (
+                exif(&[ratings(&[400]), sens_type(3), iso(400)]),
+                "pin: type ISO rating agrees",
+            ),
+            (
+                exif(&[ratings(&[100, 200]), sens_type(4), sos(100), rei(200)]),
+                "pin: type SOS+REI ratings agree",
+            ),
+            (
+                exif(&[ratings(&[100, 400]), sens_type(5), sos(100), iso(400)]),
+                "pin: type SOS+ISO ratings agree",
+            ),
+            (
+                exif(&[ratings(&[200, 400]), sens_type(6), rei(200), iso(400)]),
+                "pin: type REI+ISO ratings agree",
+            ),
+            (
+                exif(&[
+                    ratings(&[100, 200, 400]),
+                    sens_type(7),
+                    sos(100),
+                    rei(200),
+                    iso(400),
+                ]),
+                "pin: type all three ratings agree",
+            ),
+            (
+                exif(&[ratings(&[100, 200, 400]), sens_type(7)]),
+                "pin: type all three ratings alone",
+            ),
+            (
+                exif(&[ratings(&[200, 400]), sens_type(6), iso(400)]),
+                "pin: type REI+ISO second rating agrees",
+            ),
+            (
+                exif(&[ratings(&[0xFFFF]), sens_type(1), sos(100_000)]),
+                "pin: saturated rating beside SOS",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (
+                exif(&[ratings(&[100, 200]), sens_type(1)]),
+                "two ratings beside type SOS",
+            ),
+            (
+                exif(&[ratings(&[100]), sens_type(4)]),
+                "one rating beside type SOS+REI",
+            ),
+            (
+                exif(&[ratings(&[100, 200]), sens_type(7)]),
+                "two ratings beside type all three",
+            ),
+            (
+                exif(&[ratings(&[100, 200, 400, 800]), sens_type(7)]),
+                "four ratings beside type all three",
+            ),
+            (
+                exif(&[ratings(&[100]), sens_type(1), sos(200)]),
+                "SOS rating disagrees with SOS tag",
+            ),
+            (
+                exif(&[ratings(&[200]), sens_type(2), rei(100)]),
+                "REI rating disagrees with REI tag",
+            ),
+            (
+                exif(&[ratings(&[400]), sens_type(3), iso(100)]),
+                "ISO rating disagrees with ISO tag",
+            ),
+            (
+                exif(&[ratings(&[100, 200]), sens_type(4), sos(100), rei(400)]),
+                "second rating disagrees with REI tag",
+            ),
+            (
+                exif(&[ratings(&[200, 400]), sens_type(6), rei(400), iso(200)]),
+                "REI+ISO ratings swapped against tags",
+            ),
+            (
+                exif(&[ratings(&[100, 400]), sens_type(5), iso(100)]),
+                "second rating disagrees with ISO tag",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf sensitivity ratings agreement cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof314_png_exif_components_samples_per_pixel_agreement() {
+        // ComponentsConfiguration states the primary
+        // image's components in order, a zero ending
+        // the sequence, so its stated components are
+        // samples of that image: beside it a stated
+        // IFD0 SamplesPerPixel states at least that
+        // many samples. Fewer samples than stated
+        // components states components the sample
+        // count denies. Either alone, equal counts,
+        // more samples than components (an extra
+        // sample beside the colour components), and
+        // a thumbnail IFD's sample count, they state
+        // as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let short_field = |v: u16| {
+            let mut field = v.to_le_bytes().to_vec();
+            field.extend_from_slice(&[0, 0]);
+            field.try_into().unwrap()
+        };
+        // IFD0 states SamplesPerPixel (when asked)
+        // then the Exif pointer, in tag order, and
+        // chains to a thumbnail IFD stating one
+        // sample when asked; the Exif IFD states
+        // the components (when asked).
+        let exif = |spp: Option<u16>, components: Option<[u8; 4]>, thumbnail: bool| {
+            let ifd0_count = 1 + usize::from(spp.is_some());
+            let exif_at = 8 + 2 + 12 * ifd0_count + 4;
+            let exif_count = usize::from(components.is_some());
+            let thumbnail_at = exif_at + 2 + 12 * exif_count + 4;
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(ifd0_count as u16).to_le_bytes());
+            if let Some(spp) = spp {
+                d.extend_from_slice(&entry(0x0115, 3, 1, short_field(spp)));
+            }
+            d.extend_from_slice(&entry(0x8769, 4, 1, (exif_at as u32).to_le_bytes()));
+            let next = if thumbnail { thumbnail_at as u32 } else { 0 };
+            d.extend_from_slice(&next.to_le_bytes());
+            d.extend_from_slice(&(exif_count as u16).to_le_bytes());
+            if let Some(components) = components {
+                d.extend_from_slice(&entry(0x9101, 7, 4, components));
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            if thumbnail {
+                d.extend_from_slice(&1u16.to_le_bytes());
+                d.extend_from_slice(&entry(0x0115, 3, 1, short_field(1)));
+                d.extend_from_slice(&0u32.to_le_bytes());
+            }
+            rgb(d)
+        };
+        for (png, label) in [
+            (exif(Some(1), None, false), "pin: SamplesPerPixel alone"),
+            (
+                exif(None, Some([4, 5, 6, 0]), false),
+                "pin: RGB components alone",
+            ),
+            (
+                exif(Some(3), Some([4, 5, 6, 0]), false),
+                "pin: three samples beside RGB components",
+            ),
+            (
+                exif(Some(3), Some([1, 2, 3, 0]), false),
+                "pin: three samples beside YCbCr components",
+            ),
+            (
+                exif(Some(4), Some([4, 5, 6, 0]), false),
+                "pin: extra sample beside RGB components",
+            ),
+            (
+                exif(Some(1), Some([1, 0, 0, 0]), false),
+                "pin: one sample beside Y component",
+            ),
+            (
+                exif(Some(2), Some([1, 2, 0, 0]), false),
+                "pin: two samples beside YCb components",
+            ),
+            (
+                exif(Some(3), Some([4, 5, 6, 0]), true),
+                "pin: thumbnail one sample beside RGB components",
+            ),
+            (
+                exif(None, Some([4, 5, 6, 0]), true),
+                "pin: thumbnail sample count alone beside components",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (
+                exif(Some(1), Some([4, 5, 6, 0]), false),
+                "one sample beside RGB components",
+            ),
+            (
+                exif(Some(2), Some([4, 5, 6, 0]), false),
+                "two samples beside RGB components",
+            ),
+            (
+                exif(Some(1), Some([1, 2, 3, 0]), false),
+                "one sample beside YCbCr components",
+            ),
+            (
+                exif(Some(2), Some([1, 2, 3, 0]), false),
+                "two samples beside YCbCr components",
+            ),
+            (
+                exif(Some(1), Some([1, 2, 0, 0]), false),
+                "one sample beside YCb components",
+            ),
+            (
+                exif(Some(1), Some([4, 5, 0, 0]), false),
+                "one sample beside RG components",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf components SamplesPerPixel agreement cases wrong: {bad:?}"
+        );
+    }
 }
