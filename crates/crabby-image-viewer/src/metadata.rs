@@ -279,7 +279,25 @@ pub(crate) fn container_has_image(data: &[u8]) -> bool {
         // audit/refuse while the reader claimed.
         let mut coding = JpegCodingState::default();
         let mut seen_jfif = false;
-        let ok = walk_jpeg_segments_pub(data, &mut |marker, seg| {
+        // Proof29 parity: scan entropy feeds the coding
+        // state too (restart-marker sequence/count, and
+        // the after-first-scan position a legal DNL needs),
+        // and the state is finished below. Observing
+        // segments alone claimed unreferenced tables,
+        // partial scan/spectral coverage, Adobe transform
+        // mismatches, zero-height frames with no DNL, and
+        // broken restart markers, while voiding the legal
+        // DNL form strip/embed accept.
+        let ok = walk_jpeg_segments_entropy(data, &mut |event| {
+            let (marker, seg) = match event {
+                JpegWalkEvent::Entropy(entropy) => {
+                    if coding.observe_entropy(entropy, "reader gate").is_err() {
+                        bad = true;
+                    }
+                    return;
+                }
+                JpegWalkEvent::Segment(marker, seg) => (marker, seg),
+            };
             if validate_jpeg_coding_segment(marker, seg, "reader gate").is_err()
                 || coding.observe(marker, seg, "reader gate").is_err()
             {
@@ -409,7 +427,12 @@ pub(crate) fn container_has_image(data: &[u8]) -> bool {
             }
         });
         let arithmetic = matches!(sof_marker, 0xC9 | 0xCA | 0xCB);
-        ok && sof && sos && !bad && (dac.is_empty() || arithmetic) && jpeg_scans_have_entropy(data)
+        ok && sof
+            && sos
+            && !bad
+            && (dac.is_empty() || arithmetic)
+            && coding.finish("reader gate").is_ok()
+            && jpeg_scans_have_entropy(data)
     } else if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
         let mut pos = 8usize;
         let (mut ihdr, mut idat, mut iend) = (false, false, false);
@@ -888,9 +911,36 @@ pub(crate) fn container_has_image(data: &[u8]) -> bool {
             if fdat_raw_total > crate::hostile::PNG_ANCILLARY_INFLATE_BUDGET {
                 return false;
             }
-            match inflate_zlib_exact(stream, expected + 1) {
-                Some(raw) if raw.len() == expected => {}
+            let raw = match inflate_zlib_exact(stream, expected + 1) {
+                Some(raw) if raw.len() == expected => raw,
                 _ => return false, // fdAT does not inflate to its frame
+            };
+            // Exact length is not a decodable frame (proof29):
+            // fdAT row filter bytes and palette indices were
+            // never examined, while the same bytes in IDAT
+            // void below and strip/embed validate both.
+            let mut at = 0usize;
+            for (row_len, repeat) in
+                png_row_lens(*fw, *fh, ihdr_facts.2, ihdr_facts.3, ihdr_facts.4)
+            {
+                for _ in 0..repeat {
+                    if raw.get(at).is_none_or(|&filter| filter > 4) {
+                        return false;
+                    }
+                    at += row_len;
+                }
+            }
+            if ihdr_facts.3 == 3
+                && !png_palette_indices_ok(
+                    &raw,
+                    *fw,
+                    *fh,
+                    ihdr_facts.2,
+                    ihdr_facts.4,
+                    palette_entries.unwrap_or(0),
+                )
+            {
+                return false;
             }
         }
         // The IDAT stream must inflate to exactly the
@@ -1317,6 +1367,18 @@ pub(crate) fn tiff_has_image(data: &[u8]) -> bool {
             _ => None,
         }
     };
+    // Proof29 parity: pointer IFDs are walked, not just
+    // fit-checked. Their entries/next/nested pointers were
+    // unread, so duplicate/unknown/zero-count entries,
+    // value extents past EOF, pointer cycles, and
+    // directories doubling as strip data all claimed.
+    // `visited` is shared across IFD0, the next-IFD chain,
+    // and pointer IFDs (audit parity: any repeat is a
+    // cycle), which also bounds the walk: each directory
+    // is entry-checked once, depth caps at audit's 8, and
+    // SubIFD arrays cap at audit's 64 pointers.
+    let mut pointer_queue: Vec<(usize, usize)> = Vec::new();
+    let mut visited: std::collections::HashSet<usize> = [ifd].into_iter().collect();
     let pointer_ok = |ptr: usize| -> bool {
         if ptr == 0 || ptr.checked_add(header).is_none_or(|end| end > data.len()) {
             return false;
@@ -1332,7 +1394,7 @@ pub(crate) fn tiff_has_image(data: &[u8]) -> bool {
                 .is_some_and(|end| end <= data.len())
     };
     macro_rules! check_entry {
-        ($at:expr, $tag:expr, $typ:expr, $n:expr) => {{
+        ($at:expr, $tag:expr, $typ:expr, $n:expr, $depth:expr) => {{
             let (at, tag, typ, n) = ($at, $tag, $typ, $n);
             let Some(unit) = type_unit(typ) else {
                 return false;
@@ -1351,7 +1413,17 @@ pub(crate) fn tiff_has_image(data: &[u8]) -> bool {
             } else {
                 u32v(field_at).unwrap_or(0) as usize
             };
-            if total > if big { 8 } else { 4 } {
+            let inline_cap = if big { 8 } else { 4 };
+            if total <= inline_cap {
+                // Nonzero inline padding is unaccounted
+                // payload inside the entry (audit errors).
+                if data
+                    .get(field_at + total..field_at + inline_cap)
+                    .is_some_and(|pad| pad.iter().any(|&b| b != 0))
+                {
+                    return false;
+                }
+            } else {
                 if bytes_at
                     .checked_add(total)
                     .is_none_or(|end| end > data.len())
@@ -1361,23 +1433,30 @@ pub(crate) fn tiff_has_image(data: &[u8]) -> bool {
                 value_extents.push((typ, n, bytes_at, bytes_at + total));
             }
             if matches!(tag, 330 | 34665 | 34853 | 40965) {
+                // Pointer tags are a single LONG/IFD offset
+                // (LONG8/IFD8 in BigTIFF), SubIFDs an array
+                // of them: ASCII/SHORT-typed pointers audit
+                // as bad-pointer-tag while the gate read the
+                // inline bytes as an offset and claimed.
+                let type_ok = matches!(typ, 4 | 13) || (big && matches!(typ, 16 | 18));
+                if !type_ok || (tag != 330 && n != 1) || (tag == 330 && n > 64) {
+                    return false;
+                }
                 // Pointer IFD(s) must land on a directory
-                // that fits in the file.
+                // that fits in the file, and are queued for
+                // the entry walk below.
                 let read_ptr = |at: usize| -> usize {
                     match unit {
-                        2 => u16v(at).unwrap_or(0) as usize,
                         8 => usize::try_from(u64v(at).unwrap_or(0)).unwrap_or(usize::MAX),
                         _ => u32v(at).unwrap_or(0) as usize,
                     }
                 };
-                if tag == 330 {
-                    for k in 0..n as usize {
-                        if !pointer_ok(read_ptr(bytes_at + k * unit as usize)) {
-                            return false;
-                        }
+                for k in 0..n as usize {
+                    let ptr = read_ptr(bytes_at + k * unit as usize);
+                    if !pointer_ok(ptr) {
+                        return false;
                     }
-                } else if !pointer_ok(read_ptr(bytes_at)) {
-                    return false;
+                    pointer_queue.push((ptr, $depth + 1));
                 }
             }
         }};
@@ -1407,7 +1486,7 @@ pub(crate) fn tiff_has_image(data: &[u8]) -> bool {
         if n == 0 {
             return false;
         }
-        check_entry!(at, tag, typ, n);
+        check_entry!(at, tag, typ, n, 0);
         // Duplicate geometry/strip tags are ambiguous:
         // entry order decided the gate (first width 0,
         // second 1 claimed an image audit rejects).
@@ -1444,7 +1523,6 @@ pub(crate) fn tiff_has_image(data: &[u8]) -> bool {
     // file: a cycle or a pointer past EOF audits as an
     // error while the gate never read the pointer.
     {
-        let mut visited = vec![ifd];
         let (mut at_ifd, mut at_count) = (ifd, count);
         loop {
             let next_at = at_ifd + header + at_count * entry_size;
@@ -1459,7 +1537,7 @@ pub(crate) fn tiff_has_image(data: &[u8]) -> bool {
             if next >= data.len() || visited.contains(&next) || visited.len() > 1024 {
                 return false;
             }
-            visited.push(next);
+            visited.insert(next);
             at_count = if big {
                 usize::try_from(u64v(next).unwrap_or(0)).unwrap_or(usize::MAX)
             } else {
@@ -1499,9 +1577,69 @@ pub(crate) fn tiff_has_image(data: &[u8]) -> bool {
                 if n == 0 {
                     return false;
                 }
-                check_entry!(at, tag, typ, n);
+                check_entry!(at, tag, typ, n, 0);
             }
             at_ifd = next;
+        }
+    }
+    // Walk every queued pointer IFD at chained-IFD parity:
+    // entry structure, value extents, nested pointers, and
+    // its next pointer (a successor directory at the same
+    // depth, as in audit). Repeats are cycles, not dedup.
+    while let Some((ptr, depth)) = pointer_queue.pop() {
+        if depth > 8 || visited.len() > 2048 || !visited.insert(ptr) {
+            return false;
+        }
+        let ptr_count = if big {
+            usize::try_from(u64v(ptr).unwrap_or(0)).unwrap_or(usize::MAX)
+        } else {
+            u16v(ptr).unwrap_or(0) as usize
+        };
+        if ptr_count > 512
+            || ptr
+                .checked_add(header + ptr_count * entry_size + if big { 8 } else { 4 })
+                .is_none_or(|end| end > data.len())
+        {
+            return false;
+        }
+        ifd_extents.push((
+            ptr,
+            ptr + header + ptr_count * entry_size + if big { 8 } else { 4 },
+        ));
+        let mut prev: Option<u16> = None;
+        for i in 0..ptr_count {
+            let at = ptr + header + i * entry_size;
+            let (Some(tag), Some(typ)) = (u16v(at), u16v(at + 2)) else {
+                return false;
+            };
+            if prev.is_some_and(|p| tag <= p) {
+                return false;
+            }
+            prev = Some(tag);
+            if !(1..=13).contains(&typ) && !(big && matches!(typ, 16 | 17 | 18)) {
+                return false;
+            }
+            let n = if big {
+                u64v(at + 4).unwrap_or(0)
+            } else {
+                u32v(at + 4).unwrap_or(0) as u64
+            };
+            if n == 0 {
+                return false;
+            }
+            check_entry!(at, tag, typ, n, depth);
+        }
+        let next_at = ptr + header + ptr_count * entry_size;
+        let next = if big {
+            usize::try_from(u64v(next_at).unwrap_or(0)).unwrap_or(usize::MAX)
+        } else {
+            u32v(next_at).unwrap_or(0) as usize
+        };
+        if next != 0 {
+            if !pointer_ok(next) {
+                return false;
+            }
+            pointer_queue.push((next, depth));
         }
     }
     // Every declared segment extent must lie inside the
@@ -1553,24 +1691,62 @@ pub(crate) fn tiff_has_image(data: &[u8]) -> bool {
         // Merged forbidden intervals + binary search, not
         // pairwise: many chained IFDs times many strip
         // segments would be quadratic (audit sweeps too).
-        let mut forbidden = ifd_extents.clone();
-        forbidden.extend(segment_extents);
-        forbidden.push((0, header_end));
-        forbidden.sort_unstable();
-        let mut merged: Vec<(usize, usize)> = Vec::new();
-        for (start, end) in forbidden {
-            if end <= start {
-                continue;
+        fn merge_extents(mut extents: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+            extents.sort_unstable();
+            let mut merged: Vec<(usize, usize)> = Vec::new();
+            for (start, end) in extents {
+                if end <= start {
+                    continue;
+                }
+                match merged.last_mut() {
+                    Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                    _ => merged.push((start, end)),
+                }
             }
-            match merged.last_mut() {
-                Some(last) if start <= last.1 => last.1 = last.1.max(end),
-                _ => merged.push((start, end)),
-            }
+            merged
         }
+        let mut forbidden = ifd_extents.clone();
+        forbidden.extend(segment_extents.iter().copied());
+        forbidden.push((0, header_end));
+        let merged = merge_extents(forbidden);
         for &(_, _, start, end) in &value_extents {
             let i = merged.partition_point(|&(_, e)| e <= start);
             if merged.get(i).is_some_and(|&(s, _)| s < end) {
                 return false;
+            }
+        }
+        // Proof29 parity: directories against each other
+        // and segments against header/directories/each
+        // other were never checked, so strip bytes doubling
+        // as a directory (or laid over IFD0/the header)
+        // claimed. Identical segment extents are writer
+        // dedup and stay legal, as in audit.
+        {
+            let mut dirs = ifd_extents.clone();
+            dirs.sort_unstable();
+            let mut max_end = 0usize;
+            for (start, end) in dirs {
+                if start < max_end {
+                    return false;
+                }
+                max_end = max_end.max(end);
+            }
+            let mut dir_forbidden = ifd_extents.clone();
+            dir_forbidden.push((0, header_end));
+            let merged_dirs = merge_extents(dir_forbidden);
+            let mut segments = segment_extents.clone();
+            segments.sort_unstable();
+            segments.dedup();
+            let mut max_end = 0usize;
+            for &(start, end) in &segments {
+                if start < max_end {
+                    return false;
+                }
+                max_end = max_end.max(end);
+                let i = merged_dirs.partition_point(|&(_, e)| e <= start);
+                if merged_dirs.get(i).is_some_and(|&(s, _)| s < end) {
+                    return false;
+                }
             }
         }
         let mut extents = value_extents.clone();
@@ -2043,7 +2219,23 @@ fn tiff_tag_count(data: &[u8], want: u16) -> usize {
 /// the first SOS, so interleaved/appended metadata was
 /// invisible to readers, reported by the audit, and removed
 /// by strip — three answers about one file.
+pub(crate) enum JpegWalkEvent<'a> {
+    Segment(u8, &'a [u8]),
+    Entropy(&'a [u8]),
+}
+
 pub(crate) fn walk_jpeg_segments_pub<'a>(data: &'a [u8], f: &mut dyn FnMut(u8, &'a [u8])) -> bool {
+    walk_jpeg_segments_entropy(data, &mut |event| {
+        if let JpegWalkEvent::Segment(marker, seg) = event {
+            f(marker, seg);
+        }
+    })
+}
+
+pub(crate) fn walk_jpeg_segments_entropy<'a>(
+    data: &'a [u8],
+    f: &mut dyn FnMut(JpegWalkEvent<'a>),
+) -> bool {
     let mut pos = 2usize;
     loop {
         if data.get(pos) != Some(&0xFF) {
@@ -2082,7 +2274,7 @@ pub(crate) fn walk_jpeg_segments_pub<'a>(data: &'a [u8], f: &mut dyn FnMut(u8, &
         let Some(seg) = data.get(len_at + 2..len_at + len) else {
             return false;
         };
-        f(marker, seg);
+        f(JpegWalkEvent::Segment(marker, seg));
         pos = len_at + len;
         if marker == 0xDA {
             // Entropy data to the next real marker.
@@ -2100,6 +2292,7 @@ pub(crate) fn walk_jpeg_segments_pub<'a>(data: &'a [u8], f: &mut dyn FnMut(u8, &
                 }
                 i += if data[i] == 0xFF { 2 } else { 1 };
             }
+            f(JpegWalkEvent::Entropy(&data[pos..i]));
             pos = i;
         }
     }
