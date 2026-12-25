@@ -5173,8 +5173,13 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 // RowsPerStrip rows and the last a
                 // whole number of rows up to it, and
                 // each planar strip a whole number of
-                // some stated plane's rows up to it.
-                // Any side alone states as before.
+                // some stated plane's rows up to it;
+                // a planar count divisible by the
+                // stated samples states the strips a
+                // plane, so each plane's consecutive
+                // block states that plane, full but
+                // for its last strip. Any side
+                // alone states as before.
                 // (Counts already agree above, so
                 // each plane is the depth at its
                 // index.)
@@ -5188,16 +5193,34 @@ fn png_exif_exact(data: &[u8]) -> bool {
                         if bps.len() == usize::from(spp) && rows > 0 && width > 0 {
                             if image_length.is_none() {
                                 let packed = if planar == Some(2) {
-                                    counts.iter().all(|count| {
-                                        bps.iter().any(|depth| {
+                                    let planes = usize::from(spp);
+                                    if planes > 0 && counts.len() % planes == 0 {
+                                        let per_plane = counts.len() / planes;
+                                        counts.iter().enumerate().all(|(i, count)| {
                                             let row_bytes = (u128::from(width)
-                                                * u128::from(*depth))
+                                                * u128::from(bps[i / per_plane]))
                                             .div_ceil(8);
-                                            u128::from(*count) % row_bytes == 0
-                                                && (1..=u128::from(rows))
-                                                    .contains(&(u128::from(*count) / row_bytes))
+                                            if i % per_plane + 1 < per_plane {
+                                                u128::from(*count) == row_bytes * u128::from(rows)
+                                            } else if u128::from(*count) % row_bytes == 0 {
+                                                let stated = u128::from(*count) / row_bytes;
+                                                (1..=u128::from(rows)).contains(&stated)
+                                            } else {
+                                                false
+                                            }
                                         })
-                                    })
+                                    } else {
+                                        counts.iter().all(|count| {
+                                            bps.iter().any(|depth| {
+                                                let row_bytes = (u128::from(width)
+                                                    * u128::from(*depth))
+                                                .div_ceil(8);
+                                                u128::from(*count) % row_bytes == 0
+                                                    && (1..=u128::from(rows))
+                                                        .contains(&(u128::from(*count) / row_bytes))
+                                            })
+                                        })
+                                    }
                                 } else {
                                     let bits: u128 = bps.iter().map(|v| u128::from(*v)).sum();
                                     let row_bytes = (u128::from(width) * bits).div_ceil(8);
@@ -5409,7 +5432,11 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 // length each strip still holds a
                 // whole number of some stated
                 // plane's rows up to RowsPerStrip
-                // (chroma rows subsampled). A
+                // (chroma rows subsampled); a count
+                // divisible by the stated samples
+                // states each plane's consecutive
+                // block, full but for its last
+                // strip. A
                 // RowsPerStrip stating neither whole
                 // chroma rows nor a single strip and
                 // any side alone state as before.
@@ -5427,20 +5454,42 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     ) {
                         if bps.len() == usize::from(spp) && width > 0 && rows > 0 {
                             if image_length.is_none() && rows % u64::from(v) == 0 {
-                                let packed = counts.iter().all(|count| {
-                                    bps.iter().enumerate().any(|(plane, depth)| {
-                                        let (samples, max_rows) = if matches!(plane, 1 | 2) {
-                                            (width.div_ceil(u64::from(h)), rows / u64::from(v))
+                                let plane_row = |plane: usize| {
+                                    let (samples, max_rows) = if matches!(plane, 1 | 2) {
+                                        (width.div_ceil(u64::from(h)), rows / u64::from(v))
+                                    } else {
+                                        (width, rows)
+                                    };
+                                    (
+                                        (u128::from(samples) * u128::from(bps[plane])).div_ceil(8),
+                                        max_rows,
+                                    )
+                                };
+                                let planes = usize::from(spp);
+                                let packed = if planes > 0 && counts.len() % planes == 0 {
+                                    let per_plane = counts.len() / planes;
+                                    counts.iter().enumerate().all(|(i, count)| {
+                                        let plane = i / per_plane;
+                                        let (row_bytes, max_rows) = plane_row(plane);
+                                        if i % per_plane + 1 < per_plane {
+                                            u128::from(*count) == row_bytes * u128::from(max_rows)
+                                        } else if u128::from(*count) % row_bytes == 0 {
+                                            let stated = u128::from(*count) / row_bytes;
+                                            (1..=u128::from(max_rows)).contains(&stated)
                                         } else {
-                                            (width, rows)
-                                        };
-                                        let row_bytes =
-                                            (u128::from(samples) * u128::from(*depth)).div_ceil(8);
-                                        u128::from(*count) % row_bytes == 0
-                                            && (1..=u128::from(max_rows))
-                                                .contains(&(u128::from(*count) / row_bytes))
+                                            false
+                                        }
                                     })
-                                });
+                                } else {
+                                    counts.iter().all(|count| {
+                                        (0..bps.len()).any(|plane| {
+                                            let (row_bytes, max_rows) = plane_row(plane);
+                                            u128::from(*count) % row_bytes == 0
+                                                && (1..=u128::from(max_rows))
+                                                    .contains(&(u128::from(*count) / row_bytes))
+                                        })
+                                    })
+                                };
                                 if !packed {
                                     return false;
                                 }
@@ -62991,8 +63040,9 @@ mod proof223b_tests {
         // states that plane -- every strip but the
         // block's last exactly RowsPerStrip rows at
         // its stated depth, the last a whole number
-        // of rows up to it, the same last-strip row
-        // count in every plane. A count stating no
+        // of rows up to it (proof340 pinned a short
+        // last plane strip beside full earlier
+        // planes). A count stating no
         // whole strips a plane and any side alone
         // state as before.
         // Width 2, depths 8/16/8, RowsPerStrip 2:
@@ -63310,32 +63360,6 @@ mod proof223b_tests {
                 Some(2),
                 Some(2),
                 None,
-                &[4, 2, 8, 8, 4, 4],
-                "planar last strip rows differ across planes, no length",
-            ),
-            (
-                Some(2),
-                None,
-                &[8, 16, 8],
-                Some(1),
-                Some(2),
-                Some(3),
-                Some(2),
-                Some(2),
-                None,
-                &[4, 4, 8, 4, 4, 2],
-                "planar middle plane last strip short alone, no length",
-            ),
-            (
-                Some(2),
-                None,
-                &[8, 16, 8],
-                Some(1),
-                Some(2),
-                Some(3),
-                Some(2),
-                Some(2),
-                None,
                 &[8, 2, 4],
                 "planar strip a plane rotated, no length",
             ),
@@ -63420,10 +63444,10 @@ mod proof223b_tests {
         // the stated SamplesPerPixel states each
         // plane's consecutive block -- every strip
         // but the block's last full, the last a
-        // whole number of plane rows up to full,
-        // with one last-strip image-row count
-        // across planes (chroma stating its ceiling
-        // over the vertical subsampling). A count
+        // whole number of plane rows up to full
+        // (proof340 pinned a short last chroma
+        // strip beside full earlier planes). A
+        // count
         // stating no whole strips a plane, a
         // RowsPerStrip stating no whole chroma
         // rows, and any side alone state as before.
@@ -63654,6 +63678,84 @@ mod proof223b_tests {
                 &[16, 8, 4, 2, 4, 2],
                 "pin: planar YCbCr strip sequence beside stated length",
             ),
+            (
+                Some(2),
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                Some(2),
+                None,
+                &[4, 2, 8, 8, 4, 4],
+                "pin: planar last strip rows differ across planes, no length",
+            ),
+            (
+                Some(2),
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                Some(2),
+                None,
+                &[4, 4, 8, 4, 4, 2],
+                "pin: planar middle plane last strip short alone, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some(4),
+                Some((2, 2)),
+                &[16, 8, 4, 4, 4, 4],
+                "pin: planar YCbCr chroma last strip past luma rows, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some(4),
+                Some((2, 2)),
+                &[16, 16, 4, 2, 4, 2],
+                "pin: planar YCbCr chroma last strip short of luma rows, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8, 16],
+                Some(1),
+                Some(6),
+                Some(4),
+                Some(2),
+                Some(4),
+                Some((2, 2)),
+                &[16, 8, 4, 2, 4, 2, 32, 32],
+                "pin: planar YCbCr extra plane last strip rows differ, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some(2),
+                Some((2, 1)),
+                &[8, 4, 4, 4, 4, 2],
+                "pin: planar YCbCr 2x1 chroma last strip rows differ, no length",
+            ),
         ];
         let hostile: &[Proof344Case] = &[
             (
@@ -63705,32 +63807,6 @@ mod proof223b_tests {
                 Some(2),
                 Some(4),
                 Some((2, 2)),
-                &[16, 8, 4, 4, 4, 4],
-                "planar YCbCr chroma last strip past luma rows, no length",
-            ),
-            (
-                Some(4),
-                None,
-                &[8, 8, 8],
-                Some(1),
-                Some(6),
-                Some(3),
-                Some(2),
-                Some(4),
-                Some((2, 2)),
-                &[16, 16, 4, 2, 4, 2],
-                "planar YCbCr chroma last strip short of luma rows, no length",
-            ),
-            (
-                Some(4),
-                None,
-                &[8, 8, 8],
-                Some(1),
-                Some(6),
-                Some(3),
-                Some(2),
-                Some(4),
-                Some((2, 2)),
                 &[2, 2, 8],
                 "planar YCbCr strip a plane rotated, no length",
             ),
@@ -63746,19 +63822,6 @@ mod proof223b_tests {
                 Some((2, 2)),
                 &[16, 8, 32, 16, 4, 2, 4, 2],
                 "planar YCbCr extra plane strips early, no length",
-            ),
-            (
-                Some(4),
-                None,
-                &[8, 8, 8, 16],
-                Some(1),
-                Some(6),
-                Some(4),
-                Some(2),
-                Some(4),
-                Some((2, 2)),
-                &[16, 8, 4, 2, 4, 2, 32, 32],
-                "planar YCbCr extra plane last strip rows differ, no length",
             ),
             (
                 Some(4),
@@ -63785,19 +63848,6 @@ mod proof223b_tests {
                 Some((2, 1)),
                 &[4, 2, 4, 2, 8, 4],
                 "planar YCbCr 2x1 strip planes rotated, no length",
-            ),
-            (
-                Some(4),
-                None,
-                &[8, 8, 8],
-                Some(1),
-                Some(6),
-                Some(3),
-                Some(2),
-                Some(2),
-                Some((2, 1)),
-                &[8, 4, 4, 4, 4, 2],
-                "planar YCbCr 2x1 chroma last strip rows differ, no length",
             ),
         ];
         proof344_run(pins, hostile, "planar YCbCr strip no-length sequence");
