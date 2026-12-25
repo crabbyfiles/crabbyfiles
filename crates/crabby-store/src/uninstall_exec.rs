@@ -15,9 +15,11 @@
 //!   does. Blockers refuse before anything is touched.
 //! - Preflight refuses the whole batch when any target
 //!   artifact directory is symlinked or holds files this store
-//!   did not write (unknown files are never deleted), when an
-//!   install transaction is pending, or when a previous
-//!   uninstall journal is still present (recover first).
+//!   did not write (unknown files are never deleted), when a
+//!   present `installed.txt` marker does not strictly parse
+//!   naming the exact app+version being removed, or when any
+//!   journal (single install, install batch, or a previous
+//!   uninstall) is still present (recover first).
 //! - A journal (`uninstall-txn.txt`, atomic write + fsync)
 //!   records the exact ordered removal set before the first
 //!   deletion. Artifacts are removed dependents-first via
@@ -101,7 +103,10 @@ impl UninstallTxn {
         let started_unix: i64 = started_field
             .parse()
             .map_err(|_| "uninstall journal started-unix is not a number")?;
-        if started_unix < 0 || started_unix.to_string() != started_field {
+        if started_unix < 0
+            || started_unix > crate::state::MAX_STATE_EPOCH
+            || started_unix.to_string() != started_field
+        {
             return Err("uninstall journal started-unix is not canonical".into());
         }
         let fingerprint = lines
@@ -288,6 +293,14 @@ fn preflight_target(home: &Path, app_id: &str, version: &Version) -> Result<(), 
             ));
         }
     }
+    // A present marker must strictly parse naming the exact
+    // app+version (raw spelling included) being removed: a
+    // marker naming something else means this directory is not
+    // the install the state record claims, and deleting by
+    // directory name alone could remove another install's
+    // bytes. An absent marker is fine (record-only removal).
+    crate::txn::read_installed_marker(&dir, app_id, version)
+        .map_err(|e| format!("refusing batch: {e}"))?;
     Ok(())
 }
 
@@ -344,14 +357,10 @@ pub fn execute_uninstall_batch(
     policy: &UninstallPolicy,
     now_unix: i64,
 ) -> Result<UninstallExecReport, String> {
-    if read_journal(home)?.is_some() {
-        return Err(
-            "a previous uninstall journal is pending; run --recover-uninstalls first".into(),
-        );
-    }
-    if crate::txn::pending_txn(home)?.is_some() {
-        return Err("an install transaction is pending; run --recover-installs first".into());
-    }
+    // All three journal kinds, by symlink_metadata presence
+    // (a dangling symlink at a journal path still counts).
+    crate::txn::refuse_pending_journals(home, None)?;
+    crate::txn::check_now_unix(now_unix)?;
     let mut state = load_state(home)?
         .ok_or_else(|| format!("no store state in {}; nothing is installed", home.display()))?;
     let installed: Vec<(String, Version)> = state
@@ -382,7 +391,18 @@ pub fn execute_uninstall_batch(
         started_unix: now_unix,
         removals: removals.clone(),
     };
-    write_atomic(&uninstall_txn_path(home), txn.encode().as_bytes())?;
+    // Round-trip through the strict parser before the journal
+    // lands: a batch that cannot be read back (out-of-range
+    // clock, case-variant duplicate app ids, non-canonical
+    // version spelling) refuses here instead of stranding an
+    // unrecoverable journal mid-batch.
+    let encoded = txn.encode();
+    match UninstallTxn::decode(&encoded) {
+        Ok(parsed) if parsed == txn && parsed.encode() == encoded => {}
+        Ok(_) => return Err("refusing batch: journal fields are not canonical".into()),
+        Err(e) => return Err(format!("refusing batch: journal would not round-trip: {e}")),
+    }
+    write_atomic(&uninstall_txn_path(home), encoded.as_bytes())?;
     let removed = execute_removals(home, &mut state, &removals, now_unix)?;
     save_state(home, &state)?;
     fs::remove_file(uninstall_txn_path(home))
@@ -402,6 +422,10 @@ pub fn execute_uninstall_batch(
 /// installed version differs from the journal's (reinstalled
 /// meanwhile), refuses with the journal kept.
 pub fn recover_uninstalls(home: &Path, now_unix: i64) -> Result<UninstallExecReport, String> {
+    crate::txn::check_now_unix(now_unix)?;
+    // Another kind of journal pending: recover neither, keep
+    // every journal for a human decision.
+    crate::txn::refuse_pending_journals(home, Some(crate::txn::JournalKind::Uninstall))?;
     let Some(txn) = read_journal(home)? else {
         return Ok(UninstallExecReport::default());
     };
@@ -458,8 +482,19 @@ mod tests {
     fn install_fixture(home: &Path, app: &str, version: &str) {
         let dir = home.join("install").join(app).join(version);
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("artifact.bin"), format!("bytes-{app}-{version}")).unwrap();
-        fs::write(dir.join("installed.txt"), "crabby-store-installed v1\n").unwrap();
+        let bytes = format!("bytes-{app}-{version}");
+        fs::write(dir.join("artifact.bin"), &bytes).unwrap();
+        // Full writer-shape marker naming this app+version.
+        fs::write(
+            dir.join("installed.txt"),
+            format!(
+                "crabby-store-installed v1\napp: {app}\nversion: {version}\n\
+                 sha256: {}\nsize: {}\nsource: test\n",
+                hex_encode(&foundation::crypto::sha256(bytes.as_bytes())),
+                bytes.len()
+            ),
+        )
+        .unwrap();
     }
 
     fn state_with(home: &Path, apps: &[(&str, &str)]) {
@@ -715,7 +750,16 @@ mod tests {
         let dir = outside.join("app.a").join("1.0.0");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("artifact.bin"), "outside-bytes").unwrap();
-        fs::write(dir.join("installed.txt"), "crabby-store-installed v1\n").unwrap();
+        fs::write(
+            dir.join("installed.txt"),
+            format!(
+                "crabby-store-installed v1\napp: app.a\nversion: 1.0.0\n\
+                 sha256: {}\nsize: {}\nsource: test\n",
+                hex_encode(&foundation::crypto::sha256(b"outside-bytes")),
+                b"outside-bytes".len()
+            ),
+        )
+        .unwrap();
         let mut state = StoreState::default();
         state.record_install("app.a", Version::parse("1.0.0").unwrap(), 100);
         save_state(&home, &state).unwrap();
@@ -734,5 +778,136 @@ mod tests {
         assert!(!uninstall_txn_path(&home).exists());
         let _ = fs::remove_dir_all(&home);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn marker_mismatch_refuses_whole_batch() {
+        // A present installed.txt must strictly parse naming
+        // the exact app+version being removed.
+        let home = temp_home("marker-mismatch");
+        state_with(&home, &[("app.a", "1.0.0")]);
+        let marker = home.join("install/app.a/1.0.0/installed.txt");
+        // Full writer shape, but naming another app.
+        let bytes = b"bytes-app.a-1.0.0";
+        fs::write(
+            &marker,
+            format!(
+                "crabby-store-installed v1\napp: app.b\nversion: 1.0.0\n\
+                 sha256: {}\nsize: {}\nsource: test\n",
+                hex_encode(&foundation::crypto::sha256(bytes)),
+                bytes.len()
+            ),
+        )
+        .unwrap();
+        let err = execute_uninstall_batch(
+            &home,
+            &["app.a".into()],
+            &[],
+            &[],
+            &UninstallPolicy::default(),
+            200,
+        )
+        .unwrap_err();
+        assert!(err.contains("marker"), "{err}");
+        assert!(home.join("install/app.a/1.0.0/artifact.bin").exists());
+        assert!(!uninstall_txn_path(&home).exists());
+        // A truncated marker refuses the same way.
+        fs::write(&marker, "crabby-store-installed v1\n").unwrap();
+        assert!(execute_uninstall_batch(
+            &home,
+            &["app.a".into()],
+            &[],
+            &[],
+            &UninstallPolicy::default(),
+            200,
+        )
+        .is_err());
+        assert!(home.join("install/app.a/1.0.0/artifact.bin").exists());
+        // The exact marker (or no marker) proceeds.
+        install_fixture(&home, "app.a", "1.0.0");
+        let report = execute_uninstall_batch(
+            &home,
+            &["app.a".into()],
+            &[],
+            &[],
+            &UninstallPolicy::default(),
+            200,
+        )
+        .unwrap();
+        assert_eq!(report.removed.len(), 1);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn cross_journal_exclusion_bounds_and_negative_now() {
+        let home = temp_home("cross");
+        state_with(&home, &[("app.a", "1.0.0")]);
+        // An install-batch journal blocks a fresh uninstall
+        // (this executor previously never checked for one).
+        let batch = crate::install_exec::install_batch_txn_path(&home);
+        fs::write(&batch, "planted\n").unwrap();
+        let err = execute_uninstall_batch(
+            &home,
+            &["app.a".into()],
+            &[],
+            &[],
+            &UninstallPolicy::default(),
+            200,
+        )
+        .unwrap_err();
+        assert!(err.contains("recover-install-batch"), "{err}");
+        assert!(home.join("install/app.a/1.0.0/artifact.bin").exists());
+        assert!(!uninstall_txn_path(&home).exists());
+        fs::remove_file(&batch).unwrap();
+        // A single-install journal blocks uninstall recovery
+        // even with no uninstall journal of its own.
+        let single = crate::txn::txn_path(&home);
+        fs::write(&single, "planted\n").unwrap();
+        let err = recover_uninstalls(&home, 200).unwrap_err();
+        assert!(err.contains("recover-installs"), "{err}");
+        fs::remove_file(&single).unwrap();
+        // Negative clock refuses before the journal is written.
+        let err = execute_uninstall_batch(
+            &home,
+            &["app.a".into()],
+            &[],
+            &[],
+            &UninstallPolicy::default(),
+            -1,
+        )
+        .unwrap_err();
+        assert!(err.contains("timestamp"), "{err}");
+        assert!(!uninstall_txn_path(&home).exists());
+        assert!(home.join("install/app.a/1.0.0/artifact.bin").exists());
+        // Journal decode bounds started-unix by the state epoch
+        // range even with a self-consistent fingerprint.
+        let late = UninstallTxn {
+            started_unix: crate::state::MAX_STATE_EPOCH + 1,
+            removals: vec![("app.a".into(), Version::parse("1.0.0").unwrap())],
+        };
+        assert!(UninstallTxn::decode(&late.encode()).is_err());
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_journal_still_counts_as_pending() {
+        // exists() would call this absent; symlink_metadata
+        // presence is the check.
+        let home = temp_home("dangling");
+        state_with(&home, &[("app.a", "1.0.0")]);
+        let batch = crate::install_exec::install_batch_txn_path(&home);
+        std::os::unix::fs::symlink(home.join("no-such-target"), &batch).unwrap();
+        assert!(execute_uninstall_batch(
+            &home,
+            &["app.a".into()],
+            &[],
+            &[],
+            &UninstallPolicy::default(),
+            200,
+        )
+        .is_err());
+        assert!(home.join("install/app.a/1.0.0/artifact.bin").exists());
+        let _ = fs::remove_dir_all(home);
     }
 }

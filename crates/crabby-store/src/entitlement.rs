@@ -297,7 +297,12 @@ impl AccessDecision {
 
 /// Evaluate entitlement access for one candidate version/channel
 /// at `now_unix`. Clock rollback cannot help: the effective
-/// time is `max(now, last_validated)`.
+/// time is `max(now, last_validated)`. The policy is validated
+/// here, not just by [`plan_update_access`]: a direct caller
+/// passing grace/warning days over the caps in
+/// [`EntitlementPolicy::validate`] gets a denial, never the
+/// over-cap grace (refuse rather than clamp, like the rest of
+/// this module).
 pub fn evaluate_entitlement(
     entitlement: &Entitlement,
     candidate: &Version,
@@ -305,6 +310,9 @@ pub fn evaluate_entitlement(
     policy: &EntitlementPolicy,
     now_unix: i64,
 ) -> AccessDecision {
+    if policy.validate().is_err() {
+        return AccessDecision::DeniedExpired;
+    }
     let now = match entitlement.last_validated_unix {
         Some(validated) => now_unix.max(validated),
         None => now_unix,
@@ -364,7 +372,7 @@ pub fn evaluate_entitlement(
         EntitlementState::Trial => {
             let days_left = entitlement
                 .ends_unix
-                .map(|ends| (ends - now).div_euclid(DAY) + 1)
+                .map(|ends| ends.saturating_sub(now).div_euclid(DAY) + 1)
                 .unwrap_or(0)
                 .max(0);
             AccessDecision::Trial { days_left }
@@ -417,7 +425,12 @@ pub enum ChannelResolution {
 /// Resolve the best offer for a device on `device_channel` with
 /// `installed` (None = fresh install, any acceptable offer is
 /// newer). Ties on version prefer the more stable channel;
-/// duplicate offers collapse. Bounded input.
+/// duplicate offers for one (channel, version) collapse to the
+/// most restrictive rollout, deterministically, whatever order
+/// they arrive in: a less restrictive duplicate (wider wave, or
+/// a security-critical flag bypassing the wave) must not widen
+/// the wave the publisher staged, and an invalid wave (over
+/// 100) is the most restrictive of all. Bounded input.
 pub fn resolve_channel(
     device_channel: &Channel,
     installed: Option<&Version>,
@@ -490,15 +503,38 @@ pub fn resolve_channel(
         Channel::Nightly => 1,
         Channel::Custom(_) => 0,
     };
+    // Effective wave width for duplicate collapse: an invalid
+    // percent defers everyone (narrowest), security-critical
+    // bypasses the wave (widest, 100), otherwise the stated
+    // percent. Lower is more restrictive and wins the tie, so
+    // input order can never widen a staged wave.
+    let effective_wave = |offer: &ChannelOffer| -> i32 {
+        if offer.rollout_percent > 100 {
+            -1
+        } else if offer.security_critical {
+            100
+        } else {
+            i32::from(offer.rollout_percent)
+        }
+    };
     let best = newer
         .into_iter()
         .max_by(|a, b| {
             a.version
                 .cmp(&b.version)
                 .then_with(|| stability(&a.channel).cmp(&stability(&b.channel)))
-                // Security-critical wins an exact tie: it is the
-                // same build with the wave bypassed.
-                .then_with(|| a.security_critical.cmp(&b.security_critical))
+                // Most restrictive duplicate wins (see above).
+                .then_with(|| effective_wave(b).cmp(&effective_wave(a)))
+                // Then non-security-critical, then the narrower
+                // stated wave, then channel name and version
+                // spelling: a total order, so equal offers
+                // resolve identically in any input order (two
+                // custom channels tie on stability, and `1.0`
+                // ties with `1.0.0`).
+                .then_with(|| b.security_critical.cmp(&a.security_critical))
+                .then_with(|| b.rollout_percent.cmp(&a.rollout_percent))
+                .then_with(|| b.channel.name().cmp(a.channel.name()))
+                .then_with(|| b.version.raw.cmp(&a.version.raw))
         })
         .expect("newer is non-empty");
     Ok(ChannelResolution::Resolved((*best).clone()))
@@ -698,10 +734,14 @@ pub fn plan_update_access(input: &UpdateAccessInput) -> Result<UpdateAccessPlan,
                     }
                 }
                 let wave = offer.rollout_percent;
-                if offer.security_critical && wave != 100 {
+                if offer.security_critical && wave < 100 {
                     reasons.push("security-critical update bypasses the rollout wave".into());
                 }
-                if wave > 100 && !offer.security_critical {
+                // An invalid wave is invalid even for a
+                // security-critical update: the bypass covers a
+                // real staged wave, not a malformed percent that
+                // no publisher policy could have signed off.
+                if wave > 100 {
                     UpdateAccessDecision::DeferInvalidRollout {
                         version: offer.version.clone(),
                         wave_percent: wave,
@@ -1197,15 +1237,146 @@ mod tests {
         i.device_channel = Channel::Beta;
         assert!(plan_update_access(&i).unwrap().decision.is_offer());
         // Invalid wave percent defers fail-closed instead of
-        // clamping to everyone; security-critical still
-        // bypasses the wave (never entitlement).
+        // clamping to everyone; security-critical bypasses a
+        // real wave, never an invalid percent.
         let mut i = input(EntitlementState::Owned);
         i.offers[0].rollout_percent = 200;
         let plan = plan_update_access(&i).unwrap();
         assert!(!plan.decision.is_offer(), "{plan:?}");
         assert!(plan.decision.label().contains("200"), "{plan:?}");
         i.offers[0].security_critical = true;
-        assert!(plan_update_access(&i).unwrap().decision.is_offer());
+        let plan = plan_update_access(&i).unwrap();
+        assert!(
+            matches!(
+                plan.decision,
+                UpdateAccessDecision::DeferInvalidRollout {
+                    wave_percent: 200,
+                    ..
+                }
+            ),
+            "{plan:?}"
+        );
+    }
+
+    #[test]
+    fn duplicate_offers_collapse_to_most_restrictive_rollout() {
+        let offer = |rollout_percent: u8, security_critical: bool| ChannelOffer {
+            channel: Channel::Stable,
+            version: v("2.0.0"),
+            rollout_percent,
+            security_critical,
+        };
+        let resolved = |offers: &[ChannelOffer]| match resolve_channel(
+            &Channel::Stable,
+            Some(&v("1.0.0")),
+            offers,
+        )
+        .unwrap()
+        {
+            ChannelResolution::Resolved(o) => o,
+            other => panic!("{other:?}"),
+        };
+        // A wider duplicate must not widen the staged wave, in
+        // either input order.
+        for offers in [
+            vec![offer(10, false), offer(100, false)],
+            vec![offer(100, false), offer(10, false)],
+        ] {
+            let o = resolved(&offers);
+            assert_eq!((o.rollout_percent, o.security_critical), (10, false));
+        }
+        // A security-critical duplicate bypasses the wave, so
+        // it is the less restrictive copy and loses.
+        for offers in [
+            vec![offer(10, false), offer(10, true)],
+            vec![offer(10, true), offer(0, true), offer(10, false)],
+        ] {
+            let o = resolved(&offers);
+            assert_eq!((o.rollout_percent, o.security_critical), (10, false));
+        }
+        // An invalid wave is most restrictive of all: it
+        // defers rather than letting a valid duplicate through.
+        let o = resolved(&[offer(10, false), offer(200, true)]);
+        assert_eq!(o.rollout_percent, 200);
+        // Deterministic across orders for exact duplicates and
+        // for version spellings that compare equal.
+        let mut a = offer(50, false);
+        a.version = v("2.0");
+        let b = offer(50, false);
+        assert_eq!(
+            resolved(&[a.clone(), b.clone()]).version.raw,
+            resolved(&[b, a]).version.raw
+        );
+        // End to end: the collapsed wave actually defers.
+        let mut i = input(EntitlementState::Owned);
+        i.offers = vec![offer(100, true), offer(0, false)];
+        i.offers.iter_mut().for_each(|o| o.version = v("1.1.0"));
+        assert!(matches!(
+            plan_update_access(&i).unwrap().decision,
+            UpdateAccessDecision::DeferRollout { .. }
+        ));
+    }
+
+    #[test]
+    fn evaluate_entitlement_validates_policy_internally() {
+        // Direct callers bypass plan_update_access's validate:
+        // over-cap grace must not be granted, and an over-cap
+        // warning window denies rather than clamping.
+        let mut ent = Entitlement::new("crabby-notes", EntitlementState::Owned);
+        ent.ends_unix = Some(NOW - DAY);
+        ent.last_validated_unix = Some(NOW - 10 * DAY);
+        let over_grace = EntitlementPolicy {
+            offline_grace_days: 100_000,
+            ..EntitlementPolicy::default()
+        };
+        assert_eq!(
+            evaluate_entitlement(&ent, &v("1.1.0"), &Channel::Stable, &over_grace, NOW),
+            AccessDecision::DeniedExpired
+        );
+        // The same facts inside the cap still get grace.
+        assert!(matches!(
+            evaluate_entitlement(
+                &ent,
+                &v("1.1.0"),
+                &Channel::Stable,
+                &EntitlementPolicy::default(),
+                NOW
+            ),
+            AccessDecision::OfflineGrace { .. }
+        ));
+        let over_warning = EntitlementPolicy {
+            expiry_warning_days: 366,
+            ..EntitlementPolicy::default()
+        };
+        let perpetual = Entitlement::new("crabby-notes", EntitlementState::Owned);
+        assert_eq!(
+            evaluate_entitlement(
+                &perpetual,
+                &v("1.1.0"),
+                &Channel::Stable,
+                &over_warning,
+                NOW
+            ),
+            AccessDecision::DeniedExpired
+        );
+    }
+
+    #[test]
+    fn trial_days_left_saturates_at_time_extremes() {
+        let mut ent = Entitlement::new("crabby-notes", EntitlementState::Trial);
+        ent.ends_unix = Some(i64::MAX);
+        // ends - now would overflow without saturating_sub.
+        let decision = evaluate_entitlement(
+            &ent,
+            &v("1.1.0"),
+            &Channel::Stable,
+            &EntitlementPolicy::default(),
+            i64::MIN,
+        );
+        assert!(
+            matches!(decision, AccessDecision::Trial { days_left } if days_left > 0),
+            "{decision:?}"
+        );
     }
 
     #[test]

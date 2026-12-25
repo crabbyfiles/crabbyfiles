@@ -284,8 +284,16 @@ pub struct LibraryAuditView {
 }
 
 pub struct AgentApi {
-    pub catalog: Catalog,
-    pub store: Store,
+    // Private on purpose: the catalog/store/permissions are
+    // reachable only through the permission-gated verbs below.
+    // A public field would let any holder of the facade read
+    // or mutate install state (or widen its own permissions)
+    // without can_read/can_control ever being consulted. No
+    // crate outside crabby-store touches these fields (the
+    // bus adapter uses `new`, `actions`, `catalog()` and the
+    // verbs), so nothing needs an accessor.
+    catalog: Catalog,
+    store: Store,
     /// Host-pinned Ed25519 public key; `None` = no installs.
     pinned_key: Option<[u8; 32]>,
     expected_channel: String,
@@ -307,7 +315,7 @@ pub struct AgentApi {
     /// (Leap-25); `None` = those verbs refuse, in-memory
     /// verbs unaffected.
     store_home: Option<PathBuf>,
-    pub permissions: AgentPermissions,
+    permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
 }
 
@@ -3314,7 +3322,15 @@ impl AgentApi {
         Ok(preview)
     }
 
+    /// The verb catalog, gated like every other read: without
+    /// `can_read` it is empty, rather than listing verbs (and
+    /// which control verbs would be allowed) to a facade that
+    /// may not read. Hosts that register descriptors construct
+    /// the facade with read permission, as the bus adapter does.
     pub fn actions(&self) -> Vec<ActionInfo> {
+        if !self.permissions.can_read {
+            return Vec::new();
+        }
         let read_reason = if self.permissions.can_read {
             "allowed".to_string()
         } else {
@@ -4155,21 +4171,66 @@ impl AgentApi {
     /// Verify a manifest file exactly as [`Self::load_manifest`]
     /// would — signature against the pinned key, channel,
     /// anti-rollback, future-dating — without accepting it or
-    /// changing any state. The bus adapter plans
+    /// changing any install state. The bus adapter plans
     /// `store.load_manifest` with this, so the approver sees
     /// the manifest identity (not just a path whose contents
     /// could be swapped after approval) and the host's
-    /// execute-time re-plan detects such a swap.
-    pub fn preview_manifest(&self, path: &Path, now: i64) -> Result<ManifestSummary, String> {
+    /// execute-time re-plan detects such a swap. Audited like
+    /// every other verb (success and refusal), hence `&mut`:
+    /// a preview reads a caller-named file against the pinned
+    /// key, and that probe belongs in the trail. The audit
+    /// detail names the manifest identity, not the path.
+    pub fn preview_manifest(&mut self, path: &Path, now: i64) -> Result<ManifestSummary, String> {
         if !self.permissions.can_read && !self.permissions.can_control {
+            self.log(
+                now,
+                "preview_manifest",
+                "refused: no read or control permission".into(),
+                false,
+                "no state changed",
+            );
             return Err("permission denied: agent may not read the catalog".into());
         }
         let Some(key) = self.pinned_key else {
+            self.log(
+                now,
+                "preview_manifest",
+                "refused: no pinned signing key".into(),
+                false,
+                "no state changed",
+            );
             return Err("permission denied: no pinned signing key configured by host".into());
         };
-        let manifest = load_signed_manifest_file(path, &key).map_err(|e| e.to_string())?;
-        self.check_manifest_acceptable(&manifest, now)?;
-        Ok(Self::manifest_summary(&manifest))
+        let manifest = match load_signed_manifest_file(path, &key) {
+            Ok(manifest) => manifest,
+            Err(e) => {
+                let detail = format!("refused: {e}");
+                self.log(now, "preview_manifest", detail, false, "no state changed");
+                return Err(e.to_string());
+            }
+        };
+        if let Err(e) = self.check_manifest_acceptable(&manifest, now) {
+            self.log(
+                now,
+                "preview_manifest",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let summary = Self::manifest_summary(&manifest);
+        self.log(
+            now,
+            "preview_manifest",
+            format!(
+                "previewed manifest channel {} generated {} ({} entries, sha256 {})",
+                summary.channel, summary.generated_at, summary.entries, summary.digest_hex
+            ),
+            true,
+            "read-only preview; nothing accepted",
+        );
+        Ok(summary)
     }
 
     /// Channel + anti-rollback + future-dating gate shared by
@@ -5131,7 +5192,14 @@ impl AgentApi {
         }
     }
 
+    /// The audit trail, gated like every other read: entries
+    /// name apps, paths and refusal reasons, so without
+    /// `can_read` this is empty (entries still accumulate
+    /// internally, so refusal counts stay honest).
     pub fn audit(&self) -> &[AuditEntry] {
+        if !self.permissions.can_read {
+            return &[];
+        }
         &self.audit
     }
 }
@@ -6704,6 +6772,72 @@ mod tests {
         let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
         assert!(names.contains(&"library_audit"));
         assert!(names.contains(&"reclaim_library"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn actions_and_audit_are_read_gated_and_preview_is_audited() {
+        // Without can_read the verb catalog and the audit
+        // trail are both empty, even after a refused verb has
+        // logged an entry internally.
+        let mut blind = AgentApi::new(
+            None,
+            "stable",
+            AgentPermissions {
+                can_read: false,
+                can_control: true,
+                require_confirmation: true,
+            },
+        );
+        assert!(blind.actions().is_empty());
+        assert!(blind.uninstall("com.crabbyfiles.files", false, 10).is_err());
+        assert!(blind.audit().is_empty());
+        assert_eq!(blind.audit.len(), 1, "entry still accumulates");
+        // With can_read both are visible.
+        let mut api = AgentApi::new(None, "stable", AgentPermissions::default());
+        assert!(!api.actions().is_empty());
+        assert!(api.uninstall("com.crabbyfiles.files", true, 10).is_err());
+        assert_eq!(api.audit().len(), 1);
+        // preview_manifest is audited on success and refusal,
+        // and accepts nothing.
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-store-agent-preview-audit-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let pubkey = foundation::verify::ed25519_public_key(&SEED);
+        let perms = AgentPermissions {
+            can_read: true,
+            can_control: true,
+            require_confirmation: true,
+        };
+        let mut api = AgentApi::new(Some(pubkey), "stable", perms);
+        let good = manifest_file(&dir, "2026-12-16T00:00:00Z", "stable");
+        let now = 1_797_379_200 + 300;
+        api.preview_manifest(&good, now).unwrap();
+        assert!(api.verified_manifest_summary().is_none());
+        assert!(
+            api.audit()
+                .iter()
+                .any(|e| e.action == "preview_manifest" && e.ok),
+            "{:?}",
+            api.audit()
+        );
+        assert!(api
+            .preview_manifest(&dir.join("missing.txt"), now + 1)
+            .is_err());
+        assert!(
+            api.audit()
+                .iter()
+                .any(|e| e.action == "preview_manifest" && !e.ok),
+            "{:?}",
+            api.audit()
+        );
+        // No pinned key: refusal is audited too.
+        let mut keyless = AgentApi::new(None, "stable", perms);
+        assert!(keyless.preview_manifest(&good, now).is_err());
+        assert_eq!(keyless.audit().len(), 1);
+        assert!(!keyless.audit()[0].ok);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

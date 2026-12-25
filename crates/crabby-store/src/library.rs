@@ -54,6 +54,16 @@ use std::path::{Path, PathBuf};
 use crate::state::StoreState;
 use crate::{format_bytes, hex_encode, Manifest, Version, MAX_ARTIFACT_BYTES};
 
+/// Global audit bounds: a planted store home must not make the
+/// audit scan/hash without limit. Hitting a bound yields an
+/// explicit truncation finding (see `audit_library_capped`),
+/// never a silently partial report presented as complete.
+pub const MAX_AUDIT_FINDINGS: usize = 65_536;
+/// Total artifact bytes one audit will hash (each artifact is
+/// already capped by `MAX_ARTIFACT_BYTES`).
+pub const MAX_AUDIT_HASH_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+const MAX_MARKER_BYTES: u64 = 64 * 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArtifactLocation {
     Installed,
@@ -382,15 +392,73 @@ fn parse_marker(text: &str, header: &str) -> Result<(String, Version, String, u6
     }
 }
 
+/// Open once, refusing to follow a final symlink and refusing
+/// to block on a FIFO/device swapped in at the path
+/// (`O_NOFOLLOW | O_NONBLOCK` on Unix; std exposes no
+/// constants, so the platform values are spelled out, as
+/// elsewhere in the tree). The regular-file check is an
+/// `fstat` on the opened handle, so the inode checked is the
+/// inode read — no stat-then-open race, no FIFO hang.
+fn open_regular_file(path: &Path) -> Result<fs::File, String> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
+        options.custom_flags(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK (BSD)
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        )))]
+        options.custom_flags(0o400_000 | 0o4_000); // O_NOFOLLOW | O_NONBLOCK (Linux)
+    }
+    let file = options.open(path).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("not a regular file (FIFO/device/directory refused)".into());
+    }
+    Ok(file)
+}
+
+/// Bounded marker read through the same single open: at most
+/// `MAX_MARKER_BYTES + 1` bytes are ever read, so an oversized
+/// or non-regular marker is refused, never slurped or hung on.
+fn read_marker(path: &Path) -> Result<String, String> {
+    let file = open_regular_file(path)?;
+    let mut buf = Vec::new();
+    file.take(MAX_MARKER_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() as u64 > MAX_MARKER_BYTES {
+        return Err("marker too large".into());
+    }
+    String::from_utf8(buf).map_err(|_| "marker is not UTF-8".to_string())
+}
+
 /// Streaming SHA-256 + length, so auditing a 512 MiB artifact does
-/// not load it into memory.
+/// not load it into memory. Bounded at `MAX_ARTIFACT_BYTES + 1`
+/// bytes read even if the file grows after the `fstat`.
 fn hash_file(path: &Path) -> Result<(String, u64), String> {
-    let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let file = open_regular_file(path)?;
+    if file.metadata().map(|m| m.len()).unwrap_or(0) > MAX_ARTIFACT_BYTES {
+        return Err("artifact exceeds the size cap; not hashed".into());
+    }
+    let mut limited = file.take(MAX_ARTIFACT_BYTES + 1);
     let mut hasher = foundation::crypto::Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut len = 0u64;
     loop {
-        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        let n = limited.read(&mut buf).map_err(|e| e.to_string())?;
         if n == 0 {
             break;
         }
@@ -410,24 +478,34 @@ fn audit_version_dir(
     dir: &Path,
     state: &StoreState,
     manifest: Option<&Manifest>,
+    hash_budget: &mut u64,
 ) -> LibraryFinding {
     let mut unknown_files = Vec::new();
     let mut artifact: Option<PathBuf> = None;
     let mut marker: Option<PathBuf> = None;
     let mut symlink = false;
+    // FIFO/device/directory where artifact.bin or the marker
+    // belongs: refused unread (never opened, so never hung on)
+    // and never reclaimable.
+    let mut non_regular = false;
     match sorted_entries(dir) {
         Ok(entries) => {
             for (name, path) in entries {
-                let is_symlink = fs::symlink_metadata(&path)
+                let meta = fs::symlink_metadata(&path).ok();
+                let is_symlink = meta
+                    .as_ref()
                     .map(|m| m.file_type().is_symlink())
                     .unwrap_or(false);
+                let is_regular = meta.as_ref().map(|m| m.is_file()).unwrap_or(false);
                 match name.as_str() {
                     "artifact.bin" => {
                         symlink |= is_symlink;
+                        non_regular |= !is_symlink && !is_regular;
                         artifact = Some(path);
                     }
                     n if n == location.marker_name() => {
                         symlink |= is_symlink;
+                        non_regular |= !is_symlink && !is_regular;
                         marker = Some(path);
                     }
                     _ => unknown_files.push(name),
@@ -459,26 +537,24 @@ fn audit_version_dir(
 
     let integrity = if symlink {
         Integrity::SymlinkRefused
+    } else if non_regular {
+        Integrity::Unknown(
+            "artifact.bin or marker is not a regular file (FIFO/device refused, not read)".into(),
+        )
     } else if artifact.is_none() {
         Integrity::MissingArtifact
     } else if marker.is_none() {
         Integrity::MissingMarker
     } else {
         let marker_path = marker.unwrap();
-        let parsed = fs::symlink_metadata(&marker_path)
-            .map_err(|e| e.to_string())
-            .and_then(|m| {
-                if m.len() > 64 * 1024 {
-                    Err("marker too large".to_string())
-                } else {
-                    fs::read_to_string(&marker_path).map_err(|e| e.to_string())
-                }
-            })
+        let parsed = read_marker(&marker_path)
             .and_then(|text| parse_marker(&text, location.marker_header()));
         match parsed {
             Err(why) => Integrity::BadMarker(why),
             Ok((m_app, m_version, m_sha, m_size)) => {
-                if m_app != app_id || m_version != *version {
+                // App ids are directory names: a case variant is
+                // the same app on case-insensitive filesystems.
+                if !m_app.eq_ignore_ascii_case(app_id) || m_version != *version {
                     Integrity::BadMarker(format!(
                         "marker is for {m_app} v{m_version}, directory is {app_id} v{version}"
                     ))
@@ -487,14 +563,20 @@ fn audit_version_dir(
                         "artifact is {} over the size cap; not hashed",
                         format_bytes(size_bytes)
                     ))
+                } else if size_bytes > *hash_budget {
+                    Integrity::Unknown(format!(
+                        "audit hash budget ({} total) exhausted; artifact not hashed",
+                        format_bytes(MAX_AUDIT_HASH_BYTES)
+                    ))
                 } else {
+                    *hash_budget -= size_bytes;
                     match hash_file(artifact.as_ref().unwrap()) {
                         Err(e) => Integrity::Corrupt(format!("cannot read artifact: {e}")),
                         Ok((actual_sha, actual_size)) => {
                             let signed = manifest.and_then(|m| {
-                                m.entries
-                                    .iter()
-                                    .find(|e| e.app_id == app_id && e.version == *version)
+                                m.entries.iter().find(|e| {
+                                    e.app_id.eq_ignore_ascii_case(app_id) && e.version == *version
+                                })
                             });
                             if actual_size != m_size || actual_sha != m_sha {
                                 Integrity::Corrupt(format!(
@@ -525,25 +607,28 @@ fn audit_version_dir(
         }
     };
 
-    let current = state.installed.get(app_id);
+    // Case-insensitive current-install match: on a
+    // case-insensitive filesystem `COM.EXAMPLE.APP/1.0.0` IS the
+    // current install of `com.example.app`, and classifying it
+    // superseded/orphan would make reclaim delete the live
+    // install. (State decode already refuses case-variant
+    // duplicates, so at most one entry can match.)
+    let current = state
+        .installed
+        .iter()
+        .find(|(id, _)| id.eq_ignore_ascii_case(app_id))
+        .map(|(_, v)| v);
+    let refused = symlink || non_regular;
     let (role, reclaimable) = match location {
         ArtifactLocation::Installed => match current {
             Some(v) if v == version => (ArtifactRole::Current, false),
-            Some(_) => (
-                ArtifactRole::Superseded,
-                integrity != Integrity::SymlinkRefused,
-            ),
-            None => (ArtifactRole::Orphan, integrity != Integrity::SymlinkRefused),
+            Some(_) => (ArtifactRole::Superseded, !refused),
+            None => (ArtifactRole::Orphan, !refused),
         },
         ArtifactLocation::Staged => {
             if current == Some(version) {
-                (
-                    ArtifactRole::StagedRedundant,
-                    integrity != Integrity::SymlinkRefused,
-                )
-            } else if integrity.is_ok() {
-                (ArtifactRole::StagedPending, false)
-            } else if integrity == Integrity::SymlinkRefused {
+                (ArtifactRole::StagedRedundant, !refused)
+            } else if integrity.is_ok() || refused {
                 (ArtifactRole::StagedPending, false)
             } else {
                 (ArtifactRole::StagedUnusable, true)
@@ -569,84 +654,154 @@ fn audit_version_dir(
 /// state and an optional signature-verified manifest. Read-only;
 /// missing roots are simply empty (state-claimed installs under
 /// them are still reported missing). Never follows symlinks.
+///
+/// Globally bounded: at most [`MAX_AUDIT_FINDINGS`] findings /
+/// scanned app+version entries and [`MAX_AUDIT_HASH_BYTES`]
+/// hashed. Exceeding a bound appends an explicit
+/// `<audit-truncated>` unknown finding (needs attention, never
+/// reclaimable) instead of silently presenting a partial scan
+/// as complete; reclaim refuses to act on a truncated audit.
 pub fn audit_library(home: &Path, state: &StoreState, manifest: Option<&Manifest>) -> LibraryAudit {
+    audit_library_capped(
+        home,
+        state,
+        manifest,
+        MAX_AUDIT_FINDINGS,
+        MAX_AUDIT_HASH_BYTES,
+    )
+}
+
+fn push_capped(
+    findings: &mut Vec<LibraryFinding>,
+    cap: usize,
+    truncated: &mut bool,
+    finding: LibraryFinding,
+) {
+    // Reserve the last slot for the truncation finding itself.
+    if findings.len() >= cap.saturating_sub(1) {
+        *truncated = true;
+    } else {
+        findings.push(finding);
+    }
+}
+
+fn audit_library_capped(
+    home: &Path,
+    state: &StoreState,
+    manifest: Option<&Manifest>,
+    cap: usize,
+    hash_budget_total: u64,
+) -> LibraryAudit {
+    let cap = cap.max(2);
     let mut findings = Vec::new();
-    for location in [ArtifactLocation::Installed, ArtifactLocation::Staged] {
+    let mut truncated = false;
+    let mut scanned: usize = 0;
+    let mut hash_budget = hash_budget_total;
+    'locations: for location in [ArtifactLocation::Installed, ArtifactLocation::Staged] {
         let root = home.join(location.root_name());
         let Ok(root_meta) = fs::symlink_metadata(&root) else {
             continue; // no root yet: nothing on disk to audit
         };
         if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
-            findings.push(unknown_finding(
-                location,
-                "-",
-                location.root_name(),
-                root,
-                Integrity::SymlinkRefused,
-            ));
+            push_capped(
+                &mut findings,
+                cap,
+                &mut truncated,
+                unknown_finding(
+                    location,
+                    "-",
+                    location.root_name(),
+                    root,
+                    Integrity::SymlinkRefused,
+                ),
+            );
             continue;
         }
         let apps = match sorted_entries(&root) {
             Ok(apps) => apps,
             Err(e) => {
-                findings.push(unknown_finding(
-                    location,
-                    "-",
-                    location.root_name(),
-                    root,
-                    Integrity::Unknown(e),
-                ));
+                push_capped(
+                    &mut findings,
+                    cap,
+                    &mut truncated,
+                    unknown_finding(
+                        location,
+                        "-",
+                        location.root_name(),
+                        root,
+                        Integrity::Unknown(e),
+                    ),
+                );
                 continue;
             }
         };
         for (app_id, app_dir) in apps {
+            scanned = scanned.saturating_add(1);
+            if scanned > cap {
+                truncated = true;
+                break 'locations;
+            }
             let meta = fs::symlink_metadata(&app_dir).ok();
             if !safe_name(&app_id)
                 || meta.as_ref().map(|m| m.file_type().is_symlink()) == Some(true)
                 || meta.as_ref().map(|m| m.is_dir()) != Some(true)
             {
-                findings.push(unknown_finding(
-                    location,
-                    &app_id,
-                    &app_id,
-                    app_dir,
-                    if meta.map(|m| m.file_type().is_symlink()) == Some(true) {
-                        Integrity::SymlinkRefused
-                    } else {
-                        Integrity::Unknown("not an app directory".into())
-                    },
-                ));
+                push_capped(
+                    &mut findings,
+                    cap,
+                    &mut truncated,
+                    unknown_finding(
+                        location,
+                        &app_id,
+                        &app_id,
+                        app_dir,
+                        if meta.map(|m| m.file_type().is_symlink()) == Some(true) {
+                            Integrity::SymlinkRefused
+                        } else {
+                            Integrity::Unknown("not an app directory".into())
+                        },
+                    ),
+                );
                 continue;
             }
             let versions = match sorted_entries(&app_dir) {
                 Ok(v) => v,
                 Err(e) => {
-                    findings.push(unknown_finding(
-                        location,
-                        &app_id,
-                        &app_id,
-                        app_dir,
-                        Integrity::Unknown(e),
-                    ));
+                    push_capped(
+                        &mut findings,
+                        cap,
+                        &mut truncated,
+                        unknown_finding(location, &app_id, &app_id, app_dir, Integrity::Unknown(e)),
+                    );
                     continue;
                 }
             };
             for (name, dir) in versions {
+                scanned = scanned.saturating_add(1);
+                if scanned > cap {
+                    truncated = true;
+                    break 'locations;
+                }
                 let meta = fs::symlink_metadata(&dir).ok();
                 if meta.as_ref().map(|m| m.file_type().is_symlink()) == Some(true)
                     || meta.as_ref().map(|m| m.is_dir()) != Some(true)
                 {
-                    findings.push(unknown_finding(
-                        location,
-                        &app_id,
-                        &name,
-                        dir,
-                        if meta.map(|m| m.file_type().is_symlink()) == Some(true) {
-                            Integrity::SymlinkRefused
-                        } else {
-                            Integrity::Unknown("not a version directory".into())
-                        },
-                    ));
+                    push_capped(
+                        &mut findings,
+                        cap,
+                        &mut truncated,
+                        unknown_finding(
+                            location,
+                            &app_id,
+                            &name,
+                            dir,
+                            if meta.map(|m| m.file_type().is_symlink()) == Some(true) {
+                                Integrity::SymlinkRefused
+                            } else {
+                                Integrity::Unknown("not a version directory".into())
+                            },
+                        ),
+                    );
                     continue;
                 }
                 // Empty version directories are residue of
@@ -655,43 +810,93 @@ pub fn audit_library(home: &Path, state: &StoreState, manifest: Option<&Manifest
                 if sorted_entries(&dir).map(|e| e.is_empty()).unwrap_or(false) {
                     continue;
                 }
-                match Version::parse(&name).filter(|v| v.raw == name) {
-                    Some(version) => findings.push(audit_version_dir(
-                        location, &app_id, &version, &dir, state, manifest,
-                    )),
-                    None => findings.push(unknown_finding(
+                let finding = match Version::parse(&name).filter(|v| v.raw == name) {
+                    Some(version) => audit_version_dir(
+                        location,
+                        &app_id,
+                        &version,
+                        &dir,
+                        state,
+                        manifest,
+                        &mut hash_budget,
+                    ),
+                    None => unknown_finding(
                         location,
                         &app_id,
                         &name,
                         dir,
                         Integrity::Unknown("directory name is not a version".into()),
-                    )),
+                    ),
+                };
+                push_capped(&mut findings, cap, &mut truncated, finding);
+                if truncated {
+                    break 'locations;
                 }
             }
         }
     }
 
-    // Persisted installs with no directory at all: the state file
-    // claims bytes that are not there.
-    for (app_id, version) in &state.installed {
-        let present = findings.iter().any(|f| {
-            f.location == ArtifactLocation::Installed
-                && &f.app_id == app_id
-                && f.version.as_ref() == Some(version)
-        });
-        if !present {
-            findings.push(LibraryFinding {
-                location: ArtifactLocation::Installed,
-                app_id: app_id.clone(),
-                version: Some(version.clone()),
-                entry_name: version.raw.clone(),
-                path: home.join("install").join(app_id).join(&version.raw),
-                size_bytes: 0,
-                role: ArtifactRole::MissingCurrent,
-                integrity: Integrity::MissingArtifact,
-                reclaimable: false,
-                unknown_files: Vec::new(),
-            });
+    if truncated {
+        findings.push(unknown_finding(
+            ArtifactLocation::Installed,
+            "-",
+            "<audit-truncated>",
+            home.to_path_buf(),
+            Integrity::Unknown(format!(
+                "audit truncated at the global cap ({cap} findings/entries scanned, {} hash budget);                  this report is incomplete and reclaim will refuse it",
+                format_bytes(hash_budget_total)
+            )),
+        ));
+    } else {
+        // Persisted installs with no directory at all: the state
+        // file claims bytes that are not there. Case-insensitive
+        // app match, like role classification. Indexed so this
+        // is not findings x installed.
+        let present: std::collections::HashSet<(String, [u64; 3], Vec<String>)> = findings
+            .iter()
+            .filter(|f| f.location == ArtifactLocation::Installed)
+            .filter_map(|f| {
+                f.version
+                    .as_ref()
+                    .map(|v| (f.app_id.to_ascii_lowercase(), v.parts, v.prerelease.clone()))
+            })
+            .collect();
+        for (app_id, version) in &state.installed {
+            let key = (
+                app_id.to_ascii_lowercase(),
+                version.parts,
+                version.prerelease.clone(),
+            );
+            if !present.contains(&key) {
+                push_capped(
+                    &mut findings,
+                    cap,
+                    &mut truncated,
+                    LibraryFinding {
+                        location: ArtifactLocation::Installed,
+                        app_id: app_id.clone(),
+                        version: Some(version.clone()),
+                        entry_name: version.raw.clone(),
+                        path: home.join("install").join(app_id).join(&version.raw),
+                        size_bytes: 0,
+                        role: ArtifactRole::MissingCurrent,
+                        integrity: Integrity::MissingArtifact,
+                        reclaimable: false,
+                        unknown_files: Vec::new(),
+                    },
+                );
+            }
+        }
+        if truncated {
+            findings.push(unknown_finding(
+                ArtifactLocation::Installed,
+                "-",
+                "<audit-truncated>",
+                home.to_path_buf(),
+                Integrity::Unknown(format!(
+                    "audit truncated at the global cap ({cap} findings); this report is incomplete"
+                )),
+            ));
         }
     }
 
@@ -754,7 +959,37 @@ pub fn reclaim_library(
 ) -> ReclaimReport {
     let audit = audit_library(home, state, manifest);
     let mut report = ReclaimReport::default();
+    // A truncated audit is an incomplete picture; never delete
+    // on its basis.
+    if audit
+        .findings
+        .iter()
+        .any(|f| f.entry_name == "<audit-truncated>")
+    {
+        report
+            .failures
+            .push("audit truncated at the global cap; reclaim refused".into());
+        return report;
+    }
     for finding in audit.findings.iter().filter(|f| f.reclaimable) {
+        // Defense in depth, independent of audit classification:
+        // an installed directory that case-insensitively matches
+        // the current install (same app, same version) is the
+        // live install on a case-insensitive filesystem and is
+        // never removed, however it was classified.
+        if finding.location == ArtifactLocation::Installed
+            && state.installed.iter().any(|(id, v)| {
+                id.eq_ignore_ascii_case(&finding.app_id) && finding.version.as_ref() == Some(v)
+            })
+        {
+            report.failures.push(format!(
+                "{} v{} ({}): matches the current install (case-insensitive), skipped",
+                finding.app_id,
+                finding.entry_name,
+                finding.location.label()
+            ));
+            continue;
+        }
         let label = format!(
             "{} v{} ({})",
             finding.app_id,
@@ -1117,6 +1352,108 @@ mod tests {
         let audit = audit_library(&home, &state, None);
         assert_eq!(audit.findings[0].integrity, Integrity::MissingMarker);
         assert!(audit.findings[0].needs_attention());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn case_variant_directory_is_the_current_install_never_reclaimed() {
+        let home = home("case-variant");
+        let app = "com.crabbyfiles.files";
+        install(&home, &entry(app, "0.1.4", b"new"), b"new");
+        // Same install under a case-variant directory name: on a
+        // case-insensitive filesystem this IS the current
+        // install, so it must classify Current (marker app id
+        // is the lowercase spelling), not orphan/superseded.
+        fs::rename(
+            home.join("install").join(app),
+            home.join("install/COM.CRABBYFILES.FILES"),
+        )
+        .unwrap();
+        let mut state = StoreState::default();
+        state.record_install(app, v("0.1.4"), 100);
+        let audit = audit_library(&home, &state, None);
+        assert_eq!(audit.findings.len(), 1, "{audit:?}");
+        let f = &audit.findings[0];
+        assert_eq!(f.role, ArtifactRole::Current);
+        assert_eq!(f.integrity, Integrity::SelfConsistent);
+        assert!(!f.reclaimable);
+        let report = reclaim_library(&home, &state, None);
+        assert!(report.removed.is_empty(), "{report:?}");
+        assert!(home
+            .join("install/COM.CRABBYFILES.FILES/0.1.4/artifact.bin")
+            .is_file());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_artifact_and_marker_are_refused_not_hung_on() {
+        let home = home("fifo");
+        let app = "com.crabbyfiles.files";
+        install(&home, &entry(app, "0.1.3", b"old"), b"old");
+        install(&home, &entry(app, "0.1.4", b"new"), b"new");
+        let mkfifo = |path: &Path| {
+            fs::remove_file(path).unwrap();
+            assert!(std::process::Command::new("mkfifo")
+                .arg(path)
+                .status()
+                .unwrap()
+                .success());
+        };
+        // Superseded artifact replaced by a FIFO, current marker
+        // replaced by a FIFO: audit must refuse both promptly
+        // (this test completing at all is the no-hang proof)
+        // and reclaim must not touch either.
+        mkfifo(&home.join("install").join(app).join("0.1.3/artifact.bin"));
+        mkfifo(&home.join("install").join(app).join("0.1.4/installed.txt"));
+        let mut state = StoreState::default();
+        state.record_install(app, v("0.1.4"), 100);
+        let audit = audit_library(&home, &state, None);
+        for f in &audit.findings {
+            assert!(matches!(f.integrity, Integrity::Unknown(_)), "{f:?}");
+            assert!(!f.reclaimable, "{f:?}");
+        }
+        assert_eq!(audit.attention_count(), 1, "{audit:?}"); // current only
+        let report = reclaim_library(&home, &state, None);
+        assert!(report.removed.is_empty(), "{report:?}");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn global_cap_truncates_honestly_and_hash_budget_is_enforced() {
+        let home = home("cap");
+        for i in 0..6 {
+            fs::create_dir_all(home.join(format!("install/com.example.app{i}/not-a-version")))
+                .unwrap();
+            fs::write(
+                home.join(format!("install/com.example.app{i}/not-a-version/x")),
+                b"x",
+            )
+            .unwrap();
+        }
+        let state = StoreState::default();
+        let audit = audit_library_capped(&home, &state, None, 4, MAX_AUDIT_HASH_BYTES);
+        assert!(audit.findings.len() <= 4, "{audit:?}");
+        let trunc = audit
+            .findings
+            .iter()
+            .find(|f| f.entry_name == "<audit-truncated>")
+            .expect("honest truncation finding");
+        assert!(trunc.needs_attention() && !trunc.reclaimable);
+        let _ = fs::remove_dir_all(&home);
+
+        // Hash budget: a current artifact over the remaining
+        // budget is reported unhashed, never verified.
+        let home = self::home("hash-budget");
+        let app = "com.crabbyfiles.files";
+        install(&home, &entry(app, "0.1.4", b"new-bytes"), b"new-bytes");
+        let mut state = StoreState::default();
+        state.record_install(app, v("0.1.4"), 100);
+        let audit = audit_library_capped(&home, &state, None, MAX_AUDIT_FINDINGS, 0);
+        let f = &audit.findings[0];
+        assert_eq!(f.role, ArtifactRole::Current);
+        assert!(matches!(f.integrity, Integrity::Unknown(_)), "{f:?}");
+        assert!(f.needs_attention() && !f.reclaimable);
         let _ = fs::remove_dir_all(&home);
     }
 
