@@ -235,9 +235,10 @@ const ICON_EXTENSIONS: [&str; 5] = ["png", "svg", "ico", "icns", "webp"];
 
 /// Pure (no filesystem access) validation of a user/agent-supplied
 /// image path. Rules, all deliberate:
-/// * absolute (`/…`, `C:\…`, `\\server\…`) or `~/…` only — a relative
+/// * absolute (`/…`, `C:\…`) or `~/…` only — a relative
 ///   path would mean different files depending on the shell's CWD;
-/// * no `..` component, no URL scheme, no control characters — an
+/// * no UNC/network prefix (`//host/…`, `\\host\…`), no `..`
+///   component, no URL scheme, no control characters — an
 ///   agent must not be able to point the wallpaper at a network fetch
 ///   or walk out of a folder the user picked;
 /// * extension must be an image type the shell can plausibly decode.
@@ -282,12 +283,24 @@ pub fn validate_image_path(
         );
         return;
     }
+    // UNC/network paths (`//host/share`, `\\host\share`, and the
+    // mixed-slash spellings) are not local files: accepting one
+    // would let a wallpaper/icon point at a network fetch.
+    if p.starts_with("//") || p.starts_with("\\\\") || p.starts_with("/\\") || p.starts_with("\\/")
+    {
+        err(
+            errors,
+            field,
+            "network_path",
+            "network (UNC) paths are not allowed; pick a local file".into(),
+        );
+        return;
+    }
     let windows_abs = p.len() >= 3
         && p.as_bytes()[0].is_ascii_alphabetic()
         && p.as_bytes()[1] == b':'
         && (p.as_bytes()[2] == b'\\' || p.as_bytes()[2] == b'/');
-    let absolute =
-        p.starts_with('/') || p.starts_with("~/") || p.starts_with("\\\\") || windows_abs;
+    let absolute = p.starts_with('/') || p.starts_with("~/") || windows_abs;
     if !absolute {
         err(
             errors,
@@ -327,16 +340,24 @@ pub fn validate_image_path(
 
 /// Folder variant (slideshow source): same path rules, no extension.
 pub fn validate_folder_path(errors: &mut Vec<ValidationError>, field: &'static str, path: &str) {
+    // An empty folder (or bare "~") is not a slideshow source
+    // (proof26): probing "/.crabby-probe.png" made it validate.
+    let folder = path.trim().trim_end_matches(['/', '\\']);
+    if folder.is_empty() || folder == "~" {
+        err(errors, field, "empty_path", "folder path is empty".into());
+        return;
+    }
     // Reuse the image checks by probing with a dummy image suffix,
-    // then drop the extension error if that is all that fired.
-    let probe = format!(
-        "{}/.crabby-probe.png",
-        path.trim().trim_end_matches(['/', '\\'])
-    );
+    // then drop only the extension error this probe added — never
+    // a pre-existing error from an earlier field (proof26).
+    let probe = format!("{folder}/.crabby-probe.png");
     let before = errors.len();
     validate_image_path(errors, field, &probe, false);
-    errors.retain(|e| e.code != "bad_extension");
-    let _ = before;
+    let kept: Vec<ValidationError> = errors
+        .drain(before..)
+        .filter(|e| e.code != "bad_extension")
+        .collect();
+    errors.extend(kept);
 }
 
 /// Honest existence readout (the only filesystem touch in validation
@@ -2341,7 +2362,15 @@ impl PersonalizationSettings {
     /// The result is *not* validated here; call [`Self::validate`].
     pub fn from_key_values<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
         let mut s = PersonalizationSettings::default();
+        // Duplicate keys: first value wins (proof30), so an
+        // appended duplicate cannot expose lock-screen
+        // notifications / recent apps or disable reduce-motion.
+        let mut seen_keys: Vec<&str> = Vec::new();
         for (key, value) in pairs {
+            if seen_keys.contains(&key) {
+                continue;
+            }
+            seen_keys.push(key);
             let v = value.trim();
             match key {
                 "personalization.theme" => {
@@ -2433,17 +2462,22 @@ impl PersonalizationSettings {
                     s.taskbar.show_clock = parse_bool(v, s.taskbar.show_clock)
                 }
                 "personalization.taskbar.pins" => {
-                    s.taskbar.pins = v
-                        .split(';')
-                        .filter(|e| !e.trim().is_empty())
-                        .filter_map(|e| {
-                            let (id, label) = e.split_once('=')?;
-                            Some(PinnedApp {
-                                app_id: id.trim().to_string(),
-                                label: label.trim().to_string(),
-                            })
-                        })
-                        .collect();
+                    // Duplicate pin identities: first wins
+                    // (proof30); validate() flags twins, so the
+                    // parser must not manufacture them.
+                    let mut pins: Vec<PinnedApp> = Vec::new();
+                    for e in v.split(';').filter(|e| !e.trim().is_empty()) {
+                        if let Some((id, label)) = e.split_once('=') {
+                            let id = id.trim().to_string();
+                            if !pins.iter().any(|p| p.app_id == id) {
+                                pins.push(PinnedApp {
+                                    app_id: id,
+                                    label: label.trim().to_string(),
+                                });
+                            }
+                        }
+                    }
+                    s.taskbar.pins = pins;
                 }
                 "personalization.font.family" if !v.is_empty() => s.font.family = v.to_string(),
                 "personalization.font.monospace_family" if !v.is_empty() => {
@@ -2525,21 +2559,25 @@ impl PersonalizationSettings {
                     s.effects.reduce_motion = parse_bool(v, s.effects.reduce_motion)
                 }
                 "personalization.app_overrides" => {
-                    s.app_overrides = v
-                        .split(';')
-                        .filter(|e| !e.trim().is_empty())
-                        .filter_map(|e| {
-                            let mut parts = e.splitn(3, ':');
-                            let app_id = parts.next()?.trim().to_string();
-                            let theme = parts.next().and_then(ThemeMode::parse);
-                            let accent = parts.next().and_then(Accent::parse_config);
-                            Some(AppThemeOverride {
+                    // Duplicate override identities: first wins
+                    // (proof30), like pins above.
+                    let mut overrides: Vec<AppThemeOverride> = Vec::new();
+                    for e in v.split(';').filter(|e| !e.trim().is_empty()) {
+                        let mut parts = e.splitn(3, ':');
+                        let Some(app_id) = parts.next().map(|p| p.trim().to_string()) else {
+                            continue;
+                        };
+                        let theme = parts.next().and_then(ThemeMode::parse);
+                        let accent = parts.next().and_then(Accent::parse_config);
+                        if !overrides.iter().any(|o| o.app_id == app_id) {
+                            overrides.push(AppThemeOverride {
                                 app_id,
                                 theme,
                                 accent,
-                            })
-                        })
-                        .collect();
+                            });
+                        }
+                    }
+                    s.app_overrides = overrides;
                 }
                 _ => {}
             }
@@ -6938,5 +6976,112 @@ mod exec_tests {
         );
         assert_eq!(out.status, ExecStatus::Failed);
         assert!(out.message.contains("1/5 applied"), "{}", out.message);
+    }
+}
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_wallpaper_unc_network_path_is_not_a_local_file() {
+        for path in [
+            "//evil.example/share/wall.png",
+            r"\\evil.example\share\wall.png",
+        ] {
+            let mut errors = Vec::new();
+            validate_image_path(&mut errors, "wallpaper", path, false);
+            assert!(!errors.is_empty(), "UNC/network path accepted: {path}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_folder_validation_keeps_prior_errors_and_rejects_empty() {
+        let mut errors = vec![ValidationError {
+            field: "wallpaper",
+            code: "bad_extension",
+            message: "earlier field".into(),
+        }];
+        validate_folder_path(&mut errors, "slideshow_folder", "~/Pictures/Wallpapers");
+        assert_eq!(
+            errors.len(),
+            1,
+            "folder validation erased a pre-existing bad_extension error"
+        );
+        assert_eq!(errors[0].field, "wallpaper");
+        for empty in ["", "~", "   "] {
+            let mut errors = Vec::new();
+            validate_folder_path(&mut errors, "slideshow_folder", empty);
+            assert!(
+                !errors.is_empty(),
+                "empty folder {empty:?} validated as a slideshow source"
+            );
+        }
+    }
+    #[test]
+    fn proof30_duplicate_lock_and_start_privacy_first_wins() {
+        let s = PersonalizationSettings::from_key_values([
+            ("personalization.lock_screen.show_notifications", "false"),
+            ("personalization.lock_screen.show_notifications", "true"),
+            ("personalization.start.show_recent_apps", "false"),
+            ("personalization.start.show_recent_apps", "true"),
+            ("personalization.start.show_recommended_files", "false"),
+            ("personalization.start.show_recommended_files", "true"),
+        ]);
+        assert!(
+            !s.lock_screen.show_notifications,
+            "duplicate exposed notifications on lock screen"
+        );
+        assert!(!s.start.show_recent_apps, "duplicate exposed recent apps");
+        assert!(
+            !s.start.show_recommended_files,
+            "duplicate exposed recommended files"
+        );
+    }
+
+    #[test]
+    fn proof30_duplicate_reduce_motion_first_wins() {
+        let s = PersonalizationSettings::from_key_values([
+            ("personalization.effects.reduce_motion", "true"),
+            ("personalization.effects.reduce_motion", "false"),
+            ("personalization.effects.animations", "false"),
+            ("personalization.effects.animations", "true"),
+        ]);
+        assert!(s.effects.reduce_motion, "duplicate disabled reduce-motion");
+        assert!(!s.effects.animations, "duplicate re-enabled animations");
+    }
+
+    #[test]
+    fn proof30_duplicate_pin_identity_first_wins() {
+        let s = PersonalizationSettings::from_key_values([(
+            "personalization.taskbar.pins",
+            "org.example.App=First;org.example.App=Second;org.example.Other=Other",
+        )]);
+        assert_eq!(
+            s.taskbar.pins.len(),
+            2,
+            "duplicate pin identity kept: {:?}",
+            s.taskbar.pins
+        );
+        assert_eq!(s.taskbar.pins[0].label, "First", "duplicate pin relabelled");
+    }
+
+    #[test]
+    fn proof30_duplicate_app_override_identity_first_wins() {
+        let s = PersonalizationSettings::from_key_values([(
+            "personalization.app_overrides",
+            "org.example.App:dark:;org.example.App:light:",
+        )]);
+        assert_eq!(
+            s.app_overrides.len(),
+            1,
+            "duplicate override identity kept: {:?}",
+            s.app_overrides
+        );
+        assert_eq!(s.app_overrides[0].theme, Some(ThemeMode::Dark));
     }
 }
