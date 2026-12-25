@@ -416,7 +416,9 @@ fn modifier_letter_ascii(c: char) -> Option<char> {
 /// the fullwidth range) to `.`, fullwidth ASCII
 /// (U+FF01..=U+FF5E) to ASCII, and the enclosed/script
 /// forms that map to plain ASCII alphanumerics (circled
-/// digits U+2460..=U+2473 and U+24EA, circled letters
+/// digits U+2460..=U+2473 and U+24EA, circled numbers
+/// 21..=50 at U+3251..=U+325F and U+32B1..=U+32BF,
+/// circled letters
 /// U+24B6..=U+24E9, squared capitals U+1F130..=U+1F149,
 /// superscript/subscript digits and the ASCII letters of
 /// that block), and the mathematical alphanumeric
@@ -491,6 +493,16 @@ fn decode_host_spelling(host: &str) -> Option<String> {
                 mapped.push_str(&(c as u32 - 0x2460 + 1).to_string());
             }
             '\u{24ea}' => mapped.push('0'),
+            // Circled numbers 21..=35 and 36..=50, in
+            // their two later blocks (the neighbours
+            // U+3250 partnership sign and U+32C0 month
+            // sign map to non-digits and stay unmapped).
+            '\u{3251}'..='\u{325f}' => {
+                mapped.push_str(&(c as u32 - 0x3251 + 21).to_string());
+            }
+            '\u{32b1}'..='\u{32bf}' => {
+                mapped.push_str(&(c as u32 - 0x32b1 + 36).to_string());
+            }
             // Circled capitals, circled smalls, squared capitals.
             '\u{24b6}'..='\u{24cf}' => {
                 mapped.push(char::from_u32(c as u32 - 0x24b6 + 'A' as u32).unwrap_or(c))
@@ -2877,6 +2889,73 @@ mod tests {
             // never stored as a distinct host.
             "https://\u{249c}.example.com/a",
             "https://\u{207a}x.example.com/a",
+        ] {
+            assert!(parse_absolute(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn circled_numbers_21_to_50_host_spellings_canonicalize() {
+        // Circled numbers continue past 20 in two more
+        // blocks: U+3251..=U+325F is 21..=35 and
+        // U+32B1..=U+32BF is 36..=50. UTS46 maps each to
+        // its two ASCII digits in domain-to-ASCII, so
+        // they are the same host as the ASCII spelling,
+        // never a distinct origin. (Verified against
+        // Node's WHATWG URL parser, codepoint by
+        // codepoint: every one of the thirty expands.)
+        for (range, first) in [(0x3251..=0x325f, 21u32), (0x32b1..=0x32bf, 36)] {
+            for (offset, cp) in range.enumerate() {
+                let c = char::from_u32(cp).unwrap();
+                let raw = format!("https://{c}.example.com/a");
+                let u = parse_absolute(&raw).unwrap_or_else(|| panic!("{raw}"));
+                assert_eq!(
+                    u.host,
+                    format!("{}.example.com", first + offset as u32),
+                    "{raw}"
+                );
+                assert!(!u.is_local(), "{raw}");
+            }
+        }
+        // Percent-encoded UTF-8 forms decode, then map
+        // (21, 35, 36 and 50: both ends of both blocks).
+        for (raw, host) in [
+            ("https://%e3%89%91.example.com/a", "21.example.com"),
+            ("https://%e3%89%9f.example.com/a", "35.example.com"),
+            ("https://%e3%8a%b1.example.com/a", "36.example.com"),
+            ("https://%e3%8a%bf.example.com/a", "50.example.com"),
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, host, "{raw}");
+        }
+        // Mapping happens before IPv4 parsing, so a
+        // circled-number octet is that octet -- including
+        // the inet_aton two-part form -- and loopback
+        // spelled with one classifies local.
+        for (raw, host) in [
+            ("http://127.0.0.\u{3251}/app", "127.0.0.21"),
+            ("http://127.0.0.\u{32bf}/app", "127.0.0.50"),
+            ("http://\u{3251}.0.0.1/app", "21.0.0.1"),
+            ("http://\u{32bf}.0.0.1/app", "50.0.0.1"),
+            ("http://127.\u{3251}/app", "127.0.0.21"),
+            ("http://\u{3251}.1/app", "21.0.0.1"),
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, host, "{raw}");
+        }
+        assert!(parse_absolute("http://127.0.0.\u{3251}/app")
+            .unwrap()
+            .is_local());
+        assert!(is_local_host("127.0.0.\u{3251}"));
+        // Mapping also happens before the
+        // ends-in-a-number rule, so a circled-number TLD
+        // cannot smuggle a numeric-ending host past it:
+        // `example.21` and `example.12321` are invalid
+        // URLs in Node, and so are these spellings.
+        for bad in [
+            "https://example.\u{3251}/a",
+            "https://example.\u{32bf}/a",
+            "https://example.123\u{3251}/a",
         ] {
             assert!(parse_absolute(bad).is_none(), "{bad}");
         }
