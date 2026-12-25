@@ -576,9 +576,9 @@ fn strip_address_comments(raw: &str) -> Option<String> {
 /// atom (which may carry a bracket display tag such as
 /// `[EXTERNAL]`, adjacent tags included) or a quoted-string
 /// (backslash escapes the next char). Returns the words
-/// unquoted and joined with single spaces, so a tag beside
-/// a quoted name (`[EXTERNAL] "Chen, Maya"`) and mixed
-/// phrases (`"Chen" Maya`) read as one phrase.
+/// unquoted, so a tag beside a quoted name
+/// (`[EXTERNAL] "Chen, Maya"`) and mixed phrases
+/// (`"Chen" Maya`) read as one phrase.
 ///
 /// The leniencies and refusals of the earlier readings are
 /// preserved: an atom word still refuses the unquoted
@@ -596,12 +596,18 @@ fn strip_address_comments(raw: &str) -> Option<String> {
 /// or an unclosed tag is not a label). A quoted word must
 /// be a whole word: material glued to its closing quote
 /// is not a phrase another reader would agree on.
-fn parse_display_phrase(raw: &str, group_label: bool) -> Option<String> {
+///
+/// Each word is returned with whether it was a
+/// quoted-string: RFC 2047 encoded-words may replace an
+/// atom phrase word but MUST NOT appear within a
+/// quoted-string, so the caller decodes atom words only
+/// and a quoted `"=?UTF-8?Q?Maya?="` stays literal.
+fn parse_display_phrase(raw: &str, group_label: bool) -> Option<Vec<(String, bool)>> {
     if group_label && raw.chars().any(|c| c.is_control()) {
         return None;
     }
     let chars: Vec<char> = raw.chars().collect();
-    let mut words: Vec<String> = Vec::new();
+    let mut words: Vec<(String, bool)> = Vec::new();
     let mut bracket_depth = 0i32;
     let mut i = 0usize;
     while i < chars.len() {
@@ -634,7 +640,7 @@ fn parse_display_phrase(raw: &str, group_label: bool) -> Option<String> {
             if !closed || (i < chars.len() && chars[i] != ' ' && chars[i] != '\t') {
                 return None;
             }
-            words.push(word);
+            words.push((word, true));
         } else {
             let start = i;
             while i < chars.len() && chars[i] != ' ' && chars[i] != '\t' {
@@ -660,13 +666,13 @@ fn parse_display_phrase(raw: &str, group_label: bool) -> Option<String> {
                 }
                 i += 1;
             }
-            words.push(chars[start..i].iter().collect());
+            words.push((chars[start..i].iter().collect(), false));
         }
     }
     if group_label && (words.is_empty() || bracket_depth != 0) {
         return None;
     }
-    Some(words.join(" "))
+    Some(words)
 }
 
 impl Address {
@@ -753,16 +759,39 @@ impl Address {
             // `[EXTERNAL] "Chen, Maya"` parses with the tag
             // riding in the name, as it already did beside
             // an atom name.
-            let unquoted = parse_display_phrase(raw_name, false)?;
+            let words = parse_display_phrase(raw_name, false)?;
             // RFC 2047 encoded-words are phrase words on the
             // wire: decode them only now, after the address
             // syntax is settled, so decoded specials
             // (`Chen, Maya`, `Ops: Team`, `<evil@x>`) are
             // name data and can never act as list separators,
-            // group labels, or mailboxes. Sanitizing after
-            // decoding also keeps decoded control characters
-            // (an encoded CRLF) out of the stored name.
-            let name = sanitize_display_text(&decode_header_value(&unquoted), 200);
+            // group labels, or mailboxes. Only atom words
+            // decode: an encoded-word MUST NOT appear within
+            // a quoted-string (RFC 2047 section 5), so a
+            // quoted `"=?UTF-8?Q?Maya?="` is literal name
+            // text. Atom runs decode as one joined string so
+            // adjacent encoded-words still join without the
+            // separator between them; a quoted word breaks
+            // the run. Sanitizing after decoding also keeps
+            // decoded control characters (an encoded CRLF)
+            // out of the stored name.
+            let mut segments: Vec<String> = Vec::new();
+            let mut atom_run: Vec<&str> = Vec::new();
+            for (word, quoted) in &words {
+                if *quoted {
+                    if !atom_run.is_empty() {
+                        segments.push(decode_header_value(&atom_run.join(" ")));
+                        atom_run.clear();
+                    }
+                    segments.push(word.clone());
+                } else {
+                    atom_run.push(word);
+                }
+            }
+            if !atom_run.is_empty() {
+                segments.push(decode_header_value(&atom_run.join(" ")));
+            }
+            let name = sanitize_display_text(&segments.join(" "), 200);
             return Some(Address {
                 name: if name.is_empty() { None } else { Some(name) },
                 email,
@@ -13692,6 +13721,127 @@ mod address_list_corpus_912_tests {
                 "To",
                 "(=?UTF-8?Q?note=2C_x?=) maya@example.com, sam@example.com",
                 &[("maya@example.com", ""), ("sam@example.com", "")],
+            ),
+        ];
+        let failures: Vec<(&str, &str, Vec<(String, String)>, &[(&str, &str)])> = cases
+            .iter()
+            .filter_map(|(field, value, expected)| {
+                let parsed = parse_mime_message(&format!("{field}: {value}\r\n\r\nbody\r\n"));
+                let got: Vec<(String, String)> = match *field {
+                    "From" => parsed.from.into_iter().collect(),
+                    "Cc" => parsed.cc,
+                    _ => parsed.to,
+                }
+                .into_iter()
+                .map(|a| (a.email, a.name.unwrap_or_default()))
+                .collect();
+                let expected_owned: Vec<(String, String)> = expected
+                    .iter()
+                    .map(|(email, name)| (email.to_string(), name.to_string()))
+                    .collect();
+                (got != expected_owned).then_some((*field, *value, got, *expected))
+            })
+            .collect();
+        assert!(
+            failures.is_empty(),
+            "{} of {} seed cases failed: {failures:?}",
+            failures.len(),
+            cases.len()
+        );
+    }
+
+    /// Issue #912 follow-up: RFC 2047 section 5 says an
+    /// encoded-word MUST NOT appear within a quoted-string,
+    /// so `"=?UTF-8?Q?Maya_Chen?="` is a display name whose
+    /// literal text is that string, not `Maya Chen`.
+    /// Decoding the whole unquoted phrase (the previous
+    /// slice) erased the quoted/atom distinction and
+    /// displayed a name no compliant reader would show --
+    /// a sender could quote an encoded-word naming someone
+    /// else beside their own mailbox and be displayed as
+    /// that person here while other readers show the raw
+    /// text. Decode only atom phrase words; quoted words
+    /// stay literal. Pins: unquoted encoded-words still
+    /// decode (adjacent ones still join without the
+    /// separator), an encoded word beside a plain quoted
+    /// phrase still decodes, and a plain quoted phrase is
+    /// unchanged.
+    #[test]
+    fn issue912_encoded_word_inside_quoted_string_stays_literal() {
+        // (field, header value, [(email, display name)])
+        let cases: &[(&str, &str, &[(&str, &str)])] = &[
+            (
+                "From",
+                "\"=?UTF-8?Q?Maya_Chen?=\" <maya@example.com>",
+                &[("maya@example.com", "=?UTF-8?Q?Maya_Chen?=")],
+            ),
+            (
+                "To",
+                "\"=?UTF-8?Q?Chen=2C_Maya?=\" <maya@example.com>, sam@example.com",
+                &[
+                    ("maya@example.com", "=?UTF-8?Q?Chen=2C_Maya?="),
+                    ("sam@example.com", ""),
+                ],
+            ),
+            (
+                "From",
+                "\"=?UTF-8?B?Q2hlbiwgTWF5YQ==?=\" <maya@example.com>",
+                &[("maya@example.com", "=?UTF-8?B?Q2hlbiwgTWF5YQ==?=")],
+            ),
+            // Only the quoted word stays literal; the atom
+            // encoded-word beside it still decodes.
+            (
+                "Cc",
+                "=?UTF-8?Q?Chen?= \"=?UTF-8?Q?Maya?=\" <maya@example.com>",
+                &[("maya@example.com", "Chen =?UTF-8?Q?Maya?=")],
+            ),
+            (
+                "To",
+                "\"Chen, =?UTF-8?Q?Maya?=\" <maya@example.com>",
+                &[("maya@example.com", "Chen, =?UTF-8?Q?Maya?=")],
+            ),
+            (
+                "To",
+                "[EXTERNAL] \"=?UTF-8?Q?Maya?=\" <maya@example.com>",
+                &[("maya@example.com", "[EXTERNAL] =?UTF-8?Q?Maya?=")],
+            ),
+            // Two quoted encoded-words are two literal
+            // words: the separator between them is kept,
+            // unlike adjacent atom encoded-words.
+            (
+                "To",
+                "\"=?UTF-8?Q?Chen?=\" \"=?UTF-8?Q?Maya?=\" <maya@example.com>",
+                &[("maya@example.com", "=?UTF-8?Q?Chen?= =?UTF-8?Q?Maya?=")],
+            ),
+            // A quoted-pair inside the quoted-string is
+            // unescaped, but the result is still literal.
+            (
+                "From",
+                "\"=?UTF-8?Q?Chen\\=2C_Maya?=\" <maya@example.com>",
+                &[("maya@example.com", "=?UTF-8?Q?Chen=2C_Maya?=")],
+            ),
+            // Pins: atom encoded-words decode, adjacent
+            // atom encoded-words join without a space, and
+            // plain quoted phrases are unchanged.
+            (
+                "From",
+                "=?UTF-8?Q?Maya_Chen?= <maya@example.com>",
+                &[("maya@example.com", "Maya Chen")],
+            ),
+            (
+                "To",
+                "=?UTF-8?Q?Chen=2C?= =?UTF-8?Q?_Maya?= <maya@example.com>, sam@example.com",
+                &[("maya@example.com", "Chen, Maya"), ("sam@example.com", "")],
+            ),
+            (
+                "Cc",
+                "=?UTF-8?Q?Chen?= \"Maya, Dr.\" <maya@example.com>",
+                &[("maya@example.com", "Chen Maya, Dr.")],
+            ),
+            (
+                "To",
+                "\"Chen, Maya\" <maya@example.com>, sam@example.com",
+                &[("maya@example.com", "Chen, Maya"), ("sam@example.com", "")],
             ),
         ];
         let failures: Vec<(&str, &str, Vec<(String, String)>, &[(&str, &str)])> = cases
