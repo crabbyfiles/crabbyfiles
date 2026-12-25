@@ -40,7 +40,7 @@ use crate::sheet::{
     cf_icon_count, format_number, recalc_workbook, AutoFilter, Cell, CellAddr, CellFormat, CfKind,
     CfOp, CfRule, CfStyle, CfTextOp, CfThreshold, CfThresholdKind, ColourFilter, ColumnFilter,
     CustomCriterion, DvErrorStyle, DvKind, DvRule, DynamicFilter, DynamicFilterKind, FilterOp,
-    NumFmt, Sheet, TopFilter, CF_TIME_PERIODS,
+    NumFmt, Sheet, TopFilter, CF_TIME_PERIODS, MAX_DV_RULES,
 };
 use crate::slides::{Deck, Layout, Shape, ShapeKind, Slide, TextAlign, CANVAS_H, CANVAS_W};
 use crate::writer::{
@@ -63,8 +63,10 @@ const MAX_CELLS: usize = 1_000_000;
 /// gigabytes of cloned text while staying under `MAX_CELLS`.
 /// Charged before the clones are made, never after. ODS cell
 /// marks (validation names and style:map conditions cloned per
-/// repeated column/row) charge against the same budget: the
-/// mark-count cap alone does not bound their bytes either.
+/// repeated column/row) and XLSX conditional-formatting /
+/// data-validation rules (rule text cloned per `sqref` range)
+/// charge against the same budget: their count caps alone do
+/// not bound their bytes either.
 const MAX_CELL_TEXT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SHEETS: usize = 256;
 const MAX_SLIDES: usize = 2_000;
@@ -173,7 +175,7 @@ fn charge_cell_text(total: &mut usize, bytes: usize) -> Result<()> {
             Ok(())
         }
         _ => Err(ImportError::TooLarge(format!(
-            "more than {} MiB of cell text and cell marks in the workbook",
+            "more than {} MiB of cell text, cell marks and rules in the workbook",
             MAX_CELL_TEXT_BYTES / (1024 * 1024)
         ))),
     }
@@ -213,40 +215,105 @@ fn check_table_rectangle(rows: usize, cols: usize) -> Result<()> {
     }
 }
 
-/// Overhead charged per cloned ODS mark string on top of its
+/// Overhead charged per cloned auxiliary string on top of its
 /// bytes (String header plus allocator rounding), so even
 /// zero-length validation names / map conditions charge
 /// something and the entry tuples stay roughly accounted.
-const ODS_MARK_OVERHEAD_BYTES: usize = 32;
+const AUX_STRING_OVERHEAD_BYTES: usize = 32;
 
-/// Bytes one ODS cell mark entry clones: the validation name
-/// plus every style:map condition triple, with per-string
-/// overhead and a fixed entry charge.
-fn ods_mark_entry_bytes(validation: Option<&str>, maps: &[(String, String, String)]) -> usize {
+/// Bytes one auxiliary entry clones from `texts`, with
+/// per-string overhead and a fixed entry charge.
+fn aux_entry_bytes<'a>(texts: impl IntoIterator<Item = &'a str>) -> usize {
     let mut bytes = 64usize; // entry tuple and vec slots
-    if let Some(name) = validation {
+    for text in texts {
         bytes = bytes
-            .saturating_add(name.len())
-            .saturating_add(ODS_MARK_OVERHEAD_BYTES);
-    }
-    for (condition, apply, base) in maps {
-        for text in [condition, apply, base] {
-            bytes = bytes
-                .saturating_add(text.len())
-                .saturating_add(ODS_MARK_OVERHEAD_BYTES);
-        }
+            .saturating_add(text.len())
+            .saturating_add(AUX_STRING_OVERHEAD_BYTES);
     }
     bytes
 }
 
-/// Charge ODS mark bytes against the workbook budget without
-/// refusing the import: marks are auxiliary, so exceeding the
-/// budget truncates them (like `MAX_ODS_MARKS`) instead of
-/// failing the whole workbook. `reserved` counts bytes still
-/// live elsewhere (the row template) that must fit alongside.
-/// Returns false when the charge does not fit; nothing is
-/// charged then, and the caller clones nothing.
-fn try_charge_mark_bytes(total: &mut usize, reserved: usize, bytes: usize) -> bool {
+/// Bytes one ODS cell mark entry clones: the validation name
+/// plus every style:map condition triple.
+fn ods_mark_entry_bytes(validation: Option<&str>, maps: &[(String, String, String)]) -> usize {
+    aux_entry_bytes(validation.into_iter().chain(
+        maps.iter()
+            .flat_map(|(c, a, b)| [c.as_str(), a.as_str(), b.as_str()]),
+    ))
+}
+
+/// Bytes one cloned XLSX conditional-formatting rule carries.
+fn cf_kind_bytes(kind: &CfKind) -> usize {
+    fn threshold_bytes(threshold: &CfThreshold) -> usize {
+        threshold
+            .value
+            .as_deref()
+            .map_or(0, |v| v.len().saturating_add(AUX_STRING_OVERHEAD_BYTES))
+    }
+    let texts: Vec<&str> = match kind {
+        CfKind::CellIs { value, value2, .. } => std::iter::once(value.as_str())
+            .chain(value2.as_deref())
+            .collect(),
+        CfKind::Text { text, .. } => vec![text.as_str()],
+        CfKind::Formula(formula) => vec![formula.as_str()],
+        CfKind::IconSet { set, .. } => vec![set.as_str()],
+        CfKind::TimePeriod { period, .. } => vec![period.as_str()],
+        _ => Vec::new(),
+    };
+    let thresholds = match kind {
+        CfKind::ColorScale { stops } => stops
+            .iter()
+            .map(|(t, _)| threshold_bytes(t))
+            .fold(0usize, usize::saturating_add),
+        CfKind::DataBar { min, max, .. } => {
+            threshold_bytes(min).saturating_add(threshold_bytes(max))
+        }
+        CfKind::IconSet { thresholds, .. } => thresholds
+            .iter()
+            .map(threshold_bytes)
+            .fold(0usize, usize::saturating_add),
+        _ => 0,
+    };
+    aux_entry_bytes(texts).saturating_add(thresholds)
+}
+
+/// Bytes one cloned XLSX data-validation rule carries: its
+/// kind plus the error/prompt title and message strings.
+fn dv_rule_bytes(kind: &DvKind, titles: [&str; 4]) -> usize {
+    let texts: Vec<&str> = match kind {
+        DvKind::Whole {
+            formula1, formula2, ..
+        }
+        | DvKind::Decimal {
+            formula1, formula2, ..
+        }
+        | DvKind::Date {
+            formula1, formula2, ..
+        }
+        | DvKind::Time {
+            formula1, formula2, ..
+        }
+        | DvKind::TextLength {
+            formula1, formula2, ..
+        } => std::iter::once(formula1.as_str())
+            .chain(formula2.as_deref())
+            .collect(),
+        DvKind::List { items } => items.iter().map(String::as_str).collect(),
+        DvKind::ListRange { .. } => Vec::new(),
+        DvKind::Custom { formula } => vec![formula.as_str()],
+    };
+    aux_entry_bytes(texts.into_iter().chain(titles))
+}
+
+/// Charge auxiliary bytes (ODS marks, XLSX CF/DV rule clones)
+/// against the workbook budget without refusing the import:
+/// they are auxiliary, so exceeding the budget truncates them
+/// (like `MAX_ODS_MARKS`) instead of failing the whole
+/// workbook. `reserved` counts bytes still live elsewhere
+/// (the ODS row template) that must fit alongside. Returns
+/// false when the charge does not fit; nothing is charged
+/// then, and the caller clones nothing.
+fn try_charge_aux_bytes(total: &mut usize, reserved: usize, bytes: usize) -> bool {
     match total
         .checked_add(reserved)
         .and_then(|live| live.checked_add(bytes))
@@ -3232,9 +3299,13 @@ fn xlsx_sheet(
     // against today; this model has no clock) and match
     // nothing until re-anchored in the UI.
     {
-        let mut rules: Vec<(i64, CfRule)> = Vec::new();
+        // (priority, rule, charged bytes): the charge is
+        // refunded for rules the model caps drop after the
+        // priority sort, so only stored rules stay charged.
+        let mut rules: Vec<(i64, CfRule, usize)> = Vec::new();
         let mut unsupported: Vec<String> = Vec::new();
-        for cf in root.children_named("conditionalFormatting") {
+        let mut truncated = false;
+        'cf: for cf in root.children_named("conditionalFormatting") {
             let Some(sqref) = cf.attr("sqref") else {
                 continue;
             };
@@ -3408,7 +3479,19 @@ fn xlsx_sheet(
                     }
                     continue;
                 };
+                // One rule's text clones per sqref range into
+                // this vec before the model cap applies after
+                // the priority sort, so charge each clone
+                // against the workbook byte budget first; a
+                // long expression over thousands of ranges
+                // truncates with a warning instead of
+                // materialising far past the budget.
+                let kind_bytes = cf_kind_bytes(&kind);
                 for (lo, hi) in &ranges {
+                    if !try_charge_aux_bytes(total_cell_text, 0, kind_bytes) {
+                        truncated = true;
+                        break 'cf;
+                    }
                     rules.push((
                         priority,
                         CfRule {
@@ -3418,16 +3501,23 @@ fn xlsx_sheet(
                             style,
                             stop_if_true,
                         },
+                        kind_bytes,
                     ));
                 }
             }
         }
-        rules.sort_by_key(|(priority, _)| *priority);
+        rules.sort_by_key(|(priority, _, _)| *priority);
         let mut dropped = false;
-        for (_, rule) in rules {
+        for (_, rule, bytes) in rules {
             if !sheet.add_cf_rule_quiet(rule) {
                 dropped = true;
+                *total_cell_text = total_cell_text.saturating_sub(bytes);
             }
+        }
+        if truncated {
+            unsupported.push(
+                "conditional formatting rules were truncated at the workbook byte budget".into(),
+            );
         }
         if dropped {
             unsupported
@@ -3445,7 +3535,8 @@ fn xlsx_sheet(
     // not approximated.
     if let Some(validations) = root.child("dataValidations") {
         let mut unsupported: Vec<String> = Vec::new();
-        for el in validations.children_named("dataValidation") {
+        let mut truncated = false;
+        'validations: for el in validations.children_named("dataValidation") {
             let Some(sqref) = el.attr("sqref") else {
                 continue;
             };
@@ -3561,7 +3652,29 @@ fn xlsx_sheet(
                 Some("0") | Some("false") => false,
                 _ => default,
             };
+            // One rule's kind and titles clone per sqref
+            // range, so charge each clone against the
+            // workbook byte budget first (refunded when the
+            // model caps drop it); a long list over thousands
+            // of ranges truncates with a warning instead of
+            // storing far past the budget.
+            let titles = [
+                el.attr("errorTitle").unwrap_or_default(),
+                el.attr("error").unwrap_or_default(),
+                el.attr("promptTitle").unwrap_or_default(),
+                el.attr("prompt").unwrap_or_default(),
+            ];
+            let rule_bytes = dv_rule_bytes(&kind, titles);
             for (lo, hi) in &ranges {
+                if sheet.dv_rules.len() >= MAX_DV_RULES {
+                    unsupported
+                        .push("a data validation rule past the model caps was skipped".into());
+                    break;
+                }
+                if !try_charge_aux_bytes(total_cell_text, 0, rule_bytes) {
+                    truncated = true;
+                    break 'validations;
+                }
                 let rule = DvRule {
                     lo: *lo,
                     hi: *hi,
@@ -3573,17 +3686,22 @@ fn xlsx_sheet(
                         .and_then(DvErrorStyle::from_token)
                         .unwrap_or_default(),
                     show_error: flag("showErrorMessage", true),
-                    error_title: el.attr("errorTitle").unwrap_or_default().to_string(),
-                    error_message: el.attr("error").unwrap_or_default().to_string(),
+                    error_title: titles[0].to_string(),
+                    error_message: titles[1].to_string(),
                     show_prompt: flag("showInputMessage", false),
-                    prompt_title: el.attr("promptTitle").unwrap_or_default().to_string(),
-                    prompt_message: el.attr("prompt").unwrap_or_default().to_string(),
+                    prompt_title: titles[2].to_string(),
+                    prompt_message: titles[3].to_string(),
                 };
                 if !sheet.add_dv_rule_quiet(rule) {
+                    *total_cell_text = total_cell_text.saturating_sub(rule_bytes);
                     unsupported
                         .push("a data validation rule past the model caps was skipped".into());
                 }
             }
+        }
+        if truncated {
+            unsupported
+                .push("data validation rules were truncated at the workbook byte budget".into());
         }
         for warning in unsupported {
             w.push(warning);
@@ -6479,7 +6597,7 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
                     // a long name repeated down many rows
                     // truncates at the byte budget instead of
                     // only at the mark-count cap.
-                    if !try_charge_mark_bytes(
+                    if !try_charge_aux_bytes(
                         &mut total_cell_text,
                         row_mark_bytes,
                         ods_mark_entry_bytes(validation.as_deref(), maps),
@@ -8223,6 +8341,92 @@ mod tests {
             CellValue::Error("#REF!".into())
         );
         let _ = &report;
+    }
+
+    #[test]
+    fn xlsx_sqref_rule_clones_are_charged_before_cloning() {
+        // One conditional-formatting rule whose sqref lists
+        // 8192 ranges clones its 16 KiB expression per range
+        // into the collected-rules vec (128 MiB transient)
+        // before the 256-rule model cap is applied after the
+        // priority sort, from a ~64 KiB sheet part. Likewise a
+        // data-validation list of 1000 x 255-byte items clones
+        // ~255 KiB per sqref range, so the 256 stored rules
+        // alone pass the 64 MiB workbook budget. Rules are
+        // auxiliary, so like ODS marks the byte budget must
+        // truncate them with a warning, charging before each
+        // clone, instead of materialising the amplification.
+        let ranges = (1..=8192)
+            .map(|r| format!("A{r}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let wrap = |sheet_body: String| {
+            let workbook = r#"<workbook xmlns="urn:x" xmlns:r="urn:r">
+<sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+            let rels = r#"<Relationships xmlns="urn:x">
+<Relationship Id="rId1" Type="urn:worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#;
+            let sheet = format!(r#"<worksheet xmlns="urn:x"><sheetData/>{sheet_body}</worksheet>"#);
+            zip(&[
+                (
+                    "[Content_Types].xml",
+                    r#"<Types xmlns="urn:x"><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>"#,
+                ),
+                ("xl/workbook.xml", workbook),
+                ("xl/_rels/workbook.xml.rels", rels),
+                ("xl/worksheets/sheet1.xml", &sheet),
+            ])
+        };
+
+        // Short rule text over a few ranges imports in full.
+        let small = wrap(format!(
+            r#"<conditionalFormatting sqref="A1 A2"><cfRule type="expression" priority="1"><formula>A1&gt;0</formula></cfRule></conditionalFormatting>
+<dataValidations count="1"><dataValidation type="list" sqref="B1 B2"><formula1>"Red,Green"</formula1></dataValidation></dataValidations>"#
+        ));
+        let (sheets, report) = import_xlsx_bytes(&small).unwrap();
+        assert_eq!(sheets[0].cf_rules.len(), 2);
+        assert_eq!(sheets[0].dv_rules.len(), 2);
+        assert!(
+            !report.warnings.iter().any(|w| w.contains("byte budget")),
+            "{:?}",
+            report.warnings
+        );
+
+        let long_formula = format!("A1=\"{}\"", "x".repeat(16 * 1024));
+        let cf = wrap(format!(
+            r#"<conditionalFormatting sqref="{ranges}"><cfRule type="expression" priority="1"><formula>{long_formula}</formula></cfRule></conditionalFormatting>"#
+        ));
+        let (sheets, report) = import_xlsx_bytes(&cf).unwrap();
+        assert!(!sheets[0].cf_rules.is_empty());
+        assert!(sheets[0].cf_rules.len() <= 256);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("truncated") && w.contains("byte budget")),
+            "CF sqref amplification must truncate with a byte-budget warning, got {:?}",
+            report.warnings
+        );
+
+        let items = vec!["y".repeat(255); 1000].join(",");
+        let dv = wrap(format!(
+            r#"<dataValidations count="1"><dataValidation type="list" sqref="{ranges}"><formula1>"{items}"</formula1></dataValidation></dataValidations>"#
+        ));
+        let (sheets, report) = import_xlsx_bytes(&dv).unwrap();
+        assert!(!sheets[0].dv_rules.is_empty());
+        assert!(
+            sheets[0].dv_rules.len() < 256,
+            "stored DV list clones must stop at the byte budget, got {} rules",
+            sheets[0].dv_rules.len()
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("truncated") && w.contains("byte budget")),
+            "DV sqref amplification must truncate with a byte-budget warning, got {:?}",
+            report.warnings
+        );
     }
 
     #[test]
