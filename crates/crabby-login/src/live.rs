@@ -44,6 +44,27 @@ use crate::shell::sanitize_display_text;
 #[cfg(unix)]
 const DBUS_TIMEOUT: Duration = Duration::from_millis(5000);
 
+/// Helpers inherit only display/session basics, never
+/// loader/interpreter injection variables from greeter env.
+fn helper_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.env_clear().env("PATH", "/usr/local/bin:/usr/bin:/bin");
+    for key in [
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XDG_RUNTIME_DIR",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "HOME",
+        "LANG",
+        "XAUTHORITY",
+    ] {
+        if let Some(v) = std::env::var_os(key) {
+            cmd.env(key, v);
+        }
+    }
+    cmd
+}
+
 fn clean_error(e: &dyn std::fmt::Display) -> String {
     sanitize_display_text(&e.to_string(), 200)
 }
@@ -55,7 +76,7 @@ fn clean_error(e: &dyn std::fmt::Display) -> String {
 /// Returns (success, stdout-capped-at-16KiB).
 #[cfg(unix)]
 fn run_bounded(program: &str, args: &[&str]) -> Result<(bool, String), String> {
-    let mut child = Command::new(program)
+    let mut child = helper_command(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -174,9 +195,33 @@ pub(crate) fn is_wrapper_program(program: &str) -> bool {
             | "firejail"
             | "systemd-nspawn"
             | "ld.so"
-    ) || base.starts_with("ld-linux")
+            | "python"
+            | "python3"
+            | "perl"
+            | "ruby"
+            | "node"
+            | "awk"
+            | "dbus-run-session"
+            | "login"
+            | "xinit"
+    ) || ["python3.", "python2.", "perl5", "ruby3", "node1"]
+        .iter()
+        .any(|p| base.starts_with(p))
+        || base.starts_with("ld-linux")
         || base.starts_with("ld.so.")
         || (base.starts_with("ld-") && base.contains(".so"))
+}
+
+/// Shells/interpreters are legitimate login shells but never
+/// a session program: `Exec=/bin/sh -c ...` is injection.
+pub(crate) fn is_session_interpreter(program: &str) -> bool {
+    let base = program.rsplit('/').next().unwrap_or(program);
+    let base = base.strip_suffix(".static").unwrap_or(base);
+    is_wrapper_program(program)
+        || matches!(
+            base,
+            "sh" | "bash" | "dash" | "zsh" | "fish" | "ksh" | "tcsh" | "csh"
+        )
 }
 
 /// Parse a Desktop Entry `Exec` value into argv.
@@ -364,7 +409,7 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
         .unwrap_or(false)
         && !program.starts_with('-')
         && program.rsplit('/').next() != Some("env")
-        && !is_wrapper_program(program)
+        && !is_session_interpreter(program)
         && !program.contains('=')
         && program.split('/').enumerate().all(|(i, part)| {
             // Leading empty component = absolute path.
@@ -428,7 +473,7 @@ pub fn resolve_program_in(argv: &[String], dirs: &[&Path]) -> Result<Vec<String>
         && program
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '/'));
-    if !shape_ok || is_wrapper_program(program) || program.starts_with('-') {
+    if !shape_ok || is_session_interpreter(program) || program.starts_with('-') {
         return Err("session program is not a plain program/path".into());
     }
     if program.starts_with('/') {
@@ -498,7 +543,7 @@ fn is_executable_file(path: &Path) -> bool {
         if canonical
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(is_wrapper_program)
+            .is_some_and(is_session_interpreter)
         {
             return false;
         }
@@ -828,7 +873,7 @@ impl A11yLauncher {
 
     #[cfg(unix)]
     fn spawn_checked(program: &str, args: &[&str]) -> Result<Child, String> {
-        let mut child = Command::new(program)
+        let mut child = helper_command(program)
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

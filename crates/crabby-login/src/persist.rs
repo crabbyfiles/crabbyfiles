@@ -44,7 +44,7 @@ pub fn default_path_from(
 ) -> Option<PathBuf> {
     let usable = |p: &PathBuf| {
         let text = p.to_string_lossy();
-        if text.is_empty() {
+        if text.is_empty() || text.len() > 1024 {
             return false;
         }
         if text
@@ -121,11 +121,11 @@ fn read_bounded(path: &Path) -> Option<String> {
         // defaults, mirroring lock prefs. Save writes 0600
         // owner-only, so anything looser was not written by us.
         extern "C" {
-            fn getuid() -> u32;
+            fn geteuid() -> u32;
         }
-        // SAFETY: getuid takes no arguments and cannot fail.
-        let euid = unsafe { getuid() };
-        if meta.mode() & 0o022 != 0 || meta.uid() != euid {
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        let euid = unsafe { geteuid() };
+        if meta.mode() & 0o077 != 0 || meta.uid() != euid || meta.nlink() != 1 {
             return None;
         }
     }
@@ -194,6 +194,12 @@ fn is_macos_canonical_link(path: &Path) -> bool {
 /// predictable temp path is never followed, truncated, or
 /// removed; the temp is 0600 on Unix.
 pub(crate) fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    if text.len() as u64 > MAX_PREFS_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "prefs text exceeds cap",
+        ));
+    }
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(parent) = parent {
         check_parent_components(parent)?;
@@ -367,7 +373,11 @@ impl GreeterPrefs {
             ("locale", &locale),
             ("keyboard", &keyboard),
         ] {
-            if let Some(v) = value.as_deref().and_then(|v| clean_value(&esc(v))) {
+            if let Some(v) = value
+                .as_deref()
+                .filter(|v| v.chars().count() <= MAX_VALUE_CHARS)
+                .and_then(|v| clean_value(&esc(v)))
+            {
                 out.push_str(&format!("{key}\t{}\n", esc(&v)));
             }
         }
@@ -527,6 +537,9 @@ impl GreeterPrefs {
         // Atomic: validate both identifiers before mutating
         // anything, so a bogus user cannot leave the old
         // user paired with a new session/locale.
+        if user.chars().count() > MAX_VALUE_CHARS || session.chars().count() > MAX_VALUE_CHARS {
+            return;
+        }
         let (Some(user), Some(session)) = (clean_value(&esc(user)), clean_value(&esc(session)))
         else {
             return;

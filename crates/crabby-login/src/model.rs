@@ -73,8 +73,8 @@ impl LoginUser {
         // A word starting with a format/combining character
         // (bidi override, stray accent) must not yield that
         // invisible mark as the avatar initial.
-        let cleaned: String = self
-            .display_name
+        let bounded: String = self.display_name.chars().take(256).collect();
+        let cleaned: String = bounded
             .split_whitespace()
             .map(|word| {
                 word.trim_start_matches(|c: char| {
@@ -950,7 +950,13 @@ impl GreeterController {
     pub fn entry_push(&mut self, c: char) -> bool {
         // Entry only at the greeter with a user selected
         // (proof24), mirroring crabby-lock.
-        if self.phase != GreeterPhase::Greeter || self.users.is_empty() {
+        if self.phase != GreeterPhase::Greeter || self.current_user().is_none() {
+            return false;
+        }
+        if self.secure_entry.is_some()
+            && (self.current_user().is_some_and(|u| u.sample)
+                || self.current_session().is_none_or(|s| s.is_sample()))
+        {
             return false;
         }
         match &mut self.secure_entry {
@@ -1009,6 +1015,28 @@ impl GreeterController {
     /// Family-limits refusal for starting a greetd conversation
     /// for the selected user/session, if any.
     pub fn greetd_blocked_reason(&self, now_unix: i64) -> Option<&'static str> {
+        if self.phase != GreeterPhase::Greeter {
+            return Some("not at the greeter");
+        }
+        if !self.secure_entry_enabled() {
+            return Some("secure entry is not enabled");
+        }
+        match self.current_user() {
+            None => return Some("no user selected"),
+            Some(u) if u.sample || u.username.trim().is_empty() => {
+                return Some("sample user cannot sign in")
+            }
+            _ => {}
+        }
+        match self.current_session() {
+            None => return Some("no session selected"),
+            Some(s)
+                if s.is_sample() || s.kind == SessionKind::Sample || s.exec.trim().is_empty() =>
+            {
+                return Some("sample session cannot sign in")
+            }
+            _ => {}
+        }
         if self.current_lockout().remaining_secs(now_unix) > 0 {
             return Some("locked out: too many failed attempts");
         }
@@ -1117,6 +1145,11 @@ impl GreeterController {
     /// for the selected user (exact refusal, session-level
     /// block, corrupt state, or unchecked identity).
     pub fn family_launch_blocked_reason(&self, now_unix: i64, app: &str) -> Option<&'static str> {
+        if (self.family_gate.is_some() || self.family_gate_error.is_some())
+            && self.current_user().is_none()
+        {
+            return Some("family limits: no user selected");
+        }
         self.family_launch_verdict(now_unix, app)
             .filter(|v| v.blocks_launch())
             .and_then(|v| v.reason())
@@ -1282,6 +1315,7 @@ impl GreeterController {
             };
         }
         if !self.entry.is_submittable() {
+            self.entry_clear();
             self.announcement = format!("Enter at least {} characters.", self.entry.kind.min_len());
             return SubmitResult::EntryTooShort;
         }
@@ -1962,10 +1996,19 @@ mod hostile_submit_tests {
         assert!(!pin.push(CredentialKind::Pin, '9'), "cap enforced");
 
         let mut c = GreeterController::new(
-            sample_users(),
-            sample_sessions(),
-            "sample".into(),
-            "sample".into(),
+            vec![
+                LoginUser::new("family", "Family", 1000, "/bin/bash", "", false),
+                LoginUser::new("other", "Other", 1001, "/bin/bash", "", false),
+            ],
+            vec![DesktopSession {
+                id: "gnome".into(),
+                name: "GNOME".into(),
+                kind: SessionKind::Wayland,
+                exec: "/usr/bin/gnome-session".into(),
+                source: "/usr/share/wayland-sessions/gnome.desktop".into(),
+            }],
+            "passwd".into(),
+            "sessions".into(),
         );
         assert!(!c.secure_entry_enabled());
         c.enable_secure_entry();
@@ -2384,5 +2427,25 @@ mod proof24_tests {
         empty.enable_secure_entry();
         assert!(!empty.entry_push('x'), "secret accepted with no user");
         assert_eq!(empty.entry.len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod login2_tests {
+    use super::*;
+    #[test]
+    fn greetd_blocked_fails_closed_on_sample_and_missing() {
+        let mut c = GreeterController::new(
+            sample_users(),
+            sample_sessions(),
+            "sample".into(),
+            "sample".into(),
+        );
+        assert!(c.greetd_blocked_reason(0).is_some());
+        c.enable_secure_entry();
+        assert!(c.greetd_blocked_reason(0).is_some());
+        assert!(!c.entry_push('x'), "secure entry refuses sample identity");
+        let empty = GreeterController::new(vec![], vec![], "s".into(), "s".into());
+        assert!(empty.greetd_blocked_reason(0).is_some());
     }
 }
