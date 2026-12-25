@@ -382,8 +382,7 @@ pub fn scan_root(root: &Path, exclusion_patterns: &[String]) -> ScanReport {
     // carry the excluded component, so without this check
     // the whole tree would enter the manifest. Privacy
     // patterns match any path component, root included.
-    let root_label = root.to_string_lossy().replace('\\', "/");
-    if exclusion_for(exclusion_patterns, &root_label).is_some() {
+    if root_is_excluded("", root, exclusion_patterns) {
         report.excluded_skipped = 1;
         return report;
     }
@@ -548,17 +547,56 @@ pub fn diff_manifest(
 }
 
 /// True when the root itself is covered by an exclusion
-/// pattern, by label or by any component of its path.
+/// pattern, by label, by any component of its literal
+/// path, or by any component of the path it resolves to.
 /// Relative entry paths inside such a root do not carry
 /// the excluded component, so entry-level matching alone
-/// would never purge them.
+/// would never purge them. The canonical check closes the
+/// alias hole: a root that is (or sits under) a symlink
+/// into an excluded tree — `~/link` -> `~/.ssh`, or
+/// `~/docs/sub` where `docs` links into `.ssh` — carries
+/// no excluded component literally, yet scanning it would
+/// index the excluded tree whole. The check is live, not
+/// cached at open, so a root symlink retargeted into an
+/// excluded tree after indexing is purged/hidden on the
+/// next run/query instead of staying searchable.
 fn root_is_excluded(label: &str, root: &Path, exclusion_patterns: &[String]) -> bool {
-    exclusion_for(exclusion_patterns, label).is_some()
+    if exclusion_patterns.is_empty() {
+        return false;
+    }
+    if exclusion_for(exclusion_patterns, label).is_some()
         || exclusion_for(
             exclusion_patterns,
             &root.to_string_lossy().replace('\\', "/"),
         )
         .is_some()
+    {
+        return true;
+    }
+    match std::fs::canonicalize(root) {
+        Ok(canonical) => exclusion_for(
+            exclusion_patterns,
+            &canonical.to_string_lossy().replace('\\', "/"),
+        )
+        .is_some(),
+        // Unresolvable. A plain missing root (unmounted
+        // drive, deleted folder) keeps its literal verdict
+        // so the offline index stays queryable. But when
+        // the nearest existing component of the root is
+        // itself a symlink — dangling alias, link loop,
+        // target behind an unreadable ancestor — the root
+        // may resolve into an excluded tree and we cannot
+        // prove otherwise, so privacy fails closed. (A
+        // symlink higher up, e.g. macOS `/tmp`, does not
+        // count: the real directory below it is what the
+        // missing remainder hangs from.)
+        Err(_) => root
+            .ancestors()
+            .filter(|prefix| !prefix.as_os_str().is_empty())
+            .find_map(|prefix| std::fs::symlink_metadata(prefix).ok())
+            .map(|md| md.file_type().is_symlink())
+            .unwrap_or(false),
+    }
 }
 
 /// Real planner input for one root: scan + diff against the
@@ -1073,6 +1111,11 @@ pub fn collect_watch_dirs(
     exclusion_patterns: &[String],
     budget: usize,
 ) -> (Vec<PathBuf>, bool) {
+    // An excluded root — including a symlink alias into an
+    // excluded tree — is not even watched.
+    if root_is_excluded("", root, exclusion_patterns) {
+        return (Vec::new(), false);
+    }
     let mut out: Vec<PathBuf> = Vec::new();
     let mut truncated = false;
     let mut stack: Vec<(PathBuf, String, usize)> = vec![(root.to_path_buf(), String::new(), 0)];
@@ -1229,7 +1272,7 @@ pub struct IndexHost {
 
 impl IndexHost {
     pub fn new(roots: Vec<ManagedRoot>, policy: MaintenancePolicy) -> Self {
-        let signatures = roots.iter().map(|r| root_signature(&r.root)).collect();
+        let signatures = Self::signatures_now(&roots, &policy.exclusion_patterns);
         let mut host = Self {
             roots,
             policy,
@@ -1341,11 +1384,18 @@ impl IndexHost {
     /// all-or-nothing rule as Linux.
     fn arm_recursive(&mut self, backend: WatchBackend) {
         let label = backend.label();
+        // Excluded roots (symlink aliases included) get no
+        // recursive kernel watch either: a subtree watch on
+        // an alias into `.ssh` would observe the whole
+        // excluded tree and only filter afterwards.
         let roots: Vec<PathBuf> = self
             .roots
             .iter()
+            .filter(|r| {
+                r.root.is_dir()
+                    && !root_is_excluded(&r.label, &r.root, &self.policy.exclusion_patterns)
+            })
             .map(|r| r.root.clone())
-            .filter(|r| r.is_dir())
             .collect();
         if roots.is_empty() {
             self.degrade_to_polling("no root directory available to watch".into());
@@ -1409,6 +1459,14 @@ impl IndexHost {
                 return false;
             }
             if let Ok(rel) = ev.path.strip_prefix(&root.root) {
+                // Anything under an excluded root (symlink
+                // alias included) is irrelevant: its relative
+                // path carries no excluded component, so the
+                // entry-level check alone would let excluded
+                // writes dirty the index.
+                if root_is_excluded(&root.label, &root.root, &self.policy.exclusion_patterns) {
+                    return false;
+                }
                 let rel = rel.to_string_lossy().replace('\\', "/");
                 if !rel.is_empty() && exclusion_for(&self.policy.exclusion_patterns, &rel).is_some()
                 {
@@ -1544,8 +1602,30 @@ impl IndexHost {
         self.dirty_since.is_some()
     }
 
+    /// Signatures for every root, except excluded roots
+    /// (symlink aliases into excluded trees included):
+    /// those are not even polled. A root that becomes
+    /// excluded therefore changes signature (full -> empty),
+    /// which dirties the index and lets the maintenance
+    /// run purge it.
+    fn signatures_now(
+        roots: &[ManagedRoot],
+        exclusion_patterns: &[String],
+    ) -> Vec<Vec<(String, i64)>> {
+        roots
+            .iter()
+            .map(|r| {
+                if root_is_excluded(&r.label, &r.root, exclusion_patterns) {
+                    Vec::new()
+                } else {
+                    root_signature(&r.root)
+                }
+            })
+            .collect()
+    }
+
     fn refresh_signatures(&mut self) {
-        self.signatures = self.roots.iter().map(|r| root_signature(&r.root)).collect();
+        self.signatures = Self::signatures_now(&self.roots, &self.policy.exclusion_patterns);
     }
 
     /// One host tick. Conditions carry the caller's clock /
@@ -1559,8 +1639,7 @@ impl IndexHost {
             self.drain_watcher()
         } else if now.saturating_sub(self.last_poll_at) >= WATCH_POLL_SECS {
             self.last_poll_at = now;
-            let fresh: Vec<Vec<(String, i64)>> =
-                self.roots.iter().map(|r| root_signature(&r.root)).collect();
+            let fresh = Self::signatures_now(&self.roots, &self.policy.exclusion_patterns);
             if fresh != self.signatures {
                 self.signatures = fresh;
                 true
@@ -2349,6 +2428,83 @@ mod search2_tests {
         )];
         run_maintenance(&mut roots, &policy(&[".ssh"]), conditions(3_000));
         assert!(roots[0].manifest.entries.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_root_into_excluded_tree_never_indexes() {
+        // The alias carries no excluded component literally
+        // (`link`, label `docs`), so literal matching alone
+        // indexed the whole `.ssh` tree through it.
+        let dir = temp_root("excl-alias");
+        let ssh = dir.join(".ssh");
+        write(&ssh, "id_rsa", "secret");
+        write(&ssh, "nested/config", "host");
+        let alias = dir.join("link");
+        std::os::unix::fs::symlink(&ssh, &alias).unwrap();
+        // Scan and watch refuse the alias root outright.
+        let scan = scan_root(&alias, &[".ssh".into()]);
+        assert!(scan.entries.is_empty());
+        assert_eq!(scan.excluded_skipped, 1);
+        let (dirs, _) = collect_watch_dirs(&alias, &[".ssh".into()], 512);
+        assert!(dirs.is_empty(), "excluded alias must not be watched");
+        // Ancestor symlink: root under a link into `.ssh`.
+        let under = alias.join("nested");
+        assert!(scan_root(&under, &[".ssh".into()]).entries.is_empty());
+        // Index through the alias without exclusions, then
+        // add the pattern: query hides, purge empties.
+        let mut roots = vec![ManagedRoot::open(
+            "docs",
+            RootKind::Documents,
+            alias.clone(),
+            dir.join("state.manifest"),
+        )];
+        run_maintenance(&mut roots, &policy(&[]), conditions(1_000));
+        assert_eq!(roots[0].manifest.entries.len(), 2);
+        assert!(query_manifests(&roots, "id_rsa", 10, &[".ssh".into()]).is_empty());
+        let (_p, report) = run_maintenance(&mut roots, &policy(&[".ssh"]), conditions(2_000));
+        assert_eq!(report.roots[0].action, RootAction::PurgeExcluded);
+        assert_eq!(report.roots[0].purged, 2);
+        assert!(roots[0].manifest.entries.is_empty());
+        // Retarget: a root indexed as a real folder, then
+        // swapped for an alias into `.ssh`, purges on the
+        // next run instead of staying searchable.
+        let real = dir.join("real");
+        write(&real, "notes.txt", "hi");
+        let mut roots = vec![ManagedRoot::open(
+            "real",
+            RootKind::Documents,
+            real.clone(),
+            dir.join("state2.manifest"),
+        )];
+        run_maintenance(&mut roots, &policy(&[".ssh"]), conditions(3_000));
+        assert_eq!(roots[0].manifest.entries.len(), 1);
+        std::fs::remove_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&ssh, &real).unwrap();
+        assert!(query_manifests(&roots, "notes", 10, &[".ssh".into()]).is_empty());
+        let (_p, report) = run_maintenance(&mut roots, &policy(&[".ssh"]), conditions(4_000));
+        assert_eq!(report.roots[0].action, RootAction::PurgeExcluded);
+        assert!(roots[0].manifest.entries.is_empty());
+        // Dangling alias: cannot prove it does not resolve
+        // into an excluded tree, so it fails closed; a
+        // plain missing root keeps the literal verdict.
+        let dangling = dir.join("dangling");
+        std::os::unix::fs::symlink(dir.join(".ssh-gone"), &dangling).unwrap();
+        assert!(root_is_excluded("docs", &dangling, &[".ssh".into()]));
+        assert!(!root_is_excluded(
+            "docs",
+            &dir.join("missing"),
+            &[".ssh".into()]
+        ));
+        // A symlink root into a non-excluded tree still
+        // indexes normally.
+        let docs = dir.join("documents");
+        write(&docs, "report.txt", "r");
+        let docs_alias = dir.join("docs-link");
+        std::os::unix::fs::symlink(&docs, &docs_alias).unwrap();
+        let scan = scan_root(&docs_alias, &[".ssh".into()]);
+        assert_eq!(scan.entries.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
