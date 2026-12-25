@@ -159,7 +159,9 @@ pub fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 /// (weekday 0=Monday..6=Sunday, minute of day) for a unix time in
 /// a fixed offset. 1970-01-01 was a Thursday (weekday 3).
 pub fn weekday_minute(now_unix: i64, tz_offset_secs: i64) -> (u8, u16) {
-    let local = now_unix + tz_offset_secs;
+    // Hostile clock/offset saturates and clamps (proof34):
+    // never overflow-panic or wrap into another day.
+    let local = now_unix.saturating_add(tz_offset_secs.clamp(-86_400, 86_400));
     let days = local.div_euclid(86_400);
     let weekday = (days + 3).rem_euclid(7) as u8;
     let minute = (local.rem_euclid(86_400) / 60) as u16;
@@ -1017,27 +1019,67 @@ pub fn snooze_path(data_dir: &Path) -> PathBuf {
 
 impl NotificationSurface {
     pub fn load(data_dir: &Path) -> NotificationSurface {
-        let snooze = std::fs::read_to_string(snooze_path(data_dir))
+        // Bounded prefix reads of regular files only (proof34):
+        // a planted oversized file or FIFO must not be slurped
+        // or block startup; valid head rows still load.
+        fn read_prefix(path: &Path, max: u64) -> Option<String> {
+            use std::io::Read;
+            match std::fs::metadata(path) {
+                Ok(m) if m.is_file() => {}
+                _ => return None,
+            }
+            let mut f = std::fs::File::open(path).ok()?;
+            let mut buf = Vec::new();
+            f.by_ref().take(max).read_to_end(&mut buf).ok()?;
+            Some(String::from_utf8_lossy(&buf).into_owned())
+        }
+        let snooze = read_prefix(&snooze_path(data_dir), 1024 * 1024)
             .map(|t| SnoozeStore::deserialize(&t))
             .unwrap_or_default();
-        let digest = std::fs::read_to_string(digest_policy_path(data_dir))
+        let digest = read_prefix(&digest_policy_path(data_dir), 256 * 1024)
             .map(|t| DigestPolicy::from_text(&t))
-            .unwrap_or_else(|_| DigestPolicy::surface_default());
+            .unwrap_or_else(|| DigestPolicy::surface_default());
         let mut digest_held = Vec::new();
         let mut digest_last_release = String::new();
-        if let Ok(text) = std::fs::read_to_string(digest_state_path(data_dir)) {
-            for line in text.lines().take(1024) {
-                let parts: Vec<&str> = line.split('\t').collect();
-                match parts.as_slice() {
-                    ["held", id] => {
-                        if let Ok(id) = id.parse::<u64>() {
-                            if digest_held.len() < 512 && !digest_held.contains(&id) {
-                                digest_held.push(id);
+        if let Some(text) = read_prefix(&digest_state_path(data_dir), 256 * 1024) {
+            // Header mandatory, canonical held ids, first
+            // released key wins, junk does not crowd out held
+            // rows (proof34).
+            let mut lines = text.lines();
+            if lines.next() == Some("crabby-notification-digest-state\t1") {
+                let mut seen: BTreeSet<u64> = BTreeSet::new();
+                for line in lines.take(100_000) {
+                    if line.len() > 256 {
+                        continue;
+                    }
+                    let parts: Vec<&str> = line.split('\t').collect();
+                    match parts.as_slice() {
+                        ["held", id] => {
+                            let canonical = !id.is_empty()
+                                && id.bytes().all(|b| b.is_ascii_digit())
+                                && !(id.len() > 1 && id.starts_with('0'));
+                            if canonical {
+                                if let Ok(id) = id.parse::<u64>() {
+                                    if digest_held.len() < 512 && seen.insert(id) {
+                                        digest_held.push(id);
+                                    }
+                                }
                             }
                         }
+                        ["released", key]
+                            if digest_last_release.is_empty()
+                                && !key.is_empty()
+                                && key.chars().count() <= 128
+                                && !key.chars().any(|c| {
+                                    c.is_control()
+                                        || c.is_whitespace()
+                                        || crate::notification_center_model::is_spoof_char(c)
+                                }) =>
+                        {
+                            digest_last_release = key.to_string();
+                        }
+                        _ => {}
                     }
-                    ["released", key] => digest_last_release = key.to_string(),
-                    _ => {}
                 }
             }
         }
@@ -1132,6 +1174,12 @@ impl NotificationSurface {
         now_unix: i64,
         tz_offset_secs: i64,
     ) -> SurfaceOutcome {
+        // Snapshot for persist-failure rollback (proof34).
+        let snapshot = (
+            self.digest.clone(),
+            self.digest_held.clone(),
+            self.digest_last_release.clone(),
+        );
         let mut next = self.digest.clone();
         let subject = match &action {
             DigestAction::SetEnabled { on } => {
@@ -1144,14 +1192,20 @@ impl NotificationSurface {
                 weekday_mask,
                 enabled,
             } => {
-                if let Some(sc) = next.schedules.iter_mut().find(|s| &s.id == id) {
+                // Trimmed case-insensitive identity (proof34):
+                // a case-variant update edits, never duplicates.
+                if let Some(sc) = next
+                    .schedules
+                    .iter_mut()
+                    .find(|s| s.id.trim().eq_ignore_ascii_case(id.trim()))
+                {
                     sc.minute_of_day = *minute_of_day;
                     sc.weekday_mask = *weekday_mask;
                     sc.enabled = *enabled;
                 } else if next.schedules.len() < crate::notification_digest::MAX_SCHEDULES {
                     next.schedules
                         .push(crate::notification_digest::DigestSchedule {
-                            id: id.clone(),
+                            id: id.trim().to_string(),
                             minute_of_day: *minute_of_day,
                             weekday_mask: *weekday_mask,
                             enabled: *enabled,
@@ -1162,11 +1216,14 @@ impl NotificationSurface {
                 "digest schedule"
             }
             DigestAction::SetAppRule { app, mode } => {
-                next.app_rules.retain(|r| &r.app != app);
+                // Trimmed case-insensitive identity (proof34):
+                // clearing by a case variant must clear.
+                next.app_rules
+                    .retain(|r| !r.app.trim().eq_ignore_ascii_case(app.trim()));
                 if let Some(mode) = mode {
                     next.app_rules
                         .push(crate::notification_digest::AppDigestRule {
-                            app: app.clone(),
+                            app: app.trim().to_string(),
                             mode: *mode,
                         });
                 }
@@ -1186,7 +1243,18 @@ impl NotificationSurface {
                         "digest released now: {n} held notification(s) back in the center"
                     ))
                 } else {
-                    SurfaceOutcome::from_legs(subject_name(&action), vec![leg])
+                    (self.digest, self.digest_held, self.digest_last_release) = snapshot;
+                    SurfaceOutcome::from_legs(
+                        subject_name(&action),
+                        vec![
+                            SurfaceLeg {
+                                label: "model".into(),
+                                ok: false,
+                                detail: "rolled back: digest release".into(),
+                            },
+                            leg,
+                        ],
+                    )
                 };
             }
         };
@@ -1214,7 +1282,18 @@ impl NotificationSurface {
                 }
             ))
         } else {
-            SurfaceOutcome::from_legs(subject, vec![leg])
+            (self.digest, self.digest_held, self.digest_last_release) = snapshot;
+            SurfaceOutcome::from_legs(
+                subject,
+                vec![
+                    SurfaceLeg {
+                        label: "model".into(),
+                        ok: false,
+                        detail: format!("rolled back: {subject}"),
+                    },
+                    leg,
+                ],
+            )
         }
     }
     /// Release check for the shell tick: when a schedule is
@@ -1235,7 +1314,9 @@ impl NotificationSurface {
             return None;
         }
         let (weekday, _) = weekday_minute(now_unix, tz_offset_secs);
-        let days = (now_unix + tz_offset_secs).div_euclid(86_400);
+        let days = now_unix
+            .saturating_add(tz_offset_secs.clamp(-86_400, 86_400))
+            .div_euclid(86_400);
         let key = format!(
             "{}@{days}-{weekday}",
             plan.due_schedule.as_deref().unwrap_or("digest")
@@ -1243,9 +1324,16 @@ impl NotificationSurface {
         if self.digest_last_release == key {
             return None;
         }
+        let snapshot = (self.digest_held.clone(), self.digest_last_release.clone());
         self.digest_last_release = key;
         let held = std::mem::take(&mut self.digest_held);
-        let _ = self.persist_digest();
+        if !self.persist_digest().ok {
+            // Not released until it persists (proof34): a
+            // later tick retries instead of double-releasing
+            // after a reload.
+            (self.digest_held, self.digest_last_release) = snapshot;
+            return None;
+        }
         let sections: Vec<String> = plan.sections.iter().map(|s| s.summary()).collect();
         Some(format!(
             "Notification digest: {} held notification(s) released{}",
@@ -1284,6 +1372,7 @@ impl NotificationSurface {
     /// exist; every caller (GUI, agent, CLI) has the store view,
     /// so an empty list honestly means no live notifications.
     pub fn apply(&mut self, action: NotificationAction2, live_ids: &[u64]) -> SurfaceOutcome {
+        let snapshot = self.snooze.clone();
         let (subject, result): (&str, Result<String, String>) = match &action {
             NotificationAction2::Snooze {
                 id,
@@ -1333,13 +1422,15 @@ impl NotificationSurface {
                 if leg.ok {
                     SurfaceOutcome::applied(message)
                 } else {
+                    // Roll back (proof34) like tray/quick.
+                    self.snooze = snapshot;
                     SurfaceOutcome::from_legs(
                         subject,
                         vec![
                             SurfaceLeg {
                                 label: "model".into(),
-                                ok: true,
-                                detail: message,
+                                ok: false,
+                                detail: format!("rolled back: {message}"),
                             },
                             leg,
                         ],
@@ -1374,7 +1465,7 @@ impl NotificationSurface {
                     .filter_map(|id| items.iter().find(|n| n.id == *id))
                     .collect();
                 NotificationGroup {
-                    app: borrowed.first().map(|n| n.app.as_str()).unwrap_or(""),
+                    app: borrowed.first().map(|n| n.app.trim()).unwrap_or(""),
                     items: borrowed,
                     unread: g.unread,
                     has_critical: g.has_critical,
@@ -1428,6 +1519,16 @@ impl NotificationSurface {
         if self.snooze.is_snoozed(n.id, now_unix) {
             return ToastVerdict::Snoozed;
         }
+        // Already-read, expired, or future-dated items never
+        // toast (proof34), whatever the digest/DND state.
+        if n.read
+            || n.expires_at_ms
+                .is_some_and(|exp| exp <= now_unix.saturating_mul(1_000))
+            || n.created_unix
+                > now_unix.saturating_add(crate::notification_digest::MAX_FUTURE_SKEW_SECS)
+        {
+            return ToastVerdict::CenterOnly;
+        }
         // Digest holding (opt-in): the planner classifies this
         // one item; held items stay unread in the center and
         // release on schedule/manual release. Critical bypass
@@ -1452,7 +1553,8 @@ impl NotificationSurface {
             }
         }
         if n.urgency != Urgency::Critical {
-            if let Some(reason) = dnd_reason {
+            // A blank reason is no reason (proof34).
+            if let Some(reason) = dnd_reason.filter(|r| !r.trim().is_empty()) {
                 return ToastVerdict::SuppressedDnd { reason };
             }
         }
@@ -21301,10 +21403,7 @@ mod proof33_tests {
 mod proof34_tests {
     use super::*;
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "crabby-proof34-{tag}-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("crabby-proof34-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -21313,11 +21412,7 @@ mod proof34_tests {
     fn proof34_digest_state_load_header_canonical_first_wins() {
         let dir = temp_dir("state");
         // Foreign/headerless state is not ours.
-        std::fs::write(
-            digest_state_path(&dir),
-            "held\t7\nreleased\tforged@1\n",
-        )
-        .unwrap();
+        std::fs::write(digest_state_path(&dir), "held\t7\nreleased\tforged@1\n").unwrap();
         let s = NotificationSurface::load(&dir);
         assert!(s.digest_held.is_empty(), "headerless held accepted");
         assert!(s.digest_last_release.is_empty());
@@ -21338,10 +21433,12 @@ mod proof34_tests {
     #[test]
     fn proof34_digest_apply_case_variant_rule_and_schedule() {
         let mut s = NotificationSurface::in_memory();
-        s.digest.app_rules.push(crate::notification_digest::AppDigestRule {
-            app: "Mail".into(),
-            mode: AppDigestMode::Immediate,
-        });
+        s.digest
+            .app_rules
+            .push(crate::notification_digest::AppDigestRule {
+                app: "Mail".into(),
+                mode: AppDigestMode::Immediate,
+            });
         // Clearing by case-variant spelling must clear, not
         // report success while the rule survives.
         let out = s.apply_digest(
@@ -21353,7 +21450,11 @@ mod proof34_tests {
             0,
         );
         assert!(out.is_applied(), "{}", out.message);
-        assert!(s.digest.app_rules.is_empty(), "rule survived clear: {:?}", s.digest.app_rules);
+        assert!(
+            s.digest.app_rules.is_empty(),
+            "rule survived clear: {:?}",
+            s.digest.app_rules
+        );
         // Updating an existing schedule by case variant edits
         // it instead of adding a duplicate-id refusal.
         let before = s.digest.schedules.len();
@@ -21384,7 +21485,11 @@ mod proof34_tests {
         assert!(!s.digest.enabled, "digest enabled despite persist failure");
         let out = s.apply_digest(DigestAction::ReleaseNow, 1_700_000_000, 0);
         assert!(!out.is_applied(), "{}", out.message);
-        assert_eq!(s.digest_held, vec![42], "held released despite persist failure");
+        assert_eq!(
+            s.digest_held,
+            vec![42],
+            "held released despite persist failure"
+        );
         assert!(s.digest_last_release.is_empty());
         let out = s.apply(
             NotificationAction2::Snooze {
@@ -21396,7 +21501,10 @@ mod proof34_tests {
             &[7],
         );
         assert!(!out.is_applied(), "{}", out.message);
-        assert!(!s.snooze.is_snoozed(7, 100), "snooze kept despite persist failure");
+        assert!(
+            !s.snooze.is_snoozed(7, 100),
+            "snooze kept despite persist failure"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]

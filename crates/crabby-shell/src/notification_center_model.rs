@@ -13,7 +13,7 @@
 //! the decisions. (Tejaswi's `crabby-notifications` backend
 //! crate is untouched.)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::{Notification, Urgency};
 
@@ -29,28 +29,33 @@ pub const MAX_TOAST_APP_CHARS: usize = 128;
 pub const MAX_TOAST_TITLE_CHARS: usize = 256;
 pub const MAX_HISTORY_QUERY_CHARS: usize = 512;
 
+/// Invisible/reordering codepoints (proof16 charmap set):
+/// bidi controls, zero-width/format chars, soft hyphen,
+/// combining grapheme joiner, fillers, interlinear anchors,
+/// tag chars and variation selectors. None may reach a
+/// banner, digest row, or search result title.
+pub(crate) fn is_spoof_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{00ad}' | '\u{034f}'
+            | '\u{180e}' | '\u{feff}' | '\u{fe00}'..='\u{fe0f}'
+            | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{3164}'
+            | '\u{ffa0}' | '\u{17b4}' | '\u{17b5}'
+            | '\u{fff9}'..='\u{fffb}' | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}'
+    )
+}
+
 fn bounded_display(v: &str, max_chars: usize) -> String {
-    // Spoof set widened to the proof16 charmap set: bidi
-    // controls, zero-width/format chars, soft hyphen,
-    // combining grapheme joiner, fillers, interlinear
-    // anchors, tag chars and variation selectors all render
-    // invisibly or reorder text, so none may reach a banner.
+    // Trimmed (proof34): a padded app/title is the same app
+    // for coalescing and must not render with its padding.
     v.chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(
-                    c,
-                    '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                        | '\u{2060}'..='\u{206f}' | '\u{00ad}' | '\u{034f}'
-                        | '\u{180e}' | '\u{feff}' | '\u{fe00}'..='\u{fe0f}'
-                        | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{3164}'
-                        | '\u{ffa0}' | '\u{17b4}' | '\u{17b5}'
-                        | '\u{fff9}'..='\u{fffb}' | '\u{e0001}'
-                        | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}'
-                )
-        })
+        .filter(|c| !c.is_control() && !is_spoof_char(*c))
         .take(max_chars)
-        .collect()
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 // ---------------------------------------------------------------- grouping
@@ -69,17 +74,19 @@ impl<'a> NotificationGroup<'a> {
     /// Collapsed-row summary, e.g. "3 notifications, 2 unread".
     pub fn summary(&self) -> String {
         let n = self.items.len();
+        // Forged counts clamp to the items present (proof34).
+        let unread = self.unread.min(n);
         let noun = if n == 1 {
             "notification"
         } else {
             "notifications"
         };
-        if self.unread == 0 {
+        if unread == 0 {
             format!("{n} {noun}")
-        } else if self.unread == n {
+        } else if unread == n {
             format!("{n} unread {noun}")
         } else {
-            format!("{n} {noun}, {} unread", self.unread)
+            format!("{n} {noun}, {unread} unread")
         }
     }
     pub fn latest(&self) -> Option<&'a Notification> {
@@ -89,22 +96,34 @@ impl<'a> NotificationGroup<'a> {
 
 /// Group by app. Groups are ordered critical-first, then by
 /// newest item; items keep store order (newest first).
+/// Duplicate ids collapse first-wins and app identity is
+/// trimmed/case-insensitive (proof34), matching the digest
+/// planner: a replay or a padded/case-variant app spelling
+/// must not double-count badges or split one app's group.
 pub fn group_by_app(items: &[Notification]) -> Vec<NotificationGroup<'_>> {
     let mut groups: Vec<NotificationGroup> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut seen_ids: HashSet<u64> = HashSet::new();
     for item in items {
-        let group = match groups.iter_mut().find(|g| g.app == item.app) {
-            Some(g) => g,
+        if !seen_ids.insert(item.id) {
+            continue;
+        }
+        let key = item.app.trim().to_lowercase();
+        let pos = match index.get(&key) {
+            Some(&pos) => pos,
             None => {
+                index.insert(key, groups.len());
                 groups.push(NotificationGroup {
-                    app: &item.app,
+                    app: item.app.trim(),
                     items: Vec::new(),
                     unread: 0,
                     has_critical: false,
                     newest_unix: item.created_unix,
                 });
-                groups.last_mut().expect("just pushed")
+                groups.len() - 1
             }
         };
+        let group = &mut groups[pos];
         group.unread += usize::from(!item.read);
         group.has_critical |= item.urgency == Urgency::Critical && !item.read;
         group.newest_unix = group.newest_unix.max(item.created_unix);
@@ -120,12 +139,18 @@ pub fn group_by_app(items: &[Notification]) -> Vec<NotificationGroup<'_>> {
 }
 
 /// Per-app unread counts (badge feed), app-sorted for stability.
+/// Same identity rules as `group_by_app` (proof34).
 pub fn unread_by_app(items: &[Notification]) -> Vec<(&str, usize)> {
-    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut counts: BTreeMap<String, (&str, usize)> = BTreeMap::new();
+    let mut seen_ids: HashSet<u64> = HashSet::new();
     for item in items.iter().filter(|n| !n.read) {
-        *counts.entry(item.app.as_str()).or_default() += 1;
+        if !seen_ids.insert(item.id) {
+            continue;
+        }
+        let key = item.app.trim().to_lowercase();
+        counts.entry(key).or_insert_with(|| (item.app.trim(), 0)).1 += 1;
     }
-    counts.into_iter().collect()
+    counts.into_values().collect()
 }
 
 // ---------------------------------------------------------------- search / filter
@@ -142,20 +167,38 @@ pub struct HistoryFilter {
 /// Case-insensitive substring search over app/title/body plus
 /// structured filters. Empty query matches everything the
 /// filter allows. Order preserved (newest first).
+/// An over-long query refuses (proof34) instead of silently
+/// truncating into a broader match; a spoof/control-only
+/// query matches nothing rather than everything. Folding is
+/// Unicode, spoof chars are stripped from both sides, field
+/// scans are char-bounded, and duplicate ids collapse.
 pub fn search_history<'a>(
     items: &'a [Notification],
     query: &str,
     filter: HistoryFilter,
 ) -> Vec<&'a Notification> {
-    let q: String = query
-        .trim()
-        .chars()
-        .take(MAX_HISTORY_QUERY_CHARS)
-        .collect::<String>()
-        .to_ascii_lowercase();
+    let trimmed = query.trim();
+    if trimmed.chars().count() > MAX_HISTORY_QUERY_CHARS {
+        return Vec::new();
+    }
+    fn folded(v: &str, max_chars: usize) -> String {
+        v.chars()
+            .filter(|c| !is_spoof_char(*c))
+            .take(max_chars)
+            .collect::<String>()
+            .to_lowercase()
+    }
+    let q = folded(trimmed, MAX_HISTORY_QUERY_CHARS);
+    if !trimmed.is_empty() && q.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut seen_ids: HashSet<u64> = HashSet::new();
     items
         .iter()
         .filter(|n| {
+            if !seen_ids.insert(n.id) {
+                return false;
+            }
             if filter.unread_only && n.read {
                 return false;
             }
@@ -169,9 +212,9 @@ pub fn search_history<'a>(
                 return false;
             }
             q.is_empty()
-                || n.app.to_ascii_lowercase().contains(&q)
-                || n.title.to_ascii_lowercase().contains(&q)
-                || n.body.to_ascii_lowercase().contains(&q)
+                || folded(&n.app, 1_024).contains(&q)
+                || folded(&n.title, 4_096).contains(&q)
+                || folded(&n.body, 16_384).contains(&q)
         })
         .collect()
 }
@@ -181,10 +224,25 @@ pub fn search_history<'a>(
 /// as "now" rather than a negative age.
 pub fn age_label(created_unix: i64, now_unix: i64) -> String {
     let age = now_unix.saturating_sub(created_unix).max(0);
+    // Rounded values promote (proof34): never "60m"/"24h".
     match age {
         0..=44 => "now".into(),
-        45..=3599 => format!("{}m", age.saturating_add(30) / 60),
-        3600..=86_399 => format!("{}h", age.saturating_add(1800) / 3600),
+        45..=3599 => {
+            let m = age.saturating_add(30) / 60;
+            if m >= 60 {
+                "1h".into()
+            } else {
+                format!("{m}m")
+            }
+        }
+        3600..=86_399 => {
+            let h = age.saturating_add(1800) / 3600;
+            if h >= 24 {
+                "1d".into()
+            } else {
+                format!("{h}h")
+            }
+        }
         _ => format!("{}d", age.saturating_add(43_200) / 86_400),
     }
 }
@@ -311,7 +369,8 @@ impl SnoozeStore {
     /// Drop snoozes for notifications that no longer exist.
     pub fn prune(&mut self, live_ids: &[u64]) -> usize {
         let before = self.wake.len();
-        self.wake.retain(|id, _| live_ids.contains(id));
+        let live: HashSet<u64> = live_ids.iter().copied().collect();
+        self.wake.retain(|id, _| live.contains(id));
         before - self.wake.len()
     }
     /// Visible center list: everything not currently snoozed.
@@ -335,9 +394,17 @@ impl SnoozeStore {
         // for an id wins: an appended duplicate must not extend
         // a snooze. Scan the whole byte-bounded file so a junk
         // prefix cannot crowd out a valid row.
-        if text.len() > 1024 * 1024 {
-            return store;
-        }
+        // Scan a bounded prefix (proof34): an oversized tail
+        // must not discard valid rows at the head.
+        let text = if text.len() > 1024 * 1024 {
+            let mut end = 1024 * 1024;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            &text[..end]
+        } else {
+            text
+        };
         let mut lines = text.lines();
         if lines.next() != Some("# Crabby notification snooze v1") {
             return store;
@@ -383,6 +450,10 @@ pub struct Toast {
     pub shown_unix: i64,
     /// Extra notifications folded into this toast by coalescing.
     pub coalesced: u32,
+    /// Every notification id this banner represents (proof34):
+    /// folded ids stay addressable for duplicate checks and
+    /// dismissal instead of vanishing into the latest id.
+    pub ids: Vec<u64>,
 }
 
 impl Toast {
@@ -454,7 +525,7 @@ impl ToastQueue {
             .visible
             .iter()
             .chain(self.queued.iter())
-            .any(|t| t.notification_id == n.id)
+            .any(|t| t.ids.contains(&n.id))
         {
             return ToastDecision::Dropped;
         }
@@ -462,13 +533,14 @@ impl ToastQueue {
         // (critical always gets its own banner).
         if n.urgency != Urgency::Critical {
             if let Some(toast) = self.visible.iter_mut().find(|t| {
-                t.app == clean_app
+                t.app.eq_ignore_ascii_case(&clean_app)
                     && t.urgency != Urgency::Critical
                     && (0..=COALESCE_WINDOW_SECS).contains(&now_unix.saturating_sub(t.shown_unix))
             }) {
                 toast.coalesced = toast.coalesced.saturating_add(1);
                 toast.title = clean_title.clone();
                 toast.notification_id = n.id;
+                toast.ids.push(n.id);
                 return ToastDecision::Coalesced;
             }
         }
@@ -479,6 +551,7 @@ impl ToastQueue {
             urgency: n.urgency,
             shown_unix: now_unix,
             coalesced: 0,
+            ids: vec![n.id],
         };
         if self.visible.len() < MAX_TOASTS_VISIBLE {
             self.visible.push(toast);
@@ -576,9 +649,8 @@ impl ToastQueue {
     /// toast's notification id.
     pub fn dismiss(&mut self, notification_id: u64, now_unix: i64) -> Option<u64> {
         let before = self.visible.len();
-        self.visible
-            .retain(|t| t.notification_id != notification_id);
-        self.queued.retain(|t| t.notification_id != notification_id);
+        self.visible.retain(|t| !t.ids.contains(&notification_id));
+        self.queued.retain(|t| !t.ids.contains(&notification_id));
         if self.visible.len() == before {
             return None;
         }
@@ -589,10 +661,14 @@ impl ToastQueue {
     /// toasts are sticky and never auto-expire). Returns how
     /// many expired; queued toasts promote into freed slots.
     pub fn expire(&mut self, now_unix: i64, ttl_secs: i64) -> usize {
+        // A non-positive ttl is a caller error, not an
+        // expire-everything instruction (proof34).
+        if ttl_secs <= 0 {
+            return 0;
+        }
         let before = self.visible.len();
         self.visible.retain(|t| {
-            t.urgency == Urgency::Critical
-                || now_unix.saturating_sub(t.shown_unix) < ttl_secs.max(0)
+            t.urgency == Urgency::Critical || now_unix.saturating_sub(t.shown_unix) < ttl_secs
         });
         let expired = before - self.visible.len();
         while self.visible.len() < MAX_TOASTS_VISIBLE && self.promote(now_unix).is_some() {}
@@ -1041,12 +1117,7 @@ mod proof34_tests {
         );
         // Inverted window matches nothing (already true) and a
         // spoof-only query matches nothing either.
-        assert!(search_history(
-            &items,
-            "\u{202e}",
-            HistoryFilter::default()
-        )
-        .is_empty());
+        assert!(search_history(&items, "\u{202e}", HistoryFilter::default()).is_empty());
     }
     #[test]
     fn proof34_snooze_oversized_tail_does_not_lose_valid_rows() {
@@ -1061,7 +1132,10 @@ mod proof34_tests {
     #[test]
     fn proof34_toast_coalesced_ids_and_padded_app() {
         let mut q = ToastQueue::new();
-        assert_eq!(q.offer(&n(1, "Mail", " one ", false), 100), ToastDecision::Show);
+        assert_eq!(
+            q.offer(&n(1, "Mail", " one ", false), 100),
+            ToastDecision::Show
+        );
         assert_eq!(q.visible()[0].title, "one", "padded title shown verbatim");
         // Padded/case-variant same app coalesces, and every
         // folded id stays addressable: replaying the first id
@@ -1070,7 +1144,10 @@ mod proof34_tests {
             q.offer(&n(2, " mail ", "two", false), 110),
             ToastDecision::Coalesced
         );
-        assert_eq!(q.offer(&n(1, "Mail", "replay", false), 120), ToastDecision::Dropped);
+        assert_eq!(
+            q.offer(&n(1, "Mail", "replay", false), 120),
+            ToastDecision::Dropped
+        );
         assert_eq!(q.visible().len(), 1);
         q.dismiss(1, 130);
         assert!(q.visible().is_empty(), "dismissing folded id left banner");
