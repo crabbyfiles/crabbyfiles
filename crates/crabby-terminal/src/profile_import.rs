@@ -469,7 +469,7 @@ impl JsonParser {
                             self.pos += 1;
                             after_comma = true;
                         }
-                        '"' => {
+                        '"' if pairs.is_empty() || after_comma => {
                             let key = self.string()?;
                             // Duplicate keys are refused, not
                             // last-wins: a second

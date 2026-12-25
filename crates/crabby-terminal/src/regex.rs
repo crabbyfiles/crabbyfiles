@@ -151,10 +151,19 @@ impl ClassData {
         let inside = variants
             .iter()
             .any(|&v| self.ranges.iter().any(|&(lo, hi)| lo <= v && v <= hi))
-            || self
-                .kinds
-                .iter()
-                .any(|&(kind, positive)| kind.matches(c) == positive);
+            || self.kinds.iter().any(|&(kind, positive)| {
+                // Upper/Lower are not case-free (proof29):
+                // under (?i) they test case variants like
+                // ranges. Other kinds are case-free already.
+                if self.insensitive
+                    && positive
+                    && matches!(kind, ClassKind::Upper | ClassKind::Lower)
+                {
+                    variants.iter().any(|&v| kind.matches(v))
+                } else {
+                    kind.matches(c) == positive
+                }
+            });
         inside != self.negated
     }
 }

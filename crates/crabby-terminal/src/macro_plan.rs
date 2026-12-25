@@ -42,7 +42,7 @@
 //! is a plan value, not a timer.
 
 use crate::command_analytics::contains_secret_marker;
-use crate::keybindings::{lookup, Action, Binding, Chord};
+use crate::keybindings::{Action, Binding, Chord};
 
 /// Longest macro definition line accepted.
 pub const MAX_DEFINITION_CHARS: usize = 4096;
@@ -945,10 +945,12 @@ pub fn validate_set(macros: &[MacroPlan], bindings: &[Binding]) -> Vec<MacroConf
         if let Some(chord) = a.trigger {
             // Examine every binding (proof23): truncating
             // at 1024 silently validated a shadow past the
-            // cap. Macros are capped at MAX_MACROS, and
-            // lookup stops at the first match; bound total
-            // work by the trigger count, not the table.
-            if let Some(action) = lookup(bindings, chord) {
+            // cap. Scan directly, not via lookup: lookup's
+            // 8192 examined cap (proof28) reintroduced the
+            // hole at 8192 (proof29). Macros are capped at
+            // MAX_MACROS; bound total work by the trigger
+            // count, not the table.
+            if let Some(action) = bindings.iter().find(|b| b.chord == chord).map(|b| b.action) {
                 conflicts.push(MacroConflict::ShadowsBinding {
                     chord,
                     macro_name: a.name.clone(),

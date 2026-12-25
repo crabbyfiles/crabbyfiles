@@ -2980,10 +2980,12 @@ fn validate_argv(program: &str, args: &[String]) -> Result<(), String> {
         || base.starts_with("git-")
         || base.starts_with("docker-")
         // Hyphenated subcommand forms of a refused tool are
-        // the same tool (ansible-playbook, proof26).
+        // the same tool (ansible-playbook, proof26;
+        // su-exec/nc-openbsd, proof29 — the 3-char head
+        // floor exempted every 2-letter refused tool).
         || base
             .split_once('-')
-            .is_some_and(|(head, _)| head.len() >= 3 && REFUSED_PROGRAMS.contains(&head))
+            .is_some_and(|(head, _)| REFUSED_PROGRAMS.contains(&head))
         || ["-gcc", "-g++", "-cc", "-clang", "-clang++"]
             .iter()
             .any(|suffix| base.ends_with(suffix) || stem.ends_with(suffix))

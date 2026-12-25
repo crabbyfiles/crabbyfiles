@@ -471,7 +471,11 @@ pub fn parse_line(line: &str) -> Result<Notification, String> {
     // silently ignored, a second spelling of the same
     // state change.
     let exact_parts = |n: usize| -> Result<(), String> {
-        if parts.len() == n {
+        // Empty fields (doubled/leading/trailing separator)
+        // are a second spelling of the same state change
+        // (proof29), not fields to filter away.
+        let empty_field = !rest.is_empty() && rest.split(' ').any(|p| p.is_empty());
+        if parts.len() == n && !empty_field {
             Ok(())
         } else {
             Err(format!("{head}: expected {n} field(s)"))
@@ -487,6 +491,9 @@ pub fn parse_line(line: &str) -> Result<Notification, String> {
     };
     Ok(match head {
         "%begin" | "%end" | "%error" => {
+            if !rest.is_empty() && rest.split(' ').any(|p| p.is_empty()) {
+                return Err(format!("{head}: empty field"));
+            }
             let all: Vec<&str> = std::iter::once(head).chain(parts.iter().copied()).collect();
             let (time, number, from_client) =
                 parse_block_header(&all).ok_or_else(|| format!("{head}: bad header"))?;

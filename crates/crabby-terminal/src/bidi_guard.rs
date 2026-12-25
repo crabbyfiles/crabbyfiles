@@ -322,6 +322,12 @@ impl BidiReport {
         if self.truncated {
             return false;
         }
+        // Forged counters (proof29): a report claiming
+        // overrides/invisibles but carrying no findings is
+        // internally inconsistent, never display-safe.
+        if self.overrides > 0 || self.invisibles > 0 {
+            return false;
+        }
         self.worst_severity()
             .map(|s| s == Severity::Info)
             .unwrap_or(true)

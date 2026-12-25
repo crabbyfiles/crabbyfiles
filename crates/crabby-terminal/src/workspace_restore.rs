@@ -479,11 +479,10 @@ pub fn diff_sessions(current: &SessionState, saved: &SessionState) -> SessionDif
     // Multiset comparison on (profile, cwd, title):
     // duplicates count, counts stay exact past MAX_TABS
     // (proof8). Work per tab is bounded (proof27): keys
-    // hash/compare only a capped cwd/title prefix plus
-    // lengths, and distinct keys are capped — the old
-    // sort compared whole forged cwds O(n log n) times.
-    // Tabs differing only past the prefix compare equal
-    // here (chief-call).
+    // hash only a capped cwd/title prefix plus lengths —
+    // the old sort compared whole forged cwds O(n log n)
+    // times. Tabs differing only past the prefix compare
+    // equal here (chief-call).
     fn key(t: &TabState) -> (bool, String, usize, String, bool, usize) {
         (
             matches!(t.profile, ProfileKind::PowerShell),
@@ -494,34 +493,39 @@ pub fn diff_sessions(current: &SessionState, saved: &SessionState) -> SessionDif
             t.title.len(),
         )
     }
-    const MAX_DISTINCT_KEYS: usize = 8192;
-    let mut counts: std::collections::HashMap<_, (usize, usize)> = std::collections::HashMap::new();
-    let (mut overflow_cur, mut overflow_saved) = (0usize, 0usize);
-    for t in &current.tabs {
+    // Multiset intersection over 128-bit hashes of the
+    // capped keys (proof29): the distinct-key cap assumed
+    // overflow tabs were kept, fabricating kept tabs for
+    // disjoint sessions past the cap. Hashing the bounded
+    // key per tab keeps per-tab work bounded; sorting the
+    // hashes keeps counts exact at any scale.
+    fn key_hash(t: &TabState) -> u128 {
+        use std::hash::{Hash, Hasher};
         let k = key(t);
-        if let Some(entry) = counts.get_mut(&k) {
-            entry.0 += 1;
-        } else if counts.len() < MAX_DISTINCT_KEYS {
-            counts.insert(k, (1, 0));
-        } else {
-            overflow_cur += 1;
+        let mut h1 = std::collections::hash_map::DefaultHasher::new();
+        k.hash(&mut h1);
+        let mut h2 = std::collections::hash_map::DefaultHasher::new();
+        0x9e37_79b9_7f4a_7c15u64.hash(&mut h2);
+        k.hash(&mut h2);
+        ((h1.finish() as u128) << 64) | h2.finish() as u128
+    }
+    let mut cur_hashes: Vec<u128> = current.tabs.iter().map(key_hash).collect();
+    let mut saved_hashes: Vec<u128> = saved.tabs.iter().map(key_hash).collect();
+    cur_hashes.sort_unstable();
+    saved_hashes.sort_unstable();
+    let mut kept = 0usize;
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < cur_hashes.len() && j < saved_hashes.len() {
+        match cur_hashes[i].cmp(&saved_hashes[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                kept += 1;
+                i += 1;
+                j += 1;
+            }
         }
     }
-    for t in &saved.tabs {
-        let k = key(t);
-        if let Some(entry) = counts.get_mut(&k) {
-            entry.1 += 1;
-        } else if counts.len() < MAX_DISTINCT_KEYS {
-            counts.insert(k, (0, 1));
-        } else {
-            overflow_saved += 1;
-        }
-    }
-    let kept: usize = counts
-        .values()
-        .map(|(cur, saved)| (*cur).min(*saved))
-        .sum::<usize>()
-        + overflow_cur.min(overflow_saved);
     SessionDiff {
         tabs_kept: kept,
         tabs_added: saved.tabs.len() - kept,

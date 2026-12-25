@@ -942,6 +942,9 @@ impl TabSession {
                     self.sync_output.reset();
                     self.progress = None;
                     self.host_colors.reset_all();
+                    // OSC 22 pointer shape is host state too
+                    // (proof29): RIS returns it to default.
+                    self.pointer_shape = None;
                 }
                 ModeEvent::Osc(payload) => {
                     self.handle_host_osc(&payload, now_ms, &mut responses);

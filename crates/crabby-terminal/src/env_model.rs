@@ -202,6 +202,8 @@ pub fn name_looks_secret(name: &str) -> bool {
         "WEBHOOK",
         "RECOVERY",
         "MASTERKEY",
+        "ENCRYPTIONKEY",
+        "ACCESSKEY",
         "SIGNINGKEY",
         "AUTHKEY",
         "SESSIONKEY",

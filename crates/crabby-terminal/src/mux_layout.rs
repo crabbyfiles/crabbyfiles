@@ -945,6 +945,20 @@ pub fn split_pane(
     // Atomic, and minimum-size honest (proof 18): splitting
     // a 3-cell pane minted 1-cell panes as Ok, and a failed
     // relayout left the split half-applied.
+    // Snapshot legal panes: relayout can shrink a sibling
+    // below the minimum while target/new pass (proof29).
+    fn leaf_sizes(node: &Node, out: &mut Vec<(u32, Rect)>) {
+        match node {
+            Node::Leaf { id, rect } => out.push((*id, *rect)),
+            Node::Split { children, .. } => {
+                for child in children.iter().take(MAX_PANES) {
+                    leaf_sizes(child, out);
+                }
+            }
+        }
+    }
+    let mut before: Vec<(u32, Rect)> = Vec::new();
+    leaf_sizes(root, &mut before);
     let mut next = root.clone();
     if !split_in(&mut next, target, dir, new_id, percent, None) {
         return Err(format!("no pane {target}"));
@@ -960,6 +974,18 @@ pub fn split_pane(
                 "split leaves pane {id} at {}x{} cells (minimum {MIN_PANE_CELLS})",
                 r.w, r.h
             ));
+        }
+    }
+    for (id, old) in before {
+        if old.w >= MIN_PANE_CELLS && old.h >= MIN_PANE_CELLS {
+            if let Some(r) = next.find(id) {
+                if r.w < MIN_PANE_CELLS || r.h < MIN_PANE_CELLS {
+                    return Err(format!(
+                        "split shrinks pane {id} to {}x{} cells (minimum {MIN_PANE_CELLS})",
+                        r.w, r.h
+                    ));
+                }
+            }
         }
     }
     *root = next;

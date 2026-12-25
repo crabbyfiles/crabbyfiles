@@ -758,8 +758,15 @@ pub fn encode_report(report: &KeyReport, flags: KittyFlags) -> Option<Vec<u8>> {
     // rather than being silently dropped (proof 14): the
     // decoder refuses them, so the encoder must not emit a
     // report that pretends they were never there.
-    if report.shifted.is_some_and(|c| !valid_codepoint(c))
-        || report.base_layout.is_some_and(|c| !valid_codepoint(c))
+    // Alternates are shifted/base-layout *text* keys
+    // (proof29): the functional exception (Escape 27,
+    // Insert 57348) applies to the main codepoint only.
+    if report
+        .shifted
+        .is_some_and(|c| !valid_alternate_codepoint(c))
+        || report
+            .base_layout
+            .is_some_and(|c| !valid_alternate_codepoint(c))
     {
         return None;
     }
@@ -779,12 +786,12 @@ pub fn encode_report(report: &KeyReport, flags: KittyFlags) -> Option<Vec<u8>> {
     }
     let mut out = format!("\x1b[{}", report.codepoint);
     if flags.contains(KittyFlags::REPORT_ALTERNATE_KEYS) {
-        if let Some(shifted) = report.shifted.filter(|c| valid_codepoint(*c)) {
+        if let Some(shifted) = report.shifted.filter(|c| valid_alternate_codepoint(*c)) {
             out.push_str(&format!(":{shifted}"));
-            if let Some(base) = report.base_layout.filter(|c| valid_codepoint(*c)) {
+            if let Some(base) = report.base_layout.filter(|c| valid_alternate_codepoint(*c)) {
                 out.push_str(&format!(":{base}"));
             }
-        } else if let Some(base) = report.base_layout.filter(|c| valid_codepoint(*c)) {
+        } else if let Some(base) = report.base_layout.filter(|c| valid_alternate_codepoint(*c)) {
             // Empty shifted field: `cp::base`.
             out.push_str(&format!("::{base}"));
         }
@@ -933,7 +940,7 @@ pub fn decode_report(bytes: &[u8]) -> Option<KeyReport> {
             Some(raw) if raw.is_empty() => Some(None),
             Some(raw) => {
                 let value = parse_param(raw)?;
-                if valid_codepoint(value) {
+                if valid_alternate_codepoint(value) {
                     Some(Some(value))
                 } else {
                     None
@@ -995,6 +1002,16 @@ fn valid_codepoint(value: u32) -> bool {
         && value <= 0x10_FFFF
         && char::from_u32(value).is_some())
         || FunctionalKey::from_codepoint(value).is_some()
+}
+
+/// Alternate (shifted/base-layout) codepoints are text keys:
+/// no functional exception (proof29).
+fn valid_alternate_codepoint(value: u32) -> bool {
+    value > 0x1f
+        && !(0x7f..=0x9f).contains(&value)
+        && value <= 0x10_FFFF
+        && char::from_u32(value).is_some()
+        && FunctionalKey::from_codepoint(value).is_none()
 }
 
 /// Body of a CSI sequence (`ESC [ <body> <final>`), or `None`

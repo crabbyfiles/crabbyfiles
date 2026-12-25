@@ -866,6 +866,13 @@ const EXECUTABLE_EXTS: &[&str] = &[
     "docm",
     "xlsm",
     "pptm",
+    // Script forms the agent already refuses (proof29).
+    "lua",
+    "tcl",
+    "awk",
+    "mjs",
+    "cjs",
+    "pyz",
     "exe",
     "msi",
     "bat",
@@ -997,6 +1004,10 @@ fn token_like(query_or_frag: &str) -> bool {
         "key",
         "jwt",
         "sessionid",
+        // Servlet/PHP/ASP session ids (proof29).
+        "jsessionid",
+        "phpsessid",
+        "asp.net_sessionid",
         "sid",
         "otp",
         "api-key",
@@ -1225,6 +1236,15 @@ pub fn plan_link_open(uri: &str, visible: &str) -> LinkPlan {
     }
     if scheme == "mailto" && parsed.has_query {
         push(Risk::MailtoWithHeaders, &mut risks);
+    }
+    // Token-like path parameters (`;jsessionid=…`, proof29)
+    // carry the session id with no ?/# at all.
+    if matches!(scheme, "http" | "https") {
+        if let Some(idx) = uri.find(';') {
+            if token_like(&percent_decode_once(&uri[idx..])) {
+                push(Risk::TokenLikeParameter, &mut risks);
+            }
+        }
     }
     // Token-like parameters anywhere after the first ? or #.
     if let Some(idx) = uri.find(['?', '#']) {

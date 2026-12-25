@@ -1183,9 +1183,15 @@ pub fn audit(eff: &EffectiveHost) -> Vec<Risk> {
     }
     if let Some(agent) = &eff.forward_agent {
         // ForwardAgent also accepts an agent socket path,
-        // which enables forwarding exactly like `yes`.
-        let agent_path = agent.contains('/') || agent.contains('\\');
-        if truthy(agent) || agent_path {
+        // which enables forwarding exactly like `yes` —
+        // including a bare relative socket name or env
+        // spelling with no slash (proof29). Anything that
+        // is not an explicit off enables it.
+        let explicit_off = matches!(
+            agent.trim().to_ascii_lowercase().as_str(),
+            "no" | "false" | "off" | "0" | ""
+        );
+        if !explicit_off {
             push(
                 Severity::Warning,
                 "agent-forwarding",

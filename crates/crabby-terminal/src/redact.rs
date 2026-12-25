@@ -173,6 +173,8 @@ const SECRET_KEYWORDS: &[&str] = &[
     "sessionkey",
     "webhook",
     "mnemonic",
+    // Aligned with env_model (proof29).
+    "recovery",
 ];
 
 fn is_secret_name(name: &str) -> bool {
@@ -217,6 +219,8 @@ fn is_secret_name(name: &str) -> bool {
                 | "verifier"
                 | "seed"
                 | "hmac"
+                | "pin"
+                | "recovery"
         )
     })
 }

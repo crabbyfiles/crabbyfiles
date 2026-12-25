@@ -97,10 +97,35 @@ fn host_ok(host: &str) -> bool {
         };
         return addr.parse::<std::net::Ipv6Addr>().is_ok();
     }
-    host.chars()
+    if !host
+        .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-        && !host.starts_with('.')
-        && !host.contains("..")
+        || host.starts_with('.')
+        || host.contains("..")
+    {
+        return false;
+    }
+    // Label shape (proof29, as link_policy valid_host):
+    // labels are 1..=63 chars with no hyphen edges, and an
+    // IPv4-shaped host must be a real IPv4 address — a
+    // charset check accepted 999.999.999.999 as a hostname.
+    // A single trailing dot (FQDN root) stays legal;
+    // underscore ssh aliases stay legal.
+    let name = host.strip_suffix('.').unwrap_or(host);
+    let labels: Vec<&str> = name.split('.').collect();
+    if labels.iter().any(|label| {
+        label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-')
+    }) {
+        return false;
+    }
+    if labels.len() == 4
+        && labels
+            .iter()
+            .all(|label| !label.is_empty() && label.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return name.parse::<std::net::Ipv4Addr>().is_ok();
+    }
+    true
 }
 
 /// Parse `[user@]host[:port]`. A bare IPv6 literal without

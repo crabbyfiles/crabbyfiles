@@ -358,16 +358,37 @@ fn placeholder_in_heredoc(body: &str, at: usize) -> bool {
     // entry; a heredoc operator on that same line has not
     // started its body yet.
     let lines: Vec<&str> = prefix.split('\n').collect();
-    let mut idx = 0usize;
-    while idx + 1 < lines.len() {
-        let line = lines[idx];
+    // Queue of pending heredocs (delimiter, strip-tabs,
+    // quoted): a line may open several (`cat <<A <<B`),
+    // whose bodies follow in order (proof29 — only the
+    // first was tracked, so a placeholder in the second
+    // body expanded quoted-but-live). Quoted delimiters
+    // still consume their body; substitution is disabled
+    // there, so they are tracked but never refuse.
+    let mut queue: std::collections::VecDeque<(String, bool, bool)> =
+        std::collections::VecDeque::new();
+    for line in &lines[..lines.len() - 1] {
+        if let Some((delimiter, strip_tabs, _)) = queue.front() {
+            // Only an exact delimiter line closes a plain
+            // heredoc; <<- additionally strips leading tabs.
+            // A space-indented delimiter is body text
+            // (proof26).
+            let closes = if *strip_tabs {
+                line.trim_start_matches('\t') == delimiter
+            } else {
+                *line == delimiter
+            };
+            if closes {
+                queue.pop_front();
+            }
+            continue;
+        }
         let bytes = line.as_bytes();
-        let mut delimiter: Option<String> = None;
-        let mut strip_tabs = false;
         let mut i = 0;
         while i + 1 < bytes.len() {
             if &bytes[i..i + 2] == b"<<" && bytes.get(i + 2) != Some(&b'<') {
                 let mut j = i + 2;
+                let mut strip_tabs = false;
                 if bytes.get(j) == Some(&b'-') {
                     strip_tabs = true;
                     j += 1;
@@ -386,48 +407,18 @@ fn placeholder_in_heredoc(body: &str, at: usize) -> bool {
                 {
                     j += 1;
                 }
-                if j > start
-                    && (bytes[start].is_ascii_alphabetic() || bytes[start] == b'_')
-                    && !quoted
-                {
-                    delimiter = Some(line[start..j].to_string());
+                if j > start && (bytes[start].is_ascii_alphabetic() || bytes[start] == b'_') {
+                    queue.push_back((line[start..j].to_string(), strip_tabs, quoted));
                 }
-                break;
+                i = j.max(i + 2);
+                continue;
             }
             i += 1;
         }
-        idx += 1;
-        let Some(delimiter) = delimiter else {
-            continue;
-        };
-        // Body lines follow until the delimiter line; the
-        // placeholder line is lines.last(), so reaching it
-        // without a close means we are inside the body.
-        // Only an exact delimiter line closes a plain
-        // heredoc; <<- additionally strips leading tabs.
-        // A space-indented delimiter is body text (proof26).
-        let closes = |line: &str| {
-            if strip_tabs {
-                line.trim_start_matches('\t') == delimiter
-            } else {
-                line == delimiter
-            }
-        };
-        while idx + 1 < lines.len() {
-            if closes(lines[idx]) {
-                idx += 1;
-                break;
-            }
-            idx += 1;
-        }
-        if idx + 1 >= lines.len() {
-            // Either still inside the body, or the closing
-            // delimiter was the last complete line and the
-            // placeholder sits after it.
-            return !(idx > 0 && closes(lines[idx - 1]) && idx == lines.len() - 1);
-        }
     }
-    false
+    // Still inside a heredoc body at the placeholder line:
+    // refuse only when that heredoc substitutes.
+    matches!(queue.front(), Some((_, _, false)))
 }
 
 /// Expand `snippet` with `values`. When `quote_dialect` is

@@ -413,6 +413,15 @@ impl DamageTracker {
                         exposed: exposed_total,
                     });
                     self.mark_rect(exposed_total);
+                    if (existing.dy < 0) != (dy < 0) {
+                        // Partial reversal (proof29): the
+                        // strip exposed on the way out and
+                        // back is not covered by the net
+                        // exposed strip; a net copy would
+                        // resurrect stale rows there.
+                        self.mark_rect(existing.exposed);
+                        self.mark_rect(exposed);
+                    }
                 }
             }
             Some(existing) => {

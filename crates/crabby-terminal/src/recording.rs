@@ -994,6 +994,13 @@ fn header_fields(line: &str) -> Option<Vec<(String, String)>> {
             }
             None => return None,
         }
+        // Every value must be well-formed JSON (proof29):
+        // unknown/nested fields were captured raw, so
+        // `"x":@@@` or `"env":{"a":]}` parsed as a valid
+        // cast despite the malformed-line contract.
+        if !valid_json_value(line[start..i].trim()) {
+            return None;
+        }
         fields.push((key, line[start..i].trim().to_string()));
         i = skip_ws(i);
         match bytes.get(i) {
@@ -1114,6 +1121,152 @@ fn parse_header(line: &str) -> Result<(CastHeader, (bool, usize, usize, bool)), 
     // UI invites leaking whatever the file contains.
     header.env.clear();
     Ok((header, declared))
+}
+
+/// Strict JSON value validation for header field values
+/// (proof29): strings via [`parse_json_string`], strict
+/// numbers/literals, nested objects/arrays with exact
+/// comma/colon grammar, depth-capped.
+fn valid_json_value(text: &str) -> bool {
+    fn value(bytes: &[u8], text: &str, i: &mut usize, depth: usize) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        while bytes.get(*i).is_some_and(|b| b.is_ascii_whitespace()) {
+            *i += 1;
+        }
+        match bytes.get(*i) {
+            Some(b'"') => match parse_json_string(&text[*i..]) {
+                Some((_, used)) => {
+                    *i += used;
+                    true
+                }
+                None => false,
+            },
+            Some(b'{') => {
+                *i += 1;
+                while bytes.get(*i).is_some_and(|b| b.is_ascii_whitespace()) {
+                    *i += 1;
+                }
+                if bytes.get(*i) == Some(&b'}') {
+                    *i += 1;
+                    return true;
+                }
+                loop {
+                    while bytes.get(*i).is_some_and(|b| b.is_ascii_whitespace()) {
+                        *i += 1;
+                    }
+                    match parse_json_string(&text[*i..]) {
+                        Some((_, used)) => *i += used,
+                        None => return false,
+                    }
+                    while bytes.get(*i).is_some_and(|b| b.is_ascii_whitespace()) {
+                        *i += 1;
+                    }
+                    if bytes.get(*i) != Some(&b':') {
+                        return false;
+                    }
+                    *i += 1;
+                    if !value(bytes, text, i, depth + 1) {
+                        return false;
+                    }
+                    while bytes.get(*i).is_some_and(|b| b.is_ascii_whitespace()) {
+                        *i += 1;
+                    }
+                    match bytes.get(*i) {
+                        Some(b',') => *i += 1,
+                        Some(b'}') => {
+                            *i += 1;
+                            return true;
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+            Some(b'[') => {
+                *i += 1;
+                while bytes.get(*i).is_some_and(|b| b.is_ascii_whitespace()) {
+                    *i += 1;
+                }
+                if bytes.get(*i) == Some(&b']') {
+                    *i += 1;
+                    return true;
+                }
+                loop {
+                    if !value(bytes, text, i, depth + 1) {
+                        return false;
+                    }
+                    while bytes.get(*i).is_some_and(|b| b.is_ascii_whitespace()) {
+                        *i += 1;
+                    }
+                    match bytes.get(*i) {
+                        Some(b',') => *i += 1,
+                        Some(b']') => {
+                            *i += 1;
+                            return true;
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+            Some(_) => {
+                let rest = &text[*i..];
+                for literal in ["true", "false", "null"] {
+                    if let Some(tail) = rest.strip_prefix(literal) {
+                        if tail
+                            .chars()
+                            .next()
+                            .is_none_or(|c| c.is_ascii_whitespace() || matches!(c, ',' | '}' | ']'))
+                        {
+                            *i += literal.len();
+                            return true;
+                        }
+                        return false;
+                    }
+                }
+                // Strict number: -?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?
+                let start = *i;
+                if bytes.get(*i) == Some(&b'-') {
+                    *i += 1;
+                }
+                match bytes.get(*i) {
+                    Some(b'0') => *i += 1,
+                    Some(b'1'..=b'9') => {
+                        while bytes.get(*i).is_some_and(|b| b.is_ascii_digit()) {
+                            *i += 1;
+                        }
+                    }
+                    _ => return false,
+                }
+                if bytes.get(*i) == Some(&b'.') {
+                    *i += 1;
+                    if !bytes.get(*i).is_some_and(|b| b.is_ascii_digit()) {
+                        return false;
+                    }
+                    while bytes.get(*i).is_some_and(|b| b.is_ascii_digit()) {
+                        *i += 1;
+                    }
+                }
+                if matches!(bytes.get(*i), Some(b'e') | Some(b'E')) {
+                    *i += 1;
+                    if matches!(bytes.get(*i), Some(b'+') | Some(b'-')) {
+                        *i += 1;
+                    }
+                    if !bytes.get(*i).is_some_and(|b| b.is_ascii_digit()) {
+                        return false;
+                    }
+                    while bytes.get(*i).is_some_and(|b| b.is_ascii_digit()) {
+                        *i += 1;
+                    }
+                }
+                *i > start
+            }
+            None => false,
+        }
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    value(bytes, text, &mut i, 0) && bytes[i..].iter().all(|b| b.is_ascii_whitespace())
 }
 
 /// Parse a JSON string at the start of `input`; returns the
