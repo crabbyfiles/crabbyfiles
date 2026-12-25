@@ -502,7 +502,7 @@ fn csv_field(s: &str) -> String {
 
 pub fn export_csv(services: &[Service]) -> String {
     let mut out = String::from(
-        "id,name,description,state,startup,load_state,active_state,sub_state,main_pid,backend\n",
+        "id,name,description,state,startup,load_state,active_state,sub_state,main_pid,backend,launchd_domain\n",
     );
     for s in services {
         let row = [
@@ -516,6 +516,7 @@ pub fn export_csv(services: &[Service]) -> String {
             s.sub_state.clone(),
             s.main_pid.map(|p| p.to_string()).unwrap_or_default(),
             s.backend.label().to_string(),
+            s.launchd_domain.map(|d| d.label()).unwrap_or_default(),
         ];
         out.push_str(
             &row.iter()
