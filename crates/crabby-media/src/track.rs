@@ -1498,7 +1498,16 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// a subject outside that image (at the
 /// dimension, at zero, and a stated extent
 /// reaching past an edge state as before).
-/// MakerNote is
+/// DateTimeOriginal states when the original
+/// image data was generated, DateTimeDigitized
+/// when it was stored as digital data, and IFD0
+/// DateTime when the file was last changed, so
+/// neither digitizing nor a file change precedes
+/// generation. The stated times are local, so
+/// their order is stated only beside both
+/// stated UTC offsets (OffsetTimeOriginal with
+/// OffsetTimeDigitized or OffsetTime); a zeroed
+/// date states an unknown date. MakerNote is
 /// manufacturer-opaque
 /// UNDEFINED;
 /// no vendor internal form is stated here.
@@ -1565,6 +1574,16 @@ fn png_exif_exact(data: &[u8]) -> bool {
     // dimensions state its own image.
     let (mut main_image_width, mut main_image_length) = (None::<u64>, None::<u64>);
     let (mut exif_pixel_width, mut exif_pixel_height) = (None::<u64>, None::<u64>);
+    // IFD0 DateTime states in IFD0 and
+    // DateTimeOriginal/DateTimeDigitized and the
+    // OffsetTime tags in the Exif IFD, so their
+    // ordering is checked after every IFD; a
+    // thumbnail IFD's DateTime states its own
+    // image. Instants are local seconds on a
+    // civil ordinal; offsets are signed minutes.
+    let (mut main_datetime, mut original_datetime, mut digitized_datetime) =
+        (None::<i64>, None::<i64>, None::<i64>);
+    let mut datetime_offsets: [Option<i64>; 3] = [None, None, None];
     while let Some((at, kind)) = work.pop() {
         if at < 8 || at % 2 != 0 || at + 2 > data.len() || visited.contains(&at) {
             return false;
@@ -1976,6 +1995,33 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     && field(14) <= 59
                     && field(17) <= 60
             };
+            // A stated date-time as local seconds on
+            // a civil ordinal (days from civil), or
+            // none for a zeroed (unknown) date; the
+            // datetime form above states the rest.
+            let datetime_instant = |v: &[u8]| -> Option<i64> {
+                if v.len() != 20
+                    || !v[..19]
+                        .iter()
+                        .all(|b| b.is_ascii_digit() || matches!(b, b':' | b' '))
+                {
+                    return None;
+                }
+                let field = |at: usize| i64::from(v[at] - b'0') * 10 + i64::from(v[at + 1] - b'0');
+                let (year, month, day) = (field(0) * 100 + field(2), field(5), field(8));
+                if year == 0 || month == 0 || day == 0 {
+                    return None;
+                }
+                let shifted = if month <= 2 { year - 1 } else { year };
+                let era = shifted.div_euclid(400);
+                let year_of_era = shifted - era * 400;
+                let month_prime = (month + 9) % 12;
+                let day_of_year = (153 * month_prime + 2) / 5 + day - 1;
+                let day_of_era =
+                    year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+                let days = era * 146097 + day_of_era;
+                Some(days * 86400 + field(11) * 3600 + field(14) * 60 + field(17))
+            };
             let coord = |v: &[u8], max: u64| {
                 let r = rats(v);
                 r.len() == 3
@@ -2169,7 +2215,19 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     transfer_count = Some(n);
                     ty == 3 && matches!(n, 256 | 768)
                 }
-                0x0132 | 0x9003 | 0x9004 => ty == 2 && datetime(value),
+                0x0132 | 0x9003 | 0x9004 => {
+                    // Stated for the ordering check
+                    // after every IFD.
+                    if ty == 2 {
+                        match tag {
+                            0x0132 if kind == Ifd::Main0 => main_datetime = datetime_instant(value),
+                            0x9003 => original_datetime = datetime_instant(value),
+                            0x9004 => digitized_datetime = datetime_instant(value),
+                            _ => {}
+                        }
+                    }
+                    ty == 2 && datetime(value)
+                }
                 0x013E | 0x013F => {
                     // WhitePoint / PrimaryChromaticities:
                     // CIE xy pairs (x + y at most one,
@@ -2916,7 +2974,21 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 }
                 0x9010..=0x9012 => {
                     // OffsetTime: "+HH:MM" / "-HH:MM",
-                    // at most +14:00 / -12:00.
+                    // at most +14:00 / -12:00, stated
+                    // for the ordering check after
+                    // every IFD.
+                    if ty == 2
+                        && n == 7
+                        && matches!(value[0], b'+' | b'-')
+                        && [1, 2, 4, 5].iter().all(|i| value[*i].is_ascii_digit())
+                    {
+                        let field = |at: usize| {
+                            i64::from(value[at] - b'0') * 10 + i64::from(value[at + 1] - b'0')
+                        };
+                        let minutes = field(1) * 60 + field(4);
+                        datetime_offsets[(tag - 0x9010) as usize] =
+                            Some(if value[0] == b'-' { -minutes } else { minutes });
+                    }
                     ty == 2
                         && n == 7
                         && matches!(value[0], b'+' | b'-')
@@ -4457,6 +4529,33 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 }
             }
             _ => return false,
+        }
+    }
+    // DateTimeOriginal states when the original
+    // image data was generated, DateTimeDigitized
+    // when it was stored as digital data, and IFD0
+    // DateTime when the file was last changed, so
+    // neither digitizing nor a file change
+    // precedes generation. The stated times are
+    // local; only beside both stated UTC offsets
+    // (OffsetTimeOriginal with OffsetTimeDigitized
+    // or OffsetTime) do they state UTC instants
+    // that can be ordered. Either alone, both
+    // without (or with only one) offset, a zeroed
+    // (unknown) date, equal UTC instants under
+    // differing offsets, and a later digitizing
+    // or file change state as before.
+    if let (Some(original), Some(offset)) = (original_datetime, datetime_offsets[1]) {
+        let original_utc = original - offset * 60;
+        for (stated, offset) in [
+            (digitized_datetime, datetime_offsets[2]),
+            (main_datetime, datetime_offsets[0]),
+        ] {
+            if let (Some(stated), Some(offset)) = (stated, offset) {
+                if stated - offset * 60 < original_utc {
+                    return false;
+                }
+            }
         }
     }
     // InteroperabilityIndex R98 states a DCF basic
