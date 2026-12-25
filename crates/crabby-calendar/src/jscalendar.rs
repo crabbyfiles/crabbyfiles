@@ -1031,7 +1031,10 @@ fn parse_alerts(j: &JVal, losses: &mut Vec<String>) -> Vec<Reminder> {
                             }
                             out.push(Reminder {
                                 trigger: ReminderTrigger::Relative {
-                                    minutes_before: -secs.div_euclid(60),
+                                    // Clamp: unbounded offsets
+                                    // overflow on re-export.
+                                    minutes_before: (-secs.div_euclid(60))
+                                        .clamp(-366 * 24 * 60, 366 * 24 * 60),
                                 },
                                 action,
                                 repeat: None,
@@ -1692,7 +1695,9 @@ pub fn event_to_jscalendar(ev: &Event) -> JVal {
                         ("@type".into(), JVal::Str("OffsetTrigger".into())),
                         (
                             "offset".into(),
-                            JVal::Str(format_duration(-minutes_before * 60)),
+                            JVal::Str(format_duration(
+                                minutes_before.saturating_neg().saturating_mul(60),
+                            )),
                         ),
                     ]),
                     ReminderTrigger::Absolute { at, .. } => JVal::Obj(vec![

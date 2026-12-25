@@ -783,9 +783,17 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
         Some(HEADER) => false,
         Some(HEADER_V2) => true,
         other => {
+            // Never echo a whole first line: --store may point
+            // at a secret/other file.
+            let shown: String = other
+                .unwrap_or("")
+                .chars()
+                .take(80)
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
             return Err(fmt_err(format!(
-                "expected {HEADER:?} or {HEADER_V2:?} header, got {other:?}"
-            )))
+                "expected {HEADER:?} or {HEADER_V2:?} header, got {shown:?}"
+            )));
         }
     };
     if version2 {
@@ -1423,7 +1431,41 @@ fn write_store_atomic(path: &Path, text: &str) -> Result<()> {
 
 /// Atomic save: unique `create_new` temp beside `path`,
 /// fsync, rename over `path` (see [`write_store_atomic`]).
+/// Refuse to write a store the loader would reject (or that
+/// silently loses records): duplicate/empty ids, events in
+/// missing calendars, over-cap counts.
+fn validate_store_for_save(store: &CalendarStore) -> Result<()> {
+    if store.calendars.len() > MAX_CALENDARS || store.events.len() > MAX_EVENTS {
+        return Err(refuse(
+            "calendar store exceeds save caps; refusing to save".into(),
+        ));
+    }
+    let mut cal_ids = std::collections::HashSet::new();
+    for cal in &store.calendars {
+        if cal.id.trim().is_empty() || !cal_ids.insert(cal.id.as_str()) {
+            return Err(refuse(
+                "duplicate or empty calendar id; refusing to save an unloadable store".into(),
+            ));
+        }
+    }
+    let mut event_ids = std::collections::HashSet::new();
+    for event in &store.events {
+        if event.id.trim().is_empty() || !event_ids.insert(event.id.as_str()) {
+            return Err(refuse(
+                "duplicate or empty event id; refusing to save an unloadable store".into(),
+            ));
+        }
+        if !cal_ids.contains(event.calendar_id.as_str()) {
+            return Err(refuse(
+                "event references a missing calendar; refusing to save an unloadable store".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn save_store(store: &CalendarStore, path: &Path) -> Result<()> {
+    validate_store_for_save(store)?;
     check_vtimezone_definitions(store)?;
     write_store_atomic(path, &serialize_store(store))
 }
@@ -1433,6 +1475,7 @@ pub fn load_store(path: &Path) -> Result<CalendarStore> {
 }
 
 pub fn save_store_with_meta(store: &CalendarStore, meta: &StoreMeta, path: &Path) -> Result<()> {
+    validate_store_for_save(store)?;
     check_vtimezone_definitions(store)?;
     write_store_atomic(path, &serialize_store_with_meta(store, meta))
 }
@@ -1469,10 +1512,10 @@ pub fn load_store_with_meta(path: &Path) -> Result<(CalendarStore, StoreMeta)> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        let nonblock = 0o4000;
+        let flags = 0o4000 | 0o400000; // O_NONBLOCK | O_NOFOLLOW
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let nonblock = 0x0004;
-        options.custom_flags(nonblock);
+        let flags = 0x0004 | 0x0100; // O_NONBLOCK | O_NOFOLLOW (macOS/BSD)
+        options.custom_flags(flags);
     }
     let file = options.open(path)?;
     match file.metadata() {

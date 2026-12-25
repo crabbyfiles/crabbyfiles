@@ -62,11 +62,18 @@ impl AuthMode {
         }
     }
     pub fn parse(s: &str) -> AuthMode {
+        Self::try_parse(s).unwrap_or(AuthMode::Auto)
+    }
+    /// Fail-closed parse for persisted config: an unknown
+    /// mode must not silently downgrade to preemptive Basic.
+    /// Empty/legacy "auto" is the only Auto spelling.
+    pub fn try_parse(s: &str) -> Option<AuthMode> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "basic" => AuthMode::Basic,
-            "digest" => AuthMode::Digest,
-            "bearer" | "oauth" | "oauth2" => AuthMode::Bearer,
-            _ => AuthMode::Auto,
+            "" | "auto" => Some(AuthMode::Auto),
+            "basic" => Some(AuthMode::Basic),
+            "digest" => Some(AuthMode::Digest),
+            "bearer" | "oauth" | "oauth2" => Some(AuthMode::Bearer),
+            _ => None,
         }
     }
     /// Dialog label. Scheme names are proper nouns and stay

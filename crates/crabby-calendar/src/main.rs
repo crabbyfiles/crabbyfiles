@@ -11168,13 +11168,37 @@ fn build_app(args: &Args) -> Result<App, String> {
     // --render is deterministic demo data unless the caller
     // explicitly names a store/import, so screenshots never
     // show the user's real events.
-    let render_demo = args.render.is_some()
+    // Env render is render: CRABBY_CAL_RENDER without
+    // --render must not screenshot the real store.
+    let env_render = std::env::var("CRABBY_CAL_RENDER").is_ok_and(|v| !v.trim().is_empty());
+    let render_demo = (args.render.is_some() || env_render)
         && args.store.is_none()
         && args.ics.is_none()
         && args.jscalendar.is_none();
+    // One exclusive primary mode: render+export/once would
+    // build demo data and export/print it as if real.
+    let primaries = [
+        args.once,
+        args.render.is_some() || env_render,
+        args.export_ics.is_some(),
+        args.export_jscalendar.is_some(),
+    ]
+    .iter()
+    .filter(|b| **b)
+    .count();
+    if primaries > 1 {
+        return Err(
+            "--once/--render/--export-ics/--export-jscalendar are mutually exclusive".into(),
+        );
+    }
     let use_demo = args.demo || render_demo;
     if use_demo && (args.store.is_some() || args.ics.is_some() || args.jscalendar.is_some()) {
         return Err("--demo cannot combine with --store/--ics/--jscalendar".into());
+    }
+    // --dialog seeds demo state (grants, tasks, imports):
+    // screenshot QA only, never against a real store.
+    if args.dialog.is_some() && !use_demo {
+        return Err("--dialog is screenshot QA and requires --demo or --render".into());
     }
     let store_path: Option<std::path::PathBuf> = if use_demo {
         None
@@ -11836,6 +11860,15 @@ fn print_once(app: &App) {
 fn write_file_atomic(path: &str, contents: &str) -> Result<(), String> {
     use std::io::Write as _;
     let target = std::path::Path::new(path);
+    // Refuse a symlinked destination: rename would replace
+    // the link itself, but a planted link signals the path
+    // is not what the user named; exports are owner-only.
+    if std::fs::symlink_metadata(target)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(format!("cannot write {path}: destination is a symlink"));
+    }
     let dir = target
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
@@ -11844,9 +11877,34 @@ fn write_file_atomic(path: &str, contents: &str) -> Result<(), String> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "export".into());
-    let tmp = dir.join(format!(".{name}.crabby-tmp-{}", std::process::id()));
+    // Unique create_new temp (never File::create on a
+    // predictable name a planted symlink can redirect).
+    let mut attempt = 0u32;
+    let (tmp, mut file) = loop {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = dir.join(format!(
+            ".{name}.crabby-tmp-{}-{nonce}-{attempt}",
+            std::process::id()
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(f) => break (tmp, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 16 => {
+                attempt += 1;
+            }
+            Err(e) => return Err(format!("cannot write {path}: {e}")),
+        }
+    };
     let write = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&tmp)?;
         file.write_all(contents.as_bytes())?;
         file.sync_all()?;
         drop(file);
@@ -11859,6 +11917,35 @@ fn write_file_atomic(path: &str, contents: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Calendar id as a filename component: ids come from
+/// stores/imports and must never traverse out of the export
+/// directory or collide after sanitising.
+fn export_file_stem(path: &str, cal_id: &str, default_ext: &str) -> String {
+    let safe: String = cal_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let safe = safe.trim_matches('-');
+    let safe = if safe.is_empty() { "calendar" } else { safe };
+    // Split stem/extension on the file name only, not dots
+    // in directory components.
+    let (dir, file) = match path.rfind('/') {
+        Some(i) => (&path[..=i], &path[i + 1..]),
+        None => ("", path),
+    };
+    let (stem, ext) = match file.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
+        _ => (file.to_string(), default_ext.to_string()),
+    };
+    format!("{dir}{stem}-{safe}{ext}")
+}
+
 fn export_ics(app: &App, path: &str) -> Result<(), String> {
     let stamp = now_utc();
     if app.store.calendars.len() == 1 {
@@ -11867,12 +11954,18 @@ fn export_ics(app: &App, path: &str) -> Result<(), String> {
         println!("exported {} to {path}", cal.name);
         return Ok(());
     }
-    let (stem, ext) = match path.rsplit_once('.') {
-        Some((s, e)) => (s.to_string(), format!(".{e}")),
-        None => (path.to_string(), ".ics".to_string()),
-    };
+    if app.store.calendars.is_empty() {
+        return Err("no calendars to export".into());
+    }
+    let mut seen: Vec<String> = Vec::new();
     for cal in &app.store.calendars {
-        let file = format!("{stem}-{}{ext}", cal.id);
+        let file = export_file_stem(path, &cal.id, ".ics");
+        if seen.contains(&file) {
+            return Err(format!(
+                "calendar ids collide on export file {file}; refusing to overwrite"
+            ));
+        }
+        seen.push(file.clone());
         write_file_atomic(&file, &write_ics(cal, &app.store.events, stamp))?;
         println!("exported {} to {file}", cal.name);
     }
@@ -11896,10 +11989,10 @@ fn export_jscalendar(app: &App, path: &str) -> Result<(), String> {
         println!("exported {} ({} events) to {path}", cal.name, events.len());
         return Ok(());
     }
-    let (stem, ext) = match path.rsplit_once('.') {
-        Some((s, e)) => (s.to_string(), format!(".{e}")),
-        None => (path.to_string(), ".json".to_string()),
-    };
+    if app.store.calendars.is_empty() {
+        return Err("no calendars to export".into());
+    }
+    let mut seen: Vec<String> = Vec::new();
     for cal in &app.store.calendars {
         let events: Vec<Event> = app
             .store
@@ -11908,17 +12001,28 @@ fn export_jscalendar(app: &App, path: &str) -> Result<(), String> {
             .filter(|e| e.calendar_id == cal.id)
             .cloned()
             .collect();
-        let file = format!("{stem}-{}{ext}", cal.id);
+        let file = export_file_stem(path, &cal.id, ".json");
+        if seen.contains(&file) {
+            return Err(format!(
+                "calendar ids collide on export file {file}; refusing to overwrite"
+            ));
+        }
+        seen.push(file.clone());
         write_file_atomic(&file, &export_jscalendar_group(&events, &cal.name))?;
         println!("exported {} ({} events) to {file}", cal.name, events.len());
     }
     Ok(())
 }
 
+/// Render-state seeding mutates app state: demo data only.
+fn render_state_is(app: &App, state: &str) -> bool {
+    app.demo && std::env::var("CRABBY_CAL_RENDER_STATE").as_deref() == Ok(state)
+}
+
 fn render_png(app: &mut App, text: &Text, path: &str) {
     let (w, h) = (1280u32, 800u32);
     let mut fb = Framebuffer::new(w, h);
-    if std::env::var("CRABBY_CAL_RENDER_STATE").as_deref() == Ok("detail-invite") {
+    if render_state_is(app, "detail-invite") {
         // Open the demo event with attendees so the Invite
         // via Crabby Mail action renders. Demo data only.
         if let Some(event) = app
@@ -11936,7 +12040,7 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
                 "Invite attendees via Crabby Mail (screenshot demo, nothing is sent).".into();
         }
     }
-    if std::env::var("CRABBY_CAL_RENDER_STATE").as_deref() == Ok("caldav-auth") {
+    if render_state_is(app, "caldav-auth") {
         // CalDAV dialog in Bearer mode: blank token mints
         // from the shared OAuth vault (Leap-20).
         // Demo values only; nothing is contacted.
@@ -11950,7 +12054,7 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
         }));
         app.status = "Bearer: blank token mints from shared keychain sign-in (demo)".into();
     }
-    if std::env::var("CRABBY_CAL_RENDER_STATE").as_deref() == Ok("presence-publish") {
+    if render_state_is(app, "presence-publish") {
         app.seed_demo_presence();
         app.presence_publish = PresencePublishPolicy {
             enabled: true,
@@ -11969,10 +12073,10 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
         }
         app.status = "Presence publish gates (screenshot demo)".into();
     }
-    if std::env::var("CRABBY_CAL_RENDER_STATE").as_deref() == Ok("subscriptions") {
+    if render_state_is(app, "subscriptions") {
         app.seed_demo_subscriptions();
     }
-    if std::env::var("CRABBY_CAL_RENDER_STATE").as_deref() == Ok("caldav-components") {
+    if render_state_is(app, "caldav-components") {
         // CalDAV dialog with tasks/journal component sync
         // note (Leap-27). Demo values only.
         app.seed_demo_tasks();
@@ -11986,7 +12090,7 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
         }));
         app.status = "Tasks and journal sync with events when supported (screenshot demo).".into();
     }
-    if std::env::var("CRABBY_CAL_RENDER_STATE").as_deref() == Ok("graph-queue") {
+    if render_state_is(app, "graph-queue") {
         // Microsoft account with queued GUI writes waiting
         // for the next sync round. Demo values only;
         // nothing is contacted and no token exists here.
@@ -12022,7 +12126,7 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
             &[&app.graph_pending_count().to_string()],
         );
     }
-    if std::env::var("CRABBY_CAL_RENDER_STATE").as_deref() == Ok("drag") {
+    if render_state_is(app, "drag") {
         // Leap-24: week timeline mid-drag. Warm draw caches
         // geometry, then seed a moved drag ghost on a demo
         // timed event. Demo data only; nothing is saved.
@@ -12056,7 +12160,7 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
             }
         }
     }
-    if std::env::var("CRABBY_CAL_RENDER_STATE").as_deref() == Ok("a11y-focus") {
+    if render_state_is(app, "a11y-focus") {
         app.status = "Focus: New event (Tab moves)".into();
         // Warm draw registers the controls; Tab through to
         // New event so the ring is visible.
@@ -12070,8 +12174,23 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
     }
     draw(app, text, &mut fb, w as f32, h as f32, 1.0);
     let png = encode_png_argb(fb.pixels(), w, h);
-    std::fs::write(path, png).expect("write screenshot png");
-    println!("rendered {path} ({w}x{h})");
+    // Binary-safe atomic write via the export writer's
+    // discipline is text-typed; render refuses symlinks and
+    // reports errors instead of panicking/clobbering.
+    if std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        eprintln!("crabby-calendar: refusing to render over a symlink: {path}");
+        std::process::exit(1);
+    }
+    match std::fs::write(path, png) {
+        Ok(()) => println!("rendered {path} ({w}x{h})"),
+        Err(e) => {
+            eprintln!("crabby-calendar: cannot write screenshot {path}: {e}");
+            std::process::exit(1);
+        }
+    }
 }
 
 fn main() {

@@ -1385,7 +1385,10 @@ impl HoldBook {
                 ));
             }
         }
-        self.next_id += 1;
+        self.next_id = self
+            .next_id
+            .checked_add(1)
+            .ok_or("hold id space exhausted")?;
         let hold = TentativeHold {
             id: format!("hold-{}", self.next_id),
             title: title.trim().to_string(),

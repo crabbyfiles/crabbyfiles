@@ -836,6 +836,7 @@ pub fn redact_event(event: &Event, permission: SharePermission) -> Event {
     redacted.description = String::new();
     redacted.location = String::new();
     redacted.attendees = Vec::new();
+    redacted.attendee_partstats = Vec::new();
     redacted.organizer = String::new();
     redacted.categories = Vec::new();
     redacted.url = String::new();

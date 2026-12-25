@@ -87,7 +87,9 @@ pub fn month_view(
     today: Date,
     selected: Date,
 ) -> MonthView {
-    let first = Date::new(year, month, 1).expect("valid month");
+    let month = month.clamp(1, 12);
+    let year = year.clamp(1, 9999);
+    let first = Date::new(year, month, 1).expect("clamped month");
     let grid_start = first.start_of_week(week_start);
     let occs = store.occurrences_between(
         DateTime::midnight(grid_start),
