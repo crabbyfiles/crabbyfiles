@@ -114,15 +114,18 @@ pub fn identity_from_snapshot(snap: &EwmhSnapshot) -> Option<String> {
         return None;
     }
     // An active window on another desktop is not the
-    // foreground app here (proof22); sticky (None) is.
-    // Unknown current desktop establishes nothing for a
-    // desktop-bound window: absent/invalid
-    // _NET_CURRENT_DESKTOP must not publish an identity
-    // for a window that may be on a hidden desktop.
-    match (snap.current_desktop, window.desktop) {
-        (_, None) => {}
-        (Some(current), Some(desktop)) if current < snap.desktop_count && desktop == current => {}
-        _ => return None,
+    // foreground app here (proof22); true sticky
+    // (0xFFFFFFFF) is. An absent/corrupt _NET_WM_DESKTOP
+    // is an unknown desktop, not sticky, and unknown
+    // current desktop / desktop count establishes nothing
+    // for a desktop-bound window: it may sit on a hidden
+    // desktop, so no identity publishes.
+    if !(window.sticky && window.desktop.is_none()) {
+        match (snap.desktop_count, snap.current_desktop, window.desktop) {
+            (Some(count), Some(current), Some(desktop))
+                if current < count && desktop == current => {}
+            _ => return None,
+        }
     }
     normalize_identity(&window.app)
 }
@@ -393,6 +396,7 @@ mod tests {
             title: "Firefox".into(),
             app: app.into(),
             desktop: Some(0),
+            sticky: false,
             pid: Some(42),
             rect: None,
             minimized,
@@ -411,7 +415,7 @@ mod tests {
             wm_name: Some("Openbox".into()),
             active_window: active,
             current_desktop: Some(0),
-            desktop_count: 1,
+            desktop_count: Some(1),
             desktop_names: vec![],
             workareas: vec![],
             windows,
@@ -663,6 +667,7 @@ mod proof13_tests {
             title: "t".into(),
             app: app.into(),
             desktop: Some(0),
+            sticky: false,
             pid: None,
             rect: None,
             minimized,
@@ -678,7 +683,7 @@ mod proof13_tests {
             wm_name: None,
             active_window: Some(7),
             current_desktop: Some(0),
-            desktop_count: 1,
+            desktop_count: Some(1),
             desktop_names: vec![],
             workareas: vec![],
             windows: vec![win("Firefox", false), win("Reader", true)],
@@ -703,7 +708,7 @@ mod proof22_tests {
             wm_name: None,
             active_window: Some(7),
             current_desktop: Some(0),
-            desktop_count: 2,
+            desktop_count: Some(2),
             desktop_names: vec![],
             workareas: vec![],
             windows: vec![EwmhWindow {
@@ -711,6 +716,7 @@ mod proof22_tests {
                 title: "t".into(),
                 app: "Firefox".into(),
                 desktop: Some(1),
+                sticky: false,
                 pid: None,
                 rect: None,
                 minimized: false,
@@ -775,7 +781,7 @@ mod wm2_tests {
             wm_name: None,
             active_window: Some(7),
             current_desktop: None,
-            desktop_count: 4,
+            desktop_count: Some(4),
             desktop_names: vec![],
             workareas: vec![],
             windows: vec![EwmhWindow {
@@ -783,6 +789,7 @@ mod wm2_tests {
                 title: "t".into(),
                 app: "Firefox".into(),
                 desktop: Some(3),
+                sticky: false,
                 pid: None,
                 rect: None,
                 minimized: false,
@@ -794,9 +801,23 @@ mod wm2_tests {
             }],
         };
         assert_eq!(identity_from_snapshot(&snap), None);
-        // Sticky still publishes.
+        // True sticky still publishes.
         let mut sticky = snap.clone();
         sticky.windows[0].desktop = None;
+        sticky.windows[0].sticky = true;
         assert_eq!(identity_from_snapshot(&sticky).as_deref(), Some("Firefox"));
+        // Absent desktop (unknown, not sticky) publishes
+        // nothing even with a known current desktop.
+        let mut unknown = snap.clone();
+        unknown.current_desktop = Some(0);
+        unknown.windows[0].desktop = None;
+        unknown.windows[0].sticky = false;
+        assert_eq!(identity_from_snapshot(&unknown), None);
+        // Unknown desktop count: a desktop-bound window
+        // publishes nothing.
+        let mut no_count = snap.clone();
+        no_count.desktop_count = None;
+        no_count.current_desktop = Some(3);
+        assert_eq!(identity_from_snapshot(&no_count), None);
     }
 }

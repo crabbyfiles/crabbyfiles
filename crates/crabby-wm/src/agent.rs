@@ -5,8 +5,15 @@
 //! control, and (separately) close.
 //!
 //! Close is the only destructive action and it is triple-gated:
-//! `can_close` permission, an explicit `confirmed = true` on
-//! the call, and an audit entry either way. There is no kill /
+//! `can_close` permission, a two-step bound confirmation token
+//! ([`AgentApi::request_close`] issues a single-use token bound
+//! to the window's id + title + app for 120s;
+//! [`AgentApi::close_with_token`] redeems it — a bare
+//! `confirmed = true` boolean no longer closes anything), and
+//! an audit entry either way. Reads (`wm_snapshot`, `focused`,
+//! `actions`, lists, audit) all require `can_read`;
+//! `replace_wm` requires a mutating permission
+//! (`can_control` or `can_close`). There is no kill /
 //! force-close action at all, mirroring EWMH `_NET_CLOSE_WINDOW`
 //! being a polite request to the window manager. Every control
 //! attempt — allowed or denied — is audited. Library facade
@@ -31,6 +38,58 @@ use crate::shell::{
 /// Bound so refusal-spam cannot grow the audit trail without
 /// limit. Oldest entries drop first and the drop is counted.
 pub const MAX_AUDIT_ENTRIES: usize = 512;
+/// List-view caps; compare against [`AgentApi::list_truncation`]
+/// totals to tell a complete list from a truncated one.
+pub const MAX_LIST_WINDOWS: usize = 1024;
+pub const MAX_LIST_WORKSPACES: usize = 64;
+pub const MAX_LIST_MONITORS: usize = 64;
+/// Close-confirmation token lifetime, seconds.
+pub const CLOSE_TOKEN_TTL_SECS: i64 = 120;
+
+/// A bound close-confirmation token from
+/// [`AgentApi::request_close`]. Show `title`/`app` (sanitised)
+/// to whoever confirms; pass `token` back to
+/// [`AgentApi::close_with_token`] within
+/// [`CLOSE_TOKEN_TTL_SECS`]. Single-use: any redemption
+/// attempt consumes it, and it only ever closes the exact
+/// window identity it was issued for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CloseToken {
+    pub token: String,
+    pub window_id: u64,
+    pub title: String,
+    pub app: String,
+    pub expires_at_unix: i64,
+}
+
+/// Totals behind the capped list views, so truncation is
+/// visible instead of a capped list looking complete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListTruncation {
+    pub windows_total: usize,
+    pub windows_shown: usize,
+    pub workspaces_total: usize,
+    pub workspaces_shown: usize,
+    pub monitors_total: usize,
+    pub monitors_shown: usize,
+}
+
+impl ListTruncation {
+    pub fn is_truncated(&self) -> bool {
+        self.windows_shown < self.windows_total
+            || self.workspaces_shown < self.workspaces_total
+            || self.monitors_shown < self.monitors_total
+    }
+}
+
+struct PendingClose {
+    token: String,
+    window_id: u64,
+    title: String,
+    app: String,
+    issued_at_unix: i64,
+    expires_at_unix: i64,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AgentPermissions {
@@ -124,6 +183,8 @@ pub struct AgentApi {
     permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
     audit_dropped: usize,
+    pending_closes: Vec<PendingClose>,
+    close_counter: u64,
 }
 
 impl AgentApi {
@@ -133,6 +194,8 @@ impl AgentApi {
             permissions,
             audit: Vec::new(),
             audit_dropped: 0,
+            pending_closes: Vec::new(),
+            close_counter: 0,
         }
     }
 
@@ -142,20 +205,52 @@ impl AgentApi {
 
     /// Host-sync snapshot (the shell surface owns the live
     /// model and commits agent mutations back). Read-only
-    /// clone; mutating it changes nothing here.
-    pub fn wm_snapshot(&self) -> Wm {
-        self.wm.clone()
+    /// clone; mutating it changes nothing here. A read like
+    /// any other: `None` without `can_read` (the full model,
+    /// titles included, must not leak past the read gate).
+    pub fn wm_snapshot(&self) -> Option<Wm> {
+        self.permissions.can_read.then(|| self.wm.clone())
     }
 
     /// Host-sync replace: install the surface's current
     /// model before agent verbs run. Permissions and audit
-    /// are untouched, so this cannot grant capabilities.
-    pub fn replace_wm(&mut self, wm: Wm) {
+    /// are untouched, so this cannot grant capabilities —
+    /// but replacing the whole model is a write, so it
+    /// requires a mutating permission (`can_control` or
+    /// `can_close`); a read-only or permissionless holder
+    /// gets `false` and the model is unchanged. Pending
+    /// close tokens are voided: the identity they were
+    /// bound to may no longer be the window shown.
+    pub fn replace_wm(&mut self, wm: Wm) -> bool {
+        if !self.permissions.can_control && !self.permissions.can_close {
+            return false;
+        }
         self.wm = wm;
+        self.pending_closes.clear();
+        true
     }
 
+    /// Focused window id, or `None` without `can_read`
+    /// (indistinguishable from nothing focused, by design).
     pub fn focused(&self) -> Option<u64> {
-        self.wm.focused
+        if self.permissions.can_read {
+            self.wm.focused
+        } else {
+            None
+        }
+    }
+
+    /// Totals vs. shown counts for the capped list views.
+    pub fn list_truncation(&self) -> Result<ListTruncation, String> {
+        self.require_read()?;
+        Ok(ListTruncation {
+            windows_total: self.wm.windows.len(),
+            windows_shown: self.wm.windows.len().min(MAX_LIST_WINDOWS),
+            workspaces_total: self.wm.workspaces.len(),
+            workspaces_shown: self.wm.workspaces.len().min(MAX_LIST_WORKSPACES),
+            monitors_total: self.wm.monitors.len(),
+            monitors_shown: self.wm.monitors.len().min(MAX_LIST_MONITORS),
+        })
     }
 
     pub fn audit(&self) -> &[AuditEntry] {
@@ -177,12 +272,40 @@ impl AgentApi {
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
-        if self.audit.len() >= MAX_AUDIT_ENTRIES {
-            self.audit.remove(0);
-            self.audit_dropped = self.audit_dropped.saturating_add(1);
+        // A holder with no permissions at all gets no audit
+        // writes: unauthenticated refusal-spam must not evict
+        // real evidence from the bounded trail.
+        if !self.permissions.can_read
+            && !self.permissions.can_control
+            && !self.permissions.can_close
+        {
+            return;
         }
+        if self.audit.len() >= MAX_AUDIT_ENTRIES {
+            // Evict the oldest failure first; a failure never
+            // evicts a success (evidence of a real mutation),
+            // so refusal-spam cannot wash the trail clean.
+            match self.audit.iter().position(|e| !e.ok) {
+                Some(pos) => {
+                    self.audit.remove(pos);
+                    self.audit_dropped = self.audit_dropped.saturating_add(1);
+                }
+                None if !ok => {
+                    self.audit_dropped = self.audit_dropped.saturating_add(1);
+                    return;
+                }
+                None => {
+                    self.audit.remove(0);
+                    self.audit_dropped = self.audit_dropped.saturating_add(1);
+                }
+            }
+        }
+        // Timestamps are clamped monotonic non-decreasing: a
+        // caller-supplied clock going backwards must not make
+        // the trail look reordered.
+        let at_unix = self.audit.last().map(|e| now.max(e.at_unix)).unwrap_or(now);
         self.audit.push(AuditEntry {
-            at_unix: now,
+            at_unix,
             // Action names are caller-controlled: cap them so a
             // refused attempt cannot bloat the audit entry.
             action: sanitize_display_text(action, 64),
@@ -218,11 +341,32 @@ impl AgentApi {
     // ----- reads -----
     pub fn list_windows(&self) -> Result<Vec<WindowView>, String> {
         self.require_read()?;
+        // Index first (capped): per-window linear lookups over
+        // a forged model would be quadratic.
+        let ws_names: std::collections::HashMap<u64, String> = self
+            .wm
+            .workspaces
+            .iter()
+            .take(8192)
+            .map(|ws| {
+                (
+                    ws.id,
+                    sanitize_display_text(&ws.name, MAX_WORKSPACE_NAME_CHARS),
+                )
+            })
+            .collect();
+        let mon_ws: std::collections::HashMap<u64, u64> = self
+            .wm
+            .monitors
+            .iter()
+            .take(8192)
+            .map(|m| (m.id, m.workspace))
+            .collect();
         Ok(self
             .wm
             .windows
             .iter()
-            .take(1024)
+            .take(MAX_LIST_WINDOWS)
             .map(|w| WindowView {
                 id: w.id,
                 // Defence in depth: model fields are pub, so a
@@ -231,39 +375,44 @@ impl AgentApi {
                 title: sanitize_display_text(&w.title, MAX_TITLE_CHARS),
                 app: sanitize_display_text(&w.app, MAX_APP_CHARS),
                 workspace: w.workspace,
-                workspace_name: self
-                    .wm
-                    .workspace(w.workspace)
-                    .map(|s| sanitize_display_text(&s.name, MAX_WORKSPACE_NAME_CHARS))
-                    .unwrap_or_default(),
+                workspace_name: ws_names.get(&w.workspace).cloned().unwrap_or_default(),
                 monitor: w.monitor,
                 state: w.state.label().to_string(),
                 placement: w.placement.label(),
                 rect: w.rect,
                 focused: self.wm.focused == Some(w.id),
-                visible: self.wm.is_visible(w),
+                visible: w.state != WindowState::Minimized
+                    && mon_ws
+                        .get(&w.monitor)
+                        .is_some_and(|ws| w.sticky || *ws == w.workspace),
             })
             .collect())
     }
 
     pub fn list_workspaces(&self) -> Result<Vec<WorkspaceView>, String> {
         self.require_read()?;
+        let mut counts: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+        for w in self.wm.windows.iter().take(8192) {
+            *counts.entry(w.workspace).or_default() += 1;
+        }
+        let shown: std::collections::HashMap<u64, u64> = self
+            .wm
+            .monitors
+            .iter()
+            .take(8192)
+            .map(|m| (m.workspace, m.id))
+            .collect();
         Ok(self
             .wm
             .workspaces
             .iter()
-            .take(64)
+            .take(MAX_LIST_WORKSPACES)
             .map(|ws| WorkspaceView {
                 id: ws.id,
                 name: sanitize_display_text(&ws.name, MAX_WORKSPACE_NAME_CHARS),
                 layout: ws.layout.label().to_string(),
-                window_count: self.wm.windows_on(ws.id).len(),
-                shown_on_monitor: self
-                    .wm
-                    .monitors
-                    .iter()
-                    .find(|m| m.workspace == ws.id)
-                    .map(|m| m.id),
+                window_count: counts.get(&ws.id).copied().unwrap_or(0),
+                shown_on_monitor: shown.get(&ws.id).copied(),
             })
             .collect())
     }
@@ -274,7 +423,7 @@ impl AgentApi {
             .wm
             .monitors
             .iter()
-            .take(64)
+            .take(MAX_LIST_MONITORS)
             .map(|m| MonitorView {
                 id: m.id,
                 name: sanitize_display_text(&m.name, MAX_MONITOR_NAME_CHARS),
@@ -288,6 +437,11 @@ impl AgentApi {
     }
 
     pub fn actions(&self) -> Vec<ActionInfo> {
+        // The catalogue is a read: without can_read it is
+        // empty, not a menu of what to ask for.
+        if !self.permissions.can_read {
+            return Vec::new();
+        }
         let read = self.permissions.can_read;
         let control = self.permissions.can_control;
         let close = self.permissions.can_close;
@@ -448,9 +602,9 @@ impl AgentApi {
                 close,
                 true,
                 if close {
-                    "allowed only with explicit per-call confirmation"
+                    "allowed only via request_close token (bound, 120s, single-use)"
                 } else {
-                    "denied by default: needs can_close plus confirmation"
+                    "denied by default: needs can_close plus a bound confirmation token"
                 },
             ),
             mk(
@@ -716,10 +870,71 @@ impl AgentApi {
         ))
     }
 
-    /// Close a window. Triple-gated: `can_close`, explicit
-    /// `confirmed`, audit either way. No kill/force variant
-    /// exists in this API.
-    pub fn close(&mut self, id: u64, confirmed: bool, now: i64) -> Result<(), String> {
+    /// Step 1 of close: issue a single-use confirmation
+    /// token bound to this window's id + title + app,
+    /// expiring after [`CLOSE_TOKEN_TTL_SECS`]. Requires
+    /// `can_close`. Issuing a new token for a window voids
+    /// its previous one; at most 16 tokens are outstanding.
+    pub fn request_close(&mut self, id: u64, now: i64) -> Result<CloseToken, String> {
+        if !self.permissions.can_close {
+            self.log(
+                now,
+                "request_close",
+                format!("window {id}: no close permission"),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not close windows (deny by default)".into());
+        }
+        let Some(win) = self.wm.window(id) else {
+            self.log(
+                now,
+                "request_close",
+                format!("no window {id}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no window {id}"));
+        };
+        let (title, app) = (win.title.clone(), win.app.clone());
+        self.pending_closes.retain(|p| p.window_id != id);
+        while self.pending_closes.len() >= 16 {
+            self.pending_closes.remove(0);
+        }
+        self.close_counter = self.close_counter.wrapping_add(1);
+        let token = close_token_value(self.close_counter, id, now);
+        let expires_at_unix = now.saturating_add(CLOSE_TOKEN_TTL_SECS);
+        self.pending_closes.push(PendingClose {
+            token: token.clone(),
+            window_id: id,
+            title: title.clone(),
+            app: app.clone(),
+            issued_at_unix: now,
+            expires_at_unix,
+        });
+        self.log(
+            now,
+            "request_close",
+            format!("close confirmation issued for window {id}"),
+            true,
+            "let the token expire or close with it",
+        );
+        Ok(CloseToken {
+            token,
+            window_id: id,
+            title: sanitize_display_text(&title, MAX_TITLE_CHARS),
+            app: sanitize_display_text(&app, MAX_APP_CHARS),
+            expires_at_unix,
+        })
+    }
+
+    /// Step 2 of close: redeem a [`CloseToken`]. The token
+    /// is consumed by any redemption attempt (single-use),
+    /// must be unexpired, must name this window, and the
+    /// window's title/app must still match the identity the
+    /// confirmer was shown — a window that changed (or was
+    /// replaced) since the prompt cancels the close.
+    pub fn close_with_token(&mut self, id: u64, token: &str, now: i64) -> Result<(), String> {
         if !self.permissions.can_close {
             self.log(
                 now,
@@ -730,17 +945,48 @@ impl AgentApi {
             );
             return Err("permission denied: agent may not close windows (deny by default)".into());
         }
-        if !confirmed {
+        let Some(pos) = self.pending_closes.iter().position(|p| p.token == token) else {
             self.log(
                 now,
                 "close",
-                format!("window {id}: confirmation not given"),
+                format!("window {id}: unknown or already-used confirmation token"),
                 false,
                 "no state changed",
             );
             return Err(
-                "confirmation required: closing a window needs explicit confirmation".into(),
+                "confirmation token unknown, already used, or voided; request_close again".into(),
             );
+        };
+        let pending = self.pending_closes.remove(pos);
+        let refuse = |api: &mut Self, reason: String| -> String {
+            api.log(now, "close", reason.clone(), false, "no state changed");
+            reason
+        };
+        if pending.window_id != id {
+            return Err(refuse(
+                self,
+                format!("confirmation token was issued for a different window than {id}"),
+            ));
+        }
+        if now < pending.issued_at_unix || now > pending.expires_at_unix {
+            return Err(refuse(
+                self,
+                format!("close confirmation for window {id} expired; request_close again"),
+            ));
+        }
+        match self.wm.window(id) {
+            Some(win) if win.title == pending.title && win.app == pending.app => {}
+            Some(_) => {
+                return Err(refuse(
+                    self,
+                    format!(
+                        "window {id} changed since confirmation was requested; close cancelled"
+                    ),
+                ));
+            }
+            None => {
+                return Err(refuse(self, format!("no window {id}")));
+            }
         }
         match self.wm.close_window(id) {
             Ok(_gone) => {
@@ -749,7 +995,7 @@ impl AgentApi {
                     "close",
                     // No title in the audit trail: titles are
                     // user content and the id is enough to trace.
-                    format!("closed window {id} with confirmation"),
+                    format!("closed window {id} with bound confirmation token"),
                     true,
                     "reopen the app; unsaved state is the app's responsibility",
                 );
@@ -761,6 +1007,59 @@ impl AgentApi {
             }
         }
     }
+
+    /// Legacy boolean-confirmation close: **refused**. A
+    /// `confirmed` bool is not bound to the window identity
+    /// the confirmer saw and never expires, so it no longer
+    /// closes anything; use [`AgentApi::request_close`] +
+    /// [`AgentApi::close_with_token`]. Kept (refusing) so
+    /// existing callers fail visibly instead of silently.
+    pub fn close(&mut self, id: u64, confirmed: bool, now: i64) -> Result<(), String> {
+        let _ = confirmed;
+        self.log(
+            now,
+            "close",
+            format!("window {id}: boolean confirmation refused; bound token required"),
+            false,
+            "no state changed",
+        );
+        Err(
+            "confirmation required: use request_close + close_with_token (bound, expiring, single-use); a confirmed flag does not close"
+                .into(),
+        )
+    }
+}
+
+/// Unpredictable token value: OS randomness where available,
+/// else a splitmix hash of time/pid/counter/window. Hex, so
+/// it can cross a JSON/host boundary as a plain string.
+fn close_token_value(counter: u64, window_id: u64, now: i64) -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        if f.read_exact(&mut bytes).is_ok() {
+            return bytes.iter().map(|b| format!("{b:02x}")).collect();
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut state = nanos
+        ^ (std::process::id() as u64).rotate_left(32)
+        ^ counter.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ window_id.rotate_left(17)
+        ^ (now as u64).rotate_left(41);
+    let mut out = String::with_capacity(32);
+    for _ in 0..2 {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        out.push_str(&format!("{z:016x}"));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -777,13 +1076,16 @@ mod tests {
         let id = api.wm.windows[0].id;
         assert!(api.focus(id, 1).is_err());
         assert!(api.close(id, true, 1).is_err());
-        // Denied control attempts are audited (audit read
-        // itself needs can_read, proof23).
+        // No permissions at all: no audit writes (refusal
+        // spam must not evict evidence), catalogue is empty,
+        // snapshot/focused leak nothing.
         assert!(api.audit().is_empty());
-        assert!(api.actions().iter().all(|a| !a.allowed));
+        assert!(api.actions().is_empty());
+        assert!(api.wm_snapshot().is_none());
+        assert_eq!(api.focused(), None);
         api.permissions.can_read = true;
-        assert_eq!(api.audit().len(), 2);
-        assert!(api.audit().iter().all(|a| !a.ok));
+        assert_eq!(api.audit().len(), 0);
+        assert!(api.wm_snapshot().is_some());
     }
 
     #[test]
@@ -809,11 +1111,15 @@ mod tests {
         let mut api = AgentApi::new(demo_wm(), perms);
         let id = api.wm.windows[0].id;
         let count = api.wm.windows.len();
-        // Permission alone is not enough.
+        // Permission alone is not enough, and neither is a
+        // bare confirmed flag any more.
         assert!(api.close(id, false, 10).is_err());
+        assert!(api.close(id, true, 10).is_err());
         assert_eq!(api.wm.windows.len(), count);
-        // Confirmed close works and is audited.
-        api.close(id, true, 11).unwrap();
+        // Bound-token close works and is audited.
+        let token = api.request_close(id, 11).unwrap();
+        assert_eq!(token.window_id, id);
+        api.close_with_token(id, &token.token, 11).unwrap();
         assert_eq!(api.wm.windows.len(), count - 1);
         let last = api.audit().last().unwrap();
         assert!(last.ok && last.action == "close");
@@ -915,7 +1221,8 @@ mod tests {
         // A confirmed close audits the id, never the title.
         let id = api.wm.windows[0].id;
         let title = api.wm.windows[0].title.clone();
-        api.close(id, true, 99).unwrap();
+        let token = api.request_close(id, 99).unwrap();
+        api.close_with_token(id, &token.token, 99).unwrap();
         let last = api.audit().last().unwrap();
         assert!(last.ok);
         assert!(!last.detail.contains(&title));
@@ -942,9 +1249,108 @@ mod wm2_tests {
     #[test]
     fn replace_wm_cannot_grant_permissions() {
         let mut api = AgentApi::new(crate::model::demo_wm(), AgentPermissions::default());
-        api.replace_wm(crate::model::demo_wm());
+        // No mutating permission: replace refused outright.
+        assert!(!api.replace_wm(crate::model::demo_wm()));
         assert_eq!(api.permissions(), AgentPermissions::default());
         assert!(api.list_windows().is_err());
-        assert!(api.actions().iter().any(|a| a.name == "task_switcher_tree"));
+        // Catalogue itself is read-gated.
+        assert!(api.actions().is_empty());
+        let mut reader = AgentApi::new(crate::model::demo_wm(), AgentPermissions::read_only());
+        assert!(!reader.replace_wm(crate::model::demo_wm()));
+        assert!(reader
+            .actions()
+            .iter()
+            .any(|a| a.name == "task_switcher_tree"));
+    }
+}
+
+#[cfg(test)]
+mod wm3_tests {
+    use super::*;
+    fn full() -> AgentPermissions {
+        AgentPermissions {
+            can_read: true,
+            can_control: true,
+            can_close: true,
+        }
+    }
+    #[test]
+    fn wm3_close_token_bound_expiring_single_use() {
+        let mut api = AgentApi::new(crate::model::demo_wm(), full());
+        let id = api.wm.windows[0].id;
+        let other = api.wm.windows[1].id;
+        // Wrong window: refused and consumed.
+        let t = api.request_close(id, 100).unwrap();
+        assert!(api.close_with_token(other, &t.token, 101).is_err());
+        assert!(api.close_with_token(id, &t.token, 101).is_err());
+        assert!(api.wm.window(id).is_some());
+        // Expired (>120s): refused.
+        let t = api.request_close(id, 100).unwrap();
+        assert_eq!(t.expires_at_unix, 100 + CLOSE_TOKEN_TTL_SECS);
+        assert!(api
+            .close_with_token(id, &t.token, 100 + CLOSE_TOKEN_TTL_SECS + 1)
+            .is_err());
+        assert!(api.wm.window(id).is_some());
+        // Identity changed since prompt: cancelled.
+        let t = api.request_close(id, 200).unwrap();
+        api.wm.window_mut(id).unwrap().title = "Something else".into();
+        assert!(api.close_with_token(id, &t.token, 201).is_err());
+        assert!(api.wm.window(id).is_some());
+        // Fresh token for the new identity closes exactly once.
+        let t = api.request_close(id, 300).unwrap();
+        api.close_with_token(id, &t.token, 300 + CLOSE_TOKEN_TTL_SECS)
+            .unwrap();
+        assert!(api.wm.window(id).is_none());
+        assert!(api.close_with_token(id, &t.token, 301).is_err());
+        // No can_close: no token issued.
+        let mut ro = AgentApi::new(crate::model::demo_wm(), AgentPermissions::read_only());
+        let id2 = ro.wm.windows[0].id;
+        assert!(ro.request_close(id2, 1).is_err());
+        // replace_wm voids outstanding tokens.
+        let id3 = api.wm.windows[0].id;
+        let t = api.request_close(id3, 400).unwrap();
+        assert!(api.replace_wm(crate::model::demo_wm()));
+        assert!(api.close_with_token(id3, &t.token, 401).is_err());
+    }
+    #[test]
+    fn wm3_audit_spam_cannot_evict_evidence_and_clock_is_monotonic() {
+        let mut api = AgentApi::new(crate::model::demo_wm(), full());
+        let ws = api.wm.workspaces[0].id;
+        api.tile(ws, LayoutKind::Grid, 500).unwrap();
+        // Refusal spam from a permissioned-but-refused verb.
+        for _ in 0..(MAX_AUDIT_ENTRIES + 50) {
+            let _ = api.attempt_action("kill_window", true, 1);
+        }
+        assert!(
+            api.audit().iter().any(|e| e.ok && e.action == "tile"),
+            "success evidence evicted by refusal spam"
+        );
+        // Backwards caller clock clamped non-decreasing.
+        assert!(api.audit().windows(2).all(|w| w[0].at_unix <= w[1].at_unix));
+        assert!(api.audit().iter().all(|e| e.at_unix >= 500));
+        // Permissionless holder writes nothing at all.
+        let mut none = AgentApi::new(crate::model::demo_wm(), AgentPermissions::default());
+        for _ in 0..10 {
+            let _ = none.attempt_action("kill_window", true, 1);
+            let _ = none.focus(1, 1);
+        }
+        none.permissions.can_read = true;
+        assert!(none.audit().is_empty());
+    }
+    #[test]
+    fn wm3_list_truncation_is_reported() {
+        let mut wm = crate::model::demo_wm();
+        let base = wm.windows[0].clone();
+        for i in 0..1100u64 {
+            let mut w = base.clone();
+            w.id = 500_000 + i;
+            wm.windows.push(w);
+        }
+        let api = AgentApi::new(wm, AgentPermissions::read_only());
+        assert_eq!(api.list_windows().unwrap().len(), MAX_LIST_WINDOWS);
+        let t = api.list_truncation().unwrap();
+        assert!(t.is_truncated() && t.windows_total > t.windows_shown);
+        let denied = AgentApi::new(crate::model::demo_wm(), AgentPermissions::default());
+        assert!(denied.list_truncation().is_err());
     }
 }
