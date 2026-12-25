@@ -41,12 +41,24 @@
 //!   and neither count nor extend the lockout. A one-shot CLI
 //!   with only in-memory throttling would be trivially bypassed
 //!   by re-invoking it, which is why this state is on disk.
+//!   Each attempt is *reserved* before the code is checked:
+//!   the incremented failure count is persisted first, then
+//!   settled (reset on acceptance, kept as the single count
+//!   on rejection/replay, refunded only when verification
+//!   errored before any wrong guess could be evaluated), so
+//!   a crash mid-verify cannot hand out a free guess. The
+//!   price is that a crash after reserving a would-be-correct
+//!   attempt counts it as a failure.
 //! - Concurrent verifiers for one entry serialize on a lock
 //!   directory around the whole throttle-check + verify +
 //!   throttle-update sequence; a verifier that cannot get the
 //!   lock fails closed. A stale lock left by a crashed verifier
-//!   denies service until an operator removes it (same honest
-//!   limit as the replay lock in [`crate::totp`]).
+//!   denies service until an operator removes it recursively
+//!   (it holds an owner-token file; same honest limit as the
+//!   replay lock in [`crate::totp`]). Dropping a lock removes
+//!   it only while its owner token still matches, so a
+//!   verifier whose lock was cleared and re-acquired by
+//!   another verifier cannot delete the new owner's lock.
 //!
 //! Honest limits:
 //! - A vault entry stores the base32 TOTP secret plus explicit
@@ -150,7 +162,11 @@ fn account_for_entry(entry: &VaultEntry) -> Result<TotpAccount, String> {
     // No trimming: title/username are the binding identity,
     // and a whitespace-padded rename must fail closed as
     // foreign state, not trim back into the enrolled identity.
-    TotpAccount::new(
+    // Stored-entry constructor: an entry enrolled before the
+    // enrollment period cap (up to 3600s) must still verify;
+    // `enroll_entry` re-checks the cap so this path cannot be
+    // used to newly enroll a long period.
+    TotpAccount::from_stored(
         &entry.title,
         account,
         secret,
@@ -329,6 +345,7 @@ fn initialize_throttle(account: &TotpAccount, entry_id: u64, path: &Path) -> Res
 /// failure-count update.
 struct VerifyLock {
     dir: PathBuf,
+    token: String,
 }
 
 impl VerifyLock {
@@ -339,7 +356,13 @@ impl VerifyLock {
         let dir = PathBuf::from(lock_os);
         for _ in 0..100 {
             match std::fs::create_dir(&dir) {
-                Ok(()) => return Ok(Self { dir }),
+                Ok(()) => {
+                    // Owner token: drop must not delete a lock
+                    // directory another verifier re-acquired
+                    // after ours was cleared as stale.
+                    let token = crate::totp::claim_lock_dir(&dir)?;
+                    return Ok(Self { dir, token });
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
@@ -356,7 +379,7 @@ impl VerifyLock {
 
 impl Drop for VerifyLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir(&self.dir);
+        crate::totp::release_lock_dir(&self.dir, &self.token);
     }
 }
 
@@ -370,6 +393,17 @@ impl Drop for VerifyLock {
 /// already-accepted codes resets).
 pub fn enroll_entry(state_dir: &Path, entry: &VaultEntry) -> Result<(), String> {
     let account = account_for_entry(entry)?;
+    // New enrollment, new rules: `account_for_entry` loads
+    // stored entries at the legacy period bound so they keep
+    // verifying, but enrolling a period over the enrollment
+    // cap is refused before any state is created.
+    if account.period_secs > crate::totp::MAX_ENROLL_PERIOD_SECS {
+        return Err(format!(
+            "TOTP period {}s exceeds the {}s enrollment cap; refusing to enroll",
+            account.period_secs,
+            crate::totp::MAX_ENROLL_PERIOD_SECS
+        ));
+    }
     let replay_path = replay_state_path(state_dir, entry.id);
     let throttle_path = throttle_state_path(state_dir, entry.id);
     let _lock = VerifyLock::acquire(&replay_path)?;
@@ -396,7 +430,7 @@ pub fn verify_entry(
     let replay_path = replay_state_path(state_dir, entry.id);
     let throttle_path = throttle_state_path(state_dir, entry.id);
     let _lock = VerifyLock::acquire(&replay_path)?;
-    let mut throttle = load_throttle(&account, entry.id, &throttle_path)?;
+    let throttle = load_throttle(&account, entry.id, &throttle_path)?;
     let remaining = throttle.remaining_secs(now_unix);
     if remaining > 0 {
         // Refused before checking: the code is not consumed,
@@ -407,34 +441,72 @@ pub fn verify_entry(
             retry_after_secs: remaining,
         });
     }
+    // Reserve the attempt *before* checking the code: persist
+    // the incremented failure count (and any lockout it
+    // triggers) first, so a crash during verification cannot
+    // hand out a free guess that left no trace. If the
+    // reservation cannot be persisted, fail closed without
+    // checking or consuming the code. The reservation is
+    // settled below: reset on acceptance (a success never
+    // counts), kept as-is on rejection/replay (counts exactly
+    // once), refunded only on a verification error.
+    let mut reserved = throttle;
+    reserved.record_failure(now_unix);
+    crate::write_atomic_private(
+        &throttle_path,
+        &encode_throttle(&account, entry.id, &reserved),
+    )?;
     // Missing/corrupt replay state is an Err here, before any
     // acceptance can be reported; the counter is persisted
     // MAC-bound inside verify_persistent before Accepted.
-    let outcome = account
-        .verify_persistent(&replay_path, code, now_unix, VERIFY_WINDOW_STEPS)
-        .map_err(|e| e.to_string())?;
-    let result = match outcome {
-        VerifyOutcome::Accepted { .. } => {
-            throttle.record_success();
-            TotpVerifyOutcome::Accepted
-        }
-        VerifyOutcome::Replay { .. } => {
-            throttle.record_failure(now_unix);
-            TotpVerifyOutcome::Replay
-        }
-        VerifyOutcome::Rejected => {
-            throttle.record_failure(now_unix);
-            TotpVerifyOutcome::Rejected
+    let outcome = match account.verify_persistent(&replay_path, code, now_unix, VERIFY_WINDOW_STEPS)
+    {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            // `verify_persistent` errors only before evaluating
+            // a guess (lock/state failures) or while persisting
+            // an acceptance it then withholds; no wrong guess
+            // was judged on this path, so refunding the
+            // reservation cannot hand one back. A crash before
+            // this refund leaves the reservation counted, which
+            // is the point of reserving first. If the refund
+            // itself cannot be persisted, the reservation
+            // stands (fail closed) and both errors surface.
+            match crate::write_atomic_private(
+                &throttle_path,
+                &encode_throttle(&account, entry.id, &throttle),
+            ) {
+                Ok(()) => return Err(e.to_string()),
+                Err(refund) => {
+                    return Err(format!(
+                        "{e}; additionally the reserved throttle attempt could not be \
+                             refunded and remains counted: {refund}"
+                    ))
+                }
+            }
         }
     };
-    // Persist the throttle update before reporting the outcome:
-    // a crash or write failure must not hand out an acceptance
-    // (or a free guess) that left no trace.
-    crate::write_atomic_private(
-        &throttle_path,
-        &encode_throttle(&account, entry.id, &throttle),
-    )?;
-    Ok(result)
+    match outcome {
+        VerifyOutcome::Accepted { .. } => {
+            // Settle the reservation as a success and persist
+            // the reset before reporting acceptance: a crash or
+            // write failure must not hand out an acceptance
+            // that left the reserved failure counted silently
+            // (the error surfaces; the code stays consumed).
+            let mut settled = reserved;
+            settled.record_success();
+            crate::write_atomic_private(
+                &throttle_path,
+                &encode_throttle(&account, entry.id, &settled),
+            )?;
+            Ok(TotpVerifyOutcome::Accepted)
+        }
+        // Rejection/replay: the persisted reservation already
+        // is the single counted failure for this attempt;
+        // writing it again would only double-count.
+        VerifyOutcome::Replay { .. } => Ok(TotpVerifyOutcome::Replay),
+        VerifyOutcome::Rejected => Ok(TotpVerifyOutcome::Rejected),
+    }
 }
 
 // ------------------------------------------------------------ vault-level API
@@ -865,6 +937,123 @@ mod tests {
         e.id = 0;
         assert!(enroll_entry(&dir, &e).is_err());
         assert!(verify_entry(&dir, &e, &code_at(NOW), NOW).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_lock_drop_removes_only_its_own_lock() {
+        let dir = temp_dir("verify-lock-owner");
+        let replay_path = replay_state_path(&dir, 7);
+        let lock_dir = dir.join("totp-replay-7.state.verify.lock");
+        // Normal drop: our lock directory (and token) is gone.
+        {
+            let _lock = VerifyLock::acquire(&replay_path).unwrap();
+            assert!(lock_dir.is_dir());
+        }
+        assert!(!lock_dir.exists());
+        // Another verifier's lock at the same path (operator
+        // cleared ours, they re-acquired): replacing the owner
+        // token must make our drop leave their directory.
+        let lock = VerifyLock::acquire(&replay_path).unwrap();
+        std::fs::write(
+            lock_dir.join(crate::totp::LOCK_OWNER_FILE),
+            "999999-other-verifier",
+        )
+        .unwrap();
+        drop(lock);
+        assert!(
+            lock_dir.is_dir(),
+            "drop deleted another verifier's lock directory"
+        );
+        assert_eq!(
+            std::fs::read_to_string(lock_dir.join(crate::totp::LOCK_OWNER_FILE)).unwrap(),
+            "999999-other-verifier"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn throttle_reservation_counts_once_success_resets_error_refunds() {
+        let dir = temp_dir("throttle-reserve");
+        let e = entry();
+        enroll_entry(&dir, &e).unwrap();
+        let account = account_for_entry(&e).unwrap();
+        let failures = |dir: &Path| {
+            load_throttle(&account, e.id, &throttle_state_path(dir, e.id))
+                .unwrap()
+                .consecutive_failures
+        };
+        // Each rejected guess counts exactly once: the
+        // pre-check reservation is the count, not a count
+        // plus a second increment after the check.
+        let wrong = wrong_code(NOW);
+        assert_eq!(
+            verify_entry(&dir, &e, &wrong, NOW).unwrap(),
+            TotpVerifyOutcome::Rejected
+        );
+        assert_eq!(failures(&dir), 1);
+        assert_eq!(
+            verify_entry(&dir, &e, &wrong, NOW).unwrap(),
+            TotpVerifyOutcome::Rejected
+        );
+        assert_eq!(failures(&dir), 2);
+        // A verification error before any guess is evaluated
+        // (corrupt replay state) refunds the reservation and
+        // does not consume the code. A crash instead of this
+        // error return would leave the reservation counted.
+        let replay_path = replay_state_path(&dir, e.id);
+        let good_replay = std::fs::read(&replay_path).unwrap();
+        restore_private(&replay_path, b"garbage\n");
+        assert!(verify_entry(&dir, &e, &code_at(NOW), NOW).is_err());
+        assert_eq!(failures(&dir), 2, "error path must refund the reservation");
+        restore_private(&replay_path, &good_replay);
+        // Success settles the reservation as a reset: the
+        // accepted attempt itself never counts.
+        assert_eq!(
+            verify_entry(&dir, &e, &code_at(NOW), NOW).unwrap(),
+            TotpVerifyOutcome::Accepted
+        );
+        assert_eq!(failures(&dir), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enroll_period_cap_rejects_3600_but_legacy_enrolled_still_verifies() {
+        // New enrollment over the cap is refused before any
+        // state is created; the normal period enrolls.
+        let dir = temp_dir("period-cap");
+        let mut long = entry();
+        long.totp_params = Some(crate::vault::TotpParams {
+            algorithm: TotpAlgorithm::Sha1,
+            digits: 6,
+            period_secs: 3600,
+        });
+        let err = enroll_entry(&dir, &long).unwrap_err();
+        assert!(err.contains("enrollment cap"), "{err}");
+        assert!(!replay_state_path(&dir, long.id).exists());
+        assert!(!throttle_state_path(&dir, long.id).exists());
+        enroll_entry(&dir, &entry()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // An entry already enrolled at the legacy period
+        // (state created before the cap) still verifies:
+        // simulate that pre-cap enrollment by initializing
+        // its state directly, as the old enroll path did.
+        let dir = temp_dir("period-legacy");
+        let account = account_for_entry(&long).unwrap();
+        initialize_throttle(&account, long.id, &throttle_state_path(&dir, long.id)).unwrap();
+        account
+            .initialize_replay_state(&replay_state_path(&dir, long.id))
+            .unwrap();
+        let code = crate::totp::totp_at(SECRET, NOW, 3600, 6, TotpAlgorithm::Sha1).unwrap();
+        assert_eq!(
+            verify_entry(&dir, &long, &code, NOW).unwrap(),
+            TotpVerifyOutcome::Accepted
+        );
+        assert_eq!(
+            verify_entry(&dir, &long, &code, NOW).unwrap(),
+            TotpVerifyOutcome::Replay
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

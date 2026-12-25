@@ -3694,24 +3694,28 @@ fn read_secret_line(reader: &mut impl std::io::BufRead, what: &str) -> Result<St
     use std::io::{BufRead, Read};
     let mut line = String::new();
     // Bounded: an unbounded stdin must not grow memory without
-    // limit on a secret-entry path.
+    // limit on a secret-entry path. The cap is 4096 bytes of
+    // content plus a CRLF line ending, and the ending is
+    // stripped before the length check, so a maximal
+    // 4096-byte password followed by a newline is accepted
+    // rather than rejected for its terminator.
     let read = reader
         .by_ref()
-        .take(4097)
+        .take(4098)
         .read_line(&mut line)
         .map_err(|e| format!("cannot read {what} from stdin: {e}"))?;
     if read == 0 {
         return Err(format!("{what} missing on stdin"));
-    }
-    if line.len() > 4096 {
-        wipe_string(&mut line);
-        return Err(format!("{what} on stdin is oversized"));
     }
     if line.ends_with('\n') {
         line.pop();
         if line.ends_with('\r') {
             line.pop();
         }
+    }
+    if line.len() > 4096 {
+        wipe_string(&mut line);
+        return Err(format!("{what} on stdin is oversized"));
     }
     Ok(line)
 }
@@ -3723,6 +3727,17 @@ fn wipe_string(s: &mut String) {
         }
     }
     s.clear();
+}
+
+/// Code shape accepted by the CLI: 6-8 ASCII digits, exactly
+/// the range the GUI form enforces (`totp_gui`) before it
+/// calls the core. Checking shape here keeps a malformed code
+/// (a typo, a pasted password, grouped digits with spaces)
+/// from reaching the verifier and counting toward its
+/// persisted throttle; a well-formed but wrong code still
+/// goes to the core and counts, exactly as in the GUI.
+fn totp_code_shape_ok(code: &str) -> bool {
+    (6..=8).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn run_totp_enroll(entry_id: u64) -> i32 {
@@ -3775,6 +3790,15 @@ fn run_totp_verify(entry_id: u64) -> i32 {
             return 2;
         }
     };
+    if !totp_code_shape_ok(code.trim()) {
+        // Malformed shape: refuse locally without unlocking
+        // the vault or consuming a throttled attempt. The
+        // code itself is never echoed.
+        wipe_string(&mut password);
+        wipe_string(&mut code);
+        eprintln!("crabby-security: TOTP code must be 6-8 digits.");
+        return 2;
+    }
     let result = totp_verify::verify_from_vault(
         &dir,
         password.as_bytes(),
@@ -4153,5 +4177,54 @@ fn main() {
             draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
             window.present(fb.pixels(), pw, ph);
         }
+    }
+}
+
+#[cfg(test)]
+mod totp_cli_tests {
+    use super::*;
+
+    #[test]
+    fn totp_code_shape_matches_gui_range() {
+        for ok in ["123456", "1234567", "12345678", "000000"] {
+            assert!(totp_code_shape_ok(ok), "{ok}");
+        }
+        // Malformed shapes are refused before the core, so
+        // they cannot count toward the persisted throttle.
+        for bad in [
+            "",
+            "12345",
+            "123456789",
+            "12345a",
+            "123 456",
+            "123-456",
+            "１２３４５６",
+        ] {
+            assert!(!totp_code_shape_ok(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn secret_line_accepts_max_password_plus_line_ending() {
+        let read = |bytes: Vec<u8>| {
+            let mut cursor = std::io::Cursor::new(bytes);
+            read_secret_line(&mut cursor, "master password")
+        };
+        // A maximal 4096-byte password plus its terminator
+        // (LF or CRLF) is within bounds; the terminator is
+        // not part of the password.
+        let max = "a".repeat(4096);
+        assert_eq!(read(format!("{max}\n").into_bytes()).unwrap(), max);
+        assert_eq!(read(format!("{max}\r\n").into_bytes()).unwrap(), max);
+        assert_eq!(read(max.clone().into_bytes()).unwrap(), max);
+        // One byte over, with or without a terminator, is
+        // still oversized.
+        let over = "a".repeat(4097);
+        assert!(read(format!("{over}\n").into_bytes()).is_err());
+        assert!(read(over.into_bytes()).is_err());
+        // Interior/leading/trailing spaces in a password
+        // survive; only the line ending is stripped.
+        assert_eq!(read(b" pass word \n".to_vec()).unwrap(), " pass word ");
+        assert!(read(Vec::new()).is_err(), "missing line is an error");
     }
 }
