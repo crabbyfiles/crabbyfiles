@@ -135,12 +135,9 @@ impl Dictionary {
             return false;
         }
         let lower = word.to_lowercase();
-        // Irregular contraction stems.
-        let lower = match lower.as_str() {
-            "can't" => "can".to_string(),
-            "won't" => "will".to_string(),
-            _ => lower,
-        };
+        // Stored whole first (proof30): rewriting can't ->
+        // can before lookup meant a dictionary storing
+        // "can't" itself never recognised it.
         if self.words.contains(&lower) {
             return true;
         }
@@ -151,7 +148,12 @@ impl Dictionary {
                 }
             }
         }
-        false
+        // Irregular contraction stems.
+        match lower.as_str() {
+            "can't" => self.words.contains("can"),
+            "won't" => self.words.contains("will"),
+            _ => false,
+        }
     }
 
     /// Suggestions for a misspelled word, best first, with
@@ -485,7 +487,11 @@ pub fn find_repeated_words(text: &str) -> RepeatedWordReport {
         text
     };
     let mut out = Vec::new();
-    let mut prev: Option<(String, usize)> = None; // (lower, end offset)
+    // Previous word as a byte range, compared streaming
+    // (proof30: over-cap words keyed as empty and long
+    // repeats reported all-clear; lowercasing them whole
+    // would allocate unboundedly instead).
+    let mut prev: Option<(usize, usize)> = None; // (start, end)
     let mut line = 0usize;
     let mut line_start = 0usize;
     let mut col_cache = (0usize, 0usize, 0usize);
@@ -518,20 +524,20 @@ pub fn find_repeated_words(text: &str) -> RepeatedWordReport {
             }
         }
         let word = &scan[start..i];
-        // Over-long tokens cannot repeat a stored word and
-        // lowercasing them allocates unboundedly; cap the
-        // comparison at a sane word length.
-        let lower = if word.len() > (MAX_WORD_CHARS + 3) * 4 {
-            String::new()
-        } else {
-            word.to_lowercase()
-        };
-        if let Some((p, _)) = &prev {
-            if !lower.is_empty() && *p == lower && out.len() >= MAX_MISSPELLINGS {
+        let repeated = prev.is_some_and(|(ps, pe)| {
+            let prev_word = &scan[ps..pe];
+            prev_word.chars().count() == word.chars().count()
+                && prev_word
+                    .chars()
+                    .flat_map(char::to_lowercase)
+                    .eq(word.chars().flat_map(char::to_lowercase))
+        });
+        if repeated {
+            if out.len() >= MAX_MISSPELLINGS {
                 truncated = true;
                 break;
             }
-            if !lower.is_empty() && *p == lower && out.len() < MAX_MISSPELLINGS {
+            if out.len() < MAX_MISSPELLINGS {
                 let col = if col_cache.0 == line_start && col_cache.1 <= start {
                     col_cache.2 + scan[col_cache.1..start].chars().count()
                 } else {
@@ -546,7 +552,7 @@ pub fn find_repeated_words(text: &str) -> RepeatedWordReport {
                 });
             }
         }
-        prev = Some((lower, i));
+        prev = Some((start, i));
     }
     RepeatedWordReport {
         repeats: out,
@@ -878,7 +884,13 @@ impl UserDictionary {
     /// were examined, just not flagged.
     pub fn check(&self, text: &str, base: &Dictionary) -> SpellReport {
         let dict = self.effective_dictionary(base);
-        check_text_filtered(text, &dict, &|w| self.is_ignored(w))
+        // Personal membership is its own predicate
+        // (proof30): merging into a base already at cap
+        // silently dropped personal words, which were
+        // then flagged despite add_personal succeeding.
+        check_text_filtered(text, &dict, &|w| {
+            self.is_ignored(w) || self.personal.contains(w)
+        })
     }
 
     /// Parse the wordlist format (see module note). Junk

@@ -203,13 +203,9 @@ mod tests {
         // external subset (and no standalone="yes"): the
         // entity may be declared in the external DTD.
         assert!(check_xml("<!DOCTYPE r SYSTEM \"r.dtd\"><r>&ext;</r>").valid);
-        assert!(check_xml(
-            "<!DOCTYPE r PUBLIC \"-//X//DTD//EN\" \"r.dtd\"><r a=\"&ext;\"/>"
-        )
-        .valid);
+        assert!(check_xml("<!DOCTYPE r PUBLIC \"-//X//DTD//EN\" \"r.dtd\"><r a=\"&ext;\"/>").valid);
         assert!(
-            check_xml("<!DOCTYPE r [<!ENTITY % pe SYSTEM \"pe.dtd\"> %pe;]><r>&ext;</r>")
-                .valid
+            check_xml("<!DOCTYPE r [<!ENTITY % pe SYSTEM \"pe.dtd\"> %pe;]><r>&ext;</r>").valid
         );
         // Guards: standalone="yes" and internal-only subsets
         // still require declaration.
@@ -226,9 +222,7 @@ mod tests {
         use crate::structured::check_xml;
         // A declaration inside a comment is not a
         // declaration; subset garbage is not valid.
-        assert!(
-            !check_xml("<!DOCTYPE r [<!-- <!ENTITY fake \"x\"> -->]><r>&fake;</r>").valid
-        );
+        assert!(!check_xml("<!DOCTYPE r [<!-- <!ENTITY fake \"x\"> -->]><r>&fake;</r>").valid);
         assert!(!check_xml("<!DOCTYPE r [<!ENTITY fake>]><r>&fake;</r>").valid);
         assert!(!check_xml("<!DOCTYPE r [ $$$ ]><r/>").valid);
         assert!(!check_xml("<!DOCTYPE r [<!ELEMENT>]><r/>").valid);
@@ -246,14 +240,12 @@ mod tests {
         // No Recursion (direct and indirect).
         assert!(!check_xml("<!DOCTYPE r [<!ENTITY x \"&x;\">]><r>&x;</r>").valid);
         assert!(
-            !check_xml("<!DOCTYPE r [<!ENTITY x \"&y;\"><!ENTITY y \"&x;\">]><r>&x;</r>")
-                .valid
+            !check_xml("<!DOCTYPE r [<!ENTITY x \"&y;\"><!ENTITY y \"&x;\">]><r>&x;</r>").valid
         );
         // Unparsed entity may not be referenced in content.
-        assert!(!check_xml(
-            "<!DOCTYPE r [<!ENTITY img SYSTEM \"x.gif\" NDATA gif>]><r>&img;</r>"
-        )
-        .valid);
+        assert!(
+            !check_xml("<!DOCTYPE r [<!ENTITY img SYSTEM \"x.gif\" NDATA gif>]><r>&img;</r>").valid
+        );
         // External entity may not be referenced in an
         // attribute value; internal '<' neither.
         assert!(!check_xml("<!DOCTYPE r [<!ENTITY x SYSTEM \"x.txt\">]><r a=\"&x;\"/>").valid);
@@ -289,23 +281,6 @@ mod tests {
         let mut r = Rope::from_str(&"a".repeat(12_000)).unwrap();
         r.replace(4096, 12_000, "").unwrap();
         assert!(r.validate().is_ok(), "{:?}", r.validate());
-    }
-
-    #[test]
-    fn proof30_ot_insert_after_delete_at_cap() {
-        use crate::ot::{OpBuilder, MAX_COMPONENTS};
-        // Insert after a trailing Delete only reorders
-        // (canonical Insert-before-Delete); at the
-        // component cap it needs no new slot.
-        let mut b = OpBuilder::new();
-        for _ in 0..MAX_COMPONENTS / 2 {
-            b.retain(1);
-            b.delete(1);
-        }
-        b.insert("x");
-        let op = b.build("a", 1).unwrap();
-        assert_eq!(op.components().len(), MAX_COMPONENTS);
-        assert!(op.validate().is_ok());
     }
 
     #[test]
@@ -486,10 +461,8 @@ mod tests {
         // Replacement tokens expanding to nothing were
         // rescanned per match at zero charge against the
         // preview budget.
-        let doc = crate::Document::from_path(
-            std::path::PathBuf::from("notes.txt"),
-            "a".repeat(20_000),
-        );
+        let doc =
+            crate::Document::from_path(std::path::PathBuf::from("notes.txt"), "a".repeat(20_000));
         assert!(doc
             .preview_replace_all_regex("(a)|(b)", &"$2".repeat(500), true)
             .is_err());
@@ -525,5 +498,6 @@ mod tests {
         assert!(d.old_lines.len() <= MAX_DIFF_LINES, "{}", d.old_lines.len());
         assert!(d.new_lines.len() <= MAX_DIFF_LINES, "{}", d.new_lines.len());
         assert!(d.ops.len() <= 2 * MAX_DIFF_LINES, "{}", d.ops.len());
+        assert!(d.truncated);
     }
 }

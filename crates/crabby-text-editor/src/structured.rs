@@ -1406,9 +1406,16 @@ pub fn check_xml(text: &str) -> StructuredReport {
     let mut stack: Vec<(String, usize)> = Vec::new();
     let mut roots = 0usize;
     let mut saw_doctype = false;
+    let mut standalone_yes = false;
     // General entities declared in the DOCTYPE internal
-    // subset (proof29: referencing one was "unknown").
-    let mut declared_entities: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // subset (proof29: referencing one was "unknown"),
+    // with their kind (proof30: external/unparsed/recursive
+    // rules were unenforceable from names alone).
+    let mut declared_entities: std::collections::HashMap<String, EntityKind> =
+        std::collections::HashMap::new();
+    // An external subset or PE reference means undeclared
+    // entities may be declared externally (proof30).
+    let mut entity_may_be_external = false;
 
     while pos < bytes.len() {
         if bytes[pos] == b'<' {
@@ -1550,6 +1557,9 @@ pub fn check_xml(text: &str) -> StructuredReport {
                                             decl_ok = false;
                                             break;
                                         }
+                                        if name == "standalone" && value == "yes" {
+                                            standalone_yes = true;
+                                        }
                                         rest = &after[1 + close + 1..];
                                     }
                                 }
@@ -1589,53 +1599,42 @@ pub fn check_xml(text: &str) -> StructuredReport {
                 if !name_ok {
                     sink.error(DiagKind::Syntax, pos, "malformed DOCTYPE declaration");
                 }
-                // Skip to '>', tolerating an internal subset [ … ].
-                let mut i = pos + 9;
-                let mut bracket = 0i32;
-                while i < bytes.len() {
-                    match bytes[i] {
-                        b'[' => bracket += 1,
-                        b']' => bracket -= 1,
-                        b'>' if bracket <= 0 => break,
-                        _ => {}
-                    }
-                    i += 1;
-                }
-                if i >= bytes.len() {
+                // Skip to the closing '>', tokenised
+                // (proof30: bracket counting miscounted
+                // brackets and '>' inside quoted literals,
+                // comments and PIs).
+                let Some(i) = scan_doctype_end(text, pos + 9) else {
                     sink.error(DiagKind::Syntax, pos, "unterminated DOCTYPE");
                     break;
-                }
-                if bracket < 0 {
-                    sink.error(DiagKind::Syntax, pos, "malformed DOCTYPE declaration");
-                }
+                };
                 // Validate the declaration shape (proof25):
                 // name, optional SYSTEM/PUBLIC external id,
-                // optional internal subset, nothing else.
-                if name_ok && !doctype_shape_ok(&text[pos + 9..i]) {
-                    sink.error(DiagKind::Syntax, pos, "malformed DOCTYPE declaration");
-                }
-                // Collect `<!ENTITY name ...>` declarations
-                // from the internal subset. Parameter
-                // entities (`<!ENTITY % name`) are not
-                // usable in content and are skipped.
-                {
-                    let decl = &text[pos..=i];
-                    let mut search = 0usize;
-                    while let Some(rel) = decl[search..].find("<!ENTITY") {
-                        let at = search + rel + "<!ENTITY".len();
-                        let rest = decl[at..].trim_start();
-                        if !rest.starts_with('%')
-                            && decl[at..]
-                                .chars()
-                                .next()
-                                .is_some_and(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
-                        {
-                            let (name, _) = read_xml_name(rest, 0);
-                            if !name.is_empty() && declared_entities.len() < 65_536 {
-                                declared_entities.insert(name.to_string());
+                // optional internal subset, nothing else;
+                // and parse the subset's declarations
+                // (proof30: it was substring-scanned, so
+                // fake declarations in comments/values were
+                // harvested and garbage accepted).
+                if name_ok {
+                    match parse_doctype(&text[pos + 9..i]) {
+                        Some((external, subset)) => {
+                            if external && !standalone_yes {
+                                entity_may_be_external = true;
+                            }
+                            if let Some(subset) = subset {
+                                let has_pe = parse_internal_subset(
+                                    subset,
+                                    &mut declared_entities,
+                                    &mut sink,
+                                    pos,
+                                );
+                                if has_pe && !standalone_yes {
+                                    entity_may_be_external = true;
+                                }
                             }
                         }
-                        search = at;
+                        None => {
+                            sink.error(DiagKind::Syntax, pos, "malformed DOCTYPE declaration");
+                        }
                     }
                 }
                 check_xml_chars(&mut sink, &text[pos..=i], pos);
@@ -1789,7 +1788,14 @@ pub fn check_xml(text: &str) -> StructuredReport {
                             sink.error(DiagKind::Syntax, pos, "'<' in attribute value");
                         }
                         if bytes[pos] == b'&' {
-                            check_entity(text, pos, &declared_entities, &mut sink);
+                            check_entity(
+                                text,
+                                pos,
+                                &declared_entities,
+                                entity_may_be_external,
+                                true,
+                                &mut sink,
+                            );
                         }
                         pos += 1;
                     }
@@ -1821,7 +1827,14 @@ pub fn check_xml(text: &str) -> StructuredReport {
             let start = pos;
             while pos < bytes.len() && bytes[pos] != b'<' {
                 if bytes[pos] == b'&' {
-                    check_entity(text, pos, &declared_entities, &mut sink);
+                    check_entity(
+                        text,
+                        pos,
+                        &declared_entities,
+                        entity_may_be_external,
+                        false,
+                        &mut sink,
+                    );
                 }
                 if text[pos..].starts_with("]]>") {
                     sink.error(DiagKind::Syntax, pos, "']]>' in character data");
@@ -1860,71 +1873,410 @@ pub fn check_xml(text: &str) -> StructuredReport {
     }
 }
 
+/// A general entity declared in the internal subset.
+enum EntityKind {
+    /// Replacement text.
+    Internal(String),
+    /// External parsed entity (SYSTEM/PUBLIC, no NDATA).
+    External,
+    /// Unparsed entity (NDATA): may not be referenced.
+    Unparsed,
+}
+
+fn xml_ws(s: &str) -> &str {
+    s.trim_start_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+}
+
+fn xml_quoted(s: &str) -> Option<(&str, &str)> {
+    let quote = s.chars().next()?;
+    if !matches!(quote, '"' | '\'') {
+        return None;
+    }
+    let close = s[1..].find(quote)?;
+    Some((&s[1..1 + close], &s[1 + close + 1..]))
+}
+
+/// Index of the '>' closing a DOCTYPE starting the scan at
+/// `start` (just past `<!DOCTYPE`), skipping quoted
+/// literals, comments and PIs (proof30).
+fn scan_doctype_end(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = start;
+    let mut bracket = 0i32;
+    while i < bytes.len() {
+        if text[i..].starts_with("<!--") {
+            i += 4 + text[i + 4..].find("-->")? + 3;
+            continue;
+        }
+        if text[i..].starts_with("<?") {
+            i += 2 + text[i + 2..].find("?>")? + 2;
+            continue;
+        }
+        match bytes[i] {
+            b'"' | b'\'' => {
+                let quote = bytes[i] as char;
+                i += 1 + text[i + 1..].find(quote)? + 1;
+            }
+            b'[' => {
+                bracket += 1;
+                i += 1;
+            }
+            b']' => {
+                bracket -= 1;
+                i += 1;
+            }
+            b'>' if bracket <= 0 => return Some(i),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 /// Shape of a DOCTYPE body (between `<!DOCTYPE` and `>`):
 /// whitespace, name, optional `SYSTEM "…"` /
 /// `PUBLIC "…" "…"` external id, optional `[ … ]` internal
-/// subset, and nothing else (proof25).
-fn doctype_shape_ok(body: &str) -> bool {
-    fn skip_ws(s: &str) -> &str {
-        s.trim_start_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+/// subset, and nothing else (proof25). Returns
+/// (has_external_subset, internal_subset).
+fn parse_doctype(body: &str) -> Option<(bool, Option<&str>)> {
+    if body.len() == xml_ws(body).len() {
+        return None;
     }
-    fn quoted(s: &str) -> Option<&str> {
-        let quote = s.chars().next()?;
-        if !matches!(quote, '"' | '\'') {
-            return None;
-        }
-        let close = s[1..].find(quote)?;
-        Some(&s[1 + close + 1..])
-    }
-    if body.len() == skip_ws(body).len() {
-        return false;
-    }
-    let rest = skip_ws(body);
+    let rest = xml_ws(body);
     let (name, used) = read_xml_name(rest, 0);
     if name.is_empty() {
-        return false;
+        return None;
     }
     let mut rest = &rest[used..];
-    let trimmed = skip_ws(rest);
+    let trimmed = xml_ws(rest);
     let had_ws = trimmed.len() != rest.len();
     rest = trimmed;
+    let mut external = false;
     if let Some(after) = rest.strip_prefix("SYSTEM") {
-        if !had_ws {
-            return false;
+        if !had_ws || xml_ws(after).len() == after.len() {
+            return None;
         }
-        let after = skip_ws(after);
-        if after.len() == rest.len() - "SYSTEM".len() {
-            return false;
-        }
-        match quoted(after) {
-            Some(r) => rest = r,
-            None => return false,
-        }
+        let (_, r) = xml_quoted(xml_ws(after))?;
+        rest = r;
+        external = true;
     } else if let Some(after) = rest.strip_prefix("PUBLIC") {
-        if !had_ws {
-            return false;
+        if !had_ws || xml_ws(after).len() == after.len() {
+            return None;
         }
-        let after = skip_ws(after);
-        let Some(after) = quoted(after) else {
-            return false;
+        let (_, r) = xml_quoted(xml_ws(after))?;
+        if xml_ws(r).len() == r.len() {
+            return None;
+        }
+        let (_, r) = xml_quoted(xml_ws(r))?;
+        rest = r;
+        external = true;
+    }
+    rest = xml_ws(rest);
+    let mut subset = None;
+    if let Some(inner) = rest.strip_prefix('[') {
+        // Tokenised scan for the matching ']' (proof30:
+        // rfind miscounted quoted brackets).
+        let bytes = inner.as_bytes();
+        let mut i = 0usize;
+        let mut bracket = 1i32;
+        let close = loop {
+            if i >= bytes.len() {
+                return None;
+            }
+            if inner[i..].starts_with("<!--") {
+                i += 4 + inner[i + 4..].find("-->")? + 3;
+                continue;
+            }
+            if inner[i..].starts_with("<?") {
+                i += 2 + inner[i + 2..].find("?>")? + 2;
+                continue;
+            }
+            match bytes[i] {
+                b'"' | b'\'' => {
+                    let quote = bytes[i] as char;
+                    i += 1 + inner[i + 1..].find(quote)? + 1;
+                }
+                b'[' => {
+                    bracket += 1;
+                    i += 1;
+                }
+                b']' => {
+                    bracket -= 1;
+                    if bracket == 0 {
+                        break i;
+                    }
+                    i += 1;
+                }
+                _ => i += 1,
+            }
         };
-        let after = skip_ws(after);
-        match quoted(after) {
-            Some(r) => rest = r,
-            None => return false,
+        subset = Some(&inner[..close]);
+        rest = xml_ws(&inner[close + 1..]);
+    }
+    if rest.is_empty() {
+        Some((external, subset))
+    } else {
+        None
+    }
+}
+
+/// Scan one markup declaration starting at `s[0] == '<'`
+/// to its closing '>', skipping quoted literals. Returns
+/// (declaration including '<'..'>', rest).
+fn scan_markup_decl(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                let quote = bytes[i] as char;
+                i += 1 + s[i + 1..].find(quote)? + 1;
+            }
+            b'>' => return Some((&s[..=i], &s[i + 1..])),
+            _ => i += 1,
         }
     }
-    rest = skip_ws(rest);
-    if let Some(subset) = rest.strip_prefix('[') {
-        // Internal subset runs to the matching ']' (the
-        // caller already balanced brackets to find '>').
-        let Some(close) = subset.rfind(']') else {
+    None
+}
+
+/// Parse the part after `<!ENTITY` in a declaration
+/// (without the closing '>'). Outer None = malformed;
+/// inner None = parameter entity (not usable in content).
+fn parse_entity_decl(rest: &str) -> Option<Option<(String, EntityKind)>> {
+    if rest.len() == xml_ws(rest).len() {
+        return None;
+    }
+    let mut rest = xml_ws(rest);
+    let parameter = if let Some(after) = rest.strip_prefix('%') {
+        if after.len() == xml_ws(after).len() {
+            return None;
+        }
+        rest = xml_ws(after);
+        true
+    } else {
+        false
+    };
+    let (name, used) = read_xml_name(rest, 0);
+    if name.is_empty() {
+        return None;
+    }
+    rest = &rest[used..];
+    if rest.len() == xml_ws(rest).len() {
+        return None;
+    }
+    rest = xml_ws(rest);
+    let kind = if rest.starts_with(['"', '\'']) {
+        let (value, r) = xml_quoted(rest)?;
+        rest = r;
+        EntityKind::Internal(value.to_string())
+    } else if let Some(after) = rest.strip_prefix("SYSTEM") {
+        if after.len() == xml_ws(after).len() {
+            return None;
+        }
+        let (_, r) = xml_quoted(xml_ws(after))?;
+        rest = r;
+        EntityKind::External
+    } else if let Some(after) = rest.strip_prefix("PUBLIC") {
+        if after.len() == xml_ws(after).len() {
+            return None;
+        }
+        let (_, r) = xml_quoted(xml_ws(after))?;
+        if r.len() == xml_ws(r).len() {
+            return None;
+        }
+        let (_, r) = xml_quoted(xml_ws(r))?;
+        rest = r;
+        EntityKind::External
+    } else {
+        return None;
+    };
+    let kind = if matches!(kind, EntityKind::External) {
+        let trimmed = xml_ws(rest);
+        if let Some(after) = trimmed.strip_prefix("NDATA") {
+            if parameter || after.len() == xml_ws(after).len() {
+                return None;
+            }
+            let (notation, used) = read_xml_name(xml_ws(after), 0);
+            if notation.is_empty() {
+                return None;
+            }
+            rest = &xml_ws(after)[used..];
+            EntityKind::Unparsed
+        } else {
+            kind
+        }
+    } else {
+        kind
+    };
+    if !xml_ws(rest).is_empty() {
+        return None;
+    }
+    if parameter {
+        Some(None)
+    } else {
+        Some(Some((name, kind)))
+    }
+}
+
+/// Parse internal-subset declarations, collecting general
+/// entities. Returns whether a parameter-entity reference
+/// occurred. Anything that is not a comment, PI, PE
+/// reference or ENTITY/ELEMENT/ATTLIST/NOTATION
+/// declaration is an error (proof30).
+fn parse_internal_subset(
+    subset: &str,
+    declared: &mut std::collections::HashMap<String, EntityKind>,
+    sink: &mut DiagSink,
+    doctype_pos: usize,
+) -> bool {
+    let mut has_pe_ref = false;
+    let mut rest = subset;
+    loop {
+        rest = xml_ws(rest);
+        if rest.is_empty() {
+            break;
+        }
+        if let Some(after) = rest.strip_prefix("<!--") {
+            match after.find("-->") {
+                Some(end) => {
+                    if after[..end].contains("--") || after[..end].ends_with('-') {
+                        sink.error(DiagKind::Syntax, doctype_pos, "'--' inside XML comment");
+                    }
+                    rest = &after[end + 3..];
+                }
+                None => {
+                    sink.error(DiagKind::Syntax, doctype_pos, "unterminated XML comment");
+                    break;
+                }
+            }
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("<?") {
+            match after.find("?>") {
+                Some(end) => rest = &after[end + 2..],
+                None => {
+                    sink.error(
+                        DiagKind::Syntax,
+                        doctype_pos,
+                        "unterminated processing instruction",
+                    );
+                    break;
+                }
+            }
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix('%') {
+            let (name, used) = read_xml_name(after, 0);
+            if name.is_empty() || !after[used..].starts_with(';') {
+                sink.error(
+                    DiagKind::Syntax,
+                    doctype_pos,
+                    "malformed parameter-entity reference in internal subset",
+                );
+                break;
+            }
+            has_pe_ref = true;
+            rest = &after[used + 1..];
+            continue;
+        }
+        let keyword = ["<!ENTITY", "<!ELEMENT", "<!ATTLIST", "<!NOTATION"]
+            .iter()
+            .find(|kw| rest.starts_with(**kw));
+        let Some(keyword) = keyword else {
+            sink.error(
+                DiagKind::Syntax,
+                doctype_pos,
+                "malformed declaration in internal subset",
+            );
+            break;
+        };
+        let Some((decl, after)) = scan_markup_decl(rest) else {
+            sink.error(
+                DiagKind::Syntax,
+                doctype_pos,
+                "unterminated declaration in internal subset",
+            );
+            break;
+        };
+        let inner = &decl[keyword.len()..decl.len() - 1];
+        if *keyword == "<!ENTITY" {
+            match parse_entity_decl(inner) {
+                Some(Some((name, kind))) => {
+                    if declared.len() >= 65_536 && !declared.contains_key(&name) {
+                        sink.error(
+                            DiagKind::TooLarge,
+                            doctype_pos,
+                            "too many entity declarations",
+                        );
+                    } else {
+                        // First declaration binds (XML 1.0).
+                        declared.entry(name).or_insert(kind);
+                    }
+                }
+                Some(None) => {}
+                None => sink.error(
+                    DiagKind::Syntax,
+                    doctype_pos,
+                    "malformed ENTITY declaration",
+                ),
+            }
+        } else {
+            // ELEMENT/ATTLIST/NOTATION: whitespace, a name,
+            // and a non-empty remainder.
+            let ok = inner.len() != xml_ws(inner).len() && {
+                let body = xml_ws(inner);
+                let (name, used) = read_xml_name(body, 0);
+                !name.is_empty()
+                    && body[used..].len() != xml_ws(&body[used..]).len()
+                    && !xml_ws(&body[used..]).is_empty()
+            };
+            if !ok {
+                sink.error(
+                    DiagKind::Syntax,
+                    doctype_pos,
+                    "malformed declaration in internal subset",
+                );
+            }
+        }
+        rest = after;
+    }
+    // No Recursion WFC (proof30): an internal entity may
+    // not reference itself directly or indirectly.
+    fn reaches(
+        declared: &std::collections::HashMap<String, EntityKind>,
+        from: &str,
+        target: &str,
+        seen: &mut std::collections::HashSet<String>,
+    ) -> bool {
+        let Some(EntityKind::Internal(value)) = declared.get(from) else {
             return false;
         };
-        rest = &subset[close + 1..];
-        rest = skip_ws(rest);
+        let mut rest = value.as_str();
+        while let Some(amp) = rest.find('&') {
+            rest = &rest[amp + 1..];
+            let (name, used) = read_xml_name(rest, 0);
+            if !name.is_empty() && rest[used..].starts_with(';') {
+                if name == target {
+                    return true;
+                }
+                if seen.insert(name.clone()) && reaches(declared, &name, target, seen) {
+                    return true;
+                }
+            }
+        }
+        false
     }
-    rest.is_empty()
+    for name in declared.keys() {
+        let mut seen = std::collections::HashSet::new();
+        if reaches(declared, name, name, &mut seen) {
+            sink.error(
+                DiagKind::Syntax,
+                doctype_pos,
+                format!("recursive entity declaration '&{name};'"),
+            );
+            break;
+        }
+    }
+    has_pe_ref
 }
 
 fn read_xml_name(text: &str, pos: usize) -> (String, usize) {
@@ -1946,58 +2298,95 @@ fn read_xml_name(text: &str, pos: usize) -> (String, usize) {
 fn check_entity(
     text: &str,
     amp: usize,
-    declared: &std::collections::HashSet<String>,
+    declared: &std::collections::HashMap<String, EntityKind>,
+    may_be_external: bool,
+    in_attribute: bool,
     sink: &mut DiagSink,
 ) {
     let rest = &text[amp + 1..];
-    // Bounded window: scanning to EOF for ';' per '&' was
-    // quadratic on an entity flood. 64 chars admits long
-    // leading-zero character references and declared
-    // entity names (proof29) while staying O(1) per '&'.
-    let window = &rest.as_bytes()[..rest.len().min(64)];
-    let Some(semi) = window.iter().position(|b| *b == b';') else {
-        sink.error(
-            DiagKind::Syntax,
-            amp,
-            "unterminated or over-long entity reference",
-        );
-        return;
-    };
-    let body = &rest[..semi];
-    // Numeric references must name a valid XML character:
-    // &#0;, surrogates, and values past U+10FFFF are errors,
-    // not clean entities.
-    let valid_char = |n: u32| matches!(n, 0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF);
-    // Saturating parse: arbitrarily many leading zeros are
-    // legal, and overflow must not wrap into range.
-    let parse_capped = |digits: &str, radix: u32| -> Option<u32> {
+    // Scan the reference directly (proof30: a fixed
+    // 64-byte window rejected long declared names and
+    // long leading-zero character references). Name/digit
+    // runs partition the input, so this stays linear.
+    if let Some(after_hash) = rest.strip_prefix('#') {
+        let (digits, radix) = match after_hash.strip_prefix('x') {
+            Some(hex) => (hex, 16),
+            None => (after_hash, 10),
+        };
+        let digit_len = digits
+            .bytes()
+            .take_while(|b| (*b as char).is_digit(radix))
+            .count();
+        if digit_len == 0 || !digits[digit_len..].starts_with(';') {
+            sink.error(DiagKind::Syntax, amp, "malformed character reference");
+            return;
+        }
+        // Saturating parse: arbitrarily many leading zeros
+        // are legal, and overflow must not wrap into range.
         let mut n: u32 = 0;
-        for c in digits.chars() {
+        for c in digits[..digit_len].chars() {
             n = n
                 .saturating_mul(radix)
-                .saturating_add(c.to_digit(radix)?)
+                .saturating_add(c.to_digit(radix).unwrap_or(0))
                 .min(0x11_0000);
         }
-        Some(n)
-    };
-    let ok = matches!(body, "amp" | "lt" | "gt" | "quot" | "apos")
-        || declared.contains(body)
-        || body
-            .strip_prefix("#x")
-            .filter(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit()))
-            .and_then(|h| parse_capped(h, 16))
-            .is_some_and(valid_char)
-        || body
-            .strip_prefix('#')
-            .filter(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()))
-            .and_then(|d| parse_capped(d, 10))
-            .is_some_and(valid_char);
-    if !ok {
-        sink.error(
-            DiagKind::Syntax,
-            amp,
-            format!("unknown entity reference '&{body};'"),
-        );
+        let valid =
+            matches!(n, 0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF);
+        if !valid {
+            sink.error(
+                DiagKind::Syntax,
+                amp,
+                "character reference is not a valid XML character",
+            );
+        }
+        return;
+    }
+    let (name, used) = read_xml_name(rest, 0);
+    if name.is_empty() || !rest[used..].starts_with(';') {
+        sink.error(DiagKind::Syntax, amp, "malformed entity reference");
+        return;
+    }
+    if matches!(name.as_str(), "amp" | "lt" | "gt" | "quot" | "apos") {
+        return;
+    }
+    match declared.get(&name) {
+        Some(EntityKind::Internal(value)) => {
+            if in_attribute && value.contains('<') {
+                sink.error(
+                    DiagKind::Syntax,
+                    amp,
+                    format!("entity '&{name};' contains '<' in attribute value"),
+                );
+            }
+        }
+        Some(EntityKind::External) => {
+            if in_attribute {
+                sink.error(
+                    DiagKind::Syntax,
+                    amp,
+                    format!("external entity '&{name};' in attribute value"),
+                );
+            }
+        }
+        Some(EntityKind::Unparsed) => {
+            sink.error(
+                DiagKind::Syntax,
+                amp,
+                format!("unparsed entity '&{name};' may not be referenced"),
+            );
+        }
+        None => {
+            // Entity Declared WFC does not apply when an
+            // external subset / PE reference may declare
+            // it and standalone is not "yes" (proof30).
+            if !may_be_external {
+                sink.error(
+                    DiagKind::Syntax,
+                    amp,
+                    format!("unknown entity reference '&{name};'"),
+                );
+            }
+        }
     }
 }
 

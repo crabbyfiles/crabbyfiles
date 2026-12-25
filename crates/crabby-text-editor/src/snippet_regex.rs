@@ -201,8 +201,20 @@ impl Class {
     fn matches(&self, c: char, ignore_case: bool) -> bool {
         let hit = self.matches_exact(c)
             || (ignore_case
-                && fold_variants(c)
-                    .any(|v| v != c && canonical(v) == canonical(c) && self.matches_exact(v)));
+                && (fold_variants(c)
+                    .any(|v| v != c && canonical(v) == canonical(c) && self.matches_exact(v))
+                    // Canonical-equivalent chars that are
+                    // neither lower nor upper variant (proof30:
+                    // µ/μ, ϑ/θ) — literals matched them via
+                    // canonical(), classes did not.
+                    || self.items.iter().any(|item| match item {
+                        ClassItem::Range(lo, hi) => {
+                            canonical(*lo) <= canonical(*hi)
+                                && canonical(*lo) <= canonical(c)
+                                && canonical(c) <= canonical(*hi)
+                        }
+                        ClassItem::Builtin(..) => false,
+                    })));
         hit != self.negated
     }
     fn matches_exact(&self, c: char) -> bool {

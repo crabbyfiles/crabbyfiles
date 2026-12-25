@@ -31,9 +31,11 @@
 //!
 //! Hostile-input rules: line counts, recursion depth and the
 //! LCS table are capped; past a cap the region degrades to
-//! delete-all/insert-all (still a valid, reconstructable diff)
-//! and says so via [`PDiff::coarse`]. No panics, checked
-//! arithmetic, multibyte text is only ever split on `\n`.
+//! delete-all/insert-all and says so via [`PDiff::coarse`].
+//! Past the line cap only the capped prefix is stored and
+//! [`PDiff::truncated`] says the ops do not reconstruct the
+//! full texts (proof30). No panics, checked arithmetic,
+//! multibyte text is only ever split on `\n`.
 
 use std::collections::HashMap;
 
@@ -86,6 +88,12 @@ pub struct PDiff {
     pub new_lines: Vec<String>,
     /// True when some region degraded to delete/insert-all.
     pub coarse: bool,
+    /// Past [`MAX_DIFF_LINES`] the stored lines/ops cover
+    /// only the capped prefix of each side (proof30:
+    /// over-cap diffs cloned and stored every line, so
+    /// the cap bounded the algorithm but not memory);
+    /// they do not reconstruct the full texts.
+    pub truncated: bool,
     /// Anchors the algorithm committed to (unique lines for
     /// patience, rare-line anchors for histogram, 0 for LCS).
     pub anchors: usize,
@@ -160,9 +168,13 @@ impl PDiff {
     }
 }
 
-fn split_lines(text: &str) -> Vec<String> {
+/// Split into at most [`MAX_DIFF_LINES`] lines, reporting
+/// whether more remained (proof30: cloning every line
+/// before the cap check made memory proportional to the
+/// hostile input, not the cap).
+fn split_lines(text: &str) -> (Vec<String>, bool) {
     if text.is_empty() {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     // Normalise the CRLF terminator the way diff.rs does,
     // so CRLF vs LF is the same content, not a rewrite
@@ -176,19 +188,22 @@ fn split_lines(text: &str) -> Vec<String> {
     } else {
         text
     };
-    let parts: Vec<&str> = body.split('\n').collect();
+    let mut iter = body.split('\n');
+    let parts: Vec<&str> = iter.by_ref().take(MAX_DIFF_LINES).collect();
+    let truncated = iter.next().is_some();
     let last = parts.len() - 1;
-    parts
+    let lines = parts
         .into_iter()
         .enumerate()
         .map(|(i, l)| {
-            if trailing || i < last {
+            if trailing || truncated || i < last {
                 l.strip_suffix('\r').unwrap_or(l).to_string()
             } else {
                 l.to_string()
             }
         })
-        .collect()
+        .collect();
+    (lines, truncated)
 }
 
 /// Reconstruct the new lines from old lines + ops. Returns
@@ -503,8 +518,9 @@ fn histogram_region(
 }
 
 fn run_diff(old: &str, new: &str, algorithm: DiffAlgorithm) -> PDiff {
-    let old_lines = split_lines(old);
-    let new_lines = split_lines(new);
+    let (old_lines, old_truncated) = split_lines(old);
+    let (new_lines, new_truncated) = split_lines(new);
+    let truncated = old_truncated || new_truncated;
     let mut ctx = Ctx {
         old: &old_lines,
         new: &new_lines,
@@ -512,7 +528,7 @@ fn run_diff(old: &str, new: &str, algorithm: DiffAlgorithm) -> PDiff {
         coarse: false,
         anchors: 0,
     };
-    if old_lines.len() > MAX_DIFF_LINES || new_lines.len() > MAX_DIFF_LINES {
+    if truncated {
         ctx.emit_coarse(0..old_lines.len(), 0..new_lines.len());
     } else {
         match algorithm {
@@ -537,6 +553,7 @@ fn run_diff(old: &str, new: &str, algorithm: DiffAlgorithm) -> PDiff {
         old_lines,
         new_lines,
         coarse,
+        truncated,
         anchors,
         old_trailing_newline: old.ends_with('\n'),
         new_trailing_newline: new.ends_with('\n'),

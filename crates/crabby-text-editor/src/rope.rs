@@ -497,14 +497,25 @@ impl Rope {
         let (last, last_inner) = self.locate(end);
         if first == last {
             self.chunks[first].text.drain(first_inner..last_inner);
-            let rebuilt = Chunk::new(std::mem::take(&mut self.chunks[first].text));
-            self.chunks[first] = rebuilt;
+            if self.chunks[first].text.is_empty() && self.chunks.len() > 1 {
+                // An empty chunk among others is exactly what
+                // validate() rejects (proof30).
+                self.chunks.remove(first);
+            } else {
+                let rebuilt = Chunk::new(std::mem::take(&mut self.chunks[first].text));
+                self.chunks[first] = rebuilt;
+            }
         } else {
             let head = self.chunks[first].text[..first_inner].to_string();
             let tail = self.chunks[last].text[last_inner..].to_string();
             let merged = format!("{head}{tail}");
+            // Empty merged span splices in nothing (proof30:
+            // a placeholder empty chunk survived among the
+            // remaining chunks and failed validate()); the
+            // is_empty guard below re-adds the sole chunk
+            // when everything was deleted.
             let parts: Vec<Chunk> = if merged.is_empty() {
-                vec![Chunk::new(String::new())]
+                Vec::new()
             } else {
                 chunk_text(&merged).into_iter().map(Chunk::new).collect()
             };

@@ -2052,25 +2052,47 @@ fn pagerank(weights: &[Vec<f64>], damping: f64) -> (Vec<f64>, usize, bool) {
         .iter()
         .map(|row| row.iter().filter(|w| w.is_finite() && **w > 0.0).sum())
         .collect();
+    // Sparse adjacency (proof30): the dense loop charged
+    // n^2 per iteration even for near-empty graphs, and
+    // dangling spread was O(n) per dangling node.
+    let edges: Vec<Vec<(usize, f64)>> = weights
+        .iter()
+        .enumerate()
+        .map(|(j, row)| {
+            row.iter()
+                .enumerate()
+                .filter(|(i, w)| *i != j && **w > 0.0 && w.is_finite())
+                .map(|(i, w)| (i, *w))
+                .collect()
+        })
+        .collect();
+    // Aggregate work budget (proof30): iterations were
+    // capped but not charged — 200 x 2000^2 dense steps
+    // at the sentence cap. The similarity matrix itself
+    // is dense n^2, so charge iterations against n^2;
+    // converged reports honestly when the budget stops
+    // it early.
+    let per_iter = n.saturating_mul(n).max(1);
+    let max_iters = MAX_LEAP21_ITERATIONS
+        .min(200)
+        .min((20_000_000 / per_iter).max(10));
     let mut scores = vec![1.0 / n as f64; n];
     let mut iterations = 0usize;
     let mut converged = false;
-    for iter in 0..MAX_LEAP21_ITERATIONS.min(200) {
+    for iter in 0..max_iters {
         iterations = iter + 1;
-        let mut next = vec![(1.0 - damping) / n as f64; n];
-        for (j, row) in weights.iter().enumerate() {
+        let dangling: f64 = (0..n)
+            .filter(|&j| out_sum[j] <= 0.0)
+            .map(|j| scores[j])
+            .sum();
+        let base = (1.0 - damping) / n as f64 + damping * dangling / n as f64;
+        let mut next = vec![base; n];
+        for (j, row) in edges.iter().enumerate() {
             if out_sum[j] <= 0.0 {
-                // Dangling node: spread its mass uniformly.
-                let share = damping * scores[j] / n as f64;
-                for slot in next.iter_mut() {
-                    *slot += share;
-                }
                 continue;
             }
-            for (i, w) in row.iter().enumerate() {
-                if *w > 0.0 && w.is_finite() && i != j {
-                    next[i] += damping * scores[j] * w / out_sum[j];
-                }
+            for (i, w) in row {
+                next[*i] += damping * scores[j] * w / out_sum[j];
             }
         }
         let delta: f64 = next

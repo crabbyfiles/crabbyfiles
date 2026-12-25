@@ -295,8 +295,28 @@ fn check_input(name: &str, text: &str) -> Result<(), String> {
 /// deletes/inserts between two equal lines is one hunk; the
 /// insertion point of a pure insert is the base line it
 /// precedes (or one past the end at EOF).
+/// The single ending every terminated line of `text`
+/// uses, or None when mixed / no terminated lines.
+fn uniform_ending(text: &str) -> Option<&'static str> {
+    let mut it = line_endings(text).into_iter().filter(|e| !e.is_empty());
+    let first = it.next()?;
+    it.all(|e| e == first).then_some(first)
+}
+
 fn hunks(base: &str, side: &str) -> Vec<Hunk> {
     let side_endings = line_endings(side);
+    let base_endings = line_endings(base);
+    let (base_contents, _) = split_lines(base);
+    // A whole-file uniform conversion is handled by the
+    // convert-all path in merge3 (proof14); synthesising
+    // an ending hunk per line would turn the other
+    // side's insertions into conflicts. Partial / mixed
+    // ending changes get per-line hunks (proof30: they
+    // were invisible to the content diff and dropped).
+    let uniform_conversion = match (uniform_ending(base), uniform_ending(side)) {
+        (Some(b), Some(s)) => b != s,
+        _ => false,
+    };
     let diff = diff_texts(base, side);
     // A coarse Myers diff (delete-all/insert-all past its
     // line cap) groups into one whole-file hunk, turning
@@ -352,6 +372,20 @@ fn hunks(base: &str, side: &str) -> Vec<Hunk> {
             0 => {
                 if let Some(h) = cur.take() {
                     out.push(h);
+                }
+                // Ending-only change on an equal line.
+                if !uniform_conversion {
+                    let base_e = base_endings.get(old).copied().unwrap_or("");
+                    let side_e = side_endings.get(new).copied().unwrap_or("");
+                    if !base_e.is_empty() && !side_e.is_empty() && base_e != side_e {
+                        if let Some(content) = base_contents.get(old) {
+                            out.push(Hunk {
+                                start: old,
+                                end: old + 1,
+                                lines: vec![(content.clone(), side_e)],
+                            });
+                        }
+                    }
                 }
                 base_pos = old + 1;
             }
@@ -463,14 +497,17 @@ fn trim_common(
     Vec<(String, &'static str)>,
     usize,
 ) {
+    // Content *and* ending must agree to hoist (proof30:
+    // hoisting a shared line with ours' ending silently
+    // dropped theirs' ending-only change on it).
     let mut prefix = 0usize;
-    while prefix < ours.len() && prefix < theirs.len() && ours[prefix].0 == theirs[prefix].0 {
+    while prefix < ours.len() && prefix < theirs.len() && ours[prefix] == theirs[prefix] {
         prefix += 1;
     }
     let mut suffix = 0usize;
     while suffix < ours.len() - prefix
         && suffix < theirs.len() - prefix
-        && ours[ours.len() - 1 - suffix].0 == theirs[theirs.len() - 1 - suffix].0
+        && ours[ours.len() - 1 - suffix] == theirs[theirs.len() - 1 - suffix]
     {
         suffix += 1;
     }
@@ -480,6 +517,47 @@ fn trim_common(
         theirs[prefix..theirs.len() - suffix].to_vec(),
         suffix,
     )
+}
+
+fn endings_of(lines: &[(String, &'static str)]) -> Vec<&'static str> {
+    lines.iter().map(|(_, e)| *e).collect()
+}
+
+/// `content_side` with `ending_side`'s ending-only changes
+/// applied to the lines that correspond to base lines
+/// (proof30: ending-only on one side + content rewrite of
+/// the same line on the other must both apply). Lines are
+/// matched to base contents in order; a line whose ending
+/// the content side itself changed keeps its own.
+fn merge_endings_onto(
+    base: &[(String, &'static str)],
+    ending_side: &[(String, &'static str)],
+    content_side: &[(String, &'static str)],
+) -> Vec<(String, &'static str)> {
+    let mut out = content_side.to_vec();
+    if ending_side.len() != base.len() {
+        return out;
+    }
+    let mut ptr = 0usize;
+    for line in out.iter_mut() {
+        if ptr < base.len() && line.0 == base[ptr].0 {
+            if ending_side[ptr].1 != base[ptr].1 && line.1 == base[ptr].1 {
+                line.1 = ending_side[ptr].1;
+            }
+            ptr += 1;
+        }
+    }
+    // Same-length region: positional alignment also covers
+    // a content-rewritten line (contents differ, so the
+    // subsequence match above skipped it).
+    if content_side.len() == base.len() {
+        for (i, line) in out.iter_mut().enumerate() {
+            if ending_side[i].1 != base[i].1 && line.1 == base[i].1 {
+                line.1 = ending_side[i].1;
+            }
+        }
+    }
+    out
 }
 
 /// Merge `ours` and `theirs` against their common `base`.
@@ -623,21 +701,46 @@ pub fn merge3(
         let ours_version = apply_side(&base_with_endings, start, end, &group_o);
         let theirs_version = apply_side(&base_with_endings, start, end, &group_t);
 
+        let base_region = &base_with_endings[start..end];
+        // Ending-aware clean checks (proof30): identical
+        // contents with different endings are only clean
+        // when one side kept base's endings; both sides
+        // changing endings differently is a conflict.
+        let same_contents = contents(&ours_version) == contents(&theirs_version);
+        let ours_endings = endings_of(&ours_version);
+        let theirs_endings = endings_of(&theirs_version);
+        let base_endings = endings_of(base_region);
         if group_t.is_empty() {
             stats.clean_ours += 1;
             out.extend(ours_version);
         } else if group_o.is_empty() {
             stats.clean_theirs += 1;
             out.extend(theirs_version);
-        } else if contents(&ours_version) == contents(&theirs_version) {
+        } else if same_contents
+            && (ours_endings == theirs_endings
+                || ours_endings == base_endings
+                || theirs_endings == base_endings)
+        {
             stats.clean_both += 1;
-            out.extend(ours_version);
+            if ours_endings == base_endings && theirs_endings != base_endings {
+                out.extend(theirs_version);
+            } else {
+                out.extend(ours_version);
+            }
         } else if contents(&ours_version) == base_slice {
             stats.clean_theirs += 1;
-            out.extend(theirs_version);
+            out.extend(merge_endings_onto(
+                base_region,
+                &ours_version,
+                &theirs_version,
+            ));
         } else if contents(&theirs_version) == base_slice {
             stats.clean_ours += 1;
-            out.extend(ours_version);
+            out.extend(merge_endings_onto(
+                base_region,
+                &theirs_version,
+                &ours_version,
+            ));
         } else {
             // Genuine conflict. Hoist shared edge lines out
             // of the markers so the dispute reads minimally.
@@ -749,17 +852,16 @@ pub fn merge3(
     // side's. Exception: a uniform base whose ending a
     // side cleanly converted (proof14) converts the whole
     // output, as before.
-    let base_uniform = {
-        let mut it = base_with_endings
-            .iter()
-            .map(|(_, e)| *e)
-            .filter(|e| !e.is_empty());
-        match it.next() {
-            Some(first) => it.all(|e| e == first).then_some(first),
-            None => None,
-        }
-    };
-    let convert_all = base_uniform.is_some_and(|u| u != ending);
+    // Convert-all only for a genuine whole-file uniform
+    // conversion by one side (proof30: a partial
+    // conversion that flipped the majority rewrote lines
+    // the author deliberately left alone).
+    let base_uniform = uniform_ending(base);
+    let convert_all = base_uniform.is_some_and(|u| {
+        u != ending
+            && ((uniform_ending(ours) == Some(ending) && theirs_e == base_e)
+                || (uniform_ending(theirs) == Some(ending) && ours_e == base_e))
+    });
     let mut text = String::new();
     for (idx, (line, line_ending)) in out.iter().enumerate() {
         text.push_str(line);
