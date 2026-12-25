@@ -203,6 +203,26 @@ pub(crate) fn clean_device_name(s: &str) -> bool {
         && sanitize_untrusted(s, 129) == s
 }
 
+/// Device-mapper names are a single component under
+/// `/dev/mapper/` (LVM doubles literal hyphens; slashes and
+/// dot components never occur).
+pub(crate) fn clean_mapper_name(s: &str) -> bool {
+    clean_device_name(s) && !s.starts_with('-') && !s.starts_with('.')
+}
+
+/// A mount source we may hand to `udisksctl -b`: exactly
+/// `/dev/<kernel-name>` or `/dev/mapper/<mapper-name>`, no
+/// traversal, no option-shaped tail.
+pub(crate) fn clean_block_source(source: &str) -> bool {
+    if let Some(rest) = source.strip_prefix("/dev/mapper/") {
+        return clean_mapper_name(rest);
+    }
+    match source.strip_prefix("/dev/") {
+        Some(rest) => clean_device_name(rest) && !rest.starts_with('-'),
+        None => false,
+    }
+}
+
 pub fn parse_block_stat(text: &str) -> Option<(u64, u64, u64)> {
     // Kernel shape only (proof168, cf. diskstats proof143):
     // one line, ASCII-space column padding, optional one
@@ -394,8 +414,12 @@ pub struct Disk {
 impl Disk {
     pub fn device_path(&self) -> String {
         match &self.mapper_name {
-            Some(n) => format!("/dev/mapper/{n}"),
-            None => format!("/dev/{}", self.name),
+            // A mapper name is one path component; anything with a
+            // separator/dotdot would point udisksctl at a different
+            // device than the snapshot named. Fall back to the
+            // kernel name rather than minting an escaping path.
+            Some(n) if clean_mapper_name(n) => format!("/dev/mapper/{n}"),
+            _ => format!("/dev/{}", self.name),
         }
     }
     pub fn display_name(&self) -> String {
@@ -1140,7 +1164,9 @@ fn read_sysfs_device(name: &str) -> RawDevice {
             .unwrap_or(0),
         model: read("device/model").and_then(|s| clean_sysfs_string(&s)),
         vendor: read("device/vendor").and_then(|s| clean_sysfs_string(&s)),
-        mapper_name: read("dm/name").and_then(|s| clean_sysfs_string(&s)),
+        mapper_name: read("dm/name")
+            .and_then(|s| clean_sysfs_string(&s))
+            .filter(|s| clean_mapper_name(s)),
         removable: read("removable")
             .and_then(|s| parse_sysfs_bool(&s))
             .unwrap_or(false),
@@ -1561,6 +1587,14 @@ pub fn actions_for_partition(disk: &Disk, part: &Partition) -> Vec<ActionDescrip
         risk: Risk::Caution,
         permission: if disk.read_only || part.read_only {
             Permission::Denied(format!("{} is read-only", part.name))
+        } else if part.is_mounted() {
+            // Several filesystems refuse/corrupt on online label
+            // change; UDisks would surface that inconsistently.
+            Permission::Denied(format!(
+                "{} is mounted ({}); unmount it before renaming its label",
+                part.name,
+                part.mount_points.join(", ")
+            ))
         } else if part.has_system_mount() {
             Permission::Denied(format!(
                 "{} holds a system mount ({}); its label is not renamed from here",
@@ -1646,9 +1680,9 @@ pub fn actions_for_volume(volume: &Volume) -> Vec<ActionDescriptor> {
             "{} is a system mount and must stay mounted",
             volume.mount_point
         ))
-    } else if !volume.source.starts_with("/dev/") {
+    } else if !clean_block_source(&volume.source) {
         Permission::Denied(format!(
-            "{} is not a block-device mount (source {})",
+            "{} is not a plain block-device mount (source {})",
             volume.mount_point, volume.source
         ))
     } else {
@@ -1907,7 +1941,7 @@ impl AuditLog {
         outcome: &str,
         detail: &str,
     ) -> &AuditEntry {
-        let seq = self.next_seq + 1;
+        let seq = self.next_seq.saturating_add(1);
         self.next_seq = seq;
         let unix_time = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1925,7 +1959,7 @@ impl AuditLog {
         if self.entries.len() > AUDIT_CAP {
             let excess = self.entries.len() - AUDIT_CAP;
             self.entries.drain(..excess);
-            self.dropped += excess as u64;
+            self.dropped = self.dropped.saturating_add(excess as u64);
         }
         self.entries.last().unwrap()
     }
@@ -2027,6 +2061,30 @@ impl DiskManager {
     }
     /// Actions for a disk, partition, or mount point id.
     pub fn actions_for(&self, id: &str) -> Result<Vec<ActionDescriptor>, ActionError> {
+        // Wrong-target guard: an id naming more than one disk,
+        // partition, or volume (or both a disk and a partition)
+        // is ambiguous; first-wins could mount/unmount/label a
+        // different device than the caller meant.
+        let disk_hits = self.snapshot.disks.iter().filter(|d| d.name == id).count();
+        let part_hits = self
+            .snapshot
+            .disks
+            .iter()
+            .flat_map(|d| &d.partitions)
+            .filter(|p| p.name == id)
+            .count();
+        let vol_hits = self
+            .snapshot
+            .volumes
+            .iter()
+            .filter(|v| v.mount_point == id)
+            .count();
+        if disk_hits + part_hits + vol_hits > 1 {
+            return Err(ActionError::Denied(format!(
+                "target {id:?} is ambiguous in this snapshot ({disk_hits} disk(s), \
+                 {part_hits} partition(s), {vol_hits} volume(s)); refusing to guess"
+            )));
+        }
         if let Some((disk, part)) = self.get_partition(id) {
             return Ok(actions_for_partition(disk, part));
         }
@@ -2117,7 +2175,20 @@ impl DiskManager {
         }
 
         let device = self.device_path_for(&req.target_id);
-        let device_name = device.rsplit('/').next().unwrap_or_default().to_string();
+        // UDisks object paths are keyed by KERNEL name (dm-1 ->
+        // dm_2d1), never by mapper name: deriving it from the
+        // device-path tail sent Check/SetLabel for a mapper
+        // volume to a nonexistent (or another device's) object.
+        // Partition/disk target ids are kernel names by
+        // construction; volumes only unmount (argv path below).
+        let device_name = req.target_id.clone();
+        if matches!(req.kind, ActionKind::Mount | ActionKind::Unmount)
+            && !clean_block_source(&device)
+        {
+            return Err(ActionError::Denied(format!(
+                "refusing implausible block-device path {device:?}"
+            )));
+        }
         let (argv, transport, summary) = match req.kind {
             ActionKind::Mount | ActionKind::Unmount => {
                 let argv = vec![
@@ -2531,7 +2602,33 @@ pub fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
             check_render_destination(dest)?;
         }
     }
-    std::fs::write(dest, png).map_err(|e| format!("write screenshot png: {e}"))
+    // Open no-follow so a destination swapped to a symlink after
+    // the check cannot redirect the write; verify the handle is
+    // a regular file, then fsync.
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        #[cfg(target_os = "macos")]
+        let nofollow = 0x0100; // O_NOFOLLOW
+        #[cfg(not(target_os = "macos"))]
+        let nofollow = 0o400000; // O_NOFOLLOW (Linux)
+        opts.custom_flags(nofollow);
+    }
+    let mut f = opts
+        .open(dest)
+        .map_err(|e| format!("write screenshot png: {e}"))?;
+    if !f.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return Err(format!(
+            "refusing non-regular render destination {}",
+            dest.display()
+        ));
+    }
+    use std::io::Write as _;
+    f.write_all(png)
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("write screenshot png: {e}"))
 }
 
 /// In-memory audit retention cap (oldest dropped, counted).
@@ -2690,7 +2787,8 @@ impl BoundedOutput {
 fn drain_capped<R: std::io::Read + Send + 'static>(
     mut pipe: R,
     cap: usize,
-) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
+) -> std::sync::mpsc::Receiver<(Vec<u8>, bool)> {
+    let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut kept = Vec::new();
         let mut truncated = false;
@@ -2713,8 +2811,46 @@ fn drain_capped<R: std::io::Read + Send + 'static>(
                 Err(_) => break,
             }
         }
-        (kept, truncated)
-    })
+        let _ = tx.send((kept, truncated));
+    });
+    rx
+}
+
+/// Resolve a bare program name in trusted system dirs only.
+/// The child PATH is pinned, but `Command::new("udisksctl")`
+/// resolution must not depend on the parent's PATH either: a
+/// planted `~/bin/udisksctl` must never be the binary that
+/// talks to polkit. Absolute paths pass through (tests/tools);
+/// relative paths with separators are refused.
+#[cfg(not(windows))]
+fn resolve_trusted_prog(prog: &str) -> std::io::Result<std::path::PathBuf> {
+    let path = std::path::Path::new(prog);
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    if prog.contains('/') || prog.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing relative program path {prog:?}"),
+        ));
+    }
+    for dir in [
+        "/usr/sbin",
+        "/sbin",
+        "/usr/bin",
+        "/bin",
+        "/usr/local/sbin",
+        "/usr/local/bin",
+    ] {
+        let cand = std::path::Path::new(dir).join(prog);
+        if cand.is_file() {
+            return Ok(cand);
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        format!("{prog} not found in trusted system directories"),
+    ))
 }
 
 /// Run a tool with pinned PATH, cleared environment (small allowlist
@@ -2728,7 +2864,11 @@ pub(crate) fn run_bounded_cmd<S: AsRef<std::ffi::OsStr>>(
     timeout: std::time::Duration,
     cap: usize,
 ) -> std::io::Result<BoundedOutput> {
-    let mut cmd = std::process::Command::new(prog);
+    #[cfg(not(windows))]
+    let resolved = resolve_trusted_prog(prog)?;
+    #[cfg(windows)]
+    let resolved = std::path::PathBuf::from(prog);
+    let mut cmd = std::process::Command::new(&resolved);
     cmd.args(args)
         .env_clear()
         .stdin(std::process::Stdio::null())
@@ -2778,8 +2918,17 @@ pub(crate) fn run_bounded_cmd<S: AsRef<std::ffi::OsStr>>(
             }
         }
     };
-    let (stdout, t1) = out_thread.and_then(|t| t.join().ok()).unwrap_or_default();
-    let (stderr, t2) = err_thread.and_then(|t| t.join().ok()).unwrap_or_default();
+    // Bounded join: a grandchild inheriting the pipes (daemonised
+    // helper, polkit agent) must not hang us past the deadline.
+    // A held pipe reports truncated with what we have (nothing).
+    let collect = |rx: Option<std::sync::mpsc::Receiver<(Vec<u8>, bool)>>| match rx {
+        Some(rx) => rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap_or_else(|_| (Vec::new(), true)),
+        None => (Vec::new(), false),
+    };
+    let (stdout, t1) = collect(out_thread);
+    let (stderr, t2) = collect(err_thread);
     Ok(BoundedOutput {
         stdout,
         stderr,
@@ -2836,6 +2985,122 @@ mod chunk3_guard_tests {
         assert!(freshness_label(0 + 10, 1000, 30).starts_with("stale"));
         assert!(snapshot_is_stale(0, 100, 30));
         assert!(!snapshot_is_stale(95, 100, 30));
+    }
+    #[test]
+    fn mapper_udisks_object_uses_kernel_name_not_mapper_name() {
+        let disk = Disk {
+            name: "dm-0".into(),
+            kind: DiskKind::DeviceMapper,
+            model: None,
+            vendor: None,
+            mapper_name: Some("vg0-home".into()),
+            size_bytes: 1 << 30,
+            removable: false,
+            read_only: false,
+            rotational: Some(false),
+            partitions: Vec::new(),
+            mount_points: Vec::new(),
+            filesystem: Some("ext4".into()),
+            usage: None,
+            health: Health::Unknown("fixture".into()),
+        };
+        assert_eq!(disk.device_path(), "/dev/mapper/vg0-home");
+        let mut mgr = DiskManager::with_snapshot(DiskSnapshot {
+            disks: vec![disk],
+            ..Default::default()
+        });
+        let mut req = ActionRequest::new(ActionKind::CheckFilesystem, "dm-0", "test");
+        req.confirmed = true;
+        let plan = mgr.plan(&req).unwrap();
+        assert_eq!(
+            plan.transport,
+            PlanTransport::UdisksCheck {
+                object_path: "/org/freedesktop/UDisks2/block_devices/dm_2d0".into()
+            }
+        );
+        // Escaping mapper names never mint a path.
+        let mut bad = mgr.snapshot.disks[0].clone();
+        bad.mapper_name = Some("../../dev/sda".into());
+        assert_eq!(bad.device_path(), "/dev/dm-0");
+        assert!(!clean_block_source("/dev/../dev/sda"));
+        assert!(!clean_block_source("/dev/mapper/../../sda"));
+        assert!(!clean_block_source("/dev/--help"));
+        assert!(clean_block_source("/dev/mapper/vg0-home"));
+        assert!(clean_block_source("/dev/nvme0n1p2"));
+    }
+
+    #[test]
+    fn ambiguous_target_and_mounted_label_refused() {
+        let mut snap = DiskSnapshot::default();
+        let mk = |name: &str| Disk {
+            name: name.into(),
+            kind: DiskKind::Physical,
+            model: None,
+            vendor: None,
+            mapper_name: None,
+            size_bytes: 1 << 30,
+            removable: false,
+            read_only: false,
+            rotational: None,
+            partitions: vec![Partition {
+                name: "sda1".into(),
+                parent: name.into(),
+                mount_points: vec!["/run/media/x".into()],
+                filesystem: Some("ext4".into()),
+                ..Default::default()
+            }],
+            mount_points: Vec::new(),
+            filesystem: None,
+            usage: None,
+            health: Health::Unknown("fixture".into()),
+        };
+        snap.disks = vec![mk("sda"), mk("sdb")];
+        let mut mgr = DiskManager::with_snapshot(snap);
+        // Same partition name on two disks: refuse, never first-wins.
+        assert!(matches!(
+            mgr.actions_for("sda1"),
+            Err(ActionError::Denied(_))
+        ));
+        // Mounted label rename denied even when unambiguous.
+        mgr.snapshot.disks.truncate(1);
+        let mut req = ActionRequest::new(ActionKind::ChangeLabel, "sda1", "test");
+        req.confirmed = true;
+        req.new_label = Some("DATA".into());
+        assert!(matches!(mgr.plan(&req), Err(ActionError::Denied(_))));
+        // Traversal volume source denied for unmount.
+        let vol = Volume {
+            source: "/dev/../dev/sda1".into(),
+            mount_point: "/run/media/x".into(),
+            filesystem: "ext4".into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            actions_for_volume(&vol)[0].permission,
+            Permission::Denied(_)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_cmd_pipe_holding_grandchild_does_not_hang() {
+        let started = std::time::Instant::now();
+        let out = run_bounded_cmd(
+            "sh",
+            &["-c", "(sleep 10 >&2 &) ; echo done"],
+            std::time::Duration::from_secs(20),
+            4096,
+        )
+        .unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(8));
+        assert!(out.truncated);
+        // Relative program paths refused; bare names resolve trusted.
+        assert!(run_bounded_cmd(
+            "./sh",
+            &["-c", "true"],
+            std::time::Duration::from_secs(5),
+            1024
+        )
+        .is_err());
     }
     #[cfg(unix)]
     #[test]
