@@ -39,13 +39,14 @@ pub use health::{
 pub use opplan::{
     align_down, align_up, alignment_sectors, analyze_layout, analyze_layout_with_options,
     bytes_for_sectors, cross_check_table_vs_disk, plan_create, plan_create_with_options,
-    plan_delete, plan_resize, sector_size_valid, sectors_for_bytes, table_partition,
-    AlignmentIssue, CreateRequest, CrossCheckEntry, CrossCheckReport, DeleteRequest, Fragmentation,
-    FreeGap, GapPosition, LayoutAnalysis, LayoutOptions, MatchStatus, OperationPlan, OutOfBounds,
-    OutOfBoundsKind, PartitionFlags, PartitionOverlap, PlanIssue, PlanKind, PlanStep, PlanStepKind,
-    PreviewKind, PreviewRange, ReservedRegion, ResizeRequest, SectorRange, TableKind, TableLimits,
-    UsedRange, DEFAULT_ALIGNMENT_BYTES, GPT_DEFAULT_ENTRY_COUNT, GPT_ENTRY_BYTES,
-    GPT_MAX_NAME_UTF16_UNITS, MBR_MAX_ADDRESSABLE_SECTORS, MBR_MAX_PRIMARY_PARTITIONS,
+    plan_delete, plan_matches_table, plan_resize, sector_size_valid, sectors_for_bytes,
+    table_fingerprint, table_partition, AlignmentIssue, CreateRequest, CrossCheckEntry,
+    CrossCheckReport, DeleteRequest, Fragmentation, FreeGap, GapPosition, LayoutAnalysis,
+    LayoutOptions, MatchStatus, OperationPlan, OutOfBounds, OutOfBoundsKind, PartitionFlags,
+    PartitionOverlap, PlanIssue, PlanKind, PlanStep, PlanStepKind, PreviewKind, PreviewRange,
+    ReservedRegion, ResizeRequest, SectorRange, TableKind, TableLimits, UsedRange,
+    DEFAULT_ALIGNMENT_BYTES, GPT_DEFAULT_ENTRY_COUNT, GPT_ENTRY_BYTES, GPT_MAX_NAME_UTF16_UNITS,
+    MBR_MAX_ADDRESSABLE_SECTORS, MBR_MAX_PRIMARY_PARTITIONS,
 };
 pub use table::{
     guid_string, label, label_filled, next_locale, normalize_locale, parse_fstab,
@@ -1616,6 +1617,16 @@ pub fn actions_for_partition(disk: &Disk, part: &Partition) -> Vec<ActionDescrip
             part.name,
             part.mount_points.join(", ")
         ))
+    } else if part.is_mounted() {
+        // A mounted data partition is not a destructive target:
+        // flipping DESTRUCTIVE_ACTIONS_ENABLED must not make
+        // format/delete/resize of a live filesystem merely
+        // confirmation-gated.
+        Some(format!(
+            "{} is mounted ({}); unmount it before any destructive action",
+            part.name,
+            part.mount_points.join(", ")
+        ))
     } else if disk.read_only || part.read_only {
         Some(format!("{} is read-only", part.name))
     } else {
@@ -1653,6 +1664,11 @@ pub fn actions_for_disk(disk: &Disk) -> Vec<ActionDescriptor> {
     let blocked = if disk.has_system_mount() {
         Some(format!(
             "{} holds a system mount and cannot be repartitioned",
+            disk.name
+        ))
+    } else if disk.is_mounted() {
+        Some(format!(
+            "{} has mounted filesystems; unmount them before repartitioning",
             disk.name
         ))
     } else if disk.read_only {
@@ -1991,6 +2007,241 @@ impl AuditLog {
     }
 }
 
+/// Identity of a confirmed target, captured from the snapshot the
+/// user/agent confirmed against. Kernel names are reused on
+/// hotplug (`sdb1` removed, a different stick inserted as `sdb1`),
+/// so a name alone must never carry a confirmation to execution:
+/// `execute` re-samples immediately before running and refuses if
+/// any identity field drifted. Usage/health counters are excluded
+/// (they change legitimately); size/model/label/UUID/mount state
+/// are not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TargetIdentity {
+    pub target_id: String,
+    /// "disk" | "partition" | "volume"
+    pub target_kind: &'static str,
+    pub parent: Option<String>,
+    pub size_bytes: u64,
+    pub model: Option<String>,
+    pub vendor: Option<String>,
+    pub mapper_name: Option<String>,
+    pub removable: Option<bool>,
+    pub read_only: bool,
+    pub number: Option<u32>,
+    pub start_sector: Option<u64>,
+    pub filesystem: Option<String>,
+    pub label: Option<String>,
+    pub uuid: Option<String>,
+    /// Sorted mount points at confirmation time.
+    pub mount_points: Vec<String>,
+    /// Volume mount source (volumes only).
+    pub source: Option<String>,
+    /// Partition layout fingerprint (disks only): one
+    /// `name:size:start:label:uuid` entry per partition, sorted.
+    /// A repartitioned disk under the same kernel name is a
+    /// different target.
+    pub layout: Vec<String>,
+}
+
+fn sorted_mounts(m: &[String]) -> Vec<String> {
+    let mut v = m.to_vec();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// Capture the identity of `id` in `snapshot`. Ambiguous ids
+/// (matching more than one disk/partition/volume) and unknown ids
+/// are errors, never first-wins.
+pub fn capture_target_identity(
+    snapshot: &DiskSnapshot,
+    id: &str,
+) -> Result<TargetIdentity, ActionError> {
+    let disk_hits: Vec<&Disk> = snapshot.disks.iter().filter(|d| d.name == id).collect();
+    let part_hits: Vec<(&Disk, &Partition)> = snapshot
+        .disks
+        .iter()
+        .flat_map(|d| d.partitions.iter().map(move |p| (d, p)))
+        .filter(|(_, p)| p.name == id)
+        .collect();
+    let vol_hits: Vec<&Volume> = snapshot
+        .volumes
+        .iter()
+        .filter(|v| v.mount_point == id)
+        .collect();
+    if disk_hits.len() + part_hits.len() + vol_hits.len() > 1 {
+        return Err(ActionError::Denied(format!(
+            "target {id:?} is ambiguous in this snapshot; refusing to guess"
+        )));
+    }
+    if let Some((disk, part)) = part_hits.first() {
+        return Ok(TargetIdentity {
+            target_id: id.to_string(),
+            target_kind: "partition",
+            parent: Some(disk.name.clone()),
+            size_bytes: part.size_bytes,
+            model: disk.model.clone(),
+            vendor: disk.vendor.clone(),
+            mapper_name: disk.mapper_name.clone(),
+            removable: Some(disk.removable),
+            read_only: disk.read_only || part.read_only,
+            number: part.number,
+            start_sector: part.start_sector,
+            filesystem: part.filesystem.clone(),
+            label: part.label.clone(),
+            uuid: part.uuid.clone(),
+            mount_points: sorted_mounts(&part.mount_points),
+            source: None,
+            layout: Vec::new(),
+        });
+    }
+    if let Some(disk) = disk_hits.first() {
+        return Ok(TargetIdentity {
+            target_id: id.to_string(),
+            target_kind: "disk",
+            parent: None,
+            size_bytes: disk.size_bytes,
+            model: disk.model.clone(),
+            vendor: disk.vendor.clone(),
+            mapper_name: disk.mapper_name.clone(),
+            removable: Some(disk.removable),
+            read_only: disk.read_only,
+            number: u32::try_from(disk.partitions.len()).ok(),
+            start_sector: None,
+            filesystem: disk.filesystem.clone(),
+            label: None,
+            uuid: None,
+            mount_points: sorted_mounts(
+                &disk
+                    .mount_points
+                    .iter()
+                    .cloned()
+                    .chain(
+                        disk.partitions
+                            .iter()
+                            .flat_map(|p| p.mount_points.iter().cloned()),
+                    )
+                    .collect::<Vec<_>>(),
+            ),
+            source: None,
+            layout: {
+                let mut v: Vec<String> = disk
+                    .partitions
+                    .iter()
+                    .map(|p| {
+                        format!(
+                            "{}:{}:{}:{}:{}",
+                            p.name,
+                            p.size_bytes,
+                            p.start_sector.map(|n| n.to_string()).unwrap_or_default(),
+                            p.label.as_deref().unwrap_or(""),
+                            p.uuid.as_deref().unwrap_or("")
+                        )
+                    })
+                    .collect();
+                v.sort();
+                v
+            },
+        });
+    }
+    if let Some(v) = vol_hits.first() {
+        return Ok(TargetIdentity {
+            target_id: id.to_string(),
+            target_kind: "volume",
+            parent: None,
+            size_bytes: 0,
+            model: None,
+            vendor: None,
+            mapper_name: None,
+            removable: None,
+            read_only: v.read_only,
+            number: None,
+            start_sector: None,
+            filesystem: Some(v.filesystem.clone()),
+            label: None,
+            uuid: None,
+            mount_points: vec![v.mount_point.clone()],
+            source: Some(v.source.clone()),
+            layout: Vec::new(),
+        });
+    }
+    Err(ActionError::UnknownTarget(id.to_string()))
+}
+
+/// Verify `expected` still names the same target in a fresh
+/// snapshot. Any drift — device swapped under the same kernel
+/// name, resized, relabelled, mounted/unmounted since
+/// confirmation, volume remounted from another source — is a
+/// refusal; the caller must re-confirm against current state.
+pub fn verify_target_identity(
+    expected: &TargetIdentity,
+    fresh: &DiskSnapshot,
+) -> Result<(), ActionError> {
+    let now = capture_target_identity(fresh, &expected.target_id).map_err(|e| match e {
+        ActionError::UnknownTarget(id) => ActionError::Denied(format!(
+            "target {id:?} disappeared since confirmation; refusing to act on a stale snapshot"
+        )),
+        other => other,
+    })?;
+    if &now == expected {
+        return Ok(());
+    }
+    let mut drift: Vec<&str> = Vec::new();
+    if now.target_kind != expected.target_kind {
+        drift.push("kind");
+    }
+    if now.parent != expected.parent {
+        drift.push("parent disk");
+    }
+    if now.size_bytes != expected.size_bytes {
+        drift.push("size");
+    }
+    if now.model != expected.model {
+        drift.push("model");
+    }
+    if now.vendor != expected.vendor {
+        drift.push("vendor");
+    }
+    if now.mapper_name != expected.mapper_name {
+        drift.push("mapper name");
+    }
+    if now.removable != expected.removable {
+        drift.push("removable");
+    }
+    if now.read_only != expected.read_only {
+        drift.push("read-only state");
+    }
+    if now.number != expected.number {
+        drift.push("partition number/count");
+    }
+    if now.start_sector != expected.start_sector {
+        drift.push("start sector");
+    }
+    if now.filesystem != expected.filesystem {
+        drift.push("filesystem");
+    }
+    if now.label != expected.label {
+        drift.push("label");
+    }
+    if now.uuid != expected.uuid {
+        drift.push("uuid");
+    }
+    if now.mount_points != expected.mount_points {
+        drift.push("mount state");
+    }
+    if now.source != expected.source {
+        drift.push("mount source");
+    }
+    if now.layout != expected.layout {
+        drift.push("partition layout");
+    }
+    Err(ActionError::Denied(format!(
+        "target {:?} changed since confirmation ({}); refusing to act on a stale snapshot — refresh and re-confirm",
+        expected.target_id,
+        drift.join(", ")
+    )))
+}
+
 // ---------- semantic agent API ----------
 
 /// Stateful facade for agents and the GUI: one snapshot, one audit
@@ -2274,6 +2525,20 @@ impl DiskManager {
     /// this point, and destructive actions additionally hit the
     /// `DESTRUCTIVE_ACTIONS_ENABLED` gate.
     pub fn execute(&mut self, req: &ActionRequest) -> Result<String, ActionError> {
+        self.execute_with_sampler(req, sample_disks)
+    }
+
+    /// `execute` with an injectable sampler (tests). The sampler
+    /// is called immediately before the action runs: identity
+    /// captured from the confirmed snapshot must still match the
+    /// fresh sample, and the plan is rebuilt against that fresh
+    /// sample, so mount/system/read-only state is re-checked at
+    /// execution time — not only when the dialog opened.
+    pub fn execute_with_sampler(
+        &mut self,
+        req: &ActionRequest,
+        sampler: impl Fn() -> DiskSnapshot,
+    ) -> Result<String, ActionError> {
         if req.kind.is_destructive() && !DESTRUCTIVE_ACTIONS_ENABLED {
             // Still run the full gate (permissions + typed
             // confirmation) so refusals are precise and audited.
@@ -2289,6 +2554,13 @@ impl DiskManager {
             );
             return Err(err);
         }
+        // Identity confirmed against the current snapshot, before
+        // any re-sample replaces it.
+        let expected_identity = if req.kind == ActionKind::Refresh {
+            None
+        } else {
+            Some(capture_target_identity(&self.snapshot, &req.target_id)?)
+        };
         let plan = self.plan(req)?;
         if req.dry_run {
             self.audit.record(
@@ -2301,9 +2573,44 @@ impl DiskManager {
             return Ok(format!("Dry run, nothing executed: {}", plan.summary));
         }
         if req.kind == ActionKind::Refresh {
-            self.refresh();
+            self.snapshot = sampler();
+            self.audit
+                .record("system", "refresh", "", "ok", "snapshot refreshed");
             return Ok("Disk snapshot refreshed".into());
         }
+        // TOCTOU recheck: re-sample now, verify the confirmed
+        // target is still the same device in the same state, and
+        // re-plan against fresh state. A swapped device under the
+        // same kernel name, a since-mounted filesystem, or a
+        // since-system-mounted volume refuses here.
+        let fresh = sampler();
+        if let Some(expected) = &expected_identity {
+            if let Err(e) = verify_target_identity(expected, &fresh) {
+                self.snapshot = fresh;
+                self.audit.record(
+                    &req.actor,
+                    req.kind.id(),
+                    &req.target_id,
+                    "refused",
+                    &e.to_string(),
+                );
+                return Err(e);
+            }
+        }
+        self.snapshot = fresh;
+        let plan = match self.plan_inner(req) {
+            Ok(plan) => plan,
+            Err(e) => {
+                self.audit.record(
+                    &req.actor,
+                    req.kind.id(),
+                    &req.target_id,
+                    "refused",
+                    &format!("execution-time recheck: {e}"),
+                );
+                return Err(e);
+            }
+        };
         let result = match &plan.transport {
             PlanTransport::UdisksSetLabel { object_path, label } => {
                 run_udisks_filesystem_call(object_path, "SetLabel", Some(label))
@@ -2331,7 +2638,7 @@ impl DiskManager {
             Ok(out) => {
                 self.audit
                     .record(&req.actor, req.kind.id(), &req.target_id, "executed", &out);
-                self.snapshot = sample_disks();
+                self.snapshot = sampler();
                 Ok(out)
             }
             Err(e) => {
@@ -4020,6 +4327,98 @@ mod tests {
             Health::Unknown(_) | Health::Signals(_)
         ));
         assert!(!snap.disks[0].health.label().contains("Healthy"));
+    }
+
+    #[test]
+    fn execute_revalidates_identity_against_fresh_sample() {
+        // Confirmed unmount of sdb1; fresh sample shows a different
+        // stick under the same kernel name (size/label changed).
+        // Execution must refuse, never run udisksctl on the swap.
+        let mut mgr = DiskManager::with_snapshot(fixture());
+        let mut req = ActionRequest::new(ActionKind::Unmount, "sdb1", "test");
+        req.confirmed = true;
+        let swapped = {
+            let mut snap = fixture();
+            let disk = snap.disks.iter_mut().find(|d| d.name == "sdb").unwrap();
+            disk.size_bytes = 32 * GIB;
+            disk.partitions[0].size_bytes = 31 * GIB;
+            disk.partitions[0].label = Some("OTHER".into());
+            snap
+        };
+        let err = mgr
+            .execute_with_sampler(&req, move || swapped.clone())
+            .unwrap_err();
+        assert!(matches!(err, ActionError::Denied(_)), "{err}");
+        assert!(
+            err.to_string().contains("changed since confirmation"),
+            "{err}"
+        );
+
+        // Mount state drift: confirmed check on unmounted
+        // nvme0n1p3, fresh sample has it mounted.
+        let mut mgr = DiskManager::with_snapshot(fixture());
+        let mut req = ActionRequest::new(ActionKind::CheckFilesystem, "nvme0n1p3", "test");
+        req.confirmed = true;
+        let mounted = {
+            let mut snap = fixture();
+            for d in &mut snap.disks {
+                for part in &mut d.partitions {
+                    if part.name == "nvme0n1p3" {
+                        part.mount_points = vec!["/mnt/data".into()];
+                    }
+                }
+            }
+            snap
+        };
+        let err = mgr
+            .execute_with_sampler(&req, move || mounted.clone())
+            .unwrap_err();
+        assert!(err.to_string().contains("mount state"), "{err}");
+
+        // Target disappeared entirely.
+        let mut mgr = DiskManager::with_snapshot(fixture());
+        let mut req = ActionRequest::new(ActionKind::Unmount, "sdb1", "test");
+        req.confirmed = true;
+        let err = mgr
+            .execute_with_sampler(&req, DiskSnapshot::default)
+            .unwrap_err();
+        assert!(err.to_string().contains("disappeared"), "{err}");
+
+        // Identity capture/verify round-trip and ambiguity.
+        let snap = fixture();
+        let id = capture_target_identity(&snap, "sdb1").unwrap();
+        assert!(verify_target_identity(&id, &snap).is_ok());
+        let disk_id = capture_target_identity(&snap, "sdb").unwrap();
+        assert!(!disk_id.layout.is_empty());
+        let mut dup = fixture();
+        dup.disks.push(dup.disks[1].clone());
+        assert!(capture_target_identity(&dup, "sdb1").is_err());
+    }
+
+    #[test]
+    fn mounted_partition_destructive_descriptors_denied() {
+        let mgr = DiskManager::with_snapshot(fixture());
+        // sdb1 is mounted (non-system): destructive kinds denied,
+        // not merely NotImplemented.
+        let actions = mgr.actions_for("sdb1").unwrap();
+        for kind in [
+            ActionKind::Format,
+            ActionKind::DeletePartition,
+            ActionKind::ResizePartition,
+        ] {
+            let a = actions.iter().find(|a| a.kind == kind).unwrap();
+            assert!(
+                matches!(a.permission, Permission::Denied(_)),
+                "{kind:?} on mounted partition: {:?}",
+                a.permission
+            );
+        }
+        // Whole disk with mounted partitions likewise.
+        let actions = mgr.actions_for("sdb").unwrap();
+        assert!(actions
+            .iter()
+            .filter(|a| a.kind.is_destructive())
+            .all(|a| matches!(a.permission, Permission::Denied(_))));
     }
 }
 

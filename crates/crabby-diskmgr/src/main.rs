@@ -293,8 +293,13 @@ impl App {
     /// whole disk (partition-less devices act as one volume).
     fn action_target(&self) -> Option<String> {
         if let Some(p) = &self.selected_part {
-            if self.mgr.snapshot.find_partition(p).is_some() {
-                return Some(p.clone());
+            // The partition must belong to the displayed disk: a
+            // same-named partition elsewhere (or a stale selection
+            // after refresh) must not become the action target.
+            if let Some((disk, _)) = self.mgr.snapshot.find_partition(p) {
+                if self.selected_disk.as_deref() == Some(disk.name.as_str()) {
+                    return Some(p.clone());
+                }
             }
         }
         self.selected_disk.clone()
@@ -318,6 +323,11 @@ impl App {
     }
 
     fn refresh(&mut self) {
+        // A confirmation dialog is bound to the snapshot it was
+        // opened against; refreshing replaces that snapshot, so
+        // the dialog (and its typed confirmation) is invalidated
+        // rather than carried onto possibly different devices.
+        self.dialog = None;
         self.mgr.refresh();
         self.sample_io();
         if self
@@ -332,7 +342,13 @@ impl App {
             let keep = self
                 .selected_part
                 .as_ref()
-                .map(|p| self.mgr.snapshot.find_partition(p).is_some())
+                .map(|p| {
+                    self.mgr
+                        .snapshot
+                        .find_partition(p)
+                        .map(|(disk, _)| disk.name == name)
+                        .unwrap_or(false)
+                })
                 .unwrap_or(false);
             if !keep {
                 self.selected_part = self
