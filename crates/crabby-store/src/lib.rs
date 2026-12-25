@@ -2386,6 +2386,14 @@ impl SignedManifest {
         if text.len() > MAX_MANIFEST_BYTES {
             return invalid("manifest too large");
         }
+        // Writer grammar only, as with staged markers: LF
+        // endings and a final LF. `str::lines` would otherwise
+        // silently accept CRLF and a missing final newline, so
+        // the audited file bytes would differ from the
+        // canonical bytes the signature covers.
+        if !text.ends_with('\n') || text.contains('\r') {
+            return invalid("manifest must use LF line endings and end with a newline");
+        }
         let mut lines = text.lines();
         if lines.next() != Some(MANIFEST_HEADER) {
             return invalid("missing manifest header");
@@ -2404,7 +2412,10 @@ impl SignedManifest {
         let mut signature = None;
         for line in lines {
             if line.is_empty() {
-                continue;
+                // No blank lines in writer grammar: silently
+                // skipping them lets a second, unsigned-looking
+                // document hide inside the signed envelope.
+                return invalid("blank line in manifest");
             }
             if signature.is_some() {
                 // The signature line ends the envelope; anything
@@ -2459,6 +2470,12 @@ impl SignedManifest {
                 {
                     return invalid(format!("app line is not canonical: {line:?}"));
                 }
+                if entries.len() >= 1024 {
+                    // Refuse during the scan, not after it: a
+                    // 1 MiB file of app lines must not build an
+                    // unbounded entry list before validate().
+                    return invalid("manifest lists too many apps");
+                }
                 entries.push(ManifestEntry {
                     app_id: f[0].to_string(),
                     version,
@@ -2487,6 +2504,9 @@ impl SignedManifest {
                 if floor.raw != f[1] {
                     return invalid(format!("security floor must be canonical: {line:?}"));
                 }
+                if pending_floors.len() >= 1024 {
+                    return invalid("manifest lists too many floors lines");
+                }
                 pending_floors.push((f[0].to_string(), floor));
             } else if let Some(v) = line.strip_prefix("revoked: ") {
                 let f: Vec<&str> = v.split('|').collect();
@@ -2499,6 +2519,9 @@ impl SignedManifest {
                 // Canonical form only, as with floor lines.
                 if version.raw != f[1] {
                     return invalid(format!("revoked version must be canonical: {line:?}"));
+                }
+                if pending_revoked.len() >= 1024 * MAX_REVOKED_PER_APP {
+                    return invalid("manifest lists too many revoked lines");
                 }
                 pending_revoked.push((
                     f[0].to_string(),
@@ -2524,6 +2547,9 @@ impl SignedManifest {
                     }
                     Some(version)
                 };
+                if pending_depends.len() >= 1024 * MAX_DEPENDS_PER_APP {
+                    return invalid("manifest lists too many depends lines");
+                }
                 pending_depends.push((
                     f[0].to_string(),
                     deps::Dependency {
@@ -2535,6 +2561,9 @@ impl SignedManifest {
                 let f: Vec<&str> = v.split('|').collect();
                 if f.len() != 2 {
                     return invalid(format!("conflicts line needs 2 fields: {line:?}"));
+                }
+                if pending_conflicts.len() >= 1024 * MAX_CONFLICTS_PER_APP {
+                    return invalid("manifest lists too many conflicts lines");
                 }
                 pending_conflicts.push((f[0].to_string(), f[1].to_string()));
             } else if let Some(v) = line.strip_prefix("range-depends: ") {
@@ -2551,6 +2580,9 @@ impl SignedManifest {
                     return invalid(format!(
                         "range-depends range must be canonical signed encoding: {line:?}"
                     ));
+                }
+                if pending_range.len() >= 1024 * MAX_RANGE_RELATIONS_PER_APP {
+                    return invalid("manifest lists too many range lines");
                 }
                 pending_range.push((
                     f[0].to_string(),
@@ -2578,6 +2610,9 @@ impl SignedManifest {
                 {
                     return invalid(format!("delta line is not canonical: {line:?}"));
                 }
+                if pending_deltas.len() >= 1024 * 64 {
+                    return invalid("manifest lists too many deltas lines");
+                }
                 pending_deltas.push((
                     f[0].to_string(),
                     DeltaEntry {
@@ -2602,8 +2637,18 @@ impl SignedManifest {
                 return invalid(format!("unknown manifest line: {line:?}"));
             }
         }
+        // First index per app id (duplicates are refused by
+        // validate below): attaching pending lines by linear
+        // scan is O(pending * entries), which a crafted 1 MiB
+        // manifest could drive to hundreds of millions of
+        // comparisons before any cap in validate() runs.
+        let mut entry_index: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for (i, entry) in entries.iter().enumerate() {
+            entry_index.entry(entry.app_id.clone()).or_insert(i);
+        }
         for (app_id, floor) in pending_floors {
-            let Some(entry) = entries.iter_mut().find(|e| e.app_id == app_id) else {
+            let Some(entry) = entry_index.get(&app_id).and_then(|&i| entries.get_mut(i)) else {
                 return invalid(format!("security floor for unknown app {app_id}"));
             };
             if entry.security_floor.is_some() {
@@ -2612,31 +2657,31 @@ impl SignedManifest {
             entry.security_floor = Some(floor);
         }
         for (app_id, revoked) in pending_revoked {
-            let Some(entry) = entries.iter_mut().find(|e| e.app_id == app_id) else {
+            let Some(entry) = entry_index.get(&app_id).and_then(|&i| entries.get_mut(i)) else {
                 return invalid(format!("revoked version for unknown app {app_id}"));
             };
             entry.revoked.push(revoked);
         }
         for (app_id, dep) in pending_depends {
-            let Some(entry) = entries.iter_mut().find(|e| e.app_id == app_id) else {
+            let Some(entry) = entry_index.get(&app_id).and_then(|&i| entries.get_mut(i)) else {
                 return invalid(format!("dependency for unknown app {app_id}"));
             };
             entry.depends_on.push(dep);
         }
         for (app_id, conflict) in pending_conflicts {
-            let Some(entry) = entries.iter_mut().find(|e| e.app_id == app_id) else {
+            let Some(entry) = entry_index.get(&app_id).and_then(|&i| entries.get_mut(i)) else {
                 return invalid(format!("conflict for unknown app {app_id}"));
             };
             entry.conflicts_with.push(conflict);
         }
         for (app_id, rel) in pending_range {
-            let Some(entry) = entries.iter_mut().find(|e| e.app_id == app_id) else {
+            let Some(entry) = entry_index.get(&app_id).and_then(|&i| entries.get_mut(i)) else {
                 return invalid(format!("ranged relation for unknown app {app_id}"));
             };
             entry.range_relations.push(rel);
         }
         for (app_id, delta) in pending_deltas {
-            let Some(entry) = entries.iter_mut().find(|e| e.app_id == app_id) else {
+            let Some(entry) = entry_index.get(&app_id).and_then(|&i| entries.get_mut(i)) else {
                 return invalid(format!("delta for unknown app {app_id}"));
             };
             entry.deltas.push(delta);
@@ -3115,13 +3160,23 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 }
 
 pub fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    let s = s.trim();
+    // Byte-wise, never str slicing: a malformed signature or
+    // public-key field holding multi-byte UTF-8 at an odd byte
+    // offset ("a\u{e9}a...") used to panic on a char boundary
+    // instead of refusing as non-hex. Parsers of untrusted
+    // catalog text must refuse by name, never panic.
+    let s = s.trim().as_bytes();
     if s.len() % 2 != 0 {
         return None;
     }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+    let nibble = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
+    s.chunks_exact(2)
+        .map(|pair| Some((nibble(pair[0])? << 4) | nibble(pair[1])?))
         .collect()
 }
 
@@ -4652,5 +4707,43 @@ mod tests {
         assert!(m.validate().is_err());
         m.entries[0].app_id = "console".into();
         assert!(m.validate().is_ok());
+    }
+
+    #[test]
+    fn malformed_hex_and_manifest_grammar_refuse_without_panic() {
+        // Multi-byte UTF-8 at an odd byte offset used to panic
+        // hex_decode on a char boundary (reachable from a
+        // crafted signature line and --pubkey value).
+        assert_eq!(hex_decode("a\u{e9}a"), None);
+        assert_eq!(hex_decode("\u{e9}\u{e9}"), None);
+        assert_eq!(hex_decode("0g"), None);
+        assert_eq!(hex_decode("0aFF"), Some(vec![0x0a, 0xff]));
+        let signed = SignedManifest::sign(demo_manifest(), &TEST_SEED).unwrap();
+        let text = signed.to_text();
+        assert!(SignedManifest::parse(&text).is_ok());
+        // CRLF, blank lines and a missing final newline are
+        // not writer grammar, even though the canonical bytes
+        // (and signature) would recompute identically.
+        assert!(SignedManifest::parse(&text.replace('\n', "\r\n")).is_err());
+        assert!(SignedManifest::parse(&text.replacen('\n', "\n\n", 1)).is_err());
+        assert!(SignedManifest::parse(text.trim_end_matches('\n')).is_err());
+        // Crafted non-ASCII signature refuses, never panics.
+        let bad_sig = format!(
+            "{}signature: a\u{e9}{}\n",
+            &text[..text.find("signature: ").unwrap()],
+            "a".repeat(125)
+        );
+        assert!(SignedManifest::parse(&bad_sig).is_err());
+        // Entry cap refuses during the scan.
+        let mut many = String::from(MANIFEST_HEADER);
+        many.push_str("\nchannel: stable\ngenerated-at: 2026-12-15T00:00:00Z\n");
+        for i in 0..1025 {
+            many.push_str(&format!(
+                "app: com.example.a{i}|1.0.0|1|{}|https://example.invalid/a.zip|\n",
+                "a".repeat(64)
+            ));
+        }
+        many.push_str(&format!("signature: {}\n", "b".repeat(128)));
+        assert!(SignedManifest::parse(&many).is_err());
     }
 }
