@@ -145,6 +145,7 @@ struct App {
     hover: Point,
     status: String,
     confirm: Option<(String, Action)>,
+    undo_armed: bool,
     permission: Permission,
     locale: Locale,
     problems_only: bool,
@@ -188,6 +189,7 @@ impl App {
             hover: Point::new(-100.0, -100.0),
             status: platform_note().into(),
             confirm: None,
+            undo_armed: false,
             permission: local_permission(),
             locale,
             problems_only,
@@ -229,9 +231,13 @@ impl App {
     fn export_inventory(&mut self) {
         // Never clobber: create_new with a numeric suffix, 0600 on Unix
         // (inventory carries device ids/locations), no symlink following.
-        let dir = std::env::var_os("HOME")
+        let Some(dir) = std::env::var_os("HOME")
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| ".".into());
+            .filter(|p| p.is_absolute())
+        else {
+            self.status = "Export failed: HOME is not an absolute path".into();
+            return;
+        };
         let body = export_csv(self.mgr.devices());
         let mut result = Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
@@ -257,7 +263,11 @@ impl App {
                     result = f
                         .write_all(body.as_bytes())
                         .and_then(|()| f.sync_all())
-                        .map(|()| path);
+                        .map(|()| path.clone());
+                    if result.is_err() {
+                        drop(f);
+                        let _ = std::fs::remove_file(&path);
+                    }
                     break;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => result = Err(e),
@@ -310,6 +320,9 @@ impl App {
         self.selected = pick.map(|d| d.id.clone());
     }
     fn refresh(&mut self) {
+        // A pending confirmation describes the pre-refresh device;
+        // never let it survive into changed state.
+        self.confirm = None;
         let n = self.mgr.refresh();
         if let Some(id) = &self.selected {
             if self.mgr.get_device(id).is_none() {
@@ -391,6 +404,12 @@ impl App {
         }
     }
     fn undo(&mut self) {
+        if self.mgr.undo_needs_confirmation() && !self.undo_armed {
+            self.undo_armed = true;
+            self.status = "Undo would disable a device. Press Ctrl+Z again to confirm.".into();
+            return;
+        }
+        self.undo_armed = false;
         self.status = match self.mgr.undo_last("local user", self.permission) {
             Ok(outcome) => outcome.message,
             Err(e) => e.to_string(),
@@ -1392,7 +1411,11 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     }
     // Device list.
     if l.list.contains(pt) {
-        let idx = app.scroll + ((y - l.list.y() - 8.0) / row_h()).floor().max(0.0) as usize;
+        let row = ((y - l.list.y() - 8.0) / row_h()).floor();
+        if row < 0.0 || row as usize >= page_size(&l) {
+            return;
+        }
+        let idx = app.scroll + row as usize;
         let vis = app.visible();
         if let Some(dev) = vis.get(idx) {
             app.selected = Some(dev.id.clone());
@@ -1579,46 +1602,52 @@ fn main() {
                 modifiers,
             }) => {
                 let page = page_size(&layout(w as f32, h as f32));
-                match key {
-                    Key::Escape => {
-                        if app.confirm.is_some() {
-                            app.confirm = None;
-                            app.status = "Cancelled".into();
-                        } else {
-                            app.query.clear();
-                            app.category = None;
+                // Confirmation is modal for keyboard too: refresh/
+                // undo/export must not change state under the dialog.
+                if app.confirm.is_some() && !matches!(key, Key::Escape | Key::Enter) {
+                    dirty = false;
+                } else {
+                    match key {
+                        Key::Escape => {
+                            if app.confirm.is_some() {
+                                app.confirm = None;
+                                app.status = "Cancelled".into();
+                            } else {
+                                app.query.clear();
+                                app.category = None;
+                                app.scroll = 0;
+                            }
+                        }
+                        Key::Enter => {
+                            if let Some((id, action)) = app.confirm.take() {
+                                app.run_action(Some(id), action);
+                            }
+                        }
+                        Key::Backspace => {
+                            if app.confirm.is_none() {
+                                app.query.pop();
+                                app.scroll = 0;
+                            }
+                        }
+                        Key::Down => app.move_selection(1, page),
+                        Key::Up => app.move_selection(-1, page),
+                        Key::PageDown => app.move_selection(page as i32, page),
+                        Key::PageUp => app.move_selection(-(page as i32), page),
+                        Key::Home => {
                             app.scroll = 0;
+                            app.move_selection(-(app.visible().len() as i32), page);
                         }
-                    }
-                    Key::Enter => {
-                        if let Some((id, action)) = app.confirm.take() {
-                            app.run_action(Some(id), action);
+                        Key::End => {
+                            let n = app.visible().len();
+                            app.move_selection(n as i32, page);
                         }
+                        Key::F(5) => app.refresh(),
+                        Key::Char('r') if modifiers.primary() => app.refresh(),
+                        Key::Char('z') if modifiers.primary() => app.undo(),
+                        Key::Char('p') if modifiers.primary() => app.toggle_problems(),
+                        Key::Char('e') if modifiers.primary() => app.export_inventory(),
+                        _ => dirty = false,
                     }
-                    Key::Backspace => {
-                        if app.confirm.is_none() {
-                            app.query.pop();
-                            app.scroll = 0;
-                        }
-                    }
-                    Key::Down => app.move_selection(1, page),
-                    Key::Up => app.move_selection(-1, page),
-                    Key::PageDown => app.move_selection(page as i32, page),
-                    Key::PageUp => app.move_selection(-(page as i32), page),
-                    Key::Home => {
-                        app.scroll = 0;
-                        app.move_selection(-(app.visible().len() as i32), page);
-                    }
-                    Key::End => {
-                        let n = app.visible().len();
-                        app.move_selection(n as i32, page);
-                    }
-                    Key::F(5) => app.refresh(),
-                    Key::Char('r') if modifiers.primary() => app.refresh(),
-                    Key::Char('z') if modifiers.primary() => app.undo(),
-                    Key::Char('p') if modifiers.primary() => app.toggle_problems(),
-                    Key::Char('e') if modifiers.primary() => app.export_inventory(),
-                    _ => dirty = false,
                 }
             }
             _ => {}

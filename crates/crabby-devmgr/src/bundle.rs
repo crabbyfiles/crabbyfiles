@@ -173,7 +173,10 @@ impl Prefs {
     pub fn serialize(&self) -> String {
         format!(
             "# crabby-devmgr preferences v1\ntheme={}\nlocale={}\ncategory={}\nproblems_only={}\n",
-            self.theme,
+            match self.theme.as_str() {
+                t @ ("light" | "dark" | "glass") => t,
+                _ => "glass",
+            },
             self.locale.code(),
             self.category
                 .map(|c| c.short_label().to_ascii_lowercase())
@@ -255,7 +258,13 @@ impl Prefs {
     pub fn load() -> Prefs {
         // Bounded load: a hostile/huge prefs file must not be read whole.
         Self::path_from_env()
-            .and_then(|p| std::fs::File::open(p).ok())
+            .and_then(|p| {
+                let md = std::fs::symlink_metadata(&p).ok()?;
+                if !md.is_file() {
+                    return None;
+                }
+                std::fs::File::open(p).ok()
+            })
             .and_then(|f| {
                 use std::io::Read;
                 let mut buf = Vec::new();
@@ -267,10 +276,34 @@ impl Prefs {
     }
     pub fn save(&self) -> std::io::Result<()> {
         let Some(path) = Self::path_from_env() else {
-            return Ok(());
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no absolute prefs path resolved",
+            ));
         };
         if let Some(dir) = path.parent() {
+            // Refuse symlinked parent components (redirected write).
+            let mut cur = std::path::PathBuf::new();
+            for comp in dir.components() {
+                cur.push(comp);
+                if let Ok(md) = std::fs::symlink_metadata(&cur) {
+                    if md.file_type().is_symlink() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "prefs parent is a symlink",
+                        ));
+                    }
+                }
+            }
             std::fs::create_dir_all(dir)?;
+        }
+        if let Ok(md) = std::fs::symlink_metadata(&path) {
+            if !md.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "prefs destination is not a regular file",
+                ));
+            }
         }
         // Unique create_new temp (never follow a planted symlink), 0600,
         // fsync before rename so a crash cannot leave a torn prefs file.
@@ -295,9 +328,18 @@ impl Prefs {
                         let _ = std::fs::remove_file(&tmp);
                         return Err(e);
                     }
-                    return std::fs::rename(&tmp, &path).inspect_err(|_| {
+                    let r = std::fs::rename(&tmp, &path).inspect_err(|_| {
                         let _ = std::fs::remove_file(&tmp);
                     });
+                    #[cfg(unix)]
+                    if r.is_ok() {
+                        if let Some(d) = path.parent() {
+                            if let Ok(f) = std::fs::File::open(d) {
+                                let _ = f.sync_all();
+                            }
+                        }
+                    }
+                    return r;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last_err = Some(e),
                 Err(e) => return Err(e),
@@ -326,7 +368,11 @@ fn csv_field(s: &str) -> String {
     // data. Importers may trim leading whitespace (spaces, tabs, CR)
     // before deciding a cell is a formula, so look past it:
     // `" =cmd"`, `"\t=cmd"` and `"\r=cmd"` are guarded like `"=cmd"`.
-    let guarded = if s.trim_start().starts_with(['=', '+', '-', '@']) {
+    let probe: String = s
+        .chars()
+        .filter(|c| crate::sanitize_untrusted(&c.to_string(), 1) == c.to_string())
+        .collect();
+    let guarded = if probe.trim_start().starts_with(['=', '+', '-', '@', '|']) {
         format!("'{s}")
     } else {
         s.to_string()
@@ -563,5 +609,32 @@ mod proof72_tests {
         let big = format!("theme=dark\n{}", "#".repeat(70_000));
         assert_eq!(Prefs::parse(&big), Prefs::default());
         assert_eq!(Prefs::parse("theme=dark\nlocale=fr\n").theme, "dark");
+    }
+}
+
+#[cfg(test)]
+mod resume1_tests {
+    use super::*;
+    #[test]
+    fn csv_formula_format_char_and_pipe_guarded() {
+        for s in ["\u{200b}=cmd", "\u{feff}=cmd", "|cmd", " =cmd"] {
+            assert!(
+                csv_field(s).contains(&format!("'{s}")),
+                "{s:?} -> {}",
+                csv_field(s)
+            );
+        }
+    }
+    #[test]
+    fn theme_injection_not_serialized() {
+        let p = Prefs {
+            theme: "dark\nproblems_only=true".into(),
+            ..Default::default()
+        };
+        let s = p.serialize();
+        assert!(
+            s.contains("theme=glass\n") && s.contains("problems_only=false"),
+            "{s}"
+        );
     }
 }
