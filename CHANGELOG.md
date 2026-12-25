@@ -6,6 +6,40 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief cycle 2026-12-25 10:41 EST: correctness fixes
+
+- Core: a `.desktop` handler with a duplicate `[Desktop
+  Entry]` group or duplicate consumed key (`Name`, `Exec`,
+  `Hidden`, `Type`, `MimeType`, …) is refused whole, so a
+  safe-looking name can no longer pair with a second,
+  different `Exec=` or silently un-hide/re-type itself;
+  distinct localized names and `[Desktop Action …]` groups
+  still parse.
+- Browser: oversized delta-seconds saturate instead of
+  vanishing (RFC 9111) — an oversized negative cookie
+  `Max-Age` still deletes, an oversized `Age` no longer
+  reads as fresh, and oversized Cache-Control lifetimes
+  cap instead of falling through to heuristic freshness;
+  a present-but-invalid `max-stale` is ignored, never the
+  bare any-staleness form.
+- Mail: duplicate singleton headers (`From`, `To`, `Cc`,
+  `Subject`, `Date`, `Message-ID`, `Content-Type`, …) are
+  refused whole instead of first-wins, closing the
+  duplicate-header spoof where different readers pick
+  different senders/recipients/body types; legitimately
+  repeatable headers (`Received`, `DKIM-Signature`, …)
+  are unaffected (#912, stays open).
+- Office: WEEKNUM return types 11-17 (weeks starting
+  Monday through Sunday) now compute instead of `#NUM!`,
+  and day-of-year uses serial arithmetic so 1900 dates
+  after the fictitious 1900-02-29 count correctly.
+- Shell: Bluetooth Discoverable follows the radio on
+  every surface — locked off while Bluetooth is off or
+  airplane mode suppresses it, toggling on is refused in
+  that state, turning the radio/airplane off clears it
+  instead of silently resurrecting later, and load/
+  persist/agent surfaces use the effective value.
+
 ### Chief cycle 2026-12-25 10:11 EST: correctness fixes
 
 - Core: trailing dots/spaces no longer hide a dangerous
