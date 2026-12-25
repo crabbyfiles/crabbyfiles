@@ -3145,6 +3145,7 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
         "bank account",
         "insurance number",
         "medical record",
+        "patient record",
         "student id",
         "employee id",
         "badge number",
@@ -3946,6 +3947,87 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
             {
                 return true;
             }
+            // Round-32 verb forms: `unlock (it) by
+            // keying/typing/entering/punching in the
+            // pin/passcode/code X`, `enter/type/use X
+            // when it asks/prompts you (for it)`,
+            // `password to punch in is X`, `log/sign in
+            // by punching in X`, `unlock (it) by punching
+            // in X`, `log/sign in by keying/punching in
+            // the pin/passcode/code X`. Same value guard,
+            // so `log in by punching in your email`,
+            // `unlock by punching in carefully` and
+            // status values stay visible.
+            if word(i) == "unlock"
+                && ((word(i + 1) == "by"
+                    && matches!(word(i + 2), "keying" | "typing" | "entering" | "punching")
+                    && word(i + 3) == "in"
+                    && word(i + 4) == "the"
+                    && matches!(word(i + 5), "pin" | "passcode" | "code")
+                    && value_ok(i + 6)
+                    && i + 7 == tokens.len())
+                    || (word(i + 1) == "it"
+                        && word(i + 2) == "by"
+                        && matches!(word(i + 3), "keying" | "typing" | "entering" | "punching")
+                        && word(i + 4) == "in"
+                        && word(i + 5) == "the"
+                        && matches!(word(i + 6), "pin" | "passcode" | "code")
+                        && value_ok(i + 7)
+                        && i + 8 == tokens.len()))
+            {
+                return true;
+            }
+            if matches!(word(i), "enter" | "type" | "use")
+                && value_ok(i + 1)
+                && word(i + 2) == "when"
+                && word(i + 3) == "it"
+                && matches!(word(i + 4), "asks" | "prompts")
+                && word(i + 5) == "you"
+                && (i + 6 == tokens.len()
+                    || (word(i + 6) == "for" && word(i + 7) == "it" && i + 8 == tokens.len()))
+            {
+                return true;
+            }
+            if matches!(word(i), "password" | "passphrase" | "pin")
+                && word(i + 1) == "to"
+                && word(i + 2) == "punch"
+                && word(i + 3) == "in"
+                && word(i + 4) == "is"
+                && value_ok(i + 5)
+            {
+                return true;
+            }
+            if matches!(word(i), "log" | "sign")
+                && word(i + 1) == "in"
+                && word(i + 2) == "by"
+                && ((word(i + 3) == "punching"
+                    && word(i + 4) == "in"
+                    && value_ok(i + 5)
+                    && i + 6 == tokens.len())
+                    || (matches!(word(i + 3), "keying" | "typing" | "entering" | "punching")
+                        && word(i + 4) == "in"
+                        && word(i + 5) == "the"
+                        && matches!(word(i + 6), "pin" | "passcode" | "code")
+                        && value_ok(i + 7)
+                        && i + 8 == tokens.len()))
+            {
+                return true;
+            }
+            if word(i) == "unlock"
+                && ((word(i + 1) == "by"
+                    && word(i + 2) == "punching"
+                    && word(i + 3) == "in"
+                    && value_ok(i + 4)
+                    && i + 5 == tokens.len())
+                    || (word(i + 1) == "it"
+                        && word(i + 2) == "by"
+                        && word(i + 3) == "punching"
+                        && word(i + 4) == "in"
+                        && value_ok(i + 5)
+                        && i + 6 == tokens.len()))
+            {
+                return true;
+            }
             // Round-24 verb forms: `password was/has been
             // changed|set to X`, `password set/updated to
             // X`, `changed/set/update (the|your) password
@@ -4200,7 +4282,9 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                 ("health", "insurance", "number") | ("health", "insurance", "id") => {
                     Some((3, 3))
                 }
-                ("medical", "record", "number") => Some((3, 3)),
+                ("medical", "record", "number") | ("patient", "record", "number") => {
+                    Some((3, 3))
+                }
                 ("bank", "account", "number") | ("bank", "account", "id") => Some((3, 3)),
                 ("national", "insurance", "number") => Some((3, 6)),
                 ("social", "security", "number") => Some((3, 7)),
@@ -4661,6 +4745,13 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                         | "insurance_member_id"
                         | "gift-card-number"
                         | "gift_card_number"
+                        // Round-32 glued labels.
+                        | "patient-record-number"
+                        | "patient_record_number"
+                        | "insurance-policy-number"
+                        | "insurance_policy_number"
+                        | "loyalty-card-number"
+                        | "loyalty_card_number"
                 ) =>
                 {
                     Some((1, 3))
