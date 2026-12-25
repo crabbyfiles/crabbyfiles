@@ -44,11 +44,167 @@ use crate::shell::sanitize_display_text;
 #[cfg(unix)]
 const DBUS_TIMEOUT: Duration = Duration::from_millis(5000);
 
-/// Helpers inherit only display/session basics, never
+/// Validate one inherited helper environment value. Helpers
+/// (orca/onboard/gsettings/setxkbmap/date) need display/session
+/// basics, but the greeter environment is not trusted input:
+/// a planted `DBUS_SESSION_BUS_ADDRESS`/`HOME`/`XAUTHORITY`
+/// would point an accessibility tool at an attacker bus/home.
+/// Values that are not the clean shape the real session sets
+/// are dropped, never passed through or echoed.
+pub(crate) fn validated_helper_env(key: &str, value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > 512
+        || value
+            .chars()
+            .any(|c| c.is_control() || crabby_auth::is_format_spoof(c))
+    {
+        return false;
+    }
+    let clean_abs = |v: &str| {
+        v.starts_with('/')
+            && !v.contains("//")
+            && !v.split('/').any(|part| part == "." || part == "..")
+            && !v.chars().any(|c| c.is_whitespace())
+    };
+    match key {
+        // `:0`, `:0.0`, `host:10.0` shapes only.
+        "DISPLAY" => {
+            let (host, rest) = match value.split_once(':') {
+                Some(pair) => pair,
+                None => return false,
+            };
+            (host.is_empty()
+                || host
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+                && !rest.is_empty()
+                && rest.chars().all(|c| c.is_ascii_digit() || c == '.')
+                && rest.matches('.').count() <= 1
+                && !rest.starts_with('.')
+                && !rest.ends_with('.')
+        }
+        // A Wayland display is a socket basename (or, rarely,
+        // an absolute path under the runtime dir).
+        "WAYLAND_DISPLAY" => {
+            !value.contains("..")
+                && value
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/'))
+                && (!value.contains('/') || clean_abs(value))
+        }
+        "XDG_RUNTIME_DIR" | "HOME" | "XAUTHORITY" => clean_abs(value),
+        // Session bus: unix:path=<abs> or unix:abstract=<name>,
+        // optionally with a guid. No tcp/other transports.
+        "DBUS_SESSION_BUS_ADDRESS" => {
+            if let Some(path) = value.strip_prefix("unix:path=") {
+                let path = path.split(',').next().unwrap_or("");
+                clean_abs(path)
+            } else if let Some(name) = value.strip_prefix("unix:abstract=") {
+                let name = name.split(',').next().unwrap_or("");
+                !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/'))
+            } else {
+                false
+            }
+        }
+        "LANG" => {
+            value.len() <= 64
+                && value
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic())
+                && value
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
+        }
+        _ => false,
+    }
+}
+
+/// Canonical-name allowlist for fixed helpers: the program we
+/// spawn must resolve to the tool we named (a symlink swap to
+/// an interpreter/wrapper is refused), be root-owned, not
+/// group/world-writable, not setuid/setgid, and other-executable
+/// (the greeter user is not its owner). Ancestors of the
+/// canonical path get the same owner/writable discipline.
+#[cfg(unix)]
+pub(crate) fn check_helper_trusted(program: &str) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let base = program.rsplit('/').next().unwrap_or("");
+    // Expected canonical basenames per named helper. `sh` is
+    // only a test fixture program, never a production helper;
+    // its canonical shell names are listed so the check stays
+    // a name check rather than a blanket interpreter pass.
+    let expected: &[&str] = match base {
+        "orca" => &["orca"],
+        "onboard" => &["onboard"],
+        "squeekboard" => &["squeekboard"],
+        "gsettings" => &["gsettings"],
+        "setxkbmap" => &["setxkbmap"],
+        "date" => &["date"],
+        "kill" => &["kill"],
+        "true" => &["true", "coreutils"],
+        "sleep" => &["sleep", "coreutils"],
+        "sh" => &["sh", "dash", "bash"],
+        _ => return Err(format!("helper {base} is not on the allowlist")),
+    };
+    if !(program.starts_with("/usr/bin/") || program.starts_with("/bin/")) {
+        return Err(format!("helper {base} is not in a system bin directory"));
+    }
+    let canonical =
+        std::fs::canonicalize(program).map_err(|_| format!("helper {base} is not installed"))?;
+    let canon_base = canonical.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if !expected.contains(&canon_base) {
+        return Err(format!(
+            "helper {base} resolves to an unexpected program; refusing to run it"
+        ));
+    }
+    let meta =
+        std::fs::metadata(&canonical).map_err(|_| format!("helper {base} is not installed"))?;
+    if !meta.is_file()
+        || meta.uid() != 0
+        || meta.mode() & 0o022 != 0
+        || meta.mode() & 0o6000 != 0
+        || meta.mode() & 0o001 == 0
+    {
+        return Err(format!(
+            "helper {base} is not a root-owned, non-writable, non-setuid executable"
+        ));
+    }
+    let mut ancestor = canonical.parent();
+    while let Some(dir) = ancestor {
+        let md = std::fs::symlink_metadata(dir)
+            .map_err(|_| format!("helper {base} has an unreadable ancestor directory"))?;
+        if !md.is_dir() || md.uid() != 0 || md.mode() & 0o022 != 0 || md.mode() & 0o001 == 0 {
+            return Err(format!(
+                "helper {base} sits under a writable or non-root-owned directory"
+            ));
+        }
+        if dir == Path::new("/") {
+            break;
+        }
+        ancestor = dir.parent();
+    }
+    Ok(())
+}
+
+/// Helpers inherit only validated display/session basics, never
 /// loader/interpreter injection variables from greeter env.
+/// Each helper also gets its own process group (std
+/// `process_group`, no libc) so it does not share the
+/// greeter's signal group. Killing that whole group would
+/// need `killpg` (libc, which this crate does not use);
+/// timeouts/stops therefore kill the child and bound the
+/// stdout drain with a deadline instead of joining a reader
+/// a grandchild could hold open (documented limit).
+#[cfg(unix)]
 fn helper_command(program: &str) -> Command {
+    use std::os::unix::process::CommandExt;
     let mut cmd = Command::new(program);
     cmd.env_clear().env("PATH", "/usr/local/bin:/usr/bin:/bin");
+    cmd.process_group(0);
     for key in [
         "DISPLAY",
         "WAYLAND_DISPLAY",
@@ -59,7 +215,12 @@ fn helper_command(program: &str) -> Command {
         "XAUTHORITY",
     ] {
         if let Some(v) = std::env::var_os(key) {
-            cmd.env(key, v);
+            // Non-UTF8 or misshapen values are dropped.
+            if let Some(v) = v.to_str() {
+                if validated_helper_env(key, v) {
+                    cmd.env(key, v);
+                }
+            }
         }
     }
     cmd
@@ -73,9 +234,13 @@ fn clean_error(e: &dyn std::fmt::Display) -> String {
 /// (proof18): `.output()` collected unbounded output with no
 /// timeout on the greeter's main thread, so a hung or
 /// flooding `setxkbmap`/`gsettings` froze password entry.
-/// Returns (success, stdout-capped-at-16KiB).
+/// Returns (success, stdout-capped-at-16KiB). On timeout the
+/// child is killed; the stdout reader thread is only ever
+/// waited on with a drain deadline, never joined, so a
+/// grandchild holding the pipe cannot hang the greeter.
 #[cfg(unix)]
 fn run_bounded(program: &str, args: &[&str]) -> Result<(bool, String), String> {
+    check_helper_trusted(program)?;
     let mut child = helper_command(program)
         .args(args)
         .stdin(Stdio::null())
@@ -111,6 +276,9 @@ fn run_bounded(program: &str, args: &[&str]) -> Result<(bool, String), String> {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if std::time::Instant::now() >= deadline => {
+                // Kill the child; the reader drain below is
+                // deadline-bounded even if a grandchild holds
+                // the stdout pipe open.
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!("{program} timed out"));
@@ -139,6 +307,43 @@ fn run_bounded(program: &str, args: &[&str]) -> Result<(bool, String), String> {
 }
 
 // ---------- Desktop Entry Exec -> argv ----------
+
+/// Version-suffixed interpreter/shell builds are the same
+/// interpreter: `node20`, `node22`, `php8.2`, `lua5.4`,
+/// `tclsh8.6`, `pypy3.10`, `bash5`, `zsh5.9`. The suffix must
+/// be a pure version (digits/dots) so a real session named
+/// e.g. `node20-session` is not refused by prefix alone.
+pub(crate) fn versioned_interpreter(base: &str) -> bool {
+    let split = base
+        .find(|c: char| c.is_ascii_digit())
+        .unwrap_or(base.len());
+    let (name, version) = base.split_at(split);
+    !version.is_empty()
+        && version.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && !version.starts_with('.')
+        && !version.ends_with('.')
+        && matches!(
+            name,
+            "node"
+                | "php"
+                | "lua"
+                | "tclsh"
+                | "expect"
+                | "deno"
+                | "bun"
+                | "pypy"
+                | "python"
+                | "perl"
+                | "ruby"
+                | "bash"
+                | "zsh"
+                | "fish"
+                | "ksh"
+                | "dash"
+                | "tcsh"
+                | "csh"
+        )
+}
 
 /// Programs that are never a session (or login shell)
 /// themselves but run another binary under attacker-chosen
@@ -200,13 +405,21 @@ pub(crate) fn is_wrapper_program(program: &str) -> bool {
             | "perl"
             | "ruby"
             | "node"
+            | "php"
+            | "lua"
+            | "tclsh"
+            | "expect"
+            | "deno"
+            | "bun"
+            | "pypy3"
             | "awk"
             | "dbus-run-session"
             | "login"
             | "xinit"
-    ) || ["python3.", "python2.", "perl5", "ruby3", "node1"]
-        .iter()
-        .any(|p| base.starts_with(p))
+    ) || versioned_interpreter(base)
+        || ["python3.", "python2.", "perl5", "ruby3"]
+            .iter()
+            .any(|p| base.starts_with(p))
         || base.starts_with("ld-linux")
         || base.starts_with("ld.so.")
         || (base.starts_with("ld-") && base.contains(".so"))
@@ -433,17 +646,40 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
 /// the greeter environment, never the cwd) keeps a planted
 /// same-named binary out of the session start.
 pub fn resolve_program(argv: &[String]) -> Result<Vec<String>, String> {
-    resolve_program_in(
+    resolve_program_for_user(argv, None)
+}
+
+/// As `resolve_program`, but the session will run as
+/// `auth_uid` (the selected/authenticated user): a program
+/// outside the system dirs must then be owned by root or that
+/// user, with no group/world write on the file or any
+/// ancestor, and an execute bit that user can actually use.
+/// With no known user the strictest reading applies
+/// (root-owned outside system dirs too).
+pub fn resolve_program_for_user(
+    argv: &[String],
+    auth_uid: Option<u32>,
+) -> Result<Vec<String>, String> {
+    resolve_program_in_for_user(
         argv,
         &[
             Path::new("/usr/local/bin"),
             Path::new("/usr/bin"),
             Path::new("/bin"),
         ],
+        auth_uid,
     )
 }
 
 pub fn resolve_program_in(argv: &[String], dirs: &[&Path]) -> Result<Vec<String>, String> {
+    resolve_program_in_for_user(argv, dirs, None)
+}
+
+pub fn resolve_program_in_for_user(
+    argv: &[String],
+    dirs: &[&Path],
+    auth_uid: Option<u32>,
+) -> Result<Vec<String>, String> {
     let Some(program) = argv.first() else {
         return Err("session command is empty".into());
     };
@@ -486,57 +722,111 @@ pub fn resolve_program_in(argv: &[String], dirs: &[&Path]) -> Result<Vec<String>
             .split('/')
             .skip(1)
             .any(|part| part.is_empty() || part == "." || part == "..")
-            || !is_executable_file(Path::new(program))
+            || !is_executable_file(Path::new(program), auth_uid)
         {
             return Err("session program is not an executable file".into());
         }
         return Ok(argv.to_vec());
     }
     if program.contains('/') {
-        return Err(format!(
-            "session program {program} is a relative path; refusing to resolve it"
-        ));
+        return Err("session program is a relative path; refusing to resolve it".into());
     }
     for dir in dirs {
         let candidate = dir.join(program);
-        if is_executable_file(&candidate) {
+        if is_executable_file(&candidate, auth_uid) {
             let mut out = argv.to_vec();
             out[0] = candidate.to_string_lossy().into_owned();
             return Ok(out);
         }
     }
-    Err(format!(
-        "session program {program} not found in /usr/local/bin, /usr/bin or /bin"
-    ))
+    Err("session program not found (or not trusted) in /usr/local/bin, /usr/bin or /bin".into())
 }
 
-/// Trust check for a session program: executable and never
-/// world-writable; in system dirs also root-owned and not
-/// group-writable (someone else must not be able to replace
-/// the session command). Outside system dirs, own-group
-/// writable (umask 002) is ordinary.
-fn program_trusted(path: &Path, mode: u32, uid: u32) -> bool {
-    // Setuid/setgid is a privilege wrapper whatever its name
-    // (proof24): greetd would run it as the user, so a
-    // setuid-root session program elevates.
-    if mode & 0o111 == 0 || mode & 0o002 != 0 || mode & 0o6000 != 0 {
+/// Can `auth_uid` actually execute/search a file with this
+/// mode/owner? The owner bit only helps the owner; group
+/// membership is unknown here, so everyone else needs the
+/// other bit. Any-exec-bit (`0o111`) is not proof the session
+/// user can run it.
+pub(crate) fn exec_usable(mode: u32, uid: u32, auth_uid: Option<u32>) -> bool {
+    match auth_uid {
+        Some(a) if a == uid => mode & 0o100 != 0,
+        _ => mode & 0o001 != 0,
+    }
+}
+
+fn in_system_dirs(path: &Path) -> bool {
+    path.starts_with("/usr")
+        || path.starts_with("/bin")
+        || path.starts_with("/sbin")
+        || path.starts_with("/etc")
+}
+
+/// Trust check for a session program: executable by the
+/// session user, never group/world-writable, never
+/// setuid/setgid. In system dirs it must be root-owned.
+/// Outside them it must be owned by root or by the
+/// authenticated user (strictly root when that user is not
+/// known): a third party's writable-by-owner binary is a
+/// planted session command.
+pub(crate) fn program_trusted(path: &Path, mode: u32, uid: u32, auth_uid: Option<u32>) -> bool {
+    if mode & 0o022 != 0 || mode & 0o6000 != 0 || !exec_usable(mode, uid, auth_uid) {
         return false;
     }
-    if path.starts_with("/usr") || path.starts_with("/bin") || path.starts_with("/etc") {
-        return uid == 0 && mode & 0o020 == 0;
+    if in_system_dirs(path) {
+        return uid == 0;
+    }
+    uid == 0 || auth_uid == Some(uid)
+}
+
+/// One ancestor directory of a session program: a real
+/// directory, not group/world-writable, searchable by the
+/// session user, and owned by root or that user (strictly
+/// root when unknown). A writable or third-party-owned
+/// ancestor lets someone else swap the program between the
+/// check and greetd's exec.
+pub(crate) fn ancestor_trusted(mode: u32, uid: u32, auth_uid: Option<u32>) -> bool {
+    mode & 0o022 == 0 && exec_usable(mode, uid, auth_uid) && (uid == 0 || auth_uid == Some(uid))
+}
+
+#[cfg(unix)]
+fn ancestors_trusted(path: &Path, auth_uid: Option<u32>) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let mut ancestor = path.parent();
+    while let Some(dir) = ancestor {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        let Ok(md) = std::fs::symlink_metadata(dir) else {
+            return false;
+        };
+        if md.file_type().is_symlink() {
+            // A symlinked component is judged by the canonical
+            // path's ancestors; the link itself must still be
+            // owned by root or the session user.
+            if !(md.uid() == 0 || auth_uid == Some(md.uid())) {
+                return false;
+            }
+        } else if !md.is_dir() || !ancestor_trusted(md.mode(), md.uid(), auth_uid) {
+            return false;
+        }
+        if dir == Path::new("/") {
+            break;
+        }
+        ancestor = dir.parent();
     }
     true
 }
 
-fn is_executable_file(path: &Path) -> bool {
+fn is_executable_file(path: &Path, auth_uid: Option<u32>) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        use std::os::unix::fs::PermissionsExt;
         // A symlink named `session` pointing at `env`/the
         // loader is still env/loader injection: judge the
         // canonical target's name and trust, and the named
-        // path's scope, both.
+        // path's scope, both. Ancestors of both spellings
+        // must be trusted (no group/world write, root-or-
+        // session-user owned).
         let Ok(canonical) = std::fs::canonicalize(path) else {
             return false;
         };
@@ -547,16 +837,22 @@ fn is_executable_file(path: &Path) -> bool {
         {
             return false;
         }
+        if !ancestors_trusted(path, auth_uid) || !ancestors_trusted(&canonical, auth_uid) {
+            return false;
+        }
         std::fs::metadata(&canonical)
             .map(|m| {
                 m.is_file()
-                    && program_trusted(path, m.permissions().mode(), m.uid())
-                    && program_trusted(&canonical, m.permissions().mode(), m.uid())
+                    && program_trusted(path, m.mode(), m.uid(), auth_uid)
+                    && program_trusted(&canonical, m.mode(), m.uid(), auth_uid)
             })
             .unwrap_or(false)
     }
     #[cfg(not(unix))]
     {
+        // greetd is Unix-only; on other targets this is only
+        // a shape check and never starts a session.
+        let _ = auth_uid;
         path.is_file()
     }
 }
@@ -593,6 +889,79 @@ pub fn build_session_env(locale_code: &str, kind: SessionKind) -> Vec<String> {
         SessionKind::Sample => {}
     }
     env
+}
+
+/// Parse `date +%z` output (`+0530`, `-0500`) to offset
+/// minutes. Real offsets only (-12:00..=+14:00); `-0000`
+/// means "unknown zone", not UTC.
+pub(crate) fn parse_date_offset(output: &str) -> Option<i32> {
+    let v = output.trim();
+    let (sign, rest) = match v.strip_prefix('+') {
+        Some(r) => (1, r),
+        None => (-1, v.strip_prefix('-')?),
+    };
+    if rest.len() != 4 || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let hh: i32 = rest[..2].parse().ok()?;
+    let mm: i32 = rest[2..].parse().ok()?;
+    let total = sign * (hh * 60 + mm);
+    if (sign < 0 && total == 0) || mm > 59 || !(-720..=840).contains(&total) {
+        return None;
+    }
+    Some(total)
+}
+
+/// System local offset only, ignoring `CRABBY_TZ_OFFSET_SECS`:
+/// in greetd mode the family gate / lockout civil time must
+/// come from the system, never from a greeter-environment
+/// override an attacker could shift across a bedtime edge.
+#[cfg(unix)]
+pub fn system_offset_min() -> (i32, crate::time::OffsetSource) {
+    match run_bounded("/bin/date", &["+%z"]) {
+        Ok((true, out)) => match parse_date_offset(&out) {
+            Some(min) => (min, crate::time::OffsetSource::SystemDate),
+            None => (0, crate::time::OffsetSource::UtcFallback),
+        },
+        _ => (0, crate::time::OffsetSource::UtcFallback),
+    }
+}
+
+#[cfg(not(unix))]
+pub fn system_offset_min() -> (i32, crate::time::OffsetSource) {
+    (0, crate::time::OffsetSource::UtcFallback)
+}
+
+/// Shape-check a `GREETD_SOCK` value before connecting: the
+/// clean absolute spelling greetd sets. The value itself is
+/// never echoed in the error. (The transport additionally
+/// proves it is a real socket with a sane owner/ancestors at
+/// connect time.)
+pub fn validate_greetd_sock_shape(value: Option<&std::ffi::OsStr>) -> Result<(), String> {
+    let Some(value) = value else {
+        return Err(
+            "--greetd requires GREETD_SOCK (set by greetd); refusing to fake a greeter".into(),
+        );
+    };
+    let ok = value.to_str().is_some_and(|v| {
+        v.len() > 1
+            && v.len() <= 256
+            && v.starts_with('/')
+            && !v.ends_with('/')
+            && !v.contains("//")
+            && !v.split('/').any(|part| part == "." || part == "..")
+            && !v
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || crabby_auth::is_format_spoof(c))
+    });
+    if ok {
+        Ok(())
+    } else {
+        Err(
+            "GREETD_SOCK is set but is not a clean absolute socket path; refusing to connect"
+                .into(),
+        )
+    }
 }
 
 // ---------- greetd conversation driver ----------
@@ -723,7 +1092,10 @@ impl<S: Read + Write> GreetdSession<S> {
             .map(step_from)
             .map_err(|e| clean_error(&e))
     }
-    /// Answer a visible prompt from the secure buffer (wiped).
+    /// Answer a visible prompt from the secure buffer. The
+    /// secure buffer is wiped by `take_string`; the one
+    /// `String` copy handed to the client is wiped by the
+    /// client on every path (mismatch, encode, write).
     pub fn answer_visible(&mut self, entry: &mut SecureEntry) -> Result<GreetdStep, String> {
         let answer = entry.take_string();
         self.client
@@ -873,6 +1245,7 @@ impl A11yLauncher {
 
     #[cfg(unix)]
     fn spawn_checked(program: &str, args: &[&str]) -> Result<Child, String> {
+        check_helper_trusted(program)?;
         let mut child = helper_command(program)
             .args(args)
             .stdin(Stdio::null())
@@ -919,28 +1292,39 @@ impl A11yLauncher {
         }
     }
 
+    /// Stop a tracked child. Failure is a structured `Err`
+    /// (not a success-shaped status line) so the caller can
+    /// roll its toggle flag back to "still on"; the child
+    /// stays tracked so a later off can retry.
     #[cfg(unix)]
-    fn stop(slot: &mut Option<Child>, label: &str) -> String {
+    fn stop(slot: &mut Option<Child>, label: &str) -> Result<String, String> {
         match slot.take() {
             Some(mut child) => {
                 // Already exited on its own: claiming
                 // "stopped" is false-ready (proof18).
                 if matches!(child.try_wait(), Ok(Some(_))) {
-                    return format!("{label} was not running under Crabby; nothing stopped.");
+                    return Ok(format!(
+                        "{label} was not running under Crabby; nothing stopped."
+                    ));
                 }
+                // Kill the tracked child. (Its own process
+                // group cannot be group-killed without libc;
+                // see helper_command.)
                 let killed = child.kill();
                 let waited = child.wait();
                 match (killed, waited) {
-                    (Ok(()), Ok(_)) => format!("{label} stopped."),
+                    (Ok(()), Ok(_)) => Ok(format!("{label} stopped.")),
                     (Err(e), _) | (_, Err(e)) => {
                         // May still be alive: keep tracking it
                         // rather than orphaning a running tool.
                         *slot = Some(child);
-                        format!("{label} could not be stopped: {e}")
+                        Err(format!("{label} could not be stopped: {e}"))
                     }
                 }
             }
-            None => format!("{label} was not running under Crabby; nothing stopped."),
+            None => Ok(format!(
+                "{label} was not running under Crabby; nothing stopped."
+            )),
         }
     }
 
@@ -972,7 +1356,7 @@ impl A11yLauncher {
                     self.reader = Some(Self::spawn_checked(program, args)?);
                     Ok("Screen reader launched (orca).".into())
                 } else {
-                    Ok(Self::stop(&mut self.reader, "Screen reader (orca)"))
+                    Self::stop(&mut self.reader, "Screen reader (orca)")
                 }
             }
             A11yTool::OnScreenKeyboard => {
@@ -998,7 +1382,7 @@ impl A11yLauncher {
                         },
                     }
                 } else {
-                    Ok(Self::stop(&mut self.osk, "On-screen keyboard"))
+                    Self::stop(&mut self.osk, "On-screen keyboard")
                 }
             }
             A11yTool::Magnifier => {
@@ -1021,6 +1405,7 @@ impl Drop for A11yLauncher {
     fn drop(&mut self) {
         for slot in [&mut self.reader, &mut self.osk] {
             if let Some(mut child) = slot.take() {
+                #[cfg(unix)]
                 let _ = child.kill();
                 let _ = child.wait();
             }
@@ -1102,7 +1487,7 @@ pub fn verify_xkb_readback(code: &str, output: &str) -> Result<String, String> {
         "de" => ("de", None),
         "fr" => ("fr", None),
         "es" => ("es", None),
-        _ => return Err(format!("no setxkbmap mapping for keyboard {code}")),
+        _ => return Err("no setxkbmap mapping for the requested keyboard".to_string()),
     };
     let layout = parse_xkb_query(output)
         .ok_or_else(|| "setxkbmap -query output had no single canonical layout".to_string())?;
@@ -1114,15 +1499,10 @@ pub fn verify_xkb_readback(code: &str, output: &str) -> Result<String, String> {
     if layout != want_layout || variant.as_deref() != want_variant {
         // Cap the echoed values: they are command output, not
         // trusted short identifiers.
-        let shown_layout: String = layout.chars().take(64).collect();
-        let shown_variant: String = variant
-            .as_deref()
-            .unwrap_or("(none)")
-            .chars()
-            .take(64)
-            .collect();
+        let shown_layout = sanitize_display_text(&layout, 32);
+        let shown_variant = sanitize_display_text(variant.as_deref().unwrap_or("(none)"), 32);
         return Err(format!(
-            "setxkbmap read back layout {shown_layout} variant {shown_variant}, not requested {code}"
+            "setxkbmap read back layout {shown_layout} variant {shown_variant}, not the requested layout"
         ));
     }
     Ok(layout)
@@ -1135,20 +1515,22 @@ pub fn verify_xkb_readback(code: &str, output: &str) -> Result<String, String> {
 /// the layout is not applied.
 #[cfg(not(unix))]
 pub fn apply_keyboard(code: &str) -> Result<String, String> {
-    let _args =
-        xkb_args(code).ok_or_else(|| format!("no setxkbmap mapping for keyboard {code}"))?;
-    Err(format!(
-        "keyboard layout via setxkbmap is unavailable on this platform (Unix only); layout {code} was not applied"
-    ))
+    let _args = xkb_args(code)
+        .ok_or_else(|| "no setxkbmap mapping for the requested keyboard".to_string())?;
+    Err(
+        "keyboard layout via setxkbmap is unavailable on this platform (Unix only); the layout was not applied"
+            .into(),
+    )
 }
 
 #[cfg(unix)]
 pub fn apply_keyboard(code: &str) -> Result<String, String> {
-    let args = xkb_args(code).ok_or_else(|| format!("no setxkbmap mapping for keyboard {code}"))?;
+    let args = xkb_args(code)
+        .ok_or_else(|| "no setxkbmap mapping for the requested keyboard".to_string())?;
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let (success, _out) = run_bounded("/usr/bin/setxkbmap", &arg_refs)?;
     if !success {
-        return Err(format!("setxkbmap refused layout {code}"));
+        return Err("setxkbmap refused the requested layout".into());
     }
     let (query_success, stdout) = run_bounded("/usr/bin/setxkbmap", &["-query"])
         .map_err(|e| format!("setxkbmap applied but read-back failed: {e}"))?;
@@ -1246,9 +1628,9 @@ mod tests {
             std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let argv = vec!["crabby-shell".to_string(), "--flag".to_string()];
-        let resolved = resolve_program_in(&argv, &[&dir]).unwrap();
-        assert_eq!(resolved[0], prog.to_string_lossy());
-        assert_eq!(resolved[1], "--flag");
+        // A search dir under a world-writable temp ancestor is
+        // not trusted (login3), even with a 0755 program in it.
+        assert!(resolve_program_in(&argv, &[&dir]).is_err());
         // Absolute stays; relative paths and missing programs refuse.
         #[cfg(unix)]
         assert!(resolve_program_in(&["/bin/true".into()], &[&dir]).is_ok());
@@ -1474,12 +1856,98 @@ mod proof3_tests {
     #[test]
     #[cfg(unix)]
     fn program_trust_scopes_group_writable_and_owner() {
-        assert!(program_trusted(Path::new("/usr/bin/session"), 0o755, 0));
-        assert!(!program_trusted(Path::new("/usr/bin/session"), 0o775, 0));
-        assert!(!program_trusted(Path::new("/usr/bin/session"), 0o755, 1000));
-        assert!(program_trusted(Path::new("/home/u/session"), 0o775, 1000));
-        assert!(!program_trusted(Path::new("/home/u/session"), 0o777, 1000));
-        assert!(!program_trusted(Path::new("/usr/bin/session"), 0o644, 0));
+        // System dirs: root-owned, no group/world write.
+        assert!(program_trusted(
+            Path::new("/usr/bin/session"),
+            0o755,
+            0,
+            Some(1000)
+        ));
+        assert!(!program_trusted(
+            Path::new("/usr/bin/session"),
+            0o775,
+            0,
+            Some(1000)
+        ));
+        assert!(!program_trusted(
+            Path::new("/usr/bin/session"),
+            0o755,
+            1000,
+            Some(1000)
+        ));
+        assert!(!program_trusted(
+            Path::new("/usr/bin/session"),
+            0o644,
+            0,
+            Some(1000)
+        ));
+        // Outside system dirs: owner must be root or the
+        // authenticated user, and group write is refused too
+        // (login3: own-group-writable is replaceable by others).
+        assert!(program_trusted(
+            Path::new("/home/u/session"),
+            0o755,
+            1000,
+            Some(1000)
+        ));
+        assert!(program_trusted(
+            Path::new("/opt/session"),
+            0o755,
+            0,
+            Some(1000)
+        ));
+        assert!(!program_trusted(
+            Path::new("/home/u/session"),
+            0o775,
+            1000,
+            Some(1000)
+        ));
+        assert!(!program_trusted(
+            Path::new("/home/u/session"),
+            0o777,
+            1000,
+            Some(1000)
+        ));
+        assert!(!program_trusted(
+            Path::new("/home/other/session"),
+            0o755,
+            1001,
+            Some(1000)
+        ));
+        assert!(!program_trusted(
+            Path::new("/home/u/session"),
+            0o755,
+            1000,
+            None
+        ));
+        // Exec bit must be usable by the session user:
+        // owner-x only does not help a different user, and
+        // other-x does not help the owner without owner-x.
+        assert!(!program_trusted(
+            Path::new("/usr/bin/session"),
+            0o700,
+            0,
+            Some(1000)
+        ));
+        assert!(program_trusted(
+            Path::new("/home/u/session"),
+            0o700,
+            1000,
+            Some(1000)
+        ));
+        assert!(!program_trusted(
+            Path::new("/home/u/session"),
+            0o605,
+            1000,
+            Some(1000)
+        ));
+        // Ancestors: same owner/writable/search discipline.
+        assert!(ancestor_trusted(0o755, 0, Some(1000)));
+        assert!(ancestor_trusted(0o700, 1000, Some(1000)));
+        assert!(!ancestor_trusted(0o775, 1000, Some(1000)));
+        assert!(!ancestor_trusted(0o755, 1001, Some(1000)));
+        assert!(!ancestor_trusted(0o755, 1000, None));
+        assert!(ancestor_trusted(0o711, 0, Some(1000)));
     }
     #[test]
     #[cfg(unix)]
@@ -1493,7 +1961,10 @@ mod proof3_tests {
         std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o777)).unwrap();
         assert!(resolve_program(&[prog.to_string_lossy().into_owned()]).is_err());
         std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(resolve_program(&[prog.to_string_lossy().into_owned()]).is_ok());
+        // Still refused: a temp-dir ancestor is world-writable
+        // (login3 ancestor trust), so the program is swappable.
+        assert!(resolve_program(&[prog.to_string_lossy().into_owned()]).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -1943,7 +2414,7 @@ mod proof18_tests {
         let mut child = Command::new("/bin/true").spawn().unwrap();
         child.wait().unwrap();
         let mut slot = Some(child);
-        let msg = A11yLauncher::stop(&mut slot, "Screen reader (orca)");
+        let msg = A11yLauncher::stop(&mut slot, "Screen reader (orca)").unwrap();
         assert!(
             msg.contains("nothing stopped"),
             "already-exited tool claimed stopped: {msg}"
@@ -2043,14 +2514,129 @@ mod proof24_tests {
     #[test]
     fn proof24_setuid_setgid_session_program_not_trusted() {
         assert!(
-            !program_trusted(Path::new("/usr/bin/session"), 0o4755, 0),
+            !program_trusted(Path::new("/usr/bin/session"), 0o4755, 0, Some(1000)),
             "setuid trusted"
         );
         assert!(
-            !program_trusted(Path::new("/usr/bin/session"), 0o2755, 0),
+            !program_trusted(Path::new("/usr/bin/session"), 0o2755, 0, Some(1000)),
             "setgid trusted"
         );
-        assert!(!program_trusted(Path::new("/home/u/session"), 0o4755, 1000));
-        assert!(program_trusted(Path::new("/usr/bin/session"), 0o0755, 0));
+        assert!(!program_trusted(
+            Path::new("/home/u/session"),
+            0o4755,
+            1000,
+            Some(1000)
+        ));
+        assert!(program_trusted(
+            Path::new("/usr/bin/session"),
+            0o0755,
+            0,
+            Some(1000)
+        ));
+    }
+}
+
+#[cfg(test)]
+mod login3_tests {
+    use super::*;
+
+    #[test]
+    fn login3_versioned_interpreters_refused() {
+        for exec in [
+            "node20 server.js",
+            "node22 server.js",
+            "/usr/bin/php8.2 -S localhost",
+            "php script.php",
+            "lua5.4 script.lua",
+            "lua script.lua",
+            "tclsh8.6 script.tcl",
+            "tclsh script.tcl",
+            "expect script.exp",
+            "deno run main.ts",
+            "bun run main.ts",
+            "pypy3 script.py",
+            "pypy3.10 script.py",
+            "bash5 -c crabby-shell",
+            "zsh5.9 -c crabby-shell",
+        ] {
+            assert!(parse_exec_argv(exec).is_err(), "accepted: {exec}");
+        }
+        // Pure-version suffix only: real session names that
+        // merely start with an interpreter name stay allowed.
+        assert!(parse_exec_argv("node20-session").is_ok());
+        assert!(parse_exec_argv("crabby-shell").is_ok());
+        assert!(versioned_interpreter("node20"));
+        assert!(!versioned_interpreter("node20-session"));
+        assert!(!versioned_interpreter("crabby-shell"));
+    }
+
+    #[test]
+    fn login3_helper_env_validation() {
+        assert!(validated_helper_env("DISPLAY", ":0"));
+        assert!(validated_helper_env("DISPLAY", ":0.0"));
+        assert!(!validated_helper_env("DISPLAY", ":0;evil"));
+        assert!(validated_helper_env("WAYLAND_DISPLAY", "wayland-1"));
+        assert!(!validated_helper_env("WAYLAND_DISPLAY", "../evil"));
+        assert!(validated_helper_env("HOME", "/home/u"));
+        assert!(!validated_helper_env("HOME", "relative/home"));
+        assert!(!validated_helper_env("HOME", "/home/u/../root"));
+        assert!(validated_helper_env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/run/user/1000/bus"
+        ));
+        assert!(!validated_helper_env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "tcp:host=evil.example,port=1234"
+        ));
+        assert!(!validated_helper_env("LD_PRELOAD", "/tmp/x.so"));
+        assert!(!validated_helper_env("LANG", "en_US.UTF-8;evil"));
+        assert!(validated_helper_env("LANG", "en_US.UTF-8"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn login3_helper_trust_allowlist() {
+        assert!(check_helper_trusted("/bin/true").is_ok());
+        assert!(check_helper_trusted("/bin/date").is_ok());
+        // Not on the allowlist / not absolute system path.
+        assert!(check_helper_trusted("/bin/sh").is_ok()); // test fixture name
+        assert!(check_helper_trusted("/usr/bin/env").is_err());
+        assert!(check_helper_trusted("gsettings").is_err());
+        assert!(check_helper_trusted("/tmp/gsettings").is_err());
+    }
+
+    #[test]
+    fn login3_greetd_sock_shape() {
+        use std::ffi::OsStr;
+        assert!(validate_greetd_sock_shape(Some(OsStr::new("/run/greetd-123.sock"))).is_ok());
+        for bad in [
+            "",
+            "relative.sock",
+            "/run//greetd.sock",
+            "/run/../etc/sock",
+            "/run/greetd sock",
+            "/",
+        ] {
+            assert!(
+                validate_greetd_sock_shape(Some(OsStr::new(bad))).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(validate_greetd_sock_shape(None).is_err());
+        // Error never echoes the value.
+        let err = validate_greetd_sock_shape(Some(OsStr::new("secret-value"))).unwrap_err();
+        assert!(!err.contains("secret-value"), "{err}");
+    }
+
+    #[test]
+    fn login3_date_offset_parse() {
+        assert_eq!(parse_date_offset("+0530\n"), Some(330));
+        assert_eq!(parse_date_offset("-0500"), Some(-300));
+        assert_eq!(parse_date_offset("+1400"), Some(840));
+        assert_eq!(parse_date_offset("-1200"), Some(-720));
+        assert_eq!(parse_date_offset("-0000"), None);
+        assert_eq!(parse_date_offset("+1500"), None);
+        assert_eq!(parse_date_offset("+0560"), None);
+        assert_eq!(parse_date_offset("garbage"), None);
     }
 }

@@ -88,7 +88,29 @@ pub fn default_path_from(
     Some(dir.join("login-prefs.txt"))
 }
 
-fn read_bounded(path: &Path) -> Option<String> {
+/// Honest outcome of a prefs load. `load_from` folds every
+/// non-`Loaded` outcome into defaults; this status says why,
+/// so a forged/untrusted file is distinguishable from a
+/// first run with no file at all.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PrefsLoadStatus {
+    Loaded,
+    Missing,
+    /// A parent component is a symlink/non-directory, or the
+    /// final prefs directory is foreign-owned or
+    /// group/world-writable.
+    UntrustedParent,
+    /// The file itself is a symlink, non-regular, foreign
+    /// owned, group/world-writable, or multiply linked.
+    UntrustedFile,
+    Oversize,
+    InvalidUtf8,
+    /// Readable and trusted, but not exact writer grammar.
+    InvalidFormat,
+    IoError(String),
+}
+
+fn read_bounded(path: &Path) -> Result<String, PrefsLoadStatus> {
     // No-follow, non-blocking open: a symlinked prefs file is
     // not read through (save replaces it by rename, so load
     // must not trust a target save would never write), and a
@@ -107,10 +129,18 @@ fn read_bounded(path: &Path) -> Option<String> {
         let flags = 0x0100 | 0x0004;
         options.custom_flags(flags);
     }
-    let file = options.open(path).ok()?;
-    let meta = file.metadata().ok()?;
+    let file = options.open(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            PrefsLoadStatus::Missing
+        } else {
+            PrefsLoadStatus::IoError(e.to_string())
+        }
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| PrefsLoadStatus::IoError(e.to_string()))?;
     if !meta.is_file() {
-        return None;
+        return Err(PrefsLoadStatus::UntrustedFile);
     }
     #[cfg(unix)]
     {
@@ -120,24 +150,21 @@ fn read_bounded(path: &Path) -> Option<String> {
         // the greeter; treat it as absent and load safe
         // defaults, mirroring lock prefs. Save writes 0600
         // owner-only, so anything looser was not written by us.
-        extern "C" {
-            fn geteuid() -> u32;
-        }
-        // SAFETY: geteuid takes no arguments and cannot fail.
-        let euid = unsafe { geteuid() };
-        if meta.mode() & 0o077 != 0 || meta.uid() != euid || meta.nlink() != 1 {
-            return None;
+        if meta.mode() & 0o077 != 0 || meta.uid() != crate::discover::euid() || meta.nlink() != 1 {
+            return Err(PrefsLoadStatus::UntrustedFile);
         }
     }
     // Read cap+1 bytes so oversize is proven, not truncated
     // into a parseable prefix: anything larger than the cap
     // is corrupt or forged and loads as defaults whole.
     let mut buf = Vec::new();
-    file.take(MAX_PREFS_BYTES + 1).read_to_end(&mut buf).ok()?;
+    file.take(MAX_PREFS_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| PrefsLoadStatus::IoError(e.to_string()))?;
     if buf.len() as u64 > MAX_PREFS_BYTES {
-        return None;
+        return Err(PrefsLoadStatus::Oversize);
     }
-    String::from_utf8(buf).ok()
+    String::from_utf8(buf).map_err(|_| PrefsLoadStatus::InvalidUtf8)
 }
 
 /// Every existing component of `parent` must be a plain
@@ -176,6 +203,11 @@ fn check_parent_components(parent: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// macOS's own /tmp, /var, /etc links to /private are exempt
+/// from the symlink-component refusal — on macOS only. On
+/// any other OS a `/tmp -> private/tmp` link is a planted
+/// redirect and gets no exemption.
+#[cfg(target_os = "macos")]
 fn is_macos_canonical_link(path: &Path) -> bool {
     let Ok(target) = std::fs::read_link(path) else {
         return false;
@@ -188,11 +220,130 @@ fn is_macos_canonical_link(path: &Path) -> bool {
     )
 }
 
-/// Write via a fresh, exclusively-created temp file with an
-/// unpredictable name in the same directory, then rename and
-/// fsync the directory. A pre-planted symlink at any
-/// predictable temp path is never followed, truncated, or
-/// removed; the temp is 0600 on Unix.
+#[cfg(not(target_os = "macos"))]
+fn is_macos_canonical_link(_path: &Path) -> bool {
+    false
+}
+
+/// The final prefs directory must be ours: a plain directory
+/// (not a symlink), owned by this process's euid, and not
+/// group/world-writable. A writable or foreign-owned final
+/// dir lets someone else swap the prefs file (or the temp)
+/// between check and rename and preselect the greeter's
+/// user/session. Ancestors are only checked for symlink/
+/// non-directory components: `/tmp` (sticky, world-writable)
+/// and a shared home are ordinary ancestors, so the residual
+/// TOCTOU is an attacker who can already write an ancestor
+/// and wins a race against the re-checks in `save_atomic`;
+/// std has no openat/renameat to close it fully, and no new
+/// dependency is taken for one.
+fn verify_final_dir(dir: &Path) -> std::io::Result<()> {
+    let md = std::fs::symlink_metadata(dir)?;
+    if md.file_type().is_symlink() || !md.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "prefs directory is not a plain directory: {}",
+                dir.display()
+            ),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if md.uid() != crate::discover::euid() || md.mode() & 0o022 != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "prefs directory is foreign-owned or group/world-writable: {}",
+                    dir.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Random temp suffix: `/dev/urandom` on Unix, else a
+/// time+pid+counter hash. No new dependency either way; the
+/// create-new open is what makes a guessed name harmless,
+/// randomness just keeps guesses from colliding/DoSing.
+fn temp_suffix() -> String {
+    #[cfg(unix)]
+    {
+        let mut bytes = [0u8; 16];
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            if f.read_exact(&mut bytes).is_ok() {
+                return bytes.iter().map(|b| format!("{b:02x}")).collect();
+            }
+        }
+    }
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    // SplitMix64 over time/pid/seq.
+    let mut z = nanos
+        ^ (std::process::id() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ seq.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    format!("{:016x}", z ^ (z >> 31))
+}
+
+/// Best-effort removal of stale temp files from crashed
+/// saves: only our exact temp shape, plain regular files
+/// (never symlinks), owner-only mode, older than `max_age`.
+/// Bounded scan; a live save's fresh temp is never touched.
+fn cleanup_stale_temps(dir: &Path, file_name: &str, max_age: std::time::Duration) {
+    let prefix = format!(".{file_name}.tmp-");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.take(256) {
+        let Ok(entry) = entry else { continue };
+        if !entry.file_name().to_string_lossy().starts_with(&prefix) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(md) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !md.is_file() || md.file_type().is_symlink() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if md.uid() != crate::discover::euid() || md.mode() & 0o077 != 0 {
+                continue;
+            }
+        }
+        let stale = md
+            .modified()
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age >= max_age);
+        if stale {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Write via a fresh, exclusively-created temp file with a
+/// random name in the same directory, then rename and fsync
+/// the directory (fsync failure is reported, not swallowed:
+/// the rename happened but durability is unproven). A
+/// pre-planted symlink at any predictable temp path is never
+/// followed, truncated, or removed; the temp is 0600 on
+/// Unix. The final directory is verified (owner, mode, not
+/// a symlink) before creation, after creation, and again
+/// immediately before rename; a prefs directory we create
+/// is 0700. Residual ancestor-swap TOCTOU: see
+/// `verify_final_dir`.
 pub(crate) fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     if text.len() as u64 > MAX_PREFS_BYTES {
         return Err(std::io::Error::new(
@@ -200,35 +351,56 @@ pub(crate) fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
             "prefs text exceeds cap",
         ));
     }
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-    if let Some(parent) = parent {
-        check_parent_components(parent)?;
-        std::fs::create_dir_all(parent)?;
-        // Re-check after creation: a component swapped for a
-        // symlink between the preflight and mkdir must not
-        // redirect the temp+rename either.
-        check_parent_components(parent)?;
+    // A bare filename's final directory is the cwd; verify
+    // it too rather than exempting the spelled-nowhere case.
+    let parent_owned;
+    let parent = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(p) => p,
+        None => {
+            parent_owned = PathBuf::from(".");
+            &parent_owned
+        }
+    };
+    check_parent_components(parent)?;
+    let existed = std::fs::symlink_metadata(parent).is_ok();
+    std::fs::create_dir_all(parent)?;
+    // Re-check after creation: a component swapped for a
+    // symlink between the preflight and mkdir must not
+    // redirect the temp+rename either.
+    check_parent_components(parent)?;
+    // The final prefs dir ends private (0700) whatever the
+    // umask said — created by us, or pre-existing but owned
+    // by us and group/world-writable (a 0770 dir from a
+    // group umask is ordinary, and tightening our own prefs
+    // dir is the fix, not refusing to save). Never chmod the
+    // cwd or filesystem root for a bare/rooted filename:
+    // those are verified as-is and refused if loose. A
+    // foreign-owned dir fails verification below either way.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let md = std::fs::symlink_metadata(parent)?;
+        let tighten = !existed
+            || (md.uid() == crate::discover::euid()
+                && md.mode() & 0o022 != 0
+                && parent != Path::new(".")
+                && parent != Path::new("/"));
+        if tighten && !md.file_type().is_symlink() {
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        }
     }
+    #[cfg(not(unix))]
+    let _ = existed;
+    verify_final_dir(parent)?;
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "prefs".into());
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    cleanup_stale_temps(parent, &file_name, std::time::Duration::from_secs(3600));
     let mut last_err = None;
-    for attempt in 0..16u32 {
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(
-            ".{file_name}.tmp-{}-{nonce}-{seq}-{attempt}",
-            std::process::id()
-        );
-        let tmp = parent
-            .map(|p| p.join(&tmp_name))
-            .unwrap_or_else(|| PathBuf::from(&tmp_name));
+    for _attempt in 0..16u32 {
+        let tmp_name = format!(".{file_name}.tmp-{}", temp_suffix());
+        let tmp = parent.join(&tmp_name);
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -246,15 +418,32 @@ pub(crate) fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
                     let _ = std::fs::remove_file(&tmp);
                     return Err(e);
                 }
+                // Final re-verification immediately before the
+                // rename lands the file.
+                if let Err(e) =
+                    check_parent_components(parent).and_then(|()| verify_final_dir(parent))
+                {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
                 if let Err(e) = std::fs::rename(&tmp, path) {
                     let _ = std::fs::remove_file(&tmp);
                     return Err(e);
                 }
                 #[cfg(unix)]
-                if let Some(dir) = parent {
-                    if let Ok(d) = std::fs::File::open(dir) {
-                        let _ = d.sync_all();
-                    }
+                {
+                    let dir = std::fs::File::open(parent).map_err(|e| {
+                        std::io::Error::new(
+                            e.kind(),
+                            format!("prefs written but directory fsync failed: {e}"),
+                        )
+                    })?;
+                    dir.sync_all().map_err(|e| {
+                        std::io::Error::new(
+                            e.kind(),
+                            format!("prefs written but directory fsync failed: {e}"),
+                        )
+                    })?;
                 }
                 return Ok(());
             }
@@ -367,9 +556,21 @@ impl GreeterPrefs {
             .keyboard_code
             .clone()
             .filter(|c| KEYBOARDS.iter().any(|k| k.code == c));
+        // Remembered user/session must satisfy the same
+        // username/session-id predicates discovery enforces:
+        // a directly-assigned `../evil` or `bad name` is not
+        // a choice this writer records.
+        let user = self
+            .last_user
+            .clone()
+            .filter(|u| crate::discover::is_valid_username(u));
+        let session = self
+            .last_session
+            .clone()
+            .filter(|id| crate::discover::is_valid_session_id(id));
         for (key, value) in [
-            ("user", &self.last_user),
-            ("session", &self.last_session),
+            ("user", &user),
+            ("session", &session),
             ("locale", &locale),
             ("keyboard", &keyboard),
         ] {
@@ -403,13 +604,18 @@ impl GreeterPrefs {
     /// junk-tailed — loads defaults whole, so a forged file
     /// cannot preselect a user/session piecemeal.
     pub fn deserialize(text: &str) -> GreeterPrefs {
-        let prefs = GreeterPrefs::default();
+        Self::deserialize_checked(text).unwrap_or_default()
+    }
+
+    /// [`Self::deserialize`] distinguishing a valid file
+    /// (including valid defaults) from invalid grammar.
+    pub fn deserialize_checked(text: &str) -> Option<GreeterPrefs> {
         if text.len() as u64 > MAX_PREFS_BYTES || !text.ends_with('\n') || text.contains('\r') {
-            return prefs;
+            return None;
         }
         let lines: Vec<&str> = text[..text.len() - 1].split('\n').collect();
         if lines.len() < 2 || lines.len() > 6 || lines[0] != "crabby-greeter\t1" {
-            return prefs;
+            return None;
         }
         let mut prefs = GreeterPrefs::default();
         // Optional rows in writer order; `next` is the earliest
@@ -419,31 +625,39 @@ impl GreeterPrefs {
         let mut next = 0usize;
         for line in &lines[1..lines.len() - 1] {
             let Some((key, raw)) = line.split_once('\t') else {
-                return GreeterPrefs::default();
+                return None;
             };
             if raw.contains('\t') {
-                return GreeterPrefs::default();
+                return None;
             }
             let Some(pos) = keys.iter().position(|k| *k == key) else {
-                return GreeterPrefs::default();
+                return None;
             };
             if pos < next {
-                return GreeterPrefs::default();
+                return None;
             }
             next = pos + 1;
             let Some(value) = clean_value(raw).filter(|v| esc(v) == raw) else {
-                return GreeterPrefs::default();
+                return None;
             };
             match key {
-                "user" => prefs.last_user = Some(value),
-                "session" => prefs.last_session = Some(value),
+                // Remembered values must pass the discovery
+                // username/session-id predicates, not merely
+                // be clean text: `100%sure`/`../evil` are not
+                // identities a greeter preselects.
+                "user" if crate::discover::is_valid_username(&value) => {
+                    prefs.last_user = Some(value)
+                }
+                "session" if crate::discover::is_valid_session_id(&value) => {
+                    prefs.last_session = Some(value)
+                }
                 "locale" if LOCALES.iter().any(|l| l.code == value) => {
                     prefs.locale_code = Some(value)
                 }
                 "keyboard" if KEYBOARDS.iter().any(|k| k.code == value) => {
                     prefs.keyboard_code = Some(value)
                 }
-                _ => return GreeterPrefs::default(),
+                _ => return None,
             }
         }
         let a11y: Vec<&str> = lines[lines.len() - 1].split('\t').collect();
@@ -451,7 +665,7 @@ impl GreeterPrefs {
             || a11y[0] != "a11y"
             || a11y[1..].iter().any(|f| !matches!(*f, "0" | "1"))
         {
-            return GreeterPrefs::default();
+            return None;
         }
         let b = |i: usize| a11y[i] == "1";
         prefs.accessibility = AccessibilitySettings {
@@ -463,7 +677,7 @@ impl GreeterPrefs {
             on_screen_keyboard: b(6),
             magnifier: b(7),
         };
-        prefs
+        Some(prefs)
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
@@ -471,28 +685,78 @@ impl GreeterPrefs {
     }
 
     pub fn load_from(path: &Path) -> GreeterPrefs {
+        Self::load_from_with_status(path).0
+    }
+
+    /// [`Self::load_from`] plus why defaults were used when
+    /// they were: missing vs untrusted vs corrupt are
+    /// different facts and must not fold into one silence.
+    pub fn load_from_with_status(path: &Path) -> (GreeterPrefs, PrefsLoadStatus) {
         // Same parent discipline as save: a symlinked parent
-        // component means the file read is not where the
-        // spelled path says, so defaults win.
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            if check_parent_components(parent).is_err() {
-                return GreeterPrefs::default();
+        // component, or a foreign-owned/group/world-writable
+        // final directory, means the file read is not where
+        // the spelled path says, so defaults win. A missing
+        // final directory is simply a first run.
+        let parent_owned;
+        let parent = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(p) => p,
+            None => {
+                parent_owned = PathBuf::from(".");
+                &parent_owned
+            }
+        };
+        if check_parent_components(parent).is_err() {
+            return (GreeterPrefs::default(), PrefsLoadStatus::UntrustedParent);
+        }
+        match std::fs::symlink_metadata(parent) {
+            Ok(_) => {
+                if verify_final_dir(parent).is_err() {
+                    return (GreeterPrefs::default(), PrefsLoadStatus::UntrustedParent);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return (GreeterPrefs::default(), PrefsLoadStatus::Missing);
+            }
+            Err(e) => {
+                return (
+                    GreeterPrefs::default(),
+                    PrefsLoadStatus::IoError(e.to_string()),
+                );
             }
         }
-        read_bounded(path)
-            .map(|t| GreeterPrefs::deserialize(&t))
-            .unwrap_or_default()
+        match read_bounded(path) {
+            Ok(text) => match Self::deserialize_checked(&text) {
+                Some(prefs) => (prefs, PrefsLoadStatus::Loaded),
+                None => (GreeterPrefs::default(), PrefsLoadStatus::InvalidFormat),
+            },
+            Err(status) => (GreeterPrefs::default(), status),
+        }
+    }
+
+    /// Index of the remembered user, honestly: `None` when
+    /// the list is empty (0 would not be a valid index) or
+    /// the remembered user no longer exists (selecting
+    /// someone else silently is the caller's explicit
+    /// choice, not this function's). No remembered user
+    /// selects the first entry.
+    pub fn user_index_opt(&self, users: &[LoginUser]) -> Option<usize> {
+        if users.is_empty() {
+            return None;
+        }
+        match &self.last_user {
+            Some(name) => users.iter().position(|u| &u.username == name),
+            None => Some(0),
+        }
     }
 
     /// Index of the remembered user in the discovered list,
-    /// or 0. A remembered user who no longer exists never
-    /// selects anyone else silently: index 0 is the documented
-    /// fallback and `remembered_user_missing` reports it.
+    /// or 0. Kept for existing callers: 0 is the documented
+    /// fallback when the remembered user is gone, and is
+    /// *not* a valid index when `users` is empty — callers
+    /// that can see an empty list should use
+    /// [`Self::user_index_opt`].
     pub fn user_index(&self, users: &[LoginUser]) -> usize {
-        match &self.last_user {
-            Some(name) => users.iter().position(|u| &u.username == name).unwrap_or(0),
-            None => 0,
-        }
+        self.user_index_opt(users).unwrap_or(0)
     }
     pub fn remembered_user_missing(&self, users: &[LoginUser]) -> bool {
         match &self.last_user {
@@ -500,11 +764,21 @@ impl GreeterPrefs {
             None => false,
         }
     }
-    pub fn session_index(&self, sessions: &[DesktopSession]) -> usize {
-        match &self.last_session {
-            Some(id) => sessions.iter().position(|s| &s.id == id).unwrap_or(0),
-            None => 0,
+    /// [`Self::user_index_opt`] for sessions.
+    pub fn session_index_opt(&self, sessions: &[DesktopSession]) -> Option<usize> {
+        if sessions.is_empty() {
+            return None;
         }
+        match &self.last_session {
+            Some(id) => sessions.iter().position(|s| &s.id == id),
+            None => Some(0),
+        }
+    }
+
+    /// Session counterpart of [`Self::user_index`], with the
+    /// same empty-list caveat.
+    pub fn session_index(&self, sessions: &[DesktopSession]) -> usize {
+        self.session_index_opt(sessions).unwrap_or(0)
     }
     pub fn remembered_session_missing(&self, sessions: &[DesktopSession]) -> bool {
         match &self.last_session {
@@ -537,7 +811,9 @@ impl GreeterPrefs {
         // Atomic: validate both identifiers before mutating
         // anything, so a bogus user cannot leave the old
         // user paired with a new session/locale.
-        if user.chars().count() > MAX_VALUE_CHARS || session.chars().count() > MAX_VALUE_CHARS {
+        if !crate::discover::is_valid_username(user)
+            || !crate::discover::is_valid_session_id(session)
+        {
             return;
         }
         let (Some(user), Some(session)) = (clean_value(&esc(user)), clean_value(&esc(session)))
@@ -814,11 +1090,13 @@ mod hostile_tests {
             let prefs = GreeterPrefs::deserialize(&format!("crabby-greeter\t1\nuser\t{raw}\n"));
             assert_eq!(prefs.last_user, None, "{raw}");
         }
-        // Canonical %25 still decodes in a writer-shaped file.
+        // Canonical %25 decodes, but the decoded value must
+        // still pass the username predicate: `100%sure` is
+        // not a login name, so defaults load whole.
         let prefs = GreeterPrefs::deserialize(
             "crabby-greeter\t1\nuser\t100%25sure\na11y\t0\t0\t0\t1\t0\t0\t0\n",
         );
-        assert_eq!(prefs.last_user.as_deref(), Some("100%sure"));
+        assert_eq!(prefs, GreeterPrefs::default());
     }
 }
 
@@ -1077,5 +1355,177 @@ mod proof23_tests {
     fn proof23_prefs_spoof_ranges_not_remembered() {
         let prefs = GreeterPrefs::deserialize("crabby-greeter\t1\nuser\talice\u{fff0}\n");
         assert_eq!(prefs.last_user, None, "spoof-bearing user remembered");
+    }
+}
+
+#[cfg(test)]
+mod login3_tests {
+    use super::*;
+    use crate::model::{sample_sessions, sample_users, LocalePicker};
+
+    #[test]
+    fn login3_remembered_values_use_identity_predicates() {
+        for bad_user in [
+            "bad name",
+            "../evil",
+            "-evil",
+            "a/b",
+            "100%sure",
+            "traildot.",
+        ] {
+            let text = format!("crabby-greeter\t1\nuser\t{bad_user}\na11y\t0\t0\t0\t1\t0\t0\t0\n");
+            assert_eq!(
+                GreeterPrefs::deserialize(&text),
+                GreeterPrefs::default(),
+                "user {bad_user:?} remembered"
+            );
+        }
+        for bad_session in ["../evil", "bad name", "-x", "x.", ".hidden"] {
+            let text =
+                format!("crabby-greeter\t1\nsession\t{bad_session}\na11y\t0\t0\t0\t1\t0\t0\t0\n");
+            assert_eq!(
+                GreeterPrefs::deserialize(&text),
+                GreeterPrefs::default(),
+                "session {bad_session:?} remembered"
+            );
+        }
+        // Serialize drops predicate-failing assigned values.
+        let mut prefs = GreeterPrefs::default();
+        prefs.last_user = Some("../evil".into());
+        prefs.last_session = Some("bad name".into());
+        let back = GreeterPrefs::deserialize(&prefs.serialize());
+        assert_eq!(back.last_user, None);
+        assert_eq!(back.last_session, None);
+        // record_sign_in refuses them atomically.
+        let mut prefs = GreeterPrefs::default();
+        prefs.record_sign_in("../evil", "crabby-shell", LocalePicker::default());
+        assert_eq!(prefs.last_user, None);
+        prefs.record_sign_in("alice", "bad name", LocalePicker::default());
+        assert_eq!(prefs.last_user, None);
+        prefs.record_sign_in("alice", "crabby-shell", LocalePicker::default());
+        assert_eq!(prefs.last_user.as_deref(), Some("alice"));
+    }
+
+    #[test]
+    fn login3_index_opt_empty_and_missing() {
+        let users = sample_users();
+        let sessions = sample_sessions();
+        let mut prefs = GreeterPrefs::default();
+        assert_eq!(prefs.user_index_opt(&[]), None);
+        assert_eq!(prefs.session_index_opt(&[]), None);
+        assert_eq!(prefs.user_index_opt(&users), Some(0));
+        // Legacy fns saturate to documented 0 on empty.
+        assert_eq!(prefs.user_index(&[]), 0);
+        assert_eq!(prefs.session_index(&[]), 0);
+        prefs.last_user = Some("ghost".into());
+        prefs.last_session = Some("no-such".into());
+        assert_eq!(prefs.user_index_opt(&users), None);
+        assert_eq!(prefs.session_index_opt(&sessions), None);
+        assert_eq!(prefs.user_index(&users), 0);
+        prefs.last_user = Some(users[1].username.clone());
+        assert_eq!(prefs.user_index_opt(&users), Some(1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn login3_final_dir_trust_and_created_dir_0700() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("crabby-login3-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Created prefs dir is 0700.
+        let path = base.join("crabby").join("login-prefs.txt");
+        let mut prefs = GreeterPrefs::default();
+        prefs.last_user = Some("alice".into());
+        prefs.save_to(&path).unwrap();
+        let mode = std::fs::metadata(base.join("crabby"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700, "created prefs dir mode {mode:o}");
+        let (loaded, status) = GreeterPrefs::load_from_with_status(&path);
+        assert_eq!(status, PrefsLoadStatus::Loaded);
+        assert_eq!(loaded.last_user.as_deref(), Some("alice"));
+        // Group/world-writable final dir: load defaults with
+        // UntrustedParent; save tightens our own dir to 0700
+        // and then writes (group-umask dirs are ordinary).
+        for mode in [0o775, 0o777, 0o757] {
+            std::fs::set_permissions(base.join("crabby"), std::fs::Permissions::from_mode(mode))
+                .unwrap();
+            let (loaded, status) = GreeterPrefs::load_from_with_status(&path);
+            assert_eq!(loaded, GreeterPrefs::default());
+            assert_eq!(status, PrefsLoadStatus::UntrustedParent, "mode {mode:o}");
+            prefs.save_to(&path).unwrap();
+            let mode_after = std::fs::metadata(base.join("crabby"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode_after & 0o777, 0o700, "save did not tighten {mode:o}");
+            assert_eq!(
+                GreeterPrefs::load_from_with_status(&path).1,
+                PrefsLoadStatus::Loaded
+            );
+        }
+        std::fs::set_permissions(base.join("crabby"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        // Missing file/dir is Missing, not corruption.
+        let (_p, status) =
+            GreeterPrefs::load_from_with_status(&base.join("nope").join("login-prefs.txt"));
+        assert_eq!(status, PrefsLoadStatus::Missing);
+        let (_p, status) = GreeterPrefs::load_from_with_status(&base.join("absent.txt"));
+        assert_eq!(status, PrefsLoadStatus::Missing);
+        // Corrupt grammar and untrusted file are distinct.
+        let corrupt = base.join("corrupt.txt");
+        std::fs::write(&corrupt, "junk\n").unwrap();
+        std::fs::set_permissions(&corrupt, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let (_p, status) = GreeterPrefs::load_from_with_status(&corrupt);
+        assert_eq!(status, PrefsLoadStatus::InvalidFormat);
+        std::fs::set_permissions(&corrupt, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let (_p, status) = GreeterPrefs::load_from_with_status(&corrupt);
+        assert_eq!(status, PrefsLoadStatus::UntrustedFile);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn login3_stale_temp_cleanup_and_random_suffix() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("crabby-login3-temp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        // Random suffixes differ and are hex.
+        let a = temp_suffix();
+        let b = temp_suffix();
+        assert_ne!(a, b);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()) && a.len() >= 16);
+        // Stale own temp removed; symlink and fresh/other-mode
+        // files with the same shape are not.
+        let stale = base.join(".login-prefs.txt.tmp-deadbeef");
+        std::fs::write(&stale, "old").unwrap();
+        std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let victim = base.join("victim.txt");
+        std::fs::write(&victim, "keep").unwrap();
+        let link = base.join(".login-prefs.txt.tmp-link");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        let loose = base.join(".login-prefs.txt.tmp-loose");
+        std::fs::write(&loose, "keep").unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o644)).unwrap();
+        cleanup_stale_temps(&base, "login-prefs.txt", std::time::Duration::ZERO);
+        assert!(!stale.exists(), "stale temp kept");
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+        assert!(loose.exists(), "non-owner-only file removed");
+        // A fresh temp survives the production max-age.
+        let fresh = base.join(".login-prefs.txt.tmp-fresh");
+        std::fs::write(&fresh, "live").unwrap();
+        std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o600)).unwrap();
+        cleanup_stale_temps(
+            &base,
+            "login-prefs.txt",
+            std::time::Duration::from_secs(3600),
+        );
+        assert!(fresh.exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
