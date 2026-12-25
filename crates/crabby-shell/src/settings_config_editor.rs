@@ -107,14 +107,24 @@ impl ConfigValue {
         // kind_label) are the same framing token spelled out.
         match kind.to_ascii_lowercase().as_str() {
             // str:/list: are exact to end of line; num:/bool:
-            // have no whitespace-bearing form, so hand-edited
-            // space around the scalar payload (`num: 5`,
-            // `bool:\ttrue`) is framing and stays tolerated
-            // there. Whitespace inside the payload still
-            // fails the parse/match below.
+            // have no whitespace- or `#`-bearing form, so
+            // hand-edited space around the scalar payload
+            // (`num: 5`, `bool:\ttrue`) and a
+            // whitespace-separated inline comment after it
+            // (`num:5 # size`) are framing and stay tolerated
+            // there. Whitespace or bare junk inside the
+            // payload still fails the parse/match below.
             "str" | "string" => Some(ConfigValue::Str(unesc(rest))),
-            "num" | "number" => rest.trim().parse().ok().map(ConfigValue::Number),
-            "bool" | "boolean" => match rest.trim().to_ascii_lowercase().as_str() {
+            "num" | "number" => strip_scalar_comment(rest)
+                .trim()
+                .parse()
+                .ok()
+                .map(ConfigValue::Number),
+            "bool" | "boolean" => match strip_scalar_comment(rest)
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
                 "true" => Some(ConfigValue::Bool(true)),
                 "false" => Some(ConfigValue::Bool(false)),
                 _ => None,
@@ -472,6 +482,22 @@ fn config_lines(text: &str) -> impl Iterator<Item = &str> {
     text.split(['\n', '\r'])
 }
 
+/// Drop a whitespace-separated inline `#` comment after a
+/// scalar (num:/bool:/wrapper) payload. Only a `#` preceded
+/// by a space or tab starts the comment: a glued
+/// `num:5#note` stays corrupt, and an empty payload before
+/// the comment (`num: # note`) still fails its parse.
+/// Never applied to str:/list:, where `#` is data.
+fn strip_scalar_comment(rest: &str) -> &str {
+    let bytes = rest.as_bytes();
+    for i in 1..bytes.len() {
+        if bytes[i] == b'#' && matches!(bytes[i - 1], b' ' | b'\t') {
+            return &rest[..i];
+        }
+    }
+    rest
+}
+
 fn esc(s: &str) -> String {
     s.replace('%', "%25")
         .replace('|', "%7C")
@@ -563,7 +589,11 @@ impl ConfigEditorSettings {
                 // and copying that format onto it must not
                 // flip the pref either.
                 Some(("config_editor.show_protected", v)) => {
-                    let v = v.trim();
+                    // Same inline-comment framing as the
+                    // scalar kinds in ConfigValue::from_text,
+                    // or an annotated wrapper line flips the
+                    // pref back to its default.
+                    let v = strip_scalar_comment(v.trim()).trim_end();
                     let lower = v.to_ascii_lowercase();
                     let bool_text = ["bool:", "boolean:"]
                         .iter()
