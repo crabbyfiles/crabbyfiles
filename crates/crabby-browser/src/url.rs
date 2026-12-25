@@ -432,8 +432,13 @@ fn modifier_letter_ascii(c: char) -> Option<char> {
 /// non-ASCII and stay unmapped), and the modifier
 /// letters whose compatibility form is a single ASCII
 /// letter (spacing modifiers, phonetic-extension
-/// modifier capitals/smalls, subscript i/r/u/v), so
-/// such a spelling is the same host as the plain form
+/// modifier capitals/smalls, subscript i/r/u/v), and
+/// the characters UTS46 maps to nothing (soft hyphen,
+/// combining grapheme joiner, Hangul/Khmer/Mongolian
+/// fillers, zero-width space, word joiner and the
+/// invisible/format controls, variation selectors
+/// including the supplement, BOM), which are dropped,
+/// so such a spelling is the same host as the plain form
 /// (enclosed/script
 /// loopback included),
 /// never a distinct origin. Forms UTS46 maps to
@@ -540,6 +545,34 @@ fn decode_host_spelling(host: &str) -> Option<String> {
                 const LIGATURES: [&str; 7] = ["ff", "fi", "fl", "ffi", "ffl", "st", "st"];
                 mapped.push_str(LIGATURES[(c as u32 - 0xfb00) as usize]);
             }
+            // Characters UTS46 maps to nothing (ignored):
+            // soft hyphen, combining grapheme joiner,
+            // Hangul/Khmer fillers, Mongolian variation
+            // selectors and vowel separator, zero-width
+            // space, word joiner / invisible operators /
+            // format controls, Hangul filler, variation
+            // selectors, BOM, halfwidth Hangul filler,
+            // shorthand and musical format controls, and
+            // the variation-selector supplement. Dropped,
+            // so the spelling is the host without them.
+            // ZWNJ/ZWJ and the bidi controls are not in
+            // this set (context-checked / disallowed) and
+            // stay refused by the label rules.
+            '\u{ad}'
+            | '\u{34f}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{206a}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0100}'..='\u{e01ef}' => {}
             c => match mathematical_alphanumeric_ascii(c).or_else(|| modifier_letter_ascii(c)) {
                 Some(ascii) => mapped.push(ascii),
                 None => mapped.push(c),
@@ -3277,15 +3310,15 @@ mod tests {
         // Neighbours UTS46 does not ignore stay refused
         // or distinct, never silently dropped: ZWNJ/ZWJ
         // are context-checked (Node throws here), and
-        // the katakana middle dot is a real label
-        // character (Node punycodes it).
+        // the katakana-hiragana prolonged sound mark is
+        // a real label character (Node punycodes it).
         assert!(parse_absolute("https://local\u{200c}host/a").is_none());
         assert!(parse_absolute("https://local\u{200d}host/a").is_none());
         assert_eq!(
-            parse_absolute("https://\u{30fb}.example.com/a")
+            parse_absolute("https://\u{30fc}.example.com/a")
                 .unwrap()
                 .host,
-            "\u{30fb}.example.com"
+            "\u{30fc}.example.com"
         );
         // Removal happens before the ends-in-a-number
         // rule, so an ignored character cannot smuggle
