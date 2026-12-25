@@ -9484,7 +9484,16 @@ impl DisplayState {
                     _ if rest.starts_with("graphics.") => {
                         let app = &rest["graphics.".len()..];
                         validate_app_id(app).map_err(|e| format!("display state refused: {e}"))?;
-                        if !matches!(v.as_str(), "power-saving" | "high-performance" | "default") {
+                        // "default" means no stored preference
+                        // (setting it removes the row), so an
+                        // explicit default row claims a stored
+                        // preference that does not exist.
+                        if v == "default" {
+                            return Err(format!(
+                                "display state refused: graphics preference for {app} is default, which is not a stored row"
+                            ));
+                        }
+                        if !matches!(v.as_str(), "power-saving" | "high-performance") {
                             return Err(format!(
                                 "display state refused: unknown graphics preference {v:?}"
                             ));
@@ -21295,6 +21304,59 @@ mod proof6_tests {
             .expect_err("duplicate contacts decision must not round-trip");
         assert!(
             err.contains("org.example.app"),
+            "refusal names the app: {err}"
+        );
+    }
+
+    #[test]
+    fn graphics_default_preference_is_not_a_stored_row_on_load() {
+        // Per-app graphics preference is an extra Display
+        // surface field outside model validation. Setting it
+        // to "default" removes the row (default means no
+        // stored preference), but a hand-edited file could
+        // load an explicit default row: state rows then
+        // claimed a stored graphics preference, and counted
+        // it in graphics_prefs, for an app with none.
+        let mut d = DisplaySurface::in_memory();
+        assert!(d
+            .apply(
+                DisplayAction::SetGraphics {
+                    app_id: "org.example.game".into(),
+                    preference: "high-performance".into(),
+                },
+                true,
+            )
+            .is_applied());
+        let loaded = DisplayState::parse_checked(&d.state.to_text())
+            .expect("stored graphics preference round-trips");
+        assert_eq!(
+            loaded.graphics.get("org.example.game").map(String::as_str),
+            Some("high-performance")
+        );
+        // Back to default removes the row entirely.
+        assert!(d
+            .apply(
+                DisplayAction::SetGraphics {
+                    app_id: "org.example.game".into(),
+                    preference: "default".into(),
+                },
+                false,
+            )
+            .is_applied());
+        assert!(d.state.graphics.is_empty());
+        assert!(DisplayState::parse_checked(&d.state.to_text())
+            .expect("cleared graphics preference round-trips")
+            .graphics
+            .is_empty());
+        // Contradictory persisted state refuses to load,
+        // like offline storage for an unlisted app.
+        let mut bad = DisplayState::default();
+        bad.graphics
+            .insert("org.example.game".into(), "default".into());
+        let err = DisplayState::parse_checked(&bad.to_text())
+            .expect_err("explicit default graphics row must not round-trip");
+        assert!(
+            err.contains("org.example.game"),
             "refusal names the app: {err}"
         );
     }
