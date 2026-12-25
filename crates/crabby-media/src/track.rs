@@ -1485,7 +1485,22 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// PrimaryChromaticities or WhitePoint more
 /// than 0.05 in a coordinate from the defined
 /// value states a colour space the other tag
-/// denies (uncalibrated states neither).
+/// denies (uncalibrated states neither). Each
+/// likewise defines a gamma of 2.2, so beside
+/// either a stated Gamma more than a half from
+/// 2.2 states a transfer curve that colour
+/// space denies. FocalPlaneX/YResolution state
+/// the pixels per FocalPlaneResolutionUnit on
+/// the focal plane, so beside the pixel
+/// dimensions they state the sensor diagonal,
+/// and FocalLengthIn35mmFilm states the
+/// FocalLength scaled by the 35mm diagonal
+/// (43.27mm) over it, so a stated equivalent
+/// more than double or less than half that
+/// scaled length states a sensor the focal
+/// plane tags deny (an unknown equivalent, no
+/// stated unit, and a stated digital zoom past
+/// one state as before).
 /// ComponentsConfiguration states the primary
 /// image's component colour model (Y/Cb/Cr or
 /// R/G/B), so beside it a stated IFD0
@@ -1576,6 +1591,10 @@ fn png_exif_exact(data: &[u8]) -> bool {
     // InteroperabilityIndex in its sub-IFD, so
     // their agreement is checked after every IFD.
     let (mut color_space, mut interop_r98) = (None::<u16>, false);
+    // Gamma states in the Exif IFD beside
+    // ColorSpace, so their agreement is checked
+    // after every IFD with the primaries'.
+    let mut gamma_value: Option<(u32, u32)> = None;
     // WhitePoint/PrimaryChromaticities state in
     // IFD0 and ColorSpace in the Exif IFD, so
     // their agreement is checked after every IFD;
@@ -1717,6 +1736,15 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let mut subject_centres: Vec<(u16, u16)> = Vec::new();
         let (mut subject_area_centre, mut subject_location_centre) =
             (None::<(u16, u16)>, None::<(u16, u16)>);
+        // Focal plane resolutions and unit, the
+        // digital zoom ratio, and the 35mm
+        // equivalent focal length, checked below
+        // against the stated focal length and
+        // pixel dimensions.
+        let (mut focal_plane_x, mut focal_plane_y) = (None::<(u32, u32)>, None::<(u32, u32)>);
+        let mut focal_plane_unit: Option<u16> = None;
+        let mut digital_zoom: Option<(u32, u32)> = None;
+        let mut focal_length_35mm: Option<u16> = None;
         for i in 0..count {
             let entry = at + 2 + 12 * i;
             let tag = u16_at(entry);
@@ -3191,7 +3219,16 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 // ExposureIndex are positive, as
                 // XResolution is; FlashEnergy and
                 // DigitalZoomRatio may state zero.
-                0xA20E | 0xA20F | 0xA215 => ty == 5 && n == 1 && rats(value)[0].0 > 0,
+                0xA20E | 0xA20F | 0xA215 => {
+                    if ty == 5 && n == 1 {
+                        match tag {
+                            0xA20E => focal_plane_x = Some(rats(value)[0]),
+                            0xA20F => focal_plane_y = Some(rats(value)[0]),
+                            _ => {}
+                        }
+                    }
+                    ty == 5 && n == 1 && rats(value)[0].0 > 0
+                }
                 0xA20B | 0xA404 => {
                     // FlashEnergy: the strobe energy at
                     // capture; a positive value beside
@@ -3199,6 +3236,9 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     // is checked below.
                     if tag == 0xA20B && ty == 5 && n == 1 {
                         flash_energy_positive = rats(value)[0].0 > 0;
+                    }
+                    if tag == 0xA404 && ty == 5 && n == 1 {
+                        digital_zoom = Some(rats(value)[0]);
                     }
                     ty == 5 && n == 1
                 }
@@ -3275,6 +3315,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 0xA210 => {
                     // FocalPlaneResolutionUnit: none, inch,
                     // cm, mm, or um.
+                    focal_plane_unit = (ty == 3 && n == 1).then(|| short1(value));
                     ty == 3 && n == 1 && (1..=5).contains(&short1(value))
                 }
                 // SensingMethod: 6 is unassigned (1 not
@@ -3313,7 +3354,10 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     exposure_mode = (ty == 3 && n == 1).then(|| short1(value));
                     ty == 3 && n == 1 && short1(value) <= 2
                 }
-                0xA405 => ty == 3 && n == 1,
+                0xA405 => {
+                    focal_length_35mm = (ty == 3 && n == 1).then(|| short1(value));
+                    ty == 3 && n == 1
+                }
                 0xA406 => ty == 3 && n == 1 && short1(value) <= 3,
                 0xA407 => ty == 3 && n == 1 && short1(value) <= 4,
                 0xA408 | 0xA409 | 0xA40A => ty == 3 && n == 1 && short1(value) <= 2,
@@ -3388,7 +3432,15 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     source_times = true;
                     ty == 7
                 }
-                0xA500 => ty == 5 && n == 1 && rats(value)[0].0 > 0,
+                0xA500 => {
+                    // Gamma: the coefficient gamma,
+                    // checked below against a stated
+                    // ColorSpace.
+                    if ty == 5 && n == 1 {
+                        gamma_value = Some(rats(value)[0]);
+                    }
+                    ty == 5 && n == 1 && rats(value)[0].0 > 0
+                }
                 0x9C9B..=0x9C9F => {
                     // XP tags: a NUL-terminated UCS-2
                     // string stated as BYTEs.
@@ -4026,6 +4078,64 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 .filter(|stated| stated.0 > 0)
             {
                 if f64::from(stated.0) / f64::from(stated.1) < widest - 1.0 {
+                    return false;
+                }
+            }
+        }
+        // FocalPlaneX/YResolution state the pixels
+        // per FocalPlaneResolutionUnit on the focal
+        // plane, so beside the pixel dimensions
+        // they state the sensor's width and height
+        // and its diagonal; FocalLengthIn35mmFilm
+        // states the focal length giving the same
+        // view on 35mm film (a 43.27mm diagonal),
+        // so beside a stated FocalLength it states
+        // that length scaled by 43.27 over the
+        // sensor diagonal. A stated equivalent
+        // more than double, or less than half, that
+        // scaled length states a sensor the focal
+        // plane tags deny; the allowance covers
+        // the width/diagonal convention, aspect
+        // crops, and rounding. Any side alone, an
+        // unknown (zero) equivalent, no stated
+        // unit (1), and a stated digital zoom past
+        // one (which an equivalent may or may not
+        // include) state as before.
+        if let (
+            Some(focal),
+            Some(width),
+            Some(height),
+            Some(plane_x),
+            Some(plane_y),
+            Some(unit),
+            Some(equiv),
+        ) = (
+            focal_length,
+            pixel_width,
+            pixel_height,
+            focal_plane_x,
+            focal_plane_y,
+            focal_plane_unit,
+            focal_length_35mm,
+        ) {
+            let unit_mm = match unit {
+                2 => 25.4,
+                3 => 10.0,
+                4 => 1.0,
+                5 => 0.001,
+                _ => 0.0,
+            };
+            let zoomed = digital_zoom.is_some_and(|(num, den)| num > den);
+            if unit_mm > 0.0 && equiv > 0 && !zoomed && width > 0 && height > 0 {
+                let sensor_width =
+                    width as f64 * f64::from(plane_x.1) / f64::from(plane_x.0) * unit_mm;
+                let sensor_height =
+                    height as f64 * f64::from(plane_y.1) / f64::from(plane_y.0) * unit_mm;
+                let diagonal = sensor_width.hypot(sensor_height);
+                let scaled =
+                    f64::from(focal.0) / f64::from(focal.1) * (36.0f64).hypot(24.0) / diagonal;
+                let equiv = f64::from(equiv);
+                if equiv > 2.0 * scaled || equiv < 0.5 * scaled {
                     return false;
                 }
             }
@@ -4803,6 +4913,27 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 .is_some_and(|stated| far(stated, &[3127, 3290]))
         {
             return false;
+        }
+    }
+    // ColorSpace 1 (sRGB) and 2 (Adobe RGB) each
+    // define a gamma of 2.2 (the sRGB transfer
+    // curve's stated approximation, Adobe RGB's
+    // exact value), and Gamma states the image's
+    // coefficient gamma, so beside either colour
+    // space a stated gamma more than a half from
+    // 2.2 states a transfer curve that colour
+    // space denies. Either alone, 2.2 beside
+    // either, any gamma beside uncalibrated
+    // (0xFFFF), and a gamma exactly a half away
+    // state as before.
+    if color_space.is_some_and(|space| matches!(space, 1 | 2)) {
+        if let Some((num, den)) = gamma_value {
+            // |num/den - 11/5| > 1/2, exactly, so a
+            // half itself states.
+            let diff = (10 * u128::from(num)).abs_diff(22 * u128::from(den));
+            if diff > 5 * u128::from(den) {
+                return false;
+            }
         }
     }
     // ImageWidth/ImageLength state the main
@@ -49168,7 +49299,7 @@ mod proof223b_tests {
                 exif(
                     Some((35, 1)),
                     Some((3600, 2400)),
-                    Some(((100, 1), (100, 1))),
+                    Some(((1000, 1), (1000, 1))),
                     Some(3),
                     None,
                     Some(35),
@@ -49243,7 +49374,7 @@ mod proof223b_tests {
                 exif(
                     Some((35, 1)),
                     Some((3600, 2400)),
-                    Some(((100, 1), (100, 1))),
+                    Some(((1000, 1), (1000, 1))),
                     Some(3),
                     None,
                     Some(200),
