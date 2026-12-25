@@ -302,8 +302,14 @@ impl AgentApi {
             confirmed,
             now,
         )?;
-        // Future timestamps count too: alternating caller clocks
-        // must not erase the rate window.
+        // Clamp caller clock into the sane range so a
+        // future-dated post cannot poison the rate window
+        // for all subsequent real timestamps.
+        let wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(now);
+        let now = crate::model::clamp_timestamp(now).min(wall.saturating_add(300));
         self.post_times.retain(|t| now.saturating_sub(*t) < 60);
         if self.post_times.len() >= MAX_AGENT_POSTS_PER_MINUTE {
             self.log(
@@ -325,6 +331,9 @@ impl AgentApi {
         new.source = crate::model::Source::Local;
         new.category = None;
         new.group_key = None;
+        new.transient = false;
+        new.suppress_sound = false;
+        new.sound_name = None;
         new.expires_in_secs = match new.expires_in_secs {
             Some(secs) if secs > 0 => Some(secs.min(7 * 24 * 3600)),
             _ => None,
@@ -630,14 +639,31 @@ impl AgentApi {
             );
             return Err(e);
         }
+        // An empty/whitespace name would create a row the
+        // store drops on reload, silently un-blocking the
+        // app; fall back to the id as display name.
+        let app_name_owned;
+        let app_name = if crate::model::sanitize_text(app_name, 60, false).is_empty() {
+            app_name_owned = app_id.clone();
+            &app_name_owned
+        } else {
+            app_name
+        };
         let mut dropped = 0usize;
         if field == "digest" {
-            // Validated above (id, table room); drops queued
-            // entries when opting out.
-            dropped = self
-                .center
-                .set_app_digest(&app_id, app_name, value)
-                .unwrap_or(0);
+            match self.center.set_app_digest(&app_id, app_name, value) {
+                Ok(n) => dropped = n,
+                Err(e) => {
+                    self.log(
+                        now,
+                        "set_app_permission",
+                        format!("refused: {e}"),
+                        false,
+                        "no state changed",
+                    );
+                    return Err(e);
+                }
+            }
         } else {
             let perm = self.center.permission_mut(&app_id, app_name);
             match field {
@@ -1265,5 +1291,29 @@ mod tests {
         assert!(api.audit().iter().any(|a| !a.ok));
         // Health is read-gated.
         assert!(api.health(NOW).is_err());
+    }
+
+    #[test]
+    fn empty_name_block_survives_and_agent_post_strips_transient_sound() {
+        let perms = AgentPermissions {
+            can_post: true,
+            can_manage_permissions: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = AgentApi::new(Center::default(), perms);
+        api.set_app_permission("mail", "  ", "allowed", false, true, NOW)
+            .unwrap();
+        let perm = api.center.permission("mail").unwrap();
+        assert!(!perm.allowed && !perm.app_name.is_empty());
+        let text = crate::persist::serialize(&api.center);
+        let loaded = crate::persist::deserialize(&text).unwrap();
+        assert!(!loaded.permission("mail").unwrap().allowed);
+        let mut fake = NewNotification::new("x", "y", "Hi", "b");
+        fake.transient = true;
+        fake.suppress_sound = true;
+        fake.sound_name = Some("../../etc/passwd".into());
+        let out = api.post(fake, true, NOW).unwrap();
+        let item = api.center.get(out.id.unwrap()).unwrap();
+        assert!(!item.transient && item.sound_name.is_none());
     }
 }

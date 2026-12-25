@@ -642,7 +642,7 @@ fn parse_tzif_block(
             if at <= prev_at {
                 return Err("TZif leap transitions not increasing".into());
             }
-            if (correction - prev_corr).abs() != 1 {
+            if (i64::from(correction) - i64::from(prev_corr)).abs() != 1 {
                 return Err("TZif leap correction does not step by one".into());
             }
         }
@@ -903,11 +903,23 @@ pub fn zoneinfo_roots() -> Vec<PathBuf> {
 }
 
 fn read_tzif_file(path: &Path) -> Option<TimeZone> {
-    let meta = std::fs::metadata(path).ok()?;
+    // Open once and read bounded from the handle: a file
+    // swapped/grown after a metadata check (or a FIFO)
+    // must not allocate unbounded or block forever.
+    let mut file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > MAX_TZIF_BYTES as u64 {
         return None;
     }
-    let bytes = std::fs::read(path).ok()?;
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(MAX_TZIF_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_TZIF_BYTES {
+        return None;
+    }
     TimeZone::parse_tzif(&bytes).ok()
 }
 

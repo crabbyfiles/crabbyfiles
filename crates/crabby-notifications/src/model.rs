@@ -306,10 +306,12 @@ impl SoundDecision {
     pub fn label(&self) -> String {
         match self {
             SoundDecision::Play(Some(name)) => {
-                format!("Sound allowed ({name})")
+                format!("Sound allowed ({})", sanitize_text(name, 128, false))
             }
             SoundDecision::Play(None) => "Sound allowed".into(),
-            SoundDecision::Silent(why) => format!("No sound ({why})"),
+            SoundDecision::Silent(why) => {
+                format!("No sound ({})", sanitize_text(why, 128, false))
+            }
         }
     }
 }
@@ -491,8 +493,12 @@ impl Delivery {
     pub fn label(&self) -> String {
         match self {
             Delivery::Banner => "Banner shown".into(),
-            Delivery::Silent(why) => format!("Delivered silently ({why})"),
-            Delivery::Suppressed(why) => format!("Suppressed ({why})"),
+            Delivery::Silent(why) => {
+                format!("Delivered silently ({})", sanitize_text(why, 128, false))
+            }
+            Delivery::Suppressed(why) => {
+                format!("Suppressed ({})", sanitize_text(why, 128, false))
+            }
         }
     }
     pub fn is_banner(&self) -> bool {
@@ -785,6 +791,28 @@ impl Default for Center {
     }
 }
 
+fn sanitize_item_sound(item: &mut Notification) {
+    item.sound_name = item
+        .sound_name
+        .as_deref()
+        .map(|n| sanitize_text(n, 128, false))
+        .filter(|n| !n.is_empty());
+    item.sound = match std::mem::replace(&mut item.sound, SoundDecision::Play(None)) {
+        SoundDecision::Play(name) => SoundDecision::Play(
+            name.map(|n| sanitize_text(&n, 128, false))
+                .filter(|n| !n.is_empty()),
+        ),
+        SoundDecision::Silent(why) => {
+            let why = sanitize_text(&why, 128, false);
+            SoundDecision::Silent(if why.is_empty() {
+                "silenced".into()
+            } else {
+                why
+            })
+        }
+    };
+}
+
 impl Center {
     /// Effective inbox cap: caller-set `max_items` clamped into
     /// `1..=MAX_ITEMS_CEILING`.
@@ -842,6 +870,7 @@ impl Center {
                 .as_deref()
                 .map(|g| sanitize_text(g, 128, false))
                 .filter(|g| !g.is_empty());
+            sanitize_item_sound(&mut item);
             item.actions = sanitize_actions(std::mem::take(&mut item.actions));
             item.created_unix = clamp_timestamp(item.created_unix);
             item.expires_unix = item.expires_unix.map(clamp_timestamp);
@@ -1418,24 +1447,39 @@ impl Center {
     /// merge): summarizing a notification the inbox no longer
     /// holds would send the user looking for nothing.
     pub(crate) fn prune_digest_to_live(&mut self) {
-        let live: std::collections::HashSet<u64> = self.items.iter().map(|n| n.id).collect();
+        // Rebuild each entry from its live item: a crafted
+        // store row must not banner a forged title/app/urgency
+        // for an item that was read, transient, or opted out.
         let kept: Vec<DigestEntry> = self
             .digest
             .entries()
             .iter()
-            .filter(|e| {
-                live.contains(&e.notification_id)
-                    && e.app_id != DIGEST_APP_ID
-                    && !self.permission(&e.app_id).is_some_and(|p| !p.digest)
+            .filter_map(|e| {
+                let item = self.items.iter().find(|n| n.id == e.notification_id)?;
+                if item.read
+                    || item.transient
+                    || item.app_id == DIGEST_APP_ID
+                    || self.permission(&item.app_id).is_some_and(|p| !p.digest)
+                {
+                    return None;
+                }
+                Some(DigestEntry {
+                    notification_id: item.id,
+                    app_id: item.app_id.clone(),
+                    app_name: item.app_name.clone(),
+                    title: item.title.clone(),
+                    urgency: item.urgency,
+                    // A queued time far after creation is a
+                    // crafted pin; clamp it to creation.
+                    queued_unix: e
+                        .queued_unix
+                        .min(item.created_unix.saturating_add(7 * 24 * 3600)),
+                })
             })
-            .cloned()
             .collect();
-        if kept.len() != self.digest.len() {
+        if kept != self.digest.entries() {
             let policy = self.digest.policy;
             self.digest = DigestQueue::new(policy);
-            // Entries were already sanitized when queued;
-            // restore with their own queued time as "now" so
-            // the future-pin does not move them.
             let now = kept.iter().map(|e| e.queued_unix).max().unwrap_or(0);
             self.digest.restore(kept, now);
         }
@@ -1762,6 +1806,7 @@ impl Center {
             n.app_name = sanitize_text(&n.app_name, 60, false);
             n.title = sanitize_text(&n.title, MAX_TITLE_CHARS, false);
             n.body = sanitize_text(&n.body, MAX_BODY_CHARS, true);
+            sanitize_item_sound(n);
             n.actions = sanitize_actions(std::mem::take(&mut n.actions));
             n.category = n
                 .category

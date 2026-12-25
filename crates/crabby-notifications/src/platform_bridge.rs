@@ -201,8 +201,21 @@ pub fn strip_markup(body: &str) -> String {
     // instead of swallowing the rest of the body.
     let chars: Vec<char> = body.chars().take(16_384).collect();
     let mut out = String::new();
+    let mut out_chars = 0usize;
+    // Precompute close-tag positions once: rescanning the
+    // remainder for every unclosed tag was quadratic.
+    let mut close_at: std::collections::HashMap<String, usize> = Default::default();
+    for name in ["b", "i", "u", "a"] {
+        let close: Vec<char> = format!("</{name}>").chars().collect();
+        if let Some(pos) = chars
+            .windows(close.len())
+            .rposition(|w| w == close.as_slice())
+        {
+            close_at.insert(name.to_string(), pos);
+        }
+    }
     let mut i = 0usize;
-    while i < chars.len() && out.chars().count() < 8192 {
+    while i < chars.len() && out_chars < 8192 {
         match chars[i] {
             '<' => {
                 // Try to recognise one known tag starting here.
@@ -235,16 +248,18 @@ pub fn strip_markup(body: &str) -> String {
                 }
                 // Non-void tags must be paired: an unclosed
                 // `<b>` is sender text, not markup to strip.
-                let paired = name == "img" || chars[i + 1] == '/' || {
-                    let close: Vec<char> = format!("</{name}>").chars().collect();
-                    chars[k + 1..]
-                        .windows(close.len())
-                        .any(|w| w == close.as_slice())
-                };
+                // Only a closed tag can be paired; an
+                // unterminated tag (or trailing '<') is text.
+                // Indexing past it panicked on hostile bodies.
+                let paired = closed
+                    && (name == "img"
+                        || chars.get(i + 1) == Some(&'/')
+                        || close_at.get(&name).is_some_and(|&pos| pos > k));
                 if closed && paired {
                     i = k + 1;
                 } else {
                     out.push('<');
+                    out_chars += 1;
                     i += 1;
                 }
             }
@@ -297,16 +312,19 @@ pub fn strip_markup(body: &str) -> String {
                 match decoded {
                     Some(c) => {
                         out.push(c);
+                        out_chars += 1;
                         i = j + 1;
                     }
                     None => {
                         out.push('&');
+                        out_chars += 1;
                         i += 1;
                     }
                 }
             }
             c => {
                 out.push(c);
+                out_chars += 1;
                 i += 1;
             }
         }
@@ -919,5 +937,17 @@ mod proof177_tests {
         assert_eq!(strip_markup("&#x202e;evil"), "&#x202e;evil");
         assert_eq!(strip_markup("&#0;"), "&#0;");
         assert_eq!(strip_markup("&#x110000;"), "&#x110000;");
+    }
+
+    #[test]
+    fn strip_markup_unterminated_tag_is_text_not_panic() {
+        for body in ["<", "<b", "<b ", "<a href=\"x\"", "x <", "</", "<i"] {
+            assert_eq!(strip_markup(body), body, "{body:?}");
+        }
+        // Mutation sweep over tag-like bodies: never panics.
+        let seed = "<b>hi</b> <a href=\"x\">y</a> &amp; <img src=z>";
+        for i in 0..seed.len() {
+            let _ = strip_markup(&seed[..i]);
+        }
     }
 }

@@ -486,6 +486,16 @@ pub fn plan_playback_with(
     theme: Option<&Path>,
     temp_wav: &Path,
 ) -> Option<PlayPlan> {
+    // Fields are public; re-validate hand-built values so
+    // volume/device cannot exceed the documented grammar.
+    let normalized = SoundSettings {
+        volume_percent: settings.volume_percent.min(100),
+        output_device: settings
+            .output_device
+            .clone()
+            .filter(|d| valid_output_device(d)),
+    };
+    let settings = &normalized;
     let volume = settings.volume_percent;
     // paplay volume is 0..=65536 (PA_VOLUME_NORM).
     let paplay_volume = (volume as u32 * 65536 + 50) / 100;
@@ -770,7 +780,23 @@ fn spawn_plan(plan: &PlayPlan) -> Result<std::process::Child, String> {
     if let Some((path, bytes)) = &plan.temp_file {
         write_temp_wav(path, bytes)?;
     }
-    let mut cmd = std::process::Command::new(&plan.program);
+    // Resolve bare names through the trusted PATH probe
+    // (absolute entries only): spawning the bare name would
+    // re-search PATH with execvp semantics, where an empty
+    // or "." entry trusts the current directory.
+    let program_path;
+    let program: &std::ffi::OsStr = if plan.program.contains('/') || plan.program.contains('\\') {
+        std::ffi::OsStr::new(&plan.program)
+    } else {
+        match find_in_path(&plan.program) {
+            Some(resolved) => {
+                program_path = resolved;
+                program_path.as_os_str()
+            }
+            None => return Err(format!("player {} not found in trusted PATH", plan.program)),
+        }
+    };
+    let mut cmd = std::process::Command::new(program);
     cmd.args(&plan.args)
         .stdin(if plan.stdin_pcm.is_some() {
             std::process::Stdio::piped()
