@@ -18321,6 +18321,49 @@ fn chunked_body_complete(data: &[u8]) -> bool {
     }
 }
 
+/// The one Content-Length a response's fields declare, if
+/// any. Content-Length is 1*DIGIT (RFC 9110 section 8.6),
+/// and a response carrying conflicting values -- separate
+/// fields or one comma list -- is invalid framing a
+/// recipient must reject (RFC 9112 section 6.3), never
+/// resolve by taking the first. An unparseable value
+/// likewise must not fall through to "no framing", which
+/// would deliver every byte after the head (a smuggled
+/// second response included) as this body. Identical
+/// duplicates are deduplicated, as RFC 9112 allows. Shared
+/// by `parse_http_response` and `response_complete` so the
+/// read loop can never frame by a different length than
+/// the parser delivers: a bare-integer scan there would
+/// wait for EOF on an identical list (`5, 5`) the parser
+/// accepts, and keep waiting on a conflicting or invalid
+/// length the parser rejects from the head alone.
+fn validated_content_length<'a>(
+    values: impl Iterator<Item = &'a str>,
+) -> FetchResult<Option<usize>> {
+    let mut content_length: Option<usize> = None;
+    for value in values {
+        for part in value.split(',') {
+            let part = part.trim();
+            let len = if !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) {
+                part.parse::<usize>().ok()
+            } else {
+                None
+            }
+            .ok_or_else(|| FetchError::Io(format!("invalid Content-Length: {value:?}")))?;
+            match content_length {
+                None => content_length = Some(len),
+                Some(prev) if prev == len => {}
+                Some(prev) => {
+                    return Err(FetchError::Io(format!(
+                        "conflicting Content-Length values: {prev} and {len}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(content_length)
+}
+
 /// Is `raw` a complete HTTP response (headers plus a body that
 /// satisfies Content-Length or the chunked terminator)?
 fn response_complete(raw: &[u8]) -> bool {
@@ -18341,19 +18384,38 @@ fn response_complete(raw: &[u8]) -> bool {
         }
         break (split, head, status);
     };
+    // Field lines only, never the status line: a version
+    // token spelled like a framing field
+    // (`Transfer-Encoding:chunked 200 OK`) is not a field
+    // the parser sees, so it must not frame the read either.
     // A malformed field line (obs-fold, whitespace before
     // the colon, no colon, control bytes) is decided by the
     // head alone, exactly like an unsupported coding below:
     // stop reading so `parse_http_response` can reject it
     // instead of waiting for a body framed by a field it
     // will not honour, or for EOF on a keep-alive socket.
-    if head
-        .lines()
-        .skip(1)
-        .any(|line| parse_field_line(line).is_none())
-    {
-        return true;
+    let mut fields: Vec<(&str, &str)> = Vec::new();
+    for line in head.lines().skip(1) {
+        match parse_field_line(line) {
+            Some(field) => fields.push(field),
+            None => return true,
+        }
     }
+    // Same Content-Length validation as the parser, even
+    // beside chunked Transfer-Encoding or a bodyless
+    // status (the parser validates the length it then
+    // ignores): an invalid or conflicting length is
+    // decided by the head alone, so stop reading for the
+    // rejection instead of waiting on framing that means
+    // nothing.
+    let content_length =
+        match validated_content_length(fields.iter().filter_map(|(name, value)| {
+            name.eq_ignore_ascii_case("content-length")
+                .then_some(*value)
+        })) {
+            Ok(len) => len,
+            Err(_) => return true,
+        };
     // 101/204/304 end at the empty line whatever framing
     // headers claim (RFC 9112 section 6.3); a 304's
     // Content-Length is the would-be length, not wire bytes.
@@ -18365,33 +18427,22 @@ fn response_complete(raw: &[u8]) -> bool {
     // over the actual Transfer-Encoding fields: "chunked"
     // inside some other field's value is not framing, and a
     // lookalike coding (`chunked2`) is not chunked either.
-    let framing = transfer_framing(head.lines().filter_map(|line| {
-        let (name, value) = parse_field_line(line)?;
+    let framing = transfer_framing(fields.iter().filter_map(|(name, value)| {
         name.eq_ignore_ascii_case("transfer-encoding")
-            .then_some(value)
+            .then_some(*value)
     }));
     match framing {
-        TransferFraming::Chunked => {
-            return chunked_body_complete(&raw[split + 4..]);
-        }
+        TransferFraming::Chunked => chunked_body_complete(&raw[split + 4..]),
         // The head alone decides this response is rejected;
         // stop reading so the parser can say so instead of
         // waiting for EOF or a terminator that means nothing
         // under an unsupported coding.
-        TransferFraming::Unsupported(_) => return true,
-        TransferFraming::Absent => {}
+        TransferFraming::Unsupported(_) => true,
+        // No transfer coding: the validated Content-Length
+        // frames the body, and with no framing headers only
+        // EOF completes the response.
+        TransferFraming::Absent => content_length.is_some_and(|len| body_len >= len),
     }
-    for line in head.lines() {
-        if let Some((name, value)) = parse_field_line(line) {
-            if name.eq_ignore_ascii_case("content-length") {
-                if let Ok(len) = value.parse::<usize>() {
-                    return body_len >= len;
-                }
-            }
-        }
-    }
-    // No framing headers: only EOF completes the response.
-    false
 }
 
 #[derive(Debug)]
@@ -18464,42 +18515,14 @@ pub fn parse_http_response(raw: &[u8]) -> FetchResult<HttpResponse> {
         headers.push((name.to_string(), value.to_string()));
     }
     let mut body = raw[split + 4..].to_vec();
-    // Content-Length is 1*DIGIT (RFC 9110 section 8.6), and a
-    // response carrying conflicting values -- separate fields
-    // or one comma list -- is invalid framing a recipient must
-    // reject (RFC 9112 section 6.3), never resolve by taking
-    // the first. An unparseable value likewise must not fall
-    // through to "no framing", which would deliver every byte
-    // after the head (a smuggled second response included) as
-    // this body. Identical duplicates are deduplicated, as
-    // RFC 9112 allows. Validated even beside chunked
-    // Transfer-Encoding: CL+TE is the classic smuggling shape,
-    // and only a well-formed, self-consistent CL may ride
-    // along ignored.
-    let mut content_length: Option<usize> = None;
-    for (name, value) in &headers {
-        if !name.eq_ignore_ascii_case("content-length") {
-            continue;
-        }
-        for part in value.split(',') {
-            let part = part.trim();
-            let len = if !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) {
-                part.parse::<usize>().ok()
-            } else {
-                None
-            }
-            .ok_or_else(|| FetchError::Io(format!("invalid Content-Length: {value:?}")))?;
-            match content_length {
-                None => content_length = Some(len),
-                Some(prev) if prev == len => {}
-                Some(prev) => {
-                    return Err(FetchError::Io(format!(
-                        "conflicting Content-Length values: {prev} and {len}"
-                    )));
-                }
-            }
-        }
-    }
+    // Validated even beside chunked Transfer-Encoding:
+    // CL+TE is the classic smuggling shape, and only a
+    // well-formed, self-consistent CL may ride along
+    // ignored (see `validated_content_length`).
+    let content_length = validated_content_length(headers.iter().filter_map(|(name, value)| {
+        name.eq_ignore_ascii_case("content-length")
+            .then_some(value.as_str())
+    }))?;
     if status == 101 || status == 204 || status == 304 {
         // Bodyless final statuses (RFC 9112 section 6.3):
         // framing headers do not describe wire bytes here, and
@@ -19857,6 +19880,64 @@ mod tests {
             let resp = parse_http_response(raw.as_bytes()).unwrap();
             assert_eq!(resp.body, b"hello", "{head}");
         }
+    }
+
+    #[test]
+    fn response_complete_content_length_agrees_with_parser() {
+        // Whitespace before the colon is already consistent:
+        // the shared strict field-line grammar makes the
+        // parser reject it and the read loop stop at the head
+        // so that rejection is prompt.
+        assert!(
+            parse_http_response(b"HTTP/1.1 200 OK\r\nContent-Length : 5\r\n\r\nhello").is_err()
+        );
+        assert!(response_complete(
+            b"HTTP/1.1 200 OK\r\nContent-Length : 5\r\n\r\n"
+        ));
+        // The completion check must see the same Content-Length
+        // the parser delivers. An identical comma list is one
+        // deduplicated length to the parser, so five body bytes
+        // complete it; reading only a bare-integer first field
+        // would wait for EOF on a keep-alive connection.
+        assert!(response_complete(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5, 5\r\n\r\nhello"
+        ));
+        assert!(!response_complete(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5, 5\r\n\r\nhel"
+        ));
+        // Invalid or conflicting lengths are decided by the
+        // head alone, like a malformed field line: stop reading
+        // so the parser rejects them instead of waiting for a
+        // body framed by a length it will not honour. That
+        // holds beside chunked Transfer-Encoding too, where
+        // the parser still validates the length it ignores.
+        for raw in [
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 44\r\nContent-Length: 5\r\n\r\nhello"[..],
+            b"HTTP/1.1 200 OK\r\nContent-Length: +5\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5x\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length:\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999999999\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5x\r\n\r\n",
+        ] {
+            assert!(parse_http_response(raw).is_err(), "{raw:?}");
+            assert!(response_complete(raw), "{raw:?}");
+        }
+        // The status line is not a field line: a version token
+        // spelled like a Transfer-Encoding field must not make
+        // the read loop stop early (unsupported coding) on a
+        // response the parser frames by Content-Length, or a
+        // still-arriving body is delivered truncated.
+        assert!(!response_complete(
+            b"Transfer-Encoding:chunked 200 OK\r\nContent-Length: 5\r\n\r\nhel"
+        ));
+        let resp = parse_http_response(
+            b"Transfer-Encoding:chunked 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+        )
+        .unwrap();
+        assert_eq!(resp.body, b"hello");
+        assert!(response_complete(
+            b"Transfer-Encoding:chunked 200 OK\r\nContent-Length: 5\r\n\r\nhello"
+        ));
     }
 
     #[test]
