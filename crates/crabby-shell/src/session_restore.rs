@@ -1007,6 +1007,8 @@ impl SavedSession {
                             let app = sanitize_snapshot_text(&raw, MAX_APP_ID_CHARS);
                             if app.is_empty() {
                                 errors.push(format!("line {n}: empty mru app id"));
+                            } else if s.mru_apps.contains(&app) {
+                                errors.push(format!("line {n}: duplicate mru app id"));
                             } else {
                                 s.mru_apps.push(app);
                             }
@@ -1064,7 +1066,14 @@ impl SavedSession {
                             let mut w = SavedWindow::new(&app_id, ws, geometry);
                             w.title = sanitize_snapshot_text(&title_raw, MAX_TITLE_CHARS);
                             w.monitor_name = sanitize_snapshot_text(&monitor_raw, 64);
-                            w.scale_milli = scale.clamp(500, 4000);
+                            // Out-of-range scale is corrupt
+                            // (proof32), never clamped to a
+                            // plausible value.
+                            if !(500..=4000).contains(&scale) {
+                                errors.push(format!("line {n}: scale out of range"));
+                                continue;
+                            }
+                            w.scale_milli = scale;
                             w.state = state;
                             w.sticky = match f[8] {
                                 "0" => false,
@@ -1076,6 +1085,12 @@ impl SavedSession {
                             };
                             w.focus_rank = rank;
                             w.crash_count = crashes;
+                            // Crash count and last-crash time
+                            // must agree (proof32).
+                            if (crashes == 0) != (f[11] == "-") {
+                                errors.push(format!("line {n}: crash count/time incoherent"));
+                                continue;
+                            }
                             w.last_crash_at = if f[11] == "-" {
                                 None
                             } else {
@@ -1111,7 +1126,19 @@ impl SavedSession {
                                 .iter()
                                 .map(|d| sanitize_snapshot_text(d, MAX_APP_ID_CHARS))
                                 .collect();
-                            if w.depends_on.iter().any(|d| d.is_empty()) {
+                            // No empty, duplicate, or self
+                            // dependencies (proof32).
+                            let mut seen_deps: Vec<&str> = Vec::new();
+                            let deps_bad = w.depends_on.iter().any(|d| {
+                                d.is_empty()
+                                    || d == &w.app_id
+                                    || seen_deps.contains(&d.as_str())
+                                    || {
+                                        seen_deps.push(d.as_str());
+                                        false
+                                    }
+                            });
+                            if deps_bad {
                                 errors.push(format!("line {n}: bad depends-on list"));
                                 continue;
                             }
@@ -1867,9 +1894,8 @@ mod proof32_tests {
 
     #[test]
     fn proof32_session_duplicate_mru_and_self_dependency_refused() {
-        let dup_mru = format!(
-            "{SESSION_HEADER}\nsession\t1000\t1\t0\nmru\teditor\nmru\teditor\nend\n"
-        );
+        let dup_mru =
+            format!("{SESSION_HEADER}\nsession\t1000\t1\t0\nmru\teditor\nmru\teditor\nend\n");
         assert!(
             SavedSession::from_text(&dup_mru).is_err(),
             "duplicate MRU app accepted"

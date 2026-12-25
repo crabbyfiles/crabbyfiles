@@ -361,7 +361,7 @@ impl MonitorRef {
     pub fn label(&self) -> String {
         match self {
             Self::Primary => "primary monitor".into(),
-            Self::Index(i) => format!("monitor {}", i + 1),
+            Self::Index(i) => format!("monitor {}", i.saturating_add(1)),
             Self::Named(n) => format!("monitor {n:?}"),
         }
     }
@@ -491,6 +491,24 @@ impl Placement {
                 "placement for {:?} workspace {} out of range",
                 self.app_id, self.workspace
             ));
+        }
+        // Monitor index is bounded like workspace (proof32):
+        // a forged huge index is corrupt, not a monitor.
+        if let MonitorRef::Index(i) = self.monitor {
+            if i > 63 {
+                return Err(format!(
+                    "placement for {:?} monitor index {i} out of range",
+                    self.app_id
+                ));
+            }
+        }
+        if let MonitorRef::Named(n) = &self.monitor {
+            if n.trim().is_empty() || n.chars().any(char::is_control) {
+                return Err(format!(
+                    "placement for {:?} has invalid monitor name",
+                    self.app_id
+                ));
+            }
         }
         Ok(())
     }
@@ -1606,7 +1624,16 @@ fn export_layout_lines(layout: &WorkspaceLayout, out: &mut String) {
             esc(&p.app_id),
             p.title_contains
                 .as_ref()
-                .map(|t| esc(t))
+                .map(|t| {
+                    // A literal "-" must not collide with
+                    // the none sentinel (proof32).
+                    let e = esc(t);
+                    if e == "-" {
+                        "%2D".to_string()
+                    } else {
+                        e
+                    }
+                })
                 .unwrap_or_else(|| "-".into()),
             p.workspace,
             p.monitor.as_str(),
@@ -1868,7 +1895,7 @@ pub fn parse_layouts_text(text: &str) -> Result<Vec<WorkspaceLayout>, Vec<String
                     _ => errors.push(format!("line {lineno}: malformed placement fields")),
                 }
             }
-            "end" => match current.take() {
+            "end" if fields.len() == 1 => match current.take() {
                 Some(layout) => layouts.push(layout),
                 None => errors.push(format!("line {lineno}: 'end' without a layout")),
             },
@@ -2679,9 +2706,7 @@ mod proof32_tests {
             parse_layouts_text(&text).is_err(),
             "usize::MAX monitor index accepted (label would overflow)"
         );
-        let text = format!(
-            "{EXPORT_HEADER}\nlayout\tWork\t\t-\t100\t100\t-\t0\nend\tjunk\n"
-        );
+        let text = format!("{EXPORT_HEADER}\nlayout\tWork\t\t-\t100\t100\t-\t0\nend\tjunk\n");
         assert!(
             parse_layouts_text(&text).is_err(),
             "'end' with extra fields accepted"

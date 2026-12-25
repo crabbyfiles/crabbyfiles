@@ -672,11 +672,17 @@ pub fn parse_netsh_wlan(text: &str) -> (Option<String>, Option<bool>) {
     let mut name = None;
     let mut radio = None;
     let mut in_radio = false;
+    let mut seen_name = false;
     for line in text.lines() {
         let l = line.trim();
         if let Some((k, v)) = l.split_once(':') {
             match k.trim() {
-                "Name" if name.is_none() => {
+                // Only the first interface block is returned
+                // (proof32): a second adapter's State/Radio
+                // lines must not bleed into the first.
+                "Name" if seen_name => break,
+                "Name" => {
+                    seen_name = true;
                     let v = v.trim();
                     if valid_adapter_name(v) {
                         name = Some(v.to_string());
@@ -696,8 +702,15 @@ pub fn parse_netsh_wlan(text: &str) -> (Option<String>, Option<bool>) {
                 }
                 "State" => {
                     in_radio = false;
+                    // Only known states are definite
+                    // (proof32): garbage is unknown, never
+                    // radio-definitely-off.
                     if radio.is_none() {
-                        radio = Some(v.trim() == "connected");
+                        radio = match v.trim() {
+                            "connected" => Some(true),
+                            "disconnected" => Some(false),
+                            _ => None,
+                        };
                     }
                 }
                 _ => {

@@ -2795,23 +2795,45 @@ fn run_argv(
 
 /// Distro family from /etc/os-release text (ID + ID_LIKE).
 pub fn distro_family(os_release: &str) -> &'static str {
-    let mut id = String::new();
-    let mut like = String::new();
+    // First ID/ID_LIKE wins and matching is whole-token
+    // (proof32, mirroring parse_os_release): "research" is
+    // not arch, "notdebian" is not debian, and an appended
+    // duplicate ID cannot spoof the family.
+    let mut tokens: Vec<String> = Vec::new();
+    let (mut seen_id, mut seen_like) = (false, false);
     for line in os_release.lines() {
         if let Some(v) = line.strip_prefix("ID=") {
-            id = v.trim_matches('"').to_ascii_lowercase();
+            if !seen_id {
+                seen_id = true;
+                tokens.push(v.trim().trim_matches('"').to_ascii_lowercase());
+            }
         } else if let Some(v) = line.strip_prefix("ID_LIKE=") {
-            like = v.trim_matches('"').to_ascii_lowercase();
+            if !seen_like {
+                seen_like = true;
+                tokens.extend(
+                    v.trim()
+                        .trim_matches('"')
+                        .to_ascii_lowercase()
+                        .split_whitespace()
+                        .map(str::to_string),
+                );
+            }
         }
     }
-    let all = format!("{id} {like}");
-    if all.contains("debian") || all.contains("ubuntu") {
+    let has = |names: &[&str]| tokens.iter().any(|t| names.contains(&t.as_str()));
+    if has(&["debian", "ubuntu"]) {
         "debian"
-    } else if all.contains("fedora") || all.contains("rhel") || all.contains("centos") {
+    } else if has(&["fedora", "rhel", "centos"]) {
         "fedora"
-    } else if all.contains("arch") || all.contains("manjaro") {
+    } else if has(&["arch", "manjaro"]) {
         "arch"
-    } else if all.contains("suse") {
+    } else if has(&[
+        "suse",
+        "opensuse",
+        "opensuse-leap",
+        "opensuse-tumbleweed",
+        "sles",
+    ]) {
         "suse"
     } else {
         "unknown"
@@ -4353,7 +4375,10 @@ mod proof32_tests {
             "debian",
             "appended duplicate ID spoofed the family"
         );
-        assert_eq!(distro_family("ID=opensuse-leap\nID_LIKE=\"suse\"\n"), "suse");
+        assert_eq!(
+            distro_family("ID=opensuse-leap\nID_LIKE=\"suse\"\n"),
+            "suse"
+        );
         assert_eq!(distro_family("ID=arch\n"), "arch");
     }
 }

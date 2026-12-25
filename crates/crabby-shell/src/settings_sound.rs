@@ -2705,17 +2705,31 @@ pub fn parse_pactl_info(text: &str) -> PactlInfo {
     info
 }
 
-fn parse_percent_token(text: &str) -> Option<u16> {
-    // First "NN%" in the text.
+/// Volume from a `pactl list` Volume line (proof32): every
+/// channel percent must be canonical, in range, and in
+/// agreement — mirroring the get-sink-volume parser — else
+/// unknown. A 999% channel is never clamped to 150 and a
+/// 0% second channel never hides behind the first.
+fn parse_pactl_list_volume(text: &str) -> Option<Volume> {
+    let mut agreed: Option<u16> = None;
     for token in text.split(|c: char| c.is_whitespace() || c == '/' || c == ',') {
         let token = token.trim().trim_matches(['[', ']']);
-        if let Some(num) = token.strip_suffix('%') {
-            if let Ok(p) = num.parse::<u16>() {
-                return Some(p);
-            }
+        let Some(num) = token.strip_suffix('%') else {
+            continue;
+        };
+        if num.is_empty()
+            || !num.bytes().all(|b| b.is_ascii_digit())
+            || (num.len() > 1 && num.starts_with('0'))
+        {
+            return None;
         }
+        let p: u16 = num.parse().ok()?;
+        if p > 150 || agreed.is_some_and(|a| a != p) {
+            return None;
+        }
+        agreed = Some(p);
     }
-    None
+    agreed.map(Volume::new)
 }
 
 /// Parse `pactl list sinks` / `pactl list sources` (long form).
@@ -2723,6 +2737,10 @@ fn parse_percent_token(text: &str) -> Option<u16> {
 pub fn parse_pactl_list(text: &str, direction: Direction) -> Vec<VolumeReading> {
     let mut out: Vec<VolumeReading> = Vec::new();
     let mut current: Option<VolumeReading> = None;
+    let mut seen_mute = false;
+    let mut seen_volume = false;
+    let mut mute_poisoned = false;
+    let mut volume_poisoned = false;
     let flush = |current: &mut Option<VolumeReading>, out: &mut Vec<VolumeReading>| {
         if let Some(reading) = current.take() {
             if !reading.name.is_empty() {
@@ -2734,6 +2752,10 @@ pub fn parse_pactl_list(text: &str, direction: Direction) -> Vec<VolumeReading> 
         let trimmed = line.trim();
         if trimmed.starts_with("Sink #") || trimmed.starts_with("Source #") {
             flush(&mut current, &mut out);
+            seen_mute = false;
+            seen_volume = false;
+            mute_poisoned = false;
+            volume_poisoned = false;
             current = Some(VolumeReading {
                 name: String::new(),
                 description: None,
@@ -2752,12 +2774,47 @@ pub fn parse_pactl_list(text: &str, direction: Direction) -> Vec<VolumeReading> 
         if let Some((key, value)) = trimmed.split_once(':') {
             let value = value.trim();
             match key.trim() {
-                "Name" => reading.name = value.to_string(),
-                "Description" => reading.description = Some(value.to_string()),
-                "Mute" => reading.muted = parse_bool(value),
+                "Name" => {
+                    if reading.name.is_empty() {
+                        reading.name = value.to_string();
+                    }
+                }
+                "Description" => {
+                    if reading.description.is_none() {
+                        reading.description = Some(value.to_string());
+                    }
+                }
+                // Duplicate Mute/Volume lines are
+                // contradictory (proof32): unknown, never
+                // last-wins.
+                "Mute" => {
+                    let parsed = parse_bool(value);
+                    reading.muted = if seen_mute && reading.muted != parsed {
+                        None
+                    } else {
+                        parsed
+                    };
+                    seen_mute = true;
+                    if reading.muted.is_none() {
+                        mute_poisoned = true;
+                    }
+                    if mute_poisoned {
+                        reading.muted = None;
+                    }
+                }
                 "Volume" => {
-                    if let Some(p) = parse_percent_token(value) {
-                        reading.volume = Some(Volume::new(p));
+                    let parsed = parse_pactl_list_volume(value);
+                    reading.volume = if seen_volume && reading.volume != parsed {
+                        None
+                    } else {
+                        parsed
+                    };
+                    seen_volume = true;
+                    if reading.volume.is_none() {
+                        volume_poisoned = true;
+                    }
+                    if volume_poisoned {
+                        reading.volume = None;
                     }
                 }
                 "Sample Specification" => {
@@ -7356,8 +7413,16 @@ mod proof32_tests {
             "Sink #1\n\tName: evil\n\tMute: no\n\tMute: yes\n\tVolume: front-left: 1 / 60% / 0 dB\n\tVolume: front-left: 1 / 10% / 0 dB\n",
             Direction::Output,
         );
-        assert_eq!(s[0].volume, None, "duplicate Volume lines last-won: {:?}", s[0]);
-        assert_eq!(s[0].muted, None, "duplicate Mute lines last-won: {:?}", s[0]);
+        assert_eq!(
+            s[0].volume, None,
+            "duplicate Volume lines last-won: {:?}",
+            s[0]
+        );
+        assert_eq!(
+            s[0].muted, None,
+            "duplicate Mute lines last-won: {:?}",
+            s[0]
+        );
         let s = parse_pactl_list(
             "Sink #1\n\tName: real\n\tMute: no\n\tVolume: front-left: 1 / 60% / -13 dB, front-right: 1 / 60% / -13 dB\n",
             Direction::Output,

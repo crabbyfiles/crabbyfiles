@@ -177,7 +177,8 @@ str_enum!(
     (Wpa3, "wpa3"),
     (Wpa2Wpa3, "wpa2-wpa3"),
     (Wpa2Enterprise, "wpa2-enterprise"),
-    (Wpa3Enterprise, "wpa3-enterprise")
+    (Wpa3Enterprise, "wpa3-enterprise"),
+    (Unknown, "unknown")
 );
 str_enum!(
     MacRandomization,
@@ -228,8 +229,13 @@ str_enum!(
 
 impl WifiSecurity {
     /// WEP/open networks deserve a warning in the UI, not silent parity.
+    /// Unknown (proof32) warns too: unrecognized security is
+    /// never presented as a known-strong scheme.
     pub fn is_weak(self) -> bool {
-        matches!(self, WifiSecurity::Open | WifiSecurity::Wep)
+        matches!(
+            self,
+            WifiSecurity::Open | WifiSecurity::Wep | WifiSecurity::Unknown
+        )
     }
 }
 
@@ -3774,23 +3780,39 @@ pub fn split_nmcli_terse(line: &str) -> Vec<String> {
 }
 
 fn security_from_nmcli(s: &str) -> WifiSecurity {
+    // Whole-token matching (proof32): garbage SECURITY is
+    // Unknown, never WPA2 by fallthrough, and a suffixed
+    // token (WPA2FOO) is not the scheme it prefixes.
     let up = s.to_ascii_uppercase();
-    if up.is_empty() || up == "--" {
-        WifiSecurity::Open
-    } else if up.contains("802.1X") {
-        if up.contains("WPA3") {
+    let tokens: Vec<&str> = up.split_whitespace().collect();
+    if tokens.is_empty() || tokens == ["--"] {
+        return WifiSecurity::Open;
+    }
+    const KNOWN: [&str; 7] = ["WPA1", "WPA2", "WPA3", "WEP", "802.1X", "SAE", "--"];
+    if tokens.iter().any(|t| !KNOWN.contains(t)) {
+        return WifiSecurity::Unknown;
+    }
+    let has = |t: &str| tokens.contains(&t);
+    if has("802.1X") {
+        if has("WPA3") {
             WifiSecurity::Wpa3Enterprise
-        } else {
+        } else if has("WPA2") || has("WPA1") {
             WifiSecurity::Wpa2Enterprise
+        } else {
+            WifiSecurity::Unknown
         }
-    } else if up.contains("WPA3") && up.contains("WPA2") {
+    } else if has("WPA3") && has("WPA2") {
         WifiSecurity::Wpa2Wpa3
-    } else if up.contains("WPA3") || up.contains("SAE") {
+    } else if has("WPA3") || has("SAE") {
         WifiSecurity::Wpa3
-    } else if up.contains("WEP") && !up.contains("WPA") {
+    } else if has("WPA2") {
+        WifiSecurity::Wpa2
+    } else if has("WEP") && !has("WPA1") {
         WifiSecurity::Wep
     } else {
-        WifiSecurity::Wpa2
+        // WPA1-only has no variant; label it Unknown rather
+        // than upgrading it to WPA2.
+        WifiSecurity::Unknown
     }
 }
 
@@ -3815,7 +3837,13 @@ pub fn parse_nmcli_wifi_list(stdout: &str) -> Vec<WifiNetwork> {
         if f.len() < 7 || f[1].is_empty() {
             continue;
         }
-        let pct: Option<i32> = f[3].trim().parse().ok();
+        // Out-of-range SIGNAL is unknown, never clamped to
+        // strongest (proof32, mirroring the iw path).
+        let pct: Option<i32> = f[3]
+            .trim()
+            .parse::<i32>()
+            .ok()
+            .filter(|p| (0..=100).contains(p));
         let freq: u32 = f[5]
             .trim()
             .trim_end_matches("MHz")
@@ -3825,9 +3853,13 @@ pub fn parse_nmcli_wifi_list(stdout: &str) -> Vec<WifiNetwork> {
         let net = WifiNetwork {
             ssid: f[1].clone(),
             bssid: (!f[2].is_empty()).then(|| f[2].clone()),
-            signal_dbm: pct.map(|p| p.clamp(0, 100) / 2 - 100),
-            signal_percent: pct.map(|p| p.clamp(0, 100) as u8),
-            channel: f[4].trim().parse().ok(),
+            signal_dbm: pct.map(|p| p / 2 - 100),
+            signal_percent: pct.map(|p| p as u8),
+            channel: f[4]
+                .trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|c| (1..=233).contains(c)),
             band: band_from_freq_mhz(freq),
             security: security_from_nmcli(&f[6]),
             connected: f[0].trim() == "*",

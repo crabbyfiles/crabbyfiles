@@ -1931,9 +1931,31 @@ pub fn valid_username_strict(s: &str) -> bool {
 /// (P = password set, L = locked, NP = no password).
 pub fn parse_passwd_status(stdout: &str) -> Option<&'static str> {
     // Complete shape only (proof31): a truncated line or a
-    // garbage username is not a definite status.
+    // garbage username is not a definite status. Every
+    // trailing field must also be canonical (proof32):
+    // a real MM/DD/YYYY date and integer age fields.
     let f: Vec<&str> = stdout.split_whitespace().collect();
     if f.len() != 7 || !valid_username_strict(f[0]) {
+        return None;
+    }
+    let date: Vec<&str> = f[2].split('/').collect();
+    let canonical_int = |s: &str, min: i64| {
+        s.parse::<i64>()
+            .is_ok_and(|n| n >= min && n.to_string() == s)
+    };
+    let date_ok = date.len() == 3
+        && date[0].len() == 2
+        && date[1].len() == 2
+        && date[2].len() == 4
+        && date.iter().all(|d| d.bytes().all(|b| b.is_ascii_digit()))
+        && date[0].parse::<u32>().is_ok_and(|m| (1..=12).contains(&m))
+        && date[1].parse::<u32>().is_ok_and(|d| (1..=31).contains(&d));
+    if !date_ok
+        || !canonical_int(f[3], 0)
+        || !canonical_int(f[4], 0)
+        || !canonical_int(f[5], 0)
+        || !canonical_int(f[6], -1)
+    {
         return None;
     }
     match f[1] {
@@ -1983,9 +2005,15 @@ pub fn probe_signin_with(
     let mut out = Vec::new();
     let password = if valid_username_strict(username) {
         match run_argv(runner, &mut attempted, &["passwd", "-S", username]) {
-            Ok(o) if o.success => parse_passwd_status(&o.stdout)
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| "managed by PAM (status unreadable)".into()),
+            // The status must name the probed user
+            // (proof32): another account's line is not
+            // this user's password state.
+            Ok(o) if o.success && o.stdout.split_whitespace().next() == Some(username) => {
+                parse_passwd_status(&o.stdout)
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| "managed by PAM (status unreadable)".into())
+            }
+            Ok(o) if o.success => "managed by PAM (status unreadable)".into(),
             _ => "managed by PAM (passwd status unavailable)".into(),
         }
     } else {
