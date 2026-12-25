@@ -74,6 +74,9 @@ mod tests {
             truncated: true,
         };
         assert_eq!(esc.kind(), SequenceKind::Malformed);
+        // Dropped strings keep the family kind for policy
+        // (proof2 codified; corrected during audit), but
+        // risk() must stay Malformed.
         let osc = StreamEvent::Str {
             kind: SequenceKind::Title,
             string_kind: StringKind::Osc,
@@ -81,7 +84,8 @@ mod tests {
             payload: b"0;title".to_vec(),
             dropped: 5,
         };
-        assert_eq!(osc.kind(), SequenceKind::Malformed);
+        assert_eq!(osc.kind(), SequenceKind::Title);
+        assert_eq!(osc.risk(), crate::vt::Risk::Malformed);
         // Untruncated neighbours keep their kind.
         let csi = StreamEvent::Csi {
             kind: SequenceKind::Sgr,

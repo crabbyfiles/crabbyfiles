@@ -259,7 +259,11 @@ pub fn command_line_wide(program: &str, args: &[String]) -> Vec<u16> {
     // produced a line past the limit. Each UTF-16 unit
     // expands to at most 2, plus quotes/space.
     let worst = |s: &str| s.encode_utf16().count().saturating_mul(2).saturating_add(3);
-    if program.contains('\0')
+    // An empty/whitespace program is refused like the
+    // NUL/over-cap cases (proof31): quoting it to `""`
+    // spawned an empty program name.
+    if program.trim().is_empty()
+        || program.contains('\0')
         || args.iter().any(|a| a.contains('\0'))
         || args.len() > 1024
         || worst(program).saturating_add(args.iter().map(|a| worst(a)).sum::<usize>())

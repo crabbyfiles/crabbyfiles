@@ -645,6 +645,13 @@ fn decode_code_checked(
     if released && code & 32 != 0 {
         return None;
     }
+    // SGR code 3 (no button) with the press final and no
+    // motion bit is also unemittable: a press names a
+    // button and a no-button release uses final `m`
+    // (proof31). X10/urxvt code 3 is their release form.
+    if encoding == MouseEncoding::Sgr && !released && code & !(4 | 8 | 16) == 3 {
+        return None;
+    }
     Some(decode_code(code, col, row, released, encoding))
 }
 

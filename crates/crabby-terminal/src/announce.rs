@@ -198,6 +198,14 @@ impl Announcer {
                 && (0..COALESCE_WINDOW_MS as i128).contains(&age_ms(now_ms, pending.created_ms))
             {
                 pending.repeat_count = pending.repeat_count.saturating_add(1);
+                // Refresh the timestamp (proof31): the
+                // coalesce window and expiry run from the
+                // last repeat, not the first, so a steady
+                // repeat neither mints a duplicate pending
+                // announcement nor expires while active.
+                // `created_ms` thus reads as last-activity
+                // for a coalesced announcement.
+                pending.created_ms = now_ms;
                 // An assertive repeat upgrades politeness: the
                 // second bell matters more than the first.
                 if politeness > pending.politeness {

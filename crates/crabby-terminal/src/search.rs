@@ -323,7 +323,12 @@ fn regex_matches_reported(
         lines_dropped: lines.len().saturating_sub(MAX_SEARCH_LINES),
         ..SearchReport::default()
     };
-    if query.is_empty() {
+    // Whitespace-only queries match nothing in regex
+    // mode too (proof31): the plain rule exists so a
+    // find bar full of spaces does not highlight the
+    // grid, and toggling regex must not undo it. An
+    // explicit class (`\s`) still searches.
+    if query.trim().is_empty() {
         return Ok(report.finish());
     }
     let sensitive = match options.case {

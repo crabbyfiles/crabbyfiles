@@ -584,16 +584,46 @@ pub fn apply_change(state: &mut ModeState, change: &ModeChange) -> Vec<ChangeOut
     match change {
         // Same per-sequence cap as save/restore/replies: a
         // forged ModeChange must not mint unbounded outcomes.
-        ModeChange::Set(ids) => ids
-            .iter()
-            .take(MAX_MODES_PER_SEQUENCE)
-            .map(|&id| state.set(id, true))
-            .collect(),
-        ModeChange::Reset(ids) => ids
-            .iter()
-            .take(MAX_MODES_PER_SEQUENCE)
-            .map(|&id| state.set(id, false))
-            .collect(),
+        // Net movement per unique mode, like Restore
+        // (proof31): exclusive siblings set in one sequence
+        // clear each other, so per-step outcomes claimed
+        // both changed when only the last net-moved.
+        ModeChange::Set(ids) | ModeChange::Reset(ids) => {
+            let value = matches!(change, ModeChange::Set(_));
+            let capped: Vec<ModeId> = ids.iter().take(MAX_MODES_PER_SEQUENCE).copied().collect();
+            let mut unique: Vec<ModeId> = Vec::new();
+            for &id in &capped {
+                if !unique.contains(&id) {
+                    unique.push(id);
+                }
+            }
+            let before: Vec<bool> = unique
+                .iter()
+                .map(|&id| state.status(id).is_effective_set())
+                .collect();
+            for &id in &capped {
+                state.set(id, value);
+            }
+            let mut reported: Vec<ModeId> = Vec::new();
+            capped
+                .iter()
+                .map(|&id| match outcome_for(state, id) {
+                    ChangeOutcome::Applied { .. } => {
+                        let first = !reported.contains(&id);
+                        reported.push(id);
+                        let was = unique
+                            .iter()
+                            .position(|u| *u == id)
+                            .map(|i| before[i])
+                            .unwrap_or(false);
+                        ChangeOutcome::Applied {
+                            changed: first && state.status(id).is_effective_set() != was,
+                        }
+                    }
+                    other => other,
+                })
+                .collect()
+        }
         ModeChange::Save(ids) => {
             state.save(ids);
             ids.iter()

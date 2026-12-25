@@ -879,7 +879,11 @@ pub fn parse_asciicast(text: &str) -> Result<ParsedCast, String> {
     let mut skipped = 0usize;
     let mut last_ms = 0u64;
     for line in lines {
-        if events.len() >= MAX_EVENTS {
+        // Unknown-code lines count toward the cap too
+        // (proof31): skipping them uncounted let a cast
+        // carry unbounded skipped lines within the byte
+        // cap, each parsed whole.
+        if events.len() + skipped >= MAX_EVENTS {
             return Err("cast exceeds event cap".into());
         }
         let (time_ms, code, data) = parse_event_line(line)?;
@@ -1112,7 +1116,11 @@ fn parse_header(line: &str) -> Result<(CastHeader, (bool, usize, usize, bool)), 
     };
     let declared = (
         declared_bool("crabby_truncated")?,
-        declared_count("crabby_dropped_events", MAX_EVENTS as i64)?,
+        // Dropped events accumulate over the whole
+        // recording and legitimately exceed the retained
+        // cap (proof31): capping the declared count at
+        // MAX_EVENTS made our own export unparseable.
+        declared_count("crabby_dropped_events", 1_000_000_000_000)?,
         declared_count("crabby_pending_bytes", MAX_RECORDING_BYTES as i64)?,
         declared_bool("crabby_pending_clipboard_drop")?,
     );

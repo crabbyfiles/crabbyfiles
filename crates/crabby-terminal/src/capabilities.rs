@@ -646,6 +646,12 @@ impl ModeStatus {
             // Permanently reset can never be set: it is a
             // proven No, not a confirmation (proof 14).
             ModeStatus::NotRecognised | ModeStatus::PermanentlyReset => Support::No,
+            // Other(0..=4) is a forged spelling of the
+            // named statuses and means what they mean
+            // (proof31): as Unknown it let a stale
+            // Confirmed survive a not-recognised answer.
+            ModeStatus::Other(0) | ModeStatus::Other(4) => Support::No,
+            ModeStatus::Other(1..=3) => Support::Confirmed,
             ModeStatus::Other(_) => Support::Unknown,
             _ => Support::Confirmed,
         }

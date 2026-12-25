@@ -692,7 +692,15 @@ pub fn summary(plan: &PacingPlan) -> String {
         immediate,
         worst,
         plan.coalescing_permille(),
-        if plan.truncated { ", trace truncated" } else { "" }
+        // More frames than the planner cap is truncation
+        // whether or not the forged flag says so
+        // (proof31): the summary sliced them away while
+        // claiming a complete trace.
+        if plan.truncated || plan.frames.len() > MAX_EVENTS {
+            ", trace truncated"
+        } else {
+            ""
+        }
     )
 }
 

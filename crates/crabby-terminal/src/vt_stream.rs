@@ -259,6 +259,22 @@ impl StreamEvent {
     /// able to claim Text for a query/clipboard payload
     /// (proof 12).
     pub fn kind(&self) -> SequenceKind {
+        // A truncated CSI/escape's surviving fields are a
+        // prefix of what was sent; kind() must agree with
+        // risk() that it is Malformed, not recompute the
+        // benign kind of the prefix (proof31). A dropped
+        // string keeps its family kind for policy (the
+        // vt scanner's truncated-OSC rule, codified in
+        // proof2); its risk() is still Malformed.
+        match self {
+            StreamEvent::Csi {
+                truncated: true, ..
+            }
+            | StreamEvent::Escape {
+                truncated: true, ..
+            } => return SequenceKind::Malformed,
+            _ => {}
+        }
         match self {
             StreamEvent::Text(bytes) => {
                 // Char-wise, not byte-wise: legit multibyte

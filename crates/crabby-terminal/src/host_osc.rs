@@ -355,6 +355,19 @@ impl NotificationAssembler {
                 _ => {} // unknown metadata is ignored, per spec
             }
         }
+        // An encoded non-text chunk's payload is still
+        // base64 the sender claimed (proof31): garbage
+        // there must not complete or close a pending
+        // assembly. Refuse without touching pending
+        // state, like bad metadata. (Text chunks decode
+        // below; icon payloads may be binary, so only
+        // the base64 shape is checked here.)
+        if encoded
+            && matches!(kind, "close" | "icon" | "buttons" | "alive")
+            && crate::osc52::decode_base64(payload).is_none()
+        {
+            return None;
+        }
         match kind {
             "close" => {
                 self.pending.retain(|p| p.id != id);

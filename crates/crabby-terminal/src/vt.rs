@@ -735,8 +735,15 @@ impl Sequence {
         {
             return &[];
         }
-        if let Some(cmd) = self.osc_command {
-            if crate::proof3::split_osc_bytes(body).map(|(v, _)| v) != Some(cmd) {
+        if osc_family {
+            // Reclassify the actual bytes (proof31): the
+            // command-number check alone let a notification
+            // relabelled as cwd (tag forged to match) hand
+            // out its payload at the Stateful kind. Kind,
+            // command and sub-form must all be the ones
+            // this payload classifies as.
+            let (kind, cmd, subform) = classify_osc_payload(body);
+            if kind != self.kind || cmd != self.osc_command || subform != self.osc_subform {
                 return &[];
             }
         }
