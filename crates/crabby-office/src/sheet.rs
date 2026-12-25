@@ -11544,7 +11544,7 @@ impl Sheet {
                 } else if (n > 0.0) != (sig > 0.0) && n != 0.0 {
                     Err("#NUM!".into())
                 } else {
-                    let q = n / sig;
+                    let q = multiple_quotient(n, sig);
                     let r = if name == "CEILING" {
                         q.ceil()
                     } else {
@@ -12626,7 +12626,7 @@ impl Sheet {
                 } else if (n < 0.0) != (m < 0.0) && n != 0.0 {
                     Err("#NUM!".into())
                 } else {
-                    Ok(CellValue::Number((n / m).round() * m))
+                    Ok(CellValue::Number(multiple_quotient(n, m).round() * m))
                 }
             }
             "QUOTIENT" => {
@@ -12660,7 +12660,7 @@ impl Sheet {
                 if sig == 0.0 {
                     return Ok(CellValue::Number(0.0));
                 }
-                let q = n / sig;
+                let q = multiple_quotient(n, sig);
                 let r = if name == "CEILING.MATH" {
                     if n < 0.0 && mode {
                         q.floor()
@@ -14799,6 +14799,28 @@ fn lookup_find(
     found
 }
 
+/// Quotient `n / sig` for multiple-rounding functions
+/// (CEILING/FLOOR, CEILING.MATH/FLOOR.MATH, MROUND),
+/// snapped to the nearest half-integer when it is one
+/// up to float noise: 0.3/0.1 is 2.9999999999999996 and
+/// 4.2/0.7 is 6.000000000000001 in f64, so an exact
+/// decimal multiple would otherwise round a whole
+/// significance step away, and an MROUND tie such as
+/// 0.35/0.1 (3.4999999999999996) would round down
+/// instead of away from zero. Same 1e-12 relative
+/// tolerance as the .PRECISE names in `math_funcs`;
+/// a quotient genuinely off a half-integer by more
+/// than that is returned untouched.
+fn multiple_quotient(n: f64, sig: f64) -> f64 {
+    let q = n / sig;
+    let snapped = (q * 2.0).round() / 2.0;
+    if (q - snapped).abs() <= 1e-12 * q.abs().max(1.0) {
+        snapped
+    } else {
+        q
+    }
+}
+
 /// Excel wildcard match for XLOOKUP match_mode 2: `*` any run,
 /// `?` any single character, `~` escapes `*`, `?` and `~`.
 /// Case-insensitive. Greedy scan with star backtracking, so
@@ -16360,6 +16382,43 @@ mod tests {
         assert_eq!(val(&s, "C1"), CellValue::Error("#VALUE!".into()));
         assert_eq!(val(&s, "C2"), CellValue::Error("#VALUE!".into()));
         assert_eq!(val(&s, "C3"), CellValue::Error("#NUM!".into()));
+    }
+
+    #[test]
+    fn multiple_rounding_exact_multiples_stay_put() {
+        // 0.3/0.1 is 2.9999999999999996 in f64 and 4.2/0.7
+        // is 6.000000000000001: an exact decimal multiple
+        // must not round a whole significance step away
+        // (the .PRECISE names already snap this noise).
+        let mut s = Sheet::new("t");
+        let cases: &[(&str, &str, f64)] = &[
+            ("A1", "=FLOOR(0.3,0.1)", 0.3),
+            ("A2", "=CEILING(4.2,0.7)", 4.2),
+            ("A3", "=FLOOR(-0.3,-0.1)", -0.3),
+            ("A4", "=CEILING(-4.2,-0.7)", -4.2),
+            ("A5", "=FLOOR.MATH(0.6,0.2)", 0.6),
+            ("A6", "=CEILING.MATH(4.2,0.7)", 4.2),
+            // MROUND ties: 0.35/0.1 is 3.4999999999999996,
+            // but the decimal tie rounds away from zero.
+            ("A7", "=MROUND(0.35,0.1)", 0.4),
+            ("A8", "=MROUND(-0.35,-0.1)", -0.4),
+            // Genuinely off a multiple by 1e-6 still rounds
+            // to the neighbouring step: the snap is float
+            // noise only, not a tolerance band.
+            ("B1", "=FLOOR(0.2999999,0.1)", 0.2),
+            ("B2", "=CEILING(4.200001,0.7)", 4.9),
+            ("B3", "=MROUND(0.3499999,0.1)", 0.3),
+        ];
+        for (addr, f, _) in cases {
+            s.set(CellAddr::parse(addr).unwrap(), *f);
+        }
+        for (addr, f, want) in cases {
+            assert!(
+                (num(&s, addr) - want).abs() < 1e-12,
+                "{f} = {} want {want}",
+                num(&s, addr)
+            );
+        }
     }
 
     #[test]
