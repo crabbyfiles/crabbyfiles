@@ -829,7 +829,8 @@ pub fn parse_vcard(text: &str) -> Result<VCard, String> {
             // proof24).
             "BDAY" | "ANNIVERSARY" | "ADR" | "GEO" | "PHOTO" | "KEY" | "NICKNAME" | "TZ"
             | "ROLE" | "IMPP" | "LANG" | "GENDER" | "SOURCE" | "KIND" | "MEMBER" | "RELATED"
-            | "LOGO" | "SOUND" => {
+            | "LOGO" | "SOUND" | "CATEGORIES" | "REV" | "UID" | "PRODID" | "FBURL"
+            | "CALADRURI" | "CALURI" => {
                 card.warnings
                     .push(format!("{} property not modelled", prop.name));
                 card.other_properties += 1;
@@ -1467,7 +1468,11 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
                     }
                 } else if matches!(
                     upper.as_str(),
-                    "BEGIN:VTIMEZONE" | "BEGIN:VTODO" | "BEGIN:VJOURNAL" | "BEGIN:VFREEBUSY"
+                    "BEGIN:VTIMEZONE"
+                        | "BEGIN:VTODO"
+                        | "BEGIN:VJOURNAL"
+                        | "BEGIN:VFREEBUSY"
+                        | "BEGIN:VAVAILABILITY"
                 ) {
                     // The zone definition floating times
                     // rely on, and whole sibling
@@ -1491,6 +1496,16 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
                     || upper.starts_with("PRODID;")
                     || upper.starts_with("NAME:")
                     || upper.starts_with("NAME;")
+                    || upper.starts_with("DESCRIPTION:")
+                    || upper.starts_with("DESCRIPTION;")
+                    || upper.starts_with("SOURCE:")
+                    || upper.starts_with("SOURCE;")
+                    || upper.starts_with("COLOR:")
+                    || upper.starts_with("COLOR;")
+                    || upper.starts_with("REFRESH-INTERVAL:")
+                    || upper.starts_with("REFRESH-INTERVAL;")
+                    || upper.starts_with("URL:")
+                    || upper.starts_with("URL;")
                 {
                     // Calendar-level semantics render
                     // would silently drop (proof27).
@@ -1638,7 +1653,8 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
             "EXDATE" | "RDATE" | "RECURRENCE-ID" | "TRANSP" | "CLASS" | "ATTENDEE"
             | "ORGANIZER" | "GEO" | "URL" | "PRIORITY" | "SEQUENCE" | "CREATED"
             | "LAST-MODIFIED" | "CATEGORIES" | "RESOURCES" | "CONTACTS" | "COMMENT" | "ATTACH"
-            | "RELATED-TO" | "PERCENT-COMPLETE" | "CONTACT" | "REQUEST-STATUS" => {
+            | "RELATED-TO" | "PERCENT-COMPLETE" | "CONTACT" | "REQUEST-STATUS" | "COLOR"
+            | "IMAGE" | "CONFERENCE" => {
                 // A TZID parameter naming a zone the
                 // model does not carry on the date-valued
                 // unmodelled properties is a second,
