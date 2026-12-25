@@ -13,7 +13,9 @@
 //! - There is no Crabby update server; the check backend at the
 //!   bottom of this file queries the system package managers
 //!   (apt/dnf/pacman/zypper + flatpak/snap, read-only) and only
-//!   then reports [`CheckOutcome::Checked`]. The model-only entry
+//!   reports [`CheckOutcome::Checked`] when the system manager
+//!   itself answered; auxiliary-only answers are
+//!   [`CheckOutcome::Partial`]. The model-only entry
 //!   point still reports Unavailable. It never fabricates
 //!   "up to date" or an available version.
 //! - Recovery produces a *plan* with confirmation gates; executing
@@ -397,12 +399,24 @@ impl RestartPolicy {
 }
 
 /// A check outcome. `Unavailable` is what the model-only entry
-/// point produces; `Checked` only ever comes from the real
-/// backend executor (`check_for_updates_with`) after a package
-/// manager actually answered.
+/// point produces, and what the real backend executor
+/// (`check_for_updates_with`) produces when no source answered.
+/// `Checked` only ever comes from that executor after the
+/// *system* package manager actually answered. `Partial` is the
+/// honest middle: only auxiliary sources (flatpak/snap) answered,
+/// so their results are reported but the system itself was not
+/// checked and `last_successful_check` is not stamped.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CheckOutcome {
     Unavailable {
+        reason: String,
+        attempted_at: i64,
+    },
+    Partial {
+        sources: Vec<UpdateSourceResult>,
+        total_updates: usize,
+        /// Why the check is incomplete (which system manager(s)
+        /// were tried and did not answer).
         reason: String,
         attempted_at: i64,
     },
@@ -1476,11 +1490,14 @@ pub fn redact_secrets(text: &str) -> String {
             next = Next::Mask;
             continue;
         }
-        let lower = trimmed.to_lowercase();
+        // ASCII-only lowering preserves byte offsets; Unicode
+        // lowering (İ -> i̇) shifted them and sliced inside
+        // the next character.
+        let lower = trimmed.to_ascii_lowercase();
         let mut handled = false;
         for k in KEYS {
             if let Some(pos) = lower.find(k) {
-                let rest = &trimmed[pos + k.len()..];
+                let rest = trimmed[pos + k.len()..].trim_start_matches(['"', '\'']);
                 if rest == "=" || rest == ":" {
                     out.push_str(&format!("{}=[redacted]", &trimmed[..pos + k.len()]));
                     out.push_str(suffix);
@@ -2540,9 +2557,11 @@ pub fn apply(s: &mut SystemUpdateSettings, id: &str, action: Action, now: i64) -
 // here queries the actual package managers present (apt / dnf /
 // pacman / zypper for the system, flatpak / snap alongside),
 // read-only: it never installs, never refreshes metadata with
-// privileges, and only sets `last_successful_check` when a real
-// source answered. Restore points go through snapper/timeshift
-// when present (their privilege failure is reported, never
+// privileges, and only sets `last_successful_check` when the
+// system package manager answered (auxiliary-only answers are
+// `Partial` and never stamp it). Restore points go through
+// snapper/timeshift when present (their privilege failure is
+// reported, never
 // sudo'd around), Crabby-settings reset backs up then removes
 // the settings files for real, and UEFI setup reboot is the one
 // advanced-startup option systemd can actually do.
@@ -2554,10 +2573,61 @@ pub struct UpdateSourceResult {
     pub updates: Vec<String>,
 }
 
+/// `source: count (first few names)` per source that found
+/// updates, `; `-joined. Shared by `Checked` and `Partial`
+/// summaries so found updates are never dropped from either.
+fn updates_detail(sources: &[UpdateSourceResult]) -> String {
+    sources
+        .iter()
+        .filter(|s| !s.updates.is_empty())
+        .map(|s| {
+            format!(
+                "{}: {} ({})",
+                s.source,
+                s.updates.len(),
+                s.updates
+                    .iter()
+                    .take(5)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 impl CheckOutcome {
     pub fn summary(&self) -> String {
         match self {
             CheckOutcome::Unavailable { reason, .. } => reason.clone(),
+            CheckOutcome::Partial {
+                sources,
+                total_updates,
+                reason,
+                ..
+            } => {
+                // Never "everything is up to date": the system
+                // manager never answered, whatever the auxiliary
+                // sources reported.
+                if *total_updates == 0 {
+                    format!(
+                        "Partial check only: {reason}; {} reported no updates, \
+                         but the system itself was not checked",
+                        sources
+                            .iter()
+                            .map(|s| s.source.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                } else {
+                    format!(
+                        "Partial check only: {reason}; {total_updates} update(s) \
+                         found — {}; the system itself was not checked",
+                        updates_detail(sources)
+                    )
+                }
+            }
             CheckOutcome::Checked {
                 sources,
                 total_updates,
@@ -2573,26 +2643,9 @@ impl CheckOutcome {
                             .join(", ")
                     )
                 } else {
-                    let detail: Vec<String> = sources
-                        .iter()
-                        .filter(|s| !s.updates.is_empty())
-                        .map(|s| {
-                            format!(
-                                "{}: {} ({})",
-                                s.source,
-                                s.updates.len(),
-                                s.updates
-                                    .iter()
-                                    .take(5)
-                                    .cloned()
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            )
-                        })
-                        .collect();
                     format!(
                         "{total_updates} update(s) available — {}",
-                        detail.join("; ")
+                        updates_detail(sources)
                     )
                 }
             }
@@ -2750,10 +2803,12 @@ pub fn parse_snap_updates(stdout: &str) -> Vec<String> {
 impl UpdateConfig {
     /// Real check. System manager is chosen by distro family
     /// (falling back to probing each), flatpak/snap are checked
-    /// alongside when present. A source that is absent is skipped;
-    /// a source that errors is reported in the summary only via
-    /// exclusion — if *no* source answered, the outcome is
-    /// Unavailable and `last_successful_check` stays untouched.
+    /// alongside when present. A source that is absent is skipped.
+    /// `Checked` (and stamping `last_successful_check`) requires
+    /// the system manager itself to have answered; if only
+    /// auxiliary sources answered, the outcome is `Partial` with
+    /// their results and no stamp; if *no* source answered, the
+    /// outcome is `Unavailable` and the stamp stays untouched.
     pub fn check_for_updates_with(
         &mut self,
         now: i64,
@@ -2792,6 +2847,7 @@ impl UpdateConfig {
             ],
         };
         let mut sources: Vec<UpdateSourceResult> = Vec::new();
+        let mut system_answered = false;
         for (name, argv, parse) in &system {
             match run_argv(runner, &mut attempted, argv) {
                 Ok(out) => {
@@ -2803,6 +2859,7 @@ impl UpdateConfig {
                         || (*name == "pacman" && out.stdout.trim().is_empty())
                         || (*name == "dnf" && out.stdout.contains("Last metadata"));
                     if answered {
+                        system_answered = true;
                         sources.push(UpdateSourceResult {
                             source: (*name).to_string(),
                             updates,
@@ -2848,6 +2905,23 @@ impl UpdateConfig {
             };
         }
         let total = sources.iter().map(|s| s.updates.len()).sum();
+        if !system_answered {
+            // Auxiliary-only: report what flatpak/snap found, but
+            // this was not a system check — no stamp, no Checked.
+            return CheckOutcome::Partial {
+                sources,
+                total_updates: total,
+                reason: format!(
+                    "the system package manager did not answer (tried {})",
+                    system
+                        .iter()
+                        .map(|(name, _, _)| *name)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                attempted_at: now,
+            };
+        }
         self.last_successful_check = Some(now);
         CheckOutcome::Checked {
             sources,
@@ -3751,5 +3825,85 @@ mod executor_tests {
         std::fs::write(cfg.join("settings.toml"), "x=1\n").unwrap();
         assert!(reset_crabby_settings(&cfg, 12345).is_err());
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_redact_secrets_unicode_offset_no_panic_no_leak() {
+        // No separator: not an assignment, but must not panic
+        // slicing at Unicode-lowered offsets.
+        let out = redact_secrets("\u{130}password\u{e9} hunter2");
+        assert!(out.contains("password"), "{out:?}");
+        for text in ["--password=hunter2", "{\"password\":\"hunter2\"}"] {
+            assert!(!redact_secrets(text).contains("hunter2"), "{text} leaked");
+        }
+        let out = redact_secrets("\u{130}password=hunter2");
+        assert!(!out.contains("hunter2"), "secret leaked: {out:?}");
+    }
+}
+
+#[cfg(test)]
+mod proof27_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, MockRunner};
+
+    #[test]
+    fn proof27_auxiliary_only_check_is_not_everything_up_to_date() {
+        // System manager never answered; only flatpak did (empty).
+        // That is not a successful system check.
+        let mut u = UpdateConfig::default();
+        let runner = MockRunner::new().on(
+            &["flatpak", "remote-ls", "--updates", "--columns=application"],
+            CommandOutput::ok(""),
+        );
+        let outcome = u.check_for_updates_with(5000, &runner, "ID=ubuntu\n");
+        assert_eq!(
+            u.last_successful_check, None,
+            "auxiliary-only check stamped last_successful_check"
+        );
+        assert!(
+            !outcome.summary().contains("everything is up to date"),
+            "auxiliary-only check claimed everything up to date: {}",
+            outcome.summary()
+        );
+        assert!(
+            !matches!(outcome, CheckOutcome::Checked { .. }),
+            "auxiliary-only check reported as full Checked: {outcome:?}"
+        );
+
+        // Same with a failing system manager and a clean snap,
+        // and flatpak updates must not be silently dropped from
+        // the report either.
+        let mut u = UpdateConfig::default();
+        let runner = MockRunner::new()
+            .on(
+                &["apt", "list", "--upgradable"],
+                CommandOutput {
+                    success: false,
+                    stdout: String::new(),
+                    stderr: "apt broke".into(),
+                },
+            )
+            .on(
+                &["flatpak", "remote-ls", "--updates", "--columns=application"],
+                CommandOutput::ok("org.mozilla.firefox\n"),
+            );
+        let outcome = u.check_for_updates_with(6000, &runner, "ID=ubuntu\n");
+        assert_eq!(u.last_successful_check, None);
+        assert!(
+            outcome.summary().contains("org.mozilla.firefox")
+                || outcome.summary().contains("1 update"),
+            "partial check dropped the flatpak update: {}",
+            outcome.summary()
+        );
+        assert!(
+            !outcome.summary().contains("everything is up to date"),
+            "{}",
+            outcome.summary()
+        );
     }
 }

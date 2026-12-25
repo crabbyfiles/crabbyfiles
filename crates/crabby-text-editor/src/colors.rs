@@ -45,6 +45,19 @@ pub struct Rgba {
     pub a: u8,
 }
 
+/// Alpha as a decimal that reparses to the same byte:
+/// two places turned 1/255 into 0.00 (proof13). Four places
+/// round-trip every byte; trailing zeros are trimmed.
+fn alpha_text(a: u8) -> String {
+    let text = format!("{:.4}", a as f64 / 255.0);
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    if text.is_empty() {
+        "0".to_string()
+    } else {
+        text.to_string()
+    }
+}
+
 impl Rgba {
     pub const fn rgb(r: u8, g: u8, b: u8) -> Rgba {
         Rgba { r, g, b, a: 255 }
@@ -301,6 +314,12 @@ fn split_args(inner: &str) -> Option<(Vec<&str>, Option<&str>)> {
 /// HSL → RGB. Hue wraps; saturation/lightness are fractions
 /// in `0..=1` (validated by callers).
 pub fn hsl_to_rgb(h_deg: f64, s: f64, l: f64) -> Rgba {
+    // Forged non-finite / out-of-range inputs sanitise to
+    // the documented domain instead of distorting channels
+    // (proof18).
+    let s = if s.is_nan() { 0.0 } else { s.clamp(0.0, 1.0) };
+    let l = if l.is_nan() { 0.0 } else { l.clamp(0.0, 1.0) };
+    let h_deg = if h_deg.is_finite() { h_deg } else { 0.0 };
     let h = h_deg.rem_euclid(360.0) / 60.0;
     let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
     let x = c * (1.0 - (h % 2.0 - 1.0).abs());
@@ -369,6 +388,11 @@ fn parse_function(s: &str) -> Option<Rgba> {
             let hue_text = parts[0].trim();
             let hue = if let Some(deg) = hue_text.strip_suffix("deg") {
                 parse_number(deg)?
+            } else if let Some(grad) = hue_text.strip_suffix("grad") {
+                // CSS angle unit: 400grad = 360deg. Checked
+                // before "rad", which "grad" also ends with
+                // (proof27).
+                parse_number(grad)? * 360.0 / 400.0
             } else if let Some(turn) = hue_text.strip_suffix("turn") {
                 parse_number(turn)? * 360.0
             } else if let Some(rad) = hue_text.strip_suffix("rad") {
@@ -427,11 +451,11 @@ impl Rgba {
             format!("rgb({}, {}, {})", self.r, self.g, self.b)
         } else {
             format!(
-                "rgba({}, {}, {}, {:.2})",
+                "rgba({}, {}, {}, {})",
                 self.r,
                 self.g,
                 self.b,
-                self.a as f64 / 255.0
+                alpha_text(self.a)
             )
         }
     }
@@ -442,11 +466,11 @@ impl Rgba {
             format!("hsl({:.0}, {:.0}%, {:.0}%)", h, s * 100.0, l * 100.0)
         } else {
             format!(
-                "hsla({:.0}, {:.0}%, {:.0}%, {:.2})",
+                "hsla({:.0}, {:.0}%, {:.0}%, {})",
                 h,
                 s * 100.0,
                 l * 100.0,
-                self.a as f64 / 255.0
+                alpha_text(self.a)
             )
         }
     }
@@ -549,13 +573,40 @@ pub struct ContrastVerdict {
 }
 
 pub fn contrast_verdict(foreground: Rgba, background: Rgba) -> ContrastVerdict {
-    // Translucent text is judged as composited on its ground.
-    let fg = if foreground.is_opaque() {
-        foreground
+    // A translucent background has no single colour: it is
+    // whatever shows through. Judging it as opaque reported
+    // transparent-white as a 21:1 ground for black text
+    // (proof11). Composite over both extreme backdrops and
+    // let the worst case govern the verdict.
+    let ratio = if background.is_opaque() {
+        let fg = if foreground.is_opaque() {
+            foreground
+        } else {
+            foreground.composite_over(background)
+        };
+        fg.contrast_ratio(background)
     } else {
-        foreground.composite_over(background)
+        // Black/white backdrops are not the worst case: a
+        // backdrop matching the text gives ratio 1. Sweep
+        // gray backdrops (plus the foreground colour itself)
+        // and let the worst govern (proof13).
+        let mut worst = f64::INFINITY;
+        let mut consider = |backdrop: Rgba| {
+            let ground = background.composite_over(backdrop);
+            let fg = if foreground.is_opaque() {
+                foreground
+            } else {
+                foreground.composite_over(ground)
+            };
+            worst = worst.min(fg.contrast_ratio(ground));
+        };
+        for v in 0..=255u8 {
+            consider(Rgba::rgb(v, v, v));
+        }
+        consider(Rgba::rgb(foreground.r, foreground.g, foreground.b));
+        consider(Rgba::rgb(background.r, background.g, background.b));
+        worst
     };
-    let ratio = fg.contrast_ratio(background);
     ContrastVerdict {
         ratio,
         aa_normal: ratio >= 4.5,
@@ -598,10 +649,6 @@ pub struct ColorScan {
     pub truncated: bool,
 }
 
-fn is_ident_byte(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || c == b'_' || c == b'-'
-}
-
 /// Scan a document for colour literals.
 pub fn scan_colors(text: &str, options: &ColorScanOptions) -> ColorScan {
     let mut scan = ColorScan::default();
@@ -616,17 +663,32 @@ pub fn scan_colors(text: &str, options: &ColorScanOptions) -> ColorScan {
     let text = &text[..scan_end];
     let bytes = text.as_bytes();
     let mut line = 1usize;
-    let mut line_start = 0usize;
+    // Chars since the last newline, tracked incrementally:
+    // recounting from line start per literal was quadratic
+    // on a long single line.
+    let mut col = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
         let c = bytes[i];
         if c == b'\n' {
             line += 1;
-            line_start = i + 1;
+            col = 0;
             i += 1;
             continue;
         }
-        let boundary_before = i == 0 || !is_ident_byte(bytes[i - 1]);
+        // A preceding `#` also glues (proof15: `##fff` — a
+        // heading/anchor-ish token — yielded the `#fff`
+        // colour starting at the second `#`).
+        // Unicode-aware boundary (proof25): the continuation
+        // byte of `é` is not an ident byte, so `éred` looked
+        // like a boundary before `red`.
+        let boundary_before = text.is_char_boundary(i)
+            && (i == 0
+                || (bytes[i - 1] != b'#'
+                    && !text[..i]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-')));
         let mut matched: Option<(usize, Rgba, Notation)> = None;
         if c == b'#' && boundary_before {
             let mut j = i + 1;
@@ -636,7 +698,11 @@ pub fn scan_colors(text: &str, options: &ColorScanOptions) -> ColorScan {
             let digits = j - i - 1;
             // Reject when glued to more identifier characters
             // (`#fffz`, `#12345g`) — that is an id, not a colour.
-            let glued = j < bytes.len() && is_ident_byte(bytes[j]);
+            let glued = j < bytes.len()
+                && text[j..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-');
             if matches!(digits, 3 | 4 | 6 | 8) && !glued {
                 if let Some(color) = parse_hex(&text[i..j]) {
                     matched = Some((j, color, Notation::Hex));
@@ -653,7 +719,14 @@ pub fn scan_colors(text: &str, options: &ColorScanOptions) -> ColorScan {
                 && j < bytes.len()
                 && bytes[j] == b'('
             {
-                if let Some(close) = text[j..].find(')') {
+                // Bound the ')' search to the literal-length
+                // window: scanning to EOF per rgb( was
+                // quadratic on an unclosed-function flood.
+                let mut window_end = (j + 129).min(text.len());
+                while window_end > j && !text.is_char_boundary(window_end) {
+                    window_end -= 1;
+                }
+                if let Some(close) = text[j..window_end].find(')') {
                     let end = j + close + 1;
                     if end - i <= 128 {
                         if let Some((color, notation)) = parse_color(&text[i..end]) {
@@ -661,12 +734,22 @@ pub fn scan_colors(text: &str, options: &ColorScanOptions) -> ColorScan {
                         }
                     }
                 }
-            } else if options.include_named {
+            } else if options.include_named
+                && !(j < bytes.len() && bytes[j] == b'(')
+                && !text[j..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-')
+            {
+                // `red(1)` is a call, not the named colour
+                // (proof15), like the rgb()/hsl() forms above
+                // which require their argument list to parse.
                 if let Some(color) = named_color(word) {
                     matched = Some((j, color, Notation::Named));
                 }
             }
             if matched.is_none() {
+                col += j - i;
                 i = j;
                 continue;
             }
@@ -678,7 +761,7 @@ pub fn scan_colors(text: &str, options: &ColorScanOptions) -> ColorScan {
                         start: i,
                         end,
                         line,
-                        col: text[line_start..i].chars().count() + 1,
+                        col: col + 1,
                         raw: text[i..end].to_string(),
                         color,
                         notation,
@@ -686,9 +769,15 @@ pub fn scan_colors(text: &str, options: &ColorScanOptions) -> ColorScan {
                 } else {
                     scan.truncated = true;
                 }
+                col += end - i;
                 i = end;
             }
-            None => i += 1,
+            None => {
+                if c & 0xC0 != 0x80 {
+                    col += 1;
+                }
+                i += 1;
+            }
         }
     }
     scan
@@ -707,7 +796,10 @@ pub fn palette(scan: &ColorScan, limit: usize) -> Vec<(Rgba, usize)> {
 }
 
 /// Rewrite every literal in `text` into `notation`. Returns
-/// the new text and how many literals changed spelling.
+/// the new text, how many literals changed spelling, and
+/// whether the scan was truncated (literal/byte cap): past
+/// the cap the tail is copied verbatim, and the caller must
+/// be told instead of believing the whole document converted.
 /// Literals already in the target notation are normalised too
 /// (e.g. `#FFF` → `#ffffff`), and count as changed only when
 /// the spelling actually differs.
@@ -715,10 +807,10 @@ pub fn convert_literals(
     text: &str,
     notation: Notation,
     options: &ColorScanOptions,
-) -> (String, usize) {
+) -> (String, usize, bool) {
     let scan = scan_colors(text, options);
     if scan.literals.is_empty() {
-        return (text.to_string(), 0);
+        return (text.to_string(), 0, scan.truncated);
     }
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0usize;
@@ -733,7 +825,7 @@ pub fn convert_literals(
         cursor = lit.end;
     }
     out.push_str(&text[cursor..]);
-    (out, changed)
+    (out, changed, scan.truncated)
 }
 
 /// Counts-only summary (safe for audit logs).
@@ -875,10 +967,12 @@ mod tests {
         let scan = scan_colors(text, &ColorScanOptions::default());
         let pal = palette(&scan, 10);
         assert_eq!(pal[0], (Rgba::rgb(255, 0, 0), 2));
-        let (out, changed) = convert_literals(text, Notation::Named, &ColorScanOptions::default());
+        let (out, changed, _) =
+            convert_literals(text, Notation::Named, &ColorScanOptions::default());
         assert_eq!(out, "red red-ish red lime");
         assert_eq!(changed, 3);
-        let (out2, _) = convert_literals("color:#FFF", Notation::Hex, &ColorScanOptions::default());
+        let (out2, _, _) =
+            convert_literals("color:#FFF", Notation::Hex, &ColorScanOptions::default());
         assert_eq!(out2, "color:#ffffff");
         assert!(color_summary(&scan).contains("3 colour literals"));
     }
@@ -895,5 +989,72 @@ mod tests {
         assert!(scan.truncated);
         assert!(parse_color(&"x".repeat(10_000)).is_none());
         assert!(parse_color("rgb(inf, 0, 0)").is_none());
+    }
+
+    #[test]
+    fn proof6_scan_colors_rgb_flood_and_convert_truncation() {
+        // Each rgb( rescanned for ')' to end of the 1 MiB cap.
+        let text = "rgb(".repeat(262_144);
+        let scan = scan_colors(&text, &ColorScanOptions::default());
+        assert!(scan.literals.is_empty());
+        // Column was recounted from line start per literal.
+        let text = format!("{} {}", "x".repeat(900_000), "#fff ".repeat(5_000));
+        let scan = scan_colors(&text, &ColorScanOptions::default());
+        assert_eq!(scan.literals.len(), MAX_COLOR_LITERALS);
+        assert_eq!(scan.literals[0].col, 900_002);
+        // Conversion past the literal cap must say so, not
+        // silently leave the tail unconverted.
+        let text = "#fff ".repeat(6_000);
+        let (out, changed, truncated) =
+            convert_literals(&text, Notation::Hex, &ColorScanOptions::default());
+        assert!(truncated);
+        assert_eq!(changed, MAX_COLOR_LITERALS);
+        assert!(out.contains("#fff "));
+        let (_, _, truncated) =
+            convert_literals("#fff", Notation::Hex, &ColorScanOptions::default());
+        assert!(!truncated);
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_translucent_background_not_judged_opaque() {
+        // Transparent white over a black page is black: black text ratio ~1.
+        let v = contrast_verdict(Rgba::rgb(0, 0, 0), Rgba::rgba(255, 255, 255, 0));
+        assert!(
+            v.ratio < 1.1,
+            "ratio {} judged transparent bg as opaque white",
+            v.ratio
+        );
+        assert!(!v.aa_normal && !v.aaa_normal);
+        // Opaque verdicts unchanged.
+        let v = contrast_verdict(Rgba::rgb(0, 0, 0), Rgba::rgb(255, 255, 255));
+        assert!(v.ratio > 20.0 && v.aaa_normal);
+        // Half-transparent white: worst-case backdrop governs.
+        let v = contrast_verdict(Rgba::rgb(0, 0, 0), Rgba::rgba(255, 255, 255, 128));
+        assert!(v.ratio < 6.0, "ratio {}", v.ratio);
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_translucent_background_mid_backdrop_worst_case() {
+        // Transparent ground over a backdrop matching the text is 1:1;
+        // trying only black/white backdrops claimed AA pass.
+        let v = contrast_verdict(Rgba::rgb(118, 118, 118), Rgba::rgba(255, 255, 255, 0));
+        assert!(v.ratio < 1.1, "{v:?}");
+        assert!(!v.aa_normal, "{v:?}");
+    }
+    #[test]
+    fn proof13_alpha_notation_round_trips() {
+        let (out, changed, _) =
+            convert_literals("#ff000001", Notation::Rgb, &ColorScanOptions::default());
+        assert_eq!(changed, 1);
+        let (color, _) = parse_color(out.trim()).expect("converted literal reparses");
+        assert_eq!(color.a, 1, "{out} lost alpha 1/255");
     }
 }
