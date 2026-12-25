@@ -125,10 +125,16 @@ pub struct Attrs {
     pub italic: bool,
     pub underline: Underline,
     pub blink: bool,
+    /// SGR 6 rapid blink, distinct from slow `blink` (5);
+    /// mutually exclusive in parsed states (proof28).
+    pub rapid_blink: bool,
     pub reverse: bool,
     pub hidden: bool,
     pub strike: bool,
     pub framed: bool,
+    /// SGR 52 encircled, distinct from `framed` (51);
+    /// mutually exclusive in parsed states (proof28).
+    pub encircled: bool,
     pub overline: bool,
     pub fg: Color,
     pub bg: Color,
@@ -146,10 +152,12 @@ impl Attrs {
             self.dim,
             self.italic,
             self.blink,
+            self.rapid_blink,
             self.reverse,
             self.hidden,
             self.strike,
             self.framed,
+            self.encircled,
             self.overline,
         ]
         .iter()
@@ -174,11 +182,31 @@ impl Attrs {
             }
             SgrOp::Italic(v) => self.italic = v,
             SgrOp::Underline(u) => self.underline = u,
-            SgrOp::Blink(v) => self.blink = v,
+            // 5/6 are one rendition slot, 25 clears both.
+            SgrOp::Blink(v) => {
+                self.blink = v;
+                self.rapid_blink = false;
+            }
+            SgrOp::RapidBlink(v) => {
+                self.rapid_blink = v;
+                if v {
+                    self.blink = false;
+                }
+            }
             SgrOp::Reverse(v) => self.reverse = v,
             SgrOp::Hidden(v) => self.hidden = v,
             SgrOp::Strike(v) => self.strike = v,
-            SgrOp::Framed(v) => self.framed = v,
+            // 51/52 are one rendition slot, 54 clears both.
+            SgrOp::Framed(v) => {
+                self.framed = v;
+                self.encircled = false;
+            }
+            SgrOp::Encircled(v) => {
+                self.encircled = v;
+                if v {
+                    self.framed = false;
+                }
+            }
             SgrOp::Overline(v) => self.overline = v,
             SgrOp::Fg(c) => self.fg = c,
             SgrOp::Bg(c) => self.bg = c,
@@ -188,7 +216,10 @@ impl Attrs {
     }
 
     pub fn apply(&mut self, ops: &[SgrOp]) {
-        for op in ops.iter().take(MAX_PARAMS) {
+        // Apply every op given: silently truncating at
+        // MAX_PARAMS left a state no sequence described.
+        // (parse_params caps hostile input before this.)
+        for op in ops {
             self.apply_op(*op);
         }
     }
@@ -213,10 +244,12 @@ pub enum SgrOp {
     Italic(bool),
     Underline(Underline),
     Blink(bool),
+    RapidBlink(bool),
     Reverse(bool),
     Hidden(bool),
     Strike(bool),
     Framed(bool),
+    Encircled(bool),
     Overline(bool),
     Fg(Color),
     Bg(Color),
@@ -268,7 +301,13 @@ fn parse_number(text: &str) -> Result<Option<u32>, SgrError> {
     }
     let mut value: u32 = 0;
     for ch in text.chars() {
-        let digit = ch.to_digit(10).ok_or(SgrError::BadCharacter)?;
+        // ASCII digits only: `char::to_digit` also accepts
+        // e.g. Arabic-Indic digits, which no terminal sends
+        // and no other parser in the crate accepts.
+        if !ch.is_ascii_digit() {
+            return Err(SgrError::BadCharacter);
+        }
+        let digit = ch as u32 - '0' as u32;
         value = value
             .checked_mul(10)
             .and_then(|v| v.checked_add(digit))
@@ -322,17 +361,19 @@ fn read_color(raw: &[RawParam], i: usize) -> Result<(Color, usize), SgrError> {
         let rest = &first.subs[1..];
         return Ok((color_from_parts(mode, rest)?, 1));
     }
-    // Semicolon form consumes following parameters.
-    let mode = raw
-        .get(i + 1)
-        .and_then(|p| p.head)
-        .ok_or(SgrError::TruncatedColor)?;
+    // Semicolon form consumes following parameters, which
+    // must be plain values: `38;5:9;1` is not a colour.
+    let plain = |idx: usize| -> Result<u32, SgrError> {
+        let param = raw.get(idx).ok_or(SgrError::TruncatedColor)?;
+        if !param.subs.is_empty() {
+            return Err(SgrError::BadCharacter);
+        }
+        param.head.ok_or(SgrError::TruncatedColor)
+    };
+    let mode = plain(i + 1)?;
     match mode {
         5 => {
-            let n = raw
-                .get(i + 2)
-                .and_then(|p| p.head)
-                .ok_or(SgrError::TruncatedColor)?;
+            let n = plain(i + 2)?;
             if n > 255 {
                 return Err(SgrError::ComponentTooLarge);
             }
@@ -341,10 +382,7 @@ fn read_color(raw: &[RawParam], i: usize) -> Result<(Color, usize), SgrError> {
         2 => {
             let mut comps = [0u8; 3];
             for (k, slot) in comps.iter_mut().enumerate() {
-                let v = raw
-                    .get(i + 2 + k)
-                    .and_then(|p| p.head)
-                    .ok_or(SgrError::TruncatedColor)?;
+                let v = plain(i + 2 + k)?;
                 if v > 255 {
                     return Err(SgrError::ComponentTooLarge);
                 }
@@ -359,6 +397,9 @@ fn read_color(raw: &[RawParam], i: usize) -> Result<(Color, usize), SgrError> {
 fn color_from_parts(mode: u32, rest: &[Option<u32>]) -> Result<Color, SgrError> {
     match mode {
         5 => {
+            if rest.len() != 1 {
+                return Err(SgrError::TruncatedColor);
+            }
             let n = rest
                 .first()
                 .copied()
@@ -372,10 +413,21 @@ fn color_from_parts(mode: u32, rest: &[Option<u32>]) -> Result<Color, SgrError> 
         2 => {
             // Optional colour-space id: `38:2::R:G:B` (empty slot)
             // or `38:2:0:R:G:B`; bare `38:2:R:G:B` also occurs.
-            let comps: &[Option<u32>] = if rest.len() >= 4 {
-                &rest[rest.len() - 3..]
-            } else {
-                rest
+            // Exactly R:G:B, or colour-space slot + R:G:B.
+            // More fields is malformed, not "take the last
+            // three and ignore the evidence".
+            let comps: &[Option<u32>] = match rest.len() {
+                3 => rest,
+                4 => {
+                    // Colour-space id must be empty or 0; a
+                    // nonzero id names a space we do not model,
+                    // not decoration to skip (proof 12).
+                    if !matches!(rest[0], None | Some(0)) {
+                        return Err(SgrError::TruncatedColor);
+                    }
+                    &rest[1..]
+                }
+                _ => return Err(SgrError::TruncatedColor),
             };
             if comps.len() != 3 {
                 return Err(SgrError::TruncatedColor);
@@ -403,21 +455,34 @@ pub fn parse_params(params: &str) -> Result<Vec<SgrOp>, SgrError> {
     while i < raw.len() {
         let code = raw[i].head.unwrap_or(0);
         let subs = &raw[i].subs;
+        // Colon sub-parameters are defined for underline
+        // style (4) and extended colours (38/48/58) only.
+        // Elsewhere they are malformed, not decoration to
+        // strip: `1:31` is not bold, `:31` is not reset.
+        if !subs.is_empty() && !matches!(code, 4 | 38 | 48 | 58) {
+            return Err(SgrError::BadCharacter);
+        }
+        if raw[i].head.is_none() && !subs.is_empty() {
+            return Err(SgrError::BadCharacter);
+        }
         let op = match code {
             0 => SgrOp::Reset,
             1 => SgrOp::Bold(true),
             2 => SgrOp::Dim(true),
             3 => SgrOp::Italic(true),
             4 => {
+                if subs.len() > 1 {
+                    return Err(SgrError::BadCharacter);
+                }
                 let style = match subs.first() {
                     None => Underline::Single,
-                    Some(v) => {
-                        Underline::from_subparam(v.unwrap_or(1)).ok_or(SgrError::BadCharacter)?
-                    }
+                    Some(Some(v)) => Underline::from_subparam(*v).ok_or(SgrError::BadCharacter)?,
+                    Some(None) => return Err(SgrError::BadCharacter),
                 };
                 SgrOp::Underline(style)
             }
-            5 | 6 => SgrOp::Blink(true),
+            5 => SgrOp::Blink(true),
+            6 => SgrOp::RapidBlink(true),
             7 => SgrOp::Reverse(true),
             8 => SgrOp::Hidden(true),
             9 => SgrOp::Strike(true),
@@ -445,7 +510,8 @@ pub fn parse_params(params: &str) -> Result<Vec<SgrOp>, SgrError> {
                 continue;
             }
             49 => SgrOp::Bg(Color::Default),
-            51 | 52 => SgrOp::Framed(true),
+            51 => SgrOp::Framed(true),
+            52 => SgrOp::Encircled(true),
             53 => SgrOp::Overline(true),
             54 => SgrOp::Framed(false),
             55 => SgrOp::Overline(false),
@@ -490,7 +556,17 @@ pub fn downgrade_color(color: Color, depth: ColorDepth) -> Color {
 }
 
 /// Downgrade a whole state to `depth` (flags are depth-free).
-pub fn downgrade(attrs: Attrs, depth: ColorDepth) -> Attrs {
+/// Mutually exclusive flag pairs canonicalise the way
+/// `encode_full`/`transition` render them (rapid over
+/// blink, encircled over framed), so equivalence and
+/// summary counts agree with the rendering (proof31).
+pub fn downgrade(mut attrs: Attrs, depth: ColorDepth) -> Attrs {
+    if attrs.rapid_blink {
+        attrs.blink = false;
+    }
+    if attrs.encircled {
+        attrs.framed = false;
+    }
     Attrs {
         fg: downgrade_color(attrs.fg, depth),
         bg: downgrade_color(attrs.bg, depth),
@@ -537,7 +613,9 @@ pub fn encode_full(attrs: Attrs, depth: ColorDepth) -> String {
         Underline::Single => parts.push("4".into()),
         u => parts.push(format!("4:{}", u.subparam())),
     }
-    if a.blink {
+    if a.rapid_blink {
+        parts.push("6".into());
+    } else if a.blink {
         parts.push("5".into());
     }
     if a.reverse {
@@ -549,7 +627,9 @@ pub fn encode_full(attrs: Attrs, depth: ColorDepth) -> String {
     if a.strike {
         parts.push("9".into());
     }
-    if a.framed {
+    if a.encircled {
+        parts.push("52".into());
+    } else if a.framed {
         parts.push("51".into());
     }
     if a.overline {
@@ -599,8 +679,17 @@ fn encode_diff(from: Attrs, to: Attrs) -> String {
             u => parts.push(format!("4:{}", u.subparam())),
         }
     }
-    if from.blink != to.blink {
-        parts.push(if to.blink { "5" } else { "25" }.into());
+    if (from.blink, from.rapid_blink) != (to.blink, to.rapid_blink) {
+        parts.push(
+            if to.rapid_blink {
+                "6"
+            } else if to.blink {
+                "5"
+            } else {
+                "25"
+            }
+            .into(),
+        );
     }
     if from.reverse != to.reverse {
         parts.push(if to.reverse { "7" } else { "27" }.into());
@@ -611,8 +700,17 @@ fn encode_diff(from: Attrs, to: Attrs) -> String {
     if from.strike != to.strike {
         parts.push(if to.strike { "9" } else { "29" }.into());
     }
-    if from.framed != to.framed {
-        parts.push(if to.framed { "51" } else { "54" }.into());
+    if (from.framed, from.encircled) != (to.framed, to.encircled) {
+        parts.push(
+            if to.encircled {
+                "52"
+            } else if to.framed {
+                "51"
+            } else {
+                "54"
+            }
+            .into(),
+        );
     }
     if from.overline != to.overline {
         parts.push(if to.overline { "53" } else { "55" }.into());
@@ -651,8 +749,22 @@ pub struct Transition {
 /// reset-and-rebuild. Both candidates are exact; the shorter
 /// wins, ties prefer incremental (less flicker on some terms).
 pub fn transition(from: Attrs, to: Attrs, depth: ColorDepth) -> Transition {
-    let from = downgrade(from, depth);
-    let to = downgrade(to, depth);
+    // Canonicalise forged mutually-exclusive states
+    // (proof29): encode_full renders rapid/encircled when
+    // both flags are set, so diffing the raw structs
+    // emitted a non-exact incremental for states that
+    // render identically.
+    let canonical = |mut a: Attrs| {
+        if a.rapid_blink {
+            a.blink = false;
+        }
+        if a.encircled {
+            a.framed = false;
+        }
+        a
+    };
+    let from = canonical(downgrade(from, depth));
+    let to = canonical(downgrade(to, depth));
     if from == to {
         return Transition {
             params: String::new(),
@@ -702,28 +814,82 @@ pub struct AttrPatch {
     pub italic: Option<bool>,
     pub underline: Option<Underline>,
     pub blink: Option<bool>,
+    pub rapid_blink: Option<bool>,
     pub reverse: Option<bool>,
     pub hidden: Option<bool>,
     pub strike: Option<bool>,
     pub framed: Option<bool>,
+    pub encircled: Option<bool>,
     pub overline: Option<bool>,
     pub fg: Option<Color>,
     pub bg: Option<Color>,
     pub underline_color: Option<Color>,
 }
 
+/// Exclusive pairs canonicalised like rendering:
+/// rapid/encircled win over blink/framed.
+fn canonical_exclusive(mut attrs: Attrs) -> Attrs {
+    if attrs.rapid_blink {
+        attrs.blink = false;
+    }
+    if attrs.encircled {
+        attrs.framed = false;
+    }
+    attrs
+}
+
 impl AttrPatch {
     pub fn apply_to(&self, base: Attrs) -> Attrs {
+        // Canonicalise a forged both-true base first
+        // (proof33): turning the rendered side off must
+        // not resurrect the sibling rendering dropped.
+        let base = canonical_exclusive(base);
+        // Exclusive pairs (proof32): blink/rapid and
+        // framed/encircled are one rendition slot each.
+        // A patch setting one side true clears the
+        // sibling (base included), so the later layer is
+        // what renders; both true canonicalises like
+        // rendering (rapid/encircled win).
+        let (mut blink, rapid_blink) = if self.rapid_blink == Some(true) {
+            (false, true)
+        } else if self.blink == Some(true) {
+            (true, false)
+        } else {
+            (
+                self.blink.unwrap_or(base.blink),
+                self.rapid_blink.unwrap_or(base.rapid_blink),
+            )
+        };
+        let (mut framed, encircled) = if self.encircled == Some(true) {
+            (false, true)
+        } else if self.framed == Some(true) {
+            (true, false)
+        } else {
+            (
+                self.framed.unwrap_or(base.framed),
+                self.encircled.unwrap_or(base.encircled),
+            )
+        };
+        // A forged both-true base canonicalises like
+        // rendering rather than surviving the patch.
+        if rapid_blink {
+            blink = false;
+        }
+        if encircled {
+            framed = false;
+        }
         Attrs {
             bold: self.bold.unwrap_or(base.bold),
             dim: self.dim.unwrap_or(base.dim),
             italic: self.italic.unwrap_or(base.italic),
             underline: self.underline.unwrap_or(base.underline),
-            blink: self.blink.unwrap_or(base.blink),
+            blink,
+            rapid_blink,
             reverse: self.reverse.unwrap_or(base.reverse),
             hidden: self.hidden.unwrap_or(base.hidden),
             strike: self.strike.unwrap_or(base.strike),
-            framed: self.framed.unwrap_or(base.framed),
+            framed,
+            encircled,
             overline: self.overline.unwrap_or(base.overline),
             fg: self.fg.unwrap_or(base.fg),
             bg: self.bg.unwrap_or(base.bg),
@@ -734,16 +900,43 @@ impl AttrPatch {
 
     /// Patch that applies `self` then `next` (next wins per field).
     pub fn compose(self, next: AttrPatch) -> AttrPatch {
+        // Exclusive pairs compose as one slot (proof32):
+        // `next` setting one side true forces the sibling
+        // Some(false) (a base may carry it), instead of
+        // leaving both true for canonical rendering to
+        // silently drop the later layer.
+        let (blink, rapid_blink) = if next.rapid_blink == Some(true) {
+            (Some(false), Some(true))
+        } else if next.blink == Some(true) {
+            (Some(true), Some(false))
+        } else {
+            (
+                next.blink.or(self.blink),
+                next.rapid_blink.or(self.rapid_blink),
+            )
+        };
+        let (framed, encircled) = if next.encircled == Some(true) {
+            (Some(false), Some(true))
+        } else if next.framed == Some(true) {
+            (Some(true), Some(false))
+        } else {
+            (
+                next.framed.or(self.framed),
+                next.encircled.or(self.encircled),
+            )
+        };
         AttrPatch {
             bold: next.bold.or(self.bold),
             dim: next.dim.or(self.dim),
             italic: next.italic.or(self.italic),
             underline: next.underline.or(self.underline),
-            blink: next.blink.or(self.blink),
+            blink,
+            rapid_blink,
             reverse: next.reverse.or(self.reverse),
             hidden: next.hidden.or(self.hidden),
             strike: next.strike.or(self.strike),
-            framed: next.framed.or(self.framed),
+            framed,
+            encircled,
             overline: next.overline.or(self.overline),
             fg: next.fg.or(self.fg),
             bg: next.bg.or(self.bg),
@@ -754,6 +947,13 @@ impl AttrPatch {
     /// Smallest patch turning `from` into `to` (fields that
     /// already match stay `None`).
     pub fn between(from: Attrs, to: Attrs) -> AttrPatch {
+        // Diff the canonical forms (proof33): rapid ->
+        // both-true diffed per-field to blink=Some(true)
+        // alone, which apply_to reads as blink claiming
+        // the slot, landing opposite the target's
+        // rendering.
+        let from = canonical_exclusive(from);
+        let to = canonical_exclusive(to);
         fn diff<T: PartialEq>(a: T, b: T) -> Option<T> {
             if a == b {
                 None
@@ -767,10 +967,12 @@ impl AttrPatch {
             italic: diff(from.italic, to.italic),
             underline: diff(from.underline, to.underline),
             blink: diff(from.blink, to.blink),
+            rapid_blink: diff(from.rapid_blink, to.rapid_blink),
             reverse: diff(from.reverse, to.reverse),
             hidden: diff(from.hidden, to.hidden),
             strike: diff(from.strike, to.strike),
             framed: diff(from.framed, to.framed),
+            encircled: diff(from.encircled, to.encircled),
             overline: diff(from.overline, to.overline),
             fg: diff(from.fg, to.fg),
             bg: diff(from.bg, to.bg),
@@ -786,10 +988,13 @@ impl AttrPatch {
 /// Counts-only summary for agent/audit surfaces.
 pub fn summary(attrs: &Attrs, depth: ColorDepth) -> String {
     let t = transition(Attrs::default(), *attrs, depth);
+    // Count after downgrade (proof22): mono claimed an
+    // active colour its own param count said was absent.
+    let effective = downgrade(*attrs, depth);
     format!(
         "sgr state: {} active attribute(s), underline {}, {} param byte(s) from default at {}",
-        attrs.active_count(),
-        attrs.underline.name(),
+        effective.active_count(),
+        effective.underline.name(),
         t.params.len(),
         depth.name()
     )
@@ -1034,5 +1239,37 @@ mod tests {
         let s = summary(&state("1;38;2;1;2;3"), ColorDepth::Truecolor);
         assert!(s.contains("2 active"));
         assert!(!s.contains("1;2;3"));
+    }
+    #[test]
+    fn hostile_spellings_are_refused_not_reinterpreted() {
+        for bad in [
+            "\u{663}\u{661}", // Arabic-Indic "31"
+            "1:31",           // sub-params on bold
+            ":31",            // empty head with subs is not reset
+            "0:1",
+            "31:5",
+            "4:3:99",         // extra underline sub-param
+            "4:",             // empty underline style
+            "38:5:9:99",      // extra colour field
+            "38:2:0:1:2:3:4", // colour-space + 4 components
+            "38;5:9;1",       // subs inside semicolon colour
+            "38;2;1;2;3:4",
+            "+31",
+            " 31",
+            "31 ",
+        ] {
+            assert!(parse_params(bad).is_err(), "{bad:?}");
+        }
+        // The defined spellings still parse.
+        assert!(parse_params("4:3").is_ok());
+        assert!(parse_params("38:2::10:20:30").is_ok());
+        assert!(parse_params("38:2:0:10:20:30").is_ok());
+        assert!(parse_params("38;2;10;20;30").is_ok());
+        // apply() folds every op, not a silent prefix.
+        let mut attrs = Attrs::default();
+        let mut ops = vec![SgrOp::Bold(true); MAX_PARAMS + 5];
+        ops.push(SgrOp::Italic(true));
+        attrs.apply(&ops);
+        assert!(attrs.bold && attrs.italic);
     }
 }

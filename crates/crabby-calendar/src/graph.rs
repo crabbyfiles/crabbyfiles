@@ -537,13 +537,18 @@ fn parse_graph_datetime(value: Option<&Json>) -> Option<(DateTime, TimeZone)> {
     );
     let zone = if zone_name.eq_ignore_ascii_case("UTC") {
         TimeZone::utc()
-    } else if zone_name.contains('/') {
-        TimeZone::named(zone_name)
     } else {
-        // Windows zone names ("Eastern Standard Time") are
-        // not IANA; keep wall time, labelled floating rather
-        // than pretending a conversion happened.
-        TimeZone::floating()
+        // IANA names and Windows zone names ("Eastern Standard
+        // Time", which is what Graph usually sends) both
+        // resolve through the embedded table; a name with no
+        // known rules keeps wall time, labelled floating
+        // rather than pretending a conversion happened.
+        let named = TimeZone::named(zone_name);
+        if named.offset_is_known() {
+            named
+        } else {
+            TimeZone::floating()
+        }
     };
     Some((dt, zone))
 }
@@ -768,6 +773,14 @@ pub struct GraphFetch {
     pub removed_graph_ids: Vec<String>,
     pub warnings: Vec<String>,
     pub pages: usize,
+    /// False when paging hit a cap, the page shape was
+    /// malformed, or events were skipped unparsed: absence
+    /// from `events` then proves nothing, and a full-resync
+    /// merge must not prune on it. Defaults false; the page
+    /// loop sets it only on a clean final page.
+    pub complete: bool,
+    /// Items that failed to map (counted, never silent).
+    pub skipped_events: usize,
     /// `@odata.deltaLink` from the final delta page, when
     /// the endpoint supplied one (host-pinned before use).
     pub delta_link: Option<String>,
@@ -832,7 +845,7 @@ fn fetch_graph_pages(
             fetch
                 .warnings
                 .push("Graph paging stopped at the page cap; window may be partial".into());
-            break;
+            return Ok(fetch);
         }
         let response = transport
             .request("GET", &url, access_token, None)
@@ -842,7 +855,15 @@ fn fetch_graph_pages(
         }
         let json = expect_ok(response).map_err(GraphPageError::Other)?;
         fetch.pages += 1;
-        if let Some(items) = json.get("value").and_then(Json::as_arr) {
+        let Some(items) = json.get("value").and_then(Json::as_arr) else {
+            // Missing/non-array value is a malformed page,
+            // not an empty calendar: never prune on it.
+            fetch
+                .warnings
+                .push("Graph page carried no event list; window may be partial".into());
+            return Ok(fetch);
+        };
+        {
             for item in items {
                 if item.get("@removed").is_some() {
                     if let Some(id) = item.get("id").and_then(Json::as_str) {
@@ -850,10 +871,11 @@ fn fetch_graph_pages(
                     }
                     continue;
                 }
-                if let Some(event) =
-                    graph_event_to_local(item, local_calendar_id, &mut fetch.warnings)
-                {
-                    fetch.events.push(event);
+                match graph_event_to_local(item, local_calendar_id, &mut fetch.warnings) {
+                    Some(event) => fetch.events.push(event),
+                    None => {
+                        fetch.skipped_events += 1;
+                    }
                 }
                 if fetch.events.len() >= MAX_GRAPH_EVENTS {
                     fetch
@@ -885,6 +907,13 @@ fn fetch_graph_pages(
             }
             None => break,
         }
+    }
+    fetch.complete = fetch.skipped_events == 0;
+    if fetch.skipped_events > 0 {
+        fetch.warnings.push(format!(
+            "{} Graph event(s) could not be read; window may be partial",
+            fetch.skipped_events
+        ));
     }
     Ok(fetch)
 }
@@ -1633,7 +1662,13 @@ pub fn merge_graph_fetch_full(
 ) -> GraphMergeReport {
     let present: std::collections::HashSet<String> =
         fetch.events.iter().map(|e| e.id.clone()).collect();
+    let complete = fetch.complete;
     let mut report = merge_graph_fetch(store, fetch);
+    if !complete {
+        // Partial/malformed window read: absence proves
+        // nothing, so nothing is pruned.
+        return report;
+    }
     let before = store.events.len();
     store.events.retain(|e| {
         !(e.calendar_id == local_calendar_id

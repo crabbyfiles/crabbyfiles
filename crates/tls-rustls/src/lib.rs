@@ -36,8 +36,8 @@ mod imp;
 #[cfg(feature = "prototype")]
 pub use imp::{
     client_config, client_config_with_versions, confidentiality_limit, connect, connect_over,
-    connect_with_timeout, provider, roots_from_foundation, roots_from_pem_bundle,
-    server_config_from_pem, system_roots, Error, PrototypeTlsStream, Result,
+    connect_with_timeout, provider, roots_from_foundation, roots_from_foundation_checked,
+    roots_from_pem_bundle, server_config_from_pem, system_roots, Error, PrototypeTlsStream, Result,
     DEFAULT_HANDSHAKE_TIMEOUT,
 };
 
@@ -45,6 +45,8 @@ pub use imp::{
 /// taking their own rustls dependency.
 #[cfg(feature = "prototype")]
 pub use rustls::version::{TLS12, TLS13};
+#[cfg(feature = "prototype")]
+pub use rustls::SupportedProtocolVersion;
 
 #[cfg(test)]
 mod tests {
@@ -52,8 +54,11 @@ mod tests {
 
     #[test]
     fn prototype_flag_matches_feature() {
-        // In a default workspace build/test this must be false: the
-        // prototype may never turn itself on.
-        assert_eq!(PROTOTYPE_ENABLED, cfg!(feature = "prototype"));
+        // The default build must be the stub: the prototype may
+        // never turn itself on.
+        #[cfg(not(feature = "prototype"))]
+        assert!(!PROTOTYPE_ENABLED);
+        #[cfg(feature = "prototype")]
+        assert!(PROTOTYPE_ENABLED);
     }
 }

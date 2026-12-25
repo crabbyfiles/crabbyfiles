@@ -50,6 +50,7 @@
 //! math is integer with saturating/widening arithmetic.
 
 use crate::channels::rollout_bucket;
+use crate::state::valid_app_id;
 
 /// Most waves one schedule may carry.
 pub const MAX_ROLLOUT_WAVES: usize = 16;
@@ -169,11 +170,14 @@ impl WaveOutcomes {
         self.installed.saturating_add(self.failed)
     }
     pub fn failure_permille(&self) -> Option<u32> {
-        let completed = self.completed();
+        // Widen before adding: saturating u64 addition would
+        // let hostile counts (installed = u64::MAX, failed = 1)
+        // report a 1000-permille rate for a ~0% failure share.
+        let completed = self.installed as u128 + self.failed as u128;
         if completed == 0 {
             None
         } else {
-            Some(((self.failed as u128 * 1000) / completed as u128) as u32)
+            Some(((self.failed as u128 * 1000) / completed) as u32)
         }
     }
     pub fn rolled_back_permille(&self) -> Option<u32> {
@@ -184,7 +188,7 @@ impl WaveOutcomes {
         }
     }
     fn validate(&self) -> Result<(), String> {
-        if self.completed() > self.offered {
+        if self.installed as u128 + self.failed as u128 > self.offered as u128 {
             return Err(format!(
                 "outcomes inconsistent: {} completed over {} offered",
                 self.completed(),
@@ -331,8 +335,8 @@ pub fn plan_rollout(
     outcomes: &WaveOutcomes,
     now_unix: u64,
 ) -> Result<RolloutPlan, String> {
-    if app_id.trim().is_empty() || app_id.chars().count() > MAX_ROLLOUT_APP_ID_CHARS {
-        return Err("app id empty or over the length cap".into());
+    if !valid_app_id(app_id) {
+        return Err("app id is not a valid store app id".into());
     }
     schedule.validate()?;
     outcomes.validate()?;
@@ -349,15 +353,37 @@ pub fn plan_rollout(
     // small-but-catastrophic sample still counts once it clears
     // the wave's minimum sample (below it, rates are noise and
     // the decision is Hold, never a panic rollback).
-    let sample_met = outcomes.completed() >= wave.min_sample;
+    // Zero completed attempts is zero evidence: it never
+    // advances and never completes, even when a wave's
+    // configured minimum sample is 0 (the default final wave).
+    let sample_met = outcomes.completed() > 0 && outcomes.completed() >= wave.min_sample;
+    // Exact rate comparison: truncated permille would let
+    // 50.9 permille pass a 50 budget. Compare cross-multiplied
+    // and report the ceiling permille in blockers.
+    let completed128 = outcomes.installed as u128 + outcomes.failed as u128;
+    let failure_exceeds = |budget: u32| {
+        completed128 > 0 && outcomes.failed as u128 * 1000 > budget as u128 * completed128
+    };
+    let rolled_exceeds = |budget: u32| {
+        outcomes.installed > 0
+            && outcomes.rolled_back as u128 * 1000 > budget as u128 * outcomes.installed as u128
+    };
+    let ceil_permille = |n: u64, d: u128| -> u32 {
+        if d == 0 {
+            0
+        } else {
+            ((n as u128 * 1000).div_ceil(d)) as u32
+        }
+    };
     if sample_met {
         if let Some(p) = failure {
-            if p > schedule.rollback_failure_permille {
+            let p = ceil_permille(outcomes.failed, completed128).max(p);
+            if failure_exceeds(schedule.rollback_failure_permille) {
                 blockers.push(RolloutBlocker::RollbackTrigger {
                     permille: p,
                     budget_permille: schedule.rollback_failure_permille,
                 });
-            } else if p > schedule.halt_failure_permille {
+            } else if failure_exceeds(schedule.halt_failure_permille) {
                 blockers.push(RolloutBlocker::FailureBudgetExceeded {
                     permille: p,
                     budget_permille: schedule.halt_failure_permille,
@@ -365,7 +391,8 @@ pub fn plan_rollout(
             }
         }
         if let Some(p) = rolled {
-            if p > schedule.rollback_rolled_back_permille {
+            let p = ceil_permille(outcomes.rolled_back, outcomes.installed as u128).max(p);
+            if rolled_exceeds(schedule.rollback_rolled_back_permille) {
                 blockers.push(RolloutBlocker::RolledBackTrigger {
                     permille: p,
                     budget_permille: schedule.rollback_rolled_back_permille,
@@ -377,17 +404,28 @@ pub fn plan_rollout(
     let earliest_advance_unix = wave_started_unix.checked_add(wave.soak_secs);
     if wave_started_unix > now_unix {
         blockers.push(RolloutBlocker::WaveStartedInFuture);
-    } else if now_unix < wave_started_unix.saturating_add(wave.soak_secs) {
-        let ready = wave_started_unix.saturating_add(wave.soak_secs);
-        blockers.push(RolloutBlocker::SoakRemaining {
-            ready_unix: ready,
-            remaining_secs: ready - now_unix,
-        });
+    } else {
+        match earliest_advance_unix {
+            Some(ready) if now_unix < ready => {
+                blockers.push(RolloutBlocker::SoakRemaining {
+                    ready_unix: ready,
+                    remaining_secs: ready - now_unix,
+                });
+            }
+            // Ready time overflows u64: the soak cannot have
+            // elapsed at any representable now. Saturating
+            // addition would call it elapsed at u64::MAX.
+            None => blockers.push(RolloutBlocker::SoakRemaining {
+                ready_unix: u64::MAX,
+                remaining_secs: u64::MAX.saturating_sub(now_unix).max(1),
+            }),
+            _ => {}
+        }
     }
     if !sample_met {
         blockers.push(RolloutBlocker::SampleShort {
             have: outcomes.completed(),
-            need: wave.min_sample,
+            need: wave.min_sample.max(1),
         });
     }
 
@@ -445,8 +483,8 @@ pub fn device_wave_decision(
     schedule: &RolloutSchedule,
     current_wave: usize,
 ) -> Result<DeviceWave, String> {
-    if app_id.trim().is_empty() || app_id.chars().count() > MAX_ROLLOUT_APP_ID_CHARS {
-        return Err("app id empty or over the length cap".into());
+    if !valid_app_id(app_id) {
+        return Err("app id is not a valid store app id".into());
     }
     if device_id.is_empty() {
         // Matches the facade rule: no device id, no partial-wave
@@ -536,9 +574,9 @@ pub fn plan_channel_promotion(
     if gate.max_failure_permille > 1000 {
         return Err("max_failure_permille over 1000".into());
     }
-    if facts.failures > facts.installs.saturating_add(facts.failures) {
-        return Err("promotion facts inconsistent".into());
-    }
+    // Any (installs, failures) pair is consistent as counts;
+    // the rate below widens to u128 so hostile extremes
+    // cannot saturate into a false 1000-permille rate.
     let mut unmet = Vec::new();
     let soak_secs = now_unix.saturating_sub(facts.beta_started_unix);
     if facts.beta_started_unix > now_unix {
@@ -555,18 +593,23 @@ pub fn plan_channel_promotion(
             facts.installs, gate.min_installs
         ));
     }
-    let attempts = facts.installs.saturating_add(facts.failures);
+    let attempts = facts.installs as u128 + facts.failures as u128;
     let failure_permille = if attempts == 0 {
         None
     } else {
-        Some(((facts.failures as u128 * 1000) / attempts as u128) as u32)
+        Some(((facts.failures as u128 * 1000) / attempts) as u32)
     };
     match failure_permille {
         None => unmet.push("no completed attempts; failure rate unknown".into()),
-        Some(p) if p > gate.max_failure_permille => unmet.push(format!(
-            "failure rate {p} permille over the {} ceiling",
-            gate.max_failure_permille
-        )),
+        Some(_p)
+            if facts.failures as u128 * 1000 > gate.max_failure_permille as u128 * attempts =>
+        {
+            let p = ((facts.failures as u128 * 1000).div_ceil(attempts)) as u32;
+            unmet.push(format!(
+                "failure rate {p} permille over the {} ceiling",
+                gate.max_failure_permille
+            ))
+        }
         _ => {}
     }
     if facts.open_critical > gate.max_open_critical {
@@ -776,5 +819,80 @@ mod tests {
         let plan = plan_channel_promotion(&gate, &bad, now).unwrap();
         assert!(!plan.promotable);
         assert_eq!(plan.unmet.len(), 4, "{:?}", plan.unmet);
+    }
+
+    #[test]
+    fn proof56_zero_evidence_never_advances_or_completes() {
+        let schedule = RolloutSchedule::default();
+        // Final wave, zero outcomes: not "soaked clean".
+        let plan = plan_rollout("app", &schedule, 3, 0, &outcomes(0, 0, 0, 0), 86_400).unwrap();
+        assert_eq!(plan.decision, RolloutDecision::Hold, "{plan:?}");
+        // A schedule whose waves demand no sample still needs
+        // some evidence before advancing.
+        let lax = RolloutSchedule {
+            waves: vec![
+                RolloutWaveSpec {
+                    percent: 50,
+                    soak_secs: 0,
+                    min_sample: 0,
+                },
+                RolloutWaveSpec {
+                    percent: 100,
+                    soak_secs: 0,
+                    min_sample: 0,
+                },
+            ],
+            ..RolloutSchedule::default()
+        };
+        let plan = plan_rollout("app", &lax, 0, 0, &outcomes(0, 0, 0, 0), 0).unwrap();
+        assert_eq!(plan.decision, RolloutDecision::Hold, "{plan:?}");
+        // Soak arithmetic must not wrap/saturate into "elapsed".
+        let plan = plan_rollout(
+            "app",
+            &schedule,
+            0,
+            u64::MAX - 10,
+            &outcomes(100, 99, 0, 0),
+            u64::MAX,
+        )
+        .unwrap();
+        assert_eq!(plan.decision, RolloutDecision::Hold, "{plan:?}");
+        // Hostile app ids and overflowing outcome counts refuse.
+        assert!(plan_rollout("app\nfake", &schedule, 0, 0, &outcomes(0, 0, 0, 0), 0).is_err());
+        assert!(device_wave_decision("../app", "dev", &schedule, 0).is_err());
+        assert!(plan_rollout(
+            "app",
+            &schedule,
+            0,
+            0,
+            &outcomes(u64::MAX, u64::MAX, 1, 0),
+            10 * 86_400
+        )
+        .is_err());
+    }
+}
+
+#[cfg(test)]
+mod store3_tests {
+    use super::*;
+    #[test]
+    fn fractional_permille_over_budget_halts() {
+        // 509/10000 = 50.9 permille > 50 halt budget; truncated
+        // permille (50) previously passed.
+        let plan = plan_rollout(
+            "app",
+            &RolloutSchedule::default(),
+            0,
+            0,
+            &WaveOutcomes {
+                offered: 10_000,
+                installed: 9_491,
+                failed: 509,
+                rolled_back: 0,
+            },
+            10 * 86_400,
+        )
+        .unwrap();
+        assert_eq!(plan.decision, RolloutDecision::Halt);
     }
 }
