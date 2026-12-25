@@ -1238,7 +1238,10 @@ pub fn is_valid_email(email: &str) -> bool {
 /// separator. A backslash-escaped quote or paren outside
 /// any quoted-string/comment is data, never a construct
 /// opener, so a display name carrying one is refused at
-/// its own separator instead of swallowing its neighbours.
+/// its own separator instead of swallowing its neighbours;
+/// an escaped separator before the entry is complete is
+/// data likewise, so the fragment after it is never
+/// fabricated into a mailbox entry of its own.
 pub fn parse_address_list(raw: &str) -> Vec<Address> {
     parse_address_list_inner(raw, 0)
 }
@@ -1712,17 +1715,23 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
         // `\"` as a quoted-string opener (the next `\"`
         // then escaped inside it) or `\(` as a comment
         // opener left a construct that never closed and
-        // swallowed every neighbour after it. A `\\` pair
-        // is consumed as a pair, so a quote after it is a
-        // real opener as before. Only where no resync
-        // point would protect the neighbours: after a
-        // complete entry (or words following a complete
+        // swallowed every neighbour after it. An escaped
+        // separator (`Maya \, Chen <...>`, `Maya \; Chen
+        // <...>`) is data the same way: splitting there
+        // fabricated the fragment after it (`Chen <...>`,
+        // a nameless `<attacker@...>`) into a mailbox the
+        // field never contained as an entry, where the
+        // entry as written is refused whole. A `\\` pair
+        // is consumed as a pair, so a quote or separator
+        // after it is real syntax as before. Only where no
+        // resync point would protect the neighbours: after
+        // a complete entry (or words following a complete
         // mailbox token) the existing quote/comment resync
-        // reading stands. A backslash before anything else
-        // (a separator, a group colon) suppresses nothing.
+        // and separator readings stand. A backslash before
+        // anything else (a group colon) suppresses nothing.
         if ch == '\\' && !in_quotes {
             if let Some(&next) = chars.get(idx) {
-                if matches!(next, '\\' | '"' | '(')
+                if matches!(next, '\\' | '"' | '(' | ',' | ';')
                     && !entry_is_complete(&cur, angle_closed)
                     && !entry_has_bare_mailbox_token(&cur)
                 {
@@ -15238,9 +15247,10 @@ mod address_list_corpus_912_tests {
     /// opener, so the broken entry is refused at its own
     /// separator and its neighbours survive. Real
     /// quoted-strings/comments (escapes inside them
-    /// included), a `\\` pair before a real quote, and a
-    /// backslash before a separator or group colon keep
-    /// their existing readings.
+    /// included), a `\\` pair before a real quote, an
+    /// escaped separator after a complete entry, and a
+    /// backslash before a group colon keep their
+    /// existing readings.
     #[test]
     fn issue912_escaped_quote_paren_outside_construct_is_data() {
         let cases: &[(&str, &[&str])] = &[
@@ -15303,8 +15313,9 @@ mod address_list_corpus_912_tests {
                 r#"Maya \\"Chen, Maya" <maya@example.com>, sam@example.com"#,
                 &["sam@example.com"],
             ),
-            // A backslash before a separator or group
-            // colon suppresses nothing, as before.
+            // An escaped separator after a complete
+            // entry, and a backslash before a group
+            // colon, suppress nothing, as before.
             (r"a@x.com\, b@y.com", &["b@y.com"]),
             (r"Team\: a@x.com; b@y.com", &["b@y.com"]),
         ];
@@ -15316,5 +15327,105 @@ mod address_list_corpus_912_tests {
         // fabricated into a mailbox.
         assert!(Address::parse(r#"Maya \"Chen\" <maya@example.com>"#).is_none());
         assert!(Address::parse(r"Maya \(Chen) <maya@example.com>").is_none());
+    }
+
+    /// Issue #912 follow-up: a backslash-escaped separator
+    /// outside any quoted-string/comment (`Maya \, Chen
+    /// <maya@example.com>`) is not list syntax -- the
+    /// display-name phrase already refuses the backslash,
+    /// so that entry is dropped either way. But the list
+    /// scanner still split at the escaped `,`/`;`, and
+    /// the fragment after it (`Chen <maya@example.com>`,
+    /// or a nameless `<attacker@evil.example>`) then
+    /// parsed as a mailbox the field never contained as
+    /// an entry. An escaped separator before the entry
+    /// is complete is data, so the broken entry is
+    /// refused whole at its real separator and its
+    /// neighbours survive. After a complete entry the
+    /// existing separator reading stands (the
+    /// `a@x.com\, b@y.com` pin above), a `\\` pair before
+    /// a separator leaves that separator real, and
+    /// separators inside quoted-strings/comments/tags
+    /// keep their existing readings.
+    #[test]
+    fn issue912_escaped_separator_outside_construct_is_data() {
+        let cases: &[(&str, &[&str])] = &[
+            // Escaped comma/semicolon in a would-be display
+            // name: entry refused whole, neighbours survive,
+            // no truncated-name fragment is fabricated.
+            (
+                r"Maya \, Chen <maya@example.com>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                r"Maya \; Chen <maya@example.com>; sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                r"CEO \, <attacker@evil.example>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                r"x@w.com, Maya \, Chen <maya@example.com>, sam@example.com",
+                &["x@w.com", "sam@example.com"],
+            ),
+            // Inside a group the escaped separator is data
+            // too; the real group separators still split.
+            (
+                r"Team: Maya \, Chen <maya@example.com>, sam@example.com;",
+                &["sam@example.com"],
+            ),
+            (
+                r"Team: Maya \; Chen <maya@example.com>; sam@example.com;",
+                &["sam@example.com"],
+            ),
+            // Odd backslash run: `\\` is a pair, the
+            // remaining `\,` is still escaped data.
+            (
+                r"Maya \\\, Chen <maya@example.com>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // Pins: a `\\` pair before a separator leaves
+            // that separator real, so the fragment after
+            // it is its own entry as before.
+            (
+                r"Maya \\, Chen <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            // After a complete entry an escaped separator
+            // still splits, as before: the broken entry
+            // is refused, the neighbour survives.
+            (r"a@x.com\, b@y.com", &["b@y.com"]),
+            (r"a@x.com\; b@y.com", &["b@y.com"]),
+            (
+                r"Maya <maya@example.com>\, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // Separators inside quoted-strings, comments,
+            // and display tags are unchanged.
+            (
+                "\"Chen, Maya\" <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "(a,b) maya@example.com, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            // The tag comma does not split the entry; the
+            // phrase still refuses the unquoted comma in
+            // the tag, so only the neighbour survives.
+            (
+                "[Ops, Team] Maya <maya@example.com>, sam@example.com",
+                &["sam@example.com"],
+            ),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(emails(raw), *expected, "input {raw:?}");
+        }
+        // Parity with the single-address path: the broken
+        // entry itself is refused there too, never
+        // fabricated into a mailbox.
+        assert!(Address::parse(r"Maya \, Chen <maya@example.com>").is_none());
+        assert!(Address::parse(r"Maya \; Chen <maya@example.com>").is_none());
     }
 }
