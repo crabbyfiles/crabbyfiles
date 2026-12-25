@@ -92,22 +92,20 @@ pub const MAX_ERASE_PASSES: usize = 35;
 pub const MAX_ERASE_ENTRIES: usize = 100_000;
 
 /// A name that is safe as a single path component and inside the
-/// line-based manifest: non-empty, not `.`/`..`, no separators and
-/// no control characters (a newline in a Unix file name would
-/// otherwise inject forged manifest lines).
+/// line-based manifest. The full union of POSIX and Windows rules
+/// ([`crate::rename::validate_new_name`]): non-empty, not `.`/`..`,
+/// no separators, no control/format characters (a newline in a
+/// Unix file name would otherwise inject forged manifest lines),
+/// and no Windows-normalized spelling that resolves somewhere
+/// other than the literal name — trailing dots/spaces (`.. ` and
+/// `.. .` are the parent directory to Win32, `report.txt ` is
+/// `report.txt`), the `:` alternate-data-stream syntax, or a
+/// reserved device stem (`CON`, `NUL`, …). A forged manifest must
+/// not be able to aim the join destination or a part read outside
+/// the folder the name is joined onto.
 pub fn validate_bare_name(name: &str) -> ToolResult<()> {
-    if name.is_empty() || name == "." || name == ".." {
-        return Err(ToolError::Refused(format!("unsafe file name {name:?}")));
-    }
-    if name.contains('/')
-        || name.contains('\\')
-        || name.chars().any(crate::dup_detect::is_hostile_char)
-    {
-        return Err(ToolError::Refused(format!(
-            "file name {name:?} contains a path separator or control/format character"
-        )));
-    }
-    Ok(())
+    crate::rename::validate_new_name(name)
+        .map_err(|why| ToolError::Refused(format!("unsafe file name {name:?}: {why}")))
 }
 
 fn is_sha256_hex(s: &str) -> bool {
@@ -2333,5 +2331,66 @@ mod chief1725_tests {
                 "{c:?} accepted"
             );
         }
+    }
+
+    #[test]
+    fn chief1811_bare_name_rejects_windows_normalized_escape() {
+        // Win32 strips trailing dots/spaces per component, so these
+        // spellings resolve as `.`/`..` (or retarget onto the
+        // stripped sibling) even though they are not spelled that
+        // way; the colon form is NTFS alternate-data-stream syntax
+        // and the stems are reserved devices. A forged manifest
+        // naming any of these must not reach `dest_dir.join(name)`.
+        for bad in [
+            ".. ",
+            ".. .",
+            ". ",
+            ". .",
+            "...",
+            "report.txt ",
+            "report.txt.",
+            "victim.txt:hidden",
+            "victim.txt:$DATA",
+            "CON",
+            "con.txt",
+            "CON .txt",
+            "NUL",
+            "COM1",
+            "lpt9.log",
+            "a|b",
+            "a?b",
+            "a<b",
+        ] {
+            assert!(validate_bare_name(bad).is_err(), "{bad:?} accepted");
+        }
+        assert!(validate_bare_name(&"x".repeat(256)).is_err());
+        for ok in ["report (final).pdf", ".hidden", "COM10.txt", "a..b"] {
+            assert!(validate_bare_name(ok).is_ok(), "{ok:?} refused");
+        }
+    }
+
+    #[test]
+    fn chief1811_manifest_rejects_windows_normalized_names() {
+        let hash = "a".repeat(64);
+        let mk = |name: &str, part_file: &str| {
+            format!(
+                "crabby-split 1\nname: {name}\nsize: 3\nsha256: {hash}\npart: 1 3 {hash} {part_file}\n"
+            )
+        };
+        // Original name escaping/retargeting the destination folder.
+        for bad in [".. ", ".. .", "victim.txt:hidden", "CON"] {
+            assert!(
+                parse_manifest(&mk(bad, "x.bin.001")).is_err(),
+                "original {bad:?} accepted"
+            );
+        }
+        // Part name reading outside the parts folder / an ADS.
+        for bad in [".. ", "secret.txt:hidden"] {
+            assert!(
+                parse_manifest(&mk("x.bin", bad)).is_err(),
+                "part {bad:?} accepted"
+            );
+        }
+        assert!(parse_manifest(&mk("x.bin", "x.bin.001")).is_ok());
     }
 }
