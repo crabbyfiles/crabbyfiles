@@ -103,8 +103,8 @@ impl ConfigValue {
         // folded — they stay lowercase-only, so no
         // protected/reserved key gains an alias. The full
         // kind names the editor UI labels these with
-        // (`string:`/`number:`/`boolean:`, kind_label) are
-        // the same framing token spelled out.
+        // (`string:`/`number:`/`boolean:`/`string list:`,
+        // kind_label) are the same framing token spelled out.
         match kind.to_ascii_lowercase().as_str() {
             // str:/list: are exact to end of line; num:/bool:
             // have no whitespace-bearing form, so hand-edited
@@ -119,7 +119,7 @@ impl ConfigValue {
                 "false" => Some(ConfigValue::Bool(false)),
                 _ => None,
             },
-            "list" => {
+            "list" | "string list" => {
                 if rest.is_empty() {
                     return Some(ConfigValue::List(Vec::new()));
                 }
