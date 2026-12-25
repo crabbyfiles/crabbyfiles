@@ -42,6 +42,8 @@ pub fn tiles(s: &Settings, interfaces_up: usize) -> Vec<TileState> {
             label: "Wi-Fi",
             detail: if s.airplane_mode {
                 "Off (airplane mode)".into()
+            } else if s.wifi && interfaces_up == 0 {
+                "On, no interface up".into()
             } else if s.wifi {
                 format!("{interfaces_up} interface(s) up")
             } else {

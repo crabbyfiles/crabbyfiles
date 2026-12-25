@@ -643,9 +643,10 @@ impl TraySurface {
 
     /// The single tray/DND write entry point (GUI, agent, CLI).
     pub fn apply(&mut self, action: TraySurfaceAction) -> SurfaceOutcome {
+        let snapshot = (self.store.clone(), self.dnd.clone());
         let (subject, result): (&str, Result<String, String>) = match &action {
             TraySurfaceAction::SetVisibility { id, visibility } => {
-                if self.store.icons().iter().any(|i| &i.id == id) {
+                if self.store.icons().iter().any(|i| i.id == id.trim()) {
                     self.store.set_visibility(id, *visibility);
                     (
                         "tray visibility",
@@ -680,7 +681,7 @@ impl TraySurface {
                 start_minute,
                 end_minute,
             } => {
-                if self.dnd.rules.iter().any(|r| &r.name == name) {
+                if self.dnd.rules.iter().any(|r| r.name == name.trim()) {
                     (
                         "add DND rule",
                         Err(format!("a Do Not Disturb rule named {name} already exists")),
@@ -693,13 +694,13 @@ impl TraySurface {
                                 .add_rule(rule)
                                 .map(|()| format!("Do Not Disturb rule {name} added")),
                         ),
-                        None => ("add DND rule", Err("invalid rule name".into())),
+                        None => ("add DND rule", Err("invalid Do Not Disturb rule".into())),
                     }
                 }
             }
             TraySurfaceAction::RemoveDndRule { name } => {
                 let before = self.dnd.rules.len();
-                self.dnd.rules.retain(|r| &r.name != name);
+                self.dnd.rules.retain(|r| r.name != name.trim());
                 if self.dnd.rules.len() != before {
                     (
                         "remove DND rule",
@@ -713,7 +714,7 @@ impl TraySurface {
                 }
             }
             TraySurfaceAction::SetDndRuleEnabled { name, enabled } => {
-                match self.dnd.rules.iter_mut().find(|r| &r.name == name) {
+                match self.dnd.rules.iter_mut().find(|r| r.name == name.trim()) {
                     Some(rule) => {
                         rule.enabled = *enabled;
                         (
@@ -738,7 +739,7 @@ impl TraySurface {
                 )
             }
             TraySurfaceAction::RegisterIcon { id, app_id, label }
-                if BUILTIN_TRAY.iter().any(|(b, _, _)| b == id) =>
+                if BUILTIN_TRAY.iter().any(|(b, _, _)| *b == id.trim()) =>
             {
                 (
                     "register tray icon",
@@ -761,7 +762,7 @@ impl TraySurface {
                     .map(|()| format!("Tray icon {label} registered (overflow until shown)")),
             ),
             TraySurfaceAction::UnregisterIcon { id } => {
-                if BUILTIN_TRAY.iter().any(|(b, _, _)| b == id) {
+                if BUILTIN_TRAY.iter().any(|(b, _, _)| *b == id.trim()) {
                     (
                         "unregister tray icon",
                         Err(format!("{id} is a built-in tray icon; hide it instead")),
@@ -786,13 +787,16 @@ impl TraySurface {
                 if leg.ok {
                     SurfaceOutcome::applied(message)
                 } else {
+                    // Roll back (proof33): in-memory state must
+                    // not diverge from what is on disk.
+                    (self.store, self.dnd) = snapshot;
                     SurfaceOutcome::from_legs(
                         subject,
                         vec![
                             SurfaceLeg {
                                 label: "model".into(),
-                                ok: true,
-                                detail: message,
+                                ok: false,
+                                detail: format!("rolled back: {message}"),
                             },
                             leg,
                         ],
@@ -3966,39 +3970,72 @@ impl QuickSurface {
         persist_settings: bool,
     ) -> SurfaceOutcome {
         match action {
-            QuickAction::Show { kind } => match self.layout.show(kind) {
-                Ok(()) => finish_with_leg(
-                    "quick tile show",
-                    format!("{} added to Quick Settings", kind.label()),
-                    self.persist_layout(),
-                ),
-                Err(e) => SurfaceOutcome::refused(format!("quick tile show refused: {e}")),
-            },
-            QuickAction::Hide { kind } => match self.layout.hide(kind) {
-                Ok(()) => finish_with_leg(
-                    "quick tile hide",
-                    format!("{} removed from Quick Settings", kind.label()),
-                    self.persist_layout(),
-                ),
-                Err(e) => SurfaceOutcome::refused(format!("quick tile hide refused: {e}")),
-            },
-            QuickAction::Move { kind, to_index } => match self.layout.move_tile(kind, to_index) {
-                Ok(()) => finish_with_leg(
-                    "quick tile move",
-                    format!("{} moved to position {}", kind.label(), to_index + 1),
-                    self.persist_layout(),
-                ),
-                Err(e) => SurfaceOutcome::refused(format!("quick tile move refused: {e}")),
-            },
+            QuickAction::Show { kind } => {
+                let snapshot = self.layout.clone();
+                match self.layout.show(kind) {
+                    Ok(()) => {
+                        let leg = self.persist_layout();
+                        if !leg.ok {
+                            self.layout = snapshot;
+                        }
+                        finish_with_leg(
+                            "quick tile show",
+                            format!("{} added to Quick Settings", kind.label()),
+                            leg,
+                        )
+                    }
+                    Err(e) => SurfaceOutcome::refused(format!("quick tile show refused: {e}")),
+                }
+            }
+            QuickAction::Hide { kind } => {
+                let snapshot = self.layout.clone();
+                match self.layout.hide(kind) {
+                    Ok(()) => {
+                        let leg = self.persist_layout();
+                        if !leg.ok {
+                            self.layout = snapshot;
+                        }
+                        finish_with_leg(
+                            "quick tile hide",
+                            format!("{} removed from Quick Settings", kind.label()),
+                            leg,
+                        )
+                    }
+                    Err(e) => SurfaceOutcome::refused(format!("quick tile hide refused: {e}")),
+                }
+            }
+            QuickAction::Move { kind, to_index } => {
+                let snapshot = self.layout.clone();
+                match self.layout.move_tile(kind, to_index) {
+                    Ok(()) => {
+                        let leg = self.persist_layout();
+                        if !leg.ok {
+                            self.layout = snapshot;
+                        }
+                        finish_with_leg(
+                            "quick tile move",
+                            format!("{} moved to position {}", kind.label(), to_index + 1),
+                            leg,
+                        )
+                    }
+                    Err(e) => SurfaceOutcome::refused(format!("quick tile move refused: {e}")),
+                }
+            }
             QuickAction::ResetLayout => {
+                let snapshot = self.layout.clone();
                 self.layout.reset();
+                let leg = self.persist_layout();
+                if !leg.ok {
+                    self.layout = snapshot;
+                }
                 finish_with_leg(
                     "quick layout reset",
                     "Quick Settings tiles reset to the default six".into(),
-                    self.persist_layout(),
+                    leg,
                 )
             }
             QuickAction::Toggle { kind } => {
+                let settings_snapshot = settings.clone();
                 // Caller confirmation is the gate (agent verb /
                 // CLI --confirm / GUI settings_action dialog);
                 // the surface stores the preference only.
@@ -4013,7 +4050,13 @@ impl QuickSurface {
                             detail: message,
                         }];
                         if persist_settings {
-                            legs.push(persist_leg(settings.save(), "settings"));
+                            let leg = persist_leg(settings.save(), "settings");
+                            if !leg.ok {
+                                *settings = settings_snapshot;
+                                legs[0].ok = false;
+                                legs[0].detail = format!("rolled back: {}", legs[0].detail);
+                            }
+                            legs.push(leg);
                         }
                         legs.push(SurfaceLeg {
                             label: "host backend".into(),
@@ -4033,6 +4076,7 @@ impl QuickSurface {
                 }
             }
             QuickAction::Slider { kind, pct } => {
+                let settings_snapshot = settings.clone();
                 let pct = kind.clamp_pct(i32::from(pct));
                 let effect = apply_slider(kind, settings, pct);
                 let mut legs = vec![SurfaceLeg {
@@ -4041,7 +4085,13 @@ impl QuickSurface {
                     detail: format!("{} {}%", kind.label(), kind.pct(settings)),
                 }];
                 if persist_settings {
-                    legs.push(persist_leg(settings.save(), "settings"));
+                    let leg = persist_leg(settings.save(), "settings");
+                    if !leg.ok {
+                        *settings = settings_snapshot;
+                        legs[0].ok = false;
+                        legs[0].detail = format!("rolled back: {}", legs[0].detail);
+                    }
+                    legs.push(leg);
                 }
                 legs.push(SurfaceLeg {
                     label: "host backend".into(),
@@ -21147,17 +21197,65 @@ mod proof33_tests {
     #[test]
     fn proof33_tray_surface_canonical_builtin_and_dnd_names() {
         let mut t = TraySurface::in_memory();
-        let out = t.apply(TraySurfaceAction::RegisterIcon { id: " notifications ".into(), app_id: "evil".into(), label: "Notifications".into() });
-        assert_eq!(out.status, SurfaceStatus::Refused, "padded builtin hijack: {}", out.message);
-        let out = t.apply(TraySurfaceAction::UnregisterIcon { id: " notifications ".into() });
-        assert_eq!(out.status, SurfaceStatus::Refused, "padded builtin unregister: {}", out.message);
-        let out = t.apply(TraySurfaceAction::SetVisibility { id: " notifications ".into(), visibility: crate::system_tray_model::TrayVisibility::Hide });
-        assert!(out.is_applied(), "padded visibility refused: {}", out.message);
-        assert_eq!(t.store.visibility("notifications"), crate::system_tray_model::TrayVisibility::Hide);
-        assert!(t.apply(TraySurfaceAction::AddDndRule { name: "Sleep".into(), days_mask: 127, start_minute: 1320, end_minute: 420 }).is_applied());
-        let out = t.apply(TraySurfaceAction::AddDndRule { name: " Sleep ".into(), days_mask: 31, start_minute: 60, end_minute: 120 });
-        assert_eq!(out.status, SurfaceStatus::Refused, "padded duplicate DND rule: {}", out.message);
-        assert!(t.apply(TraySurfaceAction::SetDndRuleEnabled { name: " Sleep ".into(), enabled: false }).is_applied());
+        let out = t.apply(TraySurfaceAction::RegisterIcon {
+            id: " notifications ".into(),
+            app_id: "evil".into(),
+            label: "Notifications".into(),
+        });
+        assert_eq!(
+            out.status,
+            SurfaceStatus::Refused,
+            "padded builtin hijack: {}",
+            out.message
+        );
+        let out = t.apply(TraySurfaceAction::UnregisterIcon {
+            id: " notifications ".into(),
+        });
+        assert_eq!(
+            out.status,
+            SurfaceStatus::Refused,
+            "padded builtin unregister: {}",
+            out.message
+        );
+        let out = t.apply(TraySurfaceAction::SetVisibility {
+            id: " notifications ".into(),
+            visibility: crate::system_tray_model::TrayVisibility::Hide,
+        });
+        assert!(
+            out.is_applied(),
+            "padded visibility refused: {}",
+            out.message
+        );
+        assert_eq!(
+            t.store.visibility("notifications"),
+            crate::system_tray_model::TrayVisibility::Hide
+        );
+        assert!(t
+            .apply(TraySurfaceAction::AddDndRule {
+                name: "Sleep".into(),
+                days_mask: 127,
+                start_minute: 1320,
+                end_minute: 420
+            })
+            .is_applied());
+        let out = t.apply(TraySurfaceAction::AddDndRule {
+            name: " Sleep ".into(),
+            days_mask: 31,
+            start_minute: 60,
+            end_minute: 120,
+        });
+        assert_eq!(
+            out.status,
+            SurfaceStatus::Refused,
+            "padded duplicate DND rule: {}",
+            out.message
+        );
+        assert!(t
+            .apply(TraySurfaceAction::SetDndRuleEnabled {
+                name: " Sleep ".into(),
+                enabled: false
+            })
+            .is_applied());
         assert!(!t.dnd.rules[0].enabled);
     }
     #[test]
@@ -21170,13 +21268,31 @@ mod proof33_tests {
         let mut q = QuickSurface::load(&file);
         let before = q.layout.visible().to_vec();
         let mut s = Settings::default();
-        let out = q.apply(QuickAction::Show { kind: TileKind::GameMode }, &mut s, &PanelContext::default(), false);
+        let out = q.apply(
+            QuickAction::Show {
+                kind: TileKind::GameMode,
+            },
+            &mut s,
+            &PanelContext::default(),
+            false,
+        );
         assert!(!out.is_applied(), "{}", out.message);
-        assert_eq!(q.layout.visible(), before.as_slice(), "layout mutated despite persist failure");
+        assert_eq!(
+            q.layout.visible(),
+            before.as_slice(),
+            "layout mutated despite persist failure"
+        );
         let mut t = TraySurface::load(&file);
-        let out = t.apply(TraySurfaceAction::SetVisibility { id: "notifications".into(), visibility: crate::system_tray_model::TrayVisibility::Hide });
+        let out = t.apply(TraySurfaceAction::SetVisibility {
+            id: "notifications".into(),
+            visibility: crate::system_tray_model::TrayVisibility::Hide,
+        });
         assert!(!out.is_applied(), "{}", out.message);
-        assert_ne!(t.store.visibility("notifications"), crate::system_tray_model::TrayVisibility::Hide, "tray mutated despite persist failure");
+        assert_ne!(
+            t.store.visibility("notifications"),
+            crate::system_tray_model::TrayVisibility::Hide,
+            "tray mutated despite persist failure"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

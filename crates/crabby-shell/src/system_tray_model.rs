@@ -278,6 +278,13 @@ impl TrayStore {
         let Some(icon) = self.icons.iter().find(|i| i.id == id) else {
             return TrayAction::None;
         };
+        // Hidden icons render nowhere; a click by id must not
+        // activate one unless attention surfaces it (proof33).
+        if self.visibility(&icon.id) == TrayVisibility::Hide
+            && icon.state != TrayState::NeedsAttention
+        {
+            return TrayAction::None;
+        }
         match click {
             TrayClick::Primary => TrayAction::ActivateApp(icon.app_id.clone()),
             TrayClick::Secondary => TrayAction::OpenMenu(icon.id.clone()),
@@ -314,7 +321,7 @@ impl TrayStore {
         }
         let mut seen_prefs: Vec<String> = Vec::new();
         let mut seen_order = false;
-        for line in lines.take(1024) {
+        for line in lines.take(16384) {
             let p: Vec<&str> = line.split('\t').collect();
             match p.as_slice() {
                 ["pref", id, v] => {
@@ -331,7 +338,6 @@ impl TrayStore {
                     }
                 }
                 ["order", v] if !v.is_empty() && !seen_order => {
-                    seen_order = true;
                     // Dedupe preserving first occurrence: a
                     // planted `order a,a,a` must not render
                     // icon `a` three times in the layout.
@@ -353,6 +359,12 @@ impl TrayStore {
                         .into_iter()
                         .filter(|id| self.order.contains(id))
                         .collect();
+                    if next.is_empty() {
+                        // Malformed/unknown-only order does not
+                        // block a later valid order line (proof33).
+                        continue;
+                    }
+                    seen_order = true;
                     for id in &self.order {
                         if !next.contains(id) {
                             next.push(id.clone());
@@ -434,20 +446,31 @@ pub struct StatusCluster {
 
 impl StatusCluster {
     pub fn visible(&self) -> Vec<&StatusIndicator> {
+        // First entry per kind wins (proof33): a duplicate
+        // forged indicator must not flip the cluster state.
+        let mut seen: Vec<IndicatorKind> = Vec::new();
         self.indicators
             .iter()
             .filter(|i| i.state != IndicatorState::Absent)
+            .filter(|i| {
+                if seen.contains(&i.kind) {
+                    false
+                } else {
+                    seen.push(i.kind);
+                    true
+                }
+            })
             .collect()
     }
     pub fn worst(&self) -> IndicatorState {
         if self
-            .indicators
+            .visible()
             .iter()
             .any(|i| i.state == IndicatorState::Problem)
         {
             IndicatorState::Problem
         } else if self
-            .indicators
+            .visible()
             .iter()
             .any(|i| i.state == IndicatorState::Notice)
         {
@@ -470,7 +493,15 @@ impl StatusCluster {
             return "No status indicators".into();
         }
         v.iter()
-            .map(|i| i.label.clone())
+            .map(|i| {
+                i.label
+                    .chars()
+                    .map(|c| if c.is_control() { ' ' } else { c })
+                    .take(64)
+                    .collect::<String>()
+                    .trim()
+                    .to_string()
+            })
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -483,20 +514,23 @@ impl StatusCluster {
                 state: IndicatorState::Absent,
                 label: "No battery".into(),
             },
-            Some(p) => {
-                let p = p.min(100);
-                StatusIndicator {
-                    kind: IndicatorKind::Battery,
-                    state: if p <= 10 && !charging {
-                        IndicatorState::Problem
-                    } else if p <= 25 && !charging {
-                        IndicatorState::Notice
-                    } else {
-                        IndicatorState::Ok
-                    },
-                    label: format!("Battery {p}%{}", if charging { ", charging" } else { "" }),
-                }
-            }
+            Some(p) if p > 100 => StatusIndicator {
+                // Garbage reading is unknown, never full (proof33).
+                kind: IndicatorKind::Battery,
+                state: IndicatorState::Notice,
+                label: "Battery unknown".into(),
+            },
+            Some(p) => StatusIndicator {
+                kind: IndicatorKind::Battery,
+                state: if p <= 10 && !charging {
+                    IndicatorState::Problem
+                } else if p <= 25 && !charging {
+                    IndicatorState::Notice
+                } else {
+                    IndicatorState::Ok
+                },
+                label: format!("Battery {p}%{}", if charging { ", charging" } else { "" }),
+            },
         }
     }
 }
@@ -516,18 +550,25 @@ pub struct AgendaEvent {
 /// Merge events from several calendars for one day window
 /// [day_start, day_end): overlapping events included, duplicates
 /// (same id) dropped, all-day first then by start.
+fn valid_event(e: &AgendaEvent) -> bool {
+    e.end_unix > e.start_unix && clean_id(&e.id).is_some() && clean_label(&e.title, 128).is_some()
+}
+
 pub fn agenda_for_day(
     events: &[AgendaEvent],
     day_start_unix: i64,
     day_end_unix: i64,
 ) -> Vec<AgendaEvent> {
+    if day_end_unix <= day_start_unix {
+        return Vec::new();
+    }
     // Filter and dedupe before the cap (proof25): junk or
     // out-of-window head entries must not crowd out the day,
     // and an inverted interval is not an event.
     let mut seen = std::collections::BTreeSet::new();
     let mut v: Vec<AgendaEvent> = events
         .iter()
-        .filter(|e| e.end_unix > e.start_unix)
+        .filter(|e| valid_event(e))
         .filter(|e| e.end_unix > day_start_unix && e.start_unix < day_end_unix)
         .filter(|e| seen.insert(e.id.clone()))
         .take(MAX_AGENDA_EVENTS)
@@ -547,7 +588,7 @@ pub fn agenda_for_day(
 pub fn next_event(events: &[AgendaEvent], now_unix: i64) -> Option<AgendaEvent> {
     events
         .iter()
-        .filter(|e| e.end_unix > e.start_unix && e.end_unix > now_unix)
+        .filter(|e| valid_event(e) && e.end_unix > now_unix)
         .min_by_key(|e| e.start_unix)
         .cloned()
 }
@@ -572,17 +613,35 @@ pub struct DndRule {
 
 impl DndRule {
     pub fn new(name: &str, days_mask: u8, start_minute: u16, end_minute: u16) -> Option<DndRule> {
+        // Refuse, never clamp/mask into a different rule, and
+        // refuse rules that can never fire (proof33).
+        if days_mask == 0
+            || days_mask > 0x7F
+            || start_minute > 1439
+            || end_minute > 1439
+            || start_minute == end_minute
+        {
+            return None;
+        }
         Some(DndRule {
             name: clean_label(name, 48)?,
-            days_mask: days_mask & 0x7F,
-            start_minute: start_minute.min(1439),
-            end_minute: end_minute.min(1439),
+            days_mask,
+            start_minute,
+            end_minute,
             enabled: true,
         })
     }
     /// `weekday` 0=Monday..6=Sunday, `minute` 0..1439.
     pub fn is_active(&self, weekday: u8, minute: u16) -> bool {
-        if !self.enabled || weekday > 6 || minute > 1439 {
+        if !self.enabled
+            || weekday > 6
+            || minute > 1439
+            || self.days_mask == 0
+            || self.days_mask > 0x7F
+            || self.start_minute > 1439
+            || self.end_minute > 1439
+            || self.start_minute == self.end_minute
+        {
             return false;
         }
         let today = self.days_mask & (1 << weekday) != 0;
@@ -609,7 +668,18 @@ impl DndSchedule {
         if self.rules.len() >= MAX_DND_RULES {
             return Err("too many Do Not Disturb rules".into());
         }
-        self.rules.push(rule);
+        let mut canonical = DndRule::new(
+            &rule.name,
+            rule.days_mask,
+            rule.start_minute,
+            rule.end_minute,
+        )
+        .ok_or("invalid Do Not Disturb rule")?;
+        canonical.enabled = rule.enabled;
+        if self.rules.iter().any(|r| r.name == canonical.name) {
+            return Err("a Do Not Disturb rule with that name already exists".into());
+        }
+        self.rules.push(canonical);
         Ok(())
     }
     pub fn is_active(&self, weekday: u8, minute: u16) -> bool {
@@ -656,7 +726,7 @@ impl DndSchedule {
             return s;
         }
         let mut seen_manual = false;
-        for line in lines.take(256) {
+        for line in lines.take(16384) {
             let p: Vec<&str> = line.split('\t').collect();
             match p.as_slice() {
                 ["manual", v] if !seen_manual => {
@@ -1042,11 +1112,9 @@ mod proof25_tests {
                 enabled: true,
             }],
         };
-        assert!(
-            forged.to_text().contains("rule\tSleep\t127\t1439\t420\t1"),
-            "{}",
-            forged.to_text()
-        );
+        // proof33: forged out-of-range rules are dropped on
+        // export, not clamped into a different rule.
+        assert!(!forged.to_text().contains("rule\t"), "{}", forged.to_text());
         // Agenda: cap after filtering; inverted events are not events.
         let ev = |id: &str, start: i64, end: i64| AgendaEvent {
             id: id.into(),
@@ -1075,7 +1143,14 @@ mod proof25_tests {
 mod proof33_tests {
     use super::*;
     fn icon(id: &str, state: TrayState) -> TrayIcon {
-        TrayIcon { id: id.into(), app_id: format!("app-{id}"), label: id.into(), tooltip: String::new(), state, badge: 0 }
+        TrayIcon {
+            id: id.into(),
+            app_id: format!("app-{id}"),
+            label: id.into(),
+            tooltip: String::new(),
+            state,
+            badge: 0,
+        }
     }
     #[test]
     fn proof33_tray_and_dnd_junk_prefix_and_malformed_order() {
@@ -1083,59 +1158,149 @@ mod proof33_tests {
         t.register(icon("a", TrayState::Passive)).unwrap();
         t.register(icon("b", TrayState::Passive)).unwrap();
         let mut text = String::from("crabby-tray-prefs\t1\norder\t,,,\n");
-        for _ in 0..2000 { text.push_str("junk\n"); }
+        for _ in 0..2000 {
+            text.push_str("junk\n");
+        }
         text.push_str("pref\ta\thide\norder\tb,a\n");
         t.load_prefs_text(&text);
-        assert_eq!(t.visibility("a"), TrayVisibility::Hide, "junk/malformed order hid valid prefs");
+        assert_eq!(
+            t.visibility("a"),
+            TrayVisibility::Hide,
+            "junk/malformed order hid valid prefs"
+        );
         let (_, over) = t.layout(0);
-        assert_eq!(over.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["b"], "valid order after malformed one ignored");
+        assert_eq!(
+            over.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            ["b"],
+            "valid order after malformed one ignored"
+        );
         let mut dnd = String::from("crabby-dnd\t1\n");
-        for _ in 0..400 { dnd.push_str("junk\n"); }
+        for _ in 0..400 {
+            dnd.push_str("junk\n");
+        }
         dnd.push_str("manual\t1\nrule\tSleep\t127\t1320\t420\t1\n");
         let s = DndSchedule::from_text(&dnd);
-        assert!(s.manual_on && s.rules.len() == 1, "junk prefix hid DND state: {s:?}");
+        assert!(
+            s.manual_on && s.rules.len() == 1,
+            "junk prefix hid DND state: {s:?}"
+        );
     }
     #[test]
     fn proof33_dnd_forged_and_never_active_rules_refused() {
-        assert!(DndRule::new("Sleep", 0, 1320, 420).is_none(), "no-day rule can never fire");
-        assert!(DndRule::new("Sleep", 127, 420, 420).is_none(), "zero-length rule can never fire");
-        assert!(DndRule::new("Sleep", 0xFF, 1320, 420).is_none(), "mask bits beyond Sunday");
-        assert!(DndRule::new("Sleep", 127, 2000, 420).is_none(), "minute out of range clamped");
-        let forged = DndRule { name: "Sleep".into(), days_mask: 127, start_minute: 2000, end_minute: 420, enabled: true };
-        assert!(!forged.is_active(1, 60), "forged overnight rule active in morning");
+        assert!(
+            DndRule::new("Sleep", 0, 1320, 420).is_none(),
+            "no-day rule can never fire"
+        );
+        assert!(
+            DndRule::new("Sleep", 127, 420, 420).is_none(),
+            "zero-length rule can never fire"
+        );
+        assert!(
+            DndRule::new("Sleep", 0xFF, 1320, 420).is_none(),
+            "mask bits beyond Sunday"
+        );
+        assert!(
+            DndRule::new("Sleep", 127, 2000, 420).is_none(),
+            "minute out of range clamped"
+        );
+        let forged = DndRule {
+            name: "Sleep".into(),
+            days_mask: 127,
+            start_minute: 2000,
+            end_minute: 420,
+            enabled: true,
+        };
+        assert!(
+            !forged.is_active(1, 60),
+            "forged overnight rule active in morning"
+        );
         let mut s = DndSchedule::default();
         assert!(s.add_rule(forged).is_err());
         let good = DndRule::new("Sleep", 127, 1320, 420).unwrap();
         s.add_rule(good.clone()).unwrap();
         assert!(s.add_rule(good).is_err(), "duplicate rule added");
-        assert!(s.add_rule(DndRule::new(" Sleep ", 31, 60, 120).unwrap()).is_err(), "same canonical name added twice");
+        assert!(
+            s.add_rule(DndRule::new(" Sleep ", 31, 60, 120).unwrap())
+                .is_err(),
+            "same canonical name added twice"
+        );
     }
     #[test]
     fn proof33_agenda_invalid_window_and_invalid_events() {
-        let ev = |id: &str, title: &str, s: i64, e: i64| AgendaEvent { id: id.into(), title: title.into(), start_unix: s, end_unix: e, all_day: false, calendar: "c".into() };
-        let events = vec![ev("span", "Span", 0, 200), ev("", "No id", 10, 20), ev("bad", "Bad\u{7}title", 10, 20), ev("real", "Real", 10, 20)];
-        assert!(agenda_for_day(&events, 100, 100).is_empty(), "empty window listed events");
-        assert!(agenda_for_day(&events, 200, 100).is_empty(), "inverted window listed events");
+        let ev = |id: &str, title: &str, s: i64, e: i64| AgendaEvent {
+            id: id.into(),
+            title: title.into(),
+            start_unix: s,
+            end_unix: e,
+            all_day: false,
+            calendar: "c".into(),
+        };
+        let events = vec![
+            ev("span", "Span", 0, 200),
+            ev("", "No id", 10, 20),
+            ev("bad", "Bad\u{7}title", 10, 20),
+            ev("real", "Real", 10, 20),
+        ];
+        assert!(
+            agenda_for_day(&events, 100, 100).is_empty(),
+            "empty window listed events"
+        );
+        assert!(
+            agenda_for_day(&events, 200, 100).is_empty(),
+            "inverted window listed events"
+        );
         let day = agenda_for_day(&events, 0, 300);
-        assert_eq!(day.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["span", "real"]);
-        assert_eq!(next_event(&events[1..], 0).map(|e| e.id), Some("real".to_string()));
+        assert_eq!(
+            day.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            ["span", "real"]
+        );
+        assert_eq!(
+            next_event(&events[1..], 0).map(|e| e.id),
+            Some("real".to_string())
+        );
     }
     #[test]
     fn proof33_status_battery_garbage_duplicate_kinds_and_hidden_click() {
         let b = StatusCluster::battery(Some(255), false);
         assert_ne!(b.label, "Battery 100%", "garbage reading shown as full");
         assert!(b.label.contains("unknown"), "{}", b.label);
-        let cluster = StatusCluster { indicators: vec![
-            StatusIndicator { kind: IndicatorKind::Network, state: IndicatorState::Ok, label: "Wi-Fi\u{7}on".into() },
-            StatusIndicator { kind: IndicatorKind::Network, state: IndicatorState::Problem, label: "No network".into() },
-        ]};
-        assert_eq!(cluster.worst(), IndicatorState::Ok, "duplicate kind second entry won");
-        assert_eq!(cluster.summary(), "Wi-Fi on", "duplicate/control label in summary");
+        let cluster = StatusCluster {
+            indicators: vec![
+                StatusIndicator {
+                    kind: IndicatorKind::Network,
+                    state: IndicatorState::Ok,
+                    label: "Wi-Fi\u{7}on".into(),
+                },
+                StatusIndicator {
+                    kind: IndicatorKind::Network,
+                    state: IndicatorState::Problem,
+                    label: "No network".into(),
+                },
+            ],
+        };
+        assert_eq!(
+            cluster.worst(),
+            IndicatorState::Ok,
+            "duplicate kind second entry won"
+        );
+        assert_eq!(
+            cluster.summary(),
+            "Wi-Fi on",
+            "duplicate/control label in summary"
+        );
         let mut t = TrayStore::new();
         t.register(icon("a", TrayState::Passive)).unwrap();
         t.set_visibility("a", TrayVisibility::Hide);
-        assert_eq!(t.click("a", TrayClick::Primary), TrayAction::None, "hidden icon clickable");
+        assert_eq!(
+            t.click("a", TrayClick::Primary),
+            TrayAction::None,
+            "hidden icon clickable"
+        );
         t.set_state("a", TrayState::NeedsAttention, 1);
-        assert_eq!(t.click("a", TrayClick::Primary), TrayAction::ActivateApp("app-a".into()), "attention must surface and click");
+        assert_eq!(
+            t.click("a", TrayClick::Primary),
+            TrayAction::ActivateApp("app-a".into()),
+            "attention must surface and click"
+        );
     }
 }
