@@ -314,13 +314,9 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
         // are not sign-in targets a greeter may offer as ready
         // (proof14); control/format/space in the field is not
         // passwd shape.
-        if f[1].is_empty()
-            || f[1].starts_with('!')
-            || f[1].starts_with('*')
-            || f[1]
-                .chars()
-                .any(|c| c.is_control() || c.is_whitespace() || crabby_auth::is_format_spoof(c))
-        {
+        // Only shadow-redirect 'x': never retain a legacy hash
+        // from passwd field 2 in memory/signatures.
+        if f[1] != "x" {
             continue;
         }
         // Home must be a clean absolute path even though it is
@@ -906,6 +902,13 @@ roshan:x:1000:1000:Duplicate:/home/roshan:/bin/bash
         assert!(users.iter().all(|u| !u.sample));
         // Home paths are not retained anywhere in the model.
         assert!(!format!("{users:?}").contains("/home/"));
+    }
+
+    #[test]
+    fn hash_bearing_passwd_row_refused() {
+        let users =
+            parse_passwd("alice:$6$rounds=5000$salt$hash:1000:1000:Alice:/home/alice:/bin/bash\n");
+        assert!(users.is_empty());
     }
 
     #[test]
