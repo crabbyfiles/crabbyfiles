@@ -35,7 +35,7 @@ prototype = [
 ]
 
 [dependencies]
-foundation = { path = "../foundation", optional = true }
+foundation = { path = "../foundation", version = "=0.2.0", default-features = false, optional = true }
 rustls = { version = "=0.23.48", default-features = false, features = [
     "std",
     "tls12",
@@ -46,6 +46,11 @@ rustls-rustcrypto = { version = "=0.1.0-pre.0", default-features = false, featur
     "tls12",
     "zeroize",
 ], optional = true }
+
+[[test]]
+name = "interop"
+path = "tests/interop.rs"
+required-features = ["prototype"]
 
 [[example]]
 name = "probe"

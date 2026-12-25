@@ -10,7 +10,8 @@
 
 use crabby_tls_rustls::{
     client_config, client_config_with_versions, confidentiality_limit, connect, connect_over,
-    connect_with_timeout, provider, roots_from_pem_bundle, server_config_from_pem, TLS12, TLS13,
+    connect_with_timeout, provider, roots_from_pem_bundle, server_config_from_pem, Error, TLS12,
+    TLS13,
 };
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -68,6 +69,13 @@ fn echo_roundtrip(
     let config =
         client_config_with_versions(roots, &[b"echo"], client_versions).expect("client config");
     let mut stream = connect("localhost", port, config).expect("connect");
+    assert_eq!(stream.alpn_protocol().as_deref(), Some(b"echo".as_slice()));
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .expect("read timeout");
+    stream
+        .set_write_timeout(Some(std::time::Duration::from_secs(5)))
+        .expect("write timeout");
     let version = stream.protocol_version().expect("version");
     let suite = stream.cipher_suite().expect("suite");
     stream.write_all(payload).expect("write payload");
@@ -157,15 +165,20 @@ fn untrusted_ca_is_rejected() {
 
 #[test]
 fn wrong_hostname_is_rejected() {
+    // Deterministic: loopback socket, wrong server name. The
+    // cert is for localhost/127.0.0.1, so verification must
+    // refuse "wrong.invalid" by name.
     let port = spawn_echo_server(RSA_LEAF_PEM, RSA_KEY_PEM, V13);
     let (roots, _, _) = roots_from_pem_bundle(CA_PEM);
     let config = client_config(roots, &[]).expect("client config");
-    // Cert is for localhost/127.0.0.1; connect() verifies the name
-    // it is given, and 127.0.0.2 is neither (it also will not
-    // route to the listener, so accept any error — the hostname
-    // check itself is covered by webpki's own test suite; this
-    // guards that we pass the name through at all).
-    assert!(connect("wrong.invalid", port, config).is_err());
+    let sock = std::net::TcpStream::connect(("127.0.0.1", port)).expect("tcp connect");
+    let result = connect_over(
+        sock,
+        "wrong.invalid",
+        config,
+        std::time::Duration::from_secs(5),
+    );
+    assert!(result.is_err(), "wrong hostname must not connect");
 }
 
 #[test]
@@ -239,13 +252,23 @@ fn provider_aes_gcm_suites_have_record_limits() {
     );
     // And the provider actually carries the corrected suites
     // (same names/order as the pinned list above).
-    let names: Vec<String> = provider()
+    let provider = provider();
+    let names: Vec<String> = provider
         .cipher_suites
         .iter()
         .map(|s| format!("{:?}", s.suite()))
         .collect();
     assert_eq!(names.len(), 9);
     assert_eq!(names[0], "TLS13_AES_128_GCM_SHA256");
+    // Every carried suite, not just negotiated ones, has the
+    // corrected limit.
+    for suite in &provider.cipher_suites {
+        let limit = match suite {
+            rustls::SupportedCipherSuite::Tls13(inner) => inner.common.confidentiality_limit,
+            rustls::SupportedCipherSuite::Tls12(inner) => inner.common.confidentiality_limit,
+        };
+        assert_eq!(limit, confidentiality_limit(suite.suite()), "{suite:?}");
+    }
 }
 
 #[test]
@@ -552,4 +575,218 @@ fn provider_signature_schemes_are_modern_only() {
             "RSA_PSS_SHA512",
         ]
     );
+}
+
+#[test]
+fn handshake_deadline_bounds_actual_trickle() {
+    // A peer trickling a record body one byte at a time: a
+    // per-read timeout resets on every byte, so only a true
+    // overall deadline bounds this.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let (mut sock, _) = listener.accept().expect("accept");
+        // Record header promising a 16 KiB handshake body,
+        // then one byte every 50ms.
+        let _ = sock.write_all(&[0x16, 0x03, 0x03, 0x40, 0x00]);
+        for _ in 0..100 {
+            if sock.write_all(&[0x02]).is_err() {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(50));
+        }
+    });
+    let (roots, _, _) = roots_from_pem_bundle(CA_PEM);
+    let config = client_config(roots, &[]).expect("client config");
+    let started = std::time::Instant::now();
+    let result = connect_with_timeout(
+        "localhost",
+        port,
+        config,
+        std::time::Duration::from_millis(300),
+    );
+    assert!(result.is_err(), "trickling peer must not handshake");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "overall deadline not enforced against trickle: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn weakened_config_refused_before_dialing() {
+    // connect() must refuse a weakened config before DNS/TCP:
+    // the listener must accept nothing.
+    let (roots, _, _) = roots_from_pem_bundle(CA_PEM);
+    let mut config = client_config(roots, &[]).expect("client config");
+    Arc::get_mut(&mut config).expect("sole owner").enable_sni = false;
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).expect("nonblocking");
+    let result = connect("localhost", port, config);
+    match result {
+        Err(Error::Invalid(message)) => {
+            assert!(message.contains("SNI"), "unexpected error: {message}")
+        }
+        Err(other) => panic!("expected policy refusal, got {other}"),
+        Ok(_) => panic!("weakened config connected"),
+    }
+    thread::sleep(std::time::Duration::from_millis(100));
+    assert!(listener.accept().is_err(), "weakened config must not dial");
+}
+
+#[test]
+fn alpn_selection_required_when_offered() {
+    // Server offers http/1.1 + echo; a client offering only h2
+    // gets no selection and must be refused, not handed a
+    // stream speaking an unnegotiated protocol.
+    let port = spawn_echo_server(RSA_LEAF_PEM, RSA_KEY_PEM, V13);
+    let (roots, _, _) = roots_from_pem_bundle(CA_PEM);
+    let config = client_config(roots, &[b"h2"]).expect("client config");
+    let result = connect("localhost", port, config);
+    assert!(result.is_err(), "no ALPN selection must be refused");
+}
+
+#[test]
+fn resumed_handshake_is_refused() {
+    // Caller config with resumption enabled + server with
+    // session storage: the second TLS 1.2 connection would
+    // resume (chain not re-verified) and must be refused.
+    let mut server_config =
+        server_config_from_pem(RSA_LEAF_PEM, RSA_KEY_PEM, V12).expect("server config");
+    Arc::get_mut(&mut server_config)
+        .expect("sole owner")
+        .session_storage = rustls::server::ServerSessionMemoryCache::new(8);
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for _ in 0..2 {
+            let Ok((sock, _)) = listener.accept() else {
+                break;
+            };
+            let Ok(conn) = rustls::ServerConnection::new(server_config.clone()) else {
+                break;
+            };
+            let mut stream = rustls::StreamOwned::new(conn, sock);
+            let mut buf = [0u8; 64];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if stream.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let (roots, _, _) = roots_from_pem_bundle(CA_PEM);
+    let mut config = client_config_with_versions(roots, &[b"echo"], V12).expect("client config");
+    Arc::get_mut(&mut config).expect("sole owner").resumption =
+        rustls::client::Resumption::in_memory_sessions(8);
+    let mut first = connect("localhost", port, config.clone()).expect("first connect");
+    first.write_all(b"ping").expect("write");
+    let mut buf = [0u8; 4];
+    first.read_exact(&mut buf).expect("read echo");
+    first.shutdown().expect("shutdown");
+    drop(first);
+    let second = connect("localhost", port, config);
+    match second {
+        Err(Error::Invalid(message)) => {
+            assert!(message.contains("resumed"), "unexpected error: {message}")
+        }
+        Err(other) => panic!("expected resumption refusal, got {other}"),
+        Ok(_) => panic!("resumed handshake was handed out"),
+    }
+}
+
+#[test]
+fn server_pem_strict_shape_and_roles() {
+    // Trailing markerless junk in either input.
+    let mut chain = RSA_LEAF_PEM.to_vec();
+    chain.extend_from_slice(b"trailing junk\n");
+    assert!(server_config_from_pem(&chain, RSA_KEY_PEM, V13).is_err());
+    let mut key = RSA_KEY_PEM.to_vec();
+    key.extend_from_slice(b"trailing junk\n");
+    assert!(server_config_from_pem(RSA_LEAF_PEM, &key, V13).is_err());
+    // PEM header semantics must not be silently discarded.
+    let key_text = String::from_utf8(RSA_KEY_PEM.to_vec()).unwrap();
+    let key_with_header = key_text.replacen(
+        "-----BEGIN PRIVATE KEY-----\n",
+        "-----BEGIN PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n\n",
+        1,
+    );
+    assert!(server_config_from_pem(RSA_LEAF_PEM, key_with_header.as_bytes(), V13).is_err());
+    // CA cert as leaf.
+    assert!(server_config_from_pem(CA_PEM, RSA_KEY_PEM, V13).is_err());
+    // Leaf + same cert again as intermediate (duplicate
+    // subject+SPKI, and non-CA intermediate).
+    let mut chain = RSA_LEAF_PEM.to_vec();
+    chain.extend_from_slice(RSA_LEAF_PEM);
+    assert!(server_config_from_pem(&chain, RSA_KEY_PEM, V13).is_err());
+}
+
+#[test]
+fn roots_duplicate_padding_does_not_starve_distinct() {
+    // 2100 copies of the CA, then a distinct cert: the
+    // distinct anchor behind the duplicates must be examined.
+    let mut bundle = Vec::new();
+    for _ in 0..2100 {
+        bundle.extend_from_slice(CA_PEM);
+    }
+    bundle.extend_from_slice(ECDSA_LEAF_PEM);
+    let (_roots, added, skipped) = roots_from_pem_bundle(&bundle);
+    assert_eq!(added, 2);
+    assert_eq!(skipped, 2099);
+}
+
+#[test]
+fn empty_io_and_shutdown_half_close() {
+    let port = spawn_echo_server(RSA_LEAF_PEM, RSA_KEY_PEM, V13);
+    let (roots, _, _) = roots_from_pem_bundle(CA_PEM);
+    let config = client_config(roots, &[b"echo"]).expect("client config");
+    let mut stream = connect("localhost", port, config).expect("connect");
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_millis(300)))
+        .expect("timeout");
+    // Empty buffers return at once, not block on the network.
+    assert_eq!(stream.read(&mut []).expect("empty read"), 0);
+    assert_eq!(stream.write(&[]).expect("empty write"), 0);
+    // Half-close: after shutdown the final response is still
+    // readable.
+    stream.write_all(b"ping").expect("write");
+    stream.shutdown().expect("shutdown");
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .expect("timeout");
+    let mut buf = [0u8; 4];
+    stream.read_exact(&mut buf).expect("read after shutdown");
+    assert_eq!(&buf, b"ping");
+}
+
+#[test]
+fn connect_rejects_reordered_provider_groups() {
+    // A caller provider with kx groups in non-allowlist order
+    // is refused before handshake bytes.
+    let (roots, _, _) = roots_from_pem_bundle(CA_PEM);
+    let mut custom_provider = provider();
+    custom_provider.kx_groups.reverse();
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(custom_provider))
+        .with_protocol_versions(V13)
+        .expect("versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.require_ems = true;
+    config.cert_compression_cache = Arc::new(rustls::compress::CompressionCache::Disabled);
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let sock = std::net::TcpStream::connect(("127.0.0.1", port)).expect("tcp connect");
+    let result = connect_over(
+        sock,
+        "localhost",
+        Arc::new(config),
+        std::time::Duration::from_secs(5),
+    );
+    assert!(result.is_err(), "reordered kx groups must be refused");
 }
