@@ -1448,6 +1448,13 @@ pub(crate) fn compatibility_fold_char(c: char, out: &mut String) -> bool {
             out.push(char::from_u32(cp - 0x1fbf0 + '0' as u32).unwrap_or(c));
             return true;
         }
+        // Square era names and circled katakana render as
+        // the plain kanji/katakana spelling.
+        '\u{337b}' => Some("\u{5e73}\u{6210}"),
+        '\u{337c}' => Some("\u{662d}\u{548c}"),
+        '\u{337d}' => Some("\u{5927}\u{6b63}"),
+        '\u{337e}' => Some("\u{660e}\u{6cbb}"),
+        '\u{32ff}' => Some("\u{4ee4}\u{548c}"),
         '\u{2155}' => Some("1/5"),
         '\u{2156}' => Some("2/5"),
         '\u{2157}' => Some("3/5"),
@@ -1620,6 +1627,14 @@ pub(crate) fn compatibility_fold_char(c: char, out: &mut String) -> bool {
     if let Some(letter) = small_cap {
         out.push(letter);
         return true;
+    }
+    if (0x32d0..=0x32fe).contains(&cp) {
+        // Circled katakana spell the plain katakana.
+        const KATAKANA: &str = "\u{30a2}\u{30a4}\u{30a6}\u{30a8}\u{30aa}\u{30ab}\u{30ad}\u{30af}\u{30b1}\u{30b3}\u{30b5}\u{30b7}\u{30b9}\u{30bb}\u{30bd}\u{30bf}\u{30c1}\u{30c4}\u{30c6}\u{30c8}\u{30ca}\u{30cb}\u{30cc}\u{30cd}\u{30ce}\u{30cf}\u{30d2}\u{30d5}\u{30d8}\u{30db}\u{30de}\u{30df}\u{30e0}\u{30e1}\u{30e2}\u{30e4}\u{30e6}\u{30e8}\u{30e9}\u{30ea}\u{30eb}\u{30ec}\u{30ed}\u{30ef}\u{30f0}\u{30f1}\u{30f2}";
+        if let Some(kana) = KATAKANA.chars().nth((cp - 0x32d0) as usize) {
+            out.push(kana);
+            return true;
+        }
     }
     if (0x1f1e6..=0x1f1ff).contains(&cp) {
         // Regional-indicator letters spell the plain
@@ -2414,6 +2429,31 @@ pub fn looks_like_nested_archive(name: &str) -> bool {
         ".mrimg",
         ".pbf",
         ".v2i",
+        ".mst",
+        ".kar",
+        ".iwd",
+        ".sga",
+        ".bsa",
+        ".ba2",
+        ".litemod",
+        ".mcpack",
+        ".mcaddon",
+        ".mcworld",
+        ".xltm",
+        ".potm",
+        ".ppsm",
+        ".vstx",
+        ".vssx",
+        ".vsdm",
+        ".pst",
+        ".ost",
+        ".edb",
+        ".nsf",
+        ".fig",
+        ".afdesign",
+        ".afphoto",
+        ".afpub",
+        ".clip",
     ];
     if EXTS.iter().any(|e| lower.ends_with(e)) {
         return true;
@@ -3014,6 +3054,12 @@ pub(crate) fn windows_hostile_name(name: &str) -> bool {
                         | ".directory"
                         | ".metadata_never_index_unless_rootfs"
                         | ".com.apple.timemachine.supported"
+                        | "ntuser.pol"
+                        | "registry.pol"
+                        | "thumbcache_idx.db"
+                        | "gdipfontcachev1.dat"
+                        | "bootsect.bak"
+                        | "$winre_backup_partition.marker"
                         | "win.ini"
                         | "system.ini"
                         | "folder.htt"
@@ -3072,6 +3118,7 @@ pub(crate) fn windows_hostile_name(name: &str) -> bool {
                     | "inetcache"
                     | "temporary internet files"
                     | "webcache"
+                    | ".trash-1000"
                 )
                 // NTFS metadata files and Windows setup
                 // planting directories at the root.
@@ -3139,6 +3186,7 @@ pub(crate) fn windows_hostile_name(name: &str) -> bool {
                         | "library"
                         | "private"
                         | "volumes"
+                        | "lost+found"
                         | "cores"
                     ))
                 || mixed_homoglyph

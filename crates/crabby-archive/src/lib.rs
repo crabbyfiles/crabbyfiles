@@ -2334,7 +2334,7 @@ pub(crate) fn xz_shape_warnings(data: &[u8]) -> Vec<String> {
             // (index tiling): a magic flood must not make
             // the padding scan quadratic or the position
             // list unbounded.
-            if magic_positions.len() < 64 {
+            if magic_positions.len() < 1024 {
                 magic_positions.push(pos);
             } else if let Some(last) = magic_positions.last_mut() {
                 *last = pos;
@@ -2360,6 +2360,13 @@ pub(crate) fn xz_shape_warnings(data: &[u8]) -> Vec<String> {
     if streams > 1 {
         warnings.push(format!(
             "concatenated xz stream: {streams} streams decoded as one file"
+        ));
+    }
+    if streams > 1024 {
+        // Positions past the retained cap are not walked;
+        // name that instead of silently judging a prefix.
+        warnings.push(format!(
+            "xz concatenated stream count {streams} is past the 1024 streams judged here"
         ));
     }
     // Trailing bytes: the stream footer (CRC32, backward
@@ -2669,16 +2676,51 @@ pub(crate) fn xz_shape_warnings(data: &[u8]) -> Vec<String> {
                     ));
                 }
                 if filter_id == 0x4000_0000_0000_0001
-                    && (props_size != 5 || props.first().is_some_and(|&b| b > 224))
+                    && (props_size != 5
+                        || props
+                            .first()
+                            .is_some_and(|&b| b > 224 || (b % 9) + ((b / 9) % 5) > 4))
                 {
                     warnings.push(format!(
                         "xz LZMA1 filter properties {props:02x?} carry a reserved lc/lp/pb value"
                     ));
                 }
+                // BCJ start offsets must respect the
+                // architecture alignment (x86 1, PowerPC/
+                // ARM/SPARC/ARM64 4, IA64 16, ARM-Thumb 2);
+                // a misaligned offset is refused by decoders
+                // and splits the filtered bytes' meaning.
+                if (0x04..=0x0a).contains(&filter_id) && props_size == 4 && props.len() == 4 {
+                    let alignment = match filter_id {
+                        0x06 => 16u32,
+                        0x08 => 2,
+                        0x04 => 1,
+                        _ => 4,
+                    };
+                    let offset = u32::from_le_bytes(props.try_into().unwrap());
+                    if offset % alignment != 0 {
+                        warnings.push(format!(
+                            "xz BCJ filter start offset {offset} violates its {alignment}-byte alignment"
+                        ));
+                    }
+                }
                 if at.saturating_add(props_size as usize) > header.len().saturating_sub(4) {
                     warnings.push("xz filter properties run past the block header end".to_string());
                 }
                 at = at.saturating_add(props_size as usize);
+            }
+            // The chain must terminate in LZMA1/LZMA2: a
+            // Delta/BCJ-only chain is not a decodable block,
+            // however clean its filter properties read.
+            if seen_filters.len() == filter_count
+                && !matches!(
+                    seen_filters.last(),
+                    Some(0x21) | Some(0x4000_0000_0000_0001)
+                )
+            {
+                warnings.push(
+                    "xz filter chain does not terminate in an LZMA1/LZMA2 last filter".to_string(),
+                );
             }
             if noncanonical_vli.get() {
                 warnings.push(
@@ -2731,7 +2773,11 @@ pub(crate) fn xz_shape_warnings(data: &[u8]) -> Vec<String> {
                     ));
                 }
             }
-            if filters.as_slice() != [0x21] {
+            // Chunk shapes are judgeable whenever the chain
+            // ends in LZMA2 (BCJ/Delta before it transform
+            // the produced bytes, so only the block-check
+            // verification below needs the LZMA2-only chain).
+            if filters.last() != Some(&0x21) {
                 continue;
             }
             let check_size: u64 = match check_type {
@@ -2882,7 +2928,7 @@ pub(crate) fn xz_shape_warnings(data: &[u8]) -> Vec<String> {
                 );
                 continue;
             }
-            if !stored_only || uncompressed > 16 * 1024 * 1024 {
+            if !stored_only || uncompressed > 16 * 1024 * 1024 || filters.as_slice() != [0x21] {
                 continue;
             }
             let Some(check) = data.get(check_at..check_at + check_size as usize) else {
@@ -3022,21 +3068,33 @@ pub(crate) fn xz_shape_warnings(data: &[u8]) -> Vec<String> {
     // footer further back means the bytes between are not
     // padding, and re-walking the whole file per magic
     // was quadratic on a magic flood.
-    for &magic_at in magic_positions.iter().skip(1) {
-        // Find the preceding stream footer (valid CRC).
-        let mut footer_end = None;
-        if magic_at >= 12 {
-            let window_start = magic_at.saturating_sub(64 * 1024).max(12);
-            for at in (window_start..=magic_at - 12).rev() {
-                if &data[at + 10..at + 12] == b"YZ"
-                    && crate::strict::crc32(&data[at + 4..at + 10])
-                        == u32::from_le_bytes(data[at..at + 4].try_into().unwrap())
-                {
-                    footer_end = Some(at + 12);
-                    break;
-                }
+    // Valid footer ends in one pass: searching backwards
+    // from every retained magic re-walked the window per
+    // stream (quadratic on a magic flood, worse as the
+    // retained-position cap rose).
+    let mut footer_ends: Vec<usize> = Vec::new();
+    if data.len() >= 24 {
+        for at in 12..=data.len() - 12 {
+            if &data[at + 10..at + 12] == b"YZ"
+                && crate::strict::crc32(&data[at + 4..at + 10])
+                    == u32::from_le_bytes(data[at..at + 4].try_into().unwrap())
+            {
+                footer_ends.push(at + 12);
             }
         }
+    }
+    for &magic_at in magic_positions.iter().skip(1) {
+        // Find the preceding stream footer (valid CRC)
+        // within the bounded window before this magic.
+        let footer_end = if magic_at >= 12 {
+            let window_start = magic_at.saturating_sub(64 * 1024).max(12);
+            let idx = footer_ends.partition_point(|&end| end <= magic_at);
+            idx.checked_sub(1)
+                .map(|i| footer_ends[i])
+                .filter(|&end| end - 12 >= window_start)
+        } else {
+            None
+        };
         if let Some(end) = footer_end {
             let padding = &data[end..magic_at];
             if !padding.is_empty() && !(padding.len() % 4 == 0 && padding.iter().all(|&b| b == 0)) {
@@ -3218,16 +3276,23 @@ fn sevenzip_streams_walk(
     }
     // CRC vector: AllAreDefined byte, optional bit vector
     // over `count` items, then one CRC32 per defined item.
+    // Returns which items carry a CRC: SubStreamsInfo
+    // CRC counts depend on folder CRC presence, so the
+    // defined set is part of the walk's state.
     fn skip_crcs(
         next_header: &[u8],
         at: &mut usize,
         count: u64,
         warnings: &mut Vec<String>,
-    ) -> Option<()> {
+    ) -> Option<Vec<bool>> {
         let all_defined = *next_header.get(*at)?;
         *at += 1;
+        let mut defined_bits = vec![false; count as usize];
         let defined = match all_defined {
-            1 => count,
+            1 => {
+                defined_bits.iter_mut().for_each(|b| *b = true);
+                count
+            }
             0 => {
                 let bytes = count.div_ceil(8);
                 let vector = next_header.get(*at..at.checked_add(bytes as usize)?)?;
@@ -3250,6 +3315,11 @@ fn sevenzip_streams_walk(
                         );
                     }
                     defined += (byte & mask).count_ones() as u64;
+                    for bit in 0..valid {
+                        if byte & (0x80 >> bit) != 0 {
+                            defined_bits[i * 8 + bit as usize] = true;
+                        }
+                    }
                 }
                 defined
             }
@@ -3263,7 +3333,7 @@ fn sevenzip_streams_walk(
             warnings.push("7z streamsinfo CRC vector runs past the header end".to_string());
             return None;
         }
-        Some(())
+        Some(defined_bits)
     }
     const KNOWN_CODERS: &[&[u8]] = &[
         &[0x00],
@@ -3293,6 +3363,7 @@ fn sevenzip_streams_walk(
     let mut folder_unpack_total: u64 = 0;
     let mut folder_count: u64 = 0;
     let mut substreams: Vec<u64> = Vec::new();
+    let mut folder_crc_defined: Vec<bool> = Vec::new();
     let mut seen_rank = 0u8;
     for _ in 0..8 {
         let Some(&id) = next_header.get(at) else {
@@ -3411,7 +3482,9 @@ fn sevenzip_streams_walk(
                                 sizes.push(read7z(next_header, &mut at)?);
                             }
                         }
-                        0x0a => skip_crcs(next_header, &mut at, num_streams, warnings)?,
+                        0x0a => {
+                            skip_crcs(next_header, &mut at, num_streams, warnings)?;
+                        }
                         _ => {
                             warnings.push(format!(
                                 "7z packinfo carries unknown property id {prop:#04x}"
@@ -3686,7 +3759,7 @@ fn sevenzip_streams_walk(
                 }
                 if next_header.get(at) == Some(&0x0a) {
                     at += 1;
-                    skip_crcs(next_header, &mut at, num_folders, warnings)?;
+                    folder_crc_defined = skip_crcs(next_header, &mut at, num_folders, warnings)?;
                 }
                 if next_header.get(at) != Some(&0x00) {
                     warnings.push("7z unpackinfo lacks its end marker".to_string());
@@ -3791,8 +3864,26 @@ fn sevenzip_streams_walk(
                             }
                         }
                         _ => {
-                            let total: u64 =
-                                substreams.iter().fold(0u64, |a, b| a.saturating_add(*b));
+                            // A single-substream folder with
+                            // a defined folder CRC carries no
+                            // substream CRC here; every other
+                            // substream does. Counting all
+                            // substreams misaligns the walk
+                            // on exactly the solid archives
+                            // writers emit.
+                            let total: u64 = substreams
+                                .iter()
+                                .enumerate()
+                                .map(|(folder, &count)| {
+                                    if count == 1
+                                        && folder_crc_defined.get(folder).copied().unwrap_or(false)
+                                    {
+                                        0
+                                    } else {
+                                        count
+                                    }
+                                })
+                                .fold(0u64, |a, b| a.saturating_add(b));
                             skip_crcs(next_header, &mut at, total, warnings)?;
                         }
                     }
@@ -4533,6 +4624,7 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
         let mut seen_names: HashSet<String> = HashSet::new();
         let mut locator_offsets: Vec<(&'static str, u64, u64)> = Vec::new();
         let mut service_positions: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut seen_services: Vec<Vec<u8>> = Vec::new();
         for _ in 0..100_000 {
             let block_start = at;
             let Some(stored_crc) = data
@@ -4691,7 +4783,7 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                                 // the locator record (1).
                                 let payload = &data[at..record_end];
                                 let known = match header_type {
-                                    1 => record_type == 1,
+                                    1 => matches!(record_type, 1 | 2),
                                     2 | 3 => (1..=7).contains(&record_type),
                                     _ => false,
                                 };
@@ -4730,6 +4822,44 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                                     if !valid {
                                         warnings.push(
                                             "RAR locator record does not carry the offsets its flags claim"
+                                                .to_string(),
+                                        );
+                                    }
+                                }
+                                if header_type == 1 && record_type == 2 {
+                                    // Metadata record: flags
+                                    // (archive name present,
+                                    // creation time present),
+                                    // then a length-prefixed
+                                    // UTF-8 name and/or a time
+                                    // vint, filling the record.
+                                    let mut f = at;
+                                    let valid = (|| {
+                                        let meta_flags = vint(data, &mut f, &mut noncanonical)?;
+                                        if meta_flags & !0x03 != 0 {
+                                            return Some(false);
+                                        }
+                                        if meta_flags & 0x01 != 0 {
+                                            let name_len = vint(data, &mut f, &mut noncanonical)?;
+                                            let name_end = f.checked_add(name_len as usize)?;
+                                            if name_len == 0
+                                                || name_end > record_end
+                                                || std::str::from_utf8(data.get(f..name_end)?)
+                                                    .is_err()
+                                            {
+                                                return Some(false);
+                                            }
+                                            f = name_end;
+                                        }
+                                        if meta_flags & 0x02 != 0 {
+                                            vint(data, &mut f, &mut noncanonical)?;
+                                        }
+                                        Some(f == record_end)
+                                    })()
+                                    .unwrap_or(false);
+                                    if !valid {
+                                        warnings.push(
+                                            "RAR metadata record does not carry the name/time its flags claim"
                                                 .to_string(),
                                         );
                                     }
@@ -5041,9 +5171,28 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                         if let Some(name) = service {
                             service_positions.push((block_start as u64, name.to_vec()));
                         }
+                        if let Some(name) = service {
+                            // One header per service: a
+                            // second QO/CMT/RR splits
+                            // readers on which one counts.
+                            if seen_services.iter().any(|seen| seen == name) {
+                                warnings.push(format!(
+                                    "RAR duplicate service header {:?} (readers split on which one counts)",
+                                    String::from_utf8_lossy(name)
+                                ));
+                            }
+                            seen_services.push(name.to_vec());
+                        }
                         if !matches!(
                             service,
-                            Some(b"CMT") | Some(b"AV") | Some(b"RR") | Some(b"QO")
+                            Some(b"CMT")
+                                | Some(b"AV")
+                                | Some(b"RR")
+                                | Some(b"QO")
+                                | Some(b"ACL")
+                                | Some(b"STM")
+                                | Some(b"UOW")
+                                | Some(b"EA2")
                         ) {
                             warnings
                                 .push("RAR service header names an unknown service".to_string());
@@ -5205,6 +5354,7 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
         let mut claimed_recovery = false;
         let mut saw_av = false;
         let mut saw_recovery = false;
+        let mut seen_services4: Vec<Vec<u8>> = Vec::new();
         for _ in 0..100_000 {
             if at + 7 > data.len() {
                 break;
@@ -5492,6 +5642,57 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                     ));
                 }
             }
+            // AV/subblock/recovery/sign headers are fixed
+            // shapes carrying a data area: exact header size,
+            // the ADD_SIZE flag set, no other flag bits.
+            // Extra header bytes or a missing data-area flag
+            // put the data where readers look for headers.
+            let old_exact = match header_type {
+                0x76 => Some(("authenticity", 11usize)),
+                0x77 => Some(("subblock", 14)),
+                0x78 => Some(("recovery", 15)),
+                0x79 => Some(("sign", 11)),
+                _ => None,
+            };
+            if let Some((label, exact)) = old_exact {
+                if size != exact {
+                    warnings.push(format!(
+                        "RAR {label} header size {size} is not the {exact}-byte {label} header shape"
+                    ));
+                }
+                if flags & 0x8000 == 0 {
+                    warnings.push(format!(
+                        "RAR {label} header carries no add-size flag for its data area"
+                    ));
+                }
+                if flags & !0x8000 != 0 {
+                    warnings.push(format!(
+                        "RAR {label} header flags {flags:#06x} set reserved bits"
+                    ));
+                }
+            }
+            if header_type == 0x77 && size >= 14 && data[at + 13] != 0 {
+                warnings.push("RAR subblock header reserved byte is non-zero".to_string());
+            }
+            if header_type == 0x78 && size >= 15 {
+                // Recovery data is REC_SECTORS 512-byte
+                // sectors protecting DATA_SECTORS sectors;
+                // ADD_SIZE must be that product and neither
+                // count may be zero.
+                let add_size = u32::from_le_bytes(data[at + 7..at + 11].try_into().unwrap()) as u64;
+                let rec_sectors =
+                    u16::from_le_bytes(data[at + 11..at + 13].try_into().unwrap()) as u64;
+                let data_sectors =
+                    u16::from_le_bytes(data[at + 13..at + 15].try_into().unwrap()) as u64;
+                if rec_sectors == 0
+                    || data_sectors == 0
+                    || add_size != rec_sectors.saturating_mul(512)
+                {
+                    warnings.push(format!(
+                        "RAR recovery header sector accounting is inconsistent (add size {add_size}, {rec_sectors} recovery sector(s), {data_sectors} data sector(s))"
+                    ));
+                }
+            }
             if header_type == 0x75 {
                 // Old comment header: optional ADD_SIZE,
                 // then unpacked size, unpack version,
@@ -5565,11 +5766,20 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                     ));
                 }
                 let service = data.get(name_at..name_at.saturating_add(name_size).min(at + size));
+                if let Some(name) = service {
+                    if seen_services4.iter().any(|seen| seen == name) {
+                        warnings.push(format!(
+                            "RAR duplicate service header {:?} (readers split on which one counts)",
+                            String::from_utf8_lossy(name)
+                        ));
+                    }
+                    seen_services4.push(name.to_vec());
+                }
                 match service {
                     Some(b"CMT") => {}
                     Some(b"AV") => saw_av = true,
                     Some(b"RR") => saw_recovery = true,
-                    Some(b"QO") => {}
+                    Some(b"QO") | Some(b"ACL") | Some(b"STM") | Some(b"UOW") | Some(b"EA2") => {}
                     _ => warnings.push("RAR service header names an unknown service".to_string()),
                 }
             }
@@ -6073,6 +6283,16 @@ pub(crate) fn rpm_shape_warnings(data: &[u8]) -> Vec<String> {
 /// declared volume size against the bytes present. The
 /// container label alone called a truncated image plain.
 pub(crate) fn iso_shape_warnings(data: &[u8]) -> Vec<String> {
+    // Joliet names are UCS-2BE: even length, no zero unit,
+    // no unpaired surrogate halves.
+    fn valid_ucs2be(name: &[u8]) -> bool {
+        name.len() % 2 == 0
+            && !name.is_empty()
+            && name.chunks_exact(2).all(|pair| {
+                let unit = u16::from_be_bytes([pair[0], pair[1]]);
+                unit != 0 && !(0xd800..0xe000).contains(&unit)
+            })
+    }
     let mut warnings = Vec::new();
     const SECTOR: usize = 2048;
     if data.len() < 17 * SECTOR || &data[16 * SECTOR + 1..16 * SECTOR + 6] != b"CD001" {
@@ -6625,6 +6845,7 @@ pub(crate) fn iso_shape_warnings(data: &[u8]) -> Vec<String> {
     }
     {
         let mut supplementary = 0usize;
+        let mut boot_descriptors = 0usize;
         for sector in 17..terminator_at.unwrap_or(scan_end) {
             let desc = sector * SECTOR;
             if &data[desc + 1..desc + 6] != b"CD001" {
@@ -6708,12 +6929,32 @@ pub(crate) fn iso_shape_warnings(data: &[u8]) -> Vec<String> {
                                 .to_string(),
                         );
                     }
+                    // The Joliet path table is its own
+                    // table: UCS-2 names make its size
+                    // legitimately unlike the primary
+                    // table's, so size agreement with the
+                    // primary is not judged; its own
+                    // endian pair, locations, and records
+                    // are (walked below).
                     let supp_pt_size =
                         u32::from_le_bytes(data[desc + 132..desc + 136].try_into().unwrap());
+                    let supp_pt_size_be =
+                        u32::from_be_bytes(data[desc + 136..desc + 140].try_into().unwrap());
                     let supp_pt_loc =
                         u32::from_le_bytes(data[desc + 140..desc + 144].try_into().unwrap()) as u64;
-                    if (supp_pt_size != 0 && supp_pt_size != path_table_size)
-                        || (volume_blocks > 0 && supp_pt_loc >= volume_blocks)
+                    let supp_pt_loc_m =
+                        u32::from_be_bytes(data[desc + 148..desc + 152].try_into().unwrap()) as u64;
+                    let supp_opt_loc =
+                        u32::from_le_bytes(data[desc + 144..desc + 148].try_into().unwrap()) as u64;
+                    let supp_opt_loc_m =
+                        u32::from_be_bytes(data[desc + 152..desc + 156].try_into().unwrap()) as u64;
+                    if supp_pt_size != supp_pt_size_be
+                        || supp_pt_size == 0
+                        || (volume_blocks > 0
+                            && (supp_pt_loc >= volume_blocks
+                                || (supp_pt_loc_m != 0 && supp_pt_loc_m >= volume_blocks)
+                                || (supp_opt_loc != 0 && supp_opt_loc >= volume_blocks)
+                                || (supp_opt_loc_m != 0 && supp_opt_loc_m >= volume_blocks)))
                     {
                         warnings.push(
                             "ISO supplementary path table size/location disagrees with the primary volume descriptor"
@@ -6738,8 +6979,235 @@ pub(crate) fn iso_shape_warnings(data: &[u8]) -> Vec<String> {
                             data[desc + 881]
                         ));
                     }
+                    // Joliet path-table walk (type-L/M and
+                    // optional pair, an M location equal to
+                    // the L location being the legacy
+                    // both-endian spelling): records tile
+                    // the declared size, names are UCS-2BE
+                    // (even length, no unpaired surrogates),
+                    // parents name earlier records, extents
+                    // land in the volume.
+                    let mut joliet_tables: Vec<(u64, bool)> = vec![(supp_pt_loc, false)];
+                    if supp_pt_loc_m != 0 && supp_pt_loc_m != supp_pt_loc {
+                        joliet_tables.push((supp_pt_loc_m, true));
+                    }
+                    if supp_opt_loc != 0 {
+                        joliet_tables.push((supp_opt_loc, false));
+                    }
+                    if supp_opt_loc_m != 0 && supp_opt_loc_m != supp_opt_loc {
+                        joliet_tables.push((supp_opt_loc_m, true));
+                    }
+                    for (loc, big_endian) in joliet_tables {
+                        if loc == 0 || supp_pt_size == 0 {
+                            continue;
+                        }
+                        let table_start = (loc as usize).saturating_mul(SECTOR);
+                        let Some(table) = data
+                            .get(table_start..table_start.saturating_add(supp_pt_size as usize))
+                        else {
+                            if loc < volume_blocks.max(1) {
+                                warnings.push(
+                                    "ISO joliet path table runs past the end of the image (truncated path table)"
+                                        .to_string(),
+                                );
+                            }
+                            continue;
+                        };
+                        let mut pos = 0usize;
+                        let mut records = 0u64;
+                        while pos < table.len() {
+                            let name_len = table[pos] as usize;
+                            let record_len = 8 + name_len + usize::from(name_len % 2 == 1);
+                            if name_len == 0 || pos + record_len > table.len() {
+                                warnings.push(format!(
+                                    "ISO joliet path table record at byte {pos} does not tile the declared path table size"
+                                ));
+                                break;
+                            }
+                            if table[pos + 1] != 0 {
+                                warnings.push(
+                                    "ISO joliet path table extended attribute length is non-zero"
+                                        .to_string(),
+                                );
+                            }
+                            let extent = if big_endian {
+                                u32::from_be_bytes(table[pos + 2..pos + 6].try_into().unwrap())
+                                    as u64
+                            } else {
+                                u32::from_le_bytes(table[pos + 2..pos + 6].try_into().unwrap())
+                                    as u64
+                            };
+                            let parent = if big_endian {
+                                u16::from_be_bytes(table[pos + 6..pos + 8].try_into().unwrap())
+                                    as u64
+                            } else {
+                                u16::from_le_bytes(table[pos + 6..pos + 8].try_into().unwrap())
+                                    as u64
+                            };
+                            records += 1;
+                            let name = &table[pos + 8..pos + 8 + name_len];
+                            if records == 1 && !(name_len == 1 && name[0] == 0) {
+                                warnings.push(
+                                    "ISO joliet path table root record name is not the root id"
+                                        .to_string(),
+                                );
+                            }
+                            if records > 1 && (name_len % 2 == 1 || !valid_ucs2be(name)) {
+                                warnings
+                                    .push("ISO joliet path table name is not UCS-2BE".to_string());
+                            }
+                            if parent == 0 || parent > records || (records == 1 && parent != 1) {
+                                warnings.push(format!(
+                                    "ISO joliet path table parent index {parent} names no earlier path table record"
+                                ));
+                            }
+                            if volume_blocks > 0 && (extent == 0 || extent >= volume_blocks) {
+                                warnings.push(format!(
+                                    "ISO joliet path table extent {extent} is outside the declared volume"
+                                ));
+                            }
+                            if name_len % 2 == 1 && table[pos + 8 + name_len] != 0 {
+                                warnings.push(
+                                    "ISO joliet path table padding byte after an odd-length name is non-zero"
+                                        .to_string(),
+                                );
+                            }
+                            pos += record_len;
+                            if records > 1_000_000 {
+                                break;
+                            }
+                        }
+                    }
+                    // Joliet root directory walk: dot
+                    // records first, then UCS-2BE names with
+                    // no duplicates, extents inside the
+                    // volume, records tiling each block.
+                    if data[supp_root] == 34 {
+                        let extent = u32::from_le_bytes(
+                            data[supp_root + 2..supp_root + 6].try_into().unwrap(),
+                        ) as usize;
+                        let length = u32::from_le_bytes(
+                            data[supp_root + 10..supp_root + 14].try_into().unwrap(),
+                        ) as usize;
+                        let dir_start = extent.saturating_mul(SECTOR);
+                        if let Some(dir) =
+                            data.get(dir_start..dir_start.saturating_add(length.min(64 * SECTOR)))
+                        {
+                            let mut pos = 0usize;
+                            let mut index = 0usize;
+                            let mut seen: HashSet<Vec<u8>> = HashSet::new();
+                            while pos < dir.len() {
+                                let block_end = (pos / SECTOR + 1) * SECTOR;
+                                let record_len = dir[pos] as usize;
+                                if record_len == 0 {
+                                    if dir[pos..block_end.min(dir.len())].iter().any(|&b| b != 0) {
+                                        warnings.push(
+                                            "ISO joliet directory padding after the last record in a block is non-zero (hidden bytes)"
+                                                .to_string(),
+                                        );
+                                    }
+                                    pos = block_end;
+                                    continue;
+                                }
+                                if record_len < 34
+                                    || record_len % 2 == 1
+                                    || pos + record_len > block_end.min(dir.len())
+                                {
+                                    warnings.push(format!(
+                                        "ISO joliet directory record length {record_len} does not tile its directory block"
+                                    ));
+                                    break;
+                                }
+                                let record = &dir[pos..pos + record_len];
+                                let name_len = record[32] as usize;
+                                if name_len == 0 || 33 + name_len > record_len {
+                                    warnings.push(
+                                        "ISO joliet directory record name length does not fit the record"
+                                            .to_string(),
+                                    );
+                                } else {
+                                    let name = &record[33..33 + name_len];
+                                    if index == 0 && !(name_len == 1 && name[0] == 0) {
+                                        warnings.push(
+                                            "ISO joliet directory record set does not open with the dot record"
+                                                .to_string(),
+                                        );
+                                    }
+                                    if index == 1 && !(name_len == 1 && name[0] == 1) {
+                                        warnings.push(
+                                            "ISO joliet directory record set lacks the dot-dot record"
+                                                .to_string(),
+                                        );
+                                    }
+                                    if index >= 2 {
+                                        if name_len % 2 == 1 || !valid_ucs2be(name) {
+                                            warnings.push(
+                                                "ISO joliet directory name is not UCS-2BE"
+                                                    .to_string(),
+                                            );
+                                        }
+                                        if !seen.insert(name.to_vec()) {
+                                            warnings.push(
+                                                "ISO joliet duplicate directory record name in one directory"
+                                                    .to_string(),
+                                            );
+                                        }
+                                    }
+                                }
+                                let rec_extent =
+                                    u32::from_le_bytes(record[2..6].try_into().unwrap()) as u64;
+                                let rec_extent_be =
+                                    u32::from_be_bytes(record[6..10].try_into().unwrap()) as u64;
+                                let rec_length =
+                                    u32::from_le_bytes(record[10..14].try_into().unwrap()) as u64;
+                                let rec_length_be =
+                                    u32::from_be_bytes(record[14..18].try_into().unwrap()) as u64;
+                                if rec_extent != rec_extent_be || rec_length != rec_length_be {
+                                    warnings.push(
+                                        "ISO joliet directory record extent/length little/big-endian fields disagree"
+                                            .to_string(),
+                                    );
+                                }
+                                let logical_block = if block_size == 0 { 2048 } else { block_size };
+                                if volume_blocks > 0
+                                    && rec_extent
+                                        .saturating_mul(logical_block)
+                                        .saturating_add(rec_length)
+                                        > volume_blocks.saturating_mul(logical_block)
+                                {
+                                    warnings.push(format!(
+                                        "ISO joliet directory record extent and length run past the declared volume (extent {rec_extent}, length {rec_length})"
+                                    ));
+                                }
+                                if record[25] & 0x60 != 0 {
+                                    warnings.push(
+                                        "ISO joliet directory record flags set reserved file flag bits"
+                                            .to_string(),
+                                    );
+                                }
+                                index += 1;
+                                pos += record_len;
+                                if index > 1_000_000 {
+                                    break;
+                                }
+                            }
+                            if index < 2 && length > 0 {
+                                warnings.push(
+                                    "ISO joliet directory record set lacks the dot/dot-dot records"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    }
                 }
                 0 => {
+                    boot_descriptors += 1;
+                    if boot_descriptors > 1 {
+                        warnings.push(
+                            "ISO duplicate boot record descriptor (readers split on which one counts)"
+                                .to_string(),
+                        );
+                    }
                     // Boot record: the El Torito identifier
                     // at bytes 7..39 names the boot system.
                     if &data[desc + 7..desc + 39] != b"EL TORITO SPECIFICATION\0\0\0\0\0\0\0\0\0" {
@@ -6770,7 +7238,10 @@ pub(crate) fn iso_shape_warnings(data: &[u8]) -> Vec<String> {
                     // inside the volume).
                     let catalog_at = (catalog as usize).saturating_mul(2048);
                     if catalog > 0 && volume_blocks > 0 && catalog < volume_blocks {
-                        if let Some(cat) = data.get(catalog_at..catalog_at + 64) {
+                        if let Some(cat) = data
+                            .get(catalog_at..(catalog_at + 2048).min(data.len()))
+                            .filter(|cat| cat.len() >= 64)
+                        {
                             let word_sum: u32 = (0..16)
                                 .map(|i| u16::from_le_bytes([cat[i * 2], cat[i * 2 + 1]]) as u32)
                                 .sum();
@@ -6798,6 +7269,60 @@ pub(crate) fn iso_shape_warnings(data: &[u8]) -> Vec<String> {
                                     "ISO boot catalog initial entry is not the boot-indicator/media/sector-count/load-LBA shape"
                                         .to_string(),
                                 );
+                            }
+                            // Section headers (0x90 final /
+                            // 0x91 more follow) and their
+                            // entries follow the initial
+                            // entry, 32 bytes each, ending at
+                            // an all-zero entry. They were
+                            // never walked: a forged UEFI
+                            // section read as plain.
+                            let mut entry_at = 64usize;
+                            let mut saw_final_section = false;
+                            while entry_at + 32 <= cat.len() {
+                                let entry = &cat[entry_at..entry_at + 32];
+                                if entry.iter().all(|&b| b == 0) {
+                                    break;
+                                }
+                                if matches!(entry[0], 0x90 | 0x91) {
+                                    let word_sum: u32 = (0..16)
+                                        .map(|i| {
+                                            u16::from_le_bytes([entry[i * 2], entry[i * 2 + 1]])
+                                                as u32
+                                        })
+                                        .sum();
+                                    if saw_final_section
+                                        || !matches!(entry[1], 0 | 1 | 2 | 0xef)
+                                        || entry[2] != 0
+                                        || entry[3] != 0
+                                        || word_sum & 0xffff != 0
+                                        || entry[30] != 0x55
+                                        || entry[31] != 0xaa
+                                    {
+                                        warnings.push(
+                                            "ISO boot catalog section header is not the header/platform/checksum/key shape"
+                                                .to_string(),
+                                        );
+                                    }
+                                    saw_final_section = entry[0] == 0x90;
+                                } else {
+                                    let sector_count =
+                                        u16::from_le_bytes(entry[6..8].try_into().unwrap());
+                                    let load_lba =
+                                        u32::from_le_bytes(entry[8..12].try_into().unwrap()) as u64;
+                                    if !matches!(entry[0], 0x00 | 0x88)
+                                        || entry[1] > 4
+                                        || (entry[0] == 0x88 && sector_count == 0)
+                                        || (entry[0] == 0x88
+                                            && (load_lba == 0 || load_lba >= volume_blocks))
+                                    {
+                                        warnings.push(
+                                            "ISO boot catalog section entry is not the boot-indicator/media/sector-count/load-LBA shape"
+                                                .to_string(),
+                                        );
+                                    }
+                                }
+                                entry_at += 32;
                             }
                         }
                     }
@@ -7182,7 +7707,10 @@ pub fn classify_link_target(entry_name: &str, link_kind: Option<&str>, target: &
                         | "chrome-search" | "onenote" | "obsidian" | "notion" | "discord"
                         | "slack" | "tg" | "whatsapp" | "zoommtg" | "msteams"
                         | "vscode-insiders" | "cursor" | "jetbrains" | "zotero" | "evernote"
-                        | "dogecoin" | "solana" | "hyper"
+                        | "dogecoin" | "solana" | "hyper" | "ms-teams" | "zoomus" | "anydesk"
+                        | "rustdesk" | "epicgames" | "battlenet" | "roblox" | "minecraft"
+                        | "venmo" | "paypal" | "metamask" | "intent" | "figma" | "raycast"
+                        | "windsurf"
                 )
             })
         || (target.starts_with('%')
@@ -11911,6 +12439,10 @@ pub fn converted_name(display_name: &str, spec: CreateSpec) -> String {
             ".hap",
             ".wgt",
             ".safariextz",
+            ".mcpack",
+            ".fig",
+            ".pst",
+            ".mst",
         ] {
             if lower.ends_with(ext) && stem.len() > ext.len() {
                 next = Some(&stem[..stem.len() - ext.len()]);

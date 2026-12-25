@@ -683,7 +683,7 @@ fn proof31_iso_joliet_root_directory_walk() {
     // extent past the volume, missing dot-dot record.
     for extra in [
         &(|data: &mut [u8], at: usize| {
-            iso_record31(data, at, 22, 5, 0, b"B.TX");
+            iso_record31(data, at, 22, 5, 0, b"B.TXT");
         }) as &dyn Fn(&mut [u8], usize),
         &(|data: &mut [u8], at: usize| {
             iso_record31(data, at, 22, 5, 0, &[0xd8, 0x00, 0x00, b'B']);
@@ -791,7 +791,7 @@ fn proof31_xz_lzma1_lclp_decode() {
     // LZMA1 property byte (pb*5+lp)*9+lc with lc<=4,
     // lp<=4, lc+lp<=4: bytes at most 224 can still spell
     // impossible lc/lp pairs.
-    for props_byte in [8u8, 48, 13] {
+    for props_byte in [8u8, 40, 13] {
         let props = [props_byte, 0, 0, 0x10, 0];
         let data = xz_stored31(&[(0x4000_0000_0000_0001, &props)]);
         assert!(
