@@ -764,8 +764,10 @@ pub fn is_valid_email(email: &str) -> bool {
 /// (`@[...`) drops that entry and resyncs at the next
 /// comma/semicolon, so one broken entry cannot swallow the rest
 /// of the field. An unterminated comment or quote opened after
-/// a complete entry resyncs the same way, but only once it is
-/// known never to close: a separator inside a closed
+/// a complete entry (including after closed trailing tag or
+/// quoted material following a bare mailbox) resyncs the same
+/// way, but only once it is known never to close: a separator
+/// inside a closed
 /// comment/quote is data, never a resync point.
 pub fn parse_address_list(raw: &str) -> Vec<Address> {
     parse_address_list_inner(raw, 0)
@@ -833,12 +835,113 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
     // bool would leave an inner label (`Outer: Inner: a@x;`)
     // as data and lose the inner group's first member.
     let mut group_depth = 0i32;
+    // Strip closed trailing display tags / quoted strings
+    // (`maya@example.com [EXTERNAL] "tag"` -> the mailbox),
+    // so completeness below is judged on the entry before
+    // that material. Quotes inside a tag are tag data, as
+    // in the scanner; a trailing construct that does not
+    // balance exactly at the end strips nothing.
+    fn strip_trailing_constructs(cur: &str) -> &str {
+        let mut s = cur;
+        loop {
+            s = s.trim_end_matches([' ', '\t']);
+            if s.ends_with(']') {
+                let mut depth = 0i32;
+                let mut in_quotes = false;
+                let mut escaped = false;
+                let mut group_open = None;
+                let mut last_group = None;
+                for (i, ch) in s.char_indices() {
+                    if in_quotes {
+                        if escaped {
+                            escaped = false;
+                        } else if ch == '\\' {
+                            escaped = true;
+                        } else if ch == '"' {
+                            in_quotes = false;
+                        }
+                        continue;
+                    }
+                    match ch {
+                        '"' if depth == 0 => in_quotes = true,
+                        '[' => {
+                            if depth == 0 {
+                                group_open = Some(i);
+                            }
+                            depth += 1;
+                        }
+                        ']' if depth > 0 => {
+                            depth -= 1;
+                            if depth == 0 {
+                                if let Some(open) = group_open.take() {
+                                    last_group = Some((open, i));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                match last_group {
+                    // A bracket group directly after '@' is a
+                    // domain literal, part of the mailbox
+                    // itself, never trailing material.
+                    Some((open, close)) if close == s.len() - 1 && !s[..open].ends_with('@') => {
+                        s = &s[..open]
+                    }
+                    _ => break,
+                }
+            } else if s.ends_with('"') {
+                let mut depth = 0i32;
+                let mut in_quotes = false;
+                let mut escaped = false;
+                let mut quote_open = 0usize;
+                let mut last_pair = None;
+                for (i, ch) in s.char_indices() {
+                    if in_quotes {
+                        if escaped {
+                            escaped = false;
+                        } else if ch == '\\' {
+                            escaped = true;
+                        } else if ch == '"' {
+                            in_quotes = false;
+                            last_pair = Some((quote_open, i));
+                        }
+                        continue;
+                    }
+                    match ch {
+                        '"' if depth == 0 => {
+                            in_quotes = true;
+                            quote_open = i;
+                        }
+                        '[' => depth += 1,
+                        ']' if depth > 0 => depth -= 1,
+                        _ => {}
+                    }
+                }
+                match last_pair {
+                    Some((open, close)) if close == s.len() - 1 => s = &s[..open],
+                    _ => break,
+                }
+            } else {
+                break;
+            }
+        }
+        s
+    }
     // Whether the entry read so far is complete enough that
-    // a comment/quote opening now is trailing material, not
-    // part of the entry still being read.
+    // a comment/quote/tag opening now is trailing material,
+    // not part of the entry still being read. Closed
+    // trailing tags/quoted strings after a bare mailbox do
+    // not make it incomplete again, and a quoted local part
+    // containing a space (`"a b"@example.com`) is a complete
+    // mailbox even though no single whitespace token is.
     fn entry_is_complete(cur: &str, angle_closed: bool) -> bool {
-        angle_closed
-            || cur
+        if angle_closed {
+            return true;
+        }
+        let stripped = strip_trailing_constructs(cur);
+        Address::parse(stripped).is_some()
+            || stripped
                 .split([' ', '\t'])
                 .rfind(|token| !token.is_empty())
                 .is_some_and(is_valid_email)
@@ -913,12 +1016,7 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
             }
             '[' if !in_quotes => {
                 let domain_literal = cur.trim_end_matches([' ', '\t']).ends_with('@');
-                if !domain_literal
-                    && cur
-                        .split([' ', '\t'])
-                        .rfind(|token| !token.is_empty())
-                        .is_some_and(is_valid_email)
-                {
+                if !domain_literal && entry_is_complete(&cur, angle_closed) {
                     tag_after_mailbox = true;
                 }
                 if bracket_stack.len() < 8 {
@@ -12060,7 +12158,11 @@ mod address_list_corpus_912_tests {
                 &["sam@example.com"],
             ),
             (
-                "maya@example.com [Ops, Team] (tag, sam@example.com",
+                "maya@example.com [Ops Team] (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@[127.0.0.1] [EXTERNAL] (tag, sam@example.com",
                 &["sam@example.com"],
             ),
             (
