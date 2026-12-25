@@ -42915,4 +42915,150 @@ mod proof223b_tests {
             "PNG eXIf Flash fired agreement cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof308_png_exif_light_source_flash_agreement() {
+        // LightSource 4 states flash as the kind of
+        // light source, so it states a fired strobe
+        // (proof306/307): beside a stated Flash
+        // whose bit 0 states the flash did not fire
+        // -- compulsory suppression, no flash
+        // function, and red-eye support included --
+        // it states a light the Flash value denies.
+        // Alone, beside a fired flash, and every
+        // other stated light source (unknown,
+        // daylight beside a fill flash or none,
+        // other) beside either Flash state, they
+        // state as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        // IFD0 states only the Exif pointer (at 26);
+        // the Exif entries state in tag order
+        // (LightSource, then Flash), all inline.
+        let exif = |entries: &[(u16, u16, Vec<u8>)]| {
+            let mut built = Vec::new();
+            for (tag, ty, bytes) in entries {
+                let count = (bytes.len() / 2) as u32;
+                let mut field = [0u8; 4];
+                field[..bytes.len()].copy_from_slice(bytes);
+                built.push(entry(*tag, *ty, count, field));
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&1u16.to_le_bytes());
+            d.extend_from_slice(&entry(0x8769, 4, 1, 26u32.to_le_bytes()));
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&(built.len() as u16).to_le_bytes());
+            for e in &built {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            rgb(d)
+        };
+        let light = |v: u16| (0x9208u16, 3u16, v.to_le_bytes().to_vec());
+        let flash = |v: u16| (0x9209u16, 3u16, v.to_le_bytes().to_vec());
+        for (png, label) in [
+            (exif(&[light(4)]), "pin: LightSource flash alone"),
+            (exif(&[flash(0x00)]), "pin: Flash not fired alone"),
+            (
+                exif(&[light(4), flash(0x01)]),
+                "pin: LightSource flash fired",
+            ),
+            (
+                exif(&[light(4), flash(0x07)]),
+                "pin: LightSource flash fired return detected",
+            ),
+            (
+                exif(&[light(4), flash(0x57)]),
+                "pin: LightSource flash fired return red-eye",
+            ),
+            (
+                exif(&[light(0), flash(0x00)]),
+                "pin: LightSource unknown not fired",
+            ),
+            (
+                exif(&[light(1), flash(0x00)]),
+                "pin: LightSource daylight not fired",
+            ),
+            (
+                exif(&[light(1), flash(0x01)]),
+                "pin: LightSource daylight fill flash fired",
+            ),
+            (
+                exif(&[light(3), flash(0x00)]),
+                "pin: LightSource tungsten not fired",
+            ),
+            (
+                exif(&[light(255), flash(0x00)]),
+                "pin: LightSource other not fired",
+            ),
+            (
+                exif(&[light(255), flash(0x01)]),
+                "pin: LightSource other fired",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (exif(&[light(4), flash(0x00)]), "LightSource flash not fired"),
+            (
+                exif(&[light(4), flash(0x10)]),
+                "LightSource flash suppression not fired",
+            ),
+            (
+                exif(&[light(4), flash(0x20)]),
+                "LightSource flash no function",
+            ),
+            (
+                exif(&[light(4), flash(0x30)]),
+                "LightSource flash no function suppression",
+            ),
+            (
+                exif(&[light(4), flash(0x40)]),
+                "LightSource flash red-eye not fired",
+            ),
+            (
+                exif(&[light(4), flash(0x08)]),
+                "LightSource flash compulsory firing not fired",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf LightSource flash agreement cases wrong: {bad:?}"
+        );
+    }
 }
