@@ -1392,6 +1392,11 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// CFAPattern states the one-chip colour area
 /// sensor's pattern, so never beside a stated
 /// SensingMethod naming another sensor.
+/// SensitivityType states which sensitivity
+/// parameter(s) are recorded (SOS, REI, ISO
+/// speed, or their combinations), so a stated
+/// sensitivity tag never stands beside a stated
+/// type whose set excludes it.
 /// MakerNote is manufacturer-opaque UNDEFINED;
 /// no vendor internal form is stated here.
 fn png_exif_exact(data: &[u8]) -> bool {
@@ -1489,6 +1494,8 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let (mut composite_state, mut source_number, mut source_times) =
             (None::<u16>, false, false);
         let (mut sensing_value, mut cfa_stated) = (None::<u16>, false);
+        let mut sensitivity_type: Option<u16> = None;
+        let (mut sos_stated, mut rei_stated, mut iso_stated) = (false, false, false);
         let (mut cell_width, mut cell_length) = (false, false);
         let mut thresholding_value: Option<u16> = None;
         let (mut number_of_inks, mut dot_range_count) = (None::<u64>, None::<u64>);
@@ -2578,7 +2585,16 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 }
                 0x829A | 0x829D | 0x920A => ty == 5 && n == 1 && rats(value)[0].0 > 0,
                 0x8822 => ty == 3 && n == 1 && short1(value) <= 8,
-                0x8830 => ty == 3 && n == 1 && short1(value) <= 7,
+                0x8830 => {
+                    // SensitivityType: which sensitivity
+                    // parameter(s) the recorded tags
+                    // state (1 SOS, 2 REI, 3 ISO speed,
+                    // 4 SOS+REI, 5 SOS+ISO, 6 REI+ISO,
+                    // 7 all three, 0 unknown), checked
+                    // below against the stated tags.
+                    sensitivity_type = (ty == 3 && n == 1).then(|| short1(value));
+                    ty == 3 && n == 1 && short1(value) <= 7
+                }
                 0x9201 | 0x9203 | 0x9204 => ty == 10 && n == 1,
                 0x9202 | 0x9205 | 0x9206 => ty == 5 && n == 1,
                 0x9208 => {
@@ -2617,7 +2633,15 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 }
                 0x8824 => ty == 2,
                 0x8827 => ty == 3 && shorts(value).iter().all(|v| *v > 0),
-                0x8831..=0x8835 => ty == 4 && n == 1 && longs(value)[0] > 0,
+                0x8831..=0x8835 => {
+                    match tag {
+                        0x8831 => sos_stated = true,
+                        0x8832 => rei_stated = true,
+                        0x8833 => iso_stated = true,
+                        _ => {}
+                    }
+                    ty == 4 && n == 1 && longs(value)[0] > 0
+                }
                 0x9010..=0x9012 => {
                     // OffsetTime: "+HH:MM" / "-HH:MM",
                     // at most +14:00 / -12:00.
@@ -3052,6 +3076,31 @@ fn png_exif_exact(data: &[u8]) -> bool {
         // as before.
         if cfa_stated && sensing_value.is_some_and(|v| matches!(v, 3 | 4 | 5 | 7 | 8)) {
             return false;
+        }
+        // SensitivityType states which sensitivity
+        // parameter(s) are recorded: 1 SOS, 2 REI, 3
+        // ISO speed, 4 SOS+REI, 5 SOS+ISO, 6 REI+ISO,
+        // 7 all three. Beside a stated type whose set
+        // excludes a stated StandardOutputSensitivity,
+        // RecommendedExposureIndex, or ISOSpeed tag,
+        // that tag states a parameter the type denies.
+        // Alone, beside a type naming it, and beside
+        // 0 (unknown), they state as before. The ISO
+        // speed latitude tags state no parameter of
+        // their own here and stay unpinned.
+        if let Some(kind) = sensitivity_type.filter(|v| *v != 0) {
+            let named = match kind {
+                1 => (true, false, false),
+                2 => (false, true, false),
+                3 => (false, false, true),
+                4 => (true, true, false),
+                5 => (true, false, true),
+                6 => (false, true, true),
+                _ => (true, true, true),
+            };
+            if (sos_stated && !named.0) || (rei_stated && !named.1) || (iso_stated && !named.2) {
+                return false;
+            }
         }
         // CellWidth/CellLength state one matrix.
         if cell_width != cell_length {
