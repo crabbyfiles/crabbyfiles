@@ -571,6 +571,104 @@ fn strip_address_comments(raw: &str) -> Option<String> {
     }
 }
 
+/// Parse a display-name / group-label phrase: a sequence of
+/// words separated by spaces/tabs, where each word is an
+/// atom (which may carry a bracket display tag such as
+/// `[EXTERNAL]`, adjacent tags included) or a quoted-string
+/// (backslash escapes the next char). Returns the words
+/// unquoted and joined with single spaces, so a tag beside
+/// a quoted name (`[EXTERNAL] "Chen, Maya"`) and mixed
+/// phrases (`"Chen" Maya`) read as one phrase.
+///
+/// The leniencies and refusals of the earlier readings are
+/// preserved: an atom word still refuses the unquoted
+/// specials `" < > ( ) : ; ,` (so a comma, semicolon,
+/// paren, or quote inside a bracket tag refuses the entry,
+/// exactly as before), a quote inside an unclosed bracket
+/// is tag data rather than a quoted-string opener (so
+/// `[EXTERNAL "Chen, Maya"` is refused for its unquoted
+/// comma, not read as tag plus quoted name), and a display
+/// name tolerates an unbalanced bracket (`[EXTERNAL Maya`
+/// keeps its lenient reading). A group label is stricter,
+/// as before: no control characters, no `@` or `\` in an
+/// atom word (a label carrying a real address is data,
+/// never a group), and brackets must balance (a stray `]`
+/// or an unclosed tag is not a label). A quoted word must
+/// be a whole word: material glued to its closing quote
+/// is not a phrase another reader would agree on.
+fn parse_display_phrase(raw: &str, group_label: bool) -> Option<String> {
+    if group_label && raw.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let chars: Vec<char> = raw.chars().collect();
+    let mut words: Vec<String> = Vec::new();
+    let mut bracket_depth = 0i32;
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == ' ' || chars[i] == '\t' {
+            i += 1;
+            continue;
+        }
+        if chars[i] == '"' && bracket_depth == 0 {
+            i += 1;
+            let mut word = String::new();
+            let mut closed = false;
+            while i < chars.len() {
+                let c = chars[i];
+                i += 1;
+                match c {
+                    '\\' => {
+                        if i >= chars.len() {
+                            return None;
+                        }
+                        word.push(chars[i]);
+                        i += 1;
+                    }
+                    '"' => {
+                        closed = true;
+                        break;
+                    }
+                    _ => word.push(c),
+                }
+            }
+            if !closed || (i < chars.len() && chars[i] != ' ' && chars[i] != '\t') {
+                return None;
+            }
+            words.push(word);
+        } else {
+            let start = i;
+            while i < chars.len() && chars[i] != ' ' && chars[i] != '\t' {
+                let c = chars[i];
+                if matches!(c, '"' | '<' | '>' | '(' | ')' | ':' | ';' | ',') {
+                    return None;
+                }
+                if group_label && (c == '@' || c == '\\') {
+                    return None;
+                }
+                match c {
+                    '[' => bracket_depth += 1,
+                    ']' => {
+                        if bracket_depth == 0 {
+                            if group_label {
+                                return None;
+                            }
+                        } else {
+                            bracket_depth -= 1;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            words.push(chars[start..i].iter().collect());
+        }
+    }
+    if group_label && (words.is_empty() || bracket_depth != 0) {
+        return None;
+    }
+    Some(words.join(" "))
+}
+
 impl Address {
     pub fn new(name: Option<&str>, email: &str) -> Self {
         Self {
@@ -650,27 +748,12 @@ impl Address {
                 return None;
             }
             let raw_name = raw[..lt].trim_matches([' ', '\t']);
-            let unquoted =
-                if raw_name.len() >= 2 && raw_name.starts_with('"') && raw_name.ends_with('"') {
-                    // Quoted-string: backslash escapes the next char.
-                    let inner = &raw_name[1..raw_name.len() - 1];
-                    let mut out = String::with_capacity(inner.len());
-                    let mut chars = inner.chars();
-                    while let Some(c) = chars.next() {
-                        if c == '\\' {
-                            out.push(chars.next()?);
-                        } else if c == '"' {
-                            return None;
-                        } else {
-                            out.push(c);
-                        }
-                    }
-                    out
-                } else if raw_name.contains(['"', '<', '>', '(', ')', ':', ';', ',']) {
-                    return None;
-                } else {
-                    raw_name.to_string()
-                };
+            // Display name is a phrase: atom words (bracket
+            // tags included) and quoted-strings may mix, so
+            // `[EXTERNAL] "Chen, Maya"` parses with the tag
+            // riding in the name, as it already did beside
+            // an atom name.
+            let unquoted = parse_display_phrase(raw_name, false)?;
             let name = sanitize_display_text(&unquoted, 200);
             return Some(Address {
                 name: if name.is_empty() { None } else { Some(name) },
@@ -1274,10 +1357,13 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
                 // entry fails parsing instead of being silently
                 // reinterpreted as a group.
                 let label = cur.trim();
-                let quoted = label.len() >= 2 && label.starts_with('"') && label.ends_with('"');
-                let plausible = !label.is_empty()
-                    && !label.chars().any(|c| c.is_control())
-                    && (quoted || !label.chars().any(|c| "@<>[]();,\"\\".contains(c)));
+                // A group label is the same phrase as a
+                // display name, stricter: a bracket tag or a
+                // quoted word beside atom words still labels
+                // the group (`[EXTERNAL] "Team, Ops":`), but
+                // a label carrying a real address, an
+                // angle-addr, or unbalanced brackets is data.
+                let plausible = parse_display_phrase(label, true).is_some();
                 if plausible {
                     cur.clear();
                     angle_closed = false;
@@ -13312,5 +13398,169 @@ mod address_list_corpus_912_tests {
             failures.len(),
             cases.len()
         );
+    }
+
+    /// Issue #912 follow-up: a display tag beside a quoted
+    /// phrase. `[EXTERNAL] Maya <...>` already parses (the
+    /// tag rides in the display name) and `"Chen, Maya"
+    /// <...>` already parses, but the combination
+    /// `[EXTERNAL] "Chen, Maya" <...>` -- the spelling
+    /// external-mail banners actually produce next to a
+    /// quoted name -- was refused, losing that entry. The
+    /// same held for a group label: `Team:` and
+    /// `"Team, Ops":` parse, `[EXTERNAL] Team:` and
+    /// `[EXTERNAL] "Team, Ops":` did not, losing the first
+    /// member. A display name / group label is an RFC 5322
+    /// phrase (atoms and quoted-strings); the tag is the
+    /// same bracket material this parser already accepts
+    /// beside an atom phrase, so phrase words may mix
+    /// atoms, quoted-strings, and bracket tags. Guards: a
+    /// phrase with no angle-addr is still not a mailbox, a
+    /// trailing tag after `>` is still refused, an
+    /// unterminated tag/quote keeps its existing reading,
+    /// and a label carrying a real address or angle-addr
+    /// is still data, never a group.
+    #[test]
+    fn issue912_display_tag_beside_quoted_phrase_parses() {
+        let cases: &[(&str, &[&str])] = &[
+            // Tag before/after/between quoted-name words.
+            (
+                "[EXTERNAL] \"Chen, Maya\" <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "\"Chen, Maya\" [EXTERNAL] <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "[EXTERNAL][Ops] \"Chen, Maya\" <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "Maya [EXTERNAL] \"Chen\" <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "[EXTERNAL] \"Chen \\\"Maya\\\"\" <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "[EXTERNAL] \"\" <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            // Phrase of mixed atom/quoted words (RFC 5322
+            // display-name is a phrase, not one word).
+            (
+                "\"Chen\" \"Maya\" <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "\"Chen\" Maya <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "Maya \"Chen\" <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            // Neighbours and group membership survive.
+            (
+                "lee@example.com, [EXTERNAL] \"Chen, Maya\" <maya@example.com>, sam@example.com",
+                &["lee@example.com", "maya@example.com", "sam@example.com"],
+            ),
+            (
+                "Team: [EXTERNAL] \"Chen, Maya\" <maya@example.com>; sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            // Tag beside a group label, quoted or not.
+            (
+                "[EXTERNAL] Team: maya@example.com, sam@example.com;",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "Team [Ops]: maya@example.com, sam@example.com;",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "[EXTERNAL] \"Team, Ops\": maya@example.com; sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "\"Team, Ops\" [EXTERNAL]: maya@example.com; sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "\"Team\" Ops: maya@example.com; sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "lee@example.com, [EXTERNAL] Team: maya@example.com; sam@example.com",
+                &["lee@example.com", "maya@example.com", "sam@example.com"],
+            ),
+            // Pins: the spellings that already parse.
+            (
+                "[EXTERNAL] Maya <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "\"Chen, Maya\" <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "\"Team, Ops\": maya@example.com; sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            // Guards: phrase without angle-addr is not a
+            // mailbox; trailing tag after `>` refused;
+            // unterminated tag/quote keep existing readings.
+            (
+                "[EXTERNAL] \"Chen, Maya\" maya@example.com, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "\"Chen, Maya\" <maya@example.com> [EXTERNAL], sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "[EXTERNAL \"Chen, Maya\" <maya@example.com>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "[EXTERNAL] \"Chen, Maya <maya@example.com>, sam@example.com",
+                &[],
+            ),
+            // Guards: a label carrying a real address or an
+            // angle-addr, or an unbalanced bracket, is data,
+            // never a group label.
+            ("a@x.com: b@y.com;", &[]),
+            (
+                "[EXTERNAL] a@x.com: maya@example.com; sam@example.com",
+                &["sam@example.com"],
+            ),
+            ("\"Team, Ops\" <maya@example.com>: sam@example.com;", &[]),
+            (
+                "Team]: maya@example.com; sam@example.com",
+                &["sam@example.com"],
+            ),
+        ];
+        let failures: Vec<(&str, Vec<String>, &[&str])> = cases
+            .iter()
+            .filter_map(|(raw, expected)| {
+                let got = emails(raw);
+                (got != *expected).then_some((*raw, got, *expected))
+            })
+            .collect();
+        assert!(
+            failures.is_empty(),
+            "{} of {} seed cases failed: {failures:?}",
+            failures.len(),
+            cases.len()
+        );
+        // The tag rides in the display name, as it already
+        // does beside an atom name; quoted words unescape
+        // and join as phrase words.
+        let tagged = Address::parse("[EXTERNAL] \"Chen, Maya\" <maya@example.com>").unwrap();
+        assert_eq!(tagged.name.as_deref(), Some("[EXTERNAL] Chen, Maya"));
+        let phrase = Address::parse("\"Chen\" \"Maya\" <maya@example.com>").unwrap();
+        assert_eq!(phrase.name.as_deref(), Some("Chen Maya"));
     }
 }
