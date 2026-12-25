@@ -1419,6 +1419,13 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// beside it a stated SubjectDistanceRange
 /// states distant or unknown, never macro or
 /// close view.
+/// FNumber and ApertureValue state the one
+/// aperture shot at, as the F-number and in
+/// APEX units (Av = 2 * log2(F-number)), so a
+/// stated pair more than a full stop apart
+/// states two apertures (a zero ApertureValue
+/// is unknown; rounding inside the stop is
+/// not pinned here).
 /// FocalLength lies inside the focal range
 /// LensSpecification states (a zero bound is
 /// unknown), and FNumber never lies below the
@@ -1450,7 +1457,9 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// SamplesPerPixel states at least that many
 /// samples (more states an extra sample).
 /// SubjectLocation and SubjectArea state the
-/// main subject's centre column and row in the
+/// main subject's centre column and row (the
+/// one centre stated twice, so the two stated
+/// centres agree) in the
 /// image PixelXDimension/PixelYDimension state,
 /// so a centre past a stated dimension states
 /// a subject outside that image (at the
@@ -1598,6 +1607,8 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let mut transfer_range_stated = false;
         let (mut pixel_width, mut pixel_height) = (None::<u64>, None::<u64>);
         let mut subject_centres: Vec<(u16, u16)> = Vec::new();
+        let (mut subject_area_centre, mut subject_location_centre) =
+            (None::<(u16, u16)>, None::<(u16, u16)>);
         for i in 0..count {
             let entry = at + 2 + 12 * i;
             let tag = u16_at(entry);
@@ -2679,7 +2690,8 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     // FNumber: the F-number the image
                     // was shot at, checked below
                     // against a stated
-                    // LensSpecification minimum.
+                    // LensSpecification minimum and a
+                    // stated ApertureValue.
                     if ty == 5 && n == 1 {
                         f_number = Some(rats(value)[0]);
                     }
@@ -2838,10 +2850,12 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     // diameter (3), or rectangle width and
                     // height (4); an extent is positive.
                     // Its centre is checked below
-                    // against stated pixel dimensions.
+                    // against stated pixel dimensions
+                    // and a stated SubjectLocation.
                     let v = shorts(value);
                     if ty == 3 && v.len() >= 2 {
                         subject_centres.push((v[0], v[1]));
+                        subject_area_centre = Some((v[0], v[1]));
                     }
                     ty == 3 && (2..=4).contains(&n) && v[2..].iter().all(|e| *e > 0)
                 }
@@ -3017,10 +3031,12 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     // SubjectLocation: the main
                     // subject's centre column and row,
                     // checked below against stated
-                    // pixel dimensions.
+                    // pixel dimensions and a stated
+                    // SubjectArea centre.
                     if ty == 3 && n == 2 {
                         let v = shorts(value);
                         subject_centres.push((v[0], v[1]));
+                        subject_location_centre = Some((v[0], v[1]));
                     }
                     ty == 3 && n == 2
                 }
@@ -3565,6 +3581,40 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 || pixel_height.is_some_and(|height| u64::from(*y) > height)
         }) {
             return false;
+        }
+        // SubjectLocation states the main subject's
+        // centre column and row, and SubjectArea
+        // states that same centre in its first two
+        // values (alone, or before a circle diameter
+        // or a rectangle width and height), so the
+        // two stated centres are one centre stated
+        // twice and never differ. Either alone and
+        // the agreeing centre in every SubjectArea
+        // form state as before.
+        if let (Some(area), Some(location)) = (subject_area_centre, subject_location_centre) {
+            if area != location {
+                return false;
+            }
+        }
+        // FNumber and ApertureValue state the one
+        // aperture the image was shot at, FNumber
+        // as the F-number and ApertureValue in APEX
+        // units, Av = 2 * log2(F-number), so a
+        // stated pair more than a full stop apart
+        // (a whole APEX unit) states two apertures
+        // for one shot. Either alone, the exact and
+        // rounded pairs, a pair within that stop,
+        // and a zero (unknown) ApertureValue state
+        // as before; the rounding a camera states
+        // inside the stop is not pinned here.
+        if let (Some(f_number), Some(aperture)) = (f_number, aperture_value) {
+            if aperture.0 > 0 {
+                let stated = f64::from(aperture.0) / f64::from(aperture.1);
+                let exact = 2.0 * (f64::from(f_number.0) / f64::from(f_number.1)).log2();
+                if (stated - exact).abs() > 1.0 {
+                    return false;
+                }
+            }
         }
         // CellWidth/CellLength state one matrix.
         if cell_width != cell_length {
@@ -44417,7 +44467,7 @@ mod proof223b_tests {
                 "pin: SubjectArea rectangle extent past edge",
             ),
             (
-                exif(Some(&[320, 240]), dims, Some((100, 100))),
+                exif(Some(&[320, 240]), dims, Some((320, 240))),
                 "pin: SubjectArea and location inside image",
             ),
         ] {
