@@ -370,7 +370,8 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
     match lines.next() {
         Some(h) if h == WM_SESSION_HEADER => {}
         _ => {
-            report.dropped_lines = text.lines().count();
+            // Empty input is a truncated session, not clean.
+            report.dropped_lines = text.lines().count().max(1);
             return (Wm::new(), report);
         }
     }
@@ -904,6 +905,12 @@ pub fn save_wm(wm: &Wm, path: &Path) -> std::io::Result<()> {
     use std::io::Write;
     // Never report success for a session load_wm would refuse
     // whole as oversized: check before touching the old file.
+    if wm.windows.len() > MAX_RESTORED_WINDOWS || wm.monitors.len() > MAX_RESTORED_MONITORS {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "session exceeds restore caps; refusing to save an unloadable session",
+        ));
+    }
     let text = serialize_wm(wm);
     if text.len() as u64 > MAX_SESSION_BYTES {
         return Err(std::io::Error::new(
@@ -1728,5 +1735,15 @@ mod proof24_tests {
             !alt_tab_filter(&wm, "").is_empty(),
             "empty query should list MRU"
         );
+    }
+}
+
+#[cfg(test)]
+mod resume1_tests {
+    use super::*;
+    #[test]
+    fn empty_session_is_not_clean() {
+        let (_, report) = deserialize_wm("");
+        assert!(!report.is_clean());
     }
 }

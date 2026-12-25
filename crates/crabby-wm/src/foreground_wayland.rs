@@ -707,7 +707,7 @@ impl<'a> Cursor<'a> {
         if len == 0 {
             return Ok(None);
         }
-        let end = self.pos + len;
+        let end = self.pos.checked_add(len).ok_or("Wayland string too long")?;
         let raw = self
             .bytes
             .get(self.pos..end)
@@ -715,6 +715,9 @@ impl<'a> Cursor<'a> {
         let text = raw
             .strip_suffix(&[0])
             .ok_or("Wayland string is not NUL-terminated")?;
+        if text.contains(&0) {
+            return Err("Wayland string contains interior NUL".into());
+        }
         self.pos = end + (4 - len % 4) % 4;
         Ok(Some(text))
     }
@@ -787,7 +790,9 @@ impl WaylandForeground {
         // wl_display.get_registry(2), wl_display.sync(3).
         conn.send(ID_DISPLAY, 1, &ID_REGISTRY.to_ne_bytes())?;
         conn.send(ID_DISPLAY, 0, &ID_SYNC1.to_ne_bytes())?;
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or("timeout too large")?;
         let mut messages = 0usize;
         loop {
             let (id, opcode, body) = conn
@@ -850,7 +855,9 @@ impl WaylandForeground {
     /// watch cadence rather than trusting the last identity.
     pub fn poll(&mut self, timeout: Duration) -> Result<bool, String> {
         let before = self.tracker.identity();
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or("timeout too large")?;
         let mut messages = 0usize;
         loop {
             let Some((id, opcode, body)) = self.next_message(deadline)? else {

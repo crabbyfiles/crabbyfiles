@@ -153,6 +153,9 @@ impl Chord {
 /// canonically. Unknown multi-letter names ("Banana",
 /// "F25", "01") fabricate a key that does not exist.
 fn valid_key_name(k: &str) -> bool {
+    if k.len() > 16 {
+        return false;
+    }
     if k.len() == 1 {
         return k.chars().all(|c| {
             c.is_ascii_alphanumeric()
@@ -197,6 +200,9 @@ fn valid_key_name(k: &str) -> bool {
 }
 
 fn canonical_key(k: &str) -> String {
+    if k.len() > 16 {
+        return String::new();
+    }
     match k.trim().to_ascii_lowercase().as_str() {
         "tab" => "Tab".into(),
         "space" => "Space".into(),
@@ -669,5 +675,15 @@ mod proof21_tests {
         assert!(r
             .register(Chord::sup("1"), WmAction::SwitchWorkspace(11))
             .is_ok());
+    }
+}
+
+#[cfg(test)]
+mod resume1_tests {
+    use super::*;
+    #[test]
+    fn huge_key_name_refused() {
+        assert!(Chord::sup(&"x".repeat(100_000)).key.is_empty());
+        assert_eq!(Chord::sup("Tab").key, "Tab");
     }
 }

@@ -120,7 +120,7 @@ impl Geo {
 /// Proportionally remap a rect from one work area to another
 /// (moving a window between monitors of different sizes).
 pub fn remap_rect(rect: Geo, from: Geo, to: Geo) -> Geo {
-    if from.w <= 0 || from.h <= 0 {
+    if from.w <= 0 || from.h <= 0 || to.w <= 0 || to.h <= 0 {
         return rect.clamped_inside(to);
     }
     // i64 throughout, clamped back to i32: hostile rects at
@@ -331,8 +331,8 @@ pub fn cascade_rect(area: Geo, index: usize, w: i32, h: i32) -> Geo {
     let span_x = area.w.saturating_sub(w).max(0);
     let span_y = area.h.saturating_sub(h).max(0);
     // i64: `index as i32 * step` overflowed for large indexes.
-    let off =
-        ((index as i64).saturating_mul(step) % (span_x.min(span_y).max(1) as i64 + step)) as i32;
+    let off = (((index % 1_000_000) as i64).saturating_mul(step)
+        % (span_x.min(span_y).max(1) as i64 + step)) as i32;
     Geo::new(
         area.x.saturating_add((span_x / 4 + off).min(span_x)),
         area.y.saturating_add((span_y / 5 + off).min(span_y)),
@@ -2774,5 +2774,20 @@ mod proof24_tests {
             area,
             "maximized geometry not repaired"
         );
+    }
+}
+
+#[cfg(test)]
+mod resume1_tests {
+    use super::*;
+    #[test]
+    fn remap_negative_target_and_huge_cascade() {
+        let _ = remap_rect(
+            Geo::new(i32::MIN, 0, 10, 10),
+            Geo::new(i32::MAX, 0, 1, 1),
+            Geo::new(0, 0, i32::MIN, 10),
+        );
+        let r = cascade_rect(Geo::new(0, 0, 100, 100), usize::MAX, 10, 10);
+        assert!(r.x >= 0 && r.y >= 0);
     }
 }
