@@ -831,7 +831,8 @@ pub fn parse_vcard(text: &str) -> Result<VCard, String> {
             | "ROLE" | "IMPP" | "LANG" | "GENDER" | "SOURCE" | "KIND" | "MEMBER" | "RELATED"
             | "LOGO" | "SOUND" | "CATEGORIES" | "REV" | "UID" | "PRODID" | "FBURL"
             | "CALADRURI" | "CALURI" | "XML" | "EXPERTISE" | "HOBBY" | "INTEREST"
-            | "ORG-DIRECTORY" => {
+            | "ORG-DIRECTORY" | "CONTACT-URI" | "PRONOUNS" | "SOCIALPROFILE" | "CREATED"
+            | "GRAMGENDER" | "BIRTHPLACE" => {
                 card.warnings
                     .push(format!("{} property not modelled", prop.name));
                 card.other_properties += 1;
@@ -1513,6 +1514,12 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
                     || upper.starts_with("CONFERENCE;")
                     || upper.starts_with("X-WR-CALDESC:")
                     || upper.starts_with("X-WR-CALDESC;")
+                    || upper.starts_with("LAST-MODIFIED:")
+                    || upper.starts_with("LAST-MODIFIED;")
+                    || upper.starts_with("UID:")
+                    || upper.starts_with("UID;")
+                    || upper.starts_with("CATEGORIES:")
+                    || upper.starts_with("CATEGORIES;")
                 {
                     // Calendar-level semantics render
                     // would silently drop (proof27).
@@ -1661,7 +1668,8 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
             | "ORGANIZER" | "GEO" | "URL" | "PRIORITY" | "SEQUENCE" | "CREATED"
             | "LAST-MODIFIED" | "CATEGORIES" | "RESOURCES" | "CONTACTS" | "COMMENT" | "ATTACH"
             | "RELATED-TO" | "PERCENT-COMPLETE" | "CONTACT" | "REQUEST-STATUS" | "COLOR"
-            | "IMAGE" | "CONFERENCE" | "STYLED-DESCRIPTION" | "STRUCTURED-DATA" => {
+            | "IMAGE" | "CONFERENCE" | "STYLED-DESCRIPTION" | "STRUCTURED-DATA"
+            | "ACKNOWLEDGED" | "PROXIMITY" => {
                 // A TZID parameter naming a zone the
                 // model does not carry on the date-valued
                 // unmodelled properties is a second,
