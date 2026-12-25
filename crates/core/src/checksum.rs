@@ -40,6 +40,9 @@
 //! Safety rules, because a manifest is untrusted input:
 //! - Paths must be relative: absolute paths, drive-letter paths,
 //!   and any `..` component are parse errors, never resolved.
+//!   That includes Windows-normalized spellings made only of
+//!   dots/spaces (`.. `, `...`, `. `, ` `), which Win32 resolves
+//!   as the parent/current directory or nothing.
 //! - Verify never follows a symlinked final component, and a file
 //!   whose canonical path escapes the root (through a symlinked
 //!   intermediate directory) reports `EscapesRoot` instead of
@@ -364,7 +367,8 @@ pub struct ManifestEntry {
     pub algorithm: ChecksumAlg,
     /// Lowercase hex digest (`algorithm.hex_len()` chars).
     pub digest_hex: String,
-    /// Relative path with `/` separators (never absolute, no `..`).
+    /// Relative path with `/` separators (never absolute, no
+    /// `..` or Windows-normalized dot/space spelling of one).
     pub path: String,
 }
 
@@ -981,6 +985,19 @@ fn is_hex(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// True for a component spelled with only dots and spaces
+/// (`.. `, `...`, `. `, ` `): Win32 strips trailing dots/spaces
+/// from each component, so these resolve there as the parent,
+/// the current directory, or nothing rather than a name inside
+/// the root — the same refusal folder-compare plans and archive
+/// browsing apply. Ordinary names that merely contain dots or
+/// end in one (`..hidden`, `my folder.`) are unaffected, and a
+/// literal `..%20` stays a name: this format never
+/// percent-decodes and neither does Windows.
+fn is_windows_dot_space_component(part: &str) -> bool {
+    !part.is_empty() && part.bytes().all(|b| matches!(b, b'.' | b' '))
+}
+
 /// Validate an escaped-line path (GNU `\`-prefixed form): a
 /// literal backslash inside one component is a legal Unix name
 /// and is kept, but drive/UNC/traversal/control rejection is
@@ -1007,7 +1024,7 @@ fn normalize_escaped_path(raw_path: &str) -> Result<String, String> {
             "" | "." => {}
             ".." => return Err("path escapes the folder (..)".to_string()),
             _ => {
-                if part.split('\\').any(|seg| seg == ".." || seg == ".") {
+                if part.split('\\').any(is_windows_dot_space_component) {
                     return Err("path escapes the folder (..)".to_string());
                 }
                 parts.push(part)
@@ -1046,7 +1063,9 @@ fn normalize_manifest_path(raw: &str) -> Result<String, String> {
     for part in raw.split(['/', '\\']) {
         match part {
             "" | "." => {}
-            ".." => return Err("path escapes the folder (..)".to_string()),
+            _ if is_windows_dot_space_component(part) => {
+                return Err("path escapes the folder (..)".to_string())
+            }
             _ => parts.push(part),
         }
     }
@@ -1461,9 +1480,13 @@ fn verify_one(
     entry: &ManifestEntry,
     options: &VerifyOptions,
 ) -> VerifyStatus {
-    // Re-validate: no absolute, no `..`, no empty. Backslashes in
-    // a component are literal Unix name characters here (the
-    // parser already normalized separators), so split on `/`.
+    // Re-validate: no absolute, no `..` (including a
+    // Windows-normalized dot/space spelling), no empty.
+    // Backslashes in a component are literal Unix name
+    // characters here (the parser already normalized
+    // separators), so split on `/` for the join below; the
+    // refusal check still splits on both, because on Windows a
+    // backslash is a separator.
     let pb = entry.path.as_bytes();
     if entry.path.is_empty()
         || entry.path.starts_with('/')
@@ -1476,7 +1499,7 @@ fn verify_one(
         || entry
             .path
             .split(['/', '\\'])
-            .any(|seg| seg == ".." || seg == ".")
+            .any(is_windows_dot_space_component)
     {
         return VerifyStatus::EscapesRoot;
     }
@@ -1828,6 +1851,113 @@ mod tests {
                 "{path:?}"
             );
             assert!(!report.is_clean());
+        }
+    }
+
+    #[test]
+    fn chief1641_windows_normalized_parent_is_manifest_traversal() {
+        // Win32 strips trailing dots/spaces from each component,
+        // so a component spelled with only dots and spaces
+        // resolves there as the parent (`.. `, `...`), the
+        // current directory (`. `), or nothing (` `) even though
+        // it is not spelled `..`/`.`. A manifest is untrusted
+        // input and verify joins entries under a root, so every
+        // such spelling must refuse exactly like literal `..` —
+        // in plain, BSD, SFV, and GNU-escaped lines, in a
+        // sidecar target name, and in hand-built verify entries
+        // (the folder-compare/archive-browse rule).
+        let hex = sha256_hex(b"a");
+        let bs = '\\';
+        for raw_path in [
+            ".. /evil.txt".to_string(),
+            ".../evil.txt".to_string(),
+            ".. ./evil.txt".to_string(),
+            "a/.. /.. /evil.txt".to_string(),
+            format!(".. {bs}evil.txt"),
+            ". /evil.txt".to_string(),
+            " /evil.txt".to_string(),
+        ] {
+            let parse = parse_manifest(&format!("{hex} *{raw_path}\n"));
+            assert!(
+                parse.entries.is_empty(),
+                "plain line accepted {raw_path:?}: {:?}",
+                parse.entries
+            );
+            assert_eq!(parse.errors.len(), 1, "{raw_path:?}");
+            let parse = parse_manifest(&format!("SHA256 ({raw_path}) = {hex}\n"));
+            assert!(
+                parse.entries.is_empty(),
+                "BSD line accepted {raw_path:?}: {:?}",
+                parse.entries
+            );
+            assert_eq!(parse.errors.len(), 1, "{raw_path:?}");
+        }
+        // SFV: path is everything before the final CRC token.
+        let parse = parse_manifest(".. /evil.txt cbf43926\n");
+        assert!(
+            parse.entries.is_empty(),
+            "SFV accepted: {:?}",
+            parse.entries
+        );
+        assert_eq!(parse.errors.len(), 1);
+        // GNU-escaped: each literal backslash is written doubled;
+        // unescaped, `.. \evil.txt` is a parent spelling plus a
+        // Windows separator.
+        let parse = parse_manifest(&format!("{bs}{hex} *.. {bs}{bs}evil.txt\n"));
+        assert!(
+            parse.entries.is_empty(),
+            "escaped line accepted: {:?}",
+            parse.entries
+        );
+        assert_eq!(parse.errors.len(), 1);
+        // Sidecar target named by the manifest file name itself.
+        let parse = parse_manifest_named(&format!("{hex}\n"), Some(".. .sha256"));
+        assert!(
+            parse.entries.is_empty(),
+            "sidecar accepted: {:?}",
+            parse.entries
+        );
+        assert_eq!(parse.errors.len(), 1);
+        // Hand-built entries re-validated in verify: same refusal,
+        // without touching disk outside the root.
+        let dir = TempDir::new("chief1641-verify");
+        dir.write("real.txt", b"real");
+        for path in [
+            ".. /real.txt".to_string(),
+            ".../real.txt".to_string(),
+            format!(".. {bs}real.txt"),
+            ". /real.txt".to_string(),
+            " /real.txt".to_string(),
+        ] {
+            let entries = vec![ManifestEntry::sha256(sha256_hex(b"real"), path.clone())];
+            let report = verify_manifest(
+                dir.path(),
+                &entries,
+                &VerifyOptions::default(),
+                &no_cancel(),
+            );
+            assert_eq!(
+                report.results[0].status,
+                VerifyStatus::EscapesRoot,
+                "{path:?}"
+            );
+            assert!(!report.is_clean());
+        }
+        // Ordinary names that merely contain dots or end in one
+        // stay valid, and `..%20` is a literal name here: the
+        // manifest format has no percent-decoding and Windows
+        // does not decode it either (unlike folder-compare
+        // plans, which percent-decode before joining).
+        for raw_path in [
+            "..hidden/evil.txt",
+            "a..b/evil.txt",
+            "my folder./evil.txt",
+            "..%20/evil.txt",
+            ".hidden",
+        ] {
+            let parse = parse_manifest(&format!("{hex} *{raw_path}\n"));
+            assert_eq!(parse.entries.len(), 1, "{raw_path:?}: {:?}", parse.errors);
+            assert_eq!(parse.entries[0].path, raw_path);
         }
     }
 

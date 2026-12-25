@@ -535,24 +535,47 @@ impl CleanupExecution {
 /// and `/usr/../tmp` is not. `..` at an absolute root stays
 /// at the root; a relative leading `..` is kept (its target
 /// depends on the caller's cwd, so it matches nothing).
+///
+/// Windows spellings resolve the way Win32 resolves them
+/// (chief1641): it strips trailing dots/spaces from each
+/// component, so an all-dots/spaces component with at least
+/// two dots (`.. `, `...`, `.. .`) is the parent, a single
+/// dot or all-spaces component is the current directory /
+/// nothing, and a name's trailing dots/spaces do not make it
+/// a different tree (`usr.` is `usr`, `Program Files ` is
+/// `Program Files`) — the folder_custom/trash rule. Ordinary
+/// dotted names (`..hidden`) stay a level inside.
 fn normalized_components(path: &Path) -> Vec<String> {
+    fn pop_parent(comps: &mut Vec<String>) {
+        match comps.last() {
+            Some(last) if last != "/" && last != ".." && !last.ends_with(':') => {
+                comps.pop();
+            }
+            Some(_) => {}
+            None => comps.push("..".to_string()),
+        }
+    }
     let mut comps: Vec<String> = Vec::new();
     for c in path.components() {
         use std::path::Component;
         match c {
             Component::CurDir => {}
-            Component::ParentDir => match comps.last() {
-                Some(last) if last != "/" && last != ".." && !last.ends_with(':') => {
-                    comps.pop();
-                }
-                Some(_) => {}
-                None => comps.push("..".to_string()),
-            },
+            Component::ParentDir => pop_parent(&mut comps),
             _ => {
                 let text = c.as_os_str().to_string_lossy().to_ascii_lowercase();
                 // RootDir spells itself "\\" on Windows; the
                 // system-tree table anchors at "/".
-                comps.push(if text == "\\" { "/".to_string() } else { text });
+                if text == "\\" {
+                    comps.push("/".to_string());
+                } else if !text.is_empty() && text.bytes().all(|b| matches!(b, b'.' | b' ')) {
+                    if text.bytes().filter(|b| *b == b'.').count() >= 2 {
+                        pop_parent(&mut comps);
+                    }
+                    // Zero/one dot: current directory or
+                    // nothing — no level added.
+                } else {
+                    comps.push(text.trim_end_matches(['.', ' ']).to_string());
+                }
             }
         }
     }
@@ -1657,6 +1680,46 @@ mod chief1541_tests {
         assert!(is_protected_path(Path::new("/x/../../etc/passwd")));
         // Normalizing must also clear false positives.
         assert!(!is_protected_path(Path::new("/usr/../tmp/work")));
+    }
+
+    #[test]
+    fn chief1641_protected_path_resolves_windows_parent_spellings() {
+        // Win32 strips trailing dots/spaces from each component,
+        // so an all-dots/spaces component with at least two dots
+        // (`.. `, `...`, `.. .`) resolves there as the parent
+        // even though it is not spelled `..`, and a single dot
+        // or all-spaces component resolves as the current
+        // directory / nothing (the folder_custom/trash rule).
+        // Cleanup must judge the tree Windows would actually
+        // scan or trash, not the spelling.
+        for path in [
+            "/tmp/.. /usr",
+            "/tmp/.../usr",
+            "/tmp/.. ./usr/local",
+            "/x/.. /.. /etc/passwd",
+            "/tmp/ /../usr",
+            "/usr/. /share",
+            "C:/Users/x/.. /.. /Windows/Temp",
+            // The landing tree spelled with a trailing dot/space
+            // is the same tree on Windows.
+            "/tmp/.. /usr.",
+            "/etc /passwd",
+            "C:/Windows./Temp",
+            "C:/Program Files /app",
+        ] {
+            assert!(is_protected_path(Path::new(path)), "{path:?}");
+        }
+        // Resolving must also clear false positives, and
+        // ordinary dotted names stay a level inside.
+        for path in [
+            "/usr/.. /tmp/work",
+            "/usr/.../tmp/work",
+            "/tmp/ /work",
+            "/tmp/..hidden/work",
+            "/home/user/Downloads.",
+        ] {
+            assert!(!is_protected_path(Path::new(path)), "{path:?}");
+        }
     }
 
     #[cfg(unix)]
