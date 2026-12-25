@@ -29,6 +29,7 @@
 //! everywhere; only the Windows build is shipped.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -48,6 +49,44 @@ const MAX_THUMBNAIL_PIXELS: usize = 16_777_216;
 /// Explorer only wants a <=4096px thumbnail, so refuse sources
 /// past 64M px instead of cloning/scaling them in-proc.
 const MAX_SOURCE_PIXELS: usize = 64_000_000;
+/// Animated GIF/WebP: `decode_image` composites *every* frame
+/// into a full-canvas clone and only then keeps the first, so
+/// the canvas cap alone let a 1x1-frame animation retain
+/// 128Mi px (512 MiB) of frames. The composited total
+/// (canvas x frames) gets the same budget as a still source.
+const MAX_COMPOSITED_PIXELS: u64 = MAX_SOURCE_PIXELS as u64;
+/// Inflated-intermediate ceiling (PNG scanlines): a 64M-px
+/// RGBA16 PNG inflates to ~512 MiB of raw scanlines held
+/// beside the 256 MiB raster. Refuse from IHDR geometry when
+/// the implied inflated size passes this bound.
+const MAX_INFLATED_BYTES: u64 = 256 * 1024 * 1024;
+
+/// In-flight entry-point/decode calls. `DllCanUnloadNow` only
+/// sees platform object/lock counts, which are zero while a
+/// `DllGetClassObject`/`DllRegisterServer` call is still
+/// executing (and while a decode runs on a fn pointer the host
+/// may have stopped refcounting): a concurrent unload check
+/// could return `S_OK` and unmap code mid-call. Every entry
+/// point and decode holds this guard; unload refuses while
+/// any call is in flight. (The preview window class registered
+/// in platform still points into the DLL after unload; that
+/// pin/unregister fix is platform-side, not reachable here.)
+static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+struct InFlightGuard;
+
+impl InFlightGuard {
+    fn enter() -> Self {
+        IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// Run `f`, converting a panic into `fallback`. This DLL is
 /// loaded in-proc by Explorer: unwinding across an
@@ -78,10 +117,29 @@ fn source_geometry_ok(width: u32, height: u32, pixels: usize) -> bool {
 /// a folder of hostile images cannot multiply that by the
 /// thread count; excess callers wait briefly, then fail
 /// honestly (Explorer falls back) instead of queueing forever
-/// behind a stuck decode.
+/// behind a stuck decode. The waiter queue is capped too:
+/// every waiter already holds its <=32 MiB stream buffer (read
+/// by the platform before calling us), so an unbounded queue
+/// is itself the multiplication this bound exists to stop --
+/// callers past the cap fail immediately. New arrivals may
+/// not barge ahead of queued waiters.
 const MAX_CONCURRENT_DECODES: usize = 2;
+const MAX_DECODE_WAITERS: usize = 8;
 const DECODE_WAIT: Duration = Duration::from_secs(5);
-static DECODE_SLOTS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+#[derive(Default)]
+struct DecodeSlots {
+    active: usize,
+    waiting: usize,
+}
+
+static DECODE_SLOTS: (Mutex<DecodeSlots>, Condvar) = (
+    Mutex::new(DecodeSlots {
+        active: 0,
+        waiting: 0,
+    }),
+    Condvar::new(),
+);
 
 struct DecodePermit;
 
@@ -92,21 +150,36 @@ impl DecodePermit {
 
     fn acquire_wait(wait: Duration) -> Option<Self> {
         let (lock, cvar) = &DECODE_SLOTS;
-        let deadline = Instant::now() + wait;
-        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = Instant::now().checked_add(wait)?;
+        let mut slots = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if slots.active < MAX_CONCURRENT_DECODES && slots.waiting == 0 {
+            slots.active += 1;
+            return Some(Self);
+        }
+        if slots.waiting >= MAX_DECODE_WAITERS {
+            return None;
+        }
+        slots.waiting += 1;
         loop {
-            if *active < MAX_CONCURRENT_DECODES {
-                *active += 1;
+            // Slot check before the deadline check: a slot freed
+            // at the deadline instant is taken, not refused.
+            if slots.active < MAX_CONCURRENT_DECODES {
+                slots.active += 1;
+                slots.waiting -= 1;
+                // Wake the next waiter if a slot remains.
+                if slots.active < MAX_CONCURRENT_DECODES {
+                    cvar.notify_one();
+                }
                 return Some(Self);
             }
-            let remaining = deadline.checked_duration_since(Instant::now())?;
-            let (guard, timeout) = cvar
-                .wait_timeout(active, remaining)
-                .unwrap_or_else(|e| e.into_inner());
-            active = guard;
-            if timeout.timed_out() && *active >= MAX_CONCURRENT_DECODES {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                slots.waiting -= 1;
                 return None;
-            }
+            };
+            let (guard, _timeout) = cvar
+                .wait_timeout(slots, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            slots = guard;
         }
     }
 }
@@ -114,8 +187,8 @@ impl DecodePermit {
 impl Drop for DecodePermit {
     fn drop(&mut self) {
         let (lock, cvar) = &DECODE_SLOTS;
-        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *active = active.saturating_sub(1);
+        let mut slots = lock.lock().unwrap_or_else(|e| e.into_inner());
+        slots.active = slots.active.saturating_sub(1);
         cvar.notify_one();
     }
 }
@@ -270,31 +343,265 @@ fn sniff_source_dimensions(data: &[u8]) -> Option<(u64, u64)> {
     None
 }
 
+/// Skip a GIF sub-block chain starting at `pos`; `None` when
+/// truncated (the decoder refuses those too).
+fn gif_skip_sub_blocks(data: &[u8], mut pos: usize) -> Option<usize> {
+    loop {
+        let len = usize::from(*data.get(pos)?);
+        pos += 1;
+        if len == 0 {
+            return Some(pos);
+        }
+        pos = pos.checked_add(len)?;
+        if pos > data.len() {
+            return None;
+        }
+    }
+}
+
+/// Animated GIF composited-pixel budget, counted by walking
+/// the block structure exactly as the decoder does. Refuses
+/// as soon as the frame count alone breaks the budget, so a
+/// malformed tail cannot hide frames already counted; a
+/// malformed prefix defers to the decoder, which refuses it
+/// before retaining more than the frames counted here.
+fn gif_animation_over_budget(data: &[u8], canvas_pixels: u64) -> bool {
+    if canvas_pixels == 0 {
+        return false;
+    }
+    let max_frames = MAX_COMPOSITED_PIXELS / canvas_pixels;
+    let Some(&packed) = data.get(10) else {
+        return false;
+    };
+    let mut pos = 13usize;
+    if packed & 0x80 != 0 {
+        pos += 3usize << ((packed & 0x07) + 1);
+    }
+    let mut frames: u64 = 0;
+    loop {
+        match data.get(pos) {
+            Some(0x3B) | None => return false,
+            Some(0x21) => {
+                // Extension: label byte, then sub-blocks.
+                let Some(next) = gif_skip_sub_blocks(data, pos + 2) else {
+                    return false;
+                };
+                pos = next;
+            }
+            Some(0x2C) => {
+                frames += 1;
+                if frames > max_frames {
+                    return true;
+                }
+                // Descriptor (9 bytes after introducer), optional
+                // local table, LZW minimum code size, sub-blocks.
+                let Some(&ipacked) = data.get(pos + 9) else {
+                    return false;
+                };
+                let mut next = pos + 10;
+                if ipacked & 0x80 != 0 {
+                    next += 3usize << ((ipacked & 0x07) + 1);
+                }
+                let Some(after) = gif_skip_sub_blocks(data, next + 1) else {
+                    return false;
+                };
+                pos = after;
+            }
+            Some(_) => return false,
+        }
+    }
+}
+
+/// Dimensions declared by a VP8/VP8L chunk payload, or `None`
+/// when the payload header does not certainly declare them.
+fn webp_inner_dimensions(kind: &[u8], payload: &[u8]) -> Option<(u64, u64)> {
+    match kind {
+        b"VP8L" if payload.first() == Some(&0x2f) => {
+            let bits = le_u32(payload, 1)?;
+            Some((
+                u64::from((bits & 0x3fff) + 1),
+                u64::from(((bits >> 14) & 0x3fff) + 1),
+            ))
+        }
+        b"VP8 " if payload.get(3..6) == Some(&[0x9d, 0x01, 0x2a]) => Some((
+            u64::from(le_u16(payload, 6)? & 0x3fff),
+            u64::from(le_u16(payload, 8)? & 0x3fff),
+        )),
+        _ => None,
+    }
+}
+
+fn dims_over_cap(w: u64, h: u64) -> bool {
+    w == 0
+        || h == 0
+        || w.checked_mul(h)
+            .is_none_or(|n| n > MAX_SOURCE_PIXELS as u64)
+}
+
+/// Walk RIFF chunks in `data[start..end]`, calling `f` per
+/// chunk; stops (deferring to the decoder, which refuses
+/// malformed chunk framing) on truncation/bad padding, and
+/// stops early when `f` returns true.
+fn webp_walk_chunks(
+    data: &[u8],
+    start: usize,
+    end: usize,
+    f: &mut impl FnMut(&[u8], &[u8]) -> bool,
+) -> bool {
+    let mut pos = start;
+    while pos < end {
+        let Some(kind) = data.get(pos..pos + 4) else {
+            return false;
+        };
+        let Some(size) = le_u32(data, pos + 4).map(|n| n as usize) else {
+            return false;
+        };
+        let payload_start = pos + 8;
+        let Some(payload_end) = payload_start.checked_add(size) else {
+            return false;
+        };
+        if payload_end > end {
+            return false;
+        }
+        if size & 1 == 1 && data.get(payload_end) != Some(&0) {
+            return false;
+        }
+        if f(kind, &data[payload_start..payload_end]) {
+            return true;
+        }
+        pos = payload_end + (size & 1);
+    }
+    false
+}
+
+/// WebP container-vs-inner budget: the VP8X canvas is not the
+/// decoded size -- the decoder fully decodes the inner
+/// VP8/VP8L chunk (up to its 100M-px cap) and only then
+/// checks it against the canvas/frame rect. Sniff every
+/// inner image chunk (still and per-ANMF-frame) against the
+/// source cap, and animated files against the composited
+/// budget (canvas x ANMF frames).
+fn webp_over_budget(data: &[u8], canvas: Option<(u64, u64)>) -> bool {
+    let mut frames: u64 = 0;
+    let over = webp_walk_chunks(data, 12, data.len(), &mut |kind, payload| {
+        match kind {
+            b"VP8 " | b"VP8L" => {
+                webp_inner_dimensions(kind, payload).is_some_and(|(w, h)| dims_over_cap(w, h))
+            }
+            b"ANMF" => {
+                frames += 1;
+                if let Some((w, h)) = canvas {
+                    if w.checked_mul(h)
+                        .and_then(|n| n.checked_mul(frames))
+                        .is_none_or(|n| n > MAX_COMPOSITED_PIXELS)
+                    {
+                        return true;
+                    }
+                }
+                // Frame header is 16 bytes, then sub-chunks
+                // (optional ALPH, then VP8/VP8L).
+                if payload.len() < 16 {
+                    return false;
+                }
+                webp_walk_chunks(payload, 16, payload.len(), &mut |k, p| {
+                    matches!(k, b"VP8 " | b"VP8L")
+                        && webp_inner_dimensions(k, p).is_some_and(|(w, h)| dims_over_cap(w, h))
+                })
+            }
+            _ => false,
+        }
+    });
+    over
+}
+
+/// PNG inflated-scanline budget from IHDR geometry: bit
+/// depth (byte 24) and color type (byte 25) fix the bytes
+/// per pixel, so the raw inflated size is known before any
+/// IDAT is touched. Interlace overhead is within the slack
+/// between this estimate and the cap for in-budget images.
+fn png_inflated_over_budget(data: &[u8], w: u64, h: u64) -> bool {
+    let (Some(&bit_depth), Some(&color_type)) = (data.get(24), data.get(25)) else {
+        return false;
+    };
+    let channels: u64 = match color_type {
+        0 | 3 => 1,
+        2 => 3,
+        4 => 2,
+        6 => 4,
+        _ => return false,
+    };
+    if !matches!(bit_depth, 1 | 2 | 4 | 8 | 16) {
+        return false;
+    }
+    let row_bits = w
+        .checked_mul(channels)
+        .and_then(|n| n.checked_mul(u64::from(bit_depth)));
+    let Some(row_bytes) = row_bits.map(|n| n.div_ceil(8) + 1) else {
+        return true;
+    };
+    row_bytes
+        .checked_mul(h)
+        .is_none_or(|n| n > MAX_INFLATED_BYTES)
+}
+
 fn sniffed_source_over_cap(data: &[u8]) -> bool {
-    sniff_source_dimensions(data).is_some_and(|(w, h)| {
-        w == 0
-            || h == 0
-            || w.checked_mul(h)
-                .is_none_or(|n| n > MAX_SOURCE_PIXELS as u64)
-    })
+    // Dispatch order mirrors `decode_image`: PDF is checked
+    // before BMP/PPM there, and `is_pdf` scans the first
+    // 1024 bytes, so a BMP/PPM-prefixed PDF polyglot is
+    // rendered as a (bounded) PDF page, never decoded as the
+    // sniffed raster. Refusing it here would be a false
+    // refusal of an image the decoder handles boundedly.
+    if render::pdf::is_pdf(data) {
+        return false;
+    }
+    let dims = sniff_source_dimensions(data);
+    if let Some((w, h)) = dims {
+        if dims_over_cap(w, h) {
+            return true;
+        }
+        if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10])
+            && png_inflated_over_budget(data, w, h)
+        {
+            return true;
+        }
+        if (data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a"))
+            && gif_animation_over_budget(data, w * h)
+        {
+            return true;
+        }
+    }
+    if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        // Inner-chunk/frame budgets apply even when the first
+        // chunk declares no canvas (VP8/VP8L stills sniff
+        // above; VP8X canvas is `dims`).
+        if webp_over_budget(data, dims) {
+            return true;
+        }
+    }
+    false
 }
 
 fn decode_thumbnail(data: &[u8], cx: u32) -> Option<ThumbnailPixels> {
+    let _in_flight = InFlightGuard::enter();
     // Mirror the platform stream cap in the decoder itself:
     // a future caller handing over unbounded bytes must not
-    // reach the image codecs with them.
-    if cx == 0
-        || cx > MAX_THUMBNAIL_CX
-        || data.is_empty()
-        || data.len() > windows_com::MAX_THUMBNAIL_STREAM_BYTES
-    {
+    // reach the image codecs with them. An over-large `cx`
+    // clamps to the cap (serving a 4096px thumbnail) instead
+    // of failing the handler outright; the preview path
+    // already clamps the same way.
+    if cx == 0 || data.is_empty() || data.len() > windows_com::MAX_THUMBNAIL_STREAM_BYTES {
         return None;
     }
-    if sniffed_source_over_cap(data) {
-        return None;
-    }
+    let cx = cx.min(MAX_THUMBNAIL_CX);
     guarded(None, || {
+        // Permit before sniffing: the header walks (JPEG
+        // segments, PPM comments, GIF/WebP frame counts) scan
+        // up to the 32 MiB stream, and that CPU belongs inside
+        // the same concurrency bound as the decode itself.
         let _permit = DecodePermit::acquire()?;
+        if sniffed_source_over_cap(data) {
+            return None;
+        }
         let image = render::image::decode_image(data).ok()?;
         if !source_geometry_ok(image.width, image.height, image.pixels.len()) {
             return None;
@@ -352,15 +659,23 @@ pub unsafe extern "system" fn DllGetClassObject(
     // registration side effect or platform dereference; a
     // merely dangling pointer remains the caller's COM
     // contract, as documented above.
+    if out.is_null() || !(out as usize).is_multiple_of(std::mem::align_of::<*mut c_void>()) {
+        return windows_com::E_POINTER;
+    }
+    // COM convention: `*out` is null on every failure path,
+    // including the early refusals and panic fallback below
+    // that never reach the platform (which also nulls it).
+    // SAFETY: `out` is non-null and aligned, per the check
+    // above and this fn's COM contract.
+    unsafe { *out = std::ptr::null_mut() };
     if clsid.is_null()
         || iid.is_null()
-        || out.is_null()
         || !(clsid as usize).is_multiple_of(std::mem::align_of::<Guid>())
         || !(iid as usize).is_multiple_of(std::mem::align_of::<Guid>())
-        || !(out as usize).is_multiple_of(std::mem::align_of::<*mut c_void>())
     {
         return windows_com::E_POINTER;
     }
+    let _in_flight = InFlightGuard::enter();
     guarded(windows_com::E_FAIL, || {
         ensure_decoder_registered();
         // SAFETY: forwarded under this fn's COM contract.
@@ -374,6 +689,11 @@ pub unsafe extern "system" fn DllGetClassObject(
 pub extern "system" fn DllCanUnloadNow() -> HResult {
     // On panic, S_FALSE (keep loaded) is the only safe answer:
     // unloading under live objects would dangle their vtables.
+    // In-flight entry-point/decode calls also pin the DLL:
+    // object/lock counts alone are zero while those execute.
+    if IN_FLIGHT.load(Ordering::SeqCst) != 0 {
+        return windows_com::S_FALSE;
+    }
     guarded(windows_com::S_FALSE, windows_com::dll_can_unload_now)
 }
 
@@ -382,10 +702,8 @@ pub extern "system" fn DllCanUnloadNow() -> HResult {
 /// DLL. See `platform::windows_com::dll_register_server`.
 #[no_mangle]
 pub extern "system" fn DllRegisterServer() -> HResult {
-    guarded(windows_com::E_FAIL, || {
-        ensure_decoder_registered();
-        windows_com::dll_register_server()
-    })
+    let _in_flight = InFlightGuard::enter();
+    guarded(windows_com::E_FAIL, windows_com::dll_register_server)
 }
 
 /// Standard COM entry point (`regsvr32 /u crabby_shell.dll`):
@@ -393,6 +711,7 @@ pub extern "system" fn DllRegisterServer() -> HResult {
 /// `platform::windows_com::dll_unregister_server`.
 #[no_mangle]
 pub extern "system" fn DllUnregisterServer() -> HResult {
+    let _in_flight = InFlightGuard::enter();
     guarded(windows_com::E_FAIL, windows_com::dll_unregister_server)
 }
 
@@ -470,7 +789,13 @@ mod tests {
             let vtbl = *(out as *const *const windows_com::IClassFactoryVtbl);
             ((*vtbl).base.release)(out);
         }
-        assert_eq!(DllCanUnloadNow(), windows_com::S_OK);
+        // Parallel decode tests hold in-flight guards briefly;
+        // unload must become S_OK once they drain.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while DllCanUnloadNow() != windows_com::S_OK {
+            assert!(Instant::now() < deadline, "DLL never became unloadable");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
     #[test]
     fn preview_handler_creates_through_dll_entry_point() {
@@ -536,7 +861,10 @@ mod tests {
             pixels: vec![0; 8192 * 2049],
         };
         assert!(thumbnail_pixels(huge, u32::MAX).is_none());
-        assert!(decode_thumbnail(&tiny_bmp(), u32::MAX).is_none());
+        // Over-large cx clamps to the cap and still serves,
+        // never upscaling past the source.
+        let clamped = decode_thumbnail(&tiny_bmp(), u32::MAX).expect("cx clamps");
+        assert_eq!((clamped.width, clamped.height), (2, 1));
     }
     #[test]
     fn panic_is_contained_at_ffi_boundary() {
@@ -729,5 +1057,159 @@ mod proof169_tests {
         let len = bmp.len() as u32;
         bmp[2..6].copy_from_slice(&len.to_le_bytes());
         assert!(decode_thumbnail(&bmp, 256).is_none());
+    }
+}
+
+#[cfg(test)]
+mod shelldll3_tests {
+    use super::*;
+
+    fn gif_with_frames(w: u16, h: u16, frames: usize) -> Vec<u8> {
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&w.to_le_bytes());
+        gif.extend_from_slice(&h.to_le_bytes());
+        gif.extend_from_slice(&[0, 0, 0]); // packed, bg, aspect
+        for _ in 0..frames {
+            gif.push(0x2C);
+            gif.extend_from_slice(&0u16.to_le_bytes()); // left
+            gif.extend_from_slice(&0u16.to_le_bytes()); // top
+            gif.extend_from_slice(&1u16.to_le_bytes()); // width
+            gif.extend_from_slice(&1u16.to_le_bytes()); // height
+            gif.push(0); // packed: no local table
+            gif.push(2); // LZW minimum code size
+            gif.extend_from_slice(&[1, 0, 0]); // sub-block + terminator
+        }
+        gif.push(0x3B);
+        gif
+    }
+
+    fn riff_chunk(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = kind.to_vec();
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        if payload.len() & 1 == 1 {
+            out.push(0);
+        }
+        out
+    }
+
+    fn webp(chunks: &[Vec<u8>]) -> Vec<u8> {
+        let body: Vec<u8> = chunks.concat();
+        let mut out = b"RIFF".to_vec();
+        out.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+        out.extend_from_slice(b"WEBP");
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn vp8x(canvas_w: u32, canvas_h: u32, flags: u8) -> Vec<u8> {
+        let mut payload = vec![flags, 0, 0, 0];
+        payload.extend_from_slice(&(canvas_w - 1).to_le_bytes()[..3]);
+        payload.extend_from_slice(&(canvas_h - 1).to_le_bytes()[..3]);
+        riff_chunk(b"VP8X", &payload)
+    }
+
+    fn vp8l(w: u32, h: u32) -> Vec<u8> {
+        let bits = (w - 1) | ((h - 1) << 14);
+        let mut payload = vec![0x2f];
+        payload.extend_from_slice(&bits.to_le_bytes());
+        riff_chunk(b"VP8L", &payload)
+    }
+
+    #[test]
+    fn animated_gif_composited_budget_refused_pre_decode() {
+        // 1000x1000 canvas: 64 frames = 64M composited px is
+        // at budget; 65 frames would retain >256 MiB of
+        // full-canvas clones for a first-frame thumbnail.
+        assert!(!sniffed_source_over_cap(&gif_with_frames(1000, 1000, 64)));
+        assert!(sniffed_source_over_cap(&gif_with_frames(1000, 1000, 65)));
+        assert!(decode_thumbnail(&gif_with_frames(1000, 1000, 65), 256).is_none());
+        // Extension blocks are walked, not mistaken for frames.
+        let mut gif = gif_with_frames(1000, 1000, 1);
+        let trailer = gif.pop();
+        gif.extend_from_slice(&[0x21, 0xFE, 3, b'a', b'b', b'c', 0]);
+        gif.push(trailer.unwrap());
+        assert!(!sniffed_source_over_cap(&gif));
+    }
+
+    #[test]
+    fn webp_inner_dimensions_and_animation_budget() {
+        // VP8X canvas 1x1 hiding a 10000x10000 VP8L: the
+        // decoder would allocate the inner raster before the
+        // canvas-mismatch check; the sniff refuses it first.
+        let hidden = webp(&[vp8x(1, 1, 0), vp8l(10_000, 10_000)]);
+        assert!(sniffed_source_over_cap(&hidden));
+        assert!(decode_thumbnail(&hidden, 256).is_none());
+        // Matching inner dimensions pass the sniff.
+        let honest = webp(&[vp8x(16, 16, 0), vp8l(16, 16)]);
+        assert!(!sniffed_source_over_cap(&honest));
+        // Animated: 1000x1000 canvas, ANMF frames past the
+        // composited budget refuse; at budget passes.
+        let frame = |w: u32, h: u32| {
+            let mut payload = vec![0u8; 16];
+            payload.extend_from_slice(&vp8l(w, h));
+            riff_chunk(b"ANMF", &payload)
+        };
+        let mut chunks = vec![vp8x(1000, 1000, 0x02)];
+        chunks.extend((0..64).map(|_| frame(1, 1)));
+        assert!(!sniffed_source_over_cap(&webp(&chunks)));
+        chunks.push(frame(1, 1));
+        assert!(sniffed_source_over_cap(&webp(&chunks)));
+        // A single ANMF hiding an over-cap inner image refuses
+        // even inside the frame budget.
+        let hidden_frame = webp(&[vp8x(16, 16, 0x02), frame(10_000, 10_000)]);
+        assert!(sniffed_source_over_cap(&hidden_frame));
+    }
+
+    #[test]
+    fn png_inflated_byte_budget() {
+        let png = |bit_depth: u8, color_type: u8| {
+            let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+            png.extend_from_slice(&13u32.to_be_bytes());
+            png.extend_from_slice(b"IHDR");
+            png.extend_from_slice(&8_000u32.to_be_bytes());
+            png.extend_from_slice(&8_000u32.to_be_bytes());
+            png.extend_from_slice(&[bit_depth, color_type, 0, 0, 0]);
+            png
+        };
+        // 64M px is at the pixel cap, but RGBA16 inflates to
+        // ~512 MiB of scanlines: refused from IHDR alone.
+        assert!(sniffed_source_over_cap(&png(16, 6)));
+        // RGBA8 (~256 MB inflated) and gray16 pass the sniff.
+        assert!(!sniffed_source_over_cap(&png(8, 6)));
+        assert!(!sniffed_source_over_cap(&png(16, 0)));
+    }
+
+    #[test]
+    fn pdf_polyglot_not_refused_as_bmp() {
+        // Dispatch checks PDF before BMP: a BM-prefixed file
+        // carrying %PDF-1.7 in the first 1024 bytes renders
+        // as a bounded PDF page, so the BMP sniff must not
+        // refuse it for its forged DIB dimensions.
+        let mut data = vec![0u8; 64];
+        data[0..2].copy_from_slice(b"BM");
+        data[14..18].copy_from_slice(&40u32.to_le_bytes());
+        data[18..22].copy_from_slice(&10_000i32.to_le_bytes());
+        data[22..26].copy_from_slice(&10_000i32.to_le_bytes());
+        assert!(sniffed_source_over_cap(&data));
+        data[32..40].copy_from_slice(b"%PDF-1.7");
+        assert!(!sniffed_source_over_cap(&data));
+    }
+
+    #[test]
+    fn class_object_failure_nulls_out_and_in_flight_pins_dll() {
+        let sentinel = 0x1234usize as *mut c_void;
+        let mut out = sentinel;
+        let bytes = [0u8; 32];
+        let misaligned = unsafe { bytes.as_ptr().add(1) } as *const Guid;
+        let hr =
+            unsafe { DllGetClassObject(misaligned, &windows_com::IID_ICLASS_FACTORY, &mut out) };
+        assert_eq!(hr, windows_com::E_POINTER);
+        assert!(out.is_null(), "failure path must null *out");
+        // An in-flight call pins the DLL against unload even
+        // with no live objects.
+        let guard = InFlightGuard::enter();
+        assert_eq!(DllCanUnloadNow(), windows_com::S_FALSE);
+        drop(guard);
     }
 }
