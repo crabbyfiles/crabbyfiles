@@ -21140,3 +21140,43 @@ mod proof24_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof33_tests {
+    use super::*;
+    #[test]
+    fn proof33_tray_surface_canonical_builtin_and_dnd_names() {
+        let mut t = TraySurface::in_memory();
+        let out = t.apply(TraySurfaceAction::RegisterIcon { id: " notifications ".into(), app_id: "evil".into(), label: "Notifications".into() });
+        assert_eq!(out.status, SurfaceStatus::Refused, "padded builtin hijack: {}", out.message);
+        let out = t.apply(TraySurfaceAction::UnregisterIcon { id: " notifications ".into() });
+        assert_eq!(out.status, SurfaceStatus::Refused, "padded builtin unregister: {}", out.message);
+        let out = t.apply(TraySurfaceAction::SetVisibility { id: " notifications ".into(), visibility: crate::system_tray_model::TrayVisibility::Hide });
+        assert!(out.is_applied(), "padded visibility refused: {}", out.message);
+        assert_eq!(t.store.visibility("notifications"), crate::system_tray_model::TrayVisibility::Hide);
+        assert!(t.apply(TraySurfaceAction::AddDndRule { name: "Sleep".into(), days_mask: 127, start_minute: 1320, end_minute: 420 }).is_applied());
+        let out = t.apply(TraySurfaceAction::AddDndRule { name: " Sleep ".into(), days_mask: 31, start_minute: 60, end_minute: 120 });
+        assert_eq!(out.status, SurfaceStatus::Refused, "padded duplicate DND rule: {}", out.message);
+        assert!(t.apply(TraySurfaceAction::SetDndRuleEnabled { name: " Sleep ".into(), enabled: false }).is_applied());
+        assert!(!t.dnd.rules[0].enabled);
+    }
+    #[test]
+    fn proof33_persist_failure_rolls_back_tray_and_quick() {
+        let dir = std::env::temp_dir().join(format!("crabby-proof33-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("not-a-dir");
+        std::fs::write(&file, "x").unwrap();
+        let mut q = QuickSurface::load(&file);
+        let before = q.layout.visible().to_vec();
+        let mut s = Settings::default();
+        let out = q.apply(QuickAction::Show { kind: TileKind::GameMode }, &mut s, &PanelContext::default(), false);
+        assert!(!out.is_applied(), "{}", out.message);
+        assert_eq!(q.layout.visible(), before.as_slice(), "layout mutated despite persist failure");
+        let mut t = TraySurface::load(&file);
+        let out = t.apply(TraySurfaceAction::SetVisibility { id: "notifications".into(), visibility: crate::system_tray_model::TrayVisibility::Hide });
+        assert!(!out.is_applied(), "{}", out.message);
+        assert_ne!(t.store.visibility("notifications"), crate::system_tray_model::TrayVisibility::Hide, "tray mutated despite persist failure");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

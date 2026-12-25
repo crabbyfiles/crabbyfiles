@@ -202,3 +202,16 @@ mod proof25_tests {
         assert_eq!(mute.detail, "Volume 100%");
     }
 }
+
+#[cfg(test)]
+mod proof33_tests {
+    use super::*;
+    #[test]
+    fn proof33_legacy_wifi_no_interface_not_connected() {
+        let s = Settings::default();
+        let t = tiles(&s, 0);
+        let wifi = t.iter().find(|x| x.tile == Tile::Wifi).unwrap();
+        assert!(wifi.on);
+        assert_eq!(wifi.detail, "On, no interface up");
+    }
+}

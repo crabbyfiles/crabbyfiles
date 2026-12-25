@@ -1273,3 +1273,63 @@ mod proof25_tests {
         assert_eq!(TileLayout::from_text(&text).visible(), [TileKind::Wifi]);
     }
 }
+
+#[cfg(test)]
+mod proof33_tests {
+    use super::*;
+    fn ctx() -> PanelContext {
+        PanelContext { interfaces_up: 1, bluetooth_present: Some(true), battery: Some(BatteryState { pct: 72, charging: false }), battery_probed: true, on_ac: Some(false) }
+    }
+    #[test]
+    fn proof33_unavailable_stored_on_tile_can_be_turned_off() {
+        // Bluetooth: no hardware, stored on.
+        let mut s = Settings::default(); s.bluetooth_enabled = true;
+        let mut c = ctx(); c.bluetooth_present = Some(false);
+        assert!(tile_view(TileKind::Bluetooth, &s, &c).on, "stored-on shown off");
+        toggle_tile(TileKind::Bluetooth, &mut s, &c).unwrap();
+        assert!(!s.bluetooth_enabled);
+        assert!(toggle_tile(TileKind::Bluetooth, &mut s, &c).is_err(), "turning on without hardware allowed");
+        // Bluetooth suppressed by airplane, stored on: turning stored off is tightening.
+        let mut s = Settings::default(); s.airplane_mode = true; s.bluetooth_enabled = true;
+        toggle_tile(TileKind::Bluetooth, &mut s, &ctx()).unwrap();
+        assert!(!s.bluetooth_enabled && s.airplane_mode);
+        // Battery saver: probed-absent battery, stored on.
+        let mut s = Settings::default(); s.battery_saver = true;
+        let mut c = ctx(); c.battery = None;
+        assert!(tile_view(TileKind::BatterySaver, &s, &c).on, "stored-on shown off");
+        toggle_tile(TileKind::BatterySaver, &mut s, &c).unwrap();
+        assert!(!s.battery_saver);
+        assert!(toggle_tile(TileKind::BatterySaver, &mut s, &c).is_err());
+    }
+    #[test]
+    fn proof33_battery_over_100_is_unknown_not_full() {
+        let snap = Snapshot { platform: "Linux", battery: Some(("BAT0".into(), 140, "Charging".into())), ..Snapshot::default() };
+        let c = PanelContext::from_snapshot(&snap);
+        assert_eq!(c.battery, None, "garbage pct clamped to full: {:?}", c.battery);
+        assert!(!c.battery_probed, "invalid reading must read unknown, not absent");
+        let mut s = Settings::default(); s.battery_saver = true;
+        let mut c = ctx(); c.battery = Some(BatteryState { pct: 255, charging: true });
+        let panel = build_panel(&s, &c, &TileLayout::default());
+        assert!(panel.header.contains("unknown"), "{}", panel.header);
+        // Stored saver with probed-absent battery is not an active mode chip.
+        let mut c = ctx(); c.battery = None;
+        assert!(!build_panel(&s, &c, &TileLayout::default()).active_modes.contains(&"Battery saver"));
+    }
+    #[test]
+    fn proof33_layout_junk_prefix_and_case_variant_ids() {
+        let mut text = String::from(LAYOUT_HEADER); text.push('\n');
+        for _ in 0..5000 { text.push_str("junk\n"); }
+        text.push_str("tile\tWiFi\ntile\tMUTE\n");
+        assert_eq!(TileLayout::from_text(&text).visible(), [TileKind::Wifi, TileKind::Muted]);
+    }
+    #[test]
+    fn proof33_health_plan_case_and_percent_ranges() {
+        let mut s = Settings::default();
+        s.battery_saver = true; s.power_plan = " Performance ".into();
+        s.brightness_pct = 200; s.volume_pct = 250;
+        let ids: Vec<&str> = settings_health(&s, &ctx()).iter().map(|f| f.id).collect();
+        assert!(ids.contains(&"battery-saver-performance-plan"), "{ids:?}");
+        assert!(ids.contains(&"brightness-over-100"), "{ids:?}");
+        assert!(ids.contains(&"volume-over-100"), "{ids:?}");
+    }
+}

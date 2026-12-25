@@ -9853,3 +9853,108 @@ mod proof28_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof33_tests {
+    use super::*;
+    fn set(key: &str, value: &str) -> PanelAction { PanelAction::Set { key: key.into(), value: value.into() } }
+    fn add(value: &str) -> PanelAction { PanelAction::Add { value: value.into() } }
+    #[test]
+    fn proof33_widgets_agent_refresh_and_size_tighten_only() {
+        let mut w = PanelSurface::in_memory(PanelKind::Widgets);
+        assert!(!w.apply(set("refresh:calendar", "1"), false).is_applied(), "agent made refresh more frequent");
+        assert!(w.apply(set("refresh:calendar", "60"), false).is_applied(), "agent could not slow refresh");
+        assert!(w.apply(set("refresh:calendar", "0"), false).is_applied(), "manual-only is tightening");
+        assert!(!w.apply(set("refresh:calendar", "15"), false).is_applied(), "agent re-enabled refresh from manual");
+        assert!(!w.apply(set("size:clock", "large"), false).is_applied(), "agent enlarged widget");
+        assert!(w.apply(set("size:clock", "small"), false).is_applied());
+    }
+    #[test]
+    fn proof33_widgets_news_weather_location_gates_and_cascades() {
+        let mut w = PanelSurface::in_memory(PanelKind::Widgets);
+        assert!(!w.apply(add("news"), true).is_applied(), "news widget added while show_news off");
+        assert!(w.apply(set("show_news", "true"), true).is_applied());
+        assert!(w.apply(add("news"), true).is_applied());
+        assert!(w.apply(set("show_news", "false"), false).is_applied(), "agent could not turn news off");
+        assert!(!w.state.items.iter().any(|i| i.starts_with("news:")), "news widget survived show_news off");
+        assert!(w.apply(add("weather"), true).is_applied());
+        assert!(w.apply(set("weather_source", "none"), false).is_applied());
+        assert!(!w.state.items.iter().any(|i| i.starts_with("weather:")), "weather widget survived source none");
+        assert!(!w.apply(add("weather"), true).is_applied(), "weather added with source none");
+        assert!(!w.apply(set("city", "Springfield"), true).is_applied(), "city stored while location none");
+        assert!(w.apply(set("location_mode", "city"), true).is_applied());
+        assert!(w.apply(set("city", "Springfield"), true).is_applied());
+        assert!(w.apply(set("location_mode", "none"), false).is_applied());
+        assert_eq!(w.state.pref("city"), "", "city retained after location off");
+        assert!(PanelState::parse_checked(PanelKind::Widgets, "panel=widgets\nlocation_mode=none\ncity=Springfield\nwidget=clock:medium:1\n").is_err());
+        assert!(PanelState::parse_checked(PanelKind::Widgets, "panel=widgets\nshow_news=false\nwidget=news:medium:120\n").is_err());
+    }
+    #[test]
+    fn proof33_quickedit_airplane_coherence() {
+        let mut q = PanelSurface::in_memory(PanelKind::QuickEdit);
+        assert!(q.apply(set("state:airplane", "on"), true).is_applied());
+        assert!(q.state.items.iter().any(|i| i == "wifi:off"), "airplane left wifi on: {:?}", q.state.items);
+        assert!(!q.apply(set("state:wifi", "on"), true).is_applied(), "wifi turned on under airplane");
+        assert!(PanelState::parse_checked(PanelKind::QuickEdit, "panel=quickedit\ntile=wifi:on\ntile=airplane:on\n").is_err());
+    }
+    #[test]
+    fn proof33_quickedit_empty_grid_and_agent_columns() {
+        assert!(PanelState::parse_checked(PanelKind::QuickEdit, "panel=quickedit\n").is_err(), "empty tile grid parsed ready");
+        let mut q = PanelSurface::in_memory(PanelKind::QuickEdit);
+        assert!(!q.apply(PanelAction::Clear { value: String::new() }, true).is_applied(), "clear emptied tile grid");
+        for id in ["wifi", "bluetooth", "night-light", "focus", "dnd"] {
+            assert!(q.apply(PanelAction::Remove { value: id.into() }, true).is_applied(), "{id}");
+        }
+        assert!(!q.apply(PanelAction::Remove { value: "airplane".into() }, true).is_applied(), "last tile removed");
+        assert!(!q.apply(set("tile_columns", "4"), false).is_applied(), "agent changed tile columns");
+    }
+    #[test]
+    fn proof33_trayoverflow_agent_visibility_exposure_rank() {
+        let mut t = PanelSurface::in_memory(PanelKind::TrayOverflow);
+        assert!(!t.apply(set("visibility:microphone", "overflow"), false).is_applied(), "agent exposed sensitive hidden icon to overflow");
+        assert!(!t.apply(set("visibility:bluetooth", "always"), false).is_applied(), "agent always-showed overflow icon");
+        assert!(!t.apply(set("visibility:jump-files", "pinned"), false).is_applied(), "agent pinned jump list");
+        assert!(t.apply(set("visibility:network", "overflow"), false).is_applied(), "agent could not demote always icon");
+        assert!(t.apply(set("visibility:jump-browser", "recent"), false).is_applied(), "agent could not unpin jump list");
+    }
+    #[test]
+    fn proof33_trayoverflow_jump_and_overflow_coherence() {
+        assert!(PanelState::parse_checked(PanelKind::TrayOverflow, "panel=trayoverflow\njump_lists_enabled=false\nicon=jump-files:jump:Files:recent:false:6\n").is_err());
+        assert!(PanelState::parse_checked(PanelKind::TrayOverflow, "panel=trayoverflow\noverflow_enabled=false\nicon=bluetooth:tray:Bluetooth:overflow:false:0\n").is_err());
+        let mut t = PanelSurface::in_memory(PanelKind::TrayOverflow);
+        assert!(t.apply(set("jump_lists_enabled", "false"), false).is_applied());
+        assert!(!t.state.items.iter().any(|i| i.split(':').nth(1) == Some("jump")), "jump entries survived jump lists off");
+        assert!(t.apply(set("overflow_enabled", "false"), false).is_applied());
+        assert!(!t.state.items.iter().any(|i| i.split(':').nth(3) == Some("overflow")), "overflow icons survived overflow off");
+    }
+    #[test]
+    fn proof33_flyout_volume_cap_and_airplane_coherence() {
+        assert!(PanelState::parse_checked(PanelKind::Flyout, "panel=flyout\nvolume_pct=90\nvolume_cap_pct=80\ndevice=laptop:battery:Laptop:82:on\n").is_err(), "volume over cap parsed ready");
+        assert!(PanelState::parse_checked(PanelKind::Flyout, "panel=flyout\nairplane_mode=true\nvpn_enabled=true\ndevice=laptop:battery:Laptop:82:on\n").is_err());
+        let mut f = PanelSurface::in_memory(PanelKind::Flyout);
+        assert!(f.apply(set("vpn_enabled", "true"), true).is_applied());
+        assert!(f.apply(set("network_discoverable", "true"), true).is_applied());
+        assert!(f.apply(set("airplane_mode", "true"), true).is_applied());
+        assert_eq!(f.state.pref("vpn_enabled"), "false", "airplane left VPN on");
+        assert_eq!(f.state.pref("network_discoverable"), "false", "airplane left discoverable on");
+        assert!(!f.apply(set("vpn_enabled", "true"), true).is_applied(), "VPN turned on under airplane");
+    }
+    #[test]
+    fn proof33_panel_item_numbers_canonicalised() {
+        let w = PanelState::parse_checked(PanelKind::Widgets, "panel=widgets\nwidget=clock:medium:015\n").unwrap();
+        assert_eq!(w.items, ["clock:medium:15"]);
+        let f = PanelState::parse_checked(PanelKind::Flyout, "panel=flyout\ndevice=laptop:battery:Laptop:+82:on\n").unwrap();
+        assert_eq!(f.items, ["laptop:battery:Laptop:82:on"]);
+        let t = PanelState::parse_checked(PanelKind::TrayOverflow, "panel=trayoverflow\nicon=sync:tray:Sync:hidden:false:002\n").unwrap();
+        assert_eq!(t.items, ["sync:tray:Sync:hidden:false:2"]);
+    }
+    #[test]
+    fn proof33_panel_parse_item_caps() {
+        let mut text = String::from("panel=trayoverflow\n");
+        for i in 0..65 { text.push_str(&format!("icon=icon{i}:tray:Icon{i}:overflow:false:0\n")); }
+        assert!(PanelState::parse_checked(PanelKind::TrayOverflow, &text).is_err(), "65 tray entries parsed over 64 cap");
+        let mut text = String::from("panel=flyout\n");
+        for i in 0..33 { text.push_str(&format!("device=dev{i}:app:App{i}:10:on\n")); }
+        assert!(PanelState::parse_checked(PanelKind::Flyout, &text).is_err(), "33 flyout devices parsed over 32 cap");
+    }
+}
