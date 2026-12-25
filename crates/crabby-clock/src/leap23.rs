@@ -249,6 +249,7 @@ fn exp_parts23(y: f64) -> (f64, i32) {
 /// the exponential factor itself never under/overflows
 /// although the whole product is representable
 /// (proof 30).
+#[allow(dead_code)]
 fn scaled_exp23(numerators: &[f64], denominators: &[f64], y: f64) -> f64 {
     let (mantissa, exponent) = exp_parts23(y);
     let mut nums: Vec<f64> = numerators.to_vec();
@@ -451,6 +452,23 @@ fn log_ratio_dd23(a: f64, b: f64) -> (f64, f64) {
     }
 }
 
+/// `-ln(1 - z) / z - 1 = z/2 + z^2/3 + ...` in
+/// double-double for `0 <= z <= 1/2`, by Horner: the
+/// SIR final-size and branching-extinction residuals
+/// cancel against their formed sides near the critical
+/// root, where this series is the residual's sign
+/// (proof 34).
+fn neg_ln1m_series_dd23(z: f64) -> (f64, f64) {
+    let mut acc = (0.0_f64, 0.0_f64);
+    for k in (2..=81).rev() {
+        acc = dd_add23(
+            dd_div23((1.0, 0.0), (k as f64, 0.0)),
+            dd_mul23((z, 0.0), acc),
+        );
+    }
+    dd_mul23((z, 0.0), acc)
+}
+
 /// `log10(x)` in double-double (proof 33).
 fn log10_dd23(x: f64) -> (f64, f64) {
     dd_div23(ln_dd23(x), LN_10_DD23)
@@ -483,6 +501,18 @@ fn exp_parts_dd23(y: (f64, f64)) -> (f64, i32) {
 fn exp_dd23(y: (f64, f64)) -> f64 {
     let (mantissa, exponent) = exp_parts_dd23(y);
     scaled_prod_div_exp23(&[mantissa], &[], exponent)
+}
+
+/// `exp(y) - 1` for a double-double `y`: the expm1 form
+/// near zero, where `exp_dd23(y) - 1` would round onto
+/// the grid at 1, and the plain difference elsewhere
+/// (proof 34).
+fn expm1_dd23(y: (f64, f64)) -> f64 {
+    if y.0.abs() < 0.5 {
+        y.0.exp_m1() + y.0.exp() * y.1
+    } else {
+        exp_dd23(y) - 1.0
+    }
 }
 
 /// Product of `numerators` over product of
@@ -1032,7 +1062,13 @@ pub fn friction_factor_colebrook23(reynolds: f64, relative_roughness: f64) -> Op
         if next <= 0.0 || !next.is_finite() {
             return None;
         }
-        if (next - inv_sqrt).abs() < 1.0e-12 {
+        // Relative tolerance: the absolute 1e-12 stop left
+        // the factor about 6.6e-14 relative off the root
+        // at the transition band edge (proof 34). The
+        // iteration contracts by about 0.21 per step, so
+        // 100 steps reach the f64 grid from the Haaland
+        // start at every admitted input.
+        if (next - inv_sqrt).abs() <= 4.0 * f64::EPSILON * inv_sqrt {
             inv_sqrt = next;
             break;
         }
@@ -3223,7 +3259,10 @@ pub fn cagr23(n1: f64, n2: f64, years: f64) -> Option<f64> {
     // expm1 of the log ratio: forming the power first
     // rounds a tiny growth rate onto the f64 grid at 1
     // (spacing 2.2e-16), and N2/N1 itself can overflow.
-    ok23((log_ratio23(n2, n1) / years).exp_m1())
+    // Double-double log ratio and quotient: at a quotient
+    // of about 700 the formed log ratio's grid error was
+    // amplified by expm1 into the result (proof 34).
+    ok23(expm1_dd23(dd_div23(log_ratio_dd23(n2, n1), (years, 0.0))))
 }
 
 /// Logistic population `K / (1 + ((K-N0)/N0) exp(-r t))`.
@@ -3387,7 +3426,10 @@ pub fn r0_from_rate_and_generation23(rate: f64, generation_time: f64) -> Option<
     if !finite_in23(rate, -1.0e6, 1.0e6) || !positive23(generation_time, 1.0e12) {
         return None;
     }
-    ok23((rate * generation_time).exp())
+    // Double-double product: the formed exponent at
+    // magnitude about 700 rounded on its f64 grid and
+    // bounded the result near 1e-13 relative (proof 34).
+    ok23(exp_dd23(two_prod23(rate, generation_time)))
 }
 
 /// Basic reproduction number of an SIR model,
@@ -3446,9 +3488,20 @@ pub fn sir_final_size23(r0: f64) -> Option<f64> {
     let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
     for _ in 0..200 {
         let mid = 0.5 * (lo + hi);
-        // expm1 form: 1 - exp(-R0 z) is rounding noise at
-        // the z ~ 2(R0-1) scale near R0 = 1 (proof 12).
-        if -(-r0 * mid).exp_m1() > mid {
+        // Residual sign without cancellation: for
+        // mid < 1/2, 1 - exp(-R0 mid) > mid exactly when
+        // R0 - 1 exceeds -ln(1-mid)/mid - 1, whose series
+        // keeps the sign at the z ~ 2(R0-1) scale near
+        // R0 = 1, where comparing the formed sides was
+        // rounding noise (the root read about 1e-4
+        // relative short at R0 = 1 + 1e-12, proof 34;
+        // proof 12 for the expm1 form above 1/2).
+        let positive = if mid < 0.5 {
+            dd_positive23(dd_sub23((r0 - 1.0, 0.0), neg_ln1m_series_dd23(mid)))
+        } else {
+            -(-r0 * mid).exp_m1() > mid
+        };
+        if positive {
             lo = mid;
         } else {
             hi = mid;
@@ -3517,7 +3570,13 @@ pub fn r_from_doubling_time23(doubling_time: f64, generation_interval: f64) -> O
     if !positive23(doubling_time, 1.0e12) || !positive23(generation_interval, 1.0e12) {
         return None;
     }
-    ok23((generation_interval * std::f64::consts::LN_2 / doubling_time).exp())
+    // Double-double quotient, as r0_from_rate_and_
+    // generation23: the formed exponent at magnitude
+    // about 700 rounded on its f64 grid (proof 34).
+    ok23(exp_dd23(dd_div23(
+        dd_mul23(LN_2_DD23, (generation_interval, 0.0)),
+        (doubling_time, 0.0),
+    )))
 }
 
 /// Summary of a deterministic SIR/SEIR integration.
@@ -3670,17 +3729,24 @@ pub fn branching_extinction_probability23(r: f64) -> Option<f64> {
     // Bisection on f(q) = exp(R(q-1)) - q over [0, 1/R]:
     // f(0) = exp(-R) > 0 (or underflows to the honest 0
     // root at huge R) and f(1/R) = exp(1-R) - 1/R < 0.
-    // Near q = 1 (R just above 1) the plain form cancels
-    // and the bisection sign was rounding noise, reading
-    // q about 1 - 1e-8 for any R within 1e-10 of 1; the
-    // expm1 form f = expm1(R(q-1)) + (1 - q) keeps the
-    // sign there, while the plain form keeps it for a
-    // tiny root at large R (proof 32).
+    // Near q = 1 (R just above 1) the residual cancels
+    // against its formed sides, so the sign comes from
+    // the series for -ln(1-s)/s - 1 at s = 1 - q, as in
+    // sir_final_size23 (proof 34; proof 32 for the plain
+    // form at a tiny root). The iteration count reaches
+    // the root's own scale at large R: q ~ exp(-R) needs
+    // about R/ln2 halvings of the [0, 1/R] bracket, and
+    // 200 iterations returned the bracket floor about
+    // 1.6e-63 at R = 200 for a root of 1.4e-87 (proof
+    // 34). Adjacent bracket ends stop the loop early.
     let (mut lo, mut hi) = (0.0f64, 1.0 / r);
-    for _ in 0..200 {
+    for _ in 0..2048 {
         let mid = 0.5 * (lo + hi);
+        if mid == lo || mid == hi {
+            break;
+        }
         let positive = if mid >= 0.5 {
-            (r * (mid - 1.0)).exp_m1() + (1.0 - mid) > 0.0
+            dd_positive23(dd_sub23(neg_ln1m_series_dd23(1.0 - mid), (r - 1.0, 0.0)))
         } else {
             (r * (mid - 1.0)).exp() > mid
         };
@@ -3709,7 +3775,14 @@ pub fn branching_generation_size23(r: f64, generation: i64) -> Option<f64> {
     if !nonnegative23(r, 1.0e12) {
         return None;
     }
-    ok23(r.powi(g as i32))
+    if r == 0.0 {
+        return Some(if g == 0 { 1.0 } else { 0.0 });
+    }
+    // exp(g ln R) in double-double: powi by repeated
+    // squaring amplifies each squaring's rounding, and
+    // at the generation cap the result near exp(700)
+    // read about 3.6e-13 relative short (proof 34).
+    ok23(exp_dd23(dd_mul23(ln_dd23(r), (g as f64, 0.0))))
 }
 
 /// Gompertz-Makeham mortality hazard `c + a exp(b x)` at
@@ -3724,8 +3797,11 @@ pub fn gompertz_makeham_hazard23(a: f64, b: f64, c: f64, age: f64) -> Option<f64
     }
     // Scaled exponential: exp(b x) overflows (or lands
     // subnormal) although a brings the hazard back into
-    // range (proof 30).
-    ok23(c + scaled_exp23(&[a], &[], b * age))
+    // range (proof 30), and the exponent product is
+    // double-double: formed in f64 at magnitude about
+    // 700 it rounded on its grid and bounded the hazard
+    // near 1e-13 relative (proof 34).
+    ok23(c + scaled_exp_dd23(&[a], &[], two_prod23(b, age)))
 }
 
 /// Gompertz survival from birth to age `x`:
@@ -3751,7 +3827,16 @@ pub fn gompertz_survival23(a: f64, b: f64, age: f64) -> Option<f64> {
         // expm1(u) overflows past u ~ 710 although a tiny
         // a * age keeps the exponent tame; the -1 in
         // expm1 is below 2e-22 relative here (proof 30).
-        scaled_exp23(&[a, age], &[u], u)
+        // The exponent product is double-double: formed
+        // in f64 at magnitude about 700 it rounded on its
+        // grid and bounded the survival near 1e-13
+        // relative (proof 34).
+        scaled_exp_dd23(&[a, age], &[u], two_prod23(b, age))
+    } else if u > 1.0 {
+        // As above at moderate u: expm1 of the exact
+        // product, scaled so a * age cannot over/underflow
+        // the exponent (proof 34).
+        scaled_prod_div23(&[a, age, expm1_dd23(two_prod23(b, age))], &[u])
     } else {
         a * age * (u.exp_m1() / u)
     };
@@ -4978,24 +5063,69 @@ pub fn omori_cumulative23(k: f64, c: f64, p: f64, elapsed: f64) -> Option<f64> {
     // [0, 1] and the power itself is formed scaled:
     // c^q under/overflowed and expm1(q ln((t+c)/c))
     // overflowed although the cumulative count is tame
-    // (proof 31). The log ratio keeps t << c and
-    // p -> 1 honest.
+    // (proof 31). The log ratio is ln1p(t/c) in
+    // double-double when t <= c: forming elapsed + c
+    // first rounded a tiny elapsed against a huge c
+    // back to c and read a false zero count (proof 34).
     let q = 1.0 - p;
-    let log_ratio = log_ratio23(elapsed + c, c);
+    let log_ratio = if elapsed <= c {
+        ln1p_dd23(dd_div23((elapsed, 0.0), (c, 0.0)))
+    } else {
+        log_ratio_dd23(elapsed + c, c)
+    };
     if q == 0.0 {
-        return ok23(k * log_ratio);
+        // K ln(1 + t/c) as K (t/c) (ln1p(x)/x) scaled, so
+        // a tiny t/c underflowing the formed log ratio
+        // still counts when K/c restores range.
+        if log_ratio.0 <= 1.0 {
+            let x = elapsed / c;
+            let ratio = if x == 0.0 {
+                1.0
+            } else {
+                (log_ratio.0 + log_ratio.1) / x
+            };
+            return ok23(scaled_prod_div23(&[k, elapsed, ratio], &[c]));
+        }
+        return ok23(k * (log_ratio.0 + log_ratio.1));
     }
+    if log_ratio.0 <= 1.0 {
+        // K c^(q-1) t (ln(1+t/c) / (t/c))
+        // (expm1(q ln(1+t/c)) / (q ln(1+t/c))): both
+        // brackets tend to 1 as t/c -> 0, so a tiny
+        // elapsed counts through the scaled c^(q-1) power
+        // instead of vanishing in the formed sum.
+        let y = dd_mul23((q, 0.0), log_ratio);
+        let x = elapsed / c;
+        let log_bracket = if x == 0.0 {
+            1.0
+        } else {
+            (log_ratio.0 + log_ratio.1) / x
+        };
+        let ratio = log_bracket
+            * if y.0 == 0.0 {
+                1.0
+            } else {
+                expm1_dd23(y) / (y.0 + y.1)
+            };
+        let (mantissa, exponent) = scaled_pow23(c, q - 1.0);
+        return ok23(scaled_prod_div_exp23(
+            &[k, elapsed, ratio, mantissa],
+            &[],
+            exponent,
+        ));
+    }
+    let y = dd_mul23((q, 0.0), log_ratio);
     if q > 0.0 {
         let (mantissa, exponent) = scaled_pow23(elapsed + c, q);
         ok23(scaled_prod_div_exp23(
-            &[k, -(-q * log_ratio).exp_m1(), mantissa],
+            &[k, -expm1_dd23(dd_neg23(y)), mantissa],
             &[q],
             exponent,
         ))
     } else {
         let (mantissa, exponent) = scaled_pow23(c, q);
         ok23(scaled_prod_div_exp23(
-            &[k, (q * log_ratio).exp_m1() / q, mantissa],
+            &[k, expm1_dd23(y) / q, mantissa],
             &[],
             exponent,
         ))
