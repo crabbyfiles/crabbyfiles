@@ -248,9 +248,9 @@ pub fn percent_encode(s: &str) -> String {
 /// Ranges below are the assigned runs only, each with
 /// the ASCII letter its first codepoint maps to
 /// (capitals keep their case; callers lowercase).
-/// Mathematical Greek and the multi-letter letterlike
-/// forms (numero, trademark) map to non-ASCII or
-/// several letters and stay unmapped here.
+/// Mathematical Greek maps to non-ASCII and stays
+/// unmapped here; the multi-letter letterlike forms
+/// (numero, trademark) expand in `decode_host_spelling`.
 fn mathematical_alphanumeric_ascii(c: char) -> Option<char> {
     // Letterlike hole-fillers and double-struck italic
     // singles (U+2145..=U+2149).
@@ -433,6 +433,13 @@ fn modifier_letter_ascii(c: char) -> Option<char> {
 /// letters whose compatibility form is a single ASCII
 /// letter (spacing modifiers, phonetic-extension
 /// modifier capitals/smalls, subscript i/r/u/v), and
+/// the letterlike symbols UTS46 maps to ASCII letters
+/// (numero, service mark, telephone sign, trademark
+/// and facsimile sign expanding to two-to-three
+/// letters; Kelvin sign and information source to
+/// single letters -- neighbours such as the pound,
+/// prescription, and ounce signs are not mapped by
+/// UTS46 and stay distinct), and
 /// the characters UTS46 maps to nothing (soft hyphen,
 /// combining grapheme joiner, Hangul/Khmer/Mongolian
 /// fillers, zero-width space, word joiner and the
@@ -545,6 +552,19 @@ fn decode_host_spelling(host: &str) -> Option<String> {
                 const LIGATURES: [&str; 7] = ["ff", "fi", "fl", "ffi", "ffl", "st", "st"];
                 mapped.push_str(LIGATURES[(c as u32 - 0xfb00) as usize]);
             }
+            // Letterlike symbols UTS46 maps to ASCII
+            // letters: numero, service mark, telephone
+            // sign, trademark, and facsimile sign expand
+            // to two-to-three letters; Kelvin sign and
+            // information source map to single letters
+            // (case kept, callers lowercase).
+            '\u{2116}' => mapped.push_str("No"),
+            '\u{2120}' => mapped.push_str("SM"),
+            '\u{2121}' => mapped.push_str("TEL"),
+            '\u{2122}' => mapped.push_str("TM"),
+            '\u{212a}' => mapped.push('K'),
+            '\u{2139}' => mapped.push('i'),
+            '\u{213b}' => mapped.push_str("FAX"),
             // Characters UTS46 maps to nothing (ignored):
             // soft hyphen, combining grapheme joiner,
             // Hangul/Khmer fillers, Mongolian variation
@@ -3345,5 +3365,57 @@ mod tests {
                 .host,
             ""
         );
+    }
+
+    #[test]
+    fn letterlike_ascii_expansion_host_spellings_canonicalize() {
+        // Next UTS46 class after the ignored characters:
+        // the letterlike symbols (U+2100 block) that
+        // domain-to-ASCII maps to plain ASCII letters --
+        // the multi-letter forms numero/trademark/service
+        // mark/telephone/facsimile sign expanding to two
+        // or three letters, plus Kelvin sign and
+        // information source mapping to single letters
+        // the mathematical hole-filler table missed.
+        // They are the same host as the plain spelling,
+        // never a distinct origin. (Verified against
+        // Node's WHATWG URL parser: a<cp>b.com for every
+        // codepoint U+2100..=U+214F.)
+        for (raw, host) in [
+            ("https://\u{2116}.example.com/a", "no.example.com"),
+            ("https://exam\u{2116}ple.com/a", "examnople.com"),
+            ("https://\u{2120}.example.com/a", "sm.example.com"),
+            ("https://\u{2121}.example.com/a", "tel.example.com"),
+            ("https://\u{2122}.example.com/a", "tm.example.com"),
+            ("https://exam\u{212a}ple.com/a", "examkple.com"),
+            ("https://exam\u{2139}ple.com/a", "examiple.com"),
+            ("https://\u{213b}.example.com/a", "fax.example.com"),
+            // Percent-encoded UTF-8 decodes, then expands.
+            ("https://exam%e2%84%a2ple.com/a", "examtmple.com"),
+            // Expansions compose with the earlier maps.
+            ("https://\u{2122}\u{ff45}xample.com/a", "tmexample.com"),
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, host, "{raw}");
+            assert!(!u.is_local(), "{raw}");
+        }
+        // Neighbours UTS46 does not map to ASCII are
+        // never expanded to their compatibility letters
+        // (Node punycodes them as distinct hosts; the
+        // label rules here refuse symbol characters):
+        // pound sign, prescription take, and ounce sign
+        // do not become lb/rx/oz.
+        for raw in ['\u{2114}', '\u{211e}', '\u{2125}'] {
+            assert!(
+                parse_absolute(&format!("https://a{raw}b.com/a")).is_none(),
+                "U+{:04X}",
+                raw as u32
+            );
+        }
+        // Forms whose expansion would conjure authority
+        // structure (account of / care of, mapping to
+        // a/c and c/o) stay refused, as in Node.
+        assert!(parse_absolute("https://a\u{2100}b.com/a").is_none());
+        assert!(parse_absolute("https://a\u{2105}b.com/a").is_none());
     }
 }
