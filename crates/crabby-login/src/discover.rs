@@ -36,6 +36,21 @@ const MAX_SESSION_ENTRIES_SCANNED: usize = 4096;
 const MAX_LINE_CHARS: usize = 4096;
 
 fn read_bounded(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    read_bounded_inner(path, max_bytes, None)
+}
+
+/// Session files: open no-follow and re-verify trust on the
+/// opened fd, so a swap between metadata check and open
+/// cannot substitute attacker content.
+fn read_session_bounded(path: &Path, dir: &Path) -> std::io::Result<String> {
+    read_bounded_inner(path, MAX_DESKTOP_BYTES, Some(dir))
+}
+
+fn read_bounded_inner(
+    path: &Path,
+    max_bytes: u64,
+    session_dir: Option<&Path>,
+) -> std::io::Result<String> {
     // O_NONBLOCK + fstat: a fifo planted at a session/passwd
     // path must refuse, never block greeter discovery on open.
     // Symlinks to a regular file are still followed.
@@ -45,12 +60,33 @@ fn read_bounded(path: &Path, max_bytes: u64) -> std::io::Result<String> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        let flags = 0o4000;
+        let mut flags = 0o4000;
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let flags = 0x0004;
+        let mut flags = 0x0004;
+        if session_dir.is_some() {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                flags |= 0o400000;
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            {
+                flags |= 0x0100;
+            }
+        }
         options.custom_flags(flags);
     }
     let file = options.open(path)?;
+    #[cfg(unix)]
+    if let Some(dir) = session_dir {
+        use std::os::unix::fs::MetadataExt;
+        let m = file.metadata()?;
+        if !m.is_file() || m.nlink() != 1 || !session_file_trusted(dir, m.mode(), m.uid()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "session file is not trusted",
+            ));
+        }
+    }
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -426,7 +462,7 @@ fn tryexec_present(value: &str) -> bool {
     // Same trust discipline as the Exec program (proof20):
     // a wrapper name (env/loader/...) or a world-writable
     // file does not prove the session startable.
-    if crate::live::is_wrapper_program(value) {
+    if crate::live::is_session_interpreter(value) {
         return false;
     }
     let executable = |path: &Path| {
@@ -441,7 +477,7 @@ fn tryexec_present(value: &str) -> bool {
             if canonical
                 .file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(crate::live::is_wrapper_program)
+                .is_some_and(crate::live::is_session_interpreter)
             {
                 return false;
             }
@@ -501,6 +537,7 @@ pub fn parse_desktop_session(
     let (mut name, mut exec) = (None::<String>, String::new());
     let mut seen_exec = false;
     let mut seen_type = false;
+    let mut tryexec_count = 0usize;
     // Raw first values of recognized keys: an identical duplicate
     // is one declaration, a differing duplicate is a splice.
     // (Type is stricter: exactly one, enforced below.)
@@ -608,7 +645,12 @@ pub fn parse_desktop_session(
             // TryExec is honoured (proof13): every occurrence
             // must name a present executable, or the session
             // is not startable and must not be listed.
-            "TryExec" if !tryexec_present(value) => return None,
+            "TryExec" => {
+                tryexec_count += 1;
+                if tryexec_count > 4 || !tryexec_present(value) {
+                    return None;
+                }
+            }
             // Fail safe: anything but the exact boolean `false`
             // hides the session (`true`, `FALSE`, `1`, garbage
             // alike; launcher parity).
@@ -639,6 +681,7 @@ pub fn parse_desktop_session(
 /// shadowing); without this, deleting/hiding/restricting a
 /// session in /usr/local resurrects the /usr/share copy
 /// (proof15 for the ShowIn restrictions).
+#[cfg(test)]
 fn desktop_session_is_hidden(content: &str) -> bool {
     if content.len() as u64 > MAX_DESKTOP_BYTES {
         return false;
@@ -795,13 +838,18 @@ fn discover_sessions_capped(
             let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 continue;
             };
+            // Any higher-priority entry claims its id (XDG
+            // masking): a symlink to /dev/null, an untrusted
+            // or invalid file must not resurrect the
+            // lower-priority session it masks.
+            seen_ids.insert(id.to_string());
             if !meta.is_file() {
                 continue;
             }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                if !session_file_trusted(dir, meta.mode(), meta.uid()) {
+                if meta.nlink() != 1 || !session_file_trusted(dir, meta.mode(), meta.uid()) {
                     continue;
                 }
             }
@@ -813,7 +861,7 @@ fn discover_sessions_capped(
                 seen_ids.insert(id.to_string());
                 continue;
             }
-            let Ok(content) = read_bounded(&path, MAX_DESKTOP_BYTES) else {
+            let Ok(content) = read_session_bounded(&path, dir) else {
                 seen_ids.insert(id.to_string());
                 continue;
             };
@@ -822,13 +870,9 @@ fn discover_sessions_capped(
             {
                 seen_ids.insert(id.to_string());
                 sessions.push(session);
-            } else if desktop_session_is_hidden(&content) {
-                // Trusted (checked above) explicit hide or
-                // ShowIn restriction: claim the id so a
-                // lower-priority duplicate cannot resurrect
-                // it. Merely invalid files do not mask.
-                seen_ids.insert(id.to_string());
             }
+            // Invalid/hidden files already claimed the id
+            // above; they mask lower-priority duplicates.
         }
     }
     sessions.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
@@ -1939,5 +1983,32 @@ erin:x:1004:1004:Erin Other:/home/erin:/bin/bash\n";
             "differing duplicates poison, identical/GECOS-only keep first"
         );
         assert_eq!(users[1].display_name, "Erin");
+    }
+}
+
+#[cfg(test)]
+mod login2_tests {
+    use super::*;
+    #[test]
+    fn symlink_mask_and_interpreter_exec_refused() {
+        let base = std::env::temp_dir().join(format!("crabby-login2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let high = base.join("high");
+        let low = base.join("low");
+        std::fs::create_dir_all(&high).unwrap();
+        std::fs::create_dir_all(&low).unwrap();
+        std::fs::write(
+            low.join("foo.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Foo\nExec=/usr/bin/foo\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/dev/null", high.join("foo.desktop")).unwrap();
+        let sessions =
+            discover_sessions_in(&[(high, SessionKind::Wayland), (low, SessionKind::Wayland)]);
+        assert!(sessions.is_empty(), "symlink mask resurrects: {sessions:?}");
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(crate::live::parse_exec_argv("/bin/sh -c evil").is_err());
+        assert!(crate::live::parse_exec_argv("/usr/bin/python3 -c evil").is_err());
     }
 }

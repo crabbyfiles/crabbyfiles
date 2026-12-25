@@ -152,7 +152,7 @@ impl AgentApi {
             failed_attempts: lockout.consecutive_failures,
             accessibility_active: a11y.active_count(),
             power_confirmation_pending: power.confirmation_pending(now_unix),
-            preview_only: true,
+            preview_only: !controller.secure_entry_enabled(),
         })
     }
 
