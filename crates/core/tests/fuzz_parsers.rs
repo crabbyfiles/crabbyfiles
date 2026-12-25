@@ -1,8 +1,8 @@
 //! Deterministic mutation fuzzing of every parser that touches untrusted
 //! bytes: ZIP archive + inflate, the format-neutral archive dispatch
 //! (7z/RAR/TAR/TAR.GZ/xz/bzip2/zstd, issue #10), preview metadata
-//! (EXIF/ID3/FLAC/PDF/text), the foundation config parser, and the
-//! library/session sidecar parsers.
+//! (EXIF/ID3/FLAC/PDF/text), the WAV/RIFF header parser (issue #1039),
+//! the foundation config parser, and the library/session sidecar parsers.
 //!
 //! No external fuzzer: a seeded xorshift PRNG mutates valid seed inputs
 //! (bit flips, byte sets, truncations, insertions, chunk swaps) and asserts
@@ -17,7 +17,7 @@ use crabby_core::archive::{
 use crabby_core::library::{LibraryStore, Session};
 use crabby_core::preview::{
     detect_encoding, metadata_from_bytes, parse_exif, parse_flac, parse_id3v2, parse_pdf,
-    preview_hex, preview_text,
+    preview_hex, preview_text, wav_metadata,
 };
 use crabby_core::sevenzip::SevenZipWriter;
 use crabby_core::tar::{gzip, TarWriter};
@@ -356,6 +356,81 @@ fn exercise_archive(data: &[u8]) {
     if let Ok(entries) = list_archive(data) {
         for index in 0..entries.len().min(8) {
             let _ = read_archive_entry(data, index);
+        }
+    }
+}
+
+// ---- WAV (RIFF) header parser truncation/mutation coverage (issue #1039) ----
+//
+// fuzz_preview_parsers_never_panic mutates JPEG/ID3/FLAC/PDF seeds, so the
+// RIFF/WAVE chunk walker in preview::wav_metadata (and its metadata_from_bytes
+// dispatch) had no systematic coverage. These tests sweep every truncation
+// prefix of a valid WAV fixture and flip every header byte to 0x00 / 0xFF.
+
+/// Minimal valid WAV: RIFF/WAVE with a 16-byte fmt chunk (stereo, 44.1 kHz,
+/// 16-bit PCM) and a data chunk carrying two stereo sample frames.
+fn wav_seed() -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_slice(b"RIFF");
+    v.extend_from_slice(&0u32.to_le_bytes()); // RIFF size, patched below
+    v.extend_from_slice(b"WAVE");
+    v.extend_from_slice(b"fmt ");
+    v.extend_from_slice(&16u32.to_le_bytes());
+    v.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    v.extend_from_slice(&2u16.to_le_bytes()); // channels
+    v.extend_from_slice(&44_100u32.to_le_bytes());
+    v.extend_from_slice(&176_400u32.to_le_bytes()); // byte rate
+    v.extend_from_slice(&4u16.to_le_bytes()); // block align
+    v.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    v.extend_from_slice(b"data");
+    v.extend_from_slice(&4u32.to_le_bytes()); // data size
+    v.extend_from_slice(&[0x00, 0x40, 0x00, 0xC0]); // sample frames
+    let riff_size = (v.len() - 8) as u32;
+    v[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    v
+}
+
+/// Exercise the WAV header surface directly and through the metadata
+/// dispatch the preview pane uses. Some and None are both acceptable
+/// outcomes; panicking or hanging is not.
+fn exercise_wav(data: &[u8]) {
+    let _ = wav_metadata(data);
+    let _ = metadata_from_bytes(data);
+}
+
+#[test]
+fn wav_seed_is_valid() {
+    // Guard against the fixture silently stopping being the format it
+    // names, which would hollow out the sweep tests below.
+    let meta = wav_metadata(&wav_seed()).expect("WAV seed");
+    assert_eq!(meta.get("Sample rate"), Some("44100 Hz"));
+    assert_eq!(meta.get("Channels"), Some("2"));
+    assert!(metadata_from_bytes(&wav_seed()).is_some());
+}
+
+#[test]
+fn wav_header_every_truncation_never_panics() {
+    let seed = wav_seed();
+    for cut in 0..seed.len() {
+        exercise_wav(&seed[..cut]);
+    }
+    // Trailing garbage after a valid WAV must not disturb the walk either.
+    let mut padded = seed.clone();
+    padded.extend_from_slice(&[0xFF; 64]);
+    exercise_wav(&padded);
+}
+
+#[test]
+fn wav_header_single_byte_mutations_never_panics() {
+    let seed = wav_seed();
+    // The whole fixture is header-ish (48 bytes), so every byte gets the
+    // 0x00/0xFF flip treatment; chunk-length and RIFF-size fields are the
+    // interesting ones, but a payload byte flip must stay safe too.
+    for pos in 0..seed.len() {
+        for replacement in [0x00, 0xFF] {
+            let mut mutated = seed.clone();
+            mutated[pos] = replacement;
+            exercise_wav(&mutated);
         }
     }
 }

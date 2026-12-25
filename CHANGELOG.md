@@ -68,6 +68,15 @@ version (currently 0.2.0, pre-release).
   restores the default sliders, and the row plus the
   Explorer `appearance.density` mirror render the effective
   preset from the sliders.
+### Preview: WAV/RIFF header truncation + mutation tests (#1039)
+
+- Cover the RIFF/WAVE chunk walker in `preview::wav_metadata`: every
+  truncation prefix of a valid WAV fixture (with 0xFF padding tails)
+  and every header byte flipped to 0x00 and 0xFF must return cleanly
+  through `wav_metadata` and the `metadata_from_bytes` dispatch —
+  never panic, never hang. A seed-validity guard test pins the happy
+  path (channels, sample rate). Tests only; no production behavior or
+  dependency changes.
 
 ### Chief cycle 2026-12-25 09:41 EST: correctness fixes
 
