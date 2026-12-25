@@ -227,7 +227,7 @@ pub fn provider_rollup(events: &[Event]) -> Vec<ProviderStat> {
     // multi-MiB/control-bearing providers were cloned whole.
     // Empty provider is "(no provider)", distinct from a real
     // provider literally named "(unknown)".
-    for e in &events[..events.len().min(200_000)] {
+    for e in &events[events.len().saturating_sub(200_000)..] {
         // Internal sentinel key: display label "(no provider)"
         // must not merge with a real provider of that name.
         let (key, display) = if e.provider.trim().is_empty() {
@@ -409,8 +409,13 @@ pub fn summary_line(events: &[Event]) -> String {
             )
         })
         .unwrap_or_default();
+    let cap_note = if events.len() > 200_000 {
+        " (provider rollup: newest 200000 considered)"
+    } else {
+        ""
+    };
     format!(
-        "{} events · {} critical · {} errors · {} warnings{}",
+        "{} events · {} critical · {} errors · {} warnings{}{cap_note}",
         events.len(),
         get(Level::Critical),
         get(Level::Error),

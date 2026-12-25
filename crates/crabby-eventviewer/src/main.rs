@@ -2078,7 +2078,7 @@ fn validate_source_and_view(args: &Args) -> Result<(), String> {
                     name.len()
                 )
             })?;
-        if let Some(src) = &view.source {
+        for src in [&view.source, &view.filter.source].into_iter().flatten() {
             if !sources.iter().any(|s| &s.id == src) {
                 return Err(format!(
                     "saved view names unknown source (id_len={})",

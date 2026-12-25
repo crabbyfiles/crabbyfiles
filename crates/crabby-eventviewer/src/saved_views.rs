@@ -117,18 +117,18 @@ impl SavedView {
         // like `x sort=Severity` minted a second apparent sort=
         // field in list/agent output.
         format!(
-            "{:?}: source={:?} filter_source={:?} levels={} query={:?} provider={:?} sort={}",
+            "{:?}: source={:?} filter_source={:?} levels={} query={:?} provider={:?} sort={} from={:?} to={:?}",
             clean(&self.name, MAX_NAME),
-            clean(self.source.as_deref().unwrap_or("any"), MAX_FIELD),
-            clean(self.filter.source.as_deref().unwrap_or("any"), MAX_FIELD),
+            self.source.as_deref().map(|s| clean(s, MAX_FIELD)).unwrap_or_else(|| "<any>".into()),
+            self.filter.source.as_deref().map(|s| clean(s, MAX_FIELD)).unwrap_or_else(|| "<any>".into()),
             if levels.is_empty() {
                 "none".into()
             } else {
                 levels.join("+")
             },
             clean(&self.filter.query, MAX_FIELD),
-            clean(self.filter.provider.as_deref().unwrap_or("any"), MAX_FIELD),
-            self.sort.label(),
+            self.filter.provider.as_deref().map(|s| clean(s, MAX_FIELD)).unwrap_or_else(|| "<any>".into()),
+            self.sort.label(), self.filter.from_key, self.filter.to_key,
         )
     }
 }

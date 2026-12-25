@@ -179,7 +179,7 @@ pub fn infer_level(message: &str) -> Level {
     let m = bounded.to_ascii_lowercase();
     let has = |words: &[&str]| {
         words.iter().any(|w| {
-            if w.contains(' ') || w.ends_with(':') {
+            if w.contains(' ') || w.contains('-') || w.ends_with(':') {
                 m.contains(w)
             } else {
                 m.split(|c: char| !c.is_ascii_alphanumeric())
@@ -187,6 +187,18 @@ pub fn infer_level(message: &str) -> Level {
             }
         })
     };
+    let negated = [
+        "no error",
+        "not fatal",
+        "no failure",
+        "not critical",
+        "no warning",
+    ]
+    .iter()
+    .any(|p| m.contains(p));
+    if negated && !has(&["kernel panic", "segfault", "out of memory", "oom-kill"]) {
+        return Level::Info;
+    }
     if has(&[
         "kernel panic",
         "fatal",
@@ -498,6 +510,32 @@ pub fn discover_log_files(dir: &Path) -> Vec<Source> {
 /// Windows channel as System) and have the loader silently fall
 /// back to a different target than the id names. Errors are
 /// shape-only: raw id/detail values are never echoed.
+/// Canonical pseudo-filesystem check: lexical `..` and symlink
+/// retargeting must not smuggle /proc|/dev|/sys past first-component
+/// checks. Nonexistent paths are lexically normalized.
+pub fn is_pseudo_fs_path(path: &Path) -> bool {
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| {
+        let mut out = PathBuf::new();
+        for c in path.components() {
+            match c {
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                std::path::Component::CurDir => {}
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    });
+    matches!(
+        canon
+            .components()
+            .nth(1)
+            .and_then(|c| c.as_os_str().to_str()),
+        Some("proc" | "dev" | "sys")
+    )
+}
+
 pub fn validate_source(source: &Source) -> Result<(), String> {
     let bad = |what: &str| -> String {
         format!(
@@ -522,17 +560,30 @@ pub fn validate_source(source: &Source) -> Result<(), String> {
         if path.is_empty() || !Path::new(path).is_absolute() || source.detail != path {
             return Err(bad("file id/detail mismatch or non-absolute path"));
         }
-        // Kernel pseudo-filesystems are not log files:
-        // file:/proc/self/environ presented secrets as a log.
-        let first = Path::new(path)
-            .components()
-            .nth(1)
-            .and_then(|c| c.as_os_str().to_str());
-        if matches!(first, Some("proc" | "dev" | "sys")) {
+        if is_pseudo_fs_path(Path::new(path)) {
             return Err(bad("file source under a kernel pseudo-filesystem"));
         }
         Ok(())
     };
+    if source
+        .note
+        .chars()
+        .any(|c| c.is_control() || is_format_spoof_char(c))
+    {
+        return Err(bad("control/format characters in note"));
+    }
+    let fixed_label = match source.kind {
+        SourceKind::Journal => Some("System journal"),
+        SourceKind::Dmesg => Some("Kernel messages"),
+        SourceKind::Sample => Some("Sample data"),
+        SourceKind::MacUnifiedLog => Some("Unified log"),
+        _ => None,
+    };
+    if let Some(label) = fixed_label {
+        if source.label != label {
+            return Err(bad("fixed-kind label spoof"));
+        }
+    }
     // Fixed kinds pin label+detail too: a journal source
     // claiming detail=/var/log/auth.log is display spoofing.
     match source.kind {
@@ -736,13 +787,7 @@ fn load_log_file_inner(
     if limit == 0 || limit > 20_000 {
         return Err(format!("invalid load limit {limit} (1..=20000)"));
     }
-    // Kernel pseudo-filesystems are never log files.
-    if matches!(
-        path.components()
-            .nth(1)
-            .and_then(|c| c.as_os_str().to_str()),
-        Some("proc" | "dev" | "sys")
-    ) {
+    if is_pseudo_fs_path(path) {
         return Err("refusing log file under a kernel pseudo-filesystem".into());
     }
     use std::io::{Read, Seek, SeekFrom};
@@ -1951,7 +1996,32 @@ fn json_escape(s: &str) -> String {
 
 /// Export events in the given order (callers pass newest-first from
 /// [`query_events`], or oldest-first for a chronological file).
+pub const MAX_EXPORT_BYTES: usize = 16 * 1024 * 1024;
 pub fn export_events(events: &[&Event], format: ExportFormat) -> String {
+    // Total-output cap: per-field caps alone allow GiB strings.
+    let mut rows: Vec<&Event> = Vec::new();
+    let mut budget = MAX_EXPORT_BYTES;
+    for e in events {
+        let cost = e.time.len() + e.source.len() + e.provider.len() + e.message.len() + 64;
+        if cost > budget {
+            break;
+        }
+        budget -= cost;
+        rows.push(e);
+    }
+    let truncated = rows.len() < events.len();
+    let mut out = export_events_inner(&rows, format);
+    if truncated {
+        out.push_str(&format!(
+            "\n[export truncated: {} of {} events, {} byte cap]\n",
+            rows.len(),
+            events.len(),
+            MAX_EXPORT_BYTES
+        ));
+    }
+    out
+}
+fn export_events_inner(events: &[&Event], format: ExportFormat) -> String {
     match format {
         ExportFormat::Text => {
             events
@@ -2296,9 +2366,10 @@ impl AgentApi {
             allowed,
         });
         while self.audit.len() > AUDIT_CAP {
-            // Failure-first eviction: a denial flood must not
-            // evict the success evidence before it.
-            let idx = self.audit.iter().position(|a| a.allowed).unwrap_or(0);
+            // Denial-first eviction: a denial flood must not
+            // evict success evidence; successes only evict when
+            // the whole retained trail is successes.
+            let idx = self.audit.iter().position(|a| !a.allowed).unwrap_or(0);
             self.audit.remove(idx);
             self.audit_dropped = self.audit_dropped.saturating_add(1);
         }
@@ -2374,7 +2445,8 @@ impl AgentApi {
                 Ok(n)
             }
             Err(e) => {
-                // Raw errors can carry paths/stderr/secrets; audit shape only.
+                self.events.clear();
+                self.loaded_source = None;
                 self.record("load", format!("load failed ({} chars)", e.len()), false);
                 Err(e)
             }
@@ -5180,5 +5252,39 @@ mod event4_tests {
         let events = parse_mac_log_ndjson(&format!("{big}\n{ok}"), "mac:unified");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].message, "hello");
+    }
+}
+
+#[cfg(test)]
+mod event5_tests {
+    use super::*;
+    #[test]
+    fn pseudo_path_dotdot_and_label_spoof_refused() {
+        assert!(is_pseudo_fs_path(Path::new("/var/../proc/self/environ")));
+        let s = Source::new("journal", "evil", SourceKind::Journal, "journalctl -o json");
+        assert!(validate_source(&s).is_err());
+    }
+    #[test]
+    fn infer_level_hyphen_and_negation() {
+        assert_eq!(infer_level("oom-kill invoked"), Level::Critical);
+        assert_eq!(infer_level("no error found, not fatal"), Level::Info);
+    }
+    #[test]
+    fn export_total_cap_marker() {
+        let e = Event {
+            id: 1,
+            time: String::new(),
+            sort_key: 1,
+            level: Level::Info,
+            source: "s".into(),
+            provider: "p".into(),
+            pid: None,
+            message: "x".repeat(60_000),
+            raw: String::new(),
+        };
+        let rows: Vec<&Event> = (0..1000).map(|_| &e).collect();
+        let out = export_events(&rows, ExportFormat::Text);
+        assert!(out.len() <= MAX_EXPORT_BYTES + 200, "{}", out.len());
+        assert!(out.contains("export truncated"));
     }
 }

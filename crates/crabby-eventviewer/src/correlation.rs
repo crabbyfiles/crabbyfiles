@@ -80,7 +80,16 @@ fn sensitive_key(key: &str) -> bool {
         "mnemonic",
         "setcookie",
     ];
-    if EXACT.contains(&normalized.as_str()) {
+    if EXACT.contains(&normalized.as_str())
+        || normalized.ends_with("password")
+        || normalized.ends_with("passwords")
+        || normalized.ends_with("apikeys")
+        || (normalized.ends_with("code") && normalized.len() > 4)
+        || matches!(
+            normalized.as_str(),
+            "clientid" | "username" | "userid" | "login" | "recoverycode"
+        )
+    {
         return true;
     }
     const SEGMENTS: &[&str] = &[
@@ -270,6 +279,11 @@ fn redact_sensitive(input: &str) -> String {
                         // Cookie headers carry many name=value
                         // pairs separated by ';': redacting only
                         // the first pair leaked the rest.
+                        i = input[value_at..]
+                            .find('\n')
+                            .map(|at| value_at + at)
+                            .unwrap_or(input.len());
+                    } else if key.eq_ignore_ascii_case("authorization") {
                         i = input[value_at..]
                             .find('\n')
                             .map(|at| value_at + at)
