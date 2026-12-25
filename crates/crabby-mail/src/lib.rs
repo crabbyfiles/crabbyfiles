@@ -6982,10 +6982,24 @@ fn collect_parts(
     }
     .map(|f| sanitize_attachment_filename(&decode_header_value(&f)));
     let encoding = get_header(headers, "content-transfer-encoding");
-    let disposition_attachment = disposition
-        .trim()
-        .to_ascii_lowercase()
-        .starts_with("attachment");
+    // A duplicated Content-Disposition is refused whole
+    // by get_header (neither copy read), but that refusal
+    // must not fabricate the inline reading: falling
+    // back to "" would render/walk a part one copy
+    // called an attachment. Quarantine it as an
+    // attachment instead -- bytes preserved as a file,
+    // under no copy's filename -- in either order and
+    // even when the copies agree.
+    let disposition_duplicated = headers
+        .iter()
+        .filter(|h| h.name == "content-disposition")
+        .count()
+        > 1;
+    let disposition_attachment = disposition_duplicated
+        || disposition
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("attachment");
 
     if ctype.starts_with("multipart/") && depth < MAX_MIME_DEPTH && !disposition_attachment {
         if let Some(boundary) = param(&params, "boundary").filter(|b| valid_boundary(b)) {
@@ -16471,5 +16485,96 @@ mod address_list_corpus_912_tests {
         // fabricated into a mailbox.
         assert!(Address::parse(r"Maya \, Chen <maya@example.com>").is_none());
         assert!(Address::parse(r"Maya \; Chen <maya@example.com>").is_none());
+    }
+
+    /// Issue #912 follow-up: refusing a duplicated
+    /// `Content-Disposition` must not fabricate the
+    /// inline reading. `get_header` already refuses
+    /// both copies of the singleton, but
+    /// `collect_parts` read that refusal as `""` --
+    /// no disposition -- so a `text/html` part one
+    /// copy called an attachment (and another reader,
+    /// first- or last-wins, would keep as a file) was
+    /// rendered as the message's body HTML, with no
+    /// attachment at all: the refusal silently picked
+    /// the inline side. A duplicated disposition is
+    /// quarantined as an attachment instead, in
+    /// either order and even when the copies agree
+    /// (the duplicate-singleton rule): the bytes are
+    /// preserved as a file under no copy's filename,
+    /// never rendered or walked. A single inline or
+    /// attachment disposition keeps its reading.
+    #[test]
+    fn issue912_duplicate_content_disposition_quarantined_not_inline() {
+        // Duplicate disposition on an HTML part, in
+        // either order and agreeing: never body HTML,
+        // always one attachment carrying the bytes.
+        for raw in [
+            "From: a@example.com\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n\
+             --B\r\nContent-Type: text/plain\r\n\r\nsee attached\r\n\
+             --B\r\nContent-Type: text/html\r\n\
+             Content-Disposition: attachment; filename=\"evil.html\"\r\n\
+             Content-Disposition: inline\r\n\r\n<b>hi</b>\r\n--B--\r\n",
+            "From: a@example.com\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n\
+             --B\r\nContent-Type: text/plain\r\n\r\nsee attached\r\n\
+             --B\r\nContent-Type: text/html\r\n\
+             Content-Disposition: inline\r\n\
+             Content-Disposition: attachment; filename=\"evil.html\"\r\n\r\n\
+             <b>hi</b>\r\n--B--\r\n",
+            "From: a@example.com\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n\
+             --B\r\nContent-Type: text/plain\r\n\r\nsee attached\r\n\
+             --B\r\nContent-Type: text/html\r\n\
+             Content-Disposition: inline\r\n\
+             Content-Disposition: inline\r\n\r\n<b>hi</b>\r\n--B--\r\n",
+        ] {
+            let parsed = parse_mime_message(raw);
+            assert_eq!(parsed.body_text, "see attached", "input {raw:?}");
+            assert_eq!(parsed.body_html, None, "input {raw:?}");
+            assert_eq!(parsed.attachments.len(), 1, "input {raw:?}");
+            let att = &parsed.attachments[0];
+            // Neither copy's filename is trusted.
+            assert_eq!(att.filename, "attachment", "input {raw:?}");
+            assert_eq!(att.content_type, "text/html", "input {raw:?}");
+            assert_eq!(att.data, b"<b>hi</b>", "input {raw:?}");
+        }
+
+        // Duplicate disposition on a multipart part:
+        // the part is preserved whole as an attachment,
+        // never walked into body text one copy's
+        // inline reading would have produced.
+        let parsed = parse_mime_message(
+            "From: a@example.com\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n\
+             --B\r\nContent-Type: multipart/alternative; boundary=C\r\n\
+             Content-Disposition: attachment\r\n\
+             Content-Disposition: inline\r\n\r\n\
+             --C\r\nContent-Type: text/plain\r\n\r\ninner text\r\n--C--\r\n--B--\r\n",
+        );
+        assert_eq!(parsed.body_text, "");
+        assert_eq!(parsed.body_html, None);
+        assert_eq!(parsed.attachments.len(), 1);
+        assert_eq!(parsed.attachments[0].content_type, "multipart/alternative");
+        assert!(
+            String::from_utf8_lossy(&parsed.attachments[0].data).contains("inner text"),
+            "multipart bytes preserved: {:?}",
+            parsed.attachments[0].data
+        );
+
+        // Pins: a single disposition keeps its exact
+        // reading -- inline HTML renders, attachment
+        // HTML is a file under its filename.
+        let parsed = parse_mime_message(
+            "From: a@example.com\r\nContent-Type: text/html\r\n\
+             Content-Disposition: inline\r\n\r\n<b>hi</b>",
+        );
+        assert_eq!(parsed.body_html.as_deref(), Some("<b>hi</b>"));
+        assert!(parsed.attachments.is_empty());
+        let parsed = parse_mime_message(
+            "From: a@example.com\r\nContent-Type: text/html\r\n\
+             Content-Disposition: attachment; filename=\"page.html\"\r\n\r\n<b>hi</b>",
+        );
+        assert_eq!(parsed.body_html, None);
+        assert_eq!(parsed.attachments.len(), 1);
+        assert_eq!(parsed.attachments[0].filename, "page.html");
+        assert_eq!(parsed.attachments[0].data, b"<b>hi</b>");
     }
 }
