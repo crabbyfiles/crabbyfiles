@@ -6,6 +6,23 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief cycle 2026-12-25 06:41 EST: parser/transaction hardening
+
+- Core: nested markup (declarations, DOCTYPEs, elements, bracket
+  sections) spelled inside a plist DTD markup declaration is stepped
+  over whole; fake entities/arrays inside it declare/harvest nothing
+  and brackets inside it no longer desync the DOCTYPE skip.
+- Browser: small-form plus/equals/dollar host spellings
+  (U+FE62/U+FE66/U+FE69) canonicalize like their ASCII/fullwidth
+  forms; forbidden small-form neighbours stay refused.
+- Mail: a display tag beside a quoted phrase parses in mailbox
+  names and group labels (#912 corpus, stays open).
+- Office: autocorrect, subtotals, and what-if books gain whole-book
+  validation and clone-and-commit mutations; decode/save refuse
+  invalid books, including credential-bearing entries.
+- Settings editor: fullwidth sign (U+FF0D/U+FF0B) number payloads
+  import; string/list payloads stay byte-exact.
+
 ### Chief cycle 2026-12-25 05:11 EST: parser/transaction hardening
 
 - Core: a comment, processing instruction, or conditional section
