@@ -2094,11 +2094,33 @@ pub fn hash_file(path: &Path) -> Result<FileHash, String> {
     // stream forever, and a directory is a caller error. The
     // opened handle is re-checked so a swap between stat and
     // open cannot change the file type under us.
-    let md = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if !md.is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
+    // Symlinks are refused, not followed: restore/verify hash
+    // the stored path, and hashing through a swapped-in link
+    // would vouch for the link target's bytes while the later
+    // move/delete acts on the link path. O_NOFOLLOW closes the
+    // stat-to-open swap race on unix.
+    let md = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if md.file_type().is_symlink() || !md.is_file() {
+        return Err(format!(
+            "{} is not a regular file (symlinks are not hashed; hash the target directly)",
+            path.display()
+        ));
     }
-    let mut f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0o400_000); // O_NOFOLLOW
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0100); // O_NOFOLLOW
+    }
+    let mut f = opts
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     if !f.metadata().map(|m| m.is_file()).unwrap_or(false) {
         return Err(format!("{} is not a regular file", path.display()));
     }
@@ -3052,20 +3074,47 @@ impl QuarantineStore {
             // Re-check after creating parents (a parent symlink
             // into a system dir is judged canonically now).
             quarantine_guard(&original)?;
-            // No-clobber move: hard-link fails if the destination
-            // appeared in the meantime, unlike rename. Fall back
-            // to a create_new copy cross-device.
-            if std::fs::hard_link(&stored, &original).is_ok() {
-                std::fs::remove_file(&stored).map_err(|err| format!("restore cleanup: {err}"))?;
-            } else {
+            // Copy from a no-follow handle, never hard-link by
+            // path: a stored-path swap between the hash check
+            // above and a path-based link would restore (and
+            // then delete) a different file than the one whose
+            // hash was verified. The copy re-hashes as it goes,
+            // so the restored bytes are the verified bytes, and
+            // the stored path is only removed if it still names
+            // the inode we copied from.
+            {
                 if std::fs::symlink_metadata(&original).is_ok() {
                     return Err(format!(
                         "{} already exists; not overwriting it",
                         original.display()
                     ));
                 }
-                let mut src =
-                    std::fs::File::open(&stored).map_err(|err| format!("restore open: {err}"))?;
+                let mut src_opts = std::fs::OpenOptions::new();
+                src_opts.read(true);
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    src_opts.custom_flags(0o400_000); // O_NOFOLLOW
+                }
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    src_opts.custom_flags(0x0100); // O_NOFOLLOW
+                }
+                let mut src = src_opts
+                    .open(&stored)
+                    .map_err(|err| format!("restore open: {err}"))?;
+                if !src.metadata().map(|m| m.is_file()).unwrap_or(false) {
+                    return Err(format!(
+                        "quarantined file {} is not a regular file; refusing to restore",
+                        stored.display()
+                    ));
+                }
+                #[cfg(unix)]
+                let src_id = {
+                    use std::os::unix::fs::MetadataExt;
+                    src.metadata().map(|m| (m.dev(), m.ino())).ok()
+                };
                 let mut opts = std::fs::OpenOptions::new();
                 opts.write(true).create_new(true);
                 #[cfg(unix)]
@@ -3078,6 +3127,7 @@ impl QuarantineStore {
                     .map_err(|err| format!("restore create: {err}"))?;
                 let copy_result = (|| -> Result<(), String> {
                     let mut hasher = foundation::crypto::Sha256::new();
+                    let mut copied = 0u64;
                     let mut buf = [0u8; 64 * 1024];
                     loop {
                         let n = src
@@ -3087,12 +3137,15 @@ impl QuarantineStore {
                             break;
                         }
                         hasher.update(&buf[..n]);
+                        copied = copied.saturating_add(n as u64);
                         dst.write_all(&buf[..n])
                             .map_err(|err| format!("restore copy: {err}"))?;
                     }
                     dst.sync_all()
                         .map_err(|err| format!("restore sync: {err}"))?;
-                    if hex(&hasher.finalize()) != self.entries[idx].sha256 {
+                    if hex(&hasher.finalize()) != self.entries[idx].sha256
+                        || copied != self.entries[idx].size
+                    {
                         return Err(
                             "restored copy failed hash verification; entry stays held".into()
                         );
@@ -3101,11 +3154,30 @@ impl QuarantineStore {
                 })();
                 if let Err(e) = copy_result {
                     drop(dst);
+                    drop(src);
                     // Only the file we just created is removed.
                     let _ = std::fs::remove_file(&original);
                     return Err(e);
                 }
                 drop(dst);
+                drop(src);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let still_ours = match (src_id, std::fs::symlink_metadata(&stored)) {
+                        (Some(id), Ok(m)) => {
+                            !m.file_type().is_symlink() && (m.dev(), m.ino()) == id
+                        }
+                        _ => false,
+                    };
+                    if !still_ours {
+                        return Err(format!(
+                            "restored verified bytes to {}, but {} changed during restore; not deleting it, entry stays held",
+                            original.display(),
+                            stored.display()
+                        ));
+                    }
+                }
                 std::fs::remove_file(&stored).map_err(|err| format!("restore cleanup: {err}"))?;
             }
             let _ = sync_parent_dir(&original);
@@ -4427,7 +4499,31 @@ pub fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
             check_render_destination(dest)?;
         }
     }
-    std::fs::write(dest, png).map_err(|e| format!("write screenshot png: {e}"))
+    // O_NOFOLLOW at open: the destination check above and a
+    // plain fs::write leave a swap-to-symlink race that would
+    // write the PNG through a link onto its target.
+    use std::io::Write as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0o400_000); // O_NOFOLLOW
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0100); // O_NOFOLLOW
+    }
+    let mut file = opts
+        .open(dest)
+        .map_err(|e| format!("write screenshot png: {e}"))?;
+    if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return Err("render destination is not a regular file".into());
+    }
+    file.write_all(png)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("write screenshot png: {e}"))
 }
 
 /// In-memory audit retention cap (oldest dropped, counted).
@@ -5162,6 +5258,22 @@ mod tests {
         let r = scan_file(&f, &ScanEngine::Unavailable).unwrap();
         assert!(matches!(r.verdict, ScanVerdict::NotScanned { .. }));
         assert!(r.verdict.label().contains("Not scanned"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hash_file_refuses_symlink_instead_of_hashing_target() {
+        let dir = std::env::temp_dir().join(format!("crabby-sec-hashlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.bin");
+        std::fs::write(&target, b"abc").unwrap();
+        let link = dir.join("link.bin");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(hash_file(&link).is_err());
+        assert!(scan_file(&link, &ScanEngine::Unavailable).is_err());
+        assert!(hash_file(&target).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

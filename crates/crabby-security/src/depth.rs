@@ -1207,19 +1207,42 @@ impl PersistedState {
                 dir.display()
             ));
         }
+        // A pre-existing directory we did not create is only
+        // tightened when it is recognizably ours (the default
+        // `crabby-security` state dir). Pointing
+        // CRABBY_SECURITY_HOME at $HOME (or any shared folder)
+        // must not chmod that folder 0700 as a side effect;
+        // the state files themselves are staged 0600. A
+        // An other-writable non-designated directory is
+        // refused outright: any local user could swap state
+        // files there. (Group-writable alone is left alone:
+        // the files are 0600 and group-writable umasks are
+        // common on otherwise-private homes.)
+        let dir_existed = std::fs::symlink_metadata(dir).is_ok();
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         #[cfg(unix)]
         {
-            // Only chmod a real directory: following a symlinked
-            // state dir to chmod its target would be a surprise.
-            let is_real_dir = std::fs::symlink_metadata(dir)
-                .map(|m| m.is_dir() && !m.file_type().is_symlink())
-                .unwrap_or(false);
-            if is_real_dir {
-                use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::fs::PermissionsExt;
+            let md = std::fs::symlink_metadata(dir)
+                .map_err(|e| format!("cannot stat {}: {e}", dir.display()))?;
+            if !md.is_dir() || md.file_type().is_symlink() {
+                return Err(format!(
+                    "state directory {} is not a real directory; refusing to write security state there",
+                    dir.display()
+                ));
+            }
+            let designated = dir
+                .file_name()
+                .is_some_and(|n| n == "crabby-security" || n == "quarantine");
+            if !dir_existed || designated {
                 std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
                     .map_err(|e| format!("cannot make {} private: {e}", dir.display()))?;
+            } else if md.permissions().mode() & 0o002 != 0 {
+                return Err(format!(
+                    "state directory {} is other-writable; refusing to write security state there",
+                    dir.display()
+                ));
             }
         }
         let _save_lock = SaveLock::acquire(dir)?;
@@ -2114,5 +2137,38 @@ mod proof163_tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn save_does_not_chmod_arbitrary_preexisting_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let base =
+            std::env::temp_dir().join(format!("crabby-sec-state-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        // Non-designated pre-existing dir (e.g. CRABBY_SECURITY_HOME=$HOME):
+        // save must not chmod it 0700.
+        let shared = base.join("shared-home");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+        PersistedState::default().save(&shared).unwrap();
+        assert_eq!(
+            std::fs::metadata(&shared).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        // Other-writable non-designated dir is refused.
+        let open = base.join("open-home");
+        std::fs::create_dir_all(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(PersistedState::default().save(&open).is_err());
+        // Designated dir is tightened even when pre-existing.
+        let designated = base.join("crabby-security");
+        std::fs::create_dir_all(&designated).unwrap();
+        std::fs::set_permissions(&designated, std::fs::Permissions::from_mode(0o755)).unwrap();
+        PersistedState::default().save(&designated).unwrap();
+        assert_eq!(
+            std::fs::metadata(&designated).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
