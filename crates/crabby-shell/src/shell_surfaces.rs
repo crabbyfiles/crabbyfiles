@@ -8725,6 +8725,17 @@ impl AppsState {
                 ));
             }
         }
+        // Same for the other extra field: offline storage
+        // for an app that is not in inventory claims stored
+        // bytes for a ghost app (storing it is refused the
+        // same way), so a hand-edited file cannot load it.
+        for app_id in state.offline_bytes.keys() {
+            if state.inventory.get(app_id).is_none() {
+                return Err(format!(
+                    "apps state refused: offline storage points at unlisted app {app_id}"
+                ));
+            }
+        }
         let report = state.settings.validate(&state.inventory);
         if !report.is_valid() {
             return Err(format!("apps state refused: {:?}", report.errors));
@@ -21008,6 +21019,78 @@ mod proof6_tests {
         assert!(
             NetworkState::parse_checked(&bad.to_text()).is_err(),
             "always-on with no desired VPN must not round-trip"
+        );
+    }
+
+    #[test]
+    fn offline_storage_requires_a_listed_app_on_load() {
+        // Per-app offline storage is an extra Apps surface
+        // field outside model validation. Storing it for an
+        // app that is not in inventory is refused, and the
+        // sibling extra fields (aliases, default slots)
+        // refuse to load when they point at an unlisted app,
+        // but a hand-edited file could load offline storage
+        // for a ghost app: state rows then claimed stored
+        // bytes for an app that does not exist here.
+        let mut apps = AppsSurface::in_memory();
+        let out = apps.apply(
+            AppsAction::SetOfflineBytes {
+                app_id: "org.example.ghost".into(),
+                bytes: 4096,
+            },
+            true,
+        );
+        assert!(refused(&out), "{}", out.message);
+        assert!(apps.state.offline_bytes.is_empty());
+        // A listed app stores and round-trips normally, and
+        // clearing it back to zero removes the row.
+        assert!(apps
+            .apply(
+                AppsAction::RegisterApp {
+                    app: Box::new(InstalledApp::new(
+                        "org.example.notes",
+                        "Example Notes",
+                        "notes %U",
+                    )),
+                },
+                true,
+            )
+            .is_applied());
+        assert!(apps
+            .apply(
+                AppsAction::SetOfflineBytes {
+                    app_id: "org.example.notes".into(),
+                    bytes: 4096,
+                },
+                true,
+            )
+            .is_applied());
+        let loaded = AppsState::parse_checked(&apps.state.to_text())
+            .expect("listed app offline storage round-trips");
+        assert_eq!(
+            loaded.offline_bytes.get("org.example.notes"),
+            Some(&4096)
+        );
+        assert!(apps
+            .apply(
+                AppsAction::SetOfflineBytes {
+                    app_id: "org.example.notes".into(),
+                    bytes: 0,
+                },
+                false,
+            )
+            .is_applied());
+        assert!(apps.state.offline_bytes.is_empty());
+        // Contradictory persisted state refuses to load,
+        // like an alias or slot pointing at an unlisted app.
+        let mut bad = AppsState::default();
+        bad.offline_bytes
+            .insert("org.example.ghost".into(), 4096);
+        let err = AppsState::parse_checked(&bad.to_text())
+            .expect_err("offline storage for an unlisted app must not round-trip");
+        assert!(
+            err.contains("org.example.ghost"),
+            "refusal names the unlisted app: {err}"
         );
     }
 
