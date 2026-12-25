@@ -178,10 +178,24 @@ impl ConfigValue {
                 }
                 // %00 is the empty-item marker to_text emits;
                 // legacy empty items around separators (and
-                // bare `list:` above) keep their meaning.
+                // bare `list:` above) keep their meaning. The
+                // separator's fullwidth form U+FF5C and the
+                // marker's fullwidth/small percent
+                // (U+FF05/U+FE6A) are the same framing typed
+                // with CJK input: esc() percent-encodes those
+                // variant characters in item data, so a bare
+                // variant here is never an own export's data
+                // and folding it cannot merge/split a value
+                // that round-tripped.
                 let items: Vec<String> = rest
-                    .split('|')
-                    .map(|i| if i == "%00" { String::new() } else { unesc(i) })
+                    .split(['|', '\u{ff5c}'])
+                    .map(|i| {
+                        if matches!(i, "%00" | "\u{ff05}00" | "\u{fe6a}00") {
+                            String::new()
+                        } else {
+                            unesc(i)
+                        }
+                    })
                     .collect();
                 if items.len() > MAX_LIST_ITEMS {
                     return None;
@@ -638,7 +652,19 @@ fn strip_scalar_comment(rest: &str) -> &str {
 }
 
 fn esc(s: &str) -> String {
+    // The fullwidth/small framing variants inside payload
+    // data (list separator U+FF5C, escape percent
+    // U+FF05/U+FE6A) percent-encode to their UTF-8
+    // percent form, after the literal-`%` escape so the
+    // encoding's own percents stay framing: an own export
+    // then never carries a bare variant, so import may
+    // fold a bare one as framing (separator/marker/escape
+    // introducer) without splitting or rewriting a value
+    // that round-tripped.
     s.replace('%', "%25")
+        .replace('\u{ff5c}', "%EF%BD%9C")
+        .replace('\u{ff05}', "%EF%BC%85")
+        .replace('\u{fe6a}', "%EF%B9%AA")
         .replace('|', "%7C")
         .replace('\n', "%0A")
         .replace('\r', "%0D")
@@ -646,20 +672,65 @@ fn esc(s: &str) -> String {
 }
 
 fn unesc(s: &str) -> String {
+    // Single left-to-right pass: a decoded escape is never
+    // rescanned, so `%257C` stays the literal `%7C` and an
+    // encoded variant (`%EF%BC%85` for U+FF05) followed by
+    // `25` in the value cannot re-form a variant escape.
     // Lowercase hex is the same escape (`%7c` for `|`):
     // esc() escapes a literal `%` to `%25`, so a literal
     // `%7c` in a value arrives as `%257c` and the lowercase
-    // forms cannot be mistaken for data. They decode
-    // before `%25`, exactly like the uppercase forms, and
-    // `%0d`/`%0a` land on the same refused control chars.
-    s.replace("%09", "\t")
-        .replace("%0D", "\r")
-        .replace("%0d", "\r")
-        .replace("%0A", "\n")
-        .replace("%0a", "\n")
-        .replace("%7C", "|")
-        .replace("%7c", "|")
-        .replace("%25", "%")
+    // forms cannot be mistaken for data; `%0d`/`%0a` land
+    // on the same refused control chars. The escape
+    // introducer's fullwidth/small forms (U+FF05/U+FE6A,
+    // CJK input like the other framing) introduce the
+    // same codes; before no known code they are data and
+    // stay byte-exact, as does an unknown ASCII escape.
+    // Only the three UTF-8 percent sequences esc() emits
+    // decode back to their variant character; any other
+    // percent sequence stays literal.
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(c) = rest.chars().next() {
+        if matches!(c, '%' | '\u{ff05}' | '\u{fe6a}') {
+            let after = &rest[c.len_utf8()..];
+            let decoded = if c == '%' {
+                [
+                    ("EF%BD%9C", '\u{ff5c}'),
+                    ("ef%bd%9c", '\u{ff5c}'),
+                    ("EF%BC%85", '\u{ff05}'),
+                    ("ef%bc%85", '\u{ff05}'),
+                    ("EF%B9%AA", '\u{fe6a}'),
+                    ("ef%b9%aa", '\u{fe6a}'),
+                ]
+                .iter()
+                .find_map(|(seq, ch)| after.strip_prefix(seq).map(|tail| (*ch, tail)))
+            } else {
+                None
+            }
+            .or_else(|| {
+                [
+                    ("09", '\t'),
+                    ("0D", '\r'),
+                    ("0d", '\r'),
+                    ("0A", '\n'),
+                    ("0a", '\n'),
+                    ("7C", '|'),
+                    ("7c", '|'),
+                    ("25", '%'),
+                ]
+                .iter()
+                .find_map(|(seq, ch)| after.strip_prefix(seq).map(|tail| (*ch, tail)))
+            });
+            if let Some((ch, tail)) = decoded {
+                out.push(ch);
+                rest = tail;
+                continue;
+            }
+        }
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
 }
 
 /// Page preferences rendered as the Registry Editor rows.
@@ -2565,6 +2636,139 @@ mod tests {
         .unwrap();
         assert!(!settings.show_protected, "duplicate wrapper flipped pref");
         assert_eq!(skipped, 1);
+    }
+
+    #[test]
+    fn chief0841_list_separator_escape_percent_variant_round_trip() {
+        // Every framing punctuation character now folds its
+        // fullwidth/small form — `=`/`:`/`#`/`;`, the path's
+        // `.`/`-`/`_`, the number sign — except the two
+        // inside the payload encoding itself: the list
+        // separator `|` (fullwidth U+FF5C) and the escape
+        // introducer `%` (fullwidth U+FF05, small U+FE6A),
+        // typed/pasted with CJK input like the other
+        // framing. `list:a｜b` merged into one item and
+        // `str:x％7Cy` kept the escape literal, silently
+        // changing the value at skipped == 0. These two sit
+        // in payload position, where the variant can also
+        // be data, so folding alone would break round-trip:
+        // esc() must percent-encode the variant characters
+        // themselves (their UTF-8 percent form) so an own
+        // export never carries a bare variant, exactly as
+        // esc() escaping a literal `%` makes lowercase hex
+        // unambiguous. A variant percent before no known
+        // escape code is data and stays byte-exact below.
+        let (settings, skipped) = ConfigEditorSettings::from_text_counted(
+            "config_editor.show_protected=false\n\
+             ui.recent=list:a\u{ff5c}b|c\n\
+             ui.note=str:x\u{ff05}7Cy\u{ff05}25z\n\
+             ui.tab=str:a\u{fe6a}09b\n\
+             ui.empty=list:\u{ff05}00|a\n\
+             ui.bare=str:100\u{ff05} done\u{fe6a}",
+        )
+        .unwrap();
+        assert_eq!(
+            skipped, 0,
+            "variant separator/percent lines counted corrupt"
+        );
+        assert!(!settings.show_protected);
+        assert_eq!(
+            settings.tree.get("ui.recent"),
+            Some(&ConfigValue::List(vec!["a".into(), "b".into(), "c".into()])),
+            "fullwidth list separator merged items"
+        );
+        assert_eq!(
+            settings.tree.get("ui.note"),
+            Some(&ConfigValue::Str("x|y%z".into())),
+            "fullwidth escape percent kept literal"
+        );
+        assert_eq!(
+            settings.tree.get("ui.tab"),
+            Some(&ConfigValue::Str("a\tb".into())),
+            "small escape percent kept literal"
+        );
+        assert_eq!(
+            settings.tree.get("ui.empty"),
+            Some(&ConfigValue::List(vec![String::new(), "a".into()])),
+            "variant empty-item marker not recognized"
+        );
+        assert_eq!(
+            settings.tree.get("ui.bare"),
+            Some(&ConfigValue::Str("100\u{ff05} done\u{fe6a}".into())),
+            "bare variant percent is data, not framing"
+        );
+        // Own exports stay byte-exact: values literally
+        // holding the variants (or the percent text esc()
+        // encodes them to) survive export -> import, and
+        // the export carries no bare variant to re-fold.
+        let mut tree = ConfigTree::default();
+        tree.set(
+            "ui.note",
+            ConfigValue::Str("a\u{ff5c}b\u{ff05}7C\u{fe6a}25".into()),
+        )
+        .unwrap();
+        tree.set(
+            "ui.recent",
+            ConfigValue::List(vec![
+                "x\u{ff5c}y".into(),
+                "\u{ff05}00".into(),
+                String::new(),
+                "\u{fe6a}".into(),
+            ]),
+        )
+        .unwrap();
+        tree.set(
+            "ui.literal",
+            ConfigValue::Str("%EF%BD%9C %EF%BC%85 %EF%B9%AA".into()),
+        )
+        .unwrap();
+        let exported = tree.export();
+        assert!(
+            !exported.contains(['\u{ff5c}', '\u{ff05}', '\u{fe6a}']),
+            "export carries a bare variant: {exported:?}"
+        );
+        let (back, skipped) = ConfigTree::import(&exported).unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(back.entries, tree.entries, "variant values not byte-exact");
+        // Tolerance must not become a bypass: a duplicate
+        // still counts (first wins), protected/reserved
+        // lines still refuse, and near-misses stay data —
+        // the broken bar U+00A6 has no decomposition to
+        // `|`, and a variant percent before an unknown
+        // code (`％41`) is not an escape.
+        let (tree, skipped) = ConfigTree::import(
+            "ui.recent=list:a\u{ff5c}b\n\
+             ui.recent=list:c|d\n\
+             system.version=list:a\u{ff5c}b\n\
+             config_editor.show_protected.x=str:a\u{ff05}7Cb\n\
+             ui.a=str:%41\n\
+             ui.b=list:a\u{a6}b\n\
+             ui.c=str:a\u{ff05}41b",
+        )
+        .unwrap();
+        assert_eq!(
+            tree.get("ui.recent"),
+            Some(&ConfigValue::List(vec!["a".into(), "b".into()])),
+            "duplicate overrode the first value"
+        );
+        assert_eq!(tree.get("system.version"), None);
+        assert_eq!(
+            tree.get("ui.a"),
+            Some(&ConfigValue::Str("%41".into())),
+            "unknown escape decoded"
+        );
+        assert_eq!(
+            tree.get("ui.b"),
+            Some(&ConfigValue::List(vec!["a\u{a6}b".into()])),
+            "broken bar split the item"
+        );
+        assert_eq!(
+            tree.get("ui.c"),
+            Some(&ConfigValue::Str("a\u{ff05}41b".into())),
+            "variant percent before unknown code folded"
+        );
+        assert_eq!(tree.entries.len(), 4);
+        assert_eq!(skipped, 3);
     }
 
     #[test]
