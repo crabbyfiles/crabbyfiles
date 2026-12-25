@@ -7898,8 +7898,19 @@ impl UpdateState {
                         if f.len() != 4 || !matches!(f[1], "driver" | "optional") {
                             return Err(format!("update state refused: bad optional row {v:?}"));
                         }
+                        // The logical key rides inside the indexed
+                        // row, so duplicate-key refusal on the file
+                        // keys cannot see two rows for one id;
+                        // registering refuses a listed id and
+                        // selecting reads the first match.
+                        let id = clean18("update", "optional id", &unesc18(f[0])?, 128)?;
+                        if state.optional.iter().any(|o| o.id == id) {
+                            return Err(format!(
+                                "update state refused: duplicate optional update {id:?}"
+                            ));
+                        }
                         state.optional.push(OptionalUpdate {
-                            id: clean18("update", "optional id", &unesc18(f[0])?, 128)?,
+                            id,
                             kind: f[1].to_string(),
                             title: clean18("update", "optional title", &unesc18(f[2])?, 160)?,
                             selected: bool18("update", k, f[3])?,
@@ -8877,6 +8888,17 @@ impl AppsState {
                 ));
             }
         }
+        // Same for the other extra field: offline storage
+        // for an app that is not in inventory claims stored
+        // bytes for a ghost app (storing it is refused the
+        // same way), so a hand-edited file cannot load it.
+        for app_id in state.offline_bytes.keys() {
+            if state.inventory.get(app_id).is_none() {
+                return Err(format!(
+                    "apps state refused: offline storage points at unlisted app {app_id}"
+                ));
+            }
+        }
         let report = state.settings.validate(&state.inventory);
         if !report.is_valid() {
             return Err(format!("apps state refused: {:?}", report.errors));
@@ -9564,7 +9586,16 @@ impl DisplayState {
                     _ if rest.starts_with("graphics.") => {
                         let app = &rest["graphics.".len()..];
                         validate_app_id(app).map_err(|e| format!("display state refused: {e}"))?;
-                        if !matches!(v.as_str(), "power-saving" | "high-performance" | "default") {
+                        // "default" means no stored preference
+                        // (setting it removes the row), so an
+                        // explicit default row claims a stored
+                        // preference that does not exist.
+                        if v == "default" {
+                            return Err(format!(
+                                "display state refused: graphics preference for {app} is default, which is not a stored row"
+                            ));
+                        }
+                        if !matches!(v.as_str(), "power-saving" | "high-performance") {
                             return Err(format!(
                                 "display state refused: unknown graphics preference {v:?}"
                             ));
@@ -10374,8 +10405,17 @@ impl AccountsState {
                                 "accounts state refused: bad work/school row {v:?} (connected needs a provider leg)"
                             ));
                         }
+                        // Adding refuses an already-listed label;
+                        // two loaded rows for one label would
+                        // contradict each other.
+                        let label = clean18("accounts", "work/school label", &unesc18(f[0])?, 64)?;
+                        if state.work_school.iter().any(|(l, _, _)| *l == label) {
+                            return Err(format!(
+                                "accounts state refused: duplicate work/school account {label:?}"
+                            ));
+                        }
                         state.work_school.push((
-                            clean18("accounts", "work/school label", &unesc18(f[0])?, 64)?,
+                            label,
                             clean18("accounts", "work/school domain", &unesc18(f[1])?, 128)?,
                             f[2].to_string(),
                         ));
@@ -11172,8 +11212,17 @@ impl PersonalizationState {
                             "personalization state refused: bad saved theme {v:?}"
                         ));
                     }
+                    // Saving replaces a same-name theme and
+                    // applying reads the first match, so two
+                    // loaded rows for one name contradict.
+                    let name = clean18("personalization", "saved theme name", &unesc18(f[0])?, 64)?;
+                    if state.saved_themes.iter().any(|t| t.name == name) {
+                        return Err(format!(
+                            "personalization state refused: duplicate saved theme {name:?}"
+                        ));
+                    }
                     state.saved_themes.push(SavedTheme19 {
-                        name: clean18("personalization", "saved theme name", &unesc18(f[0])?, 64)?,
+                        name,
                         theme: ThemeMode::parse(f[1]).ok_or_else(|| {
                             format!("personalization state refused: bad theme {:?}", f[1])
                         })?,
@@ -11193,6 +11242,17 @@ impl PersonalizationState {
                     let source = unesc18(f[1])?;
                     parse_wallpaper19(&source)
                         .map_err(|e| format!("personalization state refused: {e}"))?;
+                    // Setting replaces a monitor's row; two
+                    // loaded rows for one monitor contradict.
+                    if state
+                        .per_monitor_wallpaper
+                        .iter()
+                        .any(|(m, _)| *m == monitor)
+                    {
+                        return Err(format!(
+                            "personalization state refused: duplicate monitor wallpaper {monitor:?}"
+                        ));
+                    }
                     state.per_monitor_wallpaper.push((monitor, source));
                 }
                 _ => {
@@ -11985,6 +12045,21 @@ impl NetworkState {
                 _ => return Err(format!("network state refused: unknown key surface.{k}")),
             }
         }
+        // The extra mobile-data field is outside model
+        // validation; apply the same airplane rule the model
+        // applies to Wi-Fi/hotspot so a hand-edited file cannot
+        // load cellular stored on under airplane mode.
+        if state.settings.airplane_mode && state.mobile_data_enabled {
+            return Err(
+                "network state refused: mobile data cannot be on while airplane mode is on".into(),
+            );
+        }
+        // Same for the other extra field: always-on with no
+        // desired VPN profile claims protection with nothing
+        // for the host leg to keep up.
+        if state.vpn_always_on && state.settings.desired_vpn.is_none() {
+            return Err("network state refused: VPN always-on needs a desired VPN profile".into());
+        }
         Ok(state)
     }
 }
@@ -12342,6 +12417,19 @@ impl NetworkSurface {
             NetworkAction::SetMobileData { on } => {
                 if *on && !allow_loosen {
                     return Err(refuse_loosen("network", "mobile data enable"));
+                }
+                // Cellular is a radio airplane mode suppresses
+                // (turning airplane mode on clears it above, and
+                // Wi-Fi/hotspot stored on under it fail model
+                // validation). This extra field bypasses that
+                // validation, so refuse here like Bluetooth in
+                // core Settings instead of storing a preference
+                // that resurrects when airplane mode ends.
+                // Wi-Fi remains the documented airplane exit.
+                if *on && next.settings.airplane_mode {
+                    return Err(SurfaceOutcome::refused(
+                        "mobile data refused: suppressed by airplane mode; turn airplane mode off first",
+                    ));
                 }
                 next.mobile_data_enabled = *on;
                 Ok(format!("mobile data stored: {on} (modem host leg owed)"))
@@ -12800,6 +12888,19 @@ impl NetworkSurface {
                     .join("; ")
             ));
         }
+        // Extra-field invariant model validation cannot see:
+        // always-on needs a desired VPN to keep up. Checking
+        // the whole next state covers turning always-on on
+        // with none chosen and clearing/removing the desired
+        // profile under it, instead of orphaning the flag or
+        // silently weakening it.
+        if next.vpn_always_on && next.settings.desired_vpn.is_none() {
+            return SurfaceOutcome::refused(
+                "network write refused: VPN always-on needs a desired VPN profile; \
+                 choose a desired VPN first, or turn VPN always-on off before \
+                 clearing or removing it",
+            );
+        }
         let text = next.to_text();
         if let Err(e) = NetworkState::parse_checked(&text) {
             return SurfaceOutcome::refused(format!("network write refused: {e}"));
@@ -12905,10 +13006,16 @@ impl TimeLanguageState {
                             "time-language state refused: bad additional clock {v:?} (named timezone required)"
                         ));
                     }
-                    state.additional_clocks.push((
-                        clean18("time-language", "clock label", &unesc18(f[0])?, 48)?,
-                        f[1].to_string(),
-                    ));
+                    // Adding refuses an already-listed label;
+                    // two loaded rows for one label would
+                    // contradict each other.
+                    let label = clean18("time-language", "clock label", &unesc18(f[0])?, 48)?;
+                    if state.additional_clocks.iter().any(|(l, _)| *l == label) {
+                        return Err(format!(
+                            "time-language state refused: duplicate additional clock {label:?}"
+                        ));
+                    }
+                    state.additional_clocks.push((label, f[1].to_string()));
                 }
                 _ => {
                     return Err(format!(
@@ -13741,6 +13848,19 @@ impl PrivacyState {
                     let app = unesc18(f[0])?;
                     if !valid_privacy_app_id(&app) {
                         return Err(format!("privacy state refused: bad app id {app:?}"));
+                    }
+                    // Setting replaces the (app, kind) row and
+                    // the preview reads the first match, so two
+                    // loaded rows for one pair contradict.
+                    if state
+                        .extra_decisions
+                        .iter()
+                        .any(|(a, k, _)| *a == app && k == f[1])
+                    {
+                        return Err(format!(
+                            "privacy state refused: duplicate {} decision for {app:?}",
+                            f[1]
+                        ));
                     }
                     state.extra_decisions.push((app, f[1].into(), f[2].into()));
                 }
@@ -20989,6 +21109,358 @@ mod proof6_tests {
         // Tightening ask -> deny stays agent-allowed.
         assert!(set(&mut s, "location", "ask", true).is_applied());
         assert!(set(&mut s, "location", "deny", false).is_applied());
+    }
+
+    #[test]
+    fn mobile_data_follows_airplane_suppression() {
+        // Turning airplane mode on clears mobile data (cellular
+        // is a radio it suppresses, like Wi-Fi/hotspot), but
+        // turning mobile data back on under airplane mode was
+        // stored anyway: the extra surface field bypasses the
+        // model validation that refuses Wi-Fi/hotspot under
+        // airplane mode, so state rows showed airplane+cellular
+        // on together and ending airplane mode resurrected
+        // cellular. Bluetooth is refused the same way in core
+        // Settings; mobile data must refuse too, and a
+        // hand-edited file holding both must not load.
+        let mut n = NetworkSurface::in_memory();
+        assert!(n
+            .apply(NetworkAction::SetMobileData { on: true }, true)
+            .is_applied());
+        assert!(n
+            .apply(NetworkAction::SetAirplane { on: true }, true)
+            .is_applied());
+        assert!(!n.state.mobile_data_enabled);
+        let out = n.apply(NetworkAction::SetMobileData { on: true }, true);
+        assert!(refused(&out), "{}", out.message);
+        assert!(
+            out.message.contains("airplane"),
+            "refusal names airplane mode: {}",
+            out.message
+        );
+        assert!(!n.state.mobile_data_enabled);
+        assert!(n.state.settings.airplane_mode);
+        // Explicit off under airplane mode stays allowed, and
+        // mobile data toggles normally once airplane mode ends
+        // (without resurrecting from the refused set).
+        assert!(n
+            .apply(NetworkAction::SetMobileData { on: false }, false)
+            .is_applied());
+        assert!(n
+            .apply(NetworkAction::SetAirplane { on: false }, true)
+            .is_applied());
+        assert!(!n.state.mobile_data_enabled);
+        assert!(n
+            .apply(NetworkAction::SetMobileData { on: true }, true)
+            .is_applied());
+        assert!(n.state.mobile_data_enabled);
+        // Contradictory persisted state refuses to load, like
+        // Wi-Fi/hotspot stored on under airplane mode.
+        let mut bad = NetworkState::default();
+        bad.settings.airplane_mode = true;
+        bad.settings.wifi_enabled = false;
+        bad.mobile_data_enabled = true;
+        assert!(
+            NetworkState::parse_checked(&bad.to_text()).is_err(),
+            "airplane+mobile data must not round-trip"
+        );
+    }
+
+    #[test]
+    fn vpn_always_on_requires_a_desired_vpn() {
+        // `vpn_always_on` is the other extra surface field
+        // outside model validation (like mobile data): it
+        // could be stored on with no desired VPN profile at
+        // all, so state rows claimed always-on protection
+        // with nothing for the host leg to keep up, and
+        // removing/clearing the desired profile orphaned it
+        // the same way. A hand-edited file holding that
+        // contradiction must not load either.
+        let mut n = NetworkSurface::in_memory();
+        let out = n.apply(NetworkAction::SetVpnAlwaysOn { on: true }, false);
+        assert!(refused(&out), "{}", out.message);
+        assert!(
+            out.message.contains("desired VPN"),
+            "refusal names the missing desired VPN: {}",
+            out.message
+        );
+        assert!(!n.state.vpn_always_on);
+        // With a stored, desired profile it turns on normally.
+        assert!(n
+            .apply(
+                NetworkAction::AddVpn {
+                    id: "work".into(),
+                    name: "Work".into(),
+                    kind: VpnKind::WireGuard,
+                    endpoint: "vpn.example.com".into(),
+                },
+                true,
+            )
+            .is_applied());
+        // A profile alone is not a target: still refused
+        // until it is the desired VPN.
+        assert!(refused(
+            &n.apply(NetworkAction::SetVpnAlwaysOn { on: true }, true)
+        ));
+        assert!(n
+            .apply(
+                NetworkAction::SetDesiredVpn {
+                    id: Some("work".into()),
+                },
+                true,
+            )
+            .is_applied());
+        assert!(n
+            .apply(NetworkAction::SetVpnAlwaysOn { on: true }, false)
+            .is_applied());
+        assert!(n.state.vpn_always_on);
+        // Clearing or removing the desired profile while
+        // always-on is on must not orphan the flag (and must
+        // not silently weaken it): refuse, state unchanged,
+        // until always-on is turned off first.
+        let out = n.apply(NetworkAction::SetDesiredVpn { id: None }, true);
+        assert!(refused(&out), "{}", out.message);
+        assert_eq!(n.state.settings.desired_vpn.as_deref(), Some("work"));
+        let out = n.apply(NetworkAction::RemoveVpn { id: "work".into() }, true);
+        assert!(refused(&out), "{}", out.message);
+        assert_eq!(n.state.settings.vpn_profiles.len(), 1);
+        assert!(n.state.vpn_always_on);
+        assert!(n
+            .apply(NetworkAction::SetVpnAlwaysOn { on: false }, true)
+            .is_applied());
+        assert!(n
+            .apply(NetworkAction::RemoveVpn { id: "work".into() }, true)
+            .is_applied());
+        assert!(n.state.settings.desired_vpn.is_none());
+        // Contradictory persisted state refuses to load.
+        let mut bad = NetworkState::default();
+        bad.vpn_always_on = true;
+        assert!(
+            NetworkState::parse_checked(&bad.to_text()).is_err(),
+            "always-on with no desired VPN must not round-trip"
+        );
+    }
+
+    #[test]
+    fn offline_storage_requires_a_listed_app_on_load() {
+        // Per-app offline storage is an extra Apps surface
+        // field outside model validation. Storing it for an
+        // app that is not in inventory is refused, and the
+        // sibling extra fields (aliases, default slots)
+        // refuse to load when they point at an unlisted app,
+        // but a hand-edited file could load offline storage
+        // for a ghost app: state rows then claimed stored
+        // bytes for an app that does not exist here.
+        let mut apps = AppsSurface::in_memory();
+        let out = apps.apply(
+            AppsAction::SetOfflineBytes {
+                app_id: "org.example.ghost".into(),
+                bytes: 4096,
+            },
+            true,
+        );
+        assert!(refused(&out), "{}", out.message);
+        assert!(apps.state.offline_bytes.is_empty());
+        // A listed app stores and round-trips normally, and
+        // clearing it back to zero removes the row.
+        assert!(apps
+            .apply(
+                AppsAction::RegisterApp {
+                    app: Box::new(InstalledApp::new(
+                        "org.example.notes",
+                        "Example Notes",
+                        "notes %U",
+                    )),
+                },
+                true,
+            )
+            .is_applied());
+        assert!(apps
+            .apply(
+                AppsAction::SetOfflineBytes {
+                    app_id: "org.example.notes".into(),
+                    bytes: 4096,
+                },
+                true,
+            )
+            .is_applied());
+        let loaded = AppsState::parse_checked(&apps.state.to_text())
+            .expect("listed app offline storage round-trips");
+        assert_eq!(loaded.offline_bytes.get("org.example.notes"), Some(&4096));
+        assert!(apps
+            .apply(
+                AppsAction::SetOfflineBytes {
+                    app_id: "org.example.notes".into(),
+                    bytes: 0,
+                },
+                false,
+            )
+            .is_applied());
+        assert!(apps.state.offline_bytes.is_empty());
+        // Contradictory persisted state refuses to load,
+        // like an alias or slot pointing at an unlisted app.
+        let mut bad = AppsState::default();
+        bad.offline_bytes.insert("org.example.ghost".into(), 4096);
+        let err = AppsState::parse_checked(&bad.to_text())
+            .expect_err("offline storage for an unlisted app must not round-trip");
+        assert!(
+            err.contains("org.example.ghost"),
+            "refusal names the unlisted app: {err}"
+        );
+    }
+
+    #[test]
+    fn keyed_surface_lists_refuse_duplicate_keys_on_load() {
+        // The indexed extra lists (surface.optional.0, .1, ...)
+        // carry their logical key inside the value, so the
+        // duplicate-key refusal on the file keys cannot see two
+        // rows for the same entry. Every action that writes
+        // these lists treats the key as unique (register/add
+        // refuse "already listed"; save/set replace the old row;
+        // select/apply/preview read the first match), but a
+        // hand-edited file could load two contradictory rows:
+        // state rows then showed both while the effective entry
+        // was whichever came first.
+        let mut update = UpdateState::default();
+        for selected in [true, false] {
+            update.optional.push(OptionalUpdate {
+                id: "driver-1".into(),
+                kind: "driver".into(),
+                title: "Example driver".into(),
+                selected,
+            });
+        }
+        let err = UpdateState::parse_checked(&update.to_text())
+            .expect_err("duplicate optional update id must not round-trip");
+        assert!(err.contains("driver-1"), "refusal names the id: {err}");
+        update.optional[1].id = "driver-2".into();
+        assert!(UpdateState::parse_checked(&update.to_text()).is_ok());
+
+        let mut accounts = AccountsState::default();
+        accounts
+            .work_school
+            .push(("Work".into(), "example.com".into(), "pending".into()));
+        accounts.work_school.push((
+            "Work".into(),
+            "other.example.com".into(),
+            "disconnected".into(),
+        ));
+        let err = AccountsState::parse_checked(&accounts.to_text())
+            .expect_err("duplicate work/school label must not round-trip");
+        assert!(err.contains("Work"), "refusal names the label: {err}");
+        accounts.work_school[1].0 = "School".into();
+        assert!(AccountsState::parse_checked(&accounts.to_text()).is_ok());
+
+        let mut personalization = PersonalizationState::default();
+        for theme in [ThemeMode::Light, ThemeMode::Dark] {
+            personalization.saved_themes.push(SavedTheme19 {
+                name: "Evening".into(),
+                theme,
+                accent: personalization.settings.accent,
+            });
+        }
+        let err = PersonalizationState::parse_checked(&personalization.to_text())
+            .expect_err("duplicate saved theme name must not round-trip");
+        assert!(err.contains("Evening"), "refusal names the theme: {err}");
+        personalization.saved_themes[1].name = "Morning".into();
+        personalization
+            .per_monitor_wallpaper
+            .push(("HDMI-1".into(), "builtin:forest".into()));
+        personalization
+            .per_monitor_wallpaper
+            .push(("HDMI-1".into(), "builtin:dawn".into()));
+        let err = PersonalizationState::parse_checked(&personalization.to_text())
+            .expect_err("duplicate monitor wallpaper must not round-trip");
+        assert!(err.contains("HDMI-1"), "refusal names the monitor: {err}");
+        personalization.per_monitor_wallpaper[1].0 = "DP-1".into();
+        assert!(PersonalizationState::parse_checked(&personalization.to_text()).is_ok());
+
+        let mut time_language = TimeLanguageState::default();
+        time_language
+            .additional_clocks
+            .push(("Home".into(), "Europe/Berlin".into()));
+        time_language
+            .additional_clocks
+            .push(("Home".into(), "America/New_York".into()));
+        let err = TimeLanguageState::parse_checked(&time_language.to_text())
+            .expect_err("duplicate additional clock label must not round-trip");
+        assert!(err.contains("Home"), "refusal names the label: {err}");
+        time_language.additional_clocks[1].0 = "Away".into();
+        assert!(TimeLanguageState::parse_checked(&time_language.to_text()).is_ok());
+
+        // Privacy decisions are keyed by (app, kind): the same
+        // app under the other kind is a distinct row and must
+        // still load.
+        let mut privacy = PrivacyState::default();
+        privacy
+            .extra_decisions
+            .push(("org.example.app".into(), "contacts".into(), "allow".into()));
+        privacy
+            .extra_decisions
+            .push(("org.example.app".into(), "calendar".into(), "deny".into()));
+        assert!(PrivacyState::parse_checked(&privacy.to_text()).is_ok());
+        privacy
+            .extra_decisions
+            .push(("org.example.app".into(), "contacts".into(), "deny".into()));
+        let err = PrivacyState::parse_checked(&privacy.to_text())
+            .expect_err("duplicate contacts decision must not round-trip");
+        assert!(
+            err.contains("org.example.app"),
+            "refusal names the app: {err}"
+        );
+    }
+
+    #[test]
+    fn graphics_default_preference_is_not_a_stored_row_on_load() {
+        // Per-app graphics preference is an extra Display
+        // surface field outside model validation. Setting it
+        // to "default" removes the row (default means no
+        // stored preference), but a hand-edited file could
+        // load an explicit default row: state rows then
+        // claimed a stored graphics preference, and counted
+        // it in graphics_prefs, for an app with none.
+        let mut d = DisplaySurface::in_memory();
+        assert!(d
+            .apply(
+                DisplayAction::SetGraphics {
+                    app_id: "org.example.game".into(),
+                    preference: "high-performance".into(),
+                },
+                true,
+            )
+            .is_applied());
+        let loaded = DisplayState::parse_checked(&d.state.to_text())
+            .expect("stored graphics preference round-trips");
+        assert_eq!(
+            loaded.graphics.get("org.example.game").map(String::as_str),
+            Some("high-performance")
+        );
+        // Back to default removes the row entirely.
+        assert!(d
+            .apply(
+                DisplayAction::SetGraphics {
+                    app_id: "org.example.game".into(),
+                    preference: "default".into(),
+                },
+                false,
+            )
+            .is_applied());
+        assert!(d.state.graphics.is_empty());
+        assert!(DisplayState::parse_checked(&d.state.to_text())
+            .expect("cleared graphics preference round-trips")
+            .graphics
+            .is_empty());
+        // Contradictory persisted state refuses to load,
+        // like offline storage for an unlisted app.
+        let mut bad = DisplayState::default();
+        bad.graphics
+            .insert("org.example.game".into(), "default".into());
+        let err = DisplayState::parse_checked(&bad.to_text())
+            .expect_err("explicit default graphics row must not round-trip");
+        assert!(
+            err.contains("org.example.game"),
+            "refusal names the app: {err}"
+        );
     }
 
     #[test]

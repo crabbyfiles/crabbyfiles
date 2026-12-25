@@ -1291,16 +1291,27 @@ impl AgentApi {
         }
     }
 
-    /// List tentative holds (Leap-9), expiring due ones first
-    /// against `now_utc`. Read-only; expiry is bookkeeping the
-    /// hold contract already promised, not a new decision.
+    /// List tentative holds (Leap-9) as of `now_utc`.
+    /// Read-only in fact: due holds are reported Expired in
+    /// the returned copy, but a caller-supplied far-future
+    /// clock cannot mutate/delete the stored book.
     pub fn list_tentative_holds(
         &mut self,
         now_utc: DateTime,
     ) -> Result<Vec<TentativeHold>, String> {
         self.read_gate()?;
-        self.holds.expire_due(now_utc);
-        Ok(self.holds.holds().to_vec())
+        Ok(self
+            .holds
+            .holds()
+            .iter()
+            .cloned()
+            .map(|mut hold| {
+                if hold.status == crate::scheduling::HoldStatus::Active && hold.expires <= now_utc {
+                    hold.status = crate::scheduling::HoldStatus::Expired;
+                }
+                hold
+            })
+            .collect())
     }
 
     /// Cross-calendar conflict audit (Leap-11) over the store's
@@ -3044,7 +3055,7 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<String, String> {
-        self.gate("resource_book_apply", confirmed, now)?;
+        self.gate_inner("resource_book_apply", confirmed, now, true)?;
         let title = self
             .store
             .event(event_id)
@@ -3161,7 +3172,7 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<String, String> {
-        self.gate("sharing_apply", confirmed, now)?;
+        self.gate_inner("sharing_apply", confirmed, now, true)?;
         let new_role = if role.trim().is_empty() || role == "revoke" {
             None
         } else {
@@ -3170,6 +3181,19 @@ impl AgentApi {
                     .ok_or_else(|| format!("unknown role {role:?}"))?,
             )
         };
+        if new_role == Some(crate::sharing::SharePermission::Owner) {
+            self.log(
+                now,
+                "sharing_apply",
+                "refused: owner cannot be granted locally".into(),
+                false,
+                "no state changed",
+            );
+            return Err(
+                "owner cannot be granted locally; ownership transfer is a server/account operation"
+                    .into(),
+            );
+        }
         // Split borrow: sharing_book + shares are distinct fields.
         let mut shares = std::mem::take(&mut self.shares);
         let result = self.sharing_book.apply_change(
@@ -3272,7 +3296,7 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<String, String> {
-        self.gate("invitee_create", confirmed, now)?;
+        self.gate_inner("invitee_create", confirmed, now, true)?;
         let cal = if calendar_id.trim().is_empty() {
             self.store
                 .calendars
@@ -3344,7 +3368,7 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<String, String> {
-        self.gate("event_attachment_add", confirmed, now)?;
+        self.gate_inner("event_attachment_add", confirmed, now, true)?;
         if self.store.event(event_id).is_none() {
             return Err(format!("no event {event_id}"));
         }
@@ -3454,7 +3478,7 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<String, String> {
-        self.gate("planner_move_apply", confirmed, now)?;
+        self.gate_inner("planner_move_apply", confirmed, now, true)?;
         let plan = crate::leap33::plan_planner_move(
             &self.store,
             event_id,
@@ -3564,7 +3588,7 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<String, String> {
-        self.gate("reminder_escalation_apply", confirmed, now)?;
+        self.gate_inner("reminder_escalation_apply", confirmed, now, true)?;
         let at = DateTime::from_epoch_seconds_utc(now);
         let out = match action {
             "dismiss" => self
@@ -3668,7 +3692,7 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<String, String> {
-        self.gate("focus_block_apply", confirmed, now)?;
+        self.gate_inner("focus_block_apply", confirmed, now, true)?;
         let id = crate::leap34::book_focus_block(
             &mut self.store,
             calendar_id,
@@ -5576,7 +5600,13 @@ impl AgentApi {
     }
 
     pub fn audit(&self) -> &[AuditEntry] {
-        &self.audit
+        // Audit details carry titles/queries/addresses:
+        // empty without can_read, like other crates.
+        if self.permissions.can_read {
+            &self.audit
+        } else {
+            &[]
+        }
     }
 }
 
@@ -6144,7 +6174,8 @@ mod tests {
         assert!(denied
             .upcoming_reminders(at(2026, 12, 16, 0, 0), None, now)
             .is_err());
-        assert!(denied.audit().iter().any(|e| !e.ok));
+        // Audit is empty without can_read (details leak).
+        assert!(denied.audit().is_empty());
     }
 
     #[test]

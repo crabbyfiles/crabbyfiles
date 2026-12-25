@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Updates — CrabbyFiles</title>
+<meta name="description" content="Release notes and project updates for CrabbyFiles, the 19-app pure-Rust suite for Windows, Linux and macOS. Honest status: v0.2.0 is an unsigned pre-release.">
+<link rel="canonical" href="https://crabbyfiles.com/updates">
+<link rel="alternate" type="application/rss+xml" title="CrabbyFiles updates" href="/feed.xml">
+<style>
+  :root{
+    --accent:#E4572E;          /* Crabby Files accent, apps/files/generated/website-page.json */
+    --crab-orange:#F06423;     /* brand/BRAND_GUIDELINES.md */
+    --burnt-crab:#C74818;
+    --plate-navy:#1E3A5F;
+    --deep-sea:#122238;
+    --belly-cream:#FFF3E0;
+    --ink:#182030;
+    --slate:#64748B;
+    --paper:#F6F4F1;
+    --surface:#FFFFFF;
+    --border:#E3DED6;
+    --link:#C74818;
+    --muted:#52606E;
+  }
+  @media (prefers-color-scheme: dark){
+    :root{
+      --paper:#122238;
+      --surface:#1E3A5F;
+      --ink:#FFF3E0;
+      --border:#2C4A73;
+      --link:#F06423;
+      --muted:#C7D2E0;
+    }
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0;background:var(--paper);color:var(--ink);
+    font-family:Inter,"Segoe UI",-apple-system,"Helvetica Neue",Arial,sans-serif;
+    font-size:17px;line-height:1.6;
+  }
+  a{color:var(--link)}
+  a:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+  .skip{position:absolute;left:-9999px}
+  .skip:focus{left:1rem;top:1rem;background:var(--surface);padding:.5rem 1rem;z-index:1}
+  header.site{background:var(--deep-sea);color:#FFF3E0}
+  .wrap{max-width:52rem;margin:0 auto;padding:0 1.25rem}
+  header.site .wrap{display:flex;flex-wrap:wrap;align-items:center;gap:1rem;padding-top:1rem;padding-bottom:1rem}
+  .brand{font-weight:700;font-size:1.25rem;color:#FFFFFF;text-decoration:none}
+  .brand span{color:var(--crab-orange)}
+  nav.primary{margin-left:auto}
+  nav.primary ul{display:flex;flex-wrap:wrap;gap:1.1rem;list-style:none;margin:0;padding:0}
+  nav.primary a{color:#FFF3E0;text-decoration:none}
+  nav.primary a:hover{text-decoration:underline}
+  nav.primary a[aria-current="page"]{color:var(--crab-orange);font-weight:600}
+  main{padding:2.5rem 0 3rem}
+  h1{font-size:2.2rem;line-height:1.15;margin:0 0 .5rem;color:var(--plate-navy)}
+  @media (prefers-color-scheme: dark){h1{color:#FFFFFF}}
+  .lede{color:var(--muted);margin:0 0 2rem;max-width:42rem}
+  article{
+    background:var(--surface);border:1px solid var(--border);
+    border-top:4px solid var(--accent);border-radius:.6rem;
+    padding:1.5rem 1.75rem;margin:0 0 1.75rem;
+  }
+  article h2{font-size:1.45rem;line-height:1.25;margin:.15rem 0 .75rem}
+  article h2 a{color:inherit;text-decoration:none}
+  article h2 a:hover{text-decoration:underline}
+  .meta{color:var(--muted);font-size:.92rem;margin:0}
+  .tag{
+    display:inline-block;font-size:.78rem;font-weight:600;letter-spacing:.04em;
+    text-transform:uppercase;color:var(--burnt-crab);
+    border:1px solid var(--accent);border-radius:999px;padding:.05rem .6rem;margin-left:.5rem;
+    vertical-align:middle;
+  }
+  @media (prefers-color-scheme: dark){.tag{color:var(--crab-orange)}}
+  article p{margin:.75rem 0}
+  .notice{
+    border-left:4px solid var(--accent);background:var(--paper);
+    padding:.75rem 1rem;margin:1rem 0;border-radius:0 .4rem .4rem 0;
+  }
+  .notice p{margin:.25rem 0}
+  section.apps{margin-top:3rem}
+  section.apps h2{font-size:1.45rem;color:var(--plate-navy)}
+  @media (prefers-color-scheme: dark){section.apps h2{color:#FFFFFF}}
+  ul.app-grid{
+    list-style:none;margin:1rem 0;padding:0;
+    display:grid;grid-template-columns:repeat(auto-fill,minmax(11rem,1fr));gap:.6rem;
+  }
+  ul.app-grid a{
+    display:block;background:var(--surface);border:1px solid var(--border);
+    border-radius:.5rem;padding:.65rem .9rem;text-decoration:none;color:inherit;
+  }
+  ul.app-grid a:hover{border-color:var(--accent)}
+  ul.app-grid .dot{display:inline-block;width:.65rem;height:.65rem;border-radius:50%;margin-right:.5rem}
+  footer.site{background:var(--deep-sea);color:#FFF3E0;padding:2rem 0;margin-top:1rem}
+  footer.site a{color:#FFF3E0}
+  footer.site nav ul{display:flex;flex-wrap:wrap;gap:1.1rem;list-style:none;margin:0 0 1rem;padding:0}
+  footer.site p{color:#C7D2E0;font-size:.92rem;margin:.35rem 0}
+  code{font-family:ui-monospace,"JetBrains Mono",Consolas,monospace;font-size:.92em}
+</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to updates</a>
+
+<header class="site">
+  <div class="wrap">
+    <a class="brand" href="/">Crabby<span>Files</span></a>
+    <nav class="primary" aria-label="Primary">
+      <ul>
+        <li><a href="/">Home</a></li>
+        <li><a href="/apps">Apps</a></li>
+        <li><a href="/suite">Suite</a></li>
+        <li><a href="/os">Crabby OS</a></li>
+        <li><a href="/updates" aria-current="page">Updates</a></li>
+        <li><a href="/contribute">Contribute</a></li>
+        <li><a href="https://github.com/crabbyfiles/crabbyfiles">GitHub</a></li>
+      </ul>
+    </nav>
+  </div>
+</header>
+
+<main id="main" class="wrap">
+  <h1>Updates</h1>
+  <p class="lede">Release notes and project news for CrabbyFiles — 19 core apps in
+  pure Rust, on our own UI engine, for Windows, Linux and macOS. Current release:
+  <strong>v0.2.0, an unsigned pre-release</strong>. We say so plainly in every post
+  below, because that is what it is. Subscribe via
+  <a href="/feed.xml">RSS</a>.</p>
+
+  <article id="2026-12-25-app-spotlight-files" aria-labelledby="h-2026-12-25">
+    <p class="meta"><time datetime="2026-12-25">December 25, 2026</time><span class="tag">Spotlight</span></p>
+    <h2 id="h-2026-12-25"><a href="#2026-12-25-app-spotlight-files">Day 1 app spotlight: Crabby Files</a></h2>
+    <p>We are starting a daily app spotlight, one app at a time. Day 1 is the
+    flagship: <a href="/apps/files">Crabby Files</a>, a fast, familiar file manager
+    in pure Rust — tabs, previews and nearby sharing, no frameworks, no telemetry.
+    Today's spotlight went out on Bluesky, Mastodon and Discord. Next up:
+    <a href="/apps/archive">Crabby Archive</a>.</p>
+    <p>Directory listings for the suite and for Crabby Files have been submitted to
+    Alternative.me and are pending approval; we will link them only once they are
+    live. No public links yet, so none are posted here.</p>
+    <p>Where things stand, as of December 25: more than 120 pull requests merged
+    today, 18 stars and 11 forks on
+    <a href="https://github.com/crabbyfiles/crabbyfiles">GitHub</a>, and 336
+    downloads of the v0.2.0 release assets. Small numbers, honestly reported —
+    this is a young project and it is moving fast.</p>
+    <div class="notice">
+      <p><strong>Testers wanted.</strong> If you are willing to try an unsigned
+      pre-release, grab v0.2.0 from the
+      <a href="https://github.com/crabbyfiles/crabbyfiles/releases/tag/v0.2.0">GitHub release page</a>,
+      verify the SHA-256 hashes, and file anything that breaks as a
+      <a href="https://github.com/crabbyfiles/crabbyfiles/issues">GitHub issue</a>.
+      Expect rough edges: the builds are not code-signed yet, so Windows
+      SmartScreen and macOS Gatekeeper will warn on first launch. That warning is
+      expected for now; signing is on the roadmap, not done.</p>
+    </div>
+  </article>
+
+  <article id="2026-12-24-macos-builds" aria-labelledby="h-2026-12-24">
+    <p class="meta"><time datetime="2026-12-24">December 24, 2026</time><span class="tag">Release</span></p>
+    <h2 id="h-2026-12-24"><a href="#2026-12-24-macos-builds">macOS builds added to v0.2.0 (unsigned, untested on real hardware)</a></h2>
+    <p>The v0.2.0 pre-release now includes macOS builds alongside Windows and
+    Linux: per-app zips for both Apple Silicon (arm64) and Intel (x86_64), plus
+    full-suite zips for each architecture, all on the
+    <a href="https://github.com/crabbyfiles/crabbyfiles/releases/tag/v0.2.0">v0.2.0 release page</a>
+    with SHA-256 checksum files.</p>
+    <div class="notice">
+      <p><strong>Read this before downloading.</strong> These macOS builds are
+      unsigned and not notarized, so Gatekeeper will block the first launch —
+      right-click the app and choose <strong>Open</strong> to run it. And to be
+      plain about it: they have <strong>not yet been run on a real Mac</strong>.
+      They are cross-built and packaged, but real-hardware verification is still
+      owed. If you do try one, please tell us what happens in a
+      <a href="https://github.com/crabbyfiles/crabbyfiles/issues">GitHub issue</a> —
+      that report is genuinely useful.</p>
+    </div>
+    <p>Start with <a href="/apps/files">Crabby Files</a> or browse
+    <a href="/apps">all 19 apps</a>.</p>
+  </article>
+
+  <article id="2026-12-19-v020-prerelease" aria-labelledby="h-2026-12-19">
+    <p class="meta"><time datetime="2026-12-19">December 19, 2026</time><span class="tag">Release</span></p>
+    <h2 id="h-2026-12-19"><a href="#2026-12-19-v020-prerelease">v0.2.0 unsigned pre-release published</a></h2>
+    <p>CrabbyFiles v0.2.0 is published as a pre-release on GitHub: all 19 apps —
+    from <a href="/apps/files">Files</a> and <a href="/apps/browser">Browser</a> to
+    <a href="/apps/mail">Mail</a>, <a href="/apps/office">Office</a> and
+    <a href="/apps/terminal">Terminal</a> — for Windows and Linux, as per-app zips
+    plus a full-suite zip, with a <code>SHA256SUMS.txt</code> checksum file.
+    (macOS builds were added on December 24; see the post above.)</p>
+    <div class="notice">
+      <p><strong>Unsigned pre-release.</strong> Nothing in v0.2.0 is code-signed
+      yet. On Windows, SmartScreen will warn that the publisher is unrecognized;
+      that is expected until signing lands. Please verify your download against
+      <code>SHA256SUMS.txt</code> before running it, and treat this build as a
+      preview for testing, not a finished product.</p>
+    </div>
+    <p>Downloads and checksums:
+    <a href="https://github.com/crabbyfiles/crabbyfiles/releases/tag/v0.2.0">github.com/crabbyfiles/crabbyfiles/releases/tag/v0.2.0</a>.
+    Bugs and feedback belong in
+    <a href="https://github.com/crabbyfiles/crabbyfiles/issues">GitHub issues</a>.</p>
+  </article>
+
+  <section class="apps" aria-labelledby="h-apps">
+    <h2 id="h-apps">The 19 apps</h2>
+    <p>Every app in the suite has its own page. All are part of the v0.2.0
+    unsigned pre-release.</p>
+    <ul class="app-grid">
+      <li><a href="/apps/archive"><span class="dot" style="background:#B7791F" aria-hidden="true"></span>Crabby Archive</a></li>
+      <li><a href="/apps/backup"><span class="dot" style="background:#4F772D" aria-hidden="true"></span>Crabby Backup</a></li>
+      <li><a href="/apps/browser"><span class="dot" style="background:#2E86E4" aria-hidden="true"></span>Crabby Browser</a></li>
+      <li><a href="/apps/calculator"><span class="dot" style="background:#334155" aria-hidden="true"></span>Crabby Calculator</a></li>
+      <li><a href="/apps/calendar"><span class="dot" style="background:#0E9594" aria-hidden="true"></span>Crabby Calendar</a></li>
+      <li><a href="/apps/clipboard"><span class="dot" style="background:#9333EA" aria-hidden="true"></span>Crabby Clipboard</a></li>
+      <li><a href="/apps/clock"><span class="dot" style="background:#0F766E" aria-hidden="true"></span>Crabby Clock</a></li>
+      <li><a href="/apps/editor"><span class="dot" style="background:#5B8C5A" aria-hidden="true"></span>Crabby Editor</a></li>
+      <li><a href="/apps/files"><span class="dot" style="background:#E4572E" aria-hidden="true"></span>Crabby Files</a></li>
+      <li><a href="/apps/mail"><span class="dot" style="background:#7C5CD6" aria-hidden="true"></span>Crabby Mail</a></li>
+      <li><a href="/apps/media"><span class="dot" style="background:#8E44AD" aria-hidden="true"></span>Crabby Media</a></li>
+      <li><a href="/apps/notes"><span class="dot" style="background:#E0A800" aria-hidden="true"></span>Crabby Notes</a></li>
+      <li><a href="/apps/office"><span class="dot" style="background:#2563EB" aria-hidden="true"></span>Crabby Office</a></li>
+      <li><a href="/apps/paint"><span class="dot" style="background:#E45C9E" aria-hidden="true"></span>Crabby Paint</a></li>
+      <li><a href="/apps/pdf"><span class="dot" style="background:#D64545" aria-hidden="true"></span>Crabby PDF</a></li>
+      <li><a href="/apps/store"><span class="dot" style="background:#F97316" aria-hidden="true"></span>Crabby Store</a></li>
+      <li><a href="/apps/tasks"><span class="dot" style="background:#64748B" aria-hidden="true"></span>Crabby Tasks</a></li>
+      <li><a href="/apps/terminal"><span class="dot" style="background:#2F9E6E" aria-hidden="true"></span>Crabby Terminal</a></li>
+      <li><a href="/apps/viewer"><span class="dot" style="background:#00A6A6" aria-hidden="true"></span>Crabby Viewer</a></li>
+    </ul>
+  </section>
+</main>
+
+<footer class="site">
+  <div class="wrap">
+    <nav aria-label="Footer">
+      <ul>
+        <li><a href="/">Home</a></li>
+        <li><a href="/apps">Apps</a></li>
+        <li><a href="/suite">Suite</a></li>
+        <li><a href="/os">Crabby OS</a></li>
+        <li><a href="/updates">Updates</a></li>
+        <li><a href="/privacy">Privacy</a></li>
+        <li><a href="/contribute">Contribute</a></li>
+        <li><a href="/feed.xml">RSS feed</a></li>
+        <li><a href="https://github.com/crabbyfiles/crabbyfiles">GitHub</a></li>
+      </ul>
+    </nav>
+    <p>CrabbyFiles — 19 core apps, pure Rust, own UI engine, no telemetry, no ads,
+    no account. MIT licensed.</p>
+    <p>v0.2.0 is an unsigned pre-release. Verify SHA-256 hashes before running
+    any download.</p>
+  </div>
+</footer>
+</body>
+</html>

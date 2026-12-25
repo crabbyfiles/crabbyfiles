@@ -26,7 +26,7 @@
 //! so a hostile query against a hostile tree terminates.
 //! Parse errors carry a byte offset; nothing panics.
 
-use crate::syntax_tree::{Node, Tree};
+use crate::syntax_tree::{Node, NodeKind, Tree};
 
 /// Cap on query source bytes.
 pub const MAX_QUERY_BYTES: usize = 65_536;
@@ -534,6 +534,15 @@ struct Matcher<'a> {
     text: &'a str,
     steps: usize,
     budget_exceeded: bool,
+    /// Captures banned by predicate backtracking (proof25):
+    /// a capture that itself violates a predicate can never
+    /// be part of a satisfying assignment, so retrying with
+    /// it banned enumerates the next assignment.
+    banned: Vec<(String, usize, usize)>,
+    /// A capture was dropped at the cap during this attempt.
+    captures_dropped: bool,
+    /// A successful match lost captures at the cap.
+    captures_truncated: bool,
 }
 
 impl<'a> Matcher<'a> {
@@ -568,7 +577,15 @@ impl<'a> Matcher<'a> {
         let mark = caps.len();
         let ok = match pattern {
             Pattern::Wildcard => true,
-            Pattern::Literal(lit) => self.node_text(node) == lit.as_str(),
+            // Literals are anonymous-node patterns
+            // (proof31: pure text comparison matched the
+            // root and identifiers by whole-span text).
+            Pattern::Literal(lit) => {
+                matches!(
+                    node.kind,
+                    NodeKind::Keyword | NodeKind::Operator | NodeKind::Punctuation
+                ) && self.node_text(node) == lit.as_str()
+            }
             Pattern::Alternation(alts) => {
                 let mut any = false;
                 for alt in alts {
@@ -626,28 +643,27 @@ impl<'a> Matcher<'a> {
         if pats.len() > MAX_PATTERN_NODES {
             return false;
         }
+        // Anchors are relative to named children (proof16:
+        // trailing anchor required the match to be the very
+        // last kid, so `(block (identifier) .)` never
+        // matched `{ foo }` — the `}` punctuation remained;
+        // subsequent anchors likewise broke on commas).
+        let anon = |node: &Node| {
+            matches!(
+                node.kind,
+                crate::syntax_tree::NodeKind::Punctuation | crate::syntax_tree::NodeKind::Trivia
+            )
+        };
         if pi == pats.len() {
-            return !anchored_end || ki == kids.len();
+            return !anchored_end || kids[ki.min(kids.len())..].iter().all(anon);
         }
         let pat = &pats[pi];
-        // Anchored first child must match kids[0]; anchored
-        // subsequent child must match the immediate next kid
-        // (ki is already positioned right after the previous
-        // match when anchored — enforced by not skipping).
-        let start_ki = if pat.anchored_before && pi == 0 {
-            if ki != 0 {
+        let start_ki = if pat.anchored_before {
+            if pi == 0 && ki != 0 {
                 return false;
             }
-            // Anchor is relative to named children: skip leading
-            // punctuation/trivia (e.g. the '(' of a paren group).
-            let mut k = 0;
-            while k < kids.len()
-                && matches!(
-                    kids[k].kind,
-                    crate::syntax_tree::NodeKind::Punctuation
-                        | crate::syntax_tree::NodeKind::Trivia
-                )
-            {
+            let mut k = ki;
+            while k < kids.len() && anon(&kids[k]) {
                 k += 1;
             }
             k
@@ -664,6 +680,16 @@ impl<'a> Matcher<'a> {
                     let mark = caps.len();
                     if self.matches(&pat.pattern, &kids[k], caps, depth + 1) {
                         if let Some(cap) = &pat.capture {
+                            if self.banned.iter().any(|(n, a, b)| {
+                                n == cap && *a == kids[k].start && *b == kids[k].end
+                            }) {
+                                caps.truncate(mark);
+                                if pat.anchored_before {
+                                    return false;
+                                }
+                                k += 1;
+                                continue;
+                            }
                             if caps.len() < MAX_CAPTURES {
                                 caps.push(Capture {
                                     name: cap.clone(),
@@ -671,6 +697,8 @@ impl<'a> Matcher<'a> {
                                     end: kids[k].end,
                                     kind: kids[k].kind.name(),
                                 });
+                            } else {
+                                self.captures_dropped = true;
                             }
                         }
                         if self.match_children(pats, kids, pi + 1, k + 1, anchored_end, caps, depth)
@@ -686,47 +714,26 @@ impl<'a> Matcher<'a> {
                 }
             }
             Quantifier::Optional => {
-                // Try match first, then skip.
-                if start_ki < kids.len() {
-                    let mark = caps.len();
-                    if self.matches(&pat.pattern, &kids[start_ki], caps, depth + 1) {
-                        if let Some(cap) = &pat.capture {
-                            if caps.len() < MAX_CAPTURES {
-                                caps.push(Capture {
-                                    name: cap.clone(),
-                                    start: kids[start_ki].start,
-                                    end: kids[start_ki].end,
-                                    kind: kids[start_ki].kind.name(),
-                                });
-                            }
-                        }
-                        if self.match_children(
-                            pats,
-                            kids,
-                            pi + 1,
-                            start_ki + 1,
-                            anchored_end,
-                            caps,
-                            depth,
-                        ) {
-                            return true;
-                        }
-                        caps.truncate(mark);
-                    }
-                }
-                self.match_children(pats, kids, pi + 1, start_ki, anchored_end, caps, depth)
-            }
-            Quantifier::ZeroOrMore | Quantifier::OneOrMore => {
-                // Collect matching children as a subsequence
-                // (skipping punctuation/trivia between reps,
-                // unless anchored), then backtrack on count.
-                let min = usize::from(pat.quantifier == Quantifier::OneOrMore);
-                let mut positions: Vec<(usize, Vec<Capture>)> = vec![(start_ki, caps.clone())];
+                // `?` is a subsequence quantifier like
+                // `*`/`+` (proof16: it only tried the
+                // immediate kid, so it could not bind past
+                // punctuation/trivia). Try each candidate
+                // position, then skipping the optional.
                 let mut k = start_ki;
                 while k < kids.len() {
                     let mark = caps.len();
                     if self.matches(&pat.pattern, &kids[k], caps, depth + 1) {
                         if let Some(cap) = &pat.capture {
+                            if self.banned.iter().any(|(n, a, b)| {
+                                n == cap && *a == kids[k].start && *b == kids[k].end
+                            }) {
+                                caps.truncate(mark);
+                                if pat.anchored_before {
+                                    break;
+                                }
+                                k += 1;
+                                continue;
+                            }
                             if caps.len() < MAX_CAPTURES {
                                 caps.push(Capture {
                                     name: cap.clone(),
@@ -734,66 +741,176 @@ impl<'a> Matcher<'a> {
                                     end: kids[k].end,
                                     kind: kids[k].kind.name(),
                                 });
+                            } else {
+                                self.captures_dropped = true;
+                            }
+                        }
+                        if self.match_children(pats, kids, pi + 1, k + 1, anchored_end, caps, depth)
+                        {
+                            return true;
+                        }
+                        caps.truncate(mark);
+                    }
+                    if pat.anchored_before {
+                        break;
+                    }
+                    k += 1;
+                }
+                self.match_children(pats, kids, pi + 1, ki, anchored_end, caps, depth)
+            }
+            Quantifier::ZeroOrMore | Quantifier::OneOrMore => {
+                // Collect matching children as a subsequence
+                // (skipping punctuation/trivia between reps,
+                // unless anchored), then backtrack on count.
+                let min = usize::from(pat.quantifier == Quantifier::OneOrMore);
+                // Snapshot capture *lengths*, not capture
+                // vectors: captures are append-only during a
+                // match attempt, so the state after `count`
+                // reps is a prefix of the full list. Cloning
+                // the whole Vec (up to MAX_CAPTURES entries,
+                // each with a String) per rep made a wide
+                // `+`/`*` match quadratic in child count and
+                // was not charged to the step budget.
+                let mut positions: Vec<(usize, usize)> = vec![(start_ki, caps.len())];
+                let mut k = start_ki;
+                while k < kids.len() {
+                    let mark = caps.len();
+                    if self.matches(&pat.pattern, &kids[k], caps, depth + 1) {
+                        if let Some(cap) = &pat.capture {
+                            if self.banned.iter().any(|(n, a, b)| {
+                                n == cap && *a == kids[k].start && *b == kids[k].end
+                            }) {
+                                caps.truncate(mark);
+                                if pat.anchored_before && !anon(&kids[k]) {
+                                    break;
+                                }
+                                k += 1;
+                                continue;
+                            }
+                            if caps.len() < MAX_CAPTURES {
+                                caps.push(Capture {
+                                    name: cap.clone(),
+                                    start: kids[k].start,
+                                    end: kids[k].end,
+                                    kind: kids[k].kind.name(),
+                                });
+                            } else {
+                                self.captures_dropped = true;
                             }
                         }
                         k += 1;
-                        positions.push((k, caps.clone()));
+                        positions.push((k, caps.len()));
                     } else {
                         caps.truncate(mark);
-                        if pat.anchored_before {
+                        // Anchors are relative to named
+                        // children: punctuation/trivia between
+                        // reps does not end an anchored
+                        // repetition (proof29).
+                        if pat.anchored_before && !anon(&kids[k]) {
                             break;
                         }
                         k += 1;
                     }
                 }
+                let full = caps.clone();
                 for count in (min..positions.len()).rev() {
-                    let (next_ki, snapshot) = &positions[count];
-                    let full = caps.clone();
-                    *caps = snapshot.clone();
-                    if self.match_children(pats, kids, pi + 1, *next_ki, anchored_end, caps, depth)
-                    {
+                    let (next_ki, snapshot_len) = positions[count];
+                    caps.truncate(snapshot_len);
+                    if self.match_children(pats, kids, pi + 1, next_ki, anchored_end, caps, depth) {
                         return true;
                     }
-                    *caps = full;
+                    // Continuation attempts only append past
+                    // the snapshot (or truncate to >= it), so
+                    // the prefix up to the next, smaller
+                    // snapshot is still intact in `caps`; if
+                    // it was truncated below that, restore
+                    // from the one full copy.
+                    if caps.len() < positions[count.saturating_sub(1)].1 {
+                        *caps = full.clone();
+                    }
                 }
+                *caps = full;
                 false
             }
         }
     }
 
-    fn predicates_ok(&self, preds: &[Predicate], caps: &[Capture]) -> bool {
+    fn predicate_check(pred: &Predicate, t: &str) -> bool {
+        match pred {
+            Predicate::Eq { text, .. } => t == text.as_str(),
+            Predicate::NotEq { text, .. } => t != text.as_str(),
+            Predicate::Match { needle, .. } => t.contains(needle.as_str()),
+            Predicate::AnyOf { texts, .. } => texts.iter().any(|x| x == t),
+        }
+    }
+
+    fn predicate_name(pred: &Predicate) -> &str {
+        match pred {
+            Predicate::Eq { capture, .. }
+            | Predicate::NotEq { capture, .. }
+            | Predicate::Match { capture, .. }
+            | Predicate::AnyOf { capture, .. } => capture,
+        }
+    }
+
+    /// Charge predicate evaluation to the step budget
+    /// (proof25: thousands of predicates per match were
+    /// evaluated uncharged, with a boxed closure each).
+    fn charge_predicates(&mut self, preds: &[Predicate], caps: &[Capture]) -> bool {
+        self.steps = self
+            .steps
+            .saturating_add(preds.len().saturating_mul(caps.len().max(1)));
+        if self.steps > MAX_STEPS {
+            self.budget_exceeded = true;
+            return false;
+        }
+        true
+    }
+
+    fn predicates_ok(&mut self, preds: &[Predicate], caps: &[Capture]) -> bool {
+        if !self.charge_predicates(preds, caps) {
+            return false;
+        }
         if preds.len() > MAX_PATTERN_NODES {
             return false;
         }
         preds.iter().all(|pred| {
-            let (name, check): (&str, Box<dyn Fn(&str) -> bool>) = match pred {
-                Predicate::Eq { capture, text } => {
-                    (capture, Box::new(move |t: &str| t == text.as_str()))
-                }
-                Predicate::NotEq { capture, text } => {
-                    (capture, Box::new(move |t: &str| t != text.as_str()))
-                }
-                Predicate::Match { capture, needle } => (
-                    capture,
-                    Box::new(move |t: &str| t.contains(needle.as_str())),
-                ),
-                Predicate::AnyOf { capture, texts } => (
-                    capture,
-                    Box::new(move |t: &str| texts.iter().any(|x| x == t)),
-                ),
-            };
+            let name = Self::predicate_name(pred);
             // Predicate holds if every capture with that name
             // satisfies it (and at least one exists).
             let mut any = false;
             for cap in caps.iter().filter(|c| c.name == name) {
                 any = true;
                 let t = self.text.get(cap.start..cap.end).unwrap_or("");
-                if !check(t) {
+                if !Self::predicate_check(pred, t) {
                     return false;
                 }
             }
             any
         })
+    }
+
+    /// First capture that itself violates a predicate, if
+    /// any: banning it and retrying enumerates the next
+    /// assignment (proof25 predicate backtracking).
+    fn predicate_violator(
+        &mut self,
+        preds: &[Predicate],
+        caps: &[Capture],
+    ) -> Option<(String, usize, usize)> {
+        if !self.charge_predicates(preds, caps) {
+            return None;
+        }
+        for pred in preds {
+            let name = Self::predicate_name(pred);
+            for cap in caps.iter().filter(|c| c.name == name) {
+                let t = self.text.get(cap.start..cap.end).unwrap_or("");
+                if !Self::predicate_check(pred, t) {
+                    return Some((cap.name.clone(), cap.start, cap.end));
+                }
+            }
+        }
+        None
     }
 }
 
@@ -804,6 +921,9 @@ pub fn run_query(query: &Query, tree: &Tree, text: &str) -> (Vec<QueryMatch>, Qu
         text,
         steps: 0,
         budget_exceeded: false,
+        banned: Vec::new(),
+        captures_dropped: false,
+        captures_truncated: false,
     };
     let mut matches = Vec::new();
     // Iterative pre-order walk (hostile depth safe).
@@ -817,28 +937,61 @@ pub fn run_query(query: &Query, tree: &Tree, text: &str) -> (Vec<QueryMatch>, Qu
     }
     'outer: for node in order {
         for (idx, qp) in query.patterns.iter().enumerate() {
-            let mut caps = Vec::new();
-            if matcher.matches(&qp.root, node, &mut caps, 0) {
-                if let Some(cap) = &qp.capture {
-                    caps.push(Capture {
-                        name: cap.clone(),
+            matcher.banned.clear();
+            // Predicate backtracking (proof25): on predicate
+            // failure, ban the violating capture and retry
+            // for the next assignment instead of discarding
+            // the root.
+            let mut retries = 0usize;
+            'retry: loop {
+                let mut caps = Vec::new();
+                matcher.captures_dropped = false;
+                if matcher.matches(&qp.root, node, &mut caps, 0) {
+                    if let Some(cap) = &qp.capture {
+                        if caps.len() < MAX_CAPTURES {
+                            caps.push(Capture {
+                                name: cap.clone(),
+                                start: node.start,
+                                end: node.end,
+                                kind: node.kind.name(),
+                            });
+                        } else {
+                            matcher.captures_dropped = true;
+                        }
+                    }
+                    // Captures past the cap were dropped silently
+                    // and the report claimed completeness (proof13).
+                    // Only a successful match still at the cap can
+                    // have lost captures; backtracking to fewer
+                    // reps restores a complete list.
+                    if caps.len() >= MAX_CAPTURES && matcher.captures_dropped {
+                        matcher.captures_truncated = true;
+                    }
+                    if !matcher.predicates_ok(&qp.predicates, &caps) {
+                        retries += 1;
+                        if retries <= MAX_MATCHES && !matcher.budget_exceeded {
+                            if let Some(violator) =
+                                matcher.predicate_violator(&qp.predicates, &caps)
+                            {
+                                if !matcher.banned.contains(&violator) {
+                                    matcher.banned.push(violator);
+                                    continue 'retry;
+                                }
+                            }
+                        }
+                        break 'retry;
+                    }
+                    matches.push(QueryMatch {
+                        pattern_index: idx,
                         start: node.start,
                         end: node.end,
-                        kind: node.kind.name(),
+                        captures: caps,
                     });
+                    if matches.len() >= MAX_MATCHES {
+                        break 'outer;
+                    }
                 }
-                if !matcher.predicates_ok(&qp.predicates, &caps) {
-                    continue;
-                }
-                matches.push(QueryMatch {
-                    pattern_index: idx,
-                    start: node.start,
-                    end: node.end,
-                    captures: caps,
-                });
-                if matches.len() >= MAX_MATCHES {
-                    break 'outer;
-                }
+                break 'retry;
             }
             if matcher.budget_exceeded {
                 break 'outer;
@@ -849,7 +1002,9 @@ pub fn run_query(query: &Query, tree: &Tree, text: &str) -> (Vec<QueryMatch>, Qu
         patterns: query.patterns.len(),
         matches: matches.len(),
         captures: matches.iter().map(|m| m.captures.len()).sum(),
-        truncated: matcher.budget_exceeded || matches.len() >= MAX_MATCHES,
+        truncated: matcher.budget_exceeded
+            || matcher.captures_truncated
+            || matches.len() >= MAX_MATCHES,
     };
     (matches, report)
 }
@@ -1033,5 +1188,39 @@ mod tests {
         let (_, report) = run_query(&query, &tree, &text);
         // Either matches or truncates; never hangs/panics.
         assert!(report.patterns == 1);
+    }
+
+    #[test]
+    fn proof6_quantifier_wide_match_no_snapshot_clones() {
+        // Each rep cloned the whole capture vector (up to
+        // MAX_CAPTURES Strings): quadratic on a wide group.
+        let text = format!("f({})", "a,".repeat(30_000));
+        let matches = run("(paren_group (identifier)+ @arg)", &text);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].captures.len(), MAX_CAPTURES);
+        // Backtracking to fewer reps still yields the right
+        // captures for the following pattern.
+        let text = "f(a, b, c)";
+        let matches = run("(paren_group (identifier)+ @arg (identifier) @last)", text);
+        assert_eq!(matches.len(), 1);
+        let caps = &matches[0].captures;
+        assert_eq!(caps.len(), 3);
+        assert_eq!(&text[caps[2].start..caps[2].end], "c");
+        assert_eq!(caps[2].name, "last");
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_capture_cap_sets_truncated() {
+        let text = vec!["ident"; 300].join(" ");
+        let tree = crate::syntax_tree::parse(&text).unwrap();
+        let query = parse_query("(root (identifier)* @x)").unwrap();
+        let (matches, report) = run_query(&query, &tree, &text);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].captures.len(), MAX_CAPTURES);
+        assert!(report.truncated, "captures past cap dropped silently");
     }
 }

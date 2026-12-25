@@ -30,6 +30,7 @@
 //! Where no real channel answers, the window model is
 //! exactly that: a model, and the UI says so.
 
+use std::io::Read;
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,22 +120,91 @@ impl SessionProbe {
     }
 }
 
-/// Classify from environment pairs (pure, testable).
+fn canonical_number(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 5
+        && s.bytes().all(|b| b.is_ascii_digit())
+        && (s.len() == 1 || !s.starts_with('0'))
+}
+
+/// A real X display name: `[host]:display[.screen]` with
+/// canonical numbers. Padded, format-spoofed or free-text
+/// values are not a session and are never handed back as one.
+fn valid_x_display(s: &str) -> bool {
+    if s.is_empty() || s.len() > 255 {
+        return false;
+    }
+    let Some((host, rest)) = s.split_once(':') else {
+        return false;
+    };
+    if rest.contains(':')
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        || host.starts_with(['.', '-'])
+        || host.ends_with(['.', '-'])
+        || host.contains("..")
+    {
+        return false;
+    }
+    match rest.split_once('.') {
+        Some((display, screen)) => {
+            !screen.contains('.') && canonical_number(display) && canonical_number(screen)
+        }
+        None => canonical_number(rest),
+    }
+}
+
+/// A real Wayland display: a plain socket name (`wayland-1`,
+/// resolved under XDG_RUNTIME_DIR) or an absolute socket path.
+/// Relative paths, padding and format chars name no socket
+/// this probe may claim.
+fn valid_wayland_display(s: &str) -> bool {
+    if s.is_empty() || s.len() > 255 {
+        return false;
+    }
+    if let Some(path) = s.strip_prefix('/') {
+        return !path.is_empty()
+            && !s.ends_with('/')
+            && s.bytes().all(|b| b.is_ascii_graphic())
+            && path
+                .split('/')
+                .all(|part| !part.is_empty() && part != "." && part != "..");
+    }
+    s != "."
+        && s != ".."
+        && !s.starts_with('.')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+/// `XDG_CURRENT_DESKTOP` is a colon-separated list of desktop
+/// names; anything padded, empty-component or format-spoofed
+/// is dropped rather than printed in the status summary.
+fn valid_desktop(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.split(':').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        })
+}
+
+/// Classify from environment pairs (pure, testable). A kind
+/// is claimed only when its display socket is actually
+/// named and well-formed: `XDG_SESSION_TYPE` alone (or a
+/// padded/malformed display value) must not fabricate a
+/// control channel. Both valid means Wayland with XWayland.
 pub fn classify(
     env: &dyn Fn(&str) -> Option<String>,
 ) -> (SessionKind, Option<String>, Option<String>) {
-    // Whitespace/control/spoof-only display names are not
-    // evidence of a session (proof22).
-    let valid_display = |s: String| -> Option<String> {
-        let t = s.trim();
-        (!t.is_empty() && crate::shell::sanitize_display_text(t, 128) == t).then(|| t.to_string())
-    };
-    let display = env("DISPLAY").and_then(valid_display);
-    let wayland = env("WAYLAND_DISPLAY").and_then(valid_display);
-    let session = env("XDG_SESSION_TYPE").unwrap_or_default();
-    let kind = if session.eq_ignore_ascii_case("wayland") || wayland.is_some() {
+    let display = env("DISPLAY").filter(|s| valid_x_display(s));
+    let wayland = env("WAYLAND_DISPLAY").filter(|s| valid_wayland_display(s));
+    let kind = if wayland.is_some() {
         SessionKind::Wayland
-    } else if session.eq_ignore_ascii_case("x11") || display.is_some() {
+    } else if display.is_some() {
         SessionKind::X11
     } else {
         SessionKind::None
@@ -143,19 +213,22 @@ pub fn classify(
 }
 
 pub fn parse_mode(s: &str) -> Option<(u32, u32)> {
-    // Canonical DRM mode spelling, plausible extents only.
-    let first = s.lines().next()?.trim();
+    // DRM modes are canonical "WxH" lines: no sign, leading
+    // zeros, spaces, zero or implausible dimensions.
+    let first = s.lines().next()?;
     let (w, h) = first.split_once('x')?;
-    let canonical = |v: &str| -> Option<u32> {
+    let dim = |v: &str| -> Option<u32> {
         if v.is_empty()
+            || v.len() > 5
             || !v.bytes().all(|b| b.is_ascii_digit())
             || (v.len() > 1 && v.starts_with('0'))
         {
             return None;
         }
-        v.parse().ok().filter(|n| (1..=16_384).contains(n))
+        let n: u32 = v.parse().ok()?;
+        (1..=16_384).contains(&n).then_some(n)
     };
-    Some((canonical(w)?, canonical(h)?))
+    Some((dim(w)?, dim(h)?))
 }
 
 const COMPOSITORS: &[&str] = &[
@@ -181,44 +254,216 @@ const COMPOSITORS: &[&str] = &[
 ];
 
 pub fn known_compositor(comm: &str) -> Option<&'static str> {
-    COMPOSITORS.iter().find(|c| **c == comm.trim()).copied()
+    // /proc/<pid>/comm is the name plus exactly one newline.
+    // A padded or format-spoofed spelling is a different
+    // process name, not this compositor.
+    let name = comm.strip_suffix('\n').unwrap_or(comm);
+    COMPOSITORS.iter().find(|c| **c == name).copied()
 }
+
+/// DRM connector directory: `card<N>-<connector>` with a
+/// canonical card number (render nodes carry no outputs).
+fn valid_connector_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("card") else {
+        return false;
+    };
+    let Some((card, connector)) = rest.split_once('-') else {
+        return false;
+    };
+    canonical_number(card)
+        && !connector.is_empty()
+        && connector
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !connector.starts_with('-')
+        && !connector.ends_with('-')
+}
+
+/// The kernel writes exactly `connected\n` / `disconnected\n`.
+fn drm_connected(status: &str) -> bool {
+    matches!(status, "connected" | "connected\n")
+}
+
+/// A /proc pid directory name: canonical decimal, >= 1.
+/// Linux `pid_max` tops out at 2^22 (4194304, seven
+/// digits), so longer names are not pids this scan may
+/// open — the old five-digit cap missed real pids on
+/// hosts with a raised `pid_max`.
+fn canonical_proc_pid(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 7
+        && name.bytes().all(|b| b.is_ascii_digit())
+        && (name.len() == 1 || !name.starts_with('0'))
+        && name != "0"
+        && name.parse::<u32>().is_ok_and(|pid| pid <= 4_194_304)
+}
+
+/// Read at most `cap` bytes of a small host file.
+/// Returns the bytes plus whether the file held more:
+/// `comm`/`status` callers refuse truncated content
+/// outright, `modes` may still use a complete first
+/// line. An unbounded `read_to_string` on a hostile or
+/// pathological `/proc`/`/sys` entry must not allocate
+/// without limit.
+fn read_bounded(path: &Path, cap: usize) -> Option<(Vec<u8>, bool)> {
+    // O_NONBLOCK: a FIFO (or other blocking special file)
+    // planted where a small host file is expected must not
+    // hang the probe on open/read. Regular /proc and /sys
+    // files are unaffected; a would-block read fails
+    // closed as `None` below.
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NONBLOCK)
+            .open(path)
+            .ok()?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(cap as u64 + 1).read_to_end(&mut bytes).ok()?;
+    let truncated = bytes.len() > cap;
+    bytes.truncate(cap);
+    Some((bytes, truncated))
+}
+
+fn read_bounded_string(path: &Path, cap: usize) -> Option<String> {
+    let (bytes, truncated) = read_bounded(path, cap)?;
+    if truncated {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Caps for the small host files this probe reads.
+/// `comm` is at most TASK_COMM_LEN (16) plus newline and
+/// DRM `status` is one word; both get generous headroom.
+/// `modes` is a list, so it gets more, and only its
+/// first line is ever parsed.
+const MAX_COMM_BYTES: usize = 64;
+const MAX_STATUS_BYTES: usize = 64;
+const MAX_MODES_BYTES: usize = 16 * 1024;
+/// Entry/output caps so a flooded directory cannot make
+/// the probe scan or allocate without limit.
+const MAX_DRM_ENTRIES: usize = 4096;
+const MAX_DRM_OUTPUTS: usize = 256;
+/// Desktop-session probe, not a process census: 64k
+/// entries bounds the stat/read work on a flooded /proc
+/// while covering any plausible desktop host. Past it the
+/// compositor is honestly not found, never guessed.
+const MAX_PROC_ENTRIES: usize = 65_536;
+
+/// `O_NONBLOCK` value per platform (no libc dependency).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const O_NONBLOCK: i32 = 0o4000;
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+const O_NONBLOCK: i32 = 0x0004;
 
 fn read_drm(root: &Path) -> Vec<DrmOutput> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(root) else {
         return out;
     };
-    for entry in entries.flatten() {
+    for entry in entries.flatten().take(MAX_DRM_ENTRIES) {
+        if out.len() >= MAX_DRM_OUTPUTS {
+            break;
+        }
         let name = entry.file_name().to_string_lossy().to_string();
         // card0-HDMI-A-1 style entries carry status/modes.
-        if !name.starts_with("card") || !name.contains('-') {
+        if !valid_connector_name(&name) {
             continue;
         }
         let dir = entry.path();
-        let status = std::fs::read_to_string(dir.join("status")).unwrap_or_default();
-        let modes = std::fs::read_to_string(dir.join("modes")).unwrap_or_default();
+        let status = read_bounded_string(&dir.join("status"), MAX_STATUS_BYTES).unwrap_or_default();
+        // Only the first mode line is parsed; a modes list
+        // longer than the cap still yields it when that
+        // line itself is complete inside the cap.
+        let modes = match read_bounded(&dir.join("modes"), MAX_MODES_BYTES) {
+            Some((bytes, truncated)) => {
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                if truncated && !text.contains('\n') {
+                    String::new()
+                } else {
+                    text
+                }
+            }
+            None => String::new(),
+        };
         out.push(DrmOutput {
             connector: name,
-            connected: status.trim() == "connected",
+            connected: drm_connected(&status),
             mode: parse_mode(&modes),
         });
     }
     out.sort_by(|a, b| a.connector.cmp(&b.connector));
+    out.dedup_by(|a, b| a.connector == b.connector);
     out
 }
 
+/// Owner uid of a `/proc/<pid>` directory, when the
+/// platform exposes it. The directory (not `comm`) is
+/// stat'ed: its ownership is the process's real uid.
+#[cfg(unix)]
+fn owner_uid(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|md| md.uid())
+}
+
+#[cfg(not(unix))]
+fn owner_uid(_path: &Path) -> Option<u32> {
+    None
+}
+
 fn scan_compositor(proc_root: &Path) -> Option<String> {
+    // Our own uid from /proc/self ownership. Only a
+    // compositor owned by this user is reported as the
+    // session's: another user's same-named process (a
+    // second seat/session on a shared host) is never
+    // reported as ours, not even as a fallback when no
+    // own-uid match exists.
+    scan_compositor_for_uid(proc_root, owner_uid(Path::new("/proc/self")))
+}
+
+fn scan_compositor_for_uid(proc_root: &Path, own_uid: Option<u32>) -> Option<String> {
     let entries = std::fs::read_dir(proc_root).ok()?;
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if !name.chars().all(|c| c.is_ascii_digit()) {
+    for entry in entries.flatten().take(MAX_PROC_ENTRIES) {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !canonical_proc_pid(name) {
             continue;
         }
-        if let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) {
-            if let Some(c) = known_compositor(&comm) {
-                return Some(c.to_string());
+        let dir = entry.path();
+        // A pid entry must be a plain directory, not a
+        // symlink to somewhere with a planted `comm`.
+        match std::fs::symlink_metadata(&dir) {
+            Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {}
+            _ => continue,
+        }
+        // Stat owner before reading `comm`: another user's
+        // process is skipped without opening its files,
+        // and an unstat'able entry establishes nothing.
+        if let Some(uid) = own_uid {
+            if owner_uid(&dir) != Some(uid) {
+                continue;
             }
+        }
+        let Some(comm) = read_bounded_string(&dir.join("comm"), MAX_COMM_BYTES) else {
+            continue;
+        };
+        // Re-stat after the read: a pid recycled between
+        // the owner check and the comm read must not lend
+        // its name to the previous owner's uid.
+        if let Some(uid) = own_uid {
+            if owner_uid(&dir) != Some(uid) {
+                continue;
+            }
+        }
+        if let Some(c) = known_compositor(&comm) {
+            return Some(c.to_string());
         }
     }
     None
@@ -243,7 +488,7 @@ pub fn probe_host() -> SessionProbe {
         wayland_display,
         desktop: std::env::var("XDG_CURRENT_DESKTOP")
             .ok()
-            .filter(|s| !s.is_empty()),
+            .filter(|s| valid_desktop(s)),
         compositor: scan_compositor(Path::new("/proc")),
         drm_outputs: read_drm(Path::new("/sys/class/drm")),
     }
@@ -319,6 +564,121 @@ mod tests {
         );
         assert!(!probe.summary().is_empty());
     }
+    #[test]
+    fn proof62_mode_canonical_plausible_only() {
+        for bad in [
+            "0x1080",
+            "1920x0",
+            "+1920x1080",
+            "01920x1080",
+            "1920x01080",
+            "99999x99999",
+            "1920x1080junk",
+            " 1920x1080",
+            "1920 x1080",
+        ] {
+            assert_eq!(parse_mode(bad), None, "{bad}");
+        }
+        assert_eq!(parse_mode("1920x1080\n"), Some((1920, 1080)));
+    }
+
+    #[test]
+    fn proof123_session_env_no_false_ready() {
+        // Padded / format-spoofed / malformed display names are
+        // not a graphical session, and are not handed back.
+        for bad in [
+            " :0",
+            ":0 ",
+            ": 0",
+            ":",
+            ":01",
+            ":0.01",
+            "host name:0",
+            "\u{202e}:0",
+            ":0\n",
+            "x".repeat(300).as_str(),
+        ] {
+            let (kind, display, _) = classify(&env(&[("DISPLAY", bad)]));
+            assert_eq!((kind, display), (SessionKind::None, None), "{bad:?}");
+        }
+        for bad in [
+            " wayland-1",
+            "wayland-1 ",
+            "wayland 1",
+            "../wayland-1",
+            "a/b",
+            ".",
+            "..",
+            "\u{feff}wayland-1",
+            "/run/user/1000/",
+        ] {
+            let (kind, _, wayland) = classify(&env(&[("WAYLAND_DISPLAY", bad)]));
+            assert_eq!((kind, wayland), (SessionKind::None, None), "{bad:?}");
+        }
+        // Session type alone, with no display socket named,
+        // must not claim a control channel exists.
+        assert_eq!(
+            classify(&env(&[("XDG_SESSION_TYPE", "wayland")])).0,
+            SessionKind::None
+        );
+        assert_eq!(
+            classify(&env(&[("XDG_SESSION_TYPE", "x11")])).0,
+            SessionKind::None
+        );
+        // Valid spellings still classify (pins).
+        assert_eq!(
+            classify(&env(&[("DISPLAY", "host.example:10.0")])).0,
+            SessionKind::X11
+        );
+        assert_eq!(
+            classify(&env(&[("WAYLAND_DISPLAY", "/run/user/1000/wayland-1")])).0,
+            SessionKind::Wayland
+        );
+    }
+    #[test]
+    fn proof123_compositor_drm_desktop_canonical() {
+        assert_eq!(known_compositor("sway"), Some("sway"));
+        for bad in [" sway", "sway ", "sway\n\n", "sway\r\n", "sway\u{200b}\n"] {
+            assert_eq!(known_compositor(bad), None, "{bad:?}");
+        }
+        assert!(valid_desktop("ubuntu:GNOME"));
+        for bad in [
+            " GNOME",
+            "GNOME ",
+            "GNOME:",
+            ":GNOME",
+            "GNOME::KDE",
+            "GNO ME",
+            "GNOME\u{202e}",
+            "",
+        ] {
+            assert!(!valid_desktop(bad), "{bad:?}");
+        }
+        assert!(valid_connector_name("card0-HDMI-A-1"));
+        for bad in [
+            "card-HDMI-A-1",
+            "card01-HDMI-A-1",
+            "card0-",
+            "card0-HDMI A",
+            "renderD128",
+            "card0\u{200b}-HDMI-A-1",
+        ] {
+            assert!(!valid_connector_name(bad), "{bad:?}");
+        }
+        assert!(drm_connected("connected\n"));
+        for bad in [
+            " connected\n",
+            "connected \n",
+            "connected\n\n",
+            "Connected\n",
+        ] {
+            assert!(!drm_connected(bad), "{bad:?}");
+        }
+        assert!(canonical_proc_pid("1"));
+        for bad in ["", "0", "001", "+1", " 1", "1 "] {
+            assert!(!canonical_proc_pid(bad), "{bad:?}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -367,5 +727,120 @@ mod proof22_tests {
         assert_eq!(kind, SessionKind::None);
         assert_eq!(display, None);
         assert_eq!(wayland, None);
+    }
+}
+
+#[cfg(test)]
+mod wm3_tests {
+    use super::*;
+
+    fn temp_root(tag: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "crabby-wm-probe-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn pid_scan_covers_seven_digit_pids_within_pid_max() {
+        assert!(canonical_proc_pid("99999"));
+        assert!(canonical_proc_pid("100000"));
+        assert!(canonical_proc_pid("4194304"));
+        for bad in ["4194305", "9999999", "10000000", "0", "007"] {
+            assert!(!canonical_proc_pid(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn bounded_reads_refuse_oversized_comm_and_status() {
+        let root = temp_root("bounded");
+        // A 7-digit pid whose comm is a flood: bounded read
+        // refuses it instead of allocating/claiming it.
+        let pid = root.join("4194304");
+        std::fs::create_dir_all(&pid).unwrap();
+        std::fs::write(pid.join("comm"), "sway\n".repeat(10_000)).unwrap();
+        assert_eq!(scan_compositor_for_uid(&root, None), None);
+        // The same pid with an exact comm is found.
+        std::fs::write(pid.join("comm"), "sway\n").unwrap();
+        assert_eq!(
+            scan_compositor_for_uid(&root, None).as_deref(),
+            Some("sway")
+        );
+        // Oversized DRM status is not "connected"; an
+        // oversized modes list still yields its first line.
+        let drm = root.join("card0-HDMI-A-1");
+        std::fs::create_dir_all(&drm).unwrap();
+        std::fs::write(drm.join("status"), "connected\n".repeat(10_000)).unwrap();
+        let mut modes = "1920x1080\n".to_string();
+        modes.push_str(&"1280x720\n".repeat(10_000));
+        std::fs::write(drm.join("modes"), modes).unwrap();
+        let outputs = read_drm(&root);
+        assert_eq!(outputs.len(), 1);
+        assert!(!outputs[0].connected);
+        assert_eq!(outputs[0].mode, Some((1920, 1080)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compositor_scan_prefers_same_uid() {
+        let root = temp_root("uid");
+        for (pid, comm) in [("100", "sway\n"), ("200", "labwc\n")] {
+            let dir = root.join(pid);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("comm"), comm).unwrap();
+        }
+        let own = owner_uid(&root).expect("temp dir has an owner");
+        // Both entries are own-uid here, so the scan returns
+        // one of them. With a foreign own-uid both are
+        // other-uid: another user's compositor is never
+        // reported as this session's, not even as fallback.
+        let found = scan_compositor_for_uid(&root, Some(own)).unwrap();
+        assert!(found == "sway" || found == "labwc", "{found}");
+        assert_eq!(
+            scan_compositor_for_uid(&root, Some(own.wrapping_add(1))),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod wm4_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_comm_does_not_block_the_scan() {
+        let root = std::env::temp_dir().join(format!(
+            "crabby-wm-probe-fifo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let pid = root.join("100");
+        std::fs::create_dir_all(&pid).unwrap();
+        // A FIFO where comm is expected: opening/reading it
+        // without O_NONBLOCK would hang the probe forever.
+        let made = std::process::Command::new("mkfifo")
+            .arg(pid.join("comm"))
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if made {
+            assert_eq!(scan_compositor_for_uid(&root, None), None);
+            assert!(read_bounded(&pid.join("comm"), MAX_COMM_BYTES)
+                .map(|(bytes, _)| bytes.is_empty())
+                .unwrap_or(true));
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

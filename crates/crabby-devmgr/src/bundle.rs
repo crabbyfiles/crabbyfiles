@@ -17,8 +17,15 @@ pub enum Locale {
 }
 impl Locale {
     pub fn parse(s: &str) -> Option<Locale> {
-        match s.to_ascii_lowercase().split(['-', '_']).next()? {
-            "en" => Some(Locale::En),
+        if s.len() > 64 {
+            return None;
+        }
+        // Strip encoding/modifier suffixes ("en_US.UTF-8",
+        // "de_DE@euro", "C.UTF-8") before taking the language.
+        let lower = s.to_ascii_lowercase();
+        let base = lower.split(['.', '@']).next()?;
+        match base.split(['-', '_']).next()? {
+            "en" | "c" | "posix" => Some(Locale::En),
             "fr" => Some(Locale::Fr),
             "de" => Some(Locale::De),
             "es" => Some(Locale::Es),
@@ -34,11 +41,21 @@ impl Locale {
         }
     }
     pub fn from_env() -> Locale {
-        for k in ["CRABBY_LOCALE", "LC_ALL", "LANG"] {
-            if let Ok(v) = std::env::var(k) {
-                if let Some(l) = Locale::parse(&v) {
-                    return l;
-                }
+        Self::from_env_values(
+            std::env::var("CRABBY_LOCALE").ok().as_deref(),
+            std::env::var("LC_ALL").ok().as_deref(),
+            std::env::var("LANG").ok().as_deref(),
+        )
+    }
+    /// Precedence: `LC_ALL` wins over the app override and
+    /// `LANG` (POSIX); the first set (non-empty) variable
+    /// decides, so an invalid `CRABBY_LOCALE` yields English
+    /// rather than silently falling through to `LANG`, and
+    /// `C`/`POSIX` mean English.
+    fn from_env_values(crabby: Option<&str>, lc_all: Option<&str>, lang: Option<&str>) -> Locale {
+        for v in [lc_all, crabby, lang] {
+            if let Some(v) = v.filter(|v| !v.is_empty()) {
+                return Locale::parse(v).unwrap_or(Locale::En);
             }
         }
         Locale::En
@@ -173,7 +190,10 @@ impl Prefs {
     pub fn serialize(&self) -> String {
         format!(
             "# crabby-devmgr preferences v1\ntheme={}\nlocale={}\ncategory={}\nproblems_only={}\n",
-            self.theme,
+            match self.theme.as_str() {
+                t @ ("light" | "dark" | "glass") => t,
+                _ => "glass",
+            },
             self.locale.code(),
             self.category
                 .map(|c| c.short_label().to_ascii_lowercase())
@@ -182,49 +202,160 @@ impl Prefs {
         )
     }
     pub fn parse(text: &str) -> Prefs {
+        // First occurrence of each key wins: appended lines cannot
+        // rewrite earlier prefs. Invalid values are ignored, never
+        // coerced (junk problems_only must not flip the flag off, a
+        // bogus category must not widen to "all").
+        // Oversized input defaults whole: a truncated prefix must
+        // not parse as if it were the complete prefs file.
+        if text.len() > 64 * 1024 {
+            return Prefs::default();
+        }
         let mut p = Prefs::default();
+        let mut seen: Vec<&str> = Vec::new();
         for line in text.lines() {
-            let line = line.trim();
+            // Exact writer shape only: no surrounding whitespace,
+            // BOM or spaces around '=' are silently repaired.
+            let line = line.strip_suffix('\r').unwrap_or(line);
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
-            match (k.trim(), v.trim()) {
+            // Only a valid value consumes the key: an invalid
+            // first occurrence must not block a later valid one,
+            // while the first valid value still wins.
+            let valid = matches!(
+                (k, v),
+                ("theme", "light" | "dark" | "glass")
+                    | ("locale", "en" | "fr" | "de" | "es")
+                    | ("category", "all")
+                    | ("problems_only", "true" | "false")
+            ) || (k == "category"
+                && Category::all()
+                    .iter()
+                    .any(|c| c.short_label().to_ascii_lowercase() == v));
+            if !valid || seen.contains(&k) {
+                continue;
+            }
+            seen.push(k);
+            match (k, v) {
                 ("theme", v @ ("light" | "dark" | "glass")) => p.theme = v.into(),
-                ("locale", v) => {
+                ("locale", v @ ("en" | "fr" | "de" | "es")) => {
                     if let Some(l) = Locale::parse(v) {
                         p.locale = l;
                     }
                 }
                 ("category", "all") => p.category = None,
-                ("category", v) => p.category = Category::parse(v),
-                ("problems_only", v) => p.problems_only = v == "true",
+                ("category", v)
+                    if Category::all()
+                        .iter()
+                        .any(|c| c.short_label().to_ascii_lowercase() == v) =>
+                {
+                    if let Some(c) = Category::parse(v) {
+                        p.category = Some(c);
+                    }
+                }
+                ("problems_only", "true") => p.problems_only = true,
+                ("problems_only", "false") => p.problems_only = false,
                 _ => {}
             }
         }
         p
     }
     pub fn path_from_env() -> Option<PathBuf> {
-        if let Ok(p) = std::env::var("CRABBY_DEVMGR_PREFS") {
-            if !p.is_empty() {
-                return Some(PathBuf::from(p));
-            }
+        Self::path_from_values(
+            std::env::var_os("CRABBY_DEVMGR_PREFS").as_deref(),
+            std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+            std::env::var_os("HOME").as_deref(),
+        )
+    }
+    /// An explicit override must be absolute and name exactly
+    /// `devmgr.conf`; an invalid explicit override yields `None`
+    /// (no silent fallback to XDG/HOME, which would read/write a
+    /// different file than the operator named). The XDG/HOME
+    /// fallback likewise requires absolute bases: a relative one
+    /// would resolve against the cwd, where a planted prefs file
+    /// could be read (and overwritten on save).
+    fn path_from_values(
+        override_path: Option<&std::ffi::OsStr>,
+        xdg: Option<&std::ffi::OsStr>,
+        home: Option<&std::ffi::OsStr>,
+    ) -> Option<PathBuf> {
+        if let Some(p) = override_path {
+            let p = PathBuf::from(p);
+            return (p.is_absolute()
+                && p.file_name().and_then(|n| n.to_str()) == Some("devmgr.conf"))
+            .then_some(p);
         }
-        let base = std::env::var_os("XDG_CONFIG_HOME")
+        let base = xdg
             .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+            .filter(|p| p.is_absolute())
+            .or_else(|| {
+                home.map(PathBuf::from)
+                    .filter(|h| h.is_absolute())
+                    .map(|h| h.join(".config"))
+            })?;
         Some(base.join("crabby/devmgr.conf"))
     }
     pub fn load() -> Prefs {
         // Bounded load: a hostile/huge prefs file must not be read whole.
+        // Parent components must not be symlinks (same rule as
+        // save): a redirected parent reads a different file.
         Self::path_from_env()
-            .and_then(|p| std::fs::File::open(p).ok())
+            .filter(|p| {
+                let mut cur = std::path::PathBuf::new();
+                if let Some(dir) = p.parent() {
+                    for comp in dir.components() {
+                        cur.push(comp);
+                        if std::fs::symlink_metadata(&cur)
+                            .is_ok_and(|md| md.file_type().is_symlink())
+                        {
+                            return false;
+                        }
+                    }
+                }
+                true
+            })
+            .and_then(|p| {
+                // Open once, no-follow + non-blocking, fstat the
+                // handle: check-then-open let a FIFO swap hang the
+                // load and a symlink swap redirect it.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+                    let f = std::fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(
+                            crate::libc_o_nofollow()
+                                | if cfg!(target_os = "macos") {
+                                    0x0004
+                                } else {
+                                    0o4000
+                                },
+                        ) // O_NONBLOCK
+                        .open(&p)
+                        .ok()?;
+                    let md = f.metadata().ok()?;
+                    if !md.is_file() || md.nlink() > 1 {
+                        return None;
+                    }
+                    Some(f)
+                }
+                #[cfg(not(unix))]
+                {
+                    let md = std::fs::symlink_metadata(&p).ok()?;
+                    if !md.is_file() {
+                        return None;
+                    }
+                    std::fs::File::open(p).ok()
+                }
+            })
             .and_then(|f| {
                 use std::io::Read;
                 let mut buf = Vec::new();
-                f.take(64 * 1024).read_to_end(&mut buf).ok()?;
+                f.take(64 * 1024 + 1).read_to_end(&mut buf).ok()?;
                 String::from_utf8(buf).ok()
             })
             .map(|t| Prefs::parse(&t))
@@ -232,16 +363,106 @@ impl Prefs {
     }
     pub fn save(&self) -> std::io::Result<()> {
         let Some(path) = Self::path_from_env() else {
-            return Ok(());
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no absolute prefs path resolved",
+            ));
         };
+        self.save_to(&path)
+    }
+    fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+            // Refuse symlinked parent components (redirected write).
+            let mut cur = std::path::PathBuf::new();
+            for comp in dir.components() {
+                cur.push(comp);
+                if let Ok(md) = std::fs::symlink_metadata(&cur) {
+                    if md.file_type().is_symlink() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "prefs parent is a symlink",
+                        ));
+                    }
+                }
+            }
+            // Create missing components 0700 on Unix (existing
+            // directories keep their permissions).
+            let mut cur = std::path::PathBuf::new();
+            for comp in dir.components() {
+                cur.push(comp);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(md) => {
+                        if md.file_type().is_symlink() || !md.is_dir() {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                "prefs parent is not a directory",
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        let mut builder = std::fs::DirBuilder::new();
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::DirBuilderExt;
+                            builder.mode(0o700);
+                        }
+                        match builder.create(&cur) {
+                            Ok(()) => {}
+                            // Lost a race with another creator:
+                            // accept only a real directory.
+                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                                let md = std::fs::symlink_metadata(&cur)?;
+                                if md.file_type().is_symlink() || !md.is_dir() {
+                                    return Err(std::io::Error::new(
+                                        std::io::ErrorKind::PermissionDenied,
+                                        "prefs parent is not a directory",
+                                    ));
+                                }
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        if let Ok(md) = std::fs::symlink_metadata(&path) {
+            if !md.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "prefs destination is not a regular file",
+                ));
+            }
+            // Refuse a hardlinked destination, consistently with
+            // load(): another name for the same inode must not be
+            // silently detached/replaced.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if md.nlink() > 1 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "prefs destination is hardlinked",
+                    ));
+                }
+            }
         }
         // Unique create_new temp (never follow a planted symlink), 0600,
         // fsync before rename so a crash cannot leave a torn prefs file.
+        // Less predictable temp suffix: pid + wall-clock nanos +
+        // a process-wide counter (create_new still guards races).
+        static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         let mut last_err = None;
         for n in 0..100u32 {
-            let tmp = path.with_extension(format!("conf.tmp-{}-{n}", std::process::id()));
+            let counter = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = path.with_extension(format!(
+                "conf.tmp-{}-{nanos}-{counter}-{n}",
+                std::process::id()
+            ));
             let mut opts = std::fs::OpenOptions::new();
             opts.write(true).create_new(true);
             #[cfg(unix)]
@@ -260,9 +481,18 @@ impl Prefs {
                         let _ = std::fs::remove_file(&tmp);
                         return Err(e);
                     }
-                    return std::fs::rename(&tmp, &path).inspect_err(|_| {
+                    let r = std::fs::rename(&tmp, &path).inspect_err(|_| {
                         let _ = std::fs::remove_file(&tmp);
                     });
+                    #[cfg(unix)]
+                    if r.is_ok() {
+                        if let Some(d) = path.parent() {
+                            if let Ok(f) = std::fs::File::open(d) {
+                                let _ = f.sync_all();
+                            }
+                        }
+                    }
+                    return r;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last_err = Some(e),
                 Err(e) => return Err(e),
@@ -287,21 +517,23 @@ pub fn problem_devices(devices: &[Device]) -> Vec<&Device> {
 
 // ---------- export ----------
 fn csv_field(s: &str) -> String {
-    // Spreadsheet formula injection: device/manufacturer names are OS
-    // data. Importers may trim leading whitespace (spaces, tabs, CR)
-    // before deciding a cell is a formula, so look past it:
-    // `" =cmd"`, `"\t=cmd"` and `"\r=cmd"` are guarded like `"=cmd"`.
-    let guarded = if s.trim_start().starts_with(['=', '+', '-', '@']) {
-        format!("'{s}")
+    // Strip control/bidi/format chars and cap the field (with a
+    // truncation marker): device/manufacturer names are OS data,
+    // and importers strip those chars before deciding a cell is
+    // a formula, so the formula probe runs on the stripped text
+    // (leading whitespace incl. NBSP looked past; `|` starts a
+    // formula in some importers too).
+    let stripped = crate::inventory::export_field(s);
+    let guarded = if stripped.trim_start().starts_with(['=', '+', '-', '@', '|']) {
+        format!("'{stripped}")
     } else {
-        s.to_string()
+        stripped
     };
-    // RFC 4180 quoting; leading/trailing whitespace is quoted too so
-    // it survives parsers that trim unquoted fields, and a bare CR
-    // can never split the record.
-    if guarded.contains([',', '"', '\n', '\r'])
-        || s.starts_with(char::is_whitespace)
-        || s.ends_with(char::is_whitespace)
+    // RFC 4180 quoting; leading/trailing whitespace is quoted too
+    // so it survives parsers that trim unquoted fields.
+    if guarded.contains([',', '"', ';'])
+        || guarded.starts_with(char::is_whitespace)
+        || guarded.ends_with(char::is_whitespace)
     {
         format!("\"{}\"", guarded.replace('"', "\"\""))
     } else {
@@ -311,42 +543,77 @@ fn csv_field(s: &str) -> String {
 pub fn export_csv(devices: &[Device]) -> String {
     let mut out =
         String::from("id,name,category,status,manufacturer,driver,bus,location,severity\n");
-    for d in devices {
+    for d in devices.iter().take(crate::inventory::EXPORT_MAX_ROWS) {
+        let f = |v: &str| {
+            csv_field(&crate::inventory::redact_win_field(
+                &d.id,
+                &crate::inventory::export_field(v),
+            ))
+        };
         let fields = [
-            d.id.as_str(),
-            &d.name,
-            d.category.short_label(),
-            d.status.short_label(),
-            d.manufacturer.as_deref().unwrap_or(""),
-            d.driver.as_deref().unwrap_or(""),
-            &d.bus,
-            &d.location,
-            diagnose(d).severity.label(),
+            f(&d.id),
+            f(&d.name),
+            csv_field(d.category.short_label()),
+            csv_field(d.status.short_label()),
+            f(d.manufacturer.as_deref().unwrap_or("")),
+            f(d.driver.as_deref().unwrap_or("")),
+            f(&d.bus),
+            f(&d.location),
+            csv_field(diagnose(d).severity.label()),
         ];
-        out.push_str(
-            &fields
-                .iter()
-                .map(|f| csv_field(f))
-                .collect::<Vec<_>>()
-                .join(","),
-        );
+        out.push_str(&fields.join(","));
         out.push('\n');
+    }
+    if devices.len() > crate::inventory::EXPORT_MAX_ROWS {
+        out.push_str(&format!(
+            "# truncated: omitted {} rows\n",
+            devices.len() - crate::inventory::EXPORT_MAX_ROWS
+        ));
     }
     out
 }
 pub fn export_text(devices: &[Device]) -> String {
-    let problems = problem_devices(devices).len();
-    let mut out = format!(
-        "Crabby Device Manager inventory\n{} devices, {} needing attention\n\n",
-        devices.len(),
-        problems
-    );
+    // Diagnose only the exported rows; the header says so when
+    // the inventory is truncated.
+    let exported = devices.len().min(crate::inventory::EXPORT_MAX_ROWS);
+    let problems = problem_devices(&devices[..exported]).len();
+    let mut out = if exported < devices.len() {
+        format!(
+            "Crabby Device Manager inventory\n{} devices ({} exported), {} needing attention among exported\n\n",
+            devices.len(),
+            exported,
+            problems
+        )
+    } else {
+        format!(
+            "Crabby Device Manager inventory\n{} devices, {} needing attention\n\n",
+            devices.len(),
+            problems
+        )
+    };
     for (cat, n) in category_counts(devices) {
         out.push_str(&format!("{}: {n}\n", cat.label()));
     }
     out.push('\n');
-    for d in devices {
-        out.push_str(&format!("{}\n", d.summary()));
+    for d in devices.iter().take(crate::inventory::EXPORT_MAX_ROWS) {
+        let raw_summary = d.summary();
+        let truncated = raw_summary.chars().count() > 512;
+        let summary = crate::inventory::redact_win_field(
+            &d.id,
+            &crate::sanitize_untrusted(&raw_summary, 512),
+        );
+        let capped = crate::sanitize_untrusted(&summary, 512);
+        out.push_str(&capped);
+        if truncated {
+            out.push_str(crate::inventory::TRUNCATION_MARKER);
+        }
+        out.push('\n');
+    }
+    if devices.len() > crate::inventory::EXPORT_MAX_ROWS {
+        out.push_str(&format!(
+            "[truncated: omitted {} devices]\n",
+            devices.len() - crate::inventory::EXPORT_MAX_ROWS
+        ));
     }
     out
 }
@@ -391,19 +658,41 @@ pub fn accessibility_tree(
             level: 1,
         });
     }
+    let selected_count = selected
+        .map(|sel| devices.iter().filter(|x| x.id == sel).count())
+        .unwrap_or(0);
+    let mut shown = 0usize;
+    let mut omitted = 0usize;
     for d in devices {
         if category.map_or(false, |c| c != d.category) {
             continue;
         }
+        if shown >= crate::inventory::EXPORT_MAX_ROWS {
+            omitted += 1;
+            continue;
+        }
+        shown += 1;
         out.push(A11yNode {
             role: "listitem",
             label: format!(
                 "{}, {}, driver {}",
-                d.name,
+                crate::inventory::redact_win_field(&d.id, &crate::sanitize_untrusted(&d.name, 256)),
                 locale.status(d.status),
-                d.driver.as_deref().unwrap_or("none")
+                crate::inventory::redact_win_field(
+                    &d.id,
+                    &crate::sanitize_untrusted(d.driver.as_deref().unwrap_or("none"), 256)
+                )
             ),
-            selected: selected == Some(d.id.as_str()),
+            // Duplicate ids: none is "the" selected device.
+            selected: selected == Some(d.id.as_str()) && selected_count == 1,
+            level: 2,
+        });
+    }
+    if omitted > 0 {
+        out.push(A11yNode {
+            role: "note",
+            label: format!("[truncated: omitted {omitted} devices]"),
+            selected: false,
             level: 2,
         });
     }
@@ -412,9 +701,9 @@ pub fn accessibility_tree(
 pub fn announcement(d: &Device, locale: Locale) -> String {
     format!(
         "{} — {}, {}",
-        d.name,
+        crate::inventory::redact_win_field(&d.id, &crate::sanitize_untrusted(&d.name, 256)),
         locale.status(d.status),
-        diagnose(d).headline
+        crate::sanitize_untrusted(&diagnose(d).headline, 256)
     )
 }
 
@@ -474,14 +763,18 @@ mod tests {
         let csv = export_csv(&[evil]);
         assert!(csv.contains("'=2+5"), "{csv}");
         assert!(csv.contains("'@SUM(A1)"), "{csv}");
-        assert!(csv.contains("\"a\rb\""), "{csv}");
-        // Whitespace-prefixed formulas are guarded too.
+        // Control chars are stripped, never emitted raw.
+        assert!(csv.contains(",ab,"), "{csv}");
+        assert!(!csv.contains('\r'), "{csv:?}");
+        // Whitespace/control-prefixed formulas are guarded too
+        // (control chars stripped before the probe).
         for evil_name in [" =cmd", "\t=cmd", "\r=cmd"] {
             let mut evil = dev("pci:4", Status::Working);
             evil.name = evil_name.into();
             let csv = export_csv(&[evil]);
+            assert!(csv.contains("'"), "{evil_name:?} in {csv:?}");
             assert!(
-                csv.contains(&format!("\"'{evil_name}\"")),
+                !csv.contains(",=cmd") && !csv.contains(", =cmd"),
                 "{evil_name:?} in {csv:?}"
             );
         }
@@ -493,5 +786,235 @@ mod tests {
         let tree = accessibility_tree(&ds, None, Some("pci:1"), Locale::En);
         assert!(tree.iter().any(|n| n.role == "listitem" && n.selected));
         assert!(announcement(&ds[0], Locale::En).contains("No driver"));
+    }
+    #[test]
+    fn proof38_prefs_first_wins_exact_values() {
+        let p = Prefs::parse("theme=dark\ntheme=light\nproblems_only=true\nproblems_only=junk\ncategory=usb\ncategory=bogus\nlocale=fr\nlocale=de\n");
+        assert_eq!(p.theme, "dark");
+        assert!(p.problems_only, "junk must not flip problems_only off");
+        assert_eq!(p.category, Some(Category::Usb));
+        assert_eq!(p.locale, Locale::Fr);
+        let p = Prefs::parse("problems_only=yes\ncategory=bogus\n");
+        assert!(!p.problems_only);
+        assert_eq!(p.category, None);
+    }
+}
+
+#[cfg(test)]
+mod proof72_tests {
+    use super::*;
+    #[test]
+    fn proof72_prefs_exact_writer_shape() {
+        for bad in [
+            " theme=dark\n",
+            "theme =dark\n",
+            "theme= dark\n",
+            "theme=dark \n",
+            "\u{feff}theme=dark\n",
+            "theme=dark\u{200b}\n",
+            "locale=fr-FR\n",
+            "locale=FR\n",
+        ] {
+            assert_eq!(Prefs::parse(bad), Prefs::default(), "{bad:?}");
+        }
+        // Oversized input defaults whole: no partial-prefix parse.
+        let big = format!("theme=dark\n{}", "#".repeat(70_000));
+        assert_eq!(Prefs::parse(&big), Prefs::default());
+        assert_eq!(Prefs::parse("theme=dark\nlocale=fr\n").theme, "dark");
+    }
+}
+
+#[cfg(test)]
+mod resume1_tests {
+    use super::*;
+    #[test]
+    fn csv_formula_format_char_and_pipe_guarded() {
+        for s in ["\u{200b}=cmd", "\u{feff}=cmd", "|cmd", " =cmd"] {
+            let cell = csv_field(s);
+            assert!(cell.contains('\''), "{s:?} -> {cell}");
+            assert!(
+                !cell.contains('\u{200b}') && !cell.contains('\u{feff}'),
+                "{s:?} -> {cell:?}"
+            );
+        }
+    }
+    #[test]
+    fn theme_injection_not_serialized() {
+        let p = Prefs {
+            theme: "dark\nproblems_only=true".into(),
+            ..Default::default()
+        };
+        let s = p.serialize();
+        assert!(
+            s.contains("theme=glass\n") && s.contains("problems_only=false"),
+            "{s}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod resume2_tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    fn dev(id: &str, status: Status) -> Device {
+        Device {
+            id: id.into(),
+            name: format!("Dev {id}"),
+            category: Category::Network,
+            status,
+            manufacturer: Some("Acme".into()),
+            driver: None,
+            bus: "pci".into(),
+            location: "PCI bus 0".into(),
+            sysfs_path: None,
+            properties: vec![],
+        }
+    }
+
+    #[test]
+    fn prefs_override_basename_and_no_fallback() {
+        // Exact basename required.
+        assert_eq!(
+            Prefs::path_from_values(
+                Some(OsStr::new("/tmp/x/devmgr.conf")),
+                Some(OsStr::new("/cfg")),
+                None
+            ),
+            Some(PathBuf::from("/tmp/x/devmgr.conf"))
+        );
+        for bad in [
+            "/tmp/x/other.conf",
+            "/tmp/x/devmgr.conf.bak",
+            "/tmp/x/DEVMGR.CONF",
+            "relative/devmgr.conf",
+            "/tmp/x/authorized_keys",
+            "",
+        ] {
+            // Invalid explicit override: None, no XDG fallback.
+            assert_eq!(
+                Prefs::path_from_values(Some(OsStr::new(bad)), Some(OsStr::new("/cfg")), None),
+                None,
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            Prefs::path_from_values(None, Some(OsStr::new("/cfg")), None),
+            Some(PathBuf::from("/cfg/crabby/devmgr.conf"))
+        );
+    }
+
+    #[test]
+    fn locale_precedence_first_set_decides() {
+        // LC_ALL wins over CRABBY_LOCALE and LANG.
+        assert_eq!(
+            Locale::from_env_values(Some("fr"), Some("de"), Some("es")),
+            Locale::De
+        );
+        // C/POSIX mean English and do not fall through.
+        assert_eq!(
+            Locale::from_env_values(Some("fr"), Some("C"), Some("de")),
+            Locale::En
+        );
+        assert_eq!(
+            Locale::from_env_values(None, Some("POSIX"), Some("fr")),
+            Locale::En
+        );
+        assert_eq!(Locale::parse("C.UTF-8"), Some(Locale::En));
+        // Invalid CRABBY_LOCALE decides (English), no fallthrough.
+        assert_eq!(
+            Locale::from_env_values(Some("xx"), None, Some("fr")),
+            Locale::En
+        );
+        assert_eq!(
+            Locale::from_env_values(Some("fr"), None, Some("de")),
+            Locale::Fr
+        );
+        assert_eq!(
+            Locale::from_env_values(None, None, Some("es_ES.UTF-8")),
+            Locale::Es
+        );
+    }
+
+    #[test]
+    fn prefs_invalid_first_value_does_not_consume_key() {
+        let p = Prefs::parse(
+            "theme=neon\ntheme=dark\nproblems_only=junk\nproblems_only=true\ncategory=bogus\ncategory=usb\nlocale=xx\nlocale=fr\n",
+        );
+        assert_eq!(p.theme, "dark");
+        assert!(p.problems_only);
+        assert_eq!(p.category, Some(Category::Usb));
+        assert_eq!(p.locale, Locale::Fr);
+        // First valid still wins over later valid.
+        assert_eq!(Prefs::parse("theme=dark\ntheme=light\n").theme, "dark");
+    }
+
+    #[test]
+    fn export_and_a11y_caps_with_truncation_markers() {
+        let many: Vec<Device> = (0..crate::inventory::EXPORT_MAX_ROWS + 2)
+            .map(|i| dev(&format!("pci:{i}"), Status::Working))
+            .collect();
+        let csv = export_csv(&many);
+        assert!(csv.contains("# truncated: omitted 2 rows"));
+        assert_eq!(csv.lines().count(), crate::inventory::EXPORT_MAX_ROWS + 2);
+        let text = export_text(&many);
+        assert!(text.contains("[truncated: omitted 2 devices]"), "text tail");
+        let tree = accessibility_tree(&many, None, None, Locale::En);
+        assert!(
+            tree.iter()
+                .any(|n| n.label.contains("[truncated: omitted 2 devices]")),
+            "a11y truncation node"
+        );
+        // Field cap in CSV.
+        let mut long = dev("pci:1", Status::Working);
+        long.name = "x".repeat(600);
+        let csv = export_csv(&[long]);
+        assert!(csv.contains("[truncated]"));
+        assert!(!csv.contains(&"x".repeat(600)));
+        // win: serial redacted in bundle CSV too.
+        let mut w = dev("win:USB\\VID_1\\SECRET123", Status::Working);
+        w.name = "SECRET123".into();
+        assert!(!export_csv(&[w]).contains("SECRET123"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn prefs_save_dir_mode_and_hardlink_refusal() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!(
+            "crabby-devmgr-prefs-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dir = base.join("a/b");
+        let path = dir.join("devmgr.conf");
+        let prefs = Prefs {
+            theme: "dark".into(),
+            ..Default::default()
+        };
+        prefs.save_to(&path).expect("save");
+        // Created directories are 0700.
+        for d in [&base, &base.join("a"), &dir] {
+            let mode = std::fs::metadata(d).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{d:?}");
+        }
+        assert_eq!(
+            Prefs::parse(&std::fs::read_to_string(&path).unwrap()),
+            prefs
+        );
+        // No temp file left behind.
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        // Hardlinked destination is refused, like load().
+        std::fs::hard_link(&path, dir.join("alias.conf")).unwrap();
+        assert!(prefs.save_to(&path).is_err());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

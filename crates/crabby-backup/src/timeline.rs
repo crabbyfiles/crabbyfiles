@@ -34,7 +34,7 @@
 //! versions; identical consecutive content collapses into one
 //! version spanning the snapshots that carried it.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::{BackupError, FileEntry, Result, SnapshotManifest};
 
@@ -306,7 +306,7 @@ impl Timeline {
         let mut out: Vec<FileVersion> = Vec::new();
         let mut present_prev = false;
         for m in &self.snapshots {
-            match m.get(rel_path) {
+            match m.files.iter().find(|f| f.rel_path == rel_path) {
                 Some(f) => {
                     let extend = present_prev
                         && out
@@ -347,6 +347,19 @@ impl Timeline {
     /// recoverable version. Sorted by path, bounded by `limit`
     /// (clamped to [`MAX_TIMELINE_RESULTS`]).
     pub fn deleted_files(&self, at_unix: Option<u64>, limit: usize) -> Vec<DeletedFile> {
+        self.deleted_files_with_total(at_unix, limit).0
+    }
+
+    /// [`Self::deleted_files`] plus the exact total number of
+    /// deleted paths, computed in the same single pass (the
+    /// report previously re-ran the query at the result cap
+    /// and reported the capped count as the total). Bounded
+    /// rows, exact total.
+    pub fn deleted_files_with_total(
+        &self,
+        at_unix: Option<u64>,
+        limit: usize,
+    ) -> (Vec<DeletedFile>, usize) {
         let limit = limit.min(MAX_TIMELINE_RESULTS);
         let upto = match at_unix {
             Some(t) => self
@@ -357,7 +370,7 @@ impl Timeline {
             None => self.snapshots.len(),
         };
         if upto == 0 {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
         let reference = &self.snapshots[upto - 1];
         let present: HashSet<&str> = reference
@@ -365,51 +378,76 @@ impl Timeline {
             .iter()
             .map(|f| f.rel_path.as_str())
             .collect();
-        // Last appearance of every path before the reference.
-        let mut last: BTreeMap<&str, (usize, &FileEntry)> = BTreeMap::new();
+        // One pass tracking, per path, its last appearance and
+        // the start of the continuous run of that exact content
+        // ending there. The old code walked back snapshot by
+        // snapshot with a linear `get` per step, per deleted
+        // path -- cubic on long timelines.
+        struct LastSeen<'a> {
+            idx: usize,
+            entry: &'a FileEntry,
+            run_start: usize,
+        }
+        let mut last: BTreeMap<&str, LastSeen<'_>> = BTreeMap::new();
         for (idx, m) in self.snapshots[..upto].iter().enumerate() {
             for f in &m.files {
-                last.insert(f.rel_path.as_str(), (idx, f));
+                match last.get_mut(f.rel_path.as_str()) {
+                    Some(seen) if seen.idx == idx => {
+                        // Duplicate path in one manifest: first
+                        // entry wins, as file_history sees it.
+                    }
+                    Some(seen) if seen.idx + 1 == idx && seen.entry.sha256_hex == f.sha256_hex => {
+                        seen.idx = idx;
+                        seen.entry = f;
+                    }
+                    Some(seen) => {
+                        seen.idx = idx;
+                        seen.entry = f;
+                        seen.run_start = idx;
+                    }
+                    None => {
+                        last.insert(
+                            f.rel_path.as_str(),
+                            LastSeen {
+                                idx,
+                                entry: f,
+                                run_start: idx,
+                            },
+                        );
+                    }
+                }
             }
         }
         let mut out = Vec::new();
-        for (path, (idx, f)) in last {
+        let mut total = 0usize;
+        for (path, seen) in last {
             if present.contains(path) {
                 continue;
             }
+            total += 1;
             if out.len() >= limit {
-                break;
+                continue;
             }
-            // Walk back over the continuous run of this exact
-            // content so first_seen/count describe the run, not
-            // just its final snapshot.
-            let mut run_start = idx;
-            while run_start > 0 {
-                match self.snapshots[run_start - 1].get(path) {
-                    Some(prev) if prev.sha256_hex == f.sha256_hex => run_start -= 1,
-                    _ => break,
-                }
-            }
-            let first = &self.snapshots[run_start];
-            let last_snap = &self.snapshots[idx];
+            let first = &self.snapshots[seen.run_start];
+            let last_snap = &self.snapshots[seen.idx];
             out.push(DeletedFile {
                 rel_path: path.to_string(),
                 last_version: FileVersion {
                     rel_path: path.to_string(),
-                    sha256_hex: f.sha256_hex.clone(),
-                    size: f.size,
-                    modified_unix: f.modified_unix,
+                    sha256_hex: seen.entry.sha256_hex.clone(),
+                    size: seen.entry.size,
+                    modified_unix: seen.entry.modified_unix,
                     first_snapshot_id: first.snapshot_id.clone(),
                     first_seen_unix: first.created_unix,
                     last_snapshot_id: last_snap.snapshot_id.clone(),
                     last_seen_unix: last_snap.created_unix,
-                    snapshot_count: idx - run_start + 1,
+                    snapshot_count: seen.idx - seen.run_start + 1,
                     present_in_latest: false,
                 },
-                deletion_observed_unix: self.snapshots.get(idx + 1).map(|m| m.created_unix),
+                deletion_observed_unix: self.snapshots.get(seen.idx + 1).map(|m| m.created_unix),
             });
         }
-        out
+        (out, total)
     }
 
     /// File-picker candidates for the timeline dialog
@@ -421,15 +459,16 @@ impl Timeline {
     /// picker never silently truncates. Read-only.
     pub fn picker_candidates(&self, filter: &str, limit: usize) -> (Vec<String>, usize) {
         let needle = filter.trim().to_lowercase();
-        let mut versions: BTreeMap<String, usize> = BTreeMap::new();
+        let mut versions: HashMap<&str, usize> = HashMap::new();
         for m in &self.snapshots {
             for f in &m.files {
-                *versions.entry(f.rel_path.clone()).or_insert(0) += 1;
+                *versions.entry(f.rel_path.as_str()).or_insert(0) += 1;
             }
         }
         let mut paths: Vec<(String, usize)> = versions
             .into_iter()
             .filter(|(path, _)| needle.is_empty() || path.to_lowercase().contains(&needle))
+            .map(|(path, n)| (path.to_string(), n))
             .collect();
         paths.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let total = paths.len();
@@ -605,13 +644,20 @@ impl Timeline {
                 });
             }
         }
-        entries.sort_by(|a, b| {
+        let keep = largest_limit.min(MAX_TIMELINE_RESULTS);
+        let by_size = |a: &ChurnEntry, b: &ChurnEntry| {
             b.new_size
                 .max(b.old_size)
                 .cmp(&a.new_size.max(a.old_size))
                 .then_with(|| a.rel_path.cmp(&b.rel_path))
-        });
-        entries.truncate(largest_limit.min(MAX_TIMELINE_RESULTS));
+        };
+        if entries.len() > keep && keep > 0 {
+            entries.select_nth_unstable_by(keep - 1, by_size);
+            entries.truncate(keep);
+        } else if keep == 0 {
+            entries.clear();
+        }
+        entries.sort_by(by_size);
         churn.largest = entries;
         Ok(churn)
     }
@@ -703,15 +749,45 @@ impl Timeline {
     /// distinct runs, most versions first (ties by path) — the
     /// "what churns most" view. Bounded by `limit`.
     pub fn most_changed_paths(&self, min_versions: usize, limit: usize) -> Vec<(String, usize)> {
-        let mut paths: BTreeSet<&str> = BTreeSet::new();
-        for m in &self.snapshots {
+        // One pass over all entries counting content runs per
+        // path (same run semantics as file_history). The old
+        // code called file_history per distinct path, each
+        // scanning every snapshot -- quadratic/cubic.
+        struct Track<'a> {
+            last_idx: usize,
+            last_sha: &'a str,
+            versions: usize,
+        }
+        let mut tracks: HashMap<&str, Track<'_>> = HashMap::new();
+        for (idx, m) in self.snapshots.iter().enumerate() {
             for f in &m.files {
-                paths.insert(f.rel_path.as_str());
+                match tracks.get_mut(f.rel_path.as_str()) {
+                    Some(track) if track.last_idx == idx => {
+                        // Duplicate path in one manifest: first wins.
+                    }
+                    Some(track) => {
+                        if track.last_idx + 1 != idx || track.last_sha != f.sha256_hex {
+                            track.versions += 1;
+                        }
+                        track.last_idx = idx;
+                        track.last_sha = f.sha256_hex.as_str();
+                    }
+                    None => {
+                        tracks.insert(
+                            f.rel_path.as_str(),
+                            Track {
+                                last_idx: idx,
+                                last_sha: f.sha256_hex.as_str(),
+                                versions: 1,
+                            },
+                        );
+                    }
+                }
             }
         }
-        let mut out: Vec<(String, usize)> = paths
+        let mut out: Vec<(String, usize)> = tracks
             .into_iter()
-            .map(|p| (p.to_string(), self.file_history(p).len()))
+            .map(|(p, t)| (p.to_string(), t.versions))
             .filter(|(_, n)| *n >= min_versions.max(1))
             .collect();
         out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -730,6 +806,9 @@ impl Timeline {
             snapshots: self.snapshots.len(),
             ..ChainHealth::default()
         };
+        // Parent digests memoized: a parent with many children
+        // is hashed once, not once per child.
+        let mut digests: HashMap<&str, String> = HashMap::new();
         for (i, m) in self.snapshots.iter().enumerate() {
             match &m.parent_id {
                 None => {
@@ -744,7 +823,10 @@ impl Timeline {
                             health.parent_newer_than_child.push(m.snapshot_id.clone());
                         }
                         if let Some(recorded) = &m.parent_manifest_sha256 {
-                            if *recorded != parent.digest() {
+                            let digest = digests
+                                .entry(parent.snapshot_id.as_str())
+                                .or_insert_with(|| parent.digest());
+                            if recorded != digest {
                                 health.digest_mismatches.push(m.snapshot_id.clone());
                             }
                         }
@@ -809,11 +891,19 @@ impl Timeline {
                 }
             }
         }
-        for g in self.growth() {
+        let growth = self.growth();
+        for g in growth.iter().take(limit) {
             lines.push(format!(
                 "snapshot: {} at {} - {} file(s), {} logical byte(s), +{} new store byte(s), {} cumulative",
                 g.snapshot_id, g.created_unix, g.file_count, g.logical_bytes,
                 g.new_store_bytes, g.cumulative_store_bytes
+            ));
+        }
+        if growth.len() > limit {
+            lines.push(format!(
+                "snapshot: ... {} more snapshot(s) ({} total; raise --timeline-limit)",
+                growth.len() - limit,
+                growth.len()
             ));
         }
         if self.snapshots.len() > 1 {
@@ -837,10 +927,7 @@ impl Timeline {
         for (path, versions) in &changed {
             lines.push(format!("most-changed: {path} ({versions} version(s))"));
         }
-        let deleted = self.deleted_files(options.at_unix, limit);
-        let deleted_total = self
-            .deleted_files(options.at_unix, MAX_TIMELINE_RESULTS)
-            .len();
+        let (deleted, deleted_total) = self.deleted_files_with_total(options.at_unix, limit);
         lines.push(format!(
             "deleted: {deleted_total} recoverable path(s) absent from the reference snapshot"
         ));
@@ -867,7 +954,7 @@ impl Timeline {
             if history.is_empty() {
                 lines.push(format!("history: {file} never appears in this timeline"));
             }
-            for v in &history {
+            for v in history.iter().take(limit) {
                 lines.push(format!(
                     "history: {} {} byte(s) sha256={} in {} snapshot(s), {} .. {}{}",
                     v.rel_path,
@@ -881,6 +968,13 @@ impl Timeline {
                     } else {
                         ""
                     }
+                ));
+            }
+            if history.len() > limit {
+                lines.push(format!(
+                    "history: ... {} more version(s) ({} total)",
+                    history.len() - limit,
+                    history.len()
                 ));
             }
         }
@@ -1139,6 +1233,93 @@ mod tests {
     }
 
     #[test]
+    fn deleted_total_is_exact_past_the_row_cap_and_growth_rows_are_capped() {
+        // 12_000 paths deleted by the latest snapshot: rows cap
+        // at MAX_TIMELINE_RESULTS, total stays exact.
+        let mut first_files: Vec<FileEntry> = (0..12_000)
+            .map(|i| file(&format!("f{i:05}.txt"), "aa", 1))
+            .collect();
+        first_files.push(file("kept.txt", "bb", 1));
+        let timeline = Timeline::new(vec![
+            manifest("s1", 100, None, first_files),
+            manifest("s2", 200, Some("s1"), vec![file("kept.txt", "bb", 1)]),
+        ])
+        .unwrap();
+        let (rows, total) = timeline.deleted_files_with_total(None, MAX_TIMELINE_RESULTS);
+        assert_eq!(rows.len(), MAX_TIMELINE_RESULTS);
+        assert_eq!(total, 12_000);
+        let lines = timeline.report_lines(&TimelineReportOptions {
+            limit: 5,
+            ..TimelineReportOptions::default()
+        });
+        let text = lines.join("\n");
+        assert!(text.contains("deleted: 12000 recoverable"), "{text}");
+        assert!(text.contains("deleted: ... 11995 more"), "{text}");
+        // Growth rows capped with remainder on a long timeline.
+        let many: Vec<SnapshotManifest> = (0..50)
+            .map(|i| {
+                manifest(
+                    &format!("s{i:02}"),
+                    100 + i as u64,
+                    if i == 0 { None } else { Some("s00") },
+                    vec![file("a.txt", "aa", 1)],
+                )
+            })
+            .collect();
+        // Parent ids above are not a real chain; growth/report
+        // do not require one. Fix ids to be unique (they are).
+        let timeline = Timeline::new(many).unwrap();
+        let lines = timeline.report_lines(&TimelineReportOptions {
+            limit: 5,
+            ..TimelineReportOptions::default()
+        });
+        let text = lines.join("\n");
+        assert!(text.contains("snapshot: ... 45 more"), "{text}");
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.starts_with("snapshot: s"))
+                .count(),
+            5
+        );
+    }
+
+    #[test]
+    fn most_changed_and_deleted_runs_match_file_history_semantics() {
+        let timeline = Timeline::new(vec![
+            manifest(
+                "s1",
+                100,
+                None,
+                vec![file("a.txt", "aa", 1), file("b.txt", "bb", 1)],
+            ),
+            manifest("s2", 200, Some("s1"), vec![file("a.txt", "aa", 1)]),
+            manifest(
+                "s3",
+                300,
+                Some("s2"),
+                vec![file("a.txt", "cc", 1), file("b.txt", "bb", 1)],
+            ),
+            manifest("s4", 400, Some("s3"), vec![file("a.txt", "cc", 1)]),
+        ])
+        .unwrap();
+        // a: aa run, cc run = 2. b: present, absent, present
+        // (same sha), absent = 2 runs; deleted with last run
+        // starting at s3.
+        let changed = timeline.most_changed_paths(2, 10);
+        assert_eq!(
+            changed,
+            vec![("a.txt".to_string(), 2), ("b.txt".to_string(), 2)]
+        );
+        let (deleted, total) = timeline.deleted_files_with_total(None, 10);
+        assert_eq!(total, 1);
+        assert_eq!(deleted[0].rel_path, "b.txt");
+        assert_eq!(deleted[0].last_version.first_snapshot_id, "s3");
+        assert_eq!(deleted[0].last_version.snapshot_count, 1);
+        assert_eq!(deleted[0].deletion_observed_unix, Some(400));
+    }
+
+    #[test]
     fn leap7_report_lines_cover_queries_and_bounds() {
         let t = sample();
         let lines = t.report_lines(&TimelineReportOptions {
@@ -1153,7 +1334,11 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("chain: healthy"), "{text}");
-        assert!(text.contains("snapshot: s3 at 300"), "{text}");
+        assert!(text.contains("snapshot: s1 at 100"), "{text}");
+        assert!(
+            text.contains("snapshot: ... 2 more snapshot(s) (3 total"),
+            "{text}"
+        );
         assert!(
             text.contains("churn: s1 -> s3: 1 added, 1 removed, 0 changed, 1 unchanged"),
             "{text}"
@@ -1164,7 +1349,11 @@ mod tests {
         );
         // Reference snapshot is s2 (at=250): nothing deleted yet.
         assert!(text.contains("deleted: 0 recoverable"), "{text}");
-        assert_eq!(text.matches("history: a.txt").count(), 3, "{text}");
+        assert_eq!(text.matches("history: a.txt").count(), 1, "{text}");
+        assert!(
+            text.contains("history: ... 2 more version(s) (3 total)"),
+            "{text}"
+        );
         assert!(
             text.contains("point-in-time: s2 at 200 - 2 file(s)"),
             "{text}"

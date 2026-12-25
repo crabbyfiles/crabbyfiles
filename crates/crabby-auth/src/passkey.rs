@@ -15,7 +15,15 @@
 //!   WebAuthn JSON uses for ids and challenges.
 //! - A credential registry (register/list/revoke, last-used,
 //!   sign-counter regression = possible cloned authenticator).
-//! - A ceremony state machine with challenge expiry.
+//! - A ceremony state machine with challenge expiry, bound to
+//!   the exact options it was issued from (RP, challenge,
+//!   user, allow/exclude lists, algorithms, UV policy).
+//!   [`Ceremony::complete_assertion`] verifies an assertion
+//!   against the *registered* credential's stored COSE key —
+//!   never a caller-supplied key — and
+//!   [`Ceremony::complete_registration`] registers only the
+//!   attested credential answering the issued creation
+//!   options, under the ceremony's user/RP identity.
 //!
 //! - COSE_Key parsing (strict CBOR subset: EC2/P-256, OKP/
 //!   Ed25519, RSA) and assertion signature verification
@@ -81,26 +89,17 @@ pub fn base64url_decode(text: &str) -> Result<Vec<u8>, PasskeyError> {
     if text.len() > MAX_BASE64URL_LEN {
         return Err(PasskeyError::Malformed("base64url input too long".into()));
     }
-    // Padding, when present, must be exactly the canonical count:
-    // accepting arbitrary trailing '=' lets two different strings
-    // decode to the same credential id / challenge.
-    let padding = text.len() - text.trim_end_matches('=').len();
-    let cleaned = text.trim_end_matches('=');
-    let canonical_padding = match cleaned.len() % 4 {
-        0 => 0,
-        2 => 2,
-        3 => 1,
-        _ => return Err(PasskeyError::Malformed("base64url length mod 4 = 1".into())),
-    };
-    if padding != 0 && padding != canonical_padding {
+    // WebAuthn JSON is unpadded base64url: accepting both
+    // `Zg` and `Zg==` gives one byte string two accepted
+    // encodings, which string-keyed stores see as two ids.
+    if text.contains('=') {
         return Err(PasskeyError::Malformed(
-            "base64url padding is not canonical".into(),
+            "base64url padding is not accepted".into(),
         ));
     }
-    if cleaned.contains('=') {
-        return Err(PasskeyError::Malformed(
-            "base64url padding in middle of input".into(),
-        ));
+    let cleaned = text;
+    if cleaned.len() % 4 == 1 {
+        return Err(PasskeyError::Malformed("base64url length mod 4 = 1".into()));
     }
     let mut values = Vec::with_capacity(cleaned.len());
     for c in cleaned.bytes() {
@@ -161,6 +160,14 @@ pub enum PasskeyError {
     NotImplemented(&'static str),
     /// Signature did not verify against the COSE public key.
     SignatureInvalid,
+    /// Sign counter regressed after a *valid* signature:
+    /// possible cloned authenticator. Distinct so callers can
+    /// trigger clone response without string matching; safe to
+    /// distinguish because it only follows signature proof.
+    PossibleClone {
+        previous: u32,
+        presented: u32,
+    },
     Expired,
     WrongCeremonyState(String),
 }
@@ -175,6 +182,9 @@ impl std::fmt::Display for PasskeyError {
             }
             PasskeyError::NotImplemented(what) => write!(f, "not implemented: {what}"),
             PasskeyError::SignatureInvalid => write!(f, "passkey signature did not verify"),
+            PasskeyError::PossibleClone { .. } => {
+                write!(f, "sign counter regressed; possible cloned authenticator")
+            }
             PasskeyError::Expired => write!(f, "passkey ceremony challenge expired"),
             PasskeyError::WrongCeremonyState(m) => write!(f, "ceremony state error: {m}"),
         }
@@ -356,12 +366,103 @@ impl RelyingParty {
         // domain and cannot be an RP id; "localhost" is the one
         // single-label exception (development secure context).
         let labels: Vec<&str> = id.split('.').collect();
+        // The TLD must have a real TLD shape: at least two
+        // letters, or an xn-- punycode label. A one-letter or
+        // digit-bearing TLD ("example.c", "example.1a") is not
+        // a registrable domain a browser would scope to.
+        let tld_ok = labels.last().is_some_and(|tld| {
+            tld.len() >= 2
+                && (tld.bytes().all(|b| b.is_ascii_lowercase())
+                    || tld.strip_prefix("xn--").is_some_and(|rest| {
+                        !rest.is_empty()
+                            && rest
+                                .bytes()
+                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                    }))
+        });
+        // Known public suffixes are not registrable domains:
+        // RP "github.io" would scope-match every tenant.
+        // This is a subset, not the full Public Suffix List;
+        // the exact expected-origin binding at ceremony issue
+        // is the primary defence.
+        const PUBLIC_SUFFIXES: &[&str] = &[
+            "github.io",
+            "gitlab.io",
+            "co.uk",
+            "org.uk",
+            "ac.uk",
+            "com.au",
+            "net.au",
+            "co.jp",
+            "com.br",
+            "co.nz",
+            "com.cn",
+            "com.tw",
+            "co.kr",
+            "co.in",
+            "com.mx",
+            "com.sg",
+            "com.hk",
+            "appspot.com",
+            "herokuapp.com",
+            "netlify.app",
+            "vercel.app",
+            "pages.dev",
+            "workers.dev",
+            "s3.amazonaws.com",
+            "azurewebsites.net",
+            "cloudfront.net",
+            "firebaseapp.com",
+            "web.app",
+            "blogspot.com",
+            "run.app",
+            "githubusercontent.com",
+            "gitlab-pages.io",
+            "bitbucket.io",
+            "sourceforge.io",
+            "herokuapp.com",
+            "azureedge.net",
+            "cloudapp.net",
+            "trafficmanager.net",
+            "firebaseio.com",
+            "supabase.co",
+            "fly.dev",
+            "railway.app",
+            "render.com",
+            "deta.app",
+            "glitch.me",
+            "repl.co",
+            "replit.app",
+            "ngrok.io",
+            "trycloudflare.com",
+        ];
+        if PUBLIC_SUFFIXES.contains(&id.as_str()) {
+            return Err(PasskeyError::Validation(
+                "RP id must be a registrable domain, not a public suffix".into(),
+            ));
+        }
+        // Reserved TLDs (RFC 2606/6761) are not registrable
+        // RP ids; foo.localhost/example.test scope-match
+        // tenants that do not exist as one principal.
         if id != "localhost"
-            && (labels.len() < 2
-                || labels
-                    .last()
-                    .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit())))
+            && matches!(
+                labels.last().copied(),
+                Some(
+                    "local"
+                        | "test"
+                        | "invalid"
+                        | "onion"
+                        | "localhost"
+                        | "internal"
+                        | "home"
+                        | "corp"
+                        | "lan"
+                )
+            )
         {
+            return Err(PasskeyError::Validation("RP id uses a reserved TLD".into()));
+        }
+        if id != "localhost" && (labels.len() < 2 || !tld_ok) {
             return Err(PasskeyError::Validation(
                 "RP id must be a domain name, not an IP or single label".into(),
             ));
@@ -418,11 +519,18 @@ impl RelyingParty {
                 _ => return false,
             }
         }
-        if host.is_empty() || host.ends_with('.') || !host.is_ascii() {
+        // A serialized origin's host is lowercase canonical;
+        // an uppercase host is non-canonical input, refused
+        // rather than case-repaired into scope.
+        if host.is_empty()
+            || host.ends_with('.')
+            || !host.is_ascii()
+            || host.bytes().any(|b| b.is_ascii_uppercase())
+        {
             return false;
         }
-        let host = host.to_ascii_lowercase();
-        let rp = self.id.to_ascii_lowercase();
+        let host = host.to_string();
+        let rp = self.id.clone();
         if (RelyingParty {
             id: host.clone(),
             name: "x".into(),
@@ -465,12 +573,47 @@ fn validate_challenge(challenge: &[u8]) -> PasskeyResult<()> {
             "challenge is constant; it must come from a CSPRNG".into(),
         ));
     }
+    // Sequential / arithmetic / short-period challenges are
+    // predictable however long they are: a CSPRNG output
+    // does not look like 0,1,2,... or ABABAB...
+    let diff = challenge[1].wrapping_sub(challenge[0]);
+    if challenge
+        .windows(2)
+        .all(|w| w[1].wrapping_sub(w[0]) == diff)
+    {
+        return Err(PasskeyError::Validation(
+            "challenge is sequential; it must come from a CSPRNG".into(),
+        ));
+    }
+    for period in 1..=8usize {
+        if challenge.len() >= period * 4
+            && challenge
+                .iter()
+                .enumerate()
+                .all(|(i, b)| *b == challenge[i % period])
+        {
+            return Err(PasskeyError::Validation(
+                "challenge is periodic; it must come from a CSPRNG".into(),
+            ));
+        }
+    }
     Ok(())
 }
 
 fn validate_display_name(name: &str, what: &str) -> PasskeyResult<()> {
-    if name.trim().is_empty()
-        || name.len() > MAX_NAME_LEN
+    // Cap first: trim/contains scans over a hostile-sized name
+    // are work the cap exists to prevent.
+    if name.len() > MAX_NAME_LEN {
+        return Err(PasskeyError::Validation(format!(
+            "{what} must be 1..={MAX_NAME_LEN} bytes without control/format characters"
+        )));
+    }
+    // Canonical spacing: padded or double-spaced names are
+    // not the identity the user registered.
+    if name.trim() != name
+        || name.contains("  ")
+        || name.trim().is_empty()
+        || !name.chars().any(|c| c.is_alphanumeric())
         || name
             .chars()
             .any(|c| c.is_control() || crate::is_format_spoof(c))
@@ -478,6 +621,26 @@ fn validate_display_name(name: &str, what: &str) -> PasskeyResult<()> {
         return Err(PasskeyError::Validation(format!(
             "{what} must be 1..={MAX_NAME_LEN} bytes without control/format characters"
         )));
+    }
+    Ok(())
+}
+
+fn validate_user_id(user_id: &[u8]) -> PasskeyResult<()> {
+    // Opaque handle, not an email/PII and not control text:
+    // discoverable credentials store it on the authenticator.
+    if user_id.is_empty()
+        || user_id.len() > 64
+        || std::str::from_utf8(user_id).is_ok_and(|s| {
+            // Email-shaped PII, not binary opaque handles
+            // (which may legitimately contain low bytes).
+            s.split_once('@')
+                .is_some_and(|(local, domain)| !local.is_empty() && domain.contains('.'))
+                || s.chars().any(crate::is_format_spoof)
+        })
+    {
+        return Err(PasskeyError::Validation(
+            "user id must be 1..=64 opaque bytes (not an email)".into(),
+        ));
     }
     Ok(())
 }
@@ -516,16 +679,18 @@ fn validate_descriptors(list: &[CredentialDescriptor], what: &str) -> PasskeyRes
 }
 
 fn validate_timeout(timeout_ms: u64) -> PasskeyResult<()> {
-    if timeout_ms == 0 || timeout_ms > MAX_TIMEOUT_MS {
+    // Whole-second ceremony clock: sub-second timeouts are
+    // unenforceable and would silently gain <1s grace.
+    if timeout_ms < 1000 || timeout_ms > MAX_TIMEOUT_MS {
         return Err(PasskeyError::Validation(format!(
-            "timeout must be 1..={MAX_TIMEOUT_MS} ms"
+            "timeout must be 1000..={MAX_TIMEOUT_MS} ms"
         )));
     }
     Ok(())
 }
 
 /// Registration ceremony options (WebAuthn §5.4), validated.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CreationOptions {
     pub rp: RelyingParty,
     pub user_id: Vec<u8>,
@@ -543,6 +708,16 @@ pub struct CreationOptions {
     pub exclude_credentials: Vec<CredentialDescriptor>,
 }
 
+impl std::fmt::Debug for CreationOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreationOptions")
+            .field("rp_id", &self.rp.id)
+            .field("user_id", &"<redacted>")
+            .field("challenge", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
 impl CreationOptions {
     pub fn new(
         rp: RelyingParty,
@@ -550,6 +725,9 @@ impl CreationOptions {
         user_name: &str,
         challenge: Vec<u8>,
     ) -> PasskeyResult<Self> {
+        if user_name.len() > MAX_NAME_LEN {
+            return Err(PasskeyError::Validation("user name too long".into()));
+        }
         let opts = Self {
             rp,
             user_id,
@@ -571,11 +749,7 @@ impl CreationOptions {
         self.rp.validate()?;
         validate_challenge(&self.challenge)?;
         validate_timeout(self.timeout_ms)?;
-        if self.user_id.is_empty() || self.user_id.len() > 64 {
-            return Err(PasskeyError::Validation(
-                "user id must be 1..=64 bytes (opaque, not an email)".into(),
-            ));
-        }
+        validate_user_id(&self.user_id)?;
         validate_display_name(&self.user_name, "user name")?;
         validate_display_name(&self.user_display_name, "user display name")?;
         if self.algorithms.is_empty() || self.algorithms.len() > 8 {
@@ -599,7 +773,7 @@ impl CreationOptions {
 /// Authentication ceremony options (WebAuthn §5.5), validated.
 /// An empty `allow_credentials` means discoverable-credential
 /// (usernameless) flow.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RequestOptions {
     pub rp_id: String,
     pub challenge: Vec<u8>,
@@ -608,8 +782,20 @@ pub struct RequestOptions {
     pub allow_credentials: Vec<CredentialDescriptor>,
 }
 
+impl std::fmt::Debug for RequestOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestOptions")
+            .field("rp_id", &self.rp_id)
+            .field("challenge", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
 impl RequestOptions {
     pub fn new(rp_id: &str, challenge: Vec<u8>) -> PasskeyResult<Self> {
+        if rp_id.len() > 253 {
+            return Err(PasskeyError::Validation("RP id length".into()));
+        }
         let opts = Self {
             rp_id: rp_id.to_string(),
             challenge,
@@ -764,13 +950,22 @@ impl<'a> CborReader<'a> {
             2 | 3 => {
                 let len = usize::try_from(arg)
                     .map_err(|_| PasskeyError::Malformed("CBOR string too long".into()))?;
-                if len > 16_384
+                if len > 65_536
                     || self
                         .pos
                         .checked_add(len)
                         .is_none_or(|end| end > self.bytes.len())
                 {
                     return Err(PasskeyError::Malformed("CBOR string overruns input".into()));
+                }
+                // CBOR text strings are UTF-8 by definition;
+                // invalid bytes are malformed, not opaque text
+                // another parser might read differently.
+                if major == 3 && std::str::from_utf8(&self.bytes[self.pos..self.pos + len]).is_err()
+                {
+                    return Err(PasskeyError::Malformed(
+                        "CBOR text string is not valid UTF-8".into(),
+                    ));
                 }
                 self.pos += len;
                 Ok(())
@@ -788,13 +983,26 @@ impl<'a> CborReader<'a> {
                 if arg > 256 {
                     return Err(PasskeyError::Malformed("CBOR map too large".into()));
                 }
+                // Duplicate keys are ambiguous (first-wins vs
+                // last-wins parsers disagree). Encodings here
+                // are canonical (overlong refused), so raw key
+                // bytes identify the key exactly.
+                let mut keys: Vec<&[u8]> = Vec::new();
                 for _ in 0..arg {
+                    let start = self.pos;
                     self.skip(depth + 1)?;
+                    let key = &self.bytes[start..self.pos];
+                    if keys.contains(&key) {
+                        return Err(PasskeyError::Malformed("CBOR map has duplicate key".into()));
+                    }
+                    keys.push(key);
                     self.skip(depth + 1)?;
                 }
                 Ok(())
             }
-            7 if arg <= 22 => Ok(()), // false/true/null/undefined/simple
+            // Only false/true/null/undefined; unassigned simple
+            // values are not authenticator output.
+            7 if (20..=23).contains(&arg) => Ok(()),
             _ => Err(PasskeyError::Malformed("CBOR type not allowed here".into())),
         }
     }
@@ -805,7 +1013,12 @@ impl<'a> CborReader<'a> {
 /// Unknown map entries are skipped strictly; required entries
 /// must appear exactly once with exact shapes.
 pub fn parse_cose_public_key(bytes: &[u8]) -> PasskeyResult<(CosePublicKey, usize)> {
-    if bytes.is_empty() || bytes.len() > 4096 {
+    // Input is capped at the authenticator-data cap:
+    // attested data passes key+extensions within that bound,
+    // and an unbounded direct input would let the CBOR skip
+    // duplicate-key check run quadratically over megabytes
+    // before the consumed-size cap below ever applies.
+    if bytes.is_empty() || bytes.len() > MAX_AUTHENTICATOR_DATA_LEN {
         return Err(PasskeyError::Malformed(
             "COSE key size out of bounds".into(),
         ));
@@ -851,6 +1064,25 @@ pub fn parse_cose_public_key(bytes: &[u8]) -> PasskeyResult<(CosePublicKey, usiz
         }
     }
     let consumed = r.pos;
+    if consumed > 4096 {
+        return Err(PasskeyError::Malformed(
+            "COSE key size out of bounds".into(),
+        ));
+    }
+    // Label allowlist per key type: unknown entries (kid,
+    // key_ops, x5c, and above all private parameters EC2/OKP
+    // -4 `d`, RSA -4..-8 `p`/`q`/`dP`/`dQ`/`qInv`) must never
+    // be accepted into a stored "public" key.
+    let allowed: &[i64] = match kty {
+        Some(2) => &[1, 3, -1, -2, -3],
+        Some(1) | Some(3) => &[1, 3, -1, -2],
+        _ => &[],
+    };
+    if seen.iter().any(|k| !allowed.contains(k)) {
+        return Err(PasskeyError::Malformed(
+            "COSE key carries a non-public-key parameter".into(),
+        ));
+    }
     let fixed32 = |v: Option<Vec<u8>>, what: &str| -> PasskeyResult<[u8; 32]> {
         v.and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
             .ok_or_else(|| PasskeyError::Malformed(format!("COSE {what} missing or not 32 bytes")))
@@ -862,10 +1094,21 @@ pub fn parse_cose_public_key(bytes: &[u8]) -> PasskeyResult<(CosePublicKey, usiz
                     "COSE EC2 curve is not P-256".into(),
                 ));
             }
-            CosePublicKey::Ec2 {
-                x: fixed32(neg2, "EC2 x")?,
-                y: fixed32(neg3, "EC2 y")?,
+            let x = fixed32(neg2, "EC2 x")?;
+            let y = fixed32(neg3, "EC2 y")?;
+            // On-curve now, not at first assertion: an off-curve
+            // point registers a credential that can never
+            // authenticate and squats its credential id.
+            let mut uncompressed = [0u8; 65];
+            uncompressed[0] = 0x04;
+            uncompressed[1..33].copy_from_slice(&x);
+            uncompressed[33..65].copy_from_slice(&y);
+            if foundation::verify::P256PublicKey::from_uncompressed(&uncompressed).is_none() {
+                return Err(PasskeyError::Malformed(
+                    "COSE EC2 point is not on P-256".into(),
+                ));
             }
+            CosePublicKey::Ec2 { x, y }
         }
         Some(1) => {
             if neg3.is_some() {
@@ -878,9 +1121,57 @@ pub fn parse_cose_public_key(bytes: &[u8]) -> PasskeyResult<(CosePublicKey, usiz
                     "COSE OKP curve is not Ed25519".into(),
                 ));
             }
-            CosePublicKey::Okp {
-                x: fixed32(neg2, "OKP x")?,
+            let x = fixed32(neg2, "OKP x")?;
+            // Reject small-order and non-canonical (y >= p)
+            // encodings at registration: assertions under a
+            // small-order key are forgeable with a lax
+            // verifier, and non-canonical forms are not
+            // authenticator output.
+            const SMALL_ORDER: [[u8; 32]; 7] = [
+                [0; 32],
+                [
+                    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0,
+                ],
+                [
+                    0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                    0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+                ],
+                [
+                    0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                    0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+                ],
+                [
+                    0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                    0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+                ],
+                [
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
+                ],
+                [
+                    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
+                ],
+            ];
+            let mut y = x;
+            y[31] &= 0x7f;
+            // p = 2^255 - 19, little-endian.
+            let mut p = [0xffu8; 32];
+            p[0] = 0xed;
+            p[31] = 0x7f;
+            let non_canonical = y.iter().rev().cmp(p.iter().rev()) != std::cmp::Ordering::Less;
+            if SMALL_ORDER.contains(&x) || non_canonical {
+                return Err(PasskeyError::Malformed(
+                    "COSE OKP key is small-order or non-canonical".into(),
+                ));
             }
+            CosePublicKey::Okp { x }
         }
         Some(3) => {
             if neg3.is_some() {
@@ -890,8 +1181,21 @@ pub fn parse_cose_public_key(bytes: &[u8]) -> PasskeyResult<(CosePublicKey, usiz
             }
             let n = neg1.ok_or_else(|| PasskeyError::Malformed("COSE RSA n missing".into()))?;
             let e = neg2.ok_or_else(|| PasskeyError::Malformed("COSE RSA e missing".into()))?;
-            // 2048..=4096-bit modulus, odd, small odd exponent >= 3.
-            if !(256..=512).contains(&n.len()) || n[0] == 0 || n[n.len() - 1] & 1 == 0 {
+            // 2048..=4096-bit modulus (top bit set, so the
+            // length is the bit length), odd, small odd
+            // exponent >= 3, and no small factor: a modulus
+            // with a factor <= 1000 is factorable from the
+            // public key alone.
+            let small_factor = (3..=1000u32).step_by(2).any(|prime| {
+                n.iter()
+                    .fold(0u32, |acc, b| (acc * 256 + u32::from(*b)) % prime)
+                    == 0
+            });
+            if !(256..=512).contains(&n.len())
+                || n[0] & 0x80 == 0
+                || n[n.len() - 1] & 1 == 0
+                || small_factor
+            {
                 return Err(PasskeyError::Malformed(
                     "COSE RSA modulus implausible".into(),
                 ));
@@ -955,6 +1259,54 @@ pub struct AttestedCredentialData {
     /// COSE_Key bytes (CBOR), exactly the key map; parse with
     /// [`parse_cose_public_key`].
     pub cose_public_key: Vec<u8>,
+}
+
+/// Extensions must be one non-empty CBOR map with non-empty
+/// text keys (WebAuthn extension identifiers), exactly
+/// consuming `tail`. An empty map or integer keys are not
+/// authenticator extension output.
+fn validate_extensions(tail: &[u8]) -> PasskeyResult<()> {
+    let mut r = CborReader {
+        bytes: tail,
+        pos: 0,
+    };
+    let (major, count) = r.head()?;
+    if major != 5 || count == 0 || count > 256 {
+        return Err(PasskeyError::Malformed(
+            "authenticator extensions are not a non-empty CBOR map".into(),
+        ));
+    }
+    let mut keys: Vec<&[u8]> = Vec::new();
+    for _ in 0..count {
+        let (major, len) = r.head()?;
+        let len = usize::try_from(len)
+            .map_err(|_| PasskeyError::Malformed("CBOR string too long".into()))?;
+        if major != 3
+            || len == 0
+            || len > 256
+            || r.pos.checked_add(len).is_none_or(|end| end > tail.len())
+            || std::str::from_utf8(&tail[r.pos..r.pos + len]).is_err()
+        {
+            return Err(PasskeyError::Malformed(
+                "authenticator extension key is not a short text identifier".into(),
+            ));
+        }
+        let key = &tail[r.pos..r.pos + len];
+        if keys.contains(&key) {
+            return Err(PasskeyError::Malformed(
+                "authenticator extensions have duplicate key".into(),
+            ));
+        }
+        keys.push(key);
+        r.pos += len;
+        r.skip(1)?;
+    }
+    if r.pos != tail.len() {
+        return Err(PasskeyError::Malformed(
+            "trailing bytes after authenticator extensions".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub fn parse_authenticator_data(bytes: &[u8]) -> PasskeyResult<AuthenticatorData> {
@@ -1036,24 +1388,7 @@ pub fn parse_authenticator_data(bytes: &[u8]) -> PasskeyResult<AuthenticatorData
                     "extension flag set but no extension bytes present".into(),
                 ));
             }
-            // Extensions must be one well-formed CBOR map.
-            let mut r = CborReader {
-                bytes: tail,
-                pos: 0,
-            };
-            let (major, _) = r.head()?;
-            if major != 5 {
-                return Err(PasskeyError::Malformed(
-                    "authenticator extensions are not a CBOR map".into(),
-                ));
-            }
-            r.pos = 0;
-            r.skip(0)?;
-            if r.pos != tail.len() {
-                return Err(PasskeyError::Malformed(
-                    "trailing bytes after authenticator extensions".into(),
-                ));
-            }
+            validate_extensions(tail)?;
             extensions = tail.to_vec();
         } else if !tail.is_empty() {
             return Err(PasskeyError::Malformed(
@@ -1072,23 +1407,7 @@ pub fn parse_authenticator_data(bytes: &[u8]) -> PasskeyResult<AuthenticatorData
             ));
         }
         let tail = &bytes[37..];
-        let mut r = CborReader {
-            bytes: tail,
-            pos: 0,
-        };
-        let (major, _) = r.head()?;
-        if major != 5 {
-            return Err(PasskeyError::Malformed(
-                "authenticator extensions are not a CBOR map".into(),
-            ));
-        }
-        r.pos = 0;
-        r.skip(0)?;
-        if r.pos != tail.len() {
-            return Err(PasskeyError::Malformed(
-                "trailing bytes after authenticator extensions".into(),
-            ));
-        }
+        validate_extensions(tail)?;
         extensions = tail.to_vec();
     }
     Ok(AuthenticatorData {
@@ -1153,12 +1472,23 @@ impl CeremonyType {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ClientData {
     pub ceremony: CeremonyType,
     pub challenge: Vec<u8>,
     pub origin: String,
     pub cross_origin: bool,
+}
+
+impl std::fmt::Debug for ClientData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientData")
+            .field("ceremony", &self.ceremony)
+            .field("challenge", &"<redacted>")
+            .field("origin", &self.origin)
+            .field("cross_origin", &self.cross_origin)
+            .finish()
+    }
 }
 
 fn json_escape(text: &str) -> String {
@@ -1506,12 +1836,18 @@ pub fn parse_client_data_json(json: &str) -> PasskeyResult<ClientData> {
 }
 
 /// The non-cryptographic client-data checks from WebAuthn
-/// §7.1/§7.2: ceremony type, challenge echo, origin in RP scope.
+/// §7.1/§7.2: ceremony type, challenge echo, and origin
+/// exactly matching one of `expected_origins` (which must
+/// also be in RP scope). Scope alone is not enough: any
+/// subdomain is in scope, so a hostile/compromised subdomain
+/// could relay a ceremony for the RP. An empty allowlist
+/// refuses everything.
 pub fn check_client_data(
     data: &ClientData,
     expected_ceremony: CeremonyType,
     expected_challenge: &[u8],
     rp: &RelyingParty,
+    expected_origins: &[&str],
 ) -> PasskeyResult<()> {
     if data.cross_origin {
         // Login-surface policy: a cross-origin (iframe)
@@ -1544,7 +1880,10 @@ pub fn check_client_data(
             "clientDataJSON challenge does not echo the issued challenge".into(),
         ));
     }
-    if !rp.origin_in_scope(&data.origin) {
+    if expected_origins.is_empty()
+        || !expected_origins.contains(&data.origin.as_str())
+        || !rp.origin_in_scope(&data.origin)
+    {
         // No origin/RP interpolation: both are attacker-influenced
         // strings and this error may be logged or displayed.
         return Err(PasskeyError::Validation(
@@ -1556,18 +1895,41 @@ pub fn check_client_data(
 
 // ------------------------------------------------------------ registry
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RegisteredPasskey {
     pub credential_id: Vec<u8>,
     pub rp_id: String,
+    /// Opaque user handle (WebAuthn user.id) this credential
+    /// was registered for. Assertions are bound to it.
+    pub user_id: Vec<u8>,
     pub user_name: String,
     pub algorithm: CoseAlgorithm,
+    /// The credential's COSE public key, exactly as attested.
+    /// Assertion signatures verify against this stored key;
+    /// a registry entry without key material could never
+    /// authenticate anyone and is refused at registration.
+    pub cose_public_key: Vec<u8>,
     pub transports: Vec<AuthenticatorTransport>,
     pub discoverable: bool,
+    /// Backup eligibility (BE) is fixed at registration;
+    /// an assertion flipping it is refused.
+    pub backup_eligible: bool,
     pub backed_up: bool,
     pub sign_count: u32,
     pub created_unix: i64,
     pub last_used_unix: Option<i64>,
+}
+
+impl std::fmt::Debug for RegisteredPasskey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegisteredPasskey")
+            .field("credential_id", &self.short_id())
+            .field("rp_id", &self.rp_id)
+            .field("user_id", &"<redacted>")
+            .field("algorithm", &self.algorithm)
+            .field("sign_count", &self.sign_count)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RegisteredPasskey {
@@ -1576,12 +1938,15 @@ impl RegisteredPasskey {
     }
     /// Short human-checkable form for settings UI.
     pub fn short_id(&self) -> String {
-        let full = self.credential_id_base64url();
-        if full.len() <= 12 {
-            full
-        } else {
-            format!("{}…{}", &full[..8], &full[full.len() - 4..])
+        // Encode only the shown slices: a hostile restored
+        // credential id must not allocate its whole base64
+        // form for a settings/log line (Debug calls this).
+        if self.credential_id.len() <= 9 {
+            return self.credential_id_base64url();
         }
+        let head = base64url_encode(&self.credential_id[..6]);
+        let tail = base64url_encode(&self.credential_id[self.credential_id.len() - 6..]);
+        format!("{head}…{tail}")
     }
 }
 
@@ -1596,7 +1961,33 @@ pub enum SignCountVerdict {
     PossibleClone { previous: u32, presented: u32 },
 }
 
-#[derive(Clone, Debug, Default)]
+fn fold_user_name(name: &str) -> String {
+    // Case/combining-insensitive identity comparison:
+    // composed vs decomposed or Alice vs alice must not be
+    // two accounts that render as one on the same RP.
+    let mut out = String::new();
+    for c in name.chars().flat_map(|c| c.to_lowercase()) {
+        match c {
+            '\u{0300}'..='\u{036f}'
+            | '\u{1ab0}'..='\u{1aff}'
+            | '\u{1dc0}'..='\u{1dff}'
+            | '\u{fe20}'..='\u{fe2f}' => {}
+            'à'..='å' | 'ā' | 'ă' | 'ą' => out.push('a'),
+            'è'..='ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => out.push('e'),
+            'ì'..='ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => out.push('i'),
+            'ò'..='ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => out.push('o'),
+            'ù'..='ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => out.push('u'),
+            'ý' | 'ÿ' | 'ŷ' => out.push('y'),
+            'ñ' | 'ń' | 'ņ' | 'ň' => out.push('n'),
+            'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => out.push('c'),
+            'ß' => out.push_str("ss"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+#[derive(Debug, Default)]
 pub struct PasskeyRegistry {
     credentials: Vec<RegisteredPasskey>,
 }
@@ -1611,7 +2002,7 @@ impl PasskeyRegistry {
     pub fn for_rp<'a>(&'a self, rp_id: &str) -> Vec<&'a RegisteredPasskey> {
         self.credentials
             .iter()
-            .filter(|c| c.rp_id.eq_ignore_ascii_case(rp_id))
+            .filter(|c| c.rp_id == rp_id)
             .collect()
     }
     pub fn register(&mut self, credential: RegisteredPasskey) -> PasskeyResult<()> {
@@ -1625,12 +2016,42 @@ impl PasskeyRegistry {
         if self.credentials.len() >= MAX_CREDENTIALS {
             return Err(PasskeyError::Validation("passkey registry is full".into()));
         }
+        if credential.rp_id.len() > 253 {
+            return Err(PasskeyError::Validation("RP id length".into()));
+        }
         RelyingParty {
             id: credential.rp_id.clone(),
             name: "x".into(),
         }
         .validate()?;
         validate_display_name(&credential.user_name, "user name")?;
+        if credential.sign_count == u32::MAX {
+            // Every later counter would read as a clone
+            // regression: a credential bricked at registration.
+            return Err(PasskeyError::Validation(
+                "initial sign counter is exhausted".into(),
+            ));
+        }
+        validate_user_id(&credential.user_id)?;
+        // The stored key must parse exactly and match the
+        // claimed algorithm, or assertions could be verified
+        // against different key material than was registered.
+        let (key, consumed) = parse_cose_public_key(&credential.cose_public_key)?;
+        if consumed != credential.cose_public_key.len() {
+            return Err(PasskeyError::Malformed(
+                "trailing bytes after registered COSE key".into(),
+            ));
+        }
+        if key.algorithm() != credential.algorithm {
+            return Err(PasskeyError::Validation(
+                "registered COSE key does not match the claimed algorithm".into(),
+            ));
+        }
+        if credential.backed_up && !credential.backup_eligible {
+            return Err(PasskeyError::Validation(
+                "backed-up credential without backup eligibility".into(),
+            ));
+        }
         if credential.created_unix < 0
             || credential
                 .last_used_unix
@@ -1661,6 +2082,36 @@ impl PasskeyRegistry {
                 "credential already registered".into(),
             ));
         }
+        // Identity ambiguity: credential_id/user_handle are not
+        // signed, so the same key under two ids/users would let
+        // one signature authenticate as either identity (and
+        // split clone-counter tracking). Same for a user id
+        // with two names, a name with two user ids, and a
+        // short-id display collision in settings UI.
+        for existing in &self.credentials {
+            let (existing_key, _) = parse_cose_public_key(&existing.cose_public_key)?;
+            if existing_key == key {
+                return Err(PasskeyError::Validation(
+                    "public key already registered under another credential".into(),
+                ));
+            }
+            if existing.rp_id == credential.rp_id
+                && ((existing.user_id == credential.user_id
+                    && existing.user_name != credential.user_name)
+                    || (fold_user_name(&existing.user_name)
+                        == fold_user_name(&credential.user_name)
+                        && existing.user_id != credential.user_id))
+            {
+                return Err(PasskeyError::Validation(
+                    "user id/name mapping conflicts with a registered credential".into(),
+                ));
+            }
+            if existing.rp_id == credential.rp_id && existing.short_id() == credential.short_id() {
+                return Err(PasskeyError::Validation(
+                    "credential short id collides with a registered credential".into(),
+                ));
+            }
+        }
         self.credentials.push(credential);
         Ok(())
     }
@@ -1676,13 +2127,17 @@ impl PasskeyRegistry {
             false
         }
     }
-    /// Record a successful assertion's sign counter and check for
-    /// clone signals. Only call after real signature verification
-    /// exists; today nothing can reach this through a ceremony.
-    pub fn record_assertion(
+    /// Record a verified assertion's sign counter / backup
+    /// state and check for clone signals. Private on purpose:
+    /// only [`Ceremony::complete_assertion`], after signature
+    /// verification against the registered key, may record an
+    /// assertion — a caller-asserted "success" must not move
+    /// counters or last-used history.
+    fn record_assertion(
         &mut self,
         credential_id: &[u8],
         presented_sign_count: u32,
+        backed_up: bool,
         now_unix: i64,
     ) -> PasskeyResult<SignCountVerdict> {
         let credential = self
@@ -1699,7 +2154,16 @@ impl PasskeyRegistry {
             ));
         }
         let previous = credential.sign_count;
-        let verdict = if previous == 0 && presented_sign_count == 0 {
+        // An exhausted counter (u32::MAX) stored here would
+        // brick the credential: every later real count reads
+        // as a clone regression. Treat it as a clone signal
+        // and record nothing.
+        let verdict = if presented_sign_count == u32::MAX {
+            SignCountVerdict::PossibleClone {
+                previous,
+                presented: presented_sign_count,
+            }
+        } else if previous == 0 && presented_sign_count == 0 {
             SignCountVerdict::Ok // authenticator without counter support
         } else if presented_sign_count > previous {
             SignCountVerdict::Ok
@@ -1711,6 +2175,7 @@ impl PasskeyRegistry {
         };
         if verdict == SignCountVerdict::Ok {
             credential.sign_count = presented_sign_count;
+            credential.backed_up = backed_up;
             credential.last_used_unix = Some(now_unix);
         }
         Ok(verdict)
@@ -1729,62 +2194,277 @@ pub enum CeremonyState {
     Expired,
 }
 
-/// One ceremony's lifecycle. The challenge is single-use: once the
-/// ceremony completes, fails or expires, the same challenge can
-/// never be presented again.
+/// What a backend returns from an authentication ceremony:
+/// the raw assertion, untrusted until
+/// [`Ceremony::complete_assertion`] binds it to the issued
+/// challenge/RP/user and verifies the signature against the
+/// registered credential's stored key.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Assertion {
+    pub credential_id: Vec<u8>,
+    pub authenticator_data: Vec<u8>,
+    pub client_data_json: String,
+    pub signature: Vec<u8>,
+    /// Authenticator-returned user handle (discoverable flow).
+    pub user_handle: Option<Vec<u8>>,
+}
+
+/// What a backend returns from a registration ceremony.
+/// Only `attestation_format == "none"` can complete here:
+/// attestation-statement verification is not implemented, so
+/// a `packed`/`fido-u2f`/etc. response is refused by name
+/// rather than silently trusted. With `none`, the attested
+/// credential data is bound to the ceremony by the
+/// clientData challenge/origin/RP checks; it is not proof
+/// of authenticator model or trustworthiness.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RegistrationResponse {
+    pub authenticator_data: Vec<u8>,
+    pub client_data_json: String,
+    pub attestation_format: String,
+    pub transports: Vec<AuthenticatorTransport>,
+    /// Whether the backend created a discoverable
+    /// (resident) credential, as reported by the platform.
+    pub discoverable: bool,
+}
+
+/// The result of a fully verified assertion: the registered
+/// identity the signature actually authenticated.
+#[derive(Clone, PartialEq, Eq)]
+pub struct VerifiedAssertion {
+    pub rp_id: String,
+    pub credential_id: Vec<u8>,
+    pub user_id: Vec<u8>,
+    pub user_name: String,
+    pub user_verified: bool,
+    pub backed_up: bool,
+    pub sign_count: u32,
+}
+
+impl std::fmt::Debug for Assertion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Assertion")
+            .field("credential_id", &"<redacted>")
+            .field("signature", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+impl std::fmt::Debug for RegistrationResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegistrationResponse")
+            .field("attestation_format", &self.attestation_format)
+            .finish_non_exhaustive()
+    }
+}
+impl std::fmt::Debug for VerifiedAssertion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedAssertion")
+            .field("rp_id", &self.rp_id)
+            .field("user_verified", &self.user_verified)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One ceremony's lifecycle, bound at issue time to the exact
+/// options it answers. The challenge is single-use: once the
+/// ceremony completes, fails or expires, the same challenge
+/// can never be presented again, and a failed verification
+/// consumes it (no signature-oracle retries). Identity
+/// fields are private so they cannot be swapped after the
+/// challenge is issued.
 // No Clone: cloning would copy the challenge and defeat
 // single-use (both copies could complete) and the wipe on
 // completion/failure/expiry.
 pub struct Ceremony {
-    pub kind: CeremonyType,
-    pub rp_id: String,
+    kind: CeremonyType,
+    rp: RelyingParty,
     challenge: Vec<u8>,
     issued_unix: i64,
     timeout_ms: u64,
     state: CeremonyState,
+    user_verification: UserVerification,
+    // Get binding.
+    allow_credentials: Vec<CredentialDescriptor>,
+    expected_user_id: Option<Vec<u8>>,
+    // Create binding.
+    user_id: Vec<u8>,
+    user_name: String,
+    algorithms: Vec<CoseAlgorithm>,
+    exclude_credentials: Vec<CredentialDescriptor>,
+    attachment: Option<AuthenticatorAttachment>,
+    discoverable: bool,
+    /// Exact origins this ceremony may complete from
+    /// (WebAuthn expected-origin check), bound at issue.
+    expected_origins: Vec<String>,
 }
 
 impl std::fmt::Debug for Ceremony {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Ceremony")
             .field("kind", &self.kind)
-            .field("rp_id", &self.rp_id)
+            .field("rp_id", &self.rp.id)
             .field("challenge", &"<redacted>")
             .field("state", &self.state)
             .finish()
     }
 }
 
+impl Drop for Ceremony {
+    fn drop(&mut self) {
+        // An abandoned ceremony must not leave challenge or
+        // identity bytes in freed heap.
+        self.wipe_challenge();
+        for b in self.user_id.iter_mut() {
+            // SAFETY: uniquely borrowed byte.
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        if let Some(id) = &mut self.expected_user_id {
+            for b in id.iter_mut() {
+                // SAFETY: uniquely borrowed byte.
+                unsafe { std::ptr::write_volatile(b, 0) };
+            }
+            id.clear();
+        }
+        self.user_id.clear();
+        // SAFETY: uniquely borrowed bytes.
+        for b in unsafe { self.user_name.as_bytes_mut() } {
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        self.user_name.clear();
+    }
+}
+
+fn validate_expected_origins(rp: &RelyingParty, origins: &[&str]) -> PasskeyResult<Vec<String>> {
+    if origins.is_empty() || origins.len() > 8 {
+        return Err(PasskeyError::Validation(
+            "1..=8 expected origins are required".into(),
+        ));
+    }
+    let mut out: Vec<String> = Vec::new();
+    for origin in origins {
+        if !rp.origin_in_scope(origin) || out.iter().any(|o| o == origin) {
+            return Err(PasskeyError::Validation(
+                "expected origin is duplicate or outside the RP id scope".into(),
+            ));
+        }
+        out.push(origin.to_string());
+    }
+    Ok(out)
+}
+
 impl Ceremony {
-    pub fn issue(
-        kind: CeremonyType,
-        rp_id: &str,
-        challenge: Vec<u8>,
-        timeout_ms: u64,
+    /// Issue a registration ceremony bound to `options`:
+    /// the credential it registers will carry the options'
+    /// RP, user id/name and an offered algorithm, and must
+    /// not be on the exclude list.
+    pub fn issue_for_creation(
+        options: &CreationOptions,
+        expected_origins: &[&str],
         now_unix: i64,
     ) -> PasskeyResult<Self> {
-        validate_challenge(&challenge)?;
-        validate_timeout(timeout_ms)?;
-        RelyingParty {
-            id: rp_id.to_string(),
-            name: "x".into(),
+        options.validate()?;
+        let expected_origins = validate_expected_origins(&options.rp, expected_origins)?;
+        // Attestation verification is unimplemented: issuing a
+        // ceremony that asked for direct/indirect/enterprise
+        // attestation and then accepting `none` would silently
+        // downgrade the policy the caller requested.
+        if options.attestation != AttestationPreference::None {
+            return Err(PasskeyError::NotImplemented(
+                "attestation statement verification",
+            ));
         }
-        .validate()?;
-        if now_unix < 0 {
+        if !(0..=253_402_300_799).contains(&now_unix) {
             return Err(PasskeyError::Validation(
-                "ceremony issue time is negative".into(),
+                "ceremony issue time is out of range".into(),
             ));
         }
         Ok(Self {
-            kind,
-            rp_id: rp_id.to_string(),
-            challenge,
+            kind: CeremonyType::Create,
+            rp: options.rp.clone(),
+            challenge: options.challenge.clone(),
             issued_unix: now_unix,
-            timeout_ms,
+            timeout_ms: options.timeout_ms,
             state: CeremonyState::ChallengeIssued,
+            user_verification: options.user_verification,
+            allow_credentials: Vec::new(),
+            expected_user_id: None,
+            user_id: options.user_id.clone(),
+            user_name: options.user_name.clone(),
+            algorithms: options.algorithms.clone(),
+            exclude_credentials: options.exclude_credentials.clone(),
+            attachment: options.attachment,
+            discoverable: options.discoverable,
+            expected_origins,
         })
     }
+
+    /// Issue an authentication ceremony bound to `options`.
+    /// `expected_user_id` pins the account being signed into
+    /// (username-first flow); in the discoverable flow pass
+    /// `None` and the assertion's user handle must match the
+    /// registered credential's user.
+    pub fn issue_for_request(
+        options: &RequestOptions,
+        expected_user_id: Option<&[u8]>,
+        expected_origins: &[&str],
+        now_unix: i64,
+    ) -> PasskeyResult<Self> {
+        options.validate()?;
+        let rp = RelyingParty {
+            id: options.rp_id.clone(),
+            name: "x".into(),
+        };
+        let expected_origins = validate_expected_origins(&rp, expected_origins)?;
+        if !(0..=253_402_300_799).contains(&now_unix) {
+            return Err(PasskeyError::Validation(
+                "ceremony issue time is out of range".into(),
+            ));
+        }
+        if let Some(user_id) = expected_user_id {
+            validate_user_id(user_id)?;
+        }
+        Ok(Self {
+            kind: CeremonyType::Get,
+            // RequestOptions carries no RP display name; the
+            // placeholder is never exposed (only `rp_id()`),
+            // it exists so origin-scope validation can run.
+            rp,
+            challenge: options.challenge.clone(),
+            issued_unix: now_unix,
+            timeout_ms: options.timeout_ms,
+            state: CeremonyState::ChallengeIssued,
+            user_verification: options.user_verification,
+            allow_credentials: options.allow_credentials.clone(),
+            expected_user_id: expected_user_id.map(|u| u.to_vec()),
+            user_id: Vec::new(),
+            user_name: String::new(),
+            algorithms: Vec::new(),
+            exclude_credentials: Vec::new(),
+            attachment: None,
+            discoverable: false,
+            expected_origins,
+        })
+    }
+
+    pub fn kind(&self) -> CeremonyType {
+        self.kind
+    }
+    pub fn rp_id(&self) -> &str {
+        &self.rp.id
+    }
     pub fn state(&self) -> CeremonyState {
+        self.state
+    }
+    /// State at `now_unix`, expiring (and wiping) a live
+    /// ceremony whose timeout has passed instead of
+    /// reporting it awaiting forever.
+    pub fn state_at(&mut self, now_unix: i64) -> CeremonyState {
+        if matches!(
+            self.state,
+            CeremonyState::ChallengeIssued | CeremonyState::AwaitingAuthenticator
+        ) {
+            let _ = self.check_live(now_unix);
+        }
         self.state
     }
     pub fn challenge(&self) -> &[u8] {
@@ -1801,7 +2481,7 @@ impl Ceremony {
         let elapsed_ms = now_unix
             .saturating_sub(self.issued_unix)
             .saturating_mul(1000);
-        if elapsed_ms > self.timeout_ms as i64 {
+        if elapsed_ms >= self.timeout_ms as i64 {
             self.state = CeremonyState::Expired;
             self.wipe_challenge();
             return Err(PasskeyError::Expired);
@@ -1816,6 +2496,13 @@ impl Ceremony {
         self.challenge.clear();
         self.challenge.shrink_to_fit();
     }
+    /// Consume the ceremony on verification failure: the
+    /// challenge must not survive for a second attempt.
+    fn fail_with(&mut self, error: PasskeyError) -> PasskeyError {
+        self.state = CeremonyState::Failed;
+        self.wipe_challenge();
+        error
+    }
     pub fn begin_authenticator(&mut self, now_unix: i64) -> PasskeyResult<()> {
         if self.state != CeremonyState::ChallengeIssued {
             return Err(PasskeyError::WrongCeremonyState(format!(
@@ -1827,19 +2514,6 @@ impl Ceremony {
         self.state = CeremonyState::AwaitingAuthenticator;
         Ok(())
     }
-    pub fn complete(&mut self, now_unix: i64) -> PasskeyResult<()> {
-        if self.state != CeremonyState::AwaitingAuthenticator {
-            return Err(PasskeyError::WrongCeremonyState(format!(
-                "cannot complete from {:?}",
-                self.state
-            )));
-        }
-        self.check_live(now_unix)?;
-        self.state = CeremonyState::Completed;
-        // Single-use: the challenge does not survive completion.
-        self.wipe_challenge();
-        Ok(())
-    }
     pub fn fail(&mut self) {
         if matches!(
             self.state,
@@ -1849,17 +2523,332 @@ impl Ceremony {
             self.wipe_challenge();
         }
     }
+
+    /// Gate shared by both completions: right kind, begun,
+    /// and still live. A wrong-state/kind call is a no-op
+    /// error; once live verification starts, any failure
+    /// consumes the challenge via `fail_with`.
+    fn begin_completion(&mut self, kind: CeremonyType, now_unix: i64) -> PasskeyResult<()> {
+        if self.kind != kind {
+            return Err(PasskeyError::WrongCeremonyState(
+                "ceremony kind does not match this completion".into(),
+            ));
+        }
+        if self.state != CeremonyState::AwaitingAuthenticator {
+            return Err(PasskeyError::WrongCeremonyState(format!(
+                "cannot complete from {:?}",
+                self.state
+            )));
+        }
+        self.check_live(now_unix)
+    }
+
+    /// Verify an assertion end to end and record it: client
+    /// data (type, issued challenge, origin in RP scope, no
+    /// cross-origin), authenticator data (rpIdHash, UP, UV
+    /// policy, no attested data in an assertion), credential
+    /// binding (registered, this RP, on the allow list when
+    /// one was issued, user handle / expected user match,
+    /// backup-eligibility unchanged), signature against the
+    /// registered COSE key, and sign-counter clone detection
+    /// (a possible clone fails closed, never authenticates).
+    pub fn complete_assertion(
+        &mut self,
+        registry: &mut PasskeyRegistry,
+        assertion: &Assertion,
+        now_unix: i64,
+    ) -> PasskeyResult<VerifiedAssertion> {
+        self.begin_completion(CeremonyType::Get, now_unix)?;
+        match self.verify_assertion(registry, assertion, now_unix) {
+            Ok(verified) => {
+                self.state = CeremonyState::Completed;
+                self.wipe_challenge();
+                Ok(verified)
+            }
+            Err(e) => Err(self.fail_with(e)),
+        }
+    }
+
+    fn verify_assertion(
+        &mut self,
+        registry: &mut PasskeyRegistry,
+        assertion: &Assertion,
+        now_unix: i64,
+    ) -> PasskeyResult<VerifiedAssertion> {
+        if assertion.credential_id.is_empty()
+            || assertion.credential_id.len() > MAX_CREDENTIAL_ID_LEN
+        {
+            return Err(PasskeyError::Validation(
+                "assertion credential id length out of range".into(),
+            ));
+        }
+        let client_data = parse_client_data_json(&assertion.client_data_json)?;
+        check_client_data(
+            &client_data,
+            CeremonyType::Get,
+            &self.challenge,
+            &self.rp,
+            &self
+                .expected_origins
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+        )?;
+        let auth_data = parse_authenticator_data(&assertion.authenticator_data)?;
+        check_authenticator_data_policy(
+            &auth_data,
+            &rp_id_hash(&self.rp.id),
+            self.user_verification,
+        )?;
+        if auth_data.attested.is_some() {
+            return Err(PasskeyError::Validation(
+                "assertion carries attested credential data".into(),
+            ));
+        }
+        // One indistinguishable refusal for every binding
+        // failure below (allow list, unknown credential, RP,
+        // expected user, user handle, discoverability, backup
+        // eligibility, signature): distinguishing them before
+        // proof of possession is an oracle for credential
+        // existence and credential-to-user binding.
+        let refused = || PasskeyError::Validation("assertion refused".into());
+        if !self.allow_credentials.is_empty()
+            && !self
+                .allow_credentials
+                .iter()
+                .any(|d| d.id == assertion.credential_id)
+        {
+            return Err(refused());
+        }
+        // Bind to the registered credential: RP, user and
+        // key material all come from the registry entry,
+        // never from the assertion or the caller.
+        let credential = registry
+            .list()
+            .iter()
+            .find(|c| c.credential_id == assertion.credential_id)
+            .ok_or_else(refused)?
+            .clone();
+        if credential.rp_id != self.rp.id {
+            return Err(refused());
+        }
+        if self.allow_credentials.is_empty() && !credential.discoverable {
+            // Usernameless flow requires a discoverable
+            // credential; a non-discoverable one presented here
+            // was not created for it.
+            return Err(refused());
+        }
+        if let Some(expected) = &self.expected_user_id {
+            if &credential.user_id != expected {
+                return Err(refused());
+            }
+        }
+        match &assertion.user_handle {
+            Some(handle) => {
+                if handle.is_empty() || handle.len() > 64 || handle != &credential.user_id {
+                    return Err(refused());
+                }
+            }
+            None if self.allow_credentials.is_empty() => {
+                return Err(refused());
+            }
+            None => {}
+        }
+        if auth_data.backup_eligible != credential.backup_eligible {
+            return Err(refused());
+        }
+        verify_assertion_signature(
+            credential.algorithm,
+            &credential.cose_public_key,
+            &assertion.authenticator_data,
+            &client_data_hash(&assertion.client_data_json),
+            &assertion.signature,
+        )
+        .map_err(|_| refused())?;
+        let verdict = registry.record_assertion(
+            &assertion.credential_id,
+            auth_data.sign_count,
+            auth_data.backed_up,
+            now_unix,
+        )?;
+        if let SignCountVerdict::PossibleClone {
+            previous,
+            presented,
+        } = verdict
+        {
+            return Err(PasskeyError::PossibleClone {
+                previous,
+                presented,
+            });
+        }
+        Ok(VerifiedAssertion {
+            rp_id: credential.rp_id.clone(),
+            credential_id: credential.credential_id,
+            user_id: credential.user_id,
+            user_name: credential.user_name,
+            user_verified: auth_data.user_verified,
+            backed_up: auth_data.backed_up,
+            sign_count: auth_data.sign_count,
+        })
+    }
+
+    /// Verify a registration response against the issued
+    /// creation options and register the attested credential
+    /// under the ceremony's RP/user identity (never identity
+    /// fields from the response): client data (type, issued
+    /// challenge, origin scope), authenticator data
+    /// (rpIdHash, UP, UV policy, attested credential present),
+    /// algorithm offered, credential not excluded and not
+    /// already registered. Non-`none` attestation formats
+    /// are refused: their statements are not verified here.
+    pub fn complete_registration(
+        &mut self,
+        registry: &mut PasskeyRegistry,
+        response: &RegistrationResponse,
+        now_unix: i64,
+    ) -> PasskeyResult<RegisteredPasskey> {
+        self.begin_completion(CeremonyType::Create, now_unix)?;
+        match self.verify_registration(registry, response, now_unix) {
+            Ok(registered) => {
+                self.state = CeremonyState::Completed;
+                self.wipe_challenge();
+                Ok(registered)
+            }
+            Err(e) => Err(self.fail_with(e)),
+        }
+    }
+
+    fn verify_registration(
+        &mut self,
+        registry: &mut PasskeyRegistry,
+        response: &RegistrationResponse,
+        now_unix: i64,
+    ) -> PasskeyResult<RegisteredPasskey> {
+        if response.transports.len() > 5 {
+            return Err(PasskeyError::Validation(
+                "too many authenticator transports".into(),
+            ));
+        }
+        match response.attestation_format.as_str() {
+            "none" => {}
+            // Recognized formats whose statements we cannot
+            // verify yet; anything else is malformed, not
+            // "not implemented".
+            "packed" | "fido-u2f" | "android-key" | "android-safetynet" | "tpm" | "apple" => {
+                return Err(PasskeyError::NotImplemented(
+                    "attestation statement verification",
+                ));
+            }
+            _ => {
+                return Err(PasskeyError::Malformed("unknown attestation format".into()));
+            }
+        }
+        // Issued policy must not silently downgrade: a
+        // discoverable request answered with a non-discoverable
+        // credential, or an attachment request the reported
+        // transports contradict, is refused whole.
+        if self.discoverable != response.discoverable {
+            return Err(PasskeyError::Validation(
+                "discoverable credential policy was not honoured".into(),
+            ));
+        }
+        match self.attachment {
+            Some(AuthenticatorAttachment::Platform)
+                if response.transports != [AuthenticatorTransport::Internal] =>
+            {
+                return Err(PasskeyError::Validation(
+                    "platform authenticator was requested but not reported".into(),
+                ));
+            }
+            Some(AuthenticatorAttachment::CrossPlatform)
+                if response.transports.is_empty()
+                    || response
+                        .transports
+                        .contains(&AuthenticatorTransport::Internal) =>
+            {
+                return Err(PasskeyError::Validation(
+                    "cross-platform authenticator was requested but not reported".into(),
+                ));
+            }
+            _ => {}
+        }
+        let client_data = parse_client_data_json(&response.client_data_json)?;
+        check_client_data(
+            &client_data,
+            CeremonyType::Create,
+            &self.challenge,
+            &self.rp,
+            &self
+                .expected_origins
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+        )?;
+        let auth_data = parse_authenticator_data(&response.authenticator_data)?;
+        check_authenticator_data_policy(
+            &auth_data,
+            &rp_id_hash(&self.rp.id),
+            self.user_verification,
+        )?;
+        let attested = auth_data.attested.ok_or_else(|| {
+            PasskeyError::Validation("registration carries no attested credential".into())
+        })?;
+        if self
+            .exclude_credentials
+            .iter()
+            .any(|d| d.id == attested.credential_id)
+        {
+            return Err(PasskeyError::Validation(
+                "credential is on the exclude list".into(),
+            ));
+        }
+        let (key, consumed) = parse_cose_public_key(&attested.cose_public_key)?;
+        if consumed != attested.cose_public_key.len() {
+            return Err(PasskeyError::Malformed(
+                "trailing bytes after attested COSE key".into(),
+            ));
+        }
+        if !self.algorithms.contains(&key.algorithm()) {
+            return Err(PasskeyError::Validation(
+                "attested algorithm was not offered".into(),
+            ));
+        }
+        let registered = RegisteredPasskey {
+            credential_id: attested.credential_id,
+            rp_id: self.rp.id.clone(),
+            user_id: self.user_id.clone(),
+            user_name: self.user_name.clone(),
+            algorithm: key.algorithm(),
+            cose_public_key: attested.cose_public_key,
+            transports: response.transports.clone(),
+            discoverable: response.discoverable,
+            backup_eligible: auth_data.backup_eligible,
+            backed_up: auth_data.backed_up,
+            sign_count: auth_data.sign_count,
+            created_unix: now_unix,
+            last_used_unix: None,
+        };
+        // register() re-validates key/algorithm/user binding
+        // and refuses duplicates and a full registry.
+        registry.register(registered.clone())?;
+        Ok(registered)
+    }
 }
 
 /// The seam where a real authenticator stack plugs in (CTAP2 over
 /// USB/NFC/BLE, Windows Hello, Touch ID, Android Credential
-/// Manager). Implementations must perform the platform ceremony;
-/// this crate only models options and validates shapes.
+/// Manager). Implementations perform the platform ceremony and
+/// return the raw response; the caller must still complete the
+/// bound [`Ceremony`] against the registry — a backend result
+/// on its own is never an authenticated identity.
 pub trait PasskeyBackend {
     fn backend_label(&self) -> &'static str;
     fn is_available(&self) -> bool;
-    fn create_credential(&mut self, options: &CreationOptions) -> PasskeyResult<RegisteredPasskey>;
-    fn get_assertion(&mut self, options: &RequestOptions) -> PasskeyResult<AuthenticatorData>;
+    fn create_credential(
+        &mut self,
+        options: &CreationOptions,
+    ) -> PasskeyResult<RegistrationResponse>;
+    fn get_assertion(&mut self, options: &RequestOptions) -> PasskeyResult<Assertion>;
 }
 
 /// Default backend: none. Every ceremony fails closed with
@@ -1874,11 +2863,14 @@ impl PasskeyBackend for UnavailablePasskeyBackend {
     fn is_available(&self) -> bool {
         false
     }
-    fn create_credential(&mut self, options: &CreationOptions) -> PasskeyResult<RegisteredPasskey> {
+    fn create_credential(
+        &mut self,
+        options: &CreationOptions,
+    ) -> PasskeyResult<RegistrationResponse> {
         options.validate()?;
         Err(PasskeyError::BackendUnavailable)
     }
-    fn get_assertion(&mut self, options: &RequestOptions) -> PasskeyResult<AuthenticatorData> {
+    fn get_assertion(&mut self, options: &RequestOptions) -> PasskeyResult<Assertion> {
         options.validate()?;
         Err(PasskeyError::BackendUnavailable)
     }
@@ -1895,8 +2887,11 @@ pub fn client_data_hash(client_data_json: &str) -> [u8; 32] {
     foundation::crypto::sha256(client_data_json.as_bytes())
 }
 
-/// Verify an assertion signature (WebAuthn §7.2 step 20):
-/// ES256/RS256 are ECDSA/RSA over SHA-256 of
+/// Low-level signature check only (WebAuthn §7.2 step 20):
+/// the key is caller-supplied, so `Ok` here is NOT an
+/// authenticated identity — use
+/// [`Ceremony::complete_assertion`], which binds challenge,
+/// RP, user and the registered key. ES256/RS256 are ECDSA/RSA over SHA-256 of
 /// `authenticatorData || clientDataHash`; EdDSA is pure
 /// Ed25519 over the same concatenation. The COSE key is parsed
 /// strictly and must match `algorithm`; a key whose embedded
@@ -1988,7 +2983,7 @@ mod tests {
         }
         assert_eq!(base64url_encode(&[0xfb, 0xff]), "-_8");
         assert_eq!(base64url_decode("-_8").unwrap(), vec![0xfb, 0xff]);
-        assert_eq!(base64url_decode("Zm9vYg==").unwrap(), b"foob");
+        assert!(base64url_decode("Zm9vYg==").is_err(), "padded form refused");
         assert!(base64url_decode("Zm9v!").is_err());
         assert!(base64url_decode("Z").is_err());
     }
@@ -2024,19 +3019,52 @@ mod tests {
 
     #[test]
     fn creation_and_request_options_validate() {
-        let opts =
-            CreationOptions::new(rp(), vec![1, 2, 3, 4], "roshan", (0..32u8).collect()).unwrap();
+        let opts = CreationOptions::new(
+            rp(),
+            vec![1, 2, 3, 4],
+            "roshan",
+            vec![
+                0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+                0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
+                0x71, 0x0d, 0xc9, 0x68,
+            ],
+        )
+        .unwrap();
         assert_eq!(opts.algorithms[0], CoseAlgorithm::Es256);
         assert!(opts.discoverable);
         // Short challenge, empty user id, no algorithms: refused.
         assert!(CreationOptions::new(rp(), vec![1], "roshan", vec![7u8; 8]).is_err());
-        assert!(CreationOptions::new(rp(), vec![], "roshan", (0..32u8).collect()).is_err());
+        assert!(CreationOptions::new(
+            rp(),
+            vec![],
+            "roshan",
+            vec![
+                0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+                0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
+                0x71, 0x0d, 0xc9, 0x68
+            ]
+        )
+        .is_err());
         let mut no_algs = opts.clone();
         no_algs.algorithms.clear();
         assert!(no_algs.validate().is_err());
-        let request = RequestOptions::new("example.com", (0..16u8).collect()).unwrap();
+        let request = RequestOptions::new(
+            "example.com",
+            vec![
+                0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+                0xa9, 0x13,
+            ],
+        )
+        .unwrap();
         assert!(request.is_discoverable_flow());
-        assert!(RequestOptions::new("https://example.com", (0..16u8).collect()).is_err());
+        assert!(RequestOptions::new(
+            "https://example.com",
+            vec![
+                0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+                0xa9, 0x13
+            ]
+        )
+        .is_err());
         assert_eq!(CoseAlgorithm::from_cose_id(-7), Some(CoseAlgorithm::Es256));
         assert_eq!(CoseAlgorithm::from_cose_id(-999), None);
         // Verification is real for every modeled algorithm.
@@ -2121,7 +3149,11 @@ mod tests {
 
     #[test]
     fn client_data_build_parse_and_checks() {
-        let challenge: Vec<u8> = (0..32u8).collect();
+        let challenge: Vec<u8> = vec![
+            0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+            0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
+            0x71, 0x0d, 0xc9, 0x68,
+        ];
         let json = build_client_data_json(
             CeremonyType::Get,
             &challenge,
@@ -2133,10 +3165,31 @@ mod tests {
         assert_eq!(parsed.challenge, challenge);
         assert_eq!(parsed.origin, "https://login.example.com");
         assert!(!parsed.cross_origin);
-        assert!(check_client_data(&parsed, CeremonyType::Get, &challenge, &rp()).is_ok());
+        assert!(check_client_data(
+            &parsed,
+            CeremonyType::Get,
+            &challenge,
+            &rp(),
+            &["https://login.example.com"]
+        )
+        .is_ok());
         // Wrong ceremony, wrong challenge, foreign origin: refused.
-        assert!(check_client_data(&parsed, CeremonyType::Create, &challenge, &rp()).is_err());
-        assert!(check_client_data(&parsed, CeremonyType::Get, &[4u8; 32], &rp()).is_err());
+        assert!(check_client_data(
+            &parsed,
+            CeremonyType::Create,
+            &challenge,
+            &rp(),
+            &["https://login.example.com"]
+        )
+        .is_err());
+        assert!(check_client_data(
+            &parsed,
+            CeremonyType::Get,
+            &[4u8; 32],
+            &rp(),
+            &["https://login.example.com"]
+        )
+        .is_err());
         let foreign = parse_client_data_json(&build_client_data_json(
             CeremonyType::Get,
             &challenge,
@@ -2144,7 +3197,14 @@ mod tests {
             false,
         ))
         .unwrap();
-        assert!(check_client_data(&foreign, CeremonyType::Get, &challenge, &rp()).is_err());
+        assert!(check_client_data(
+            &foreign,
+            CeremonyType::Get,
+            &challenge,
+            &rp(),
+            &["https://example.com"]
+        )
+        .is_err());
         assert!(parse_client_data_json("{\"type\":\"webauthn.get\"}").is_err());
         assert!(parse_client_data_json("not json").is_err());
     }
@@ -2155,10 +3215,13 @@ mod tests {
         let credential = RegisteredPasskey {
             credential_id: b"cred-1234567890".to_vec(),
             rp_id: "example.com".into(),
+            user_id: vec![9, 9],
             user_name: "roshan".into(),
             algorithm: CoseAlgorithm::Es256,
+            cose_public_key: cose_ec2(),
             transports: vec![AuthenticatorTransport::Internal],
             discoverable: true,
+            backup_eligible: true,
             backed_up: true,
             sign_count: 0,
             created_unix: 100,
@@ -2166,10 +3229,10 @@ mod tests {
         };
         registry.register(credential.clone()).unwrap();
         assert!(registry.register(credential).is_err(), "duplicate refused");
-        assert_eq!(registry.for_rp("EXAMPLE.com").len(), 1);
+        assert_eq!(registry.for_rp("example.com").len(), 1);
         assert_eq!(
             registry
-                .record_assertion(b"cred-1234567890", 5, 200)
+                .record_assertion(b"cred-1234567890", 5, true, 200)
                 .unwrap(),
             SignCountVerdict::Ok
         );
@@ -2177,7 +3240,7 @@ mod tests {
         // stored counter must not move backwards.
         assert_eq!(
             registry
-                .record_assertion(b"cred-1234567890", 5, 300)
+                .record_assertion(b"cred-1234567890", 5, true, 300)
                 .unwrap(),
             SignCountVerdict::PossibleClone {
                 previous: 5,
@@ -2186,7 +3249,7 @@ mod tests {
         );
         assert_eq!(
             registry
-                .record_assertion(b"cred-1234567890", 3, 300)
+                .record_assertion(b"cred-1234567890", 3, true, 300)
                 .unwrap(),
             SignCountVerdict::PossibleClone {
                 previous: 5,
@@ -2202,7 +3265,11 @@ mod tests {
     fn hostile_client_data_and_origins_rejected() {
         let good = build_client_data_json(
             CeremonyType::Get,
-            &(0..32u8).collect::<Vec<_>>(),
+            &&vec![
+                0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+                0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
+                0x71, 0x0d, 0xc9, 0x68,
+            ],
             "https://example.com",
             false,
         );
@@ -2231,8 +3298,13 @@ mod tests {
         assert!(check_client_data(
             &parsed,
             CeremonyType::Get,
-            &(0..32u8).collect::<Vec<_>>(),
-            &rp()
+            &&vec![
+                0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+                0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
+                0x71, 0x0d, 0xc9, 0x68
+            ],
+            &rp(),
+            &["https://example.com"]
         )
         .is_err());
         // tokenBinding shape from real browsers still parses.
@@ -2287,7 +3359,7 @@ mod tests {
         assert!(base64url_decode("Zg=").is_err(), "wrong padding count");
         assert!(base64url_decode("Zg===").is_err());
         assert!(base64url_decode("Z=g=").is_err());
-        assert_eq!(base64url_decode("Zg==").unwrap(), b"f");
+        assert!(base64url_decode("Zg==").is_err(), "padded form refused");
         assert!(base64url_decode(&"A".repeat(MAX_BASE64URL_LEN + 1)).is_err());
         // Reserved flags, BS without BE, ED with no bytes.
         for flags in [0x03u8, 0x21, 0x11, 0x81] {
@@ -2306,21 +3378,31 @@ mod tests {
 
     #[test]
     fn ceremony_clock_rollback_and_single_use() {
-        let mut c = Ceremony::issue(
-            CeremonyType::Get,
+        let request = RequestOptions::new(
             "example.com",
-            (0..32u8).collect(),
-            60_000,
-            1_000,
+            vec![
+                0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+                0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
+                0x71, 0x0d, 0xc9, 0x68,
+            ],
         )
         .unwrap();
+        let mut c =
+            Ceremony::issue_for_request(&request, None, &["https://example.com"], 1_000).unwrap();
+        assert_eq!(c.kind(), CeremonyType::Get);
+        assert_eq!(c.rp_id(), "example.com");
         assert!(c.begin_authenticator(999).is_err());
         assert_eq!(c.state(), CeremonyState::Expired);
         assert!(c.challenge().is_empty(), "challenge wiped on expiry");
         assert!(!format!("{c:?}").contains("0, 1, 2"));
-        assert!(
-            Ceremony::issue(CeremonyType::Get, "bad..id", (0..32u8).collect(), 60_000, 0).is_err()
-        );
+        // Options are validated at issue: a hand-mutated RP id
+        // or challenge cannot bind a ceremony.
+        let mut bad = request.clone();
+        bad.rp_id = "bad..id".into();
+        assert!(Ceremony::issue_for_request(&bad, None, &["https://example.com"], 0).is_err());
+        let mut bad = request;
+        bad.challenge = vec![1u8; 4];
+        assert!(Ceremony::issue_for_request(&bad, None, &["https://example.com"], 0).is_err());
     }
 
     #[test]
@@ -2335,7 +3417,11 @@ mod tests {
         assert!(!tld.origin_in_scope("https://com"));
         // Cross-origin ceremonies are refused by the policy
         // check, not left for callers to notice.
-        let challenge: Vec<u8> = (0..32u8).collect();
+        let challenge: Vec<u8> = vec![
+            0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+            0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
+            0x71, 0x0d, 0xc9, 0x68,
+        ];
         let json = build_client_data_json(
             CeremonyType::Get,
             &challenge,
@@ -2344,48 +3430,64 @@ mod tests {
         );
         let parsed = parse_client_data_json(&json).unwrap();
         assert!(parsed.cross_origin);
-        assert!(check_client_data(&parsed, CeremonyType::Get, &challenge, &rp()).is_err());
+        assert!(check_client_data(
+            &parsed,
+            CeremonyType::Get,
+            &challenge,
+            &rp(),
+            &["https://login.example.com"]
+        )
+        .is_err());
     }
 
     #[test]
     fn ceremony_lifecycle_expiry_and_backend_fail_closed() {
-        let mut ceremony = Ceremony::issue(
-            CeremonyType::Get,
-            "example.com",
-            (0..32u8).collect(),
-            60_000,
-            1_000,
-        )
-        .unwrap();
-        assert_eq!(ceremony.state(), CeremonyState::ChallengeIssued);
-        assert!(ceremony.complete(1_001).is_err(), "must begin first");
-        ceremony.begin_authenticator(1_001).unwrap();
-        ceremony.complete(1_002).unwrap();
-        assert_eq!(ceremony.state(), CeremonyState::Completed);
+        // There is no unbound "complete": finishing requires a
+        // verified assertion/registration (auth2 tests below).
         // Expiry: 61 seconds later with a 60s timeout.
-        let mut stale = Ceremony::issue(
-            CeremonyType::Create,
-            "example.com",
-            (0..32u8).collect(),
-            60_000,
-            1_000,
+        let creation = CreationOptions::new(
+            rp(),
+            vec![1],
+            "roshan",
+            vec![
+                0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+                0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
+                0x71, 0x0d, 0xc9, 0x68,
+            ],
         )
         .unwrap();
+        let mut stale =
+            Ceremony::issue_for_creation(&creation, &["https://example.com"], 1_000).unwrap();
         assert_eq!(stale.begin_authenticator(1_061), Err(PasskeyError::Expired));
         assert_eq!(stale.state(), CeremonyState::Expired);
-        assert!(
-            Ceremony::issue(CeremonyType::Get, "example.com", vec![1u8; 4], 60_000, 0).is_err()
-        );
         // The shipped backend fails closed, with an honest label.
         let mut backend = UnavailablePasskeyBackend;
         assert!(!backend.is_available());
         assert!(backend.backend_label().contains("not available"));
-        let creation = CreationOptions::new(rp(), vec![1], "roshan", (0..32u8).collect()).unwrap();
+        let creation = CreationOptions::new(
+            rp(),
+            vec![1],
+            "roshan",
+            vec![
+                0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+                0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
+                0x71, 0x0d, 0xc9, 0x68,
+            ],
+        )
+        .unwrap();
         assert_eq!(
             backend.create_credential(&creation).unwrap_err(),
             PasskeyError::BackendUnavailable
         );
-        let request = RequestOptions::new("example.com", (0..32u8).collect()).unwrap();
+        let request = RequestOptions::new(
+            "example.com",
+            vec![
+                0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+                0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
+                0x71, 0x0d, 0xc9, 0x68,
+            ],
+        )
+        .unwrap();
         assert_eq!(
             backend.get_assertion(&request).unwrap_err(),
             PasskeyError::BackendUnavailable
@@ -2543,14 +3645,32 @@ mod tests {
             origin: "https://example.com".into(),
             cross_origin: false,
         };
-        assert!(check_client_data(&data, CeremonyType::Get, &[], &rp()).is_err());
+        assert!(check_client_data(
+            &data,
+            CeremonyType::Get,
+            &[],
+            &rp(),
+            &["https://example.com"]
+        )
+        .is_err());
         let constant = ClientData {
             challenge: vec![7; 32],
             ..data.clone()
         };
-        assert!(check_client_data(&constant, CeremonyType::Get, &[7; 32], &rp()).is_err());
+        assert!(check_client_data(
+            &constant,
+            CeremonyType::Get,
+            &[7; 32],
+            &rp(),
+            &["https://example.com"]
+        )
+        .is_err());
         // crossOrigin is a required CollectedClientData field.
-        let challenge: Vec<u8> = (0..32u8).collect();
+        let challenge: Vec<u8> = vec![
+            0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+            0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
+            0x71, 0x0d, 0xc9, 0x68,
+        ];
         let json = format!(
             "{{\"type\":\"webauthn.get\",\"challenge\":\"{}\",\"origin\":\"https://example.com\"}}",
             base64url_encode(&challenge)
@@ -2584,11 +3704,622 @@ mod tests {
         rsa.extend_from_slice(&[0xffu8; 8]);
         assert!(parse_cose_public_key(&rsa).is_err(), "huge RSA exponent");
         // Transports are a 5-value enum; a huge list is quadratic work.
-        let mut request = RequestOptions::new("example.com", (0..32u8).collect()).unwrap();
+        let mut request = RequestOptions::new(
+            "example.com",
+            vec![
+                0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+                0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
+                0x71, 0x0d, 0xc9, 0x68,
+            ],
+        )
+        .unwrap();
         request.allow_credentials.push(CredentialDescriptor {
             id: vec![1],
             transports: vec![AuthenticatorTransport::Usb; 10_000],
         });
         assert!(request.validate().is_err(), "unbounded transports");
+    }
+    #[test]
+    fn proof140_origin_rp_and_names_are_canonical_case_and_spacing() {
+        assert!(rp().origin_in_scope("https://login.example.com"));
+        assert!(!rp().origin_in_scope("https://LOGIN.example.com"));
+        assert!(!rp().origin_in_scope("https://Login.Example.Com"));
+        for bad_name in [" Example", "Example ", "Ex  ample"] {
+            let candidate = RelyingParty {
+                id: "example.com".into(),
+                name: bad_name.into(),
+            };
+            assert!(candidate.validate().is_err(), "{bad_name:?}");
+        }
+        let mut registry = PasskeyRegistry::new();
+        registry
+            .register(RegisteredPasskey {
+                credential_id: vec![1, 2, 3],
+                rp_id: "example.com".into(),
+                user_id: vec![1],
+                user_name: "alice".into(),
+                algorithm: CoseAlgorithm::Es256,
+                cose_public_key: cose_ec2(),
+                transports: vec![],
+                discoverable: true,
+                backup_eligible: false,
+                backed_up: false,
+                sign_count: 0,
+                created_unix: 1,
+                last_used_unix: None,
+            })
+            .unwrap();
+        assert_eq!(registry.for_rp("example.com").len(), 1);
+        assert!(registry.for_rp("EXAMPLE.COM").is_empty());
+        assert!(registry.for_rp(" example.com").is_empty());
+    }
+
+    #[test]
+    fn proof140_cbor_extensions_refuse_duplicate_keys_and_bad_utf8() {
+        let mut auth = vec![0u8; 32];
+        auth.push(0x81); // UP + ED
+        auth.extend_from_slice(&[0, 0, 0, 1]);
+        // Extension map {"a": 1, "a": 2}: duplicate keys, ambiguous.
+        let mut dup = auth.clone();
+        dup.extend_from_slice(&[0xa2, 0x61, b'a', 0x01, 0x61, b'a', 0x02]);
+        assert!(
+            parse_authenticator_data(&dup).is_err(),
+            "duplicate extension key"
+        );
+        // Extension map {"a": <text 0xff>}: invalid UTF-8 text string.
+        let mut bad_utf8 = auth.clone();
+        bad_utf8.extend_from_slice(&[0xa1, 0x61, b'a', 0x61, 0xff]);
+        assert!(
+            parse_authenticator_data(&bad_utf8).is_err(),
+            "invalid UTF-8 extension text"
+        );
+        // Well-formed extension still parses.
+        let mut good = auth;
+        good.extend_from_slice(&[0xa1, 0x61, b'a', 0x01]);
+        assert!(parse_authenticator_data(&good).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof173_tests {
+    use super::*;
+    #[test]
+    fn proof173_rp_tld_is_a_real_tld_shape() {
+        for bad in [
+            "example.c",
+            "example.1a",
+            "example.a1",
+            "example.123abc",
+            "login.example.x",
+        ] {
+            assert!(
+                RelyingParty {
+                    id: bad.into(),
+                    name: "x".into()
+                }
+                .validate()
+                .is_err(),
+                "{bad} must be refused"
+            );
+            assert!(
+                !RelyingParty {
+                    id: "example.com".into(),
+                    name: "x".into()
+                }
+                .origin_in_scope(&format!("https://{bad}")),
+                "origin {bad} out of scope"
+            );
+        }
+        for good in ["example.com", "example.co.uk", "example.xn--p1ai"] {
+            assert!(
+                RelyingParty {
+                    id: good.into(),
+                    name: "x".into()
+                }
+                .validate()
+                .is_ok(),
+                "{good} must validate"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod auth2_binding_tests {
+    use super::*;
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+    // OpenSSL Ed25519 vector: authData rpIdHash=SHA256(example.com),
+    // flags UP|UV|BE|BS, signCount 41; clientDataJSON is the
+    // webauthn.get echo of the fixture challenge at https://example.com.
+    fn cose_okp() -> Vec<u8> {
+        hex("a401010327200621582060b9e7406189aff35b017111a9e75e0153d93c85674d3ebc710de204ed446f00")
+    }
+    fn assertion() -> Assertion {
+        Assertion {
+            credential_id: b"cred-1234567890".to_vec(),
+            authenticator_data: hex(
+                "a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19471d00000029",
+            ),
+            client_data_json: build_client_data_json(
+                CeremonyType::Get,
+                &vec![0x9e,0x37,0x11,0xc4,0x5a,0x02,0xf1,0x88,0x3d,0x6b,0xd0,0x27,0x94,0x4e,0xa9,0x13,0x7c,0xe5,0x60,0x1f,0xb8,0x42,0xdd,0x09,0x86,0x53,0xfa,0x2c,0x71,0x0d,0xc9,0x68],
+                "https://example.com",
+                false,
+            ),
+            signature: hex(
+                "04a961f69a4e2723cddc89fc4d7de167e472470630ec2a7c63fee5354c49b4481b7b6d69140650e2ceaafa15f87634447b41800f2b272f9e0e2ed7b65b3b8d05",
+            ),
+            user_handle: Some(vec![9, 9]),
+        }
+    }
+    fn registration() -> RegistrationResponse {
+        RegistrationResponse {
+            // UP|UV|BE|BS|AT, signCount 0, AAGUID 0, cred id, COSE OKP.
+            authenticator_data: hex(
+                "a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19475d0000000000000000000000000000000000000000000f637265642d31323334353637383930a401010327200621582060b9e7406189aff35b017111a9e75e0153d93c85674d3ebc710de204ed446f00",
+            ),
+            client_data_json: build_client_data_json(
+                CeremonyType::Create,
+                &&vec![0x9e,0x37,0x11,0xc4,0x5a,0x02,0xf1,0x88,0x3d,0x6b,0xd0,0x27,0x94,0x4e,0xa9,0x13,0x7c,0xe5,0x60,0x1f,0xb8,0x42,0xdd,0x09,0x86,0x53,0xfa,0x2c,0x71,0x0d,0xc9,0x68],
+                "https://example.com",
+                false,
+            ),
+            attestation_format: "none".into(),
+            transports: vec![AuthenticatorTransport::Internal],
+            discoverable: true,
+        }
+    }
+    fn creation() -> CreationOptions {
+        CreationOptions::new(
+            RelyingParty {
+                id: "example.com".into(),
+                name: "Example".into(),
+            },
+            vec![9, 9],
+            "roshan",
+            vec![
+                0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+                0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
+                0x71, 0x0d, 0xc9, 0x68,
+            ],
+        )
+        .unwrap()
+    }
+    fn registered_registry() -> PasskeyRegistry {
+        let mut registry = PasskeyRegistry::new();
+        let mut ceremony =
+            Ceremony::issue_for_creation(&creation(), &["https://example.com"], 1_000).unwrap();
+        ceremony.begin_authenticator(1_001).unwrap();
+        let registered = ceremony
+            .complete_registration(&mut registry, &registration(), 1_002)
+            .unwrap();
+        assert_eq!(registered.user_id, vec![9, 9]);
+        assert_eq!(registered.cose_public_key, cose_okp());
+        assert_eq!(registered.algorithm, CoseAlgorithm::EdDsa);
+        assert!(registered.backup_eligible && registered.backed_up);
+        assert_eq!(ceremony.state(), CeremonyState::Completed);
+        registry
+    }
+    fn get_ceremony(allow: bool, expected: Option<&[u8]>) -> Ceremony {
+        let mut request = RequestOptions::new(
+            "example.com",
+            vec![
+                0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+                0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
+                0x71, 0x0d, 0xc9, 0x68,
+            ],
+        )
+        .unwrap();
+        if allow {
+            request.allow_credentials.push(CredentialDescriptor {
+                id: b"cred-1234567890".to_vec(),
+                transports: vec![],
+            });
+        }
+        let mut ceremony =
+            Ceremony::issue_for_request(&request, expected, &["https://example.com"], 2_000)
+                .unwrap();
+        ceremony.begin_authenticator(2_001).unwrap();
+        ceremony
+    }
+
+    #[test]
+    fn auth2_bound_registration_then_assertion() {
+        let mut registry = registered_registry();
+        // Discoverable flow: user handle binds the identity.
+        let mut ceremony = get_ceremony(false, None);
+        let verified = ceremony
+            .complete_assertion(&mut registry, &assertion(), 2_002)
+            .unwrap();
+        assert_eq!(verified.user_id, vec![9, 9]);
+        assert_eq!(verified.user_name, "roshan");
+        assert!(verified.user_verified && verified.backed_up);
+        assert_eq!(verified.sign_count, 41);
+        assert_eq!(registry.list()[0].sign_count, 41);
+        assert_eq!(registry.list()[0].last_used_unix, Some(2_002));
+        // Replay of the same counter is a possible clone and
+        // fails closed, even with a valid signature.
+        let mut ceremony = get_ceremony(false, None);
+        assert!(ceremony
+            .complete_assertion(&mut registry, &assertion(), 2_003)
+            .is_err());
+        assert_eq!(ceremony.state(), CeremonyState::Failed);
+    }
+
+    #[test]
+    fn auth2_assertion_binding_refusals_consume_challenge() {
+        // Wrong user handle.
+        let mut registry = registered_registry();
+        let mut bad = assertion();
+        bad.user_handle = Some(vec![1]);
+        let mut ceremony = get_ceremony(false, None);
+        assert!(ceremony
+            .complete_assertion(&mut registry, &bad, 2_002)
+            .is_err());
+        // The challenge is consumed: the good assertion cannot
+        // retry on the same ceremony.
+        assert!(ceremony
+            .complete_assertion(&mut registry, &assertion(), 2_002)
+            .is_err());
+        assert_eq!(registry.list()[0].sign_count, 0, "nothing recorded");
+        // Missing user handle in discoverable flow.
+        let mut bad = assertion();
+        bad.user_handle = None;
+        let mut ceremony = get_ceremony(false, None);
+        assert!(ceremony
+            .complete_assertion(&mut registry, &bad, 2_002)
+            .is_err());
+        // Expected-user mismatch (username-first flow).
+        let mut ceremony = get_ceremony(true, Some(&[1]));
+        assert!(ceremony
+            .complete_assertion(&mut registry, &assertion(), 2_002)
+            .is_err());
+        // Credential not on the allow list.
+        let mut request = RequestOptions::new(
+            "example.com",
+            vec![
+                0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+                0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
+                0x71, 0x0d, 0xc9, 0x68,
+            ],
+        )
+        .unwrap();
+        request.allow_credentials.push(CredentialDescriptor {
+            id: b"other-credential".to_vec(),
+            transports: vec![],
+        });
+        let mut ceremony =
+            Ceremony::issue_for_request(&request, None, &["https://example.com"], 2_000).unwrap();
+        ceremony.begin_authenticator(2_001).unwrap();
+        assert!(ceremony
+            .complete_assertion(&mut registry, &assertion(), 2_002)
+            .is_err());
+        // Tampered signature against the registered key.
+        let mut bad = assertion();
+        bad.signature[0] ^= 1;
+        let mut ceremony = get_ceremony(true, Some(&[9, 9]));
+        assert_eq!(
+            ceremony.complete_assertion(&mut registry, &bad, 2_002),
+            Err(PasskeyError::Validation("assertion refused".into())),
+            "binding/signature failures are indistinguishable pre-proof"
+        );
+        // Unknown credential id: no caller-supplied key path.
+        let mut bad = assertion();
+        bad.credential_id = b"attacker-cred".to_vec();
+        let mut ceremony = get_ceremony(false, None);
+        assert!(ceremony
+            .complete_assertion(&mut registry, &bad, 2_002)
+            .is_err());
+        // Wrong ceremony kind / not begun.
+        let mut ceremony =
+            Ceremony::issue_for_creation(&creation(), &["https://example.com"], 2_000).unwrap();
+        assert!(ceremony
+            .complete_assertion(&mut registry, &assertion(), 2_001)
+            .is_err());
+        let request = RequestOptions::new(
+            "example.com",
+            vec![
+                0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+                0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
+                0x71, 0x0d, 0xc9, 0x68,
+            ],
+        )
+        .unwrap();
+        let mut ceremony =
+            Ceremony::issue_for_request(&request, None, &["https://example.com"], 2_000).unwrap();
+        assert!(
+            ceremony
+                .complete_assertion(&mut registry, &assertion(), 2_001)
+                .is_err(),
+            "must begin first"
+        );
+    }
+
+    #[test]
+    fn auth2_registration_binding_refusals() {
+        // Non-none attestation is refused, never silently trusted.
+        let mut registry = PasskeyRegistry::new();
+        let mut response = registration();
+        response.attestation_format = "packed".into();
+        let mut ceremony =
+            Ceremony::issue_for_creation(&creation(), &["https://example.com"], 1_000).unwrap();
+        ceremony.begin_authenticator(1_001).unwrap();
+        assert_eq!(
+            ceremony.complete_registration(&mut registry, &response, 1_002),
+            Err(PasskeyError::NotImplemented(
+                "attestation statement verification"
+            ))
+        );
+        assert!(registry.list().is_empty());
+        // Excluded credential.
+        let mut opts = creation();
+        opts.exclude_credentials.push(CredentialDescriptor {
+            id: b"cred-1234567890".to_vec(),
+            transports: vec![],
+        });
+        let mut ceremony =
+            Ceremony::issue_for_creation(&opts, &["https://example.com"], 1_000).unwrap();
+        ceremony.begin_authenticator(1_001).unwrap();
+        assert!(ceremony
+            .complete_registration(&mut registry, &registration(), 1_002)
+            .is_err());
+        // Algorithm not offered.
+        let mut opts = creation();
+        opts.algorithms = vec![CoseAlgorithm::Es256];
+        let mut ceremony =
+            Ceremony::issue_for_creation(&opts, &["https://example.com"], 1_000).unwrap();
+        ceremony.begin_authenticator(1_001).unwrap();
+        assert!(ceremony
+            .complete_registration(&mut registry, &registration(), 1_002)
+            .is_err());
+        // Wrong challenge echo.
+        let mut response = registration();
+        response.client_data_json = build_client_data_json(
+            CeremonyType::Create,
+            &(32..64u8).collect::<Vec<_>>(),
+            "https://example.com",
+            false,
+        );
+        let mut ceremony =
+            Ceremony::issue_for_creation(&creation(), &["https://example.com"], 1_000).unwrap();
+        ceremony.begin_authenticator(1_001).unwrap();
+        assert!(ceremony
+            .complete_registration(&mut registry, &response, 1_002)
+            .is_err());
+        assert!(registry.list().is_empty(), "no partial registration");
+        // Duplicate registration of the same credential.
+        let mut registry = registered_registry();
+        let mut ceremony =
+            Ceremony::issue_for_creation(&creation(), &["https://example.com"], 3_000).unwrap();
+        ceremony.begin_authenticator(3_001).unwrap();
+        assert!(ceremony
+            .complete_registration(&mut registry, &registration(), 3_002)
+            .is_err());
+        // Registry refuses key/algorithm mismatch, empty user
+        // id, and backed-up without eligibility.
+        let mut bad = registry.list()[0].clone();
+        bad.credential_id = b"another-cred".to_vec();
+        bad.algorithm = CoseAlgorithm::Es256;
+        assert!(PasskeyRegistry::new().register(bad).is_err());
+        let mut bad = registry.list()[0].clone();
+        bad.credential_id = b"another-cred".to_vec();
+        bad.user_id = Vec::new();
+        assert!(PasskeyRegistry::new().register(bad).is_err());
+        let mut bad = registry.list()[0].clone();
+        bad.credential_id = b"another-cred".to_vec();
+        bad.backup_eligible = false;
+        assert!(PasskeyRegistry::new().register(bad).is_err());
+    }
+}
+
+#[cfg(test)]
+mod auth3_tests {
+    use super::*;
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+    fn cose_okp() -> Vec<u8> {
+        hex("a401010327200621582060b9e7406189aff35b017111a9e75e0153d93c85674d3ebc710de204ed446f00")
+    }
+    fn registered(id: &[u8], user_id: &[u8], name: &str) -> RegisteredPasskey {
+        RegisteredPasskey {
+            credential_id: id.to_vec(),
+            rp_id: "example.com".into(),
+            user_id: user_id.to_vec(),
+            user_name: name.into(),
+            algorithm: CoseAlgorithm::EdDsa,
+            cose_public_key: cose_okp(),
+            transports: vec![AuthenticatorTransport::Internal],
+            discoverable: true,
+            backup_eligible: true,
+            backed_up: false,
+            sign_count: 0,
+            created_unix: 1,
+            last_used_unix: None,
+        }
+    }
+
+    #[test]
+    fn auth3_cose_private_params_and_off_curve_refused() {
+        // OKP with private -4 (d) appended: a6 map, 23 5820 <32B>.
+        let mut okp = cose_okp();
+        okp[0] = 0xa5;
+        okp.extend_from_slice(&[0x23, 0x58, 0x20]);
+        okp.extend_from_slice(&[9u8; 32]);
+        assert!(parse_cose_public_key(&okp).is_err(), "private d stored");
+        // key_ops sign-only entry also refused.
+        let mut okp = cose_okp();
+        okp[0] = 0xa5;
+        okp.extend_from_slice(&[0x04, 0x81, 0x01]);
+        assert!(parse_cose_public_key(&okp).is_err(), "key_ops skipped");
+        // EC2 (0,0) is not on P-256.
+        let mut ec2 = vec![0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20];
+        ec2.extend_from_slice(&[0u8; 32]);
+        ec2.extend_from_slice(&[0x22, 0x58, 0x20]);
+        ec2.extend_from_slice(&[0u8; 32]);
+        assert!(parse_cose_public_key(&ec2).is_err(), "off-curve EC2");
+    }
+
+    #[test]
+    fn auth3_extensions_shape_and_large_value() {
+        let mut auth = vec![0u8; 32];
+        auth.push(0x81);
+        auth.extend_from_slice(&[0, 0, 0, 1]);
+        for tail in [
+            vec![0xa0],                   // empty map
+            vec![0xa1, 0x01, 0x02],       // integer key
+            vec![0xa1, 0x61, b'a', 0xf0], // unassigned simple
+            vec![0xa1, 0x60, 0x01],       // empty text key
+        ] {
+            let mut bytes = auth.clone();
+            bytes.extend_from_slice(&tail);
+            assert!(parse_authenticator_data(&bytes).is_err(), "{tail:02x?}");
+        }
+        // 5 KiB extension value within the 64 KiB auth-data cap
+        // parses; the COSE consumed cap no longer rejects it.
+        let mut bytes = auth.clone();
+        bytes.extend_from_slice(&[0xa1, 0x61, b'x', 0x59, 0x13, 0x88]);
+        bytes.extend_from_slice(&vec![7u8; 5000]);
+        assert!(parse_authenticator_data(&bytes).is_ok());
+    }
+
+    #[test]
+    fn auth3_registry_identity_ambiguity_refused() {
+        let mut registry = PasskeyRegistry::new();
+        registry
+            .register(registered(b"cred-a", &[9, 9], "alice"))
+            .unwrap();
+        // Same key, different credential/user: one signature
+        // must not authenticate as either identity.
+        assert!(registry
+            .register(registered(b"cred-b", &[1], "bob"))
+            .is_err());
+        // Exhausted initial counter bricks the credential.
+        let mut bad = registered(b"cred-c", &[9, 9], "alice");
+        bad.sign_count = u32::MAX;
+        assert!(PasskeyRegistry::new().register(bad).is_err());
+    }
+
+    #[test]
+    fn auth3_creation_policy_not_silently_downgraded() {
+        let mut opts = CreationOptions::new(
+            RelyingParty {
+                id: "example.com".into(),
+                name: "Example".into(),
+            },
+            vec![9, 9],
+            "roshan",
+            vec![
+                0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+                0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
+                0x71, 0x0d, 0xc9, 0x68,
+            ],
+        )
+        .unwrap();
+        opts.attestation = AttestationPreference::Direct;
+        assert_eq!(
+            Ceremony::issue_for_creation(&opts, &["https://example.com"], 1_000).err(),
+            Some(PasskeyError::NotImplemented(
+                "attestation statement verification"
+            ))
+        );
+    }
+}
+
+#[cfg(test)]
+mod auth4_tests {
+    use super::*;
+    #[test]
+    fn auth4_origin_binding_public_suffix_and_cose_cap() {
+        // Subdomain in scope is not an expected origin.
+        let challenge: Vec<u8> = vec![
+            0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+            0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
+            0x71, 0x0d, 0xc9, 0x68,
+        ];
+        let data = parse_client_data_json(&build_client_data_json(
+            CeremonyType::Get,
+            &challenge,
+            "https://evil.example.com",
+            false,
+        ))
+        .unwrap();
+        let rp = RelyingParty {
+            id: "example.com".into(),
+            name: "Example".into(),
+        };
+        assert!(rp.origin_in_scope("https://evil.example.com"));
+        assert!(check_client_data(
+            &data,
+            CeremonyType::Get,
+            &challenge,
+            &rp,
+            &["https://example.com"]
+        )
+        .is_err());
+        assert!(check_client_data(&data, CeremonyType::Get, &challenge, &rp, &[]).is_err());
+        for suffix in ["github.io", "co.uk", "pages.dev"] {
+            assert!(
+                RelyingParty {
+                    id: suffix.into(),
+                    name: "X".into()
+                }
+                .validate()
+                .is_err(),
+                "{suffix}"
+            );
+        }
+        // Oversized COSE input refused before traversal.
+        assert!(parse_cose_public_key(&vec![0xa1; MAX_AUTHENTICATOR_DATA_LEN + 1]).is_err());
+        // Debug redaction.
+        assert!(
+            !format!("{data:?}").contains("evil") || format!("{data:?}").contains("<redacted>")
+        );
+    }
+}
+
+#[cfg(test)]
+mod auth5_tests {
+    use super::*;
+    #[test]
+    fn auth5_predictable_challenge_and_weak_keys_refused() {
+        assert!(RequestOptions::new("example.com", (0..32u8).collect()).is_err());
+        assert!(RequestOptions::new("example.com", vec![0xab, 0xcd].repeat(16)).is_err());
+        assert!(base64url_decode("Zg==").is_err());
+        // Identity Ed25519 point in COSE OKP.
+        let mut cose = vec![0xa4, 0x01, 0x01, 0x03, 0x27, 0x20, 0x06, 0x21, 0x58, 0x20];
+        cose.extend_from_slice(&[0u8; 32]);
+        assert!(parse_cose_public_key(&cose).is_err());
+        // Reserved RP TLD.
+        assert!(RelyingParty {
+            id: "example.test".into(),
+            name: "X".into()
+        }
+        .validate()
+        .is_err());
+        let opts = CreationOptions::new(
+            RelyingParty {
+                id: "example.com".into(),
+                name: "Example".into(),
+            },
+            b"alice@example.com".to_vec(),
+            "alice",
+            vec![
+                0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+                0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
+                0x71, 0x0d, 0xc9, 0x68,
+            ],
+        );
+        assert!(opts.is_err(), "email user id refused");
     }
 }

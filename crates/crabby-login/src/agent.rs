@@ -37,7 +37,7 @@ pub struct AgentPermissions {
 
 impl Default for AgentPermissions {
     fn default() -> Self {
-        Self { can_read: true }
+        Self { can_read: false } // deny by default
     }
 }
 
@@ -75,13 +75,16 @@ pub struct LoginSnapshot {
     pub failed_attempts: u32,
     pub accessibility_active: u32,
     pub power_confirmation_pending: bool,
-    /// Always true in this crate; kept explicit so no consumer
-    /// can mistake the snapshot for a real login state.
+    /// True in preview/demo (length-only entry, nothing is
+    /// verified or started); false only in `--greetd` mode,
+    /// where secure entry is enabled and PAM/greetd own the
+    /// real sign-in. Kept explicit so no consumer can
+    /// mistake a preview snapshot for a real login state.
     pub preview_only: bool,
 }
 
 pub struct AgentApi {
-    pub permissions: AgentPermissions,
+    permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
     audit_dropped: usize,
 }
@@ -97,7 +100,14 @@ impl AgentApi {
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool) {
         if self.audit.len() >= MAX_AUDIT_ENTRIES {
-            self.audit.remove(0);
+            // Evict the oldest successful read first
+            // (login5): reads are routine and must never
+            // erase refusal evidence; a refusal flood then
+            // evicts only older refusals once no reads
+            // remain. (The inverse policy let 512 snapshot
+            // reads wipe a login refusal from the trail.)
+            let pos = self.audit.iter().position(|e| e.ok).unwrap_or(0);
+            self.audit.remove(pos);
             self.audit_dropped = self.audit_dropped.saturating_add(1);
         }
         self.audit.push(AuditEntry {
@@ -113,18 +123,21 @@ impl AgentApi {
         });
     }
 
-    /// Audit entries dropped because the trail hit its bound.
-    pub fn audit_dropped(&self) -> usize {
-        // Audit is a read like any other (proof22).
+    /// Audit entries dropped because the trail hit its bound,
+    /// or `None` without `can_read` — distinguishable from a
+    /// readable trail that has dropped nothing (proof22).
+    pub fn audit_dropped(&self) -> Option<usize> {
         if self.permissions.can_read {
-            self.audit_dropped
+            Some(self.audit_dropped)
         } else {
-            0
+            None
         }
     }
 
+    /// Read the snapshot. Reads are audited like refusals
+    /// (action name only, no snapshot data in the trail).
     pub fn snapshot(
-        &self,
+        &mut self,
         controller: &GreeterController,
         locale: &LocalePicker,
         a11y: &AccessibilitySettings,
@@ -132,27 +145,50 @@ impl AgentApi {
         now_unix: i64,
     ) -> Result<LoginSnapshot, String> {
         if !self.permissions.can_read {
+            self.log(
+                now_unix,
+                "login_snapshot",
+                "refused: agent may not read greeter state".into(),
+                false,
+            );
             return Err("permission denied: agent may not read greeter state".into());
         }
+        self.log(
+            now_unix,
+            "login_snapshot",
+            "read greeter snapshot".into(),
+            true,
+        );
         let lockout = controller.current_lockout();
         Ok(LoginSnapshot {
-            awaiting_sign_in: controller.phase == GreeterPhase::Greeter,
+            // Not "awaiting" when sign-in would be refused
+            // (no user/session, family block, lockout, ...).
+            awaiting_sign_in: controller.phase == GreeterPhase::Greeter
+                && controller.signin_blocked_reason(now_unix).is_none(),
             user_count: controller.users.len(),
             session_count: controller.sessions.len(),
-            selected_user: controller
-                .current_user()
-                .map(|u| shell::sanitize_display_text(&u.display_name, shell::MAX_LABEL_CHARS)),
-            selected_session: controller
-                .current_session()
-                .map(|s| shell::sanitize_display_text(&s.name, shell::MAX_LABEL_CHARS)),
+            // Empty-after-sanitising is `None`, not `Some("")`:
+            // the latter reads as a selected identity.
+            selected_user: controller.current_user().and_then(|u| {
+                let label = shell::sanitize_display_text(&u.display_name, shell::MAX_LABEL_CHARS);
+                (!label.is_empty()).then_some(label)
+            }),
+            selected_session: controller.current_session().and_then(|s| {
+                let label = shell::sanitize_display_text(&s.name, shell::MAX_LABEL_CHARS);
+                (!label.is_empty()).then_some(label)
+            }),
             selected_session_kind: controller.current_session().map(|s| s.kind.label()),
             locale_code: locale.locale().code,
             keyboard_code: locale.keyboard().code,
             lockout_remaining_secs: lockout.remaining_secs(now_unix),
-            failed_attempts: lockout.consecutive_failures,
+            failed_attempts: lockout.consecutive_failures(),
             accessibility_active: a11y.active_count(),
             power_confirmation_pending: power.confirmation_pending(now_unix),
-            preview_only: true,
+            // Secure entry enabled is the real greetd path
+            // whatever the phase says (login5): a forged
+            // SignedInDemo phase in secure mode may still
+            // hold a real secret and must not read preview.
+            preview_only: !controller.secure_entry_enabled(),
         })
     }
 
@@ -257,7 +293,7 @@ impl AgentApi {
     /// privacy rules as the snapshot: no usernames, uids,
     /// shells, exec lines or entry length.
     pub fn accessibility_tree(
-        &self,
+        &mut self,
         controller: &GreeterController,
         locale: &LocalePicker,
         a11y: &AccessibilitySettings,
@@ -265,8 +301,20 @@ impl AgentApi {
         now_unix: i64,
     ) -> Result<Vec<AccessNode>, String> {
         if !self.permissions.can_read {
+            self.log(
+                now_unix,
+                "accessibility_tree",
+                "refused: agent may not read greeter state".into(),
+                false,
+            );
             return Err("permission denied: agent may not read greeter state".into());
         }
+        self.log(
+            now_unix,
+            "accessibility_tree",
+            "read accessibility tree".into(),
+            true,
+        );
         Ok(shell::accessibility_tree(
             controller, locale, a11y, power, now_unix,
         ))
@@ -275,15 +323,22 @@ impl AgentApi {
     /// Read-gated validation diagnostics (stable codes, no
     /// account identifiers in messages).
     pub fn diagnostics(
-        &self,
+        &mut self,
         controller: &GreeterController,
         locale: &LocalePicker,
         power: &PowerMenu,
         now_unix: i64,
     ) -> Result<Vec<Diagnostic>, String> {
         if !self.permissions.can_read {
+            self.log(
+                now_unix,
+                "diagnostics",
+                "refused: agent may not read greeter state".into(),
+                false,
+            );
             return Err("permission denied: agent may not read greeter state".into());
         }
+        self.log(now_unix, "diagnostics", "read diagnostics".into(), true);
         Ok(shell::diagnose(controller, locale, power, now_unix))
     }
 
@@ -304,10 +359,24 @@ impl AgentApi {
             action,
             "login_snapshot" | "accessibility_tree" | "diagnostics"
         );
-        // The verb name is caller-controlled: sanitise and cap
-        // it before it reaches the audit detail or the error,
-        // never embed it raw.
-        let action_clean = shell::sanitize_display_text(action, 64);
+        // Known catalogue verbs (reads and mutations) map to
+        // their static names so the audit trail records what
+        // was attempted; anything else is `<unknown>`. The
+        // caller-controlled string itself is never embedded
+        // in the audit detail or the error.
+        let action_clean: &'static str = match action {
+            "login_snapshot" => "login_snapshot",
+            "accessibility_tree" => "accessibility_tree",
+            "diagnostics" => "diagnostics",
+            "login" => "login",
+            "unlock" => "unlock",
+            "submit_credential" => "submit_credential",
+            "switch_user" => "switch_user",
+            "change_session" => "change_session",
+            "power_action" => "power_action",
+            "change_locale_or_accessibility" => "change_locale_or_accessibility",
+            _ => "<unknown>",
+        };
         let detail = if known_read {
             format!("refused: {action_clean} is a read verb; use its dedicated method")
         } else if confirmed {
@@ -317,7 +386,7 @@ impl AgentApi {
         } else {
             format!("refused: {action_clean} is never allowed for agents")
         };
-        self.log(now_unix, action, detail, false);
+        self.log(now_unix, action_clean, detail, false);
         Err(format!(
             "refused: the agent API cannot perform {action_clean}"
         ))
@@ -345,7 +414,7 @@ mod tests {
             "sample".into(),
             "sample".into(),
         );
-        let api = AgentApi::new(AgentPermissions::default());
+        let mut api = AgentApi::new(AgentPermissions { can_read: true });
         let snap = api
             .snapshot(
                 &controller,
@@ -368,7 +437,7 @@ mod tests {
 
     #[test]
     fn no_login_or_power_action_and_attempts_are_audited() {
-        let mut api = AgentApi::new(AgentPermissions::default());
+        let mut api = AgentApi::new(AgentPermissions { can_read: true });
         let actions = api.actions();
         assert!(actions
             .iter()
@@ -385,7 +454,7 @@ mod tests {
         let controller =
             GreeterController::new(sample_users(), sample_sessions(), "s".into(), "s".into());
         let mut power = PowerMenu::default();
-        power.request(PowerAction::Restart);
+        power.request_at(PowerAction::Restart, 1_000);
         let snap = api
             .snapshot(
                 &controller,
@@ -397,7 +466,7 @@ mod tests {
             .unwrap();
         assert!(snap.power_confirmation_pending);
         // Read permission can be revoked entirely.
-        let api = AgentApi::new(AgentPermissions { can_read: false });
+        let mut api = AgentApi::new(AgentPermissions { can_read: false });
         assert!(!api.actions()[0].allowed);
         assert!(api
             .snapshot(
@@ -420,7 +489,7 @@ mod shell_depth_tests {
     fn read_verbs_gated_and_mutations_always_refused() {
         let controller =
             GreeterController::new(sample_users(), sample_sessions(), "s".into(), "s".into());
-        let mut api = AgentApi::new(AgentPermissions::default());
+        let mut api = AgentApi::new(AgentPermissions { can_read: true });
         let tree = api
             .accessibility_tree(
                 &controller,
@@ -449,7 +518,7 @@ mod shell_depth_tests {
         }
         assert!(api.attempt_action("login_snapshot", true, 1_000).is_err());
         // Read permission off: tree and diagnostics refuse too.
-        let blind = AgentApi::new(AgentPermissions { can_read: false });
+        let mut blind = AgentApi::new(AgentPermissions { can_read: false });
         assert!(blind
             .accessibility_tree(
                 &controller,
@@ -471,7 +540,7 @@ mod shell_depth_tests {
 
     #[test]
     fn hostile_action_name_cannot_bloat_or_inject_audit() {
-        let mut api = AgentApi::new(AgentPermissions::default());
+        let mut api = AgentApi::new(AgentPermissions { can_read: true });
         let hostile = format!("evil\n\u{202e}{}", "x".repeat(100_000));
         let err = api.attempt_action(&hostile, true, 1_000).unwrap_err();
         assert!(err.chars().count() <= 128, "error bounded: {}", err.len());
@@ -487,12 +556,12 @@ mod shell_depth_tests {
 
     #[test]
     fn audit_trail_is_bounded_and_counted() {
-        let mut api = AgentApi::new(AgentPermissions::default());
+        let mut api = AgentApi::new(AgentPermissions { can_read: true });
         for i in 0..(MAX_AUDIT_ENTRIES + 10) {
             let _ = api.attempt_login(i as i64);
         }
         assert_eq!(api.audit().len(), MAX_AUDIT_ENTRIES);
-        assert_eq!(api.audit_dropped(), 10);
+        assert_eq!(api.audit_dropped(), Some(10));
     }
 }
 
@@ -513,8 +582,9 @@ mod proof17_tests {
             phase: PowerPhase::Confirming(PowerAction::Restart),
             other_sessions: 0,
             confirm_deadline_unix: Some(100),
+            other_sessions_at_request: Some(0),
         };
-        let api = AgentApi::new(AgentPermissions::default());
+        let mut api = AgentApi::new(AgentPermissions { can_read: true });
         let snap = api
             .snapshot(
                 &controller,
@@ -545,6 +615,166 @@ mod proof22_tests {
         let mut api = AgentApi::new(AgentPermissions { can_read: false });
         let _ = api.attempt_login(1_000);
         assert!(api.audit().is_empty(), "audit readable without can_read");
-        assert_eq!(api.audit_dropped(), 0);
+        assert_eq!(api.audit_dropped(), None);
+    }
+
+    #[test]
+    fn default_permissions_deny_read_and_unknown_verb_not_echoed() {
+        let mut api = AgentApi::new(AgentPermissions::default());
+        let err = api
+            .attempt_action("submit_credential hunter2", true, 1)
+            .unwrap_err();
+        assert!(!err.contains("hunter2"));
+        let api2 = AgentApi::new(AgentPermissions { can_read: true });
+        assert!(api2.audit().is_empty());
+        let mut api3 = AgentApi::new(AgentPermissions { can_read: true });
+        let _ = api3.attempt_action("submit_credential hunter2", true, 1);
+        assert!(!api3.audit()[0].detail.contains("hunter2"));
+        assert_eq!(api3.audit()[0].action, "<unknown>");
+    }
+}
+
+#[cfg(test)]
+mod login3_tests {
+    use super::*;
+    use crate::model::{sample_sessions, sample_users};
+
+    #[test]
+    fn known_mutation_verbs_audited_by_static_name() {
+        let mut api = AgentApi::new(AgentPermissions { can_read: true });
+        for verb in [
+            "login",
+            "unlock",
+            "submit_credential",
+            "switch_user",
+            "change_session",
+            "power_action",
+            "change_locale_or_accessibility",
+        ] {
+            let err = api.attempt_action(verb, true, 1_000).unwrap_err();
+            assert!(err.contains(verb), "{err}");
+            assert_eq!(api.audit().last().unwrap().action, verb);
+        }
+        // Unknown / decorated verbs stay <unknown>, never echoed.
+        let err = api
+            .attempt_action("login hunter2", true, 1_000)
+            .unwrap_err();
+        assert!(!err.contains("hunter2"));
+        assert_eq!(api.audit().last().unwrap().action, "<unknown>");
+    }
+
+    #[test]
+    fn reads_are_audited_and_preview_only_tracks_secure_entry() {
+        let mut controller =
+            GreeterController::new(sample_users(), sample_sessions(), "s".into(), "s".into());
+        let mut api = AgentApi::new(AgentPermissions { can_read: true });
+        let snap = api
+            .snapshot(
+                &controller,
+                &LocalePicker::default(),
+                &AccessibilitySettings::default(),
+                &PowerMenu::default(),
+                1_000,
+            )
+            .unwrap();
+        assert!(snap.preview_only);
+        controller.enable_secure_entry();
+        let snap = api
+            .snapshot(
+                &controller,
+                &LocalePicker::default(),
+                &AccessibilitySettings::default(),
+                &PowerMenu::default(),
+                1_001,
+            )
+            .unwrap();
+        assert!(!snap.preview_only, "greetd mode is not preview");
+        assert!(api
+            .accessibility_tree(
+                &controller,
+                &LocalePicker::default(),
+                &AccessibilitySettings::default(),
+                &PowerMenu::default(),
+                1_002,
+            )
+            .is_ok());
+        assert!(api
+            .diagnostics(
+                &controller,
+                &LocalePicker::default(),
+                &PowerMenu::default(),
+                1_003
+            )
+            .is_ok());
+        let actions: Vec<&str> = api.audit().iter().map(|e| e.action.as_str()).collect();
+        assert_eq!(
+            actions,
+            [
+                "login_snapshot",
+                "login_snapshot",
+                "accessibility_tree",
+                "diagnostics"
+            ]
+        );
+        assert!(api.audit().iter().all(|e| e.ok));
+        assert_eq!(api.audit_dropped(), Some(0));
+        // Refused reads are audited too (visible once read
+        // permission exists; here checked via the trail of a
+        // blind api staying unreadable and dropped=None).
+        let mut blind = AgentApi::new(AgentPermissions { can_read: false });
+        assert!(blind
+            .snapshot(
+                &controller,
+                &LocalePicker::default(),
+                &AccessibilitySettings::default(),
+                &PowerMenu::default(),
+                1_004,
+            )
+            .is_err());
+        assert!(blind.audit().is_empty());
+        assert_eq!(blind.audit_dropped(), None);
+    }
+}
+
+#[cfg(test)]
+mod login5_tests {
+    use super::*;
+    use crate::model::{sample_sessions, sample_users};
+
+    #[test]
+    fn login5_reads_do_not_erase_refusals() {
+        let controller =
+            GreeterController::new(sample_users(), sample_sessions(), "s".into(), "s".into());
+        let mut api = AgentApi::new(AgentPermissions { can_read: true });
+        let _ = api.attempt_login(0);
+        for i in 0..600 {
+            let _ = api.snapshot(
+                &controller,
+                &LocalePicker::default(),
+                &AccessibilitySettings::default(),
+                &PowerMenu::default(),
+                i,
+            );
+        }
+        assert!(api.audit().iter().any(|e| !e.ok), "refusal erased by reads");
+    }
+
+    #[test]
+    fn login5_secure_signed_in_demo_is_not_preview() {
+        let mut controller =
+            GreeterController::new(sample_users(), sample_sessions(), "s".into(), "s".into());
+        controller.enable_secure_entry();
+        controller.phase = GreeterPhase::SignedInDemo;
+        let mut api = AgentApi::new(AgentPermissions { can_read: true });
+        let snap = api
+            .snapshot(
+                &controller,
+                &LocalePicker::default(),
+                &AccessibilitySettings::default(),
+                &PowerMenu::default(),
+                0,
+            )
+            .unwrap();
+        assert!(!snap.preview_only);
     }
 }

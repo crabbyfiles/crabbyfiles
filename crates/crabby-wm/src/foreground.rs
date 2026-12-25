@@ -68,27 +68,27 @@ pub const MAX_IDENTITY_BYTES: usize = 96;
 pub const REFRESH_SECS: u64 = 60;
 
 /// Normalize and validate a raw app identity (`WM_CLASS`
-/// class): surrounding whitespace is trimmed, then the seam
+/// class): exact form only, no trim repair (proof170), then the seam
 /// rules apply — non-empty, at most [`MAX_IDENTITY_BYTES`]
-/// bytes, no control characters, not the reserved `none`
+/// bytes, no control or invisible/format characters (a
+/// format-spoofed `none\u{200b}` or look-alike app id is not
+/// an identity), not the reserved `none`
 /// (exact, lower-case; `None` is a distinct legal identity,
 /// as the reader treats it). Anything else is `None`, the
 /// explicit unknown, never a repaired guess.
 pub fn normalize_identity(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > MAX_IDENTITY_BYTES
-        || trimmed == "none"
-        || trimmed.chars().any(char::is_control)
-        // Bidi/zero-width/variation-selector spoof characters
-        // (proof13): an identity that only *looks* like an
-        // allowed app, or like the reserved `none` plus an
-        // invisible suffix, is not that identity.
-        || !crate::shell::is_clean_label(trimmed, MAX_IDENTITY_BYTES)
+    if raw.is_empty()
+        || raw.trim() != raw
+        || raw.len() > MAX_IDENTITY_BYTES
+        || raw == "none"
+        || raw.chars().any(|c| {
+            c.is_control() || crate::rules::is_format_char(c) || (c.is_whitespace() && c != ' ')
+        })
+        || !crate::shell::is_clean_label(raw, MAX_IDENTITY_BYTES)
     {
         return None;
     }
-    Some(trimmed.to_string())
+    Some(raw.to_string())
 }
 
 /// The foreground identity an EWMH snapshot establishes, or
@@ -104,8 +104,14 @@ pub fn identity_from_snapshot(snap: &EwmhSnapshot) -> Option<String> {
     let active = snap.active_window.filter(|id| *id != 0)?;
     // Duplicate client-list entries for the active id are
     // ambiguous evidence: first-wins would let a planted twin
-    // claim the foreground identity (proof13).
-    let mut matches = snap.windows.iter().filter(|w| w.id == active);
+    // claim the foreground identity (proof13). The scan is
+    // capped at the reader's window cap: an active id past
+    // it establishes nothing.
+    let mut matches = snap
+        .windows
+        .iter()
+        .take(crate::ewmh::MAX_EWMH_WINDOWS)
+        .filter(|w| w.id == active);
     let window = matches.next()?;
     if matches.next().is_some() {
         return None;
@@ -113,11 +119,27 @@ pub fn identity_from_snapshot(snap: &EwmhSnapshot) -> Option<String> {
     if window.minimized {
         return None;
     }
+    // A recorded WM_STATE other than NormalState (1)
+    // disqualifies: WithdrawnState (0) is not a mapped
+    // foreground window however the active pointer and
+    // _NET_WM_STATE flags read, IconicState (3) is
+    // minimized, and any other recorded value is corrupt.
+    // Absent (None) establishes nothing either way.
+    if window.wm_state.is_some_and(|state| state != 1) {
+        return None;
+    }
     // An active window on another desktop is not the
-    // foreground app here (proof22); sticky (None) is.
-    if let (Some(current), Some(desktop)) = (snap.current_desktop, window.desktop) {
-        if desktop != current {
-            return None;
+    // foreground app here (proof22); true sticky
+    // (0xFFFFFFFF) is. An absent/corrupt _NET_WM_DESKTOP
+    // is an unknown desktop, not sticky, and unknown
+    // current desktop / desktop count establishes nothing
+    // for a desktop-bound window: it may sit on a hidden
+    // desktop, so no identity publishes.
+    if !(window.sticky && window.desktop.is_none()) {
+        match (snap.desktop_count, snap.current_desktop, window.desktop) {
+            (Some(count), Some(current), Some(desktop))
+                if current < count && desktop == current => {}
+            _ => return None,
         }
     }
     normalize_identity(&window.app)
@@ -190,7 +212,14 @@ pub fn should_publish(
 /// `..` component (the shell reader refuses those too, so
 /// publishing through one would write an unreadable seam),
 /// a non-directory parent component, and a non-regular
-/// existing target. The temp file is `create_new` 0600 in
+/// existing target. On Unix the immediate parent must
+/// also be owned by the effective uid and must not be
+/// world-writable — unless it is sticky, where
+/// other users still cannot rename/delete our files
+/// (the seam belongs in a session-owned directory, not
+/// a shared writable one; publishing directly into e.g.
+/// `/tmp` is refused by the ownership rule). The temp
+/// file is `create_new` 0600 in
 /// the same directory, fsynced, then renamed over the
 /// target (rename replaces a swapped-in symlink itself,
 /// never its victim), and the directory is fsynced after.
@@ -265,7 +294,44 @@ fn refuse_unsafe_parent(dir: &Path) -> Result<(), String> {
             Err(e) => return Err(format!("could not stat {}: {e}", cur.display())),
         }
     }
+    // Immediate parent only: ancestors like `/` and `/tmp`
+    // are legitimately root-owned, but the directory the
+    // seam actually lives in must be ours and not shared-
+    // writable (sticky excepted; see `publish`).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let md = std::fs::symlink_metadata(dir)
+            .map_err(|e| format!("could not stat {}: {e}", dir.display()))?;
+        if !parent_owner_mode_ok(md.uid(), md.mode(), effective_uid()) {
+            return Err(format!(
+                "parent directory {} is not owned by the effective uid or is \
+                 world-writable without the sticky bit; refusing",
+                dir.display()
+            ));
+        }
+    }
     Ok(())
+}
+
+/// Unix parent rule, pure part: owned by the effective
+/// uid, and not world-writable unless sticky
+/// (sticky bars other users from renaming/deleting our
+/// seam/temp even in a writable directory).
+#[cfg(unix)]
+fn parent_owner_mode_ok(owner: u32, mode: u32, euid: u32) -> bool {
+    owner == euid && (mode & 0o002 == 0 || mode & 0o1000 != 0)
+}
+
+#[cfg(unix)]
+fn effective_uid() -> u32 {
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    unsafe { geteuid() }
+}
+
+#[cfg(unix)]
+extern "C" {
+    fn geteuid() -> u32;
 }
 
 fn write_atomic_0600(dir: &Path, path: &Path, text: &str) -> Result<(), String> {
@@ -322,12 +388,23 @@ fn write_atomic_0600(dir: &Path, path: &Path, text: &str) -> Result<(), String> 
         return match std::fs::rename(&tmp, path) {
             Ok(()) => {
                 // Fsync the parent so the rename itself is
-                // durable, not just the file contents.
+                // durable, not just the file contents. A
+                // failure is reported, not swallowed: the
+                // seam was renamed into place but its
+                // durability is unconfirmed, and claiming
+                // success would overstate the publish.
                 #[cfg(unix)]
                 {
-                    if let Ok(d) = std::fs::File::open(dir) {
-                        let _ = d.sync_all();
-                    }
+                    let d = std::fs::File::open(dir).map_err(|e| {
+                        format!(
+                            "published {} but could not open parent {} to fsync: {e}",
+                            path.display(),
+                            dir.display()
+                        )
+                    })?;
+                    d.sync_all().map_err(|e| {
+                        format!("published {} but parent fsync failed: {e}", path.display())
+                    })?;
                 }
                 Ok(())
             }
@@ -389,6 +466,7 @@ mod tests {
             title: "Firefox".into(),
             app: app.into(),
             desktop: Some(0),
+            sticky: false,
             pid: Some(42),
             rect: None,
             minimized,
@@ -397,6 +475,7 @@ mod tests {
             always_on_top: false,
             urgent: false,
             state_atoms: vec![],
+            wm_state: None,
         }
     }
 
@@ -407,7 +486,7 @@ mod tests {
             wm_name: Some("Openbox".into()),
             active_window: active,
             current_desktop: Some(0),
-            desktop_count: 1,
+            desktop_count: Some(1),
             desktop_names: vec![],
             workareas: vec![],
             windows,
@@ -418,8 +497,8 @@ mod tests {
     fn identity_matrix() {
         for (raw, want) in [
             ("Firefox", Some("Firefox")),
-            ("  Firefox  ", Some("Firefox")),
-            ("\tReader: Kids\n", Some("Reader: Kids")),
+            ("  Firefox  ", None), // proof170: no trim repair
+            ("\tReader: Kids\n", None),
             ("None", Some("None")),
             ("NONE", Some("NONE")),
             ("", None),
@@ -446,11 +525,8 @@ mod tests {
             Some(96)
         );
         assert_eq!(normalize_identity(&"é".repeat(49)), None);
-        // Padding does not count toward the bound.
-        assert_eq!(
-            normalize_identity(&format!("  {}  ", "P".repeat(96))).map(|s| s.len()),
-            Some(96)
-        );
+        // Padding is refused, not trimmed (proof170).
+        assert_eq!(normalize_identity(&format!("  {}  ", "P".repeat(96))), None);
     }
 
     #[test]
@@ -463,9 +539,9 @@ mod tests {
             Some(0x200),
         );
         assert_eq!(identity_from_snapshot(&good).as_deref(), Some("Browser"));
-        // Padded class normalizes.
+        // Padded class is not repaired (proof170).
         let padded = snap(vec![window(0x200, " Browser ", false)], Some(0x200));
-        assert_eq!(identity_from_snapshot(&padded).as_deref(), Some("Browser"));
+        assert_eq!(identity_from_snapshot(&padded), None);
 
         let mut unsupported = good.clone();
         unsupported.supported = false;
@@ -511,10 +587,8 @@ mod tests {
             render(None, 4242, 1_000_000).unwrap(),
             "crabby-foreground-app 1\napp\tnone\nwriter-pid\t4242\nupdated-epoch-secs\t1000000\n"
         );
-        // Padded identity renders normalized, not padded.
-        assert!(render(Some(" Firefox "), 7, 1)
-            .unwrap()
-            .contains("app\tFirefox\n"));
+        // Padded identity is refused (proof170).
+        assert!(render(Some(" Firefox "), 7, 1).is_err());
         for bad in ["", "none", "a\tb", "a\nb"] {
             assert!(render(Some(bad), 7, 1).is_err(), "{bad:?}");
         }
@@ -554,9 +628,10 @@ mod tests {
         assert!(should_publish(Some(&firefox), Some("Paint"), 1_001));
         assert!(should_publish(Some(&firefox), None, 1_001));
         assert!(should_publish(Some(&none), Some("Firefox"), 1_001));
-        // Invalid current counts as none; padding normalizes.
+        // Invalid current counts as none; padding is invalid
+        // (proof170), so it publishes as a change to none.
         assert!(should_publish(Some(&firefox), Some("none"), 1_001));
-        assert!(!should_publish(Some(&firefox), Some(" Firefox "), 1_001));
+        assert!(should_publish(Some(&firefox), Some(" Firefox "), 1_001));
         // Clock moved backwards past the stamp: republish.
         assert!(should_publish(Some(&firefox), Some("Firefox"), 999));
     }
@@ -663,6 +738,7 @@ mod proof13_tests {
             title: "t".into(),
             app: app.into(),
             desktop: Some(0),
+            sticky: false,
             pid: None,
             rect: None,
             minimized,
@@ -671,6 +747,7 @@ mod proof13_tests {
             always_on_top: false,
             urgent: false,
             state_atoms: vec![],
+            wm_state: None,
         };
         let snap = EwmhSnapshot {
             display: ":99".into(),
@@ -678,7 +755,7 @@ mod proof13_tests {
             wm_name: None,
             active_window: Some(7),
             current_desktop: Some(0),
-            desktop_count: 1,
+            desktop_count: Some(1),
             desktop_names: vec![],
             workareas: vec![],
             windows: vec![win("Firefox", false), win("Reader", true)],
@@ -703,7 +780,7 @@ mod proof22_tests {
             wm_name: None,
             active_window: Some(7),
             current_desktop: Some(0),
-            desktop_count: 2,
+            desktop_count: Some(2),
             desktop_names: vec![],
             workareas: vec![],
             windows: vec![EwmhWindow {
@@ -711,6 +788,7 @@ mod proof22_tests {
                 title: "t".into(),
                 app: "Firefox".into(),
                 desktop: Some(1),
+                sticky: false,
                 pid: None,
                 rect: None,
                 minimized: false,
@@ -719,8 +797,203 @@ mod proof22_tests {
                 always_on_top: false,
                 urgent: false,
                 state_atoms: vec![],
+                wm_state: None,
             }],
         };
         assert_eq!(identity_from_snapshot(&snap), None);
+    }
+}
+
+#[cfg(test)]
+mod proof105_tests {
+    use super::*;
+    #[test]
+    fn proof105_identity_format_spoof_refused() {
+        for bad in [
+            "none\u{200b}",
+            "org\u{115f}x",
+            "a\u{e0041}b",
+            "Fire\u{1d173}fox",
+        ] {
+            assert_eq!(normalize_identity(bad), None, "{bad:?}");
+        }
+        assert_eq!(normalize_identity("Firefox").as_deref(), Some("Firefox"));
+    }
+}
+
+#[cfg(test)]
+mod proof170_tests {
+    use super::*;
+    #[test]
+    fn proof170_identity_no_trim_or_nbsp_repair() {
+        for bad in [
+            " Firefox",
+            "Firefox ",
+            "\tFirefox\n",
+            "Fire\u{a0}fox",
+            "none ",
+        ] {
+            assert_eq!(normalize_identity(bad), None, "{bad:?}");
+        }
+        assert_eq!(
+            normalize_identity("Reader: Kids").as_deref(),
+            Some("Reader: Kids")
+        );
+    }
+}
+
+#[cfg(test)]
+mod wm2_tests {
+    use super::*;
+    use crate::ewmh::EwmhWindow;
+    #[test]
+    fn unknown_current_desktop_publishes_nothing() {
+        let snap = EwmhSnapshot {
+            display: ":0".into(),
+            supported: true,
+            wm_name: None,
+            active_window: Some(7),
+            current_desktop: None,
+            desktop_count: Some(4),
+            desktop_names: vec![],
+            workareas: vec![],
+            windows: vec![EwmhWindow {
+                id: 7,
+                title: "t".into(),
+                app: "Firefox".into(),
+                desktop: Some(3),
+                sticky: false,
+                pid: None,
+                rect: None,
+                minimized: false,
+                maximized: false,
+                fullscreen: false,
+                always_on_top: false,
+                urgent: false,
+                state_atoms: vec![],
+                wm_state: None,
+            }],
+        };
+        assert_eq!(identity_from_snapshot(&snap), None);
+        // True sticky still publishes.
+        let mut sticky = snap.clone();
+        sticky.windows[0].desktop = None;
+        sticky.windows[0].sticky = true;
+        assert_eq!(identity_from_snapshot(&sticky).as_deref(), Some("Firefox"));
+        // Absent desktop (unknown, not sticky) publishes
+        // nothing even with a known current desktop.
+        let mut unknown = snap.clone();
+        unknown.current_desktop = Some(0);
+        unknown.windows[0].desktop = None;
+        unknown.windows[0].sticky = false;
+        assert_eq!(identity_from_snapshot(&unknown), None);
+        // Unknown desktop count: a desktop-bound window
+        // publishes nothing.
+        let mut no_count = snap.clone();
+        no_count.desktop_count = None;
+        no_count.current_desktop = Some(3);
+        assert_eq!(identity_from_snapshot(&no_count), None);
+    }
+}
+
+#[cfg(test)]
+mod wm4_tests {
+    use super::*;
+    use crate::ewmh::EwmhWindow;
+
+    fn snap_with_wm_state(wm_state: Option<u32>) -> EwmhSnapshot {
+        EwmhSnapshot {
+            display: ":0".into(),
+            supported: true,
+            wm_name: None,
+            active_window: Some(7),
+            current_desktop: Some(0),
+            desktop_count: Some(1),
+            desktop_names: vec![],
+            workareas: vec![],
+            windows: vec![EwmhWindow {
+                id: 7,
+                title: "t".into(),
+                app: "Firefox".into(),
+                desktop: Some(0),
+                sticky: false,
+                pid: None,
+                rect: None,
+                minimized: false,
+                maximized: false,
+                fullscreen: false,
+                always_on_top: false,
+                urgent: false,
+                state_atoms: vec![],
+                wm_state,
+            }],
+        }
+    }
+
+    #[test]
+    fn withdrawn_or_iconic_wm_state_disqualifies_identity() {
+        // Absent / NormalState publish; Withdrawn (0),
+        // Iconic (3) and corrupt values never do, even
+        // with a valid class and active pointer.
+        assert_eq!(
+            identity_from_snapshot(&snap_with_wm_state(None)).as_deref(),
+            Some("Firefox")
+        );
+        assert_eq!(
+            identity_from_snapshot(&snap_with_wm_state(Some(1))).as_deref(),
+            Some("Firefox")
+        );
+        for state in [0, 2, 3, 99] {
+            assert_eq!(
+                identity_from_snapshot(&snap_with_wm_state(Some(state))),
+                None,
+                "wm_state {state}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parent_owner_mode_rule() {
+        assert!(parent_owner_mode_ok(1000, 0o40755, 1000));
+        assert!(parent_owner_mode_ok(1000, 0o40700, 1000));
+        // Sticky shared-writable is allowed (others cannot
+        // rename/delete our files there).
+        assert!(parent_owner_mode_ok(1000, 0o41777, 1000));
+        // Non-sticky world-writable, and any foreign
+        // owner, refuse.
+        assert!(!parent_owner_mode_ok(1000, 0o40777, 1000));
+        assert!(parent_owner_mode_ok(1000, 0o40775, 1000)); // group-writable tolerated
+        assert!(!parent_owner_mode_ok(1000, 0o40757, 1000));
+        assert!(!parent_owner_mode_ok(0, 0o41777, 1000));
+        assert!(!parent_owner_mode_ok(1001, 0o40755, 1000));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_refuses_shared_writable_parent_allows_sticky() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!(
+            "crabby-wm-foreground-parent-mode-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let seam = base.join("foreground-app.txt");
+        // Group/world-writable, non-sticky: refused, no file.
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let err = publish(&seam, Some("Firefox"), 7, 1).unwrap_err();
+        assert!(err.contains("world-writable"), "{err}");
+        assert!(!seam.exists());
+        // Sticky + writable, owned by us: allowed.
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        publish(&seam, Some("Firefox"), 7, 1).unwrap();
+        assert!(seam.exists());
+        // Restore a removable mode before cleanup.
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

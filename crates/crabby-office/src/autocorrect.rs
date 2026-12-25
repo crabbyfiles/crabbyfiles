@@ -30,15 +30,93 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     if text.chars().count() > max {
         return Err(format!("autocorrect {what} over {max} chars; refusing"));
     }
-    if text.chars().any(|c| c.is_control()) {
-        return Err(format!("autocorrect {what} holds control characters"));
+    // Canonical invisible/format set (incl. noncharacters):
+    // a recorded identity must not visually impersonate
+    // another or hide credential material from review.
+    let format = |c: char| {
+        (c as u32 & 0xffff) >= 0xfffe
+            || matches!(c,
+                '\u{00ad}' | '\u{034f}' | '\u{061c}'
+                | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
+                | '\u{180b}'..='\u{180f}' | '\u{13430}'..='\u{1343f}'
+                | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
+                | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
+                | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+    };
+    if text
+        .chars()
+        .any(|c| c.is_control() || format(c) || (c.is_whitespace() && c != ' '))
+    {
+        return Err(format!(
+            "autocorrect {what} holds control or format characters"
+        ));
     }
-    let lower = text.to_ascii_lowercase();
-    for marker in ["password=", "token=", "secret=", "api_key=", "private key"] {
+    // Credential scan on a normalized copy: fullwidth ASCII
+    // folded, lowercased, whitespace removed, so
+    // "password = x" and fullwidth spellings cannot slip a
+    // secret into a recorded model past the plain patterns.
+    let lower: String = text
+        .chars()
+        .map(|c| {
+            let u = c as u32;
+            if (0xff01..=0xff5e).contains(&u) {
+                char::from_u32(u - 0xfee0).unwrap_or(c)
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    for marker in [
+        "password=",
+        "password:",
+        "passwd=",
+        "passwd:",
+        "pwd=",
+        "pwd:",
+        "token=",
+        "token:",
+        "secret=",
+        "secret:",
+        "api_key=",
+        "api_key:",
+        "apikey=",
+        "apikey:",
+        "api-key=",
+        "api-key:",
+        "access_token",
+        "refresh_token",
+        "client_secret",
+        "authorization:",
+        "cookie:",
+        "privatekey",
+        "private_key",
+        "-----begin",
+        "bearer",
+    ] {
         if lower.contains(marker) {
             return Err(format!(
-                "autocorrect {what} carries {marker} material; refusing to store secrets"
+                "autocorrect {what} carries credential-shaped material; refusing to store secrets"
             ));
+        }
+    }
+    // URL credentials, with or without a scheme: an authority
+    // carrying '@' (or an encoded separator) before the path.
+    for marker in ["://", "//"] {
+        if let Some(pos) = lower.find(marker) {
+            let authority = lower[pos + marker.len()..].split('/').next().unwrap_or("");
+            if authority.contains('@') || authority.contains("%40") {
+                return Err(format!(
+                    "autocorrect {what} carries URL credentials; refusing to store secrets"
+                ));
+            }
         }
     }
     Ok(())
@@ -165,6 +243,32 @@ pub struct AutocorrectBook {
 }
 
 impl AutocorrectBook {
+    /// Whole-book validation: a book assembled by direct
+    /// field writes (or decoded) must satisfy every entry
+    /// rule, carry no duplicate trigger and hold no
+    /// credential-bearing text before it may mutate or save.
+    pub fn validate(&self) -> Result<(), String> {
+        valid_text(&self.profile, "profile", 120)?;
+        if self.entries.len() > MAX_ENTRIES {
+            return Err(format!(
+                "already {MAX_ENTRIES} autocorrect entries; refusing"
+            ));
+        }
+        for (i, entry) in self.entries.iter().enumerate() {
+            entry.validate()?;
+            if self.entries[..i]
+                .iter()
+                .any(|e| e.trigger.eq_ignore_ascii_case(&entry.trigger))
+            {
+                return Err(format!(
+                    "autocorrect trigger {:?} repeats; refusing a duplicate/conflict",
+                    entry.trigger
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn new(profile: &str) -> Result<AutocorrectBook, String> {
         valid_text(profile, "profile", 120)?;
         Ok(AutocorrectBook {
@@ -215,6 +319,14 @@ impl AutocorrectBook {
     }
 
     pub fn add(&mut self, entry: AutocorrectEntry) -> Result<String, String> {
+        let mut candidate = self.clone();
+        let out = candidate.add_candidate(entry)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(out)
+    }
+
+    fn add_candidate(&mut self, entry: AutocorrectEntry) -> Result<String, String> {
         entry.validate()?;
         if let Some(existing) = self
             .entries
@@ -520,7 +632,9 @@ impl AutocorrectBook {
                 return Err(format!("autocorrect file has an unknown record {line:?}"));
             }
         }
-        book.ok_or_else(|| "autocorrect file records no profile".to_string())
+        let book = book.ok_or_else(|| "autocorrect file records no profile".to_string())?;
+        book.validate()?;
+        Ok(book)
     }
 }
 
@@ -586,6 +700,7 @@ pub fn load_autocorrect(dir: &Path) -> Result<Option<AutocorrectBook>, String> {
 }
 
 pub fn save_autocorrect(dir: &Path, book: &AutocorrectBook) -> Result<PathBuf, String> {
+    book.validate()?;
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = autocorrect_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -699,5 +814,56 @@ mod tests {
             assert!(save_autocorrect(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seed_invalid_book_refuses_mutation_and_save_unchanged() {
+        let mut book = AutocorrectBook::demo();
+        book.profile = " writer-default ".into();
+        book.entries.push(AutocorrectEntry {
+            trigger: "TEH".into(),
+            replacement: "password=<redacted>".into(),
+            kind: EntryKind::Correction,
+            enabled: true,
+            uses: 0,
+        });
+        let snapshot = book.clone();
+        let fresh = || AutocorrectEntry {
+            trigger: "fresh".into(),
+            replacement: "new".into(),
+            kind: EntryKind::Correction,
+            enabled: true,
+            uses: 0,
+        };
+        assert!(book.add(fresh()).is_err());
+        assert_eq!(book, snapshot);
+        assert!(book.apply_add(fresh()).is_err());
+        assert_eq!(book, snapshot);
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-office-autocorrect-seed-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(save_autocorrect(&dir, &book).is_err());
+        assert!(!autocorrect_path(&dir).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn seed_spaced_fullwidth_credential_and_format_chars_refuse() {
+        // Spaced/fullwidth credential spellings and invisible
+        // format chars must refuse whole-book validation, not
+        // slip past the plain "password=" pattern into a
+        // recorded/saved book.
+        for bad in [
+            "password = hunter2",
+            "pass\u{200b}word=hunter2",
+            "\u{ff50}\u{ff41}\u{ff53}\u{ff53}\u{ff57}\u{ff4f}\u{ff52}\u{ff44}\u{ff1d}hunter2",
+            "Report\u{202e}2026",
+            "https://user:pass@example.invalid/x",
+        ] {
+            let mut book = AutocorrectBook::demo();
+            book.profile = bad.into();
+            assert!(book.validate().is_err(), "{bad:?} must refuse");
+        }
     }
 }

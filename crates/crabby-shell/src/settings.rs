@@ -474,7 +474,7 @@ impl Settings {
     pub fn from_config(cfg: &Config) -> Self {
         let d = Settings::default();
         let b = |k: &str, f: bool| cfg.get_bool(k).unwrap_or(f);
-        Self {
+        let mut settings = Self {
             brightness_pct: pct(cfg.get_int("display.brightness_pct"), d.brightness_pct),
             night_light: b("display.night_light", d.night_light),
             display_scale_pct: cfg
@@ -612,7 +612,14 @@ impl Settings {
             sticky_keys: b("accessibility.sticky_keys", d.sticky_keys),
             screen_reader: b("accessibility.screen_reader", d.screen_reader),
             do_not_disturb: b("notifications.do_not_disturb", d.do_not_disturb),
+        };
+        // A hand-edited/imported file can hold discoverable on
+        // with the radio off or airplane mode on; that state is
+        // not a preference the shell may resurrect later.
+        if !bluetooth_effective(&settings) {
+            settings.bluetooth_discoverable = false;
         }
+        settings
     }
 
     pub fn to_config(&self) -> Config {
@@ -650,7 +657,9 @@ impl Settings {
         );
         set(
             "bluetooth.discoverable",
-            ConfigValue::Bool(self.bluetooth_discoverable),
+            // Persist the effective state so a contradictory
+            // in-memory value never round-trips back to disk.
+            ConfigValue::Bool(discoverable_effective(self)),
         );
         set(
             "bluetooth.auto_connect",
@@ -709,13 +718,16 @@ impl Settings {
         set("appearance.taskbar_pct", i(self.taskbar_pct));
         set("appearance.sidebar_pct", i(self.sidebar_pct));
         set("appearance.density_preset", s(&self.density_preset));
-        // Mirror to Explorer's preset key (shared file).
+        // Mirror to Explorer's preset key (shared file), from
+        // the actual sliders: an imported/hand-edited label
+        // can disagree with them, and Explorer must follow
+        // what is really in effect.
         set(
             "appearance.density",
-            s(match self.density_preset.as_str() {
-                "compact" => "compact",
-                "spacious" | "large" => "spacious",
-                _ => "comfortable",
+            s(match self.density().density_preset() {
+                crabby_suite_ui::Density::Compact => "compact",
+                crabby_suite_ui::Density::Spacious => "spacious",
+                crabby_suite_ui::Density::Comfortable => "comfortable",
             }),
         );
         set(
@@ -787,6 +799,16 @@ impl Settings {
     }
     pub fn publish_density(&self) {
         crabby_suite_ui::set_density(self.density());
+    }
+    /// The preset label is derived from the sliders, never an
+    /// independent preference: fine-tuning any slider off a
+    /// preset reads "custom", landing exactly on one reads
+    /// that preset. Every slider mutation syncs through here
+    /// so the Density row, the agent descriptor, and the
+    /// Explorer mirror cannot claim a preset the sliders no
+    /// longer match.
+    fn sync_density_preset(&mut self) {
+        self.density_preset = self.density().preset_name().into();
     }
 }
 
@@ -2707,9 +2729,16 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
                     .collect::<Vec<_>>()
                     .join(", ")
             };
-            let wifi_desc = match &snap.radio_live {
-                Some(live) => format!("Radio now: {live}; toggling asks first"),
-                None => "Applied via nmcli/rfkill when present, else stored; asks first".into(),
+            let wifi_desc = if s.airplane_mode {
+                // Effective state, matching the Quick tile:
+                // stored-on under airplane mode still reads
+                // off, and turning it on exits airplane mode.
+                "Off (airplane mode); turning on exits airplane mode; asks first".into()
+            } else {
+                match &snap.radio_live {
+                    Some(live) => format!("Radio now: {live}; toggling asks first"),
+                    None => "Applied via nmcli/rfkill when present, else stored; asks first".into(),
+                }
             };
             vec![
                 info(
@@ -2734,7 +2763,12 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
                         snap.dns.join(", ")
                     },
                 ),
-                toggle("network.wifi", "Wi-Fi", &wifi_desc, s.wifi),
+                toggle(
+                    "network.wifi",
+                    "Wi-Fi",
+                    &wifi_desc,
+                    s.wifi && !s.airplane_mode,
+                ),
                 toggle(
                     "network.airplane",
                     "Airplane mode",
@@ -2900,10 +2934,18 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
             } else {
                 snap.bluetooth_adapters.join(", ")
             };
-            let radio_desc = match snap.bluetooth_soft_blocked {
-                Some(true) => "Radio is soft-blocked (rfkill); toggling asks first",
-                Some(false) => "Radio on (rfkill); toggling asks first",
-                None => "Applied via rfkill when present, else stored",
+            let radio_desc = if s.airplane_mode {
+                // Effective state, matching the Wi-Fi row and
+                // the Quick tile: stored-on under airplane mode
+                // still reads off, and toggling is refused
+                // until airplane mode is turned off.
+                "Off (airplane mode); turn airplane mode off first; toggling asks first"
+            } else {
+                match snap.bluetooth_soft_blocked {
+                    Some(true) => "Radio is soft-blocked (rfkill); toggling asks first",
+                    Some(false) => "Radio on (rfkill); toggling asks first",
+                    None => "Applied via rfkill when present, else stored",
+                }
             };
             vec![
                 info(
@@ -2916,14 +2958,28 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
                     "bluetooth.enabled",
                     "Bluetooth",
                     radio_desc,
-                    s.bluetooth_enabled,
+                    s.bluetooth_enabled && !s.airplane_mode,
                 ),
-                toggle(
-                    "bluetooth.discoverable",
-                    "Discoverable",
-                    "Applied via bluetoothctl/blueutil when present, else stored; asks first",
-                    s.bluetooth_discoverable,
-                ),
+                // Child of the radio, like the Devices page:
+                // effective state only, locked while Bluetooth
+                // is off/suppressed (unless a contradictory
+                // stored-on still needs clearing by toggling).
+                Row {
+                    id: "bluetooth.discoverable".into(),
+                    label: "Discoverable".into(),
+                    desc: if s.airplane_mode {
+                        "Off (airplane mode); turn airplane mode off first; asks first".into()
+                    } else if !s.bluetooth_enabled {
+                        "Bluetooth is off; turn Bluetooth on first; asks first".into()
+                    } else {
+                        "Applied via bluetoothctl/blueutil when present, else stored; asks first"
+                            .into()
+                    },
+                    kind: RowKind::Toggle {
+                        on: discoverable_effective(s),
+                        locked: !bluetooth_effective(s) && !s.bluetooth_discoverable,
+                    },
+                },
                 info(
                     "bluetooth.paired",
                     "Paired devices",
@@ -3169,7 +3225,11 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
                 "Density",
                 "Compact to Large; sliders fine-tune",
                 &DENSITY_PRESETS,
-                &s.density_preset,
+                // Effective preset from the sliders, like the
+                // Wi-Fi/Bluetooth rows under airplane mode: a
+                // stored label that disagrees (import/hand
+                // edit) must not render as the current density.
+                s.density().preset_name(),
             ),
             slider(
                 "personalization.ui_scale",
@@ -3715,6 +3775,38 @@ fn on_off(b: bool) -> &'static str {
     }
 }
 
+/// Bluetooth radio effectively on: stored preference and not
+/// suppressed by airplane mode. Every surface (row, tile,
+/// confirmation, agent descriptor) reads this, never the raw
+/// stored bit alone.
+fn bluetooth_effective(s: &Settings) -> bool {
+    s.bluetooth_enabled && !s.airplane_mode
+}
+
+/// Discoverable effectively on. Discoverability is a child of
+/// the radio: with Bluetooth off or suppressed by airplane mode
+/// the device cannot be discoverable, whatever a stored or
+/// imported preference says (the Devices model enforces the
+/// same rule: locked row, refused set, cleared on radio-off,
+/// sanitized on load).
+fn discoverable_effective(s: &Settings) -> bool {
+    s.bluetooth_discoverable && bluetooth_effective(s)
+}
+
+/// A radio preference stored on while airplane mode suppresses
+/// it (imported/hand-edited file; turning airplane mode on in
+/// the shell clears both). Every surface reads the radio off,
+/// so an explicit agent "off" must clear the stored bit or the
+/// radio silently resurrects when airplane mode ends.
+fn radio_suppressed_stored_on(s: &Settings, id: &str) -> bool {
+    s.airplane_mode
+        && match id {
+            "network.wifi" => s.wifi,
+            "bluetooth.enabled" => s.bluetooth_enabled,
+            _ => false,
+        }
+}
+
 /// Toggle fields by row id; returns the new value.
 fn toggle_field(s: &mut Settings, id: &str) -> Option<bool> {
     let field = match id {
@@ -3902,18 +3994,19 @@ pub fn apply(s: &mut Settings, id: &str, action: Action) -> (Effect, String) {
         }
         ("accessibility.text_scale", Action::Step(d)) => {
             s.text_scale_pct = slider_clamp(s.text_scale_pct as i64 + d as i64 * 5, 80, 225, 5);
+            s.sync_density_preset();
             s.publish_density();
             (Effect::None, format!("Text size {}%", s.text_scale_pct))
         }
         ("personalization.ui_scale", Action::Step(d)) => {
             s.ui_scale_pct = slider_clamp(s.ui_scale_pct as i64 + d as i64 * 5, 75, 200, 5);
-            s.density_preset = s.density().preset_name().into();
+            s.sync_density_preset();
             s.publish_density();
             (Effect::None, format!("UI scale {}%", s.ui_scale_pct))
         }
         ("personalization.padding", Action::Step(d)) => {
             s.padding_pct = slider_clamp(s.padding_pct as i64 + d as i64 * 5, 60, 160, 5);
-            s.density_preset = s.density().preset_name().into();
+            s.sync_density_preset();
             s.publish_density();
             (
                 Effect::None,
@@ -3922,24 +4015,25 @@ pub fn apply(s: &mut Settings, id: &str, action: Action) -> (Effect, String) {
         }
         ("personalization.icon_scale", Action::Step(d)) => {
             s.icon_scale_pct = slider_clamp(s.icon_scale_pct as i64 + d as i64 * 5, 75, 200, 5);
-            s.density_preset = s.density().preset_name().into();
+            s.sync_density_preset();
             s.publish_density();
             (Effect::None, format!("Icon size {}%", s.icon_scale_pct))
         }
         ("personalization.radius", Action::Step(d)) => {
             s.radius_pct = slider_clamp(s.radius_pct as i64 + d as i64 * 10, 0, 200, 10);
+            s.sync_density_preset();
             s.publish_density();
             (Effect::None, format!("Corner radius {}%", s.radius_pct))
         }
         ("personalization.taskbar_size", Action::Step(d)) => {
             s.taskbar_pct = slider_clamp(s.taskbar_pct as i64 + d as i64 * 5, 75, 150, 5);
-            s.density_preset = s.density().preset_name().into();
+            s.sync_density_preset();
             s.publish_density();
             (Effect::None, format!("Taskbar size {}%", s.taskbar_pct))
         }
         ("personalization.sidebar_size", Action::Step(d)) => {
             s.sidebar_pct = slider_clamp(s.sidebar_pct as i64 + d as i64 * 5, 75, 150, 5);
-            s.density_preset = s.density().preset_name().into();
+            s.sync_density_preset();
             s.publish_density();
             (Effect::None, format!("Sidebar width {}%", s.sidebar_pct))
         }
@@ -3961,20 +4055,37 @@ pub fn apply(s: &mut Settings, id: &str, action: Action) -> (Effect, String) {
                 format!("System sounds {}", on_off(s.system_sounds)),
             )
         }
-        ("network.wifi", Action::Toggle) => {
-            s.wifi = !s.wifi;
+        ("network.wifi" | "network.wifi_radio", Action::Toggle) => {
+            // Toggle the *effective* state, not the stored
+            // preference: an imported/hand-edited file can hold
+            // airplane mode with Wi-Fi stored on (the health
+            // check flags it), where every surface shows Wi-Fi
+            // off and promises turning it on exits airplane
+            // mode. Flipping the stored bit there turned Wi-Fi
+            // off and left airplane mode on.
+            let discoverable_suppressed = s.bluetooth_discoverable && !discoverable_effective(s);
+            s.wifi = !(s.wifi && !s.airplane_mode);
             if s.wifi {
                 s.airplane_mode = false;
+                if discoverable_suppressed {
+                    // Exiting airplane mode must not resurrect a
+                    // discoverable preference that was suppressed.
+                    s.bluetooth_discoverable = false;
+                }
             }
             // Same backend path as the Quick Settings tile: the
             // shell runs nmcli/rfkill and reports applied vs stored.
             (Effect::Wifi, format!("Wi-Fi {}", on_off(s.wifi)))
         }
         ("network.airplane", Action::Toggle) => {
+            let discoverable_suppressed = s.bluetooth_discoverable && !discoverable_effective(s);
             s.airplane_mode = !s.airplane_mode;
             if s.airplane_mode {
                 s.wifi = false;
                 s.bluetooth_enabled = false;
+                s.bluetooth_discoverable = false;
+            } else if discoverable_suppressed {
+                s.bluetooth_discoverable = false;
             }
             (
                 Effect::Airplane,
@@ -4025,30 +4136,72 @@ pub fn apply(s: &mut Settings, id: &str, action: Action) -> (Effect, String) {
                 format!("Do not disturb {}", on_off(s.do_not_disturb)),
             )
         }
-        ("network.bluetooth", Action::Toggle) => {
+        ("network.bluetooth" | "bluetooth.enabled", Action::Toggle) => {
+            // Same suppression the Quick Settings tile enforces:
+            // under airplane mode Bluetooth is effectively off
+            // whatever the stored preference says, so toggling
+            // must refuse instead of flipping the stored bit,
+            // claiming "Bluetooth on", and handing the backend
+            // an unblock that defeats airplane mode. (Wi-Fi is
+            // the documented exit path; Bluetooth is not.)
+            if s.airplane_mode {
+                return (
+                    Effect::None,
+                    "Bluetooth is suppressed by airplane mode; turn airplane mode off first".into(),
+                );
+            }
+            let discoverable_suppressed = s.bluetooth_discoverable && !discoverable_effective(s);
             s.bluetooth_enabled = !s.bluetooth_enabled;
+            if !s.bluetooth_enabled || discoverable_suppressed {
+                // Radio off clears discoverable (Devices model
+                // rule); radio back on never resurrects a
+                // suppressed stored-on.
+                s.bluetooth_discoverable = false;
+            }
             (
                 Effect::Bluetooth,
                 format!("Bluetooth {}", on_off(s.bluetooth_enabled)),
             )
         }
-        ("network.wifi_radio", Action::Toggle) => {
-            s.wifi = !s.wifi;
-            if s.wifi {
-                s.airplane_mode = false;
-            }
-            (Effect::Wifi, format!("Wi-Fi {}", on_off(s.wifi)))
-        }
         ("network.airplane_radio", Action::Toggle) => {
+            let discoverable_suppressed = s.bluetooth_discoverable && !discoverable_effective(s);
             s.airplane_mode = !s.airplane_mode;
             if s.airplane_mode {
                 s.wifi = false;
                 s.bluetooth_enabled = false;
+                s.bluetooth_discoverable = false;
+            } else if discoverable_suppressed {
+                s.bluetooth_discoverable = false;
             }
             (
                 Effect::Airplane,
                 format!("Airplane mode {}", on_off(s.airplane_mode)),
             )
+        }
+        ("bluetooth.discoverable", Action::Toggle) => {
+            if discoverable_effective(s) {
+                s.bluetooth_discoverable = false;
+                (Effect::SystemPlan, "Discoverable off".into())
+            } else if s.bluetooth_discoverable {
+                // Contradictory stored-on while the radio is
+                // off/suppressed: toggling clears the stored
+                // bit (and plans discoverable-off, never on).
+                s.bluetooth_discoverable = false;
+                (Effect::SystemPlan, "Discoverable off".into())
+            } else if s.airplane_mode {
+                (
+                    Effect::None,
+                    "Bluetooth is suppressed by airplane mode; turn airplane mode off first".into(),
+                )
+            } else if !s.bluetooth_enabled {
+                (
+                    Effect::None,
+                    "Bluetooth is off; turn Bluetooth on first".into(),
+                )
+            } else {
+                s.bluetooth_discoverable = true;
+                (Effect::SystemPlan, "Discoverable on".into())
+            }
         }
         ("accounts.auto_login", Action::Toggle) => {
             s.auto_login = !s.auto_login;
@@ -4215,6 +4368,8 @@ fn apply_choice_index(s: &mut Settings, id: &str, i: usize) -> (Effect, String) 
             if let Some(v) = TEXT_SCALES.get(i) {
                 s.text_scale_pct = *v;
             }
+            s.sync_density_preset();
+            s.publish_density();
             (Effect::None, format!("Text size {}%", s.text_scale_pct))
         }
         "personalization.theme" => {
@@ -4373,7 +4528,7 @@ pub fn apply_choice_value(s: &mut Settings, id: &str, value: &str) -> String {
 }
 /// Direct percent set for steppers (agent API).
 pub fn set_stepper_value(s: &mut Settings, id: &str, pct_value: u8) -> Option<Effect> {
-    match id {
+    let effect = match id {
         "display.brightness" => {
             s.brightness_pct = pct_value.min(100);
             Some(Effect::Brightness)
@@ -4425,7 +4580,22 @@ pub fn set_stepper_value(s: &mut Settings, id: &str, pct_value: u8) -> Option<Ef
             Some(Effect::None)
         }
         _ => None,
+    };
+    // Agent path, same rule as the GUI sliders: the preset
+    // label follows the sliders it describes.
+    if matches!(
+        id,
+        "accessibility.text_scale"
+            | "personalization.ui_scale"
+            | "personalization.padding"
+            | "personalization.icon_scale"
+            | "personalization.radius"
+            | "personalization.taskbar_size"
+            | "personalization.sidebar_size"
+    ) {
+        s.sync_density_preset();
     }
+    effect
 }
 
 /// Slider range (lo, hi, step) for a stepper row id, for bar-click
@@ -4508,14 +4678,28 @@ pub fn confirmation_for(
             "Reset all",
             true,
         ),
+        // Direction follows the effective state (see apply):
+        // under airplane mode Wi-Fi is off even when stored
+        // on, so the prompt must offer turning it on (which
+        // exits airplane mode), not off.
         ("network.wifi", Action::Toggle) => c(
-            if s.wifi { "Turn Wi-Fi off?" } else { "Turn Wi-Fi on?" },
-            if s.wifi {
+            if s.wifi && !s.airplane_mode {
+                "Turn Wi-Fi off?"
+            } else {
+                "Turn Wi-Fi on?"
+            },
+            if s.wifi && !s.airplane_mode {
                 "You will disconnect from Wi-Fi networks. The radio is switched via nmcli/rfkill when available; otherwise the preference is only stored.".into()
+            } else if s.airplane_mode {
+                "Turning Wi-Fi on exits airplane mode. The Wi-Fi radio will be switched on via nmcli/rfkill when available; otherwise the preference is only stored.".into()
             } else {
                 "The Wi-Fi radio will be switched on via nmcli/rfkill when available; otherwise the preference is only stored.".into()
             },
-            if s.wifi { "Turn off" } else { "Turn on" },
+            if s.wifi && !s.airplane_mode {
+                "Turn off"
+            } else {
+                "Turn on"
+            },
             false,
         ),
         ("network.airplane", Action::Toggle) => c(
@@ -4528,6 +4712,10 @@ pub fn confirmation_for(
             if s.airplane_mode { "Turn off" } else { "Turn on" },
             false,
         ),
+        // Under airplane mode the toggle is refused (see
+        // apply), so no confirmation may promise to unblock
+        // or disconnect a suppressed radio.
+        ("bluetooth.enabled", Action::Toggle) if s.airplane_mode => None,
         ("bluetooth.enabled", Action::Toggle) => c(
             if s.bluetooth_enabled { "Turn Bluetooth off?" } else { "Turn Bluetooth on?" },
             if s.bluetooth_enabled {
@@ -4629,9 +4817,28 @@ pub fn confirmation_for(
             if s.battery_saver { "Turn off" } else { "Turn on" },
             false,
         ),
+        // No confirmation may promise discoverability while
+        // the radio is off/suppressed and the toggle will be
+        // refused; a suppressed stored-on only confirms
+        // clearing it.
+        ("bluetooth.discoverable", Action::Toggle)
+            if !bluetooth_effective(s) && !s.bluetooth_discoverable =>
+        {
+            None
+        }
         ("bluetooth.discoverable", Action::Toggle) => c(
-            if s.bluetooth_discoverable { "Stop being discoverable?" } else { "Become discoverable?" },
-            "Other Bluetooth devices will be able to see this device while discoverable. Applied via bluetoothctl/blueutil when available; otherwise the preference is only stored.".into(),
+            if discoverable_effective(s) {
+                "Stop being discoverable?"
+            } else if s.bluetooth_discoverable {
+                "Clear stored discoverable preference?"
+            } else {
+                "Become discoverable?"
+            },
+            if s.bluetooth_discoverable && !discoverable_effective(s) {
+                "Bluetooth is off, so this device is not discoverable; this only clears the stored preference so it cannot return when Bluetooth turns back on.".into()
+            } else {
+                "Other Bluetooth devices will be able to see this device while discoverable. Applied via bluetoothctl/blueutil when available; otherwise the preference is only stored.".into()
+            },
             "Apply",
             false,
         ),
@@ -4862,6 +5069,7 @@ pub fn category_setting_ids(cat: Category) -> &'static [&'static str] {
 /// button, locked, dynamic-system, or unknown ids.
 pub fn reset_setting(s: &mut Settings, id: &str) -> bool {
     let d = Settings::default();
+    let discoverable_suppressed = s.bluetooth_discoverable && !discoverable_effective(s);
     match id {
         "display.brightness" => s.brightness_pct = d.brightness_pct,
         "display.scale" => s.display_scale_pct = d.display_scale_pct,
@@ -4895,7 +5103,20 @@ pub fn reset_setting(s: &mut Settings, id: &str) -> bool {
         "personalization.theme" => s.theme = d.theme,
         "personalization.accent" => s.accent = d.accent,
         "personalization.wallpaper" => s.wallpaper = d.wallpaper,
-        "personalization.density_preset" => s.density_preset = d.density_preset,
+        "personalization.density_preset" => {
+            // The preference is the slider set, not just its
+            // label: resetting it restores the default density
+            // values, not spacious sliders under a Default row.
+            s.ui_scale_pct = d.ui_scale_pct;
+            s.text_scale_pct = d.text_scale_pct;
+            s.padding_pct = d.padding_pct;
+            s.icon_scale_pct = d.icon_scale_pct;
+            s.radius_pct = d.radius_pct;
+            s.taskbar_pct = d.taskbar_pct;
+            s.sidebar_pct = d.sidebar_pct;
+            s.density_preset = d.density_preset;
+            s.publish_density();
+        }
         "personalization.ui_scale" => s.ui_scale_pct = d.ui_scale_pct,
         "personalization.padding" => s.padding_pct = d.padding_pct,
         "personalization.icon_scale" => s.icon_scale_pct = d.icon_scale_pct,
@@ -4933,6 +5154,29 @@ pub fn reset_setting(s: &mut Settings, id: &str) -> bool {
         "accessibility.sticky_keys" => s.sticky_keys = d.sticky_keys,
         "accessibility.screen_reader" => s.screen_reader = d.screen_reader,
         _ => return false,
+    }
+    if discoverable_suppressed
+        && matches!(
+            id,
+            "bluetooth.enabled" | "network.airplane" | "bluetooth.discoverable"
+        )
+    {
+        // Resetting a parent to its default must not resurrect
+        // a discoverable preference that was suppressed.
+        s.bluetooth_discoverable = false;
+    }
+    if matches!(
+        id,
+        "accessibility.text_scale"
+            | "personalization.ui_scale"
+            | "personalization.padding"
+            | "personalization.icon_scale"
+            | "personalization.radius"
+            | "personalization.taskbar_size"
+            | "personalization.sidebar_size"
+    ) {
+        s.sync_density_preset();
+        s.publish_density();
     }
     true
 }
@@ -5176,7 +5420,7 @@ pub fn system_plan_for(
         }
         "power.battery_saver" => pb::plan_battery_saver_for(platform, &caps, s.battery_saver),
         "bluetooth.discoverable" => {
-            pb::plan_bluetooth_discoverable_for(platform, &caps, s.bluetooth_discoverable)
+            pb::plan_bluetooth_discoverable_for(platform, &caps, discoverable_effective(s))
         }
         "printers.duplex" | "printers.color" => {
             let printer = if !s.default_printer.is_empty() {
@@ -5880,8 +6124,25 @@ impl AgentApi {
         // set_inner's value validation per kind.
         match desc.kind {
             "toggle" => {
-                parse_bool(value)
+                let want = parse_bool(value)
                     .ok_or_else(|| format!("expected on/off for {id}, got {value}"))?;
+                // Dispatched extension rows share the core
+                // radio rules, so judge by the core target.
+                let core = crate::settings_registry::core_dispatch_target(id).unwrap_or(id);
+                if core == "bluetooth.discoverable" && want && !bluetooth_effective(&self.settings)
+                {
+                    return Err("Bluetooth is off; turn Bluetooth on first".into());
+                }
+                // Apply refuses Bluetooth under airplane mode
+                // (Wi-Fi is the documented exit; Bluetooth is
+                // not), so the plan must refuse too instead of
+                // blessing a set that cannot take effect.
+                if core == "bluetooth.enabled" && want && self.settings.airplane_mode {
+                    return Err(
+                        "Bluetooth is suppressed by airplane mode; turn airplane mode off first"
+                            .into(),
+                    );
+                }
             }
             "choice" => {
                 let ok = if is_dynamic_choice(id) {
@@ -5919,12 +6180,26 @@ impl AgentApi {
             }
             _ => {}
         }
+        // An explicit radio "off" under airplane mode clears
+        // a suppressed stored-on (see set_inner); the plan
+        // says so instead of reading as an off-to-off no-op.
+        let clears_suppressed = desc.kind == "toggle"
+            && parse_bool(value) == Some(false)
+            && radio_suppressed_stored_on(
+                &self.settings,
+                crate::settings_registry::core_dispatch_target(id).unwrap_or(id),
+            );
         Ok(format!(
-            "set {} ({}) from {:?} to {:?}{}",
+            "set {} ({}) from {:?} to {:?}{}{}",
             desc.id,
             desc.label,
             desc.value,
             value,
+            if clears_suppressed {
+                " (clears the stored preference suppressed by airplane mode)"
+            } else {
+                ""
+            },
             if desc.sensitive {
                 " [sensitive: host confirmation required]"
             } else if desc.requires_confirmation {
@@ -6052,8 +6327,49 @@ impl AgentApi {
             "toggle" => {
                 let want = parse_bool(value)
                     .ok_or_else(|| format!("expected on/off for {id}, got {value}"))?;
+                if id == "bluetooth.discoverable" && want && !bluetooth_effective(&self.settings) {
+                    return Err("Bluetooth is off; turn Bluetooth on first".into());
+                }
+                // Same refusal apply/GUI/tile enforce, as an
+                // error: returning apply's refusal text as Ok
+                // made agents (and the audit log) believe the
+                // radio had turned on under airplane mode.
+                if id == "bluetooth.enabled" && want && self.settings.airplane_mode {
+                    return Err(
+                        "Bluetooth is suppressed by airplane mode; turn airplane mode off first"
+                            .into(),
+                    );
+                }
+                // Explicit "off" for a suppressed stored-on
+                // radio clears the stored bit directly: the
+                // Wi-Fi toggle would turn Wi-Fi on and exit
+                // airplane mode, and the Bluetooth toggle is
+                // refused, so neither apply path can express
+                // "stay in airplane mode, radio preference
+                // off". No backend plan: airplane mode already
+                // holds the radio off.
+                if !want && radio_suppressed_stored_on(&self.settings, id) {
+                    match id {
+                        "network.wifi" => self.settings.wifi = false,
+                        _ => self.settings.bluetooth_enabled = false,
+                    }
+                    return Ok((
+                        Effect::None,
+                        format!(
+                            "{} off (stored preference cleared; airplane mode stays on)",
+                            desc.label
+                        ),
+                    ));
+                }
                 let current = desc.value == "on";
-                if want == current {
+                // A suppressed stored-on discoverable reads off
+                // but setting it off must still clear the stored
+                // bit, not report "already off".
+                let clears_suppressed = id == "bluetooth.discoverable"
+                    && !want
+                    && self.settings.bluetooth_discoverable
+                    && !discoverable_effective(&self.settings);
+                if want == current && !clears_suppressed {
                     return Ok((
                         Effect::None,
                         format!("{} already {}", desc.label, desc.value),
@@ -6094,7 +6410,14 @@ impl AgentApi {
                     );
                     status.push_str(&backend_plan_suffix(platform, id, &plan, confirmed));
                 }
-                if id == "bluetooth.enabled" && self.apply_system_writes {
+                // Only when apply actually toggled: under
+                // airplane mode it refuses with Effect::None,
+                // and running the backend plan for `want` here
+                // would unblock the radio anyway.
+                if id == "bluetooth.enabled"
+                    && effect == Effect::Bluetooth
+                    && self.apply_system_writes
+                {
                     use crate::settings_backends as backends;
                     use crate::settings_backends_platform as platform_backends;
                     let platform = crate::settings_display::Platform::current();
@@ -6278,6 +6601,24 @@ impl AgentApi {
             "toggle" => {
                 let want = parse_bool(value)
                     .ok_or_else(|| format!("expected on/off for {id}, got {value}"))?;
+                // Dispatched radio rows share the core rules:
+                // a refused core toggle must surface as an
+                // error here too, not as an Ok refusal status
+                // from the dispatched write.
+                match crate::settings_registry::core_dispatch_target(id) {
+                    Some("bluetooth.enabled") if want && self.settings.airplane_mode => {
+                        return Err(
+                            "Bluetooth is suppressed by airplane mode; turn airplane mode off first"
+                                .into(),
+                        );
+                    }
+                    Some("bluetooth.discoverable")
+                        if want && !bluetooth_effective(&self.settings) =>
+                    {
+                        return Err("Bluetooth is off; turn Bluetooth on first".into());
+                    }
+                    _ => {}
+                }
                 if (desc.value == "on") == want {
                     return Ok((
                         Effect::None,
@@ -6893,6 +7234,348 @@ mod tests {
         );
         let startup = rows(Category::Startup, &s, &snap);
         assert!(startup.iter().any(|r| r.id == "startup.entry:sync.desktop"));
+    }
+
+    #[test]
+    fn bluetooth_toggle_under_airplane_is_refused_on_every_id() {
+        // The Quick Settings tile refuses Bluetooth under
+        // airplane mode ("suppressed; turn airplane mode off
+        // first"), but the Settings row id and the radio alias
+        // flipped the stored preference and returned
+        // Effect::Bluetooth, so the backend unblocked the radio
+        // while airplane mode was on and the status claimed
+        // "Bluetooth on" for a radio every surface shows off.
+        for stored in [false, true] {
+            for id in ["bluetooth.enabled", "network.bluetooth"] {
+                let mut s = Settings::default();
+                s.airplane_mode = true;
+                s.bluetooth_enabled = stored;
+                let before = s.clone();
+                let (fx, status) = apply(&mut s, id, Action::Toggle);
+                assert_eq!(s, before, "{id} stored={stored} must not change");
+                assert_eq!(fx, Effect::None, "{id} stored={stored}");
+                assert!(status.contains("airplane"), "{id}: {status}");
+            }
+        }
+        // Without airplane mode both ids still toggle for real.
+        for id in ["bluetooth.enabled", "network.bluetooth"] {
+            let mut s = Settings::default();
+            s.bluetooth_enabled = false;
+            let (fx, status) = apply(&mut s, id, Action::Toggle);
+            assert_eq!(fx, Effect::Bluetooth, "{id}");
+            assert!(s.bluetooth_enabled, "{id}: {status}");
+        }
+    }
+
+    #[test]
+    fn bluetooth_row_and_confirmation_follow_effective_state_under_airplane() {
+        // Stored-on under airplane mode (imported/hand-edited
+        // file) is effectively off, exactly like the Wi-Fi row:
+        // the Bluetooth row must not render on, its description
+        // must carry the suppression, and no confirmation may
+        // promise to unblock/disconnect a suppressed radio.
+        let snap = test_snapshot();
+        let mut s = Settings::default();
+        s.airplane_mode = true;
+        s.bluetooth_enabled = true;
+        let row = rows(Category::Bluetooth, &s, &snap)
+            .into_iter()
+            .find(|r| r.id == "bluetooth.enabled")
+            .expect("bluetooth row");
+        assert!(
+            matches!(row.kind, RowKind::Toggle { on: false, .. }),
+            "row must show effective off: {:?}",
+            row.kind
+        );
+        assert!(row.desc.contains("airplane"), "{}", row.desc);
+        assert!(
+            confirmation_for("bluetooth.enabled", Action::Toggle, &s, &snap).is_none(),
+            "no confirmation for a toggle that will be refused"
+        );
+        // Normal state keeps the confirmation gate.
+        s.airplane_mode = false;
+        assert!(confirmation_for("bluetooth.enabled", Action::Toggle, &s, &snap).is_some());
+    }
+
+    #[test]
+    fn bluetooth_discoverable_follows_bluetooth_state_on_every_surface() {
+        // The Devices model locks Discoverable while Bluetooth
+        // is off, refuses to set it on, clears it when Bluetooth
+        // turns off, and sanitizes it on load. The core Settings
+        // surface did none of that: the row showed stored-on
+        // while the radio was off/suppressed, toggling claimed
+        // "Discoverable on" and handed the backend a
+        // discoverable-on plan, and turning Bluetooth (or
+        // airplane mode) off left discoverable stored so it
+        // silently resurrected when the radio came back.
+        let snap = test_snapshot();
+        // Bluetooth off: row effective-off + locked, no
+        // confirmation promising discoverability, toggle refused.
+        let mut s = Settings::default();
+        s.bluetooth_enabled = false;
+        let row = rows(Category::Bluetooth, &s, &snap)
+            .into_iter()
+            .find(|r| r.id == "bluetooth.discoverable")
+            .expect("discoverable row");
+        assert!(
+            matches!(
+                row.kind,
+                RowKind::Toggle {
+                    on: false,
+                    locked: true
+                }
+            ),
+            "row must be locked off while Bluetooth is off: {:?}",
+            row.kind
+        );
+        assert!(row.desc.contains("Bluetooth is off"), "{}", row.desc);
+        assert!(
+            confirmation_for("bluetooth.discoverable", Action::Toggle, &s, &snap).is_none(),
+            "no confirmation for a toggle that will be refused"
+        );
+        let before = s.clone();
+        let (fx, status) = apply(&mut s, "bluetooth.discoverable", Action::Toggle);
+        assert_eq!(s, before, "refused toggle must not change settings");
+        assert_eq!(fx, Effect::None);
+        assert!(status.contains("Bluetooth is off"), "{status}");
+        // Agent API agrees: descriptor off + not writable, set on
+        // refused in plan and set, nothing stored.
+        let mut api = AgentApi::new(s.clone(), snap.clone(), AgentPermissions::default());
+        api.apply_system_writes = false;
+        api.permissions.can_write = true;
+        api.settings.agent_access = true;
+        let desc = api.get("bluetooth.discoverable").unwrap();
+        assert_eq!(desc.value, "off");
+        assert!(!desc.writable, "agent must see the locked row");
+        assert!(api.plan_set("bluetooth.discoverable", "on").is_err());
+        assert!(api.set("bluetooth.discoverable", "on", true).is_err());
+        assert!(!api.settings.bluetooth_discoverable);
+        // Contradictory stored-on (airplane on, Bluetooth and
+        // discoverable stored on): every surface reads off, and
+        // toggling clears the stored bit instead of resurrecting
+        // it when airplane mode ends.
+        let mut s = Settings::default();
+        s.airplane_mode = true;
+        s.bluetooth_enabled = true;
+        s.bluetooth_discoverable = true;
+        let row = rows(Category::Bluetooth, &s, &snap)
+            .into_iter()
+            .find(|r| r.id == "bluetooth.discoverable")
+            .expect("discoverable row");
+        assert!(
+            matches!(row.kind, RowKind::Toggle { on: false, .. }),
+            "suppressed discoverable must read off: {:?}",
+            row.kind
+        );
+        assert!(row.desc.contains("airplane"), "{}", row.desc);
+        let (fx, status) = apply(&mut s, "bluetooth.discoverable", Action::Toggle);
+        assert_eq!(fx, Effect::SystemPlan, "{status}");
+        assert!(
+            !s.bluetooth_discoverable,
+            "toggle clears stored-on: {status}"
+        );
+        assert!(status.contains("off"), "{status}");
+        // Turning the parent off clears discoverable, and
+        // turning it back on does not resurrect it.
+        for parent in ["bluetooth.enabled", "network.airplane"] {
+            let mut s = Settings::default();
+            s.bluetooth_discoverable = true;
+            apply(&mut s, parent, Action::Toggle);
+            assert!(
+                !s.bluetooth_discoverable,
+                "{parent} off clears discoverable"
+            );
+            apply(&mut s, parent, Action::Toggle);
+            assert!(
+                !s.bluetooth_discoverable,
+                "{parent} back on must not resurrect discoverable"
+            );
+        }
+        // Load sanitizes contradictory stored values, like the
+        // Devices model parse does.
+        for (bt, airplane) in [(false, false), (true, true)] {
+            let mut cfg = Config::new();
+            cfg.set("bluetooth.enabled", ConfigValue::Bool(bt));
+            cfg.set("network.airplane_mode", ConfigValue::Bool(airplane));
+            cfg.set("bluetooth.discoverable", ConfigValue::Bool(true));
+            assert!(
+                !Settings::from_config(&cfg).bluetooth_discoverable,
+                "bt={bt} airplane={airplane} must load discoverable off"
+            );
+        }
+        // Resetting a parent back to its default must not
+        // resurrect a suppressed stored-on discoverable.
+        let mut s = Settings::default();
+        s.bluetooth_enabled = false;
+        s.bluetooth_discoverable = true;
+        assert!(reset_setting(&mut s, "bluetooth.enabled"));
+        assert!(s.bluetooth_enabled);
+        assert!(!s.bluetooth_discoverable, "reset must not resurrect");
+        // Normal path still works: Bluetooth on, toggle on/off.
+        let mut s = Settings::default();
+        let (fx, status) = apply(&mut s, "bluetooth.discoverable", Action::Toggle);
+        assert_eq!(fx, Effect::SystemPlan, "{status}");
+        assert!(s.bluetooth_discoverable);
+        assert!(confirmation_for("bluetooth.discoverable", Action::Toggle, &s, &snap).is_some());
+    }
+
+    #[test]
+    fn agent_radio_sets_follow_airplane_suppression() {
+        // GUI/tile/apply all refuse Bluetooth under airplane
+        // mode, but the agent facade blessed it: plan_set
+        // promised "set Bluetooth from off to on" and set
+        // returned Ok (audit ok) carrying apply's refusal
+        // text, so an agent believed the radio was on.
+        // Likewise an explicit agent "off" for a radio whose
+        // stored-on is suppressed by airplane mode reported
+        // "already off" and left the stored bit to resurrect
+        // the radio when airplane mode ends, unlike the
+        // discoverable clear-suppressed path.
+        let snap = test_snapshot();
+        let mut s = Settings::default();
+        s.airplane_mode = true;
+        s.wifi = true;
+        s.bluetooth_enabled = true;
+        s.agent_access = true;
+        let mut api = AgentApi::new(s, snap, AgentPermissions::default());
+        api.apply_system_writes = false;
+        api.permissions.can_write = true;
+        assert_eq!(api.get("bluetooth.enabled").unwrap().value, "off");
+        assert!(
+            api.plan_set("bluetooth.enabled", "on").is_err(),
+            "plan must not bless a set apply will refuse"
+        );
+        assert!(
+            api.set("bluetooth.enabled", "on", true).is_err(),
+            "refused toggle must not report Ok"
+        );
+        assert!(
+            !api.audit().last().unwrap().ok,
+            "audit must record the refusal"
+        );
+        // Explicit off clears the suppressed stored-on for
+        // both radios, without leaving airplane mode.
+        let (_, status) = api.set("bluetooth.enabled", "off", true).unwrap();
+        assert!(!api.settings.bluetooth_enabled, "{status}");
+        assert!(api.settings.airplane_mode, "{status}");
+        let (_, status) = api.set("network.wifi", "off", true).unwrap();
+        assert!(!api.settings.wifi, "{status}");
+        assert!(api.settings.airplane_mode, "{status}");
+        // Ending airplane mode now resurrects neither radio.
+        api.set("network.airplane", "off", true).unwrap();
+        assert!(!api.settings.wifi && !api.settings.bluetooth_enabled);
+        // Wi-Fi on under airplane mode stays the documented
+        // exit path, and Bluetooth toggles normally after it.
+        api.set("network.airplane", "on", true).unwrap();
+        api.set("network.wifi", "on", true).unwrap();
+        assert!(api.settings.wifi && !api.settings.airplane_mode);
+        api.set("bluetooth.enabled", "on", true).unwrap();
+        assert!(api.settings.bluetooth_enabled);
+    }
+
+    #[test]
+    fn density_preset_label_follows_sliders_on_every_surface() {
+        // Five GUI sliders already recompute the preset label
+        // (fine-tuning a preset reads "custom"), but text size
+        // and corner radius did not, the text-size choice did
+        // not, and the agent stepper path recomputed for none
+        // of them: the Density row (and the Explorer
+        // appearance.density mirror) kept claiming the old
+        // preset for sliders that no longer match it.
+        let mut s = Settings::default();
+        apply(&mut s, "accessibility.text_scale", Action::Step(1));
+        assert_eq!(s.density_preset, "custom", "text step");
+        let mut s = Settings::default();
+        apply(&mut s, "personalization.radius", Action::Step(1));
+        assert_eq!(s.density_preset, "custom", "radius step");
+        let mut s = Settings::default();
+        apply(&mut s, "accessibility.text_scale", Action::Choice(3));
+        assert_eq!(s.text_scale_pct, 130);
+        assert_eq!(s.density_preset, "custom", "text choice");
+        // Agent stepper: away from a preset and back onto one.
+        let mut s = Settings::default();
+        assert!(set_stepper_value(&mut s, "personalization.ui_scale", 125).is_some());
+        assert_eq!(s.density_preset, "custom", "agent ui_scale");
+        for (id, v) in [
+            ("accessibility.text_scale", 110),
+            ("personalization.padding", 125),
+            ("personalization.icon_scale", 110),
+            ("personalization.radius", 110),
+            ("personalization.taskbar_size", 110),
+            ("personalization.sidebar_size", 110),
+            ("personalization.ui_scale", 100),
+        ] {
+            assert!(set_stepper_value(&mut s, id, v).is_some(), "{id}");
+        }
+        assert_eq!(s.density_preset, "spacious", "agent sliders reach spacious");
+    }
+
+    #[test]
+    fn density_preset_reset_and_row_follow_actual_sliders() {
+        // Resetting the Density preference reset only its label:
+        // sliders stayed spacious under a "Default" row.
+        // Resetting one slider likewise left the old preset
+        // label on sliders that no longer match it.
+        let snap = test_snapshot();
+        let mut s = Settings::default();
+        let spacious = DENSITY_PRESETS
+            .iter()
+            .position(|p| *p == "spacious")
+            .unwrap();
+        apply(
+            &mut s,
+            "personalization.density_preset",
+            Action::Choice(spacious),
+        );
+        assert_eq!(s.density_preset, "spacious");
+        assert!(reset_setting(&mut s, "personalization.density_preset"));
+        assert_eq!(s, Settings::default(), "density reset restores sliders");
+        apply(
+            &mut s,
+            "personalization.density_preset",
+            Action::Choice(spacious),
+        );
+        // "Custom" is an indicator, not a slider set: choosing
+        // it must not claim Custom while sliders stay spacious.
+        let custom = DENSITY_PRESETS.iter().position(|p| *p == "custom").unwrap();
+        let (_, status) = apply(
+            &mut s,
+            "personalization.density_preset",
+            Action::Choice(custom),
+        );
+        assert_eq!(s.density_preset, "spacious", "custom choice: {status}");
+        assert!(
+            status.contains("Spacious"),
+            "custom choice status: {status}"
+        );
+        assert!(reset_setting(&mut s, "personalization.padding"));
+        assert_eq!(s.padding_pct, 100);
+        assert_eq!(s.density_preset, "custom", "single-slider reset");
+        // Imported/hand-edited divergence: stored label says
+        // spacious, sliders are default. The row and the
+        // Explorer mirror must show the effective density.
+        let mut s = Settings::default();
+        s.density_preset = "spacious".into();
+        let row = rows(Category::Personalization, &s, &snap)
+            .into_iter()
+            .find(|r| r.id == "personalization.density_preset")
+            .expect("density row");
+        let RowKind::Choice { options, selected } = row.kind else {
+            panic!("density row is a choice: {:?}", row.kind);
+        };
+        assert_eq!(options[selected], "Default");
+        assert_eq!(
+            s.to_config().get_string("appearance.density"),
+            Some("comfortable")
+        );
+        // And a custom wide padding mirrors as spacious even
+        // when the stored label still says default.
+        s.density_preset = "default".into();
+        s.padding_pct = 130;
+        assert_eq!(
+            s.to_config().get_string("appearance.density"),
+            Some("spacious")
+        );
     }
 
     #[test]

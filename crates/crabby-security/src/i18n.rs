@@ -7,7 +7,10 @@
 //! catalog that is honest beats machine-mangled evidence text.
 //!
 //! Locale resolution: `--locale`, then `CRABBY_LOCALE`, then
-//! `LC_ALL`/`LANG`, reduced to the primary language subtag.
+//! `LC_ALL`, then `LC_MESSAGES` (the POSIX category for UI
+//! message language, which outranks the generic `LANG`), then
+//! `LANG`, reduced to the primary language subtag. Surrounding
+//! whitespace in a tag or environment value is ignored.
 //! Unknown locales fall back to English.
 
 use crate::{Category, Status};
@@ -24,11 +27,15 @@ impl Locale {
     pub const ALL: [Locale; 4] = [Locale::En, Locale::Es, Locale::Fr, Locale::De];
 
     pub fn from_tag(tag: &str) -> Locale {
+        // Environment values and `--locale` arguments routinely
+        // carry stray whitespace (" fr_FR.UTF-8 "); it is not
+        // part of the tag and must not defeat resolution.
+        let tag = tag.trim();
         if tag.len() > 64 {
             return Locale::En;
         }
         // POSIX/C locale means untranslated English.
-        if matches!(tag.trim(), "C" | "POSIX" | "C.UTF-8" | "C.utf8") {
+        if matches!(tag, "C" | "POSIX" | "C.UTF-8" | "C.utf8") {
             return Locale::En;
         }
         let primary = tag
@@ -45,11 +52,30 @@ impl Locale {
     }
 
     pub fn from_env() -> Locale {
-        for var in ["CRABBY_LOCALE", "LC_ALL", "LC_MESSAGES", "LANG"] {
+        // App override: an unknown tag must not block fallback
+        // to the system locale vars.
+        if let Ok(value) = std::env::var("CRABBY_LOCALE") {
+            let value = value.trim();
+            let primary = value
+                .split(['-', '_', '.', '@'])
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(primary.as_str(), "en" | "es" | "fr" | "de") {
+                return Locale::from_tag(value);
+            }
+        }
+        // POSIX precedence: the first non-empty of
+        // LC_ALL/LC_MESSAGES/LANG decides. C/POSIX (and any
+        // unsupported language) at that level means English —
+        // it must not fall through to a lower-precedence var.
+        for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
             if let Ok(value) = std::env::var(var) {
-                if !value.trim().is_empty() {
-                    return Locale::from_tag(&value);
+                let value = value.trim();
+                if value.is_empty() {
+                    continue;
                 }
+                return Locale::from_tag(value);
             }
         }
         Locale::En
@@ -506,12 +532,37 @@ mod tests {
     }
 
     #[test]
+    fn catalog_keys_unique_and_resolve_all_locales() {
+        let mut keys: Vec<&str> = CATALOG.iter().map(|(key, ..)| *key).collect();
+        keys.sort_unstable();
+        for pair in keys.windows(2) {
+            assert_ne!(pair[0], pair[1], "duplicate catalog key {}", pair[0]);
+        }
+        // Every key resolves to its catalog text in every locale
+        // (never the key itself, which is the missing-key fallback).
+        for (key, en, es, fr, de) in CATALOG {
+            assert_eq!(tr(Locale::En, *key), *en, "{key} en");
+            assert_eq!(tr(Locale::Es, *key), *es, "{key} es");
+            assert_eq!(tr(Locale::Fr, *key), *fr, "{key} fr");
+            assert_eq!(tr(Locale::De, *key), *de, "{key} de");
+            for locale in Locale::ALL {
+                assert_ne!(tr(locale, *key), *key, "{key} unresolved in {locale:?}");
+            }
+        }
+    }
+
+    #[test]
     fn locale_parsing_and_fallback() {
         assert_eq!(Locale::from_tag("fr_FR.UTF-8"), Locale::Fr);
         assert_eq!(Locale::from_tag("es-419"), Locale::Es);
         assert_eq!(Locale::from_tag("de"), Locale::De);
         assert_eq!(Locale::from_tag("pt-BR"), Locale::En);
         assert_eq!(Locale::from_tag(""), Locale::En);
+        // Surrounding whitespace is not part of the tag.
+        assert_eq!(Locale::from_tag("  fr_FR.UTF-8  "), Locale::Fr);
+        assert_eq!(Locale::from_tag("\tes-419\n"), Locale::Es);
+        assert_eq!(Locale::from_tag(" C.UTF-8 "), Locale::En);
+        assert_eq!(Locale::from_tag("   "), Locale::En);
         assert_eq!(tr(Locale::Fr, "page.privacy"), "Confidentialité");
         assert_eq!(tr(Locale::En, "no.such.key"), "no.such.key");
     }

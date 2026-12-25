@@ -27,7 +27,19 @@ use crate::{Event, Level};
 pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = y.clamp(0, 9999);
     let m = m.clamp(1, 12);
-    let d = d.clamp(1, 31);
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let dim = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+    };
+    let d = d.clamp(1, dim);
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = (y - era * 400) as u64;
@@ -41,8 +53,8 @@ pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 /// "2026-12-15 21:33:33.123456-0800") to epoch seconds (UTC offset
 /// applied when present; naive values treated as UTC for sorting).
 pub fn parse_iso8601_epoch(s: &str) -> Option<i64> {
-    let s = s.trim();
-    if s.len() < 19 || s.len() > 64 {
+    // No trim repair: padded values are not exporter output.
+    if s.len() < 19 || s.len() > 64 || !s.is_ascii() {
         return None;
     }
     let b = s.as_bytes();
@@ -54,13 +66,20 @@ pub fn parse_iso8601_epoch(s: &str) -> Option<i64> {
     {
         return None;
     }
-    let y: i64 = s.get(0..4)?.parse().ok()?;
-    let mo: u32 = s.get(5..7)?.parse().ok()?;
-    let d: u32 = s.get(8..10)?.parse().ok()?;
-    let h: i64 = s.get(11..13)?.parse().ok()?;
-    let mi: i64 = s.get(14..16)?.parse().ok()?;
-    let sec: i64 = s.get(17..19)?.parse().ok()?;
-    if !(1970..=9999).contains(&y) || !(1..=12).contains(&mo) || h > 23 || mi > 59 || sec > 60 {
+    let num = |a: usize, z: usize| -> Option<i64> {
+        let f = s.get(a..z)?;
+        if !f.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        f.parse().ok()
+    };
+    let y = num(0, 4)?;
+    let mo = num(5, 7)? as u32;
+    let d = num(8, 10)? as u32;
+    let h = num(11, 13)?;
+    let mi = num(14, 16)?;
+    let sec = num(17, 19)?;
+    if !(1970..=9999).contains(&y) || !(1..=12).contains(&mo) || h > 23 || mi > 59 || sec > 59 {
         return None;
     }
     let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
@@ -81,39 +100,95 @@ pub fn parse_iso8601_epoch(s: &str) -> Option<i64> {
     let mut epoch = days_from_civil(y, mo, d)
         .checked_mul(86_400)?
         .checked_add(h * 3600 + mi * 60 + sec)?;
-    // UTC offset: trailing Z, or ±HH:MM / ±HHMM after the time part.
-    let tail = &s[19..];
-    if let Some(pos) = tail.rfind(['+', '-']) {
-        let off = &tail[pos..];
-        let digits: String = off.chars().filter(|c| c.is_ascii_digit()).collect();
-        if !(3..=4).contains(&digits.len()) || off.len() > 6 {
+    // Tail grammar, exactly: ["." digits] ("Z" | ("+"|"-") HH [":"] MM | "")
+    let mut tail = &s[19..];
+    if let Some(frac) = tail.strip_prefix('.') {
+        let digits = frac.bytes().take_while(|c| c.is_ascii_digit()).count();
+        if digits == 0 || digits > 9 {
             return None;
         }
-        let oh: i64 = digits[..digits.len() - 2].parse().ok()?;
-        let om: i64 = digits[digits.len() - 2..].parse().ok()?;
-        if oh > 14 || om > 59 {
-            return None;
-        }
-        let delta = oh * 3600 + om * 60;
-        epoch = if off.starts_with('+') {
-            epoch.checked_sub(delta)?
-        } else {
-            epoch.checked_add(delta)?
-        };
+        tail = &frac[digits..];
     }
+    if tail.is_empty() || tail == "Z" {
+        return Some(epoch);
+    }
+    let (sign, off) = tail.split_at(1);
+    if sign != "+" && sign != "-" {
+        return None;
+    }
+    let (oh, om) = if off.len() == 5 && off.as_bytes()[2] == b':' {
+        (off.get(0..2)?, off.get(3..5)?)
+    } else if off.len() == 4 {
+        (off.get(0..2)?, off.get(2..4)?)
+    } else {
+        return None;
+    };
+    if !oh.bytes().chain(om.bytes()).all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let oh: i64 = oh.parse().ok()?;
+    let om: i64 = om.parse().ok()?;
+    // Real UTC offsets run -12:00..=+14:00.
+    if om > 59
+        || (sign == "+" && (oh > 14 || (oh == 14 && om > 0)))
+        || (sign == "-" && (oh > 12 || (oh == 12 && om > 0)))
+    {
+        return None;
+    }
+    let delta = oh * 3600 + om * 60;
+    epoch = if sign == "+" {
+        epoch.checked_sub(delta)?
+    } else {
+        epoch.checked_add(delta)?
+    };
     Some(epoch)
 }
 
 // ---------- Windows event XML parser ----------
 
+fn xml_bad_char(c: char) -> bool {
+    (c as u32 & 0xffff) >= 0xfffe
+        || c.is_control() && !matches!(c, '\t' | '\n' | '\r')
+        || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+        | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}' | '\u{fffe}' | '\u{ffff}')
+}
+
 pub fn xml_unescape(s: &str) -> String {
+    fn push_sanitized(out: &mut String, text: &str) {
+        // Literal format/bidi/control chars are sanitized exactly
+        // like entity-decoded ones; only the encoding differs.
+        for c in text.chars() {
+            out.push(if xml_bad_char(c) { '\u{fffd}' } else { c });
+        }
+    }
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(at) = rest.find('&') {
-        out.push_str(&rest[..at]);
-        let Some(end) = rest[at..].find(';') else {
-            out.push_str(&rest[at..]);
-            return out;
+        push_sanitized(&mut out, &rest[..at]);
+        // An entity is short and contains no whitespace/markup;
+        // anything else is literal text, not a far-away ';' match.
+        // Windowed search only: scanning to a far-away ';' for
+        // every '&' made unescaping quadratic on '&'-dense text.
+        let window_end = (at + 33).min(rest.len());
+        let semi = rest.as_bytes()[at..window_end]
+            .iter()
+            .position(|&b| b == b';')
+            .filter(|&e| {
+                e <= 32
+                    && rest[at + 1..at + e]
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '#')
+            });
+        let Some(end) = semi else {
+            out.push('&');
+            rest = &rest[at + 1..];
+            continue;
         };
         let entity = &rest[at + 1..at + end];
         match entity {
@@ -123,123 +198,496 @@ pub fn xml_unescape(s: &str) -> String {
             "quot" => out.push('"'),
             "apos" => out.push('\''),
             _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-                if let Some(c) = u32::from_str_radix(&entity[2..], 16)
+                match u32::from_str_radix(&entity[2..], 16)
                     .ok()
                     .and_then(char::from_u32)
+                    .filter(|c| !xml_bad_char(*c))
                 {
-                    out.push(c);
+                    Some(c) => out.push(c),
+                    None => out.push('\u{fffd}'),
                 }
             }
             _ if entity.starts_with('#') => {
-                if let Some(c) = entity[1..].parse::<u32>().ok().and_then(char::from_u32) {
-                    out.push(c);
+                match entity[1..]
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(char::from_u32)
+                    .filter(|c| !xml_bad_char(*c))
+                {
+                    Some(c) => out.push(c),
+                    None => out.push('\u{fffd}'),
                 }
             }
-            _ => {
-                out.push('&');
-                out.push_str(entity);
-                out.push(';');
-            }
+            // Unknown entities are malformed XML, not literal text.
+            _ => out.push('\u{fffd}'),
         }
         rest = &rest[at + end + 1..];
     }
-    out.push_str(rest);
+    push_sanitized(&mut out, rest);
     out
 }
 
-/// Text content of the first `<tag ...>...</tag>` (attributes allowed).
-fn xml_tag_text(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}");
-    let at = xml.find(&open)?;
-    let after = &xml[at + open.len()..];
-    // Next char must end the tag name (space, '>' or '/').
-    match after.chars().next() {
-        Some('>') | Some(' ') | Some('\t') | Some('/') => {}
-        _ => return None,
-    }
-    let gt = after.find('>')?;
-    if after[..gt].ends_with('/') {
-        return Some(String::new());
-    }
-    let body = &after[gt + 1..];
-    let close = format!("</{tag}>");
-    let end = body.find(&close)?;
-    Some(xml_unescape(body[..end].trim()))
+/// Cap + sanitize an untrusted field for display/export.
+/// Control/ESC/bidi/format chars become U+FFFD (via the crate
+/// sanitizer); single-line fields also lose CR/LF/TAB so a value
+/// cannot forge extra log lines. Truncation is marked with `…`,
+/// never silent, and the result is at most `max_chars` chars.
+fn cap_sanitize(text: &str, max_chars: usize, single_line: bool) -> String {
+    cap_sanitize_marker(text, max_chars, single_line, "…")
 }
 
-/// Attribute value inside the first `<tag ... attr='...'>`.
-fn xml_attr(xml: &str, tag: &str, attr: &str) -> Option<String> {
-    let open = format!("<{tag}");
-    let at = xml.find(&open)?;
-    let after = &xml[at..];
-    let gt = after.find('>')?;
-    let head = &after[..gt];
-    for quote in ['\'', '"'] {
-        let needle = format!("{attr}={quote}");
-        if let Some(pos) = head.find(&needle) {
-            let rest = &head[pos + needle.len()..];
-            if let Some(end) = rest.find(quote) {
-                return Some(xml_unescape(&rest[..end]));
+fn cap_sanitize_marker(text: &str, max_chars: usize, single_line: bool, marker: &str) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    // One extra char of headroom detects truncation.
+    let cleaned = crate::sanitize_log_text(text, max_chars + 1);
+    let cleaned: String = if single_line {
+        cleaned
+            .chars()
+            .map(|c| {
+                if matches!(c, '\n' | '\t' | '\r') {
+                    ' '
+                } else {
+                    c
+                }
+            })
+            .collect()
+    } else {
+        cleaned
+    };
+    if cleaned.chars().count() <= max_chars {
+        return cleaned;
+    }
+    let marker_chars = marker.chars().count().min(max_chars);
+    let keep = max_chars - marker_chars;
+    let mut out: String = cleaned.chars().take(keep).collect();
+    out.extend(marker.chars().take(marker_chars));
+    out
+}
+
+/// One element found by the structural XML scanner below.
+struct XmlElem {
+    name: String,
+    /// (attribute name, raw still-escaped value) in document order.
+    attrs: Vec<(String, String)>,
+    parent: Option<usize>,
+    /// Byte range of the inner content (between `>` and `</name>`).
+    inner: (usize, usize),
+    self_closing: bool,
+}
+
+impl XmlElem {
+    /// Attribute value, unescaped. A duplicate attribute poisons
+    /// the value: neither occurrence is trusted.
+    fn attr(&self, name: &str) -> Option<String> {
+        let mut found: Option<&str> = None;
+        for (k, v) in &self.attrs {
+            if k == name {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(v);
             }
         }
+        found.map(xml_unescape)
     }
-    None
+}
+
+/// Structural scan of one XML document: exactly one root element
+/// spanning the whole input, balanced tags, quote-aware attribute
+/// values. Comments and CDATA are recognised as non-markup, so a
+/// `<Provider>` spelled inside a comment, CDATA section, attribute
+/// value or `UserData` payload never counts as an identity
+/// element. DOCTYPE / processing instructions / spliced second
+/// roots / mismatched closes reject the document outright:
+/// `EvtRenderEventXml` emits one plain `<Event>` document, and
+/// anything else is not repaired into an event.
+fn scan_xml(xml: &str) -> Option<Vec<XmlElem>> {
+    const MAX_XML_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_XML_ELEMS: usize = 65_536;
+    const MAX_XML_DEPTH: usize = 64;
+    if xml.len() > MAX_XML_BYTES || xml.is_empty() {
+        return None;
+    }
+    let bytes = xml.as_bytes();
+    let mut elems: Vec<XmlElem> = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    let mut root_seen = false;
+    let mut i = 0usize;
+    let name_ok = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':');
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            // Text run up to the next markup. Non-whitespace text
+            // outside the root is spliced junk, not a document.
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'<' {
+                i += 1;
+            }
+            if stack.is_empty() && !xml[start..i].trim().is_empty() {
+                return None;
+            }
+            continue;
+        }
+        if xml[i..].starts_with("<!--") {
+            let end = xml[i + 4..].find("-->")? + i + 4;
+            i = end + 3;
+            continue;
+        }
+        if xml[i..].starts_with("<![CDATA[") {
+            if stack.is_empty() {
+                return None;
+            }
+            let end = xml[i + 9..].find("]]>")? + i + 9;
+            i = end + 3;
+            continue;
+        }
+        if xml[i..].starts_with("<!") || xml[i..].starts_with("<?") {
+            return None;
+        }
+        if xml[i..].starts_with("</") {
+            let mut j = i + 2;
+            let name_start = j;
+            while j < bytes.len() && name_ok(bytes[j]) {
+                j += 1;
+            }
+            if j == name_start {
+                return None;
+            }
+            let name = &xml[name_start..j];
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\n' | b'\r') {
+                j += 1;
+            }
+            if j >= bytes.len() || bytes[j] != b'>' {
+                return None;
+            }
+            let open_idx = stack.pop()?;
+            if elems[open_idx].name != name {
+                return None;
+            }
+            elems[open_idx].inner.1 = i;
+            i = j + 1;
+            continue;
+        }
+        // Opening / self-closing tag.
+        let mut j = i + 1;
+        let name_start = j;
+        while j < bytes.len() && name_ok(bytes[j]) {
+            j += 1;
+        }
+        if j == name_start
+            || !(bytes[name_start].is_ascii_alphabetic() || bytes[name_start] == b'_')
+        {
+            return None;
+        }
+        let name = xml[name_start..j].to_string();
+        let mut attrs: Vec<(String, String)> = Vec::new();
+        let self_closing;
+        loop {
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\n' | b'\r') {
+                j += 1;
+            }
+            if j >= bytes.len() {
+                return None;
+            }
+            if bytes[j] == b'>' {
+                self_closing = false;
+                j += 1;
+                break;
+            }
+            if bytes[j] == b'/' && j + 1 < bytes.len() && bytes[j + 1] == b'>' {
+                self_closing = true;
+                j += 2;
+                break;
+            }
+            // Attribute: name = quoted value, tokenized so an
+            // XName= never supplies Name= and a quoted '>' or
+            // '<Provider>' inside the value is not markup.
+            let attr_start = j;
+            while j < bytes.len() && name_ok(bytes[j]) {
+                j += 1;
+            }
+            if j == attr_start {
+                return None;
+            }
+            let attr_name = xml[attr_start..j].to_string();
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\n' | b'\r') {
+                j += 1;
+            }
+            if j >= bytes.len() || bytes[j] != b'=' {
+                return None;
+            }
+            j += 1;
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\n' | b'\r') {
+                j += 1;
+            }
+            if j >= bytes.len() || !matches!(bytes[j], b'\'' | b'"') {
+                return None;
+            }
+            let quote = bytes[j];
+            j += 1;
+            let value_start = j;
+            // A '<' inside a quoted value is value text, never
+            // markup (identity spelled there must not count).
+            while j < bytes.len() && bytes[j] != quote {
+                j += 1;
+            }
+            if j >= bytes.len() {
+                return None;
+            }
+            if attrs.len() >= 64 || attr_name.len() > 256 || j - value_start > 65_536 {
+                return None;
+            }
+            attrs.push((attr_name, xml[value_start..j].to_string()));
+            j += 1;
+        }
+        if elems.len() >= MAX_XML_ELEMS || stack.len() >= MAX_XML_DEPTH {
+            return None;
+        }
+        let parent = stack.last().copied();
+        if parent.is_none() {
+            // Exactly one root, starting at byte 0.
+            if root_seen || i != 0 {
+                return None;
+            }
+            root_seen = true;
+        }
+        elems.push(XmlElem {
+            name,
+            attrs,
+            parent,
+            inner: (j, j),
+            self_closing,
+        });
+        let idx = elems.len() - 1;
+        if !self_closing {
+            stack.push(idx);
+        }
+        i = j;
+    }
+    if !stack.is_empty() || !root_seen {
+        return None;
+    }
+    // The root must end exactly at the end of input (a spliced
+    // trailing document/comment/text already failed above, but a
+    // self-closing root or trailing whitespace is not an
+    // EvtRender document either).
+    if elems[0].self_closing || !xml.ends_with(&format!("</{}>", elems[0].name)) {
+        return None;
+    }
+    Some(elems)
+}
+
+/// Direct children of `parent` named `name`, in document order.
+fn xml_children<'a>(elems: &'a [XmlElem], parent: usize, name: &str) -> Vec<(usize, &'a XmlElem)> {
+    elems
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.parent == Some(parent) && e.name == name)
+        .collect()
+}
+
+/// The singleton direct child named `name`; a duplicate poisons
+/// the field (first-wins must not mint identity).
+fn xml_singleton<'a>(
+    elems: &'a [XmlElem],
+    parent: usize,
+    name: &str,
+) -> Option<(usize, &'a XmlElem)> {
+    let kids = xml_children(elems, parent, name);
+    (kids.len() == 1).then(|| kids[0])
+}
+
+/// Text content of an element with no element children: CDATA
+/// sections are literal text, other text is entity-unescaped,
+/// comments contribute nothing. `None` when the element wraps
+/// nested markup (a spoofing shape for identity/message fields).
+fn xml_elem_text(xml: &str, elem: &XmlElem, has_children: bool) -> Option<String> {
+    if has_children {
+        return None;
+    }
+    if elem.self_closing {
+        return Some(String::new());
+    }
+    let inner = &xml[elem.inner.0..elem.inner.1];
+    let mut out = String::with_capacity(inner.len());
+    let mut rest = inner;
+    loop {
+        if let Some(at) = rest.find("<![CDATA[") {
+            let before = &rest[..at];
+            out.push_str(&xml_unescape(&strip_xml_comments(before)?));
+            let after = &rest[at + 9..];
+            let end = after.find("]]>")?;
+            // CDATA is text, not markup; still sanitized.
+            out.push_str(&xml_unescape(&after[..end]));
+            rest = &after[end + 3..];
+        } else {
+            out.push_str(&xml_unescape(&strip_xml_comments(rest)?));
+            break;
+        }
+    }
+    Some(out)
+}
+
+fn strip_xml_comments(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("<!--") {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 4..];
+        let end = after.find("-->")?;
+        rest = &after[end + 3..];
+    }
+    out.push_str(rest);
+    Some(out)
 }
 
 /// Windows event Level: 0 LogAlways, 1 Critical, 2 Error, 3 Warning,
 /// 4 Information, 5 Verbose.
 pub fn windows_level(code: u32) -> Level {
     match code {
+        0 | 4 => Level::Info,
         1 => Level::Critical,
         2 => Level::Error,
         3 => Level::Warn,
         5 => Level::Debug,
-        _ => Level::Info,
+        // Unknown codes are not evidence of "information".
+        _ => Level::Warn,
     }
 }
 
 /// Parse one `EvtRenderEventXml` document into an [`Event`].
+///
+/// Identity fields (provider, EventID, level, time, pid, channel)
+/// come only from direct children of the singleton `<System>`
+/// element. The same tags spelled inside `UserData`/`EventData`
+/// payloads, CDATA, comments or attribute values are data, not
+/// identity, and never count toward duplicate-singleton
+/// poisoning. Every emitted field is capped and sanitized;
+/// unknown time uses the `sort_key = -1` sentinel (never a load
+/// index masquerading as an epoch).
 pub fn parse_windows_event_xml(xml: &str, source_id: &str, id: u64) -> Option<Event> {
-    if !xml.contains("<Event") {
+    let elems = scan_xml(xml)?;
+    if elems[0].name != "Event" {
         return None;
     }
-    let provider = xml_attr(xml, "Provider", "Name").unwrap_or_else(|| "Windows".into());
-    let event_id = xml_tag_text(xml, "EventID").unwrap_or_default();
-    let level = xml_tag_text(xml, "Level")
+    let mut has_children = vec![false; elems.len()];
+    for e in &elems {
+        if let Some(parent) = e.parent {
+            has_children[parent] = true;
+        }
+    }
+    let text_of = |idx: usize, elem: &XmlElem| xml_elem_text(xml, elem, has_children[idx]);
+    // Identity scope: the singleton <System> direct child of the
+    // root. No/duplicate System = no identity, honest defaults.
+    let system = xml_singleton(&elems, 0, "System").map(|(idx, _)| idx);
+    let sys_child = |name: &str| system.and_then(|sys| xml_singleton(&elems, sys, name));
+
+    let provider = sys_child("Provider")
+        .and_then(|(_, e)| e.attr("Name"))
+        .filter(|v| !v.is_empty() && v.trim() == v)
+        .map(|v| cap_sanitize(&v, 256, true))
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "Windows (unknown provider)".into());
+    // EventID/Level are canonical numerals exactly as written:
+    // padded, signed, leading-zero or oversized spellings mint no id.
+    let canonical_num = |name: &str| {
+        sys_child(name)
+            .and_then(|(idx, e)| text_of(idx, e))
+            .filter(|v| {
+                !v.is_empty()
+                    && v.bytes().all(|c| c.is_ascii_digit())
+                    && !(v.len() > 1 && v.starts_with('0'))
+                    && v.parse::<u32>().is_ok()
+            })
+    };
+    let event_id = canonical_num("EventID").unwrap_or_default();
+    let level = canonical_num("Level")
         .and_then(|v| v.parse::<u32>().ok())
         .map(windows_level)
-        .unwrap_or(Level::Info);
-    let time_raw = xml_attr(xml, "TimeCreated", "SystemTime").unwrap_or_default();
+        .unwrap_or(Level::Warn);
+    let time_raw = sys_child("TimeCreated")
+        .and_then(|(_, e)| e.attr("SystemTime"))
+        .unwrap_or_default();
     let epoch = parse_iso8601_epoch(&time_raw);
-    let pid = xml_attr(xml, "Execution", "ProcessID").and_then(|v| v.parse().ok());
-    let channel = xml_tag_text(xml, "Channel").unwrap_or_default();
+    let pid = sys_child("Execution")
+        .and_then(|(_, e)| e.attr("ProcessID"))
+        .and_then(|v| crate::canonical_pid(&v));
+    let channel = sys_child("Channel")
+        .and_then(|(idx, e)| text_of(idx, e))
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(|v| cap_sanitize(&v, 256, true))
+        .unwrap_or_default();
 
-    // Message: RenderingInfo text if the publisher supplied it, else
-    // the EventData/UserData fields joined, else a structural summary.
-    let message = xml_tag_text(xml, "Message")
-        .filter(|m| !m.is_empty())
+    // Message: RenderingInfo/Message (direct children only) when
+    // the publisher supplied it, else the EventData/UserData
+    // <Data> fields joined, else a structural summary.
+    let rendering_message = xml_singleton(&elems, 0, "RenderingInfo")
+        .and_then(|(ri, _)| xml_singleton(&elems, ri, "Message"))
+        .and_then(|(idx, e)| text_of(idx, e))
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty());
+    let message = rendering_message
         .or_else(|| {
-            let mut fields = Vec::new();
-            let mut rest = xml;
-            while let Some(at) = rest.find("<Data") {
-                let after = &rest[at..];
-                let Some(gt) = after.find('>') else { break };
-                let name = xml_attr(after, "Data", "Name");
-                let body = &after[gt + 1..];
-                let Some(end) = body.find("</Data>") else {
-                    break;
-                };
-                let value = xml_unescape(body[..end].trim());
-                if !value.is_empty() {
+            const MAX_DATA_FIELDS: usize = 12;
+            let mut fields: Vec<String> = Vec::new();
+            let mut omitted = 0usize;
+            // Single pass over elements: rescanning all elems
+            // per container was quadratic on many-container docs.
+            for (di, data) in elems.iter().enumerate() {
+                if data.name != "Data" {
+                    continue;
+                }
+                let Some(ci) = data.parent else { continue };
+                let container = &elems[ci];
+                if container.parent != Some(0)
+                    || !matches!(container.name.as_str(), "EventData" | "UserData")
+                {
+                    continue;
+                }
+                {
+                    let Some(raw_value) = text_of(di, data) else {
+                        continue;
+                    };
+                    let value = raw_value.trim();
+                    if value.is_empty() {
+                        continue;
+                    }
+                    if fields.len() >= MAX_DATA_FIELDS {
+                        omitted += 1;
+                        continue;
+                    }
+                    // Values are always quoted (spaces/equals in a
+                    // value cannot forge extra fields) and capped
+                    // with a truncation marker.
+                    let value = cap_sanitize(value, 1024, false)
+                        .replace('\\', "\\\\")
+                        .replace('"', "\\\"")
+                        .replace('\n', "\\n")
+                        .replace('\t', "\\t");
+                    let name = data
+                        .attr("Name")
+                        .filter(|n| !n.is_empty() && n.trim() == n)
+                        .map(|n| cap_sanitize(&n, 128, true));
                     fields.push(match name {
-                        Some(n) if !n.is_empty() => format!("{n}={value}"),
-                        _ => value,
+                        Some(n)
+                            if n.bytes().all(|b| {
+                                b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+                            }) =>
+                        {
+                            format!("{n}=\"{value}\"")
+                        }
+                        Some(n) => format!(
+                            "\"{}\"=\"{value}\"",
+                            n.replace('\\', "\\\\").replace('"', "\\\"")
+                        ),
+                        None => format!("\"{value}\""),
                     });
                 }
-                rest = &body[end + 7..];
-                if fields.len() >= 12 {
-                    break;
-                }
+            }
+            if omitted > 0 {
+                fields.push(format!("…(+{omitted} more fields)"));
             }
             (!fields.is_empty()).then(|| fields.join(" "))
         })
@@ -262,15 +710,15 @@ pub fn parse_windows_event_xml(xml: &str, source_id: &str, id: u64) -> Option<Ev
         id,
         time: match epoch {
             Some(e) => crate::format_epoch_utc(e),
-            None => time_raw,
+            None => cap_sanitize(&time_raw, 128, true),
         },
-        sort_key: epoch.unwrap_or(id as i64),
+        sort_key: epoch.unwrap_or(-1),
         level,
-        source: source_id.to_string(),
+        source: cap_sanitize(source_id, 256, true),
         provider,
         pid,
-        message,
-        raw: xml.to_string(),
+        message: cap_sanitize(&message, crate::MAX_EVENT_MESSAGE_CHARS, false),
+        raw: cap_sanitize_marker(xml, crate::MAX_EVENT_RAW_CHARS, false, "\n…[truncated]"),
     })
 }
 
@@ -283,47 +731,71 @@ pub fn mac_log_level(message_type: &str) -> Level {
         "Fault" => Level::Critical,
         "Error" => Level::Error,
         "Debug" => Level::Debug,
-        _ => Level::Info,
+        "Default" | "Info" => Level::Info,
+        // Unknown/case-variant types are not evidence of "info".
+        _ => Level::Warn,
     }
 }
 
 /// Parse `log show --style ndjson` output (one JSON object per line).
 /// Reuses the crate's minimal JSON field extraction.
+///
+/// Bounded by a ring buffer: at most 20,000 events are retained
+/// and they are the *newest* ones (the tail of the stream), not
+/// the oldest 20,000 with the recent past silently dropped.
+/// A missing/unknown `messageType` is `Warn`, never inferred from
+/// message keywords. Unknown time uses `sort_key = -1`.
 pub fn parse_mac_log_ndjson(text: &str, source_id: &str) -> Vec<Event> {
-    let mut out = Vec::new();
+    const MAX_MAC_EVENTS: usize = 20_000;
+    let mut out: std::collections::VecDeque<Event> =
+        std::collections::VecDeque::with_capacity(MAX_MAC_EVENTS.min(1024));
     for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || !line.starts_with('{') {
+        if line.len() > 1_048_576 {
             continue;
         }
-        let message = crate::json_string(line, "eventMessage").unwrap_or_default();
+        // Canonical ndjson: one exact JSON object per line. Padded,
+        // truncated or junk-suffixed lines mint no event (a doubled
+        // CR survives lines() as a trailing '\r' and is refused).
+        if line.is_empty() {
+            continue;
+        }
+        if !line.starts_with('{') || !line.ends_with('}') || line.ends_with("\r}") {
+            continue;
+        }
+        // No eventMessage = no event (`{}` mints nothing).
+        let Some(message) = crate::json_string(line, "eventMessage") else {
+            continue;
+        };
+        let message = cap_sanitize(&message, crate::MAX_EVENT_MESSAGE_CHARS, false);
         let message_type = crate::json_string(line, "messageType").unwrap_or_default();
         let timestamp = crate::json_string(line, "timestamp").unwrap_or_default();
         let epoch = parse_iso8601_epoch(&timestamp);
         let provider = crate::json_string(line, "subsystem")
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.trim().is_empty())
             .or_else(|| crate::json_string(line, "process"))
-            .unwrap_or_else(|| "macOS".into());
-        let pid = crate::json_string(line, "processID").and_then(|v| v.parse().ok());
-        let id = out.len() as u64;
-        out.push(Event {
-            id,
+            .unwrap_or_else(|| "macOS (unknown provider)".into());
+        let pid = crate::json_string(line, "processID").and_then(|v| crate::canonical_pid(&v));
+        if out.len() >= MAX_MAC_EVENTS {
+            out.pop_front();
+        }
+        out.push_back(Event {
+            id: 0, // reassigned below in retained order
             time: match epoch {
                 Some(e) => crate::format_epoch_utc(e),
-                None => timestamp,
+                None => cap_sanitize(&timestamp, 128, true),
             },
-            sort_key: epoch.unwrap_or(id as i64),
-            level: if message_type.is_empty() {
-                crate::infer_level(&message)
-            } else {
-                mac_log_level(&message_type)
-            },
-            source: source_id.to_string(),
-            provider,
+            sort_key: epoch.unwrap_or(-1),
+            level: mac_log_level(&message_type),
+            source: cap_sanitize(source_id, 256, true),
+            provider: cap_sanitize(provider.trim(), 256, true),
             pid,
             message,
-            raw: line.to_string(),
+            raw: cap_sanitize_marker(line, crate::MAX_EVENT_RAW_CHARS, false, "\n…[truncated]"),
         });
+    }
+    let mut out: Vec<Event> = out.into_iter().collect();
+    for (i, e) in out.iter_mut().enumerate() {
+        e.id = i as u64;
     }
     out
 }
@@ -332,6 +804,9 @@ pub fn parse_mac_log_ndjson(text: &str, source_id: &str) -> Vec<Event> {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn load_mac_unified(limit: usize) -> Result<Vec<Event>, String> {
+    if limit == 0 || limit > 20_000 {
+        return Err("invalid macOS unified log limit".into());
+    }
     // `log show` has no count limit; bound by time window and keep
     // the newest `limit`. 10 minutes of unified log is already a lot.
     let out = crate::run_bounded_cmd(
@@ -343,6 +818,9 @@ pub(crate) fn load_mac_unified(limit: usize) -> Result<Vec<Event>, String> {
     .map_err(|e| format!("could not run log: {e}"))?;
     if out.timed_out {
         return Err("log show timed out after 30s".into());
+    }
+    if out.truncated {
+        return Err("log show output truncated at capture cap; refusing partial log".into());
     }
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -466,6 +944,15 @@ fn render_event_xml(event: ffi::EvtHandle) -> Option<String> {
 /// Read the newest `limit` events from a channel, oldest first.
 #[cfg(windows)]
 pub(crate) fn load_windows_channel(channel: &str, limit: usize) -> Result<Vec<Event>, String> {
+    // Embedded NUL would truncate the channel actually queried
+    // while errors retained the full misleading string.
+    if channel.is_empty()
+        || channel.len() > 256
+        || channel.chars().any(|c| c.is_control())
+        || limit == 0
+    {
+        return Err("invalid Windows event channel or limit".into());
+    }
     let path = wide(channel);
     let query = wide("*");
     let result_set = unsafe {
@@ -490,7 +977,16 @@ pub(crate) fn load_windows_channel(channel: &str, limit: usize) -> Result<Vec<Ev
     let _guard = EvtGuard(result_set);
     let source_id = format!("win:{channel}");
     let mut newest_first: Vec<Event> = Vec::new();
+    let mut scanned = 0usize;
+    let mut incomplete = false;
+    let mut retained_bytes = 0usize;
     while newest_first.len() < limit {
+        // Unrenderable/unparseable events must not scan the
+        // whole channel looking for `limit` good ones.
+        if scanned > limit.saturating_mul(4).saturating_add(1024) {
+            incomplete = true;
+            break;
+        }
         let want = (limit - newest_first.len()).min(64) as u32;
         let mut handles = vec![0isize; want as usize];
         let mut returned: u32 = 0;
@@ -504,19 +1000,44 @@ pub(crate) fn load_windows_channel(channel: &str, limit: usize) -> Result<Vec<Ev
             if newest_first.is_empty() {
                 return Err(format!("EvtNext({channel}) failed (Win32 error {code})"));
             }
+            incomplete = true;
             break;
         }
+        // Unchecked FFI count must not panic the slice, and
+        // duplicate/zero handles must not double-close.
+        if returned > want {
+            return Err(format!(
+                "EvtNext({channel}) returned {returned} handles for {want} requested"
+            ));
+        }
+        let mut seen_handles = std::collections::HashSet::new();
+        scanned = scanned.saturating_add(returned as usize);
         for &handle in &handles[..returned as usize] {
+            if handle == 0 || !seen_handles.insert(handle) {
+                continue;
+            }
             let _event_guard = EvtGuard(handle);
-            if let Some(xml) = render_event_xml(handle) {
-                if let Some(ev) = parse_windows_event_xml(&xml, &source_id, 0) {
+            match render_event_xml(handle)
+                .and_then(|xml| parse_windows_event_xml(&xml, &source_id, 0))
+            {
+                Some(ev) => {
+                    retained_bytes =
+                        retained_bytes.saturating_add(ev.message.len() + ev.raw.len() + 256);
+                    if retained_bytes > 64 * 1024 * 1024 {
+                        incomplete = true;
+                        break;
+                    }
                     newest_first.push(ev);
                 }
+                None => incomplete = true,
             }
         }
         if returned == 0 {
             break;
         }
+    }
+    if incomplete {
+        return Err(format!("EvtNext({channel}) partial scan: unrenderable/truncated events; refusing partial channel"));
     }
     newest_first.reverse();
     for (i, e) in newest_first.iter_mut().enumerate() {
@@ -528,6 +1049,28 @@ pub(crate) fn load_windows_channel(channel: &str, limit: usize) -> Result<Vec<Ev
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proof116_pid_canonical_spellings() {
+        for bad in ["+123", "0123", "123 "] {
+            let xml = format!(
+                "<Event><System><Provider Name=\"P\"/><EventID>1</EventID><Level>4</Level><Execution ProcessID=\"{bad}\"/></System></Event>"
+            );
+            assert_eq!(
+                parse_windows_event_xml(&xml, "s", 0).unwrap().pid,
+                None,
+                "{bad:?}"
+            );
+            let line = format!(
+                "{{\"eventMessage\":\"hi\",\"messageType\":\"Info\",\"processID\":\"{bad}\"}}"
+            );
+            assert_eq!(parse_mac_log_ndjson(&line, "s")[0].pid, None, "{bad:?}");
+        }
+        let xml = "<Event><System><Provider Name=\"P\"/><EventID>1</EventID><Level>4</Level><Execution ProcessID=\"123\"/></System></Event>";
+        assert_eq!(parse_windows_event_xml(xml, "s", 0).unwrap().pid, Some(123));
+        let line = "{\"eventMessage\":\"hi\",\"messageType\":\"Info\",\"processID\":123}";
+        assert_eq!(parse_mac_log_ndjson(line, "s")[0].pid, Some(123));
+    }
 
     #[test]
     fn iso8601_parsing() {
@@ -565,7 +1108,7 @@ mod tests {
         assert_eq!(ev.pid, Some(812));
         assert!(ev.message.contains("[7036]"), "{}", ev.message);
         assert!(
-            ev.message.contains("param1=Print Spooler"),
+            ev.message.contains("param1=\"Print Spooler\""),
             "{}",
             ev.message
         );
@@ -630,5 +1173,334 @@ mod chunk3_iso_tests {
         ] {
             assert!(parse_iso8601_epoch(bad).is_none(), "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof55_tests {
+    use super::*;
+    #[test]
+    fn proof55_iso8601_tail_strict() {
+        for bad in [
+            "2026-12-15T21:33:33junk",
+            "2026-12-15T21:33:33.123junkZ",
+            "2026-12-15T21:33:33ZZZ",
+            "2026-12-15T21:33:33+0a5:00",
+            "2026-12-15T21:33:33+05:0",
+            "2026-12-15T21:33:33+14:01",
+            "2026-12-15T21:33:60Z",
+            "2026-12-15T21:33:33+05:00junk",
+            "\u{a0}2026-12-15T21:33:33Z",
+        ] {
+            assert_eq!(parse_iso8601_epoch(bad), None, "{bad}");
+        }
+        assert!(parse_iso8601_epoch("2026-12-15T21:33:33.123+05:30").is_some());
+        assert!(parse_iso8601_epoch("2026-12-15 21:33:33-0800").is_some());
+    }
+    #[test]
+    fn proof55_xml_spoof_and_entities() {
+        // Suffix-attr / tag-name spoofs must not supply provider/level.
+        let xml = "<Event><System><ProviderEvil Name='Spoof'/><Provider XName='Spoof2' Name='Real'/><EventID>1</EventID><Level>2</Level></System></Event>";
+        let ev = parse_windows_event_xml(xml, "win:System", 0).unwrap();
+        assert_eq!(ev.provider, "Real");
+        assert_eq!(ev.level, Level::Error);
+        // Unknown level code must not downgrade to Info.
+        let xml = "<Event><System><Provider Name='A'/><EventID>1</EventID><Level>99</Level></System></Event>";
+        assert_eq!(
+            parse_windows_event_xml(xml, "s", 0).unwrap().level,
+            Level::Warn
+        );
+        // Numeric entities: control/format dropped to replacement, never raw.
+        let out = xml_unescape("a&#0;b&#x202e;c&#xZZ;d");
+        assert!(!out.contains('\0') && !out.contains('\u{202e}'), "{out:?}");
+        assert!(out.contains('\u{fffd}'), "{out:?}");
+    }
+    #[test]
+    fn proof55_mac_level_unknown_not_info() {
+        assert_eq!(mac_log_level("fault"), Level::Warn);
+        assert_eq!(mac_log_level("Fault "), Level::Warn);
+        assert_eq!(mac_log_level("Info"), Level::Info);
+        assert_eq!(mac_log_level("Default"), Level::Info);
+    }
+}
+
+#[cfg(test)]
+mod proof103_tests {
+    use super::*;
+    #[test]
+    fn proof103_xml_numeric_entity_canonical_format_set() {
+        for ent in [
+            "&#x34f;",
+            "&#x180b;",
+            "&#x115f;",
+            "&#xfffc;",
+            "&#xe0001;",
+            "&#x2028;",
+        ] {
+            let out = xml_unescape(&format!("a{ent}b"));
+            assert_eq!(out, "a\u{fffd}b", "{ent} -> {out:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof109_tests {
+    use super::*;
+    #[test]
+    fn proof109_canonical_parity_extra_format_set() {
+        for hex in [
+            "13430", "1343f", "fdd0", "fdef", "fff0", "fff8", "fffe", "ffff", "1fffe", "10ffff",
+        ] {
+            assert_eq!(xml_unescape(&format!("a&#x{hex};b")), "a\u{fffd}b", "{hex}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof132_tests {
+    use super::*;
+
+    #[test]
+    fn proof132_root_and_duplicate_singletons() {
+        // <EventEvil>/<EventData> alone is not an EvtRender document.
+        for bad in [
+            "<EventEvil><System><Level>2</Level></System></EventEvil>",
+            "<EventData><Data Name='x'>y</Data></EventData>",
+            "<Event><System><Level>2</Level></System>",
+            "junk<Event><System><Level>2</Level></System></Event>",
+            "<Event><System><Level>2</Level></System></Event>junk",
+        ] {
+            assert!(parse_windows_event_xml(bad, "s", 0).is_none(), "{bad}");
+        }
+        // Conflicting duplicate singleton fields poison that field:
+        // first-wins must not mint provider/level/pid/time identity.
+        let xml = "<Event><System><Provider Name='Real'/><Provider Name='Spoof'/>\
+<EventID>1</EventID><Level>4</Level><Level>1</Level>\
+<TimeCreated SystemTime='2026-12-15T21:33:33Z'/>\
+<TimeCreated SystemTime='1970-01-01T00:00:00Z'/>\
+<Execution ProcessID='111'/><Execution ProcessID='222'/>\
+<Channel>System</Channel><Channel>Security</Channel></System></Event>";
+        let ev = parse_windows_event_xml(xml, "s", 0).unwrap();
+        assert_eq!(ev.provider, "Windows (unknown provider)");
+        assert_eq!(ev.level, Level::Warn);
+        assert_eq!(ev.pid, None);
+        assert_eq!(ev.time, "");
+        assert!(!ev.message.contains("Security"), "{}", ev.message);
+        // Duplicate attribute on one tag poisons it too.
+        let xml = "<Event><System><Provider Name='Real' Name='Spoof'/>\
+<EventID>1</EventID><Level>4</Level></System></Event>";
+        assert_eq!(
+            parse_windows_event_xml(xml, "s", 0).unwrap().provider,
+            "Windows (unknown provider)"
+        );
+    }
+
+    #[test]
+    fn proof132_literal_format_unknown_entity_cdata_quoted_gt() {
+        // Literal (non-entity) format/bidi chars are sanitized exactly
+        // like entity-decoded ones; unknown entities are not verbatim.
+        assert_eq!(xml_unescape("a\u{202e}b\u{034f}c"), "a\u{fffd}b\u{fffd}c");
+        assert_eq!(xml_unescape("a&nosuchentity;b"), "a\u{fffd}b");
+        assert_eq!(xml_unescape("a & b"), "a & b");
+        // CDATA message content is text, not markup, still sanitized.
+        let xml =
+            "<Event><System><Provider Name='A'/><EventID>7</EventID><Level>2</Level></System>\
+<RenderingInfo><Message><![CDATA[fault <x> & \u{202e}spoof]]></Message></RenderingInfo></Event>";
+        let ev = parse_windows_event_xml(xml, "s", 0).unwrap();
+        assert!(
+            ev.message.contains("fault <x> & \u{fffd}spoof"),
+            "{}",
+            ev.message
+        );
+        // '>' inside a quoted attribute value does not end the tag.
+        let xml = "<Event><System><Provider Name='A>B'/><EventID>7</EventID><Level>2</Level></System></Event>";
+        assert_eq!(
+            parse_windows_event_xml(xml, "s", 0).unwrap().provider,
+            "A>B"
+        );
+        // <DataEvil> mints no field; real <Data> still does.
+        let xml =
+            "<Event><System><Provider Name='A'/><EventID>7</EventID><Level>4</Level></System>\
+<EventData><DataEvil Name='x'>spoof</DataEvil><Data Name='y'>real</Data></EventData></Event>";
+        let ev = parse_windows_event_xml(xml, "s", 0).unwrap();
+        assert!(ev.message.contains("y=\"real\""), "{}", ev.message);
+        assert!(!ev.message.contains("spoof"), "{}", ev.message);
+    }
+
+    #[test]
+    fn proof132_event_id_canonical_and_padded_timestamp() {
+        for bad_id in ["+7", "007", "7 ", " 7", "7\u{202e}", "4294967296", ""] {
+            let xml = format!(
+                "<Event><System><Provider Name='A'/><EventID>{bad_id}</EventID><Level>4</Level></System></Event>"
+            );
+            let ev = parse_windows_event_xml(&xml, "s", 0).unwrap();
+            assert!(
+                !ev.message.contains(&format!("[{bad_id}]")),
+                "{bad_id:?} {}",
+                ev.message
+            );
+            assert!(!ev.message.contains('\u{202e}'), "{}", ev.message);
+        }
+        let xml = "<Event><System><Provider Name='A'/><EventID>0</EventID><Level>4</Level></System></Event>";
+        assert!(parse_windows_event_xml(xml, "s", 0)
+            .unwrap()
+            .message
+            .contains("[0]"));
+        // Padded timestamps are not canonical exporter output.
+        assert_eq!(parse_iso8601_epoch(" 2026-12-15T21:33:33Z"), None);
+        assert_eq!(parse_iso8601_epoch("2026-12-15T21:33:33Z "), None);
+        assert_eq!(parse_iso8601_epoch("\t2026-12-15T21:33:33Z"), None);
+    }
+
+    #[test]
+    fn proof132_mac_ndjson_canonical_lines() {
+        let good = "{\"timestamp\":\"2026-12-15 21:33:33.123456-0500\",\"messageType\":\"Error\",\"eventMessage\":\"boom\",\"subsystem\":\"com.example\",\"processID\":42}";
+        assert_eq!(parse_mac_log_ndjson(good, "s").len(), 1);
+        for bad in [
+            format!(" {good}"),
+            format!("{good} "),
+            format!("{good}junk"),
+            good.trim_end_matches('}').to_string(),
+            format!("{good}\r\r"),
+        ] {
+            assert!(parse_mac_log_ndjson(&bad, "s").is_empty(), "{bad:?}");
+        }
+        // A key spelled inside a string value mints nothing: only a
+        // real top-level messageType sets the level.
+        let spoof =
+            "{\"eventMessage\":\"x \\\"messageType\\\":\\\"Fault\\\" y\",\"messageType\":\"Info\"}";
+        assert_eq!(parse_mac_log_ndjson(spoof, "s")[0].level, Level::Info);
+        let spoof_only = "{\"eventMessage\":\"x \\\"messageType\\\":\\\"Fault\\\" y\"}";
+        assert_ne!(
+            parse_mac_log_ndjson(spoof_only, "s")[0].level,
+            Level::Critical
+        );
+        // \u-escaped format chars in message/provider are sanitized.
+        let fmt = "{\"eventMessage\":\"a\\u202eb\",\"messageType\":\"Info\",\"subsystem\":\"com\\u034f.example\"}";
+        let ev = &parse_mac_log_ndjson(fmt, "s")[0];
+        assert_eq!(ev.message, "a\u{fffd}b");
+        assert_eq!(ev.provider, "com\u{fffd}.example");
+    }
+}
+
+#[cfg(test)]
+mod audit_fix_tests {
+    use super::*;
+
+    #[test]
+    fn identity_scoped_to_system_ignoring_payload_comment_cdata_attr() {
+        // Provider/Level spelled in UserData, a comment, CDATA and
+        // an attribute value are data, not identity, and do not
+        // poison the real System singletons by duplication.
+        let xml = "<Event note=\"<Provider Name='AttrSpoof'/>\"><System>\
+<Provider Name='Real'/><EventID>7</EventID><Level>2</Level>\
+<TimeCreated SystemTime='2026-12-15T21:33:33Z'/><Channel>System</Channel></System>\
+<!-- <Provider Name='CommentSpoof'/><Level>1</Level> -->\
+<UserData><Provider Name='PayloadSpoof'/><Level>1</Level>\
+<Data Name='x'><![CDATA[<Provider Name='CdataSpoof'/>]]></Data></UserData></Event>";
+        let ev = parse_windows_event_xml(xml, "s", 0).unwrap();
+        assert_eq!(ev.provider, "Real");
+        assert_eq!(ev.level, Level::Error);
+        // Identity only in UserData mints no identity at all.
+        let xml = "<Event><UserData><Provider Name='Spoof'/><Level>1</Level></UserData></Event>";
+        let ev = parse_windows_event_xml(xml, "s", 0).unwrap();
+        assert_eq!(ev.provider, "Windows (unknown provider)");
+        assert_eq!(ev.level, Level::Warn);
+        assert_eq!(ev.sort_key, -1);
+    }
+
+    #[test]
+    fn spliced_documents_rejected() {
+        for bad in [
+            "<Event><System/></Event><Event><System/></Event>",
+            "<Event><System/></Event><!-- tail -->",
+            "<!DOCTYPE Event><Event><System/></Event>",
+            "<?xml version='1.0'?><Event><System/></Event>",
+            "<Event><System></Event></System>",
+            "<Event><System/></Event> ",
+            " <Event><System/></Event>",
+        ] {
+            assert!(parse_windows_event_xml(bad, "s", 0).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn windows_fields_capped_sanitized_data_quoted() {
+        let long_provider = "P".repeat(400);
+        let xml = format!(
+            "<Event><System><Provider Name='{long_provider}'/><EventID>1</EventID>\
+<Level>4</Level><Channel>Chan\nnel\u{1b}[31m</Channel></System></Event>"
+        );
+        let ev = parse_windows_event_xml(&xml, "s", 0).unwrap();
+        assert_eq!(ev.provider.chars().count(), 256);
+        assert!(ev.provider.ends_with('…'));
+        assert!(!ev.message.contains('\n') && !ev.message.contains('\u{1b}'));
+
+        // Data values are quoted, capped with a marker, and
+        // fields past the cap are disclosed as omitted.
+        let mut data = String::new();
+        for i in 0..15 {
+            data.push_str(&format!("<Data Name='f{i}'>value {i} = x</Data>"));
+        }
+        let xml = format!(
+            "<Event><System><Provider Name='A'/><EventID>1</EventID><Level>4</Level></System>\
+<EventData>{data}</EventData></Event>"
+        );
+        let ev = parse_windows_event_xml(&xml, "s", 0).unwrap();
+        assert!(ev.message.contains("f0=\"value 0 = x\""), "{}", ev.message);
+        assert!(ev.message.contains("…(+3 more fields)"), "{}", ev.message);
+
+        let big = "x".repeat(70_000);
+        let xml = format!(
+            "<Event><System><Provider Name='A'/><EventID>1</EventID><Level>4</Level></System>\
+<RenderingInfo><Message>{big}</Message></RenderingInfo></Event>"
+        );
+        let ev = parse_windows_event_xml(&xml, "s", 0).unwrap();
+        assert!(ev.message.chars().count() <= crate::MAX_EVENT_MESSAGE_CHARS);
+        assert!(ev.message.ends_with('…'));
+        assert!(ev.raw.chars().count() <= crate::MAX_EVENT_RAW_CHARS);
+        assert!(ev.raw.ends_with("[truncated]"));
+
+        // Invalid time: capped/sanitized display, sentinel sort key.
+        let xml = "<Event><System><Provider Name='A'/><EventID>1</EventID><Level>4</Level>\
+<TimeCreated SystemTime='not\ntime\u{1b}[31m'/></System></Event>";
+        let ev = parse_windows_event_xml(xml, "s", 9).unwrap();
+        assert_eq!(ev.sort_key, -1);
+        assert!(!ev.time.contains('\n') && !ev.time.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn xml_unescape_amp_dense_no_far_semicolon() {
+        let input = format!("{}; &amp; {}", "&".repeat(10_000), "x".repeat(10_000));
+        let out = xml_unescape(&input);
+        assert!(out.starts_with(&"&".repeat(9_999)));
+        assert!(out.contains("& x"));
+    }
+
+    #[test]
+    fn mac_ring_keeps_newest_missing_type_warns() {
+        let mut text = String::new();
+        for i in 0..20_005 {
+            text.push_str(&format!(
+                "{{\"messageType\":\"Info\",\"eventMessage\":\"msg{i}\"}}\n"
+            ));
+        }
+        let events = parse_mac_log_ndjson(&text, "s");
+        assert_eq!(events.len(), 20_000);
+        assert_eq!(events[0].message, "msg5");
+        assert_eq!(events[19_999].message, "msg20004");
+        assert_eq!(events[0].id, 0);
+        assert_eq!(events[19_999].id, 19_999);
+
+        // Missing messageType is Warn, never keyword-inferred.
+        let ev = parse_mac_log_ndjson("{\"eventMessage\":\"fatal error failure\"}", "s");
+        assert_eq!(ev[0].level, Level::Warn);
+        assert_eq!(ev[0].sort_key, -1);
+        // Provider/time newlines cannot forge lines.
+        let line = "{\"eventMessage\":\"hi\",\"subsystem\":\"com.example\\nspoof\\u001b[31m\",\"timestamp\":\"bad\\ntime\"}";
+        let ev = parse_mac_log_ndjson(line, "s");
+        assert!(!ev[0].provider.contains('\n') && !ev[0].provider.contains('\u{1b}'));
+        assert!(!ev[0].time.contains('\n'));
+        assert_eq!(ev[0].sort_key, -1);
     }
 }

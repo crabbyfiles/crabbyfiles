@@ -97,7 +97,12 @@ pub struct InstallBatchTxn {
 
 impl InstallBatchTxn {
     pub fn fingerprint(&self) -> String {
-        let mut canonical = String::new();
+        // Bind started-unix as well as the item set (parity
+        // with the uninstall journal): editing any journal
+        // field must break the fingerprint. A journal written
+        // before this binding fails recovery as tampered and
+        // is kept for a human decision, never leniently read.
+        let mut canonical = format!("started-unix\t{}\n", self.started_unix);
         for item in &self.items {
             canonical.push_str(&format!(
                 "{}\t{}\t{}\t{}\t{}\n",
@@ -135,43 +140,62 @@ impl InstallBatchTxn {
         out
     }
     pub fn decode(text: &str) -> Result<Self, String> {
-        let mut lines = text.lines();
+        // Canonical shape only, exactly as encode() writes it
+        // (parity with the uninstall journal): LF endings, a
+        // trailing newline, no blank lines, and header /
+        // started-unix / fingerprint / installs in order.
+        // Anything else is torn or tampered, never a lenient
+        // re-parse of a journal that places and deletes files
+        // on recovery.
+        if !text.ends_with('\n') || text.contains('\r') {
+            return Err("install batch journal is not canonical LF text".into());
+        }
+        let mut lines = text[..text.len() - 1].split('\n');
         if lines.next() != Some(HEADER) {
             return Err("install batch journal header is not v1".into());
         }
-        let (mut started, mut fingerprint) = (None, None);
+        let started_field = lines
+            .next()
+            .and_then(|l| l.strip_prefix("started-unix\t"))
+            .ok_or("install batch journal missing started-unix")?;
+        let started_unix: i64 = started_field
+            .parse()
+            .map_err(|_| "install batch journal started-unix is not a number")?;
+        if started_unix < 0
+            || started_unix > crate::state::MAX_STATE_EPOCH
+            || started_unix.to_string() != started_field
+        {
+            return Err("install batch journal started-unix is not canonical".into());
+        }
+        let fingerprint = lines
+            .next()
+            .and_then(|l| l.strip_prefix("fingerprint\t"))
+            .ok_or("install batch journal missing fingerprint")?
+            .to_string();
         let mut items: Vec<BatchInstallItem> = Vec::new();
         for line in lines {
-            if line.is_empty() {
-                continue;
-            }
             let fields: Vec<&str> = line.split('\t').collect();
             match fields.as_slice() {
-                ["started-unix", v] if started.is_none() => {
-                    started = Some(
-                        v.parse::<i64>()
-                            .map_err(|_| "install batch journal started-unix is not a number")?,
-                    );
-                }
-                ["fingerprint", v] if fingerprint.is_none() => {
-                    fingerprint = Some(v.to_string());
-                }
                 ["install", app, from, to, sha, size] => {
                     if !valid_app_id(app) {
                         return Err(format!("install batch journal bad app id {app:?}"));
                     }
-                    if items.iter().any(|i| i.app_id == *app) {
+                    // Case-insensitive: app ids become directory
+                    // names, and case variants are one app on
+                    // case-insensitive filesystems.
+                    if items.iter().any(|i| i.app_id.eq_ignore_ascii_case(app)) {
                         return Err(format!("install batch journal repeats {app:?}"));
                     }
                     let from_version =
                         if *from == "-" {
                             None
                         } else {
-                            Some(Version::parse(from).ok_or_else(|| {
-                                format!("install batch journal bad version {from:?}")
-                            })?)
+                            Some(Version::parse(from).filter(|v| v.raw == *from).ok_or_else(
+                                || format!("install batch journal bad version {from:?}"),
+                            )?)
                         };
                     let to_version = Version::parse(to)
+                        .filter(|v| v.raw == *to)
                         .ok_or_else(|| format!("install batch journal bad version {to:?}"))?;
                     if from_version.as_ref() == Some(&to_version) {
                         return Err("install batch journal from == to".into());
@@ -188,8 +212,15 @@ impl InstallBatchTxn {
                     let size_bytes: u64 = size
                         .parse()
                         .map_err(|_| "install batch journal size is not a number")?;
-                    if size_bytes > MAX_ARTIFACT_BYTES {
-                        return Err("install batch journal size over cap".into());
+                    if size_bytes.to_string() != *size {
+                        return Err("install batch journal size is not canonical".into());
+                    }
+                    if size_bytes == 0 || size_bytes > MAX_ARTIFACT_BYTES {
+                        // Zero would let an empty file "verify"
+                        // against the journal pin and roll
+                        // forward; no signed manifest entry can
+                        // carry a zero size either.
+                        return Err("install batch journal size out of range".into());
                     }
                     items.push(BatchInstallItem {
                         app_id: app.to_string(),
@@ -203,13 +234,13 @@ impl InstallBatchTxn {
             }
         }
         let txn = Self {
-            started_unix: started.ok_or("install batch journal missing started-unix")?,
+            started_unix,
             items,
         };
         if txn.items.is_empty() || txn.items.len() > MAX_INSTALL_BATCH {
             return Err("install batch journal item count out of range".into());
         }
-        if fingerprint.as_deref() != Some(txn.fingerprint().as_str()) {
+        if fingerprint != txn.fingerprint() {
             return Err("install batch journal fingerprint mismatch (tampered or torn)".into());
         }
         Ok(txn)
@@ -281,8 +312,11 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 fn read_journal(home: &Path) -> Result<Option<InstallBatchTxn>, String> {
     let path = install_batch_txn_path(home);
+    // Only absence is no journal; other errors propagate
+    // (parity with the uninstall journal reader).
     let meta = match fs::symlink_metadata(&path) {
-        Err(_) => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("install batch journal {}: {e}", path.display())),
         Ok(m) => m,
     };
     if meta.file_type().is_symlink() || !meta.is_file() {
@@ -312,6 +346,15 @@ fn verify_file(path: &Path, sha256_hex: &str, size: u64) -> Result<(), String> {
             path.display()
         ));
     }
+    // Pinned size first: a wrong-sized file refuses without
+    // streaming (and hashing) bytes that cannot verify.
+    if meta.len() != size {
+        return Err(format!(
+            "artifact {} is {} bytes, signed entry pins {size}",
+            path.display(),
+            meta.len()
+        ));
+    }
     let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
     let mut hasher = foundation::crypto::Sha256::new();
     let mut buf = [0u8; 64 * 1024];
@@ -323,8 +366,14 @@ fn verify_file(path: &Path, sha256_hex: &str, size: u64) -> Result<(), String> {
         }
         hasher.update(&buf[..n]);
         len = len.saturating_add(n as u64);
-        if len > MAX_ARTIFACT_BYTES {
-            return Err(format!("artifact {} exceeds the size cap", path.display()));
+        // The file grew after the metadata check: stop at the
+        // pinned size (itself within the artifact cap for any
+        // journal/manifest pin) instead of streaming unbounded.
+        if len > size {
+            return Err(format!(
+                "artifact {} exceeds the {size} bytes the signed entry pins",
+                path.display()
+            ));
         }
     }
     if len != size {
@@ -356,7 +405,10 @@ fn preflight_target(
     sha256_hex: &str,
     size: u64,
 ) -> Result<(), String> {
+    // home/install itself is an ancestor component: a planted
+    // symlink there must refuse before the journal, not after.
     for dir in [
+        home.join("install"),
         home.join("install").join(app_id),
         home.join("install").join(app_id).join(&version.raw),
     ] {
@@ -368,7 +420,8 @@ fn preflight_target(
                 ));
             }
             Ok(_) => {}
-            Err(_) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("refusing batch: {}: {e}", dir.display())),
         }
     }
     let dir = home.join("install").join(app_id).join(&version.raw);
@@ -391,27 +444,20 @@ fn preflight_target(
         }
     }
     let artifact = dir.join("artifact.bin");
-    if artifact.exists() {
-        verify_file(&artifact, sha256_hex, size).map_err(|e| {
+    match fs::symlink_metadata(&artifact) {
+        Ok(_) => verify_file(&artifact, sha256_hex, size).map_err(|e| {
             format!("refusing batch: bytes already at the target do not verify ({e})")
-        })?;
+        })?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("refusing batch: {}: {e}", artifact.display())),
     }
     Ok(())
 }
 
 fn refuse_pending_journals(home: &Path) -> Result<(), String> {
-    if read_journal(home)?.is_some() {
-        return Err(
-            "a previous install batch journal is pending; run --recover-install-batch first".into(),
-        );
-    }
-    if crate::txn::pending_txn(home)?.is_some() {
-        return Err("an install transaction is pending; run --recover-installs first".into());
-    }
-    if crate::uninstall_exec::uninstall_txn_path(home).exists() {
-        return Err("an uninstall journal is pending; run --recover-uninstalls first".into());
-    }
-    Ok(())
+    // All three journal kinds, by symlink_metadata presence
+    // (a dangling symlink at a journal path still counts).
+    crate::txn::refuse_pending_journals(home, None)
 }
 
 /// Execute a dependency-aware batch install on disk from
@@ -432,6 +478,7 @@ pub fn execute_install_batch(
     now_unix: i64,
 ) -> Result<InstallBatchReport, String> {
     refuse_pending_journals(home)?;
+    crate::txn::check_now_unix(now_unix)?;
     let mut state: StoreState = load_state(home)?.unwrap_or_default();
     let installed: Vec<(String, Version)> = state
         .installed
@@ -517,6 +564,19 @@ pub fn execute_install_batch(
         )?;
         entries.push(entry);
     }
+    // home/stage is likewise an ancestor component: refuse a
+    // planted symlink before the journal is written.
+    match fs::symlink_metadata(home.join("stage")) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+            return Err(format!(
+                "refusing batch: {} is not a real directory",
+                home.join("stage").display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("refusing batch: stage: {e}")),
+    }
     let probe = if home.exists() {
         home.to_path_buf()
     } else {
@@ -544,14 +604,25 @@ pub fn execute_install_batch(
             })
             .collect(),
     };
-    write_atomic(&install_batch_txn_path(home), txn.encode().as_bytes())?;
+    // Round-trip through the strict parser before the journal
+    // lands: a batch that cannot be read back (zero/oversized
+    // entry size, non-canonical version spelling, out-of-range
+    // clock) refuses here instead of stranding an unrecoverable
+    // journal mid-batch.
+    let encoded = txn.encode();
+    match InstallBatchTxn::decode(&encoded) {
+        Ok(parsed) if parsed == txn && parsed.encode() == encoded => {}
+        Ok(_) => return Err("refusing batch: journal fields are not canonical".into()),
+        Err(e) => return Err(format!("refusing batch: journal would not round-trip: {e}")),
+    }
+    write_atomic(&install_batch_txn_path(home), encoded.as_bytes())?;
     let mut installed_apps = Vec::new();
     for (app, entry) in to_install.iter().zip(&entries) {
         let path = artifact_map[app.app_id.as_str()];
         let step = (|| -> Result<(), String> {
             let mut bytes = Vec::new();
             fs::File::open(path)
-                .and_then(|f| f.take(MAX_ARTIFACT_BYTES + 1).read_to_end(&mut bytes))
+                .and_then(|f| f.take(entry.size_bytes + 1).read_to_end(&mut bytes))
                 .map_err(|e| e.to_string())?;
             stage_artifact_bytes(entry, &bytes, &home.join("stage"), "batch-install")
                 .map_err(|e| e.to_string())?;
@@ -590,6 +661,10 @@ pub fn execute_install_batch(
 /// a clean no-op report. See the module docs for the
 /// roll-forward / roll-back / refuse rules.
 pub fn recover_install_batch(home: &Path, now_unix: i64) -> Result<InstallBatchReport, String> {
+    crate::txn::check_now_unix(now_unix)?;
+    // Another kind of journal pending: recover neither, keep
+    // every journal for a human decision.
+    crate::txn::refuse_pending_journals(home, Some(crate::txn::JournalKind::InstallBatch))?;
     let Some(txn) = read_journal(home)? else {
         return Ok(InstallBatchReport::default());
     };
@@ -599,10 +674,14 @@ pub fn recover_install_batch(home: &Path, now_unix: i64) -> Result<InstallBatchR
     let mut artifact_verified: Vec<bool> = Vec::new();
     for item in &txn.items {
         let current = state.installed.get(&item.app_id);
-        let is_recorded = current == Some(&item.to_version);
+        // Raw spelling included: a recorded "1.0.0" is not the
+        // journal's "1.0" directory, however equal semantically
+        // (mirror of the uninstall recovery comparison).
+        let is_recorded =
+            current.is_some_and(|cur| crate::txn::same_version(cur, &item.to_version));
         if !is_recorded {
             match (&item.from_version, current) {
-                (Some(from), Some(cur)) if cur == from => {}
+                (Some(from), Some(cur)) if crate::txn::same_version(cur, from) => {}
                 (None, None) => {}
                 _ => {
                     return Err(format!(
@@ -621,17 +700,34 @@ pub fn recover_install_batch(home: &Path, now_unix: i64) -> Result<InstallBatchR
                 }
             }
         }
-        let artifact = home
-            .join("install")
-            .join(&item.app_id)
-            .join(&item.to_version.raw)
-            .join("artifact.bin");
-        let verified =
-            artifact.exists() && verify_file(&artifact, &item.sha256_hex, item.size_bytes).is_ok();
+        // Roll-forward classification: every ancestor component
+        // (install root, app, version) must be a real directory
+        // and the installed marker must strictly name this
+        // app+version pinning the journal's hash/size. Bytes
+        // reached through a planted symlink, or landed without
+        // the marker the installer writes last, never roll
+        // forward however well they hash.
+        let install_root = home.join("install");
+        let app_dir = install_root.join(&item.app_id);
+        let version_dir = app_dir.join(&item.to_version.raw);
+        let ancestors_real = [&install_root, &app_dir, &version_dir].iter().all(|dir| {
+            fs::symlink_metadata(dir)
+                .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                .unwrap_or(false)
+        });
+        let marker_matches = ancestors_real
+            && matches!(
+                crate::txn::read_installed_marker(&version_dir, &item.app_id, &item.to_version),
+                Ok(Some((sha, size))) if sha == item.sha256_hex && size == item.size_bytes
+            );
+        let artifact = version_dir.join("artifact.bin");
+        let verified = ancestors_real
+            && marker_matches
+            && verify_file(&artifact, &item.sha256_hex, item.size_bytes).is_ok();
         if is_recorded && !verified {
             return Err(format!(
-                "recovery refused: {} v{} is recorded installed but its artifact does not \
-                 verify against the journal pin; journal kept",
+                "recovery refused: {} v{} is recorded installed but its artifact/marker does \
+                 not verify against the journal pin; journal kept",
                 item.app_id, item.to_version.raw
             ));
         }
@@ -708,6 +804,7 @@ pub fn recover_install_batch(home: &Path, now_unix: i64) -> Result<InstallBatchR
 /// removes, so they do not refuse here.
 fn preflight_target_rollback(home: &Path, item: &BatchInstallItem) -> Result<(), String> {
     for dir in [
+        home.join("install"),
         home.join("install").join(&item.app_id),
         home.join("install")
             .join(&item.app_id)
@@ -721,7 +818,13 @@ fn preflight_target_rollback(home: &Path, item: &BatchInstallItem) -> Result<(),
                 ));
             }
             Ok(_) => {}
-            Err(_) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(format!(
+                    "recovery refused: {}: {e}; journal kept",
+                    dir.display()
+                ));
+            }
         }
     }
     let dir = home
@@ -796,6 +899,19 @@ mod tests {
         }
     }
 
+    fn write_marker(dir: &Path, app: &str, version: &str, bytes: &[u8]) {
+        fs::write(
+            dir.join("installed.txt"),
+            format!(
+                "crabby-store-installed v1\napp: {app}\nversion: {version}\n\
+                 sha256: {}\nsize: {}\nsource: test\n",
+                hex_encode(&foundation::crypto::sha256(bytes)),
+                bytes.len()
+            ),
+        )
+        .unwrap();
+    }
+
     fn artifact_files(root: &Path) -> Vec<(String, PathBuf)> {
         [
             ("app.a", &b"bytes-a"[..]),
@@ -835,6 +951,63 @@ mod tests {
             &artifacts,
             200,
         )
+    }
+
+    #[test]
+    fn proof60_install_journal_decode_parity_with_uninstall() {
+        // The uninstall journal is canonical-only; the install
+        // journal (which also drives file placement/deletion on
+        // recovery) must not leniently re-parse torn/tampered
+        // spellings, and its fingerprint must bind every field.
+        let txn = InstallBatchTxn {
+            started_unix: 200,
+            items: vec![BatchInstallItem {
+                app_id: "app.a".into(),
+                from_version: None,
+                to_version: Version::parse("1.0.0").unwrap(),
+                sha256_hex: "a".repeat(64),
+                size_bytes: 7,
+            }],
+        };
+        let good = txn.encode();
+        assert_eq!(InstallBatchTxn::decode(&good).unwrap(), txn);
+        let cases: Vec<String> = vec![
+            good.replace('\n', "\r\n"),
+            good.trim_end_matches('\n').to_string(),
+            good.replace("fingerprint\t", "\nfingerprint\t"),
+            // started-unix tampered: fingerprint must bind it.
+            good.replace("started-unix\t200", "started-unix\t201"),
+            good.replace("started-unix\t200", "started-unix\t-1"),
+            good.replace("started-unix\t200", "started-unix\t+200"),
+            good.replace("started-unix\t200", "started-unix\t0200"),
+            // Non-canonical size / version spellings.
+            good.replace("\t7\n", "\t+7\n"),
+            good.replace("\t7\n", "\t07\n"),
+            good.replace("\t1.0.0\t", "\tv1.0.0\t"),
+            good.replace("\t1.0.0\t", "\t 1.0.0\t"),
+            // Reordered header fields.
+            {
+                let mut lines: Vec<&str> = good.lines().collect();
+                lines.swap(1, 2);
+                format!("{}\n", lines.join("\n"))
+            },
+            // Case-variant duplicate app id (one dir on
+            // case-insensitive filesystems).
+            {
+                let mut dup = txn.clone();
+                dup.items.push(BatchInstallItem {
+                    app_id: "APP.A".into(),
+                    ..txn.items[0].clone()
+                });
+                dup.encode()
+            },
+        ];
+        for (i, case) in cases.iter().enumerate() {
+            assert!(
+                InstallBatchTxn::decode(case).is_err(),
+                "case {i} must refuse: {case:?}"
+            );
+        }
     }
 
     #[test]
@@ -980,7 +1153,7 @@ mod tests {
                 .join(&item.to_version.raw);
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("artifact.bin"), bytes).unwrap();
-            fs::write(dir.join("installed.txt"), "crabby-store-installed v1\n").unwrap();
+            write_marker(&dir, &item.app_id, &item.to_version.raw, bytes);
         }
         let txn = InstallBatchTxn {
             started_unix: 150,
@@ -1021,7 +1194,7 @@ mod tests {
         let dir = home.join("install/app.a/1.0.0");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("artifact.bin"), b"bytes-a").unwrap();
-        fs::write(dir.join("installed.txt"), "crabby-store-installed v1\n").unwrap();
+        write_marker(&dir, "app.a", "1.0.0", b"bytes-a");
         let txn = InstallBatchTxn {
             started_unix: 150,
             items,
@@ -1114,6 +1287,187 @@ mod tests {
         );
         // The replaced version stays on disk for rollback.
         assert!(home.join("install/app.a/1.0.0/artifact.bin").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn journal_decode_bounds_negative_now_and_verify_size() {
+        let item = BatchInstallItem {
+            app_id: "app.a".into(),
+            from_version: None,
+            to_version: Version::parse("1.0.0").unwrap(),
+            sha256_hex: "a".repeat(64),
+            size_bytes: 7,
+        };
+        // Zero size refuses even with a self-consistent
+        // fingerprint; started-unix is bounded by the state
+        // epoch range at both ends.
+        let zero = InstallBatchTxn {
+            started_unix: 200,
+            items: vec![BatchInstallItem {
+                size_bytes: 0,
+                ..item.clone()
+            }],
+        };
+        assert!(InstallBatchTxn::decode(&zero.encode()).is_err());
+        let late = InstallBatchTxn {
+            started_unix: crate::state::MAX_STATE_EPOCH + 1,
+            items: vec![item.clone()],
+        };
+        assert!(InstallBatchTxn::decode(&late.encode()).is_err());
+        let at_max = InstallBatchTxn {
+            started_unix: crate::state::MAX_STATE_EPOCH,
+            items: vec![item],
+        };
+        assert_eq!(InstallBatchTxn::decode(&at_max.encode()).unwrap(), at_max);
+
+        // A negative clock refuses before anything is created.
+        let root = temp_home("negative-now");
+        let home = root.join("home");
+        let manifest = manifest();
+        let relations = relations_from_manifest(&manifest);
+        let artifacts = artifact_files(&root);
+        let err = execute_install_batch(
+            &home,
+            &["app.c".into()],
+            &manifest,
+            &relations,
+            &[],
+            &OptionalPolicy::new(),
+            &artifacts[2..],
+            -1,
+        )
+        .unwrap_err();
+        assert!(err.contains("timestamp"), "{err}");
+        assert!(!home.exists());
+
+        // verify_file refuses on pinned size from metadata,
+        // before streaming.
+        let path = root.join("small.bin");
+        fs::write(&path, b"abc").unwrap();
+        let sha = hex_encode(&foundation::crypto::sha256(b"abc"));
+        assert!(verify_file(&path, &sha, 3).is_ok());
+        let err = verify_file(&path, &sha, 4).unwrap_err();
+        assert!(err.contains("pins 4"), "{err}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cross_journal_exclusion_execute_and_recovery() {
+        let root = temp_home("cross");
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        // An uninstall journal blocks a fresh batch.
+        let uninstall = crate::uninstall_exec::uninstall_txn_path(&home);
+        fs::write(&uninstall, "planted\n").unwrap();
+        let err = run_batch(&home, &root, &["app.c"]).unwrap_err();
+        assert!(err.contains("recover-uninstalls"), "{err}");
+        assert!(!install_batch_txn_path(&home).exists());
+        fs::remove_file(&uninstall).unwrap();
+        // A single-install journal blocks batch recovery even
+        // with no batch journal of its own.
+        let single = crate::txn::txn_path(&home);
+        fs::write(&single, "planted\n").unwrap();
+        let err = recover_install_batch(&home, 200).unwrap_err();
+        assert!(err.contains("recover-installs"), "{err}");
+        fs::remove_file(&single).unwrap();
+        // Own journal plus another kind: recovery refuses and
+        // keeps both.
+        let txn = InstallBatchTxn {
+            started_unix: 150,
+            items: vec![BatchInstallItem {
+                app_id: "app.a".into(),
+                from_version: None,
+                to_version: Version::parse("1.0.0").unwrap(),
+                sha256_hex: hex_encode(&foundation::crypto::sha256(b"bytes-a")),
+                size_bytes: 7,
+            }],
+        };
+        write_atomic(&install_batch_txn_path(&home), txn.encode().as_bytes()).unwrap();
+        fs::write(&uninstall, "planted\n").unwrap();
+        assert!(recover_install_batch(&home, 200).is_err());
+        assert!(install_batch_txn_path(&home).exists() && uninstall.exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recovery_classification_needs_marker_and_raw_recorded() {
+        // Artifact bytes verify but the marker names another
+        // version: no roll-forward; the item rolls back.
+        let root = temp_home("marker-classify");
+        let home = root.join("home");
+        let dir = home.join("install/app.a/1.0.0");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("artifact.bin"), b"bytes-a").unwrap();
+        write_marker(&dir, "app.a", "9.9.9", b"bytes-a");
+        let txn = InstallBatchTxn {
+            started_unix: 150,
+            items: vec![BatchInstallItem {
+                app_id: "app.a".into(),
+                from_version: None,
+                to_version: Version::parse("1.0.0").unwrap(),
+                sha256_hex: hex_encode(&foundation::crypto::sha256(b"bytes-a")),
+                size_bytes: 7,
+            }],
+        };
+        write_atomic(&install_batch_txn_path(&home), txn.encode().as_bytes()).unwrap();
+        let report = recover_install_batch(&home, 200).unwrap();
+        assert_eq!(report.rolled_back, vec!["app.a"]);
+        assert!(report.installed.is_empty());
+        assert!(load_state(&home).unwrap().is_none());
+        let _ = fs::remove_dir_all(&root);
+
+        // Recorded at the other raw spelling ("1.0" recorded,
+        // journal installs "1.0.0"): drift, refuse, journal kept.
+        let root = temp_home("raw-recorded");
+        let home = root.join("home");
+        let dir = home.join("install/app.a/1.0.0");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("artifact.bin"), b"bytes-a").unwrap();
+        write_marker(&dir, "app.a", "1.0.0", b"bytes-a");
+        let mut state = StoreState::default();
+        state.record_install("app.a", Version::parse("1.0").unwrap(), 100);
+        save_state(&home, &state).unwrap();
+        write_atomic(&install_batch_txn_path(&home), txn.encode().as_bytes()).unwrap();
+        assert!(recover_install_batch(&home, 200).is_err());
+        assert!(install_batch_txn_path(&home).exists());
+        assert_eq!(
+            load_state(&home).unwrap().unwrap().installed["app.a"].raw,
+            "1.0"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_never_rolls_forward_through_ancestor_symlink() {
+        // home/install symlinks to an outside tree holding
+        // verifying bytes + marker: classification must not
+        // roll forward, and rollback must not delete outside.
+        let root = temp_home("ancestor-classify");
+        let home = root.join("home");
+        let outside = root.join("outside");
+        let dir = outside.join("app.a/1.0.0");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("artifact.bin"), b"bytes-a").unwrap();
+        write_marker(&dir, "app.a", "1.0.0", b"bytes-a");
+        fs::create_dir_all(&home).unwrap();
+        std::os::unix::fs::symlink(&outside, home.join("install")).unwrap();
+        let txn = InstallBatchTxn {
+            started_unix: 150,
+            items: vec![BatchInstallItem {
+                app_id: "app.a".into(),
+                from_version: None,
+                to_version: Version::parse("1.0.0").unwrap(),
+                sha256_hex: hex_encode(&foundation::crypto::sha256(b"bytes-a")),
+                size_bytes: 7,
+            }],
+        };
+        write_atomic(&install_batch_txn_path(&home), txn.encode().as_bytes()).unwrap();
+        assert!(recover_install_batch(&home, 200).is_err());
+        assert!(install_batch_txn_path(&home).exists());
+        assert_eq!(fs::read(dir.join("artifact.bin")).unwrap(), b"bytes-a");
+        assert!(load_state(&home).unwrap().is_none());
         let _ = fs::remove_dir_all(root);
     }
 }

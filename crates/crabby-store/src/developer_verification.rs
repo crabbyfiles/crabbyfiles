@@ -28,7 +28,10 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     if text.chars().count() > max {
         return Err(format!("{what} over {max} chars; refusing"));
     }
-    if text.chars().any(|c| c.is_control() || c == '|' || c == ';') {
+    if text
+        .chars()
+        .any(|c| c.is_control() || crate::is_format_char(c) || c == '|' || c == ';')
+    {
         return Err(format!("{what} holds control or separator characters"));
     }
     let lower = text.to_ascii_lowercase();
@@ -60,9 +63,8 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     Ok(())
 }
 fn num(text: &str, what: &str) -> Result<u64, String> {
-    text.trim()
-        .parse()
-        .map_err(|_| format!("{what} wants a number, got {text:?}"))
+    crate::parse_canonical_u64(text)
+        .ok_or_else(|| format!("{what} wants a canonical number, got {text:?}"))
 }
 fn esc(text: &str) -> String {
     text.replace('%', "%25")
@@ -71,26 +73,7 @@ fn esc(text: &str) -> String {
         .replace('\r', "%0D")
 }
 fn unesc(text: &str) -> Result<String, String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("bad escape at end of file".into());
-            }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| "bad escape in file".to_string())?;
-            out.push(
-                u8::from_str_radix(hex, 16).map_err(|_| format!("bad escape %{hex} in file"))?,
-            );
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|_| "file is not UTF-8".to_string())
+    crate::unesc_canonical(text, false)
 }
 fn one_of(value: &str, allowed: &[&str], what: &str) -> Result<(), String> {
     if allowed.contains(&value) {
@@ -107,13 +90,6 @@ fn bounded(value: u64, max: u64, what: &str) -> Result<(), String> {
         Err(format!("{what} {value} over {max}; refusing"))
     } else {
         Ok(())
-    }
-}
-fn yes_no(value: &str, what: &str) -> Result<bool, String> {
-    match value {
-        "yes" => Ok(true),
-        "no" => Ok(false),
-        _ => Err(format!("{what} {value:?} wants yes|no; refusing")),
     }
 }
 
@@ -161,11 +137,11 @@ impl VerificationCheck {
             return Err(format!("developer_verification spec {spec:?} wants check|evidence-label|state|expiry-day|reviewer-role"));
         }
         let entry = VerificationCheck {
-            check: parts[0].trim().into(),
-            evidence: parts[1].trim().into(),
-            state: parts[2].trim().into(),
+            check: parts[0].into(),
+            evidence: parts[1].into(),
+            state: parts[2].into(),
             expiry_day: num(parts[3], "developer_verification expiry-day")?,
-            reviewer: parts[4].trim().into(),
+            reviewer: parts[4].into(),
         };
         entry.validate()?;
         Ok(entry)
@@ -258,21 +234,58 @@ impl DeveloperVerificationBook {
         entries: &str,
     ) -> Result<DeveloperVerificationBook, String> {
         let mut book = DeveloperVerificationBook {
-            developer: owner.trim().into(),
+            developer: owner.into(),
             ..Default::default()
         };
-        if !header.trim().is_empty() {
+        if !header.is_empty() {
             book.as_of_day = num(header, "developer-verification as-of day")?;
         }
-        for part in entries.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record_entry(part.trim())?;
+        if !entries.is_empty() {
+            for part in entries.split(';') {
+                book.record_entry(part)?;
+            }
         }
         book.validate()?;
         Ok(book)
     }
     /// Record one entry, or a step: `state:<check>:<state>` with legal transitions.
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
-        let spec = spec.trim();
+        // Evidence step: `evidence:<check>:<label>` records
+        // evidence and submits, so a missing check is not a
+        // dead end (missing must carry "-" until then).
+        if let Some(rest) = spec.strip_prefix("evidence:") {
+            let (check, label) = rest
+                .split_once(':')
+                .ok_or_else(|| "evidence step wants evidence:<check>:<label>".to_string())?;
+            let snapshot = self.clone();
+            let entry = self
+                .entries
+                .iter_mut()
+                .find(|e| e.check == check)
+                .ok_or_else(|| format!("no verification check {check} recorded; refusing"))?;
+            if !matches!(entry.state.as_str(), "missing" | "rejected" | "expired") {
+                return Err(format!(
+                    "verification check {check} is {}; evidence step needs missing/rejected/expired",
+                    entry.state
+                ));
+            }
+            entry.evidence = label.into();
+            entry.state = "submitted".into();
+            if let Err(e) = self.validate() {
+                *self = snapshot;
+                return Err(e);
+            }
+            let line = self
+                .entries
+                .iter()
+                .find(|e| e.check == check)
+                .map(|e| e.line())
+                .unwrap_or_default();
+            return Ok(vec![
+                format!("Updated {line} for developer {:?}.", self.developer),
+                "Recorded developer-verification plan only: nothing was submitted or verified by a server.".into(),
+            ]);
+        }
         if let Some(rest) = spec.strip_prefix("state:") {
             let (check, value) = rest
                 .rsplit_once(':')
@@ -282,7 +295,7 @@ impl DeveloperVerificationBook {
                 .iter_mut()
                 .find(|e| e.check == check)
                 .ok_or_else(|| format!("no verification check {check} recorded; refusing"))?;
-            let next = value.trim();
+            let next = value;
             let legal = matches!(
                 (entry.state.as_str(), next),
                 ("missing", "submitted")
@@ -298,7 +311,19 @@ impl DeveloperVerificationBook {
             let mut candidate = entry.clone();
             candidate.state = next.into();
             if next == "submitted" && candidate.evidence == "-" {
-                candidate.evidence = "resubmitted-label".into();
+                return Err(format!(
+                    "verification check {check} has no evidence recorded; refusing to fabricate a submission (record evidence first)"
+                ));
+            }
+            if next == "verified"
+                && candidate.expiry_day > 0
+                && self.as_of_day > 0
+                && candidate.expiry_day < self.as_of_day
+            {
+                return Err(format!(
+                    "verification check {check} expiry day {} already lapsed as of day {}; refusing to mark verified",
+                    candidate.expiry_day, self.as_of_day
+                ));
             }
             candidate.validate()?;
             *entry = candidate;
@@ -306,8 +331,29 @@ impl DeveloperVerificationBook {
             self.validate()?;
             return Ok(vec![format!("Updated {line} for developer {:?}.", self.developer), "Recorded developer-verification plan only: nothing was submitted or verified by a server.".into()]);
         }
-        let line = self.record_entry(spec)?;
-        self.validate()?;
+        // A new check starts missing or submitted; born
+        // verified/rejected/expired would bypass the
+        // transition + expiry gates (persisted history
+        // still decodes via parse_spec).
+        let entry = VerificationCheck::parse_spec(spec)?;
+        if !matches!(entry.state.as_str(), "missing" | "submitted") {
+            return Err(format!(
+                "verification check {} is new; record it missing/submitted first (refusing born-{})",
+                entry.check, entry.state
+            ));
+        }
+        let snapshot = self.clone();
+        let line = match self.record_entry(spec) {
+            Ok(line) => line,
+            Err(e) => {
+                *self = snapshot;
+                return Err(e);
+            }
+        };
+        if let Err(e) = self.validate() {
+            *self = snapshot;
+            return Err(e);
+        }
         Ok(vec![format!("Recorded {line} in {:?}.", self.developer), "Recorded developer-verification plan only: nothing was submitted or verified by a server.".into()])
     }
     pub fn ordered(&self) -> Vec<&VerificationCheck> {
@@ -368,12 +414,17 @@ impl DeveloperVerificationBook {
         }
         lines
     }
-    pub fn plan(&self) -> Vec<String> {
-        let verified = self
-            .entries
+    fn verified_current(&self) -> usize {
+        self.entries
             .iter()
-            .filter(|e| e.state == "verified")
-            .count();
+            .filter(|e| {
+                e.state == "verified"
+                    && !(e.expiry_day > 0 && self.as_of_day > 0 && e.expiry_day < self.as_of_day)
+            })
+            .count()
+    }
+    pub fn plan(&self) -> Vec<String> {
+        let verified = self.verified_current();
         let mut lines = vec![format!(
             "Developer-verification plan for {:?}: {verified}/{} checks verified.",
             self.developer,
@@ -400,10 +451,7 @@ impl DeveloperVerificationBook {
         format!(
             "developer verification: {:?}, {}/{} checks verified",
             self.developer,
-            self.entries
-                .iter()
-                .filter(|e| e.state == "verified")
-                .count(),
+            self.verified_current(),
             CHECKS.len()
         )
     }
@@ -490,7 +538,8 @@ pub fn load_developer_verification(
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_nofollow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_BYTES as u64 + 1)
         .read_to_end(&mut buf)
@@ -572,7 +621,10 @@ mod tests {
             book.apply_record("state:payout:verified").is_err(),
             "missing cannot verify"
         );
-        book.apply_record("state:payout:submitted").unwrap();
+        assert!(
+            book.apply_record("state:payout:submitted").is_err(),
+            "no evidence, no fabricated submission"
+        );
         book.apply_record("state:support:submitted").unwrap();
         assert!(
             book.apply_record("identity|other-label|verified|22000|trust-safety")
