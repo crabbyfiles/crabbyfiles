@@ -6,6 +6,25 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief cycle 2026-12-25 18:11 EST: correctness fixes
+
+- Core: split/join manifest bare names use the same
+  Windows-normalized validation as rename, so
+  dot/space-only spellings, alternate-data-stream
+  colons, and reserved device names in a forged
+  manifest are refused.
+- Browser: malformed HTTP status lines (wrong
+  version token, non-3DIGIT status, control bytes in
+  the reason phrase) are rejected instead of being
+  reinterpreted with bodyless/interim framing.
+- Office: XLSX column-width ranges are clamped to
+  the 16,384-column grid before materialising, so
+  stepping hostile ranges cannot expand unbounded
+  entries outside the grid.
+- Shell: lock-screen badges with lock notifications
+  off are refused on store/load, matching the other
+  lock-screen sub-flags.
+
 ### Chief cycle 2026-12-25 16:41 EST: correctness fixes
 
 - Core: Windows-normalized parent spellings
