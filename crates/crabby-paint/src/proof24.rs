@@ -748,10 +748,12 @@ mod tests {
         // A scan terminated by EOI lists fine.
         // SOF0 (1 component) then SOS (proof30: a scan
         // needs its frame; proof29 SOS length).
-        let scan = [
-            0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 8, 0, 16, 0, 16, 1, 1, 0x11, 0, 0xff, 0xda, 0x00,
-            0x08, 1, 1, 0, 0, 63, 0, 0x11, 0x22, 0xff, 0xd9,
-        ];
+        let mut scan = vec![0xff, 0xd8];
+        scan.extend_from_slice(&crate::color_mgmt::jpeg_test_tables());
+        scan.extend_from_slice(&[
+            0xff, 0xc0, 0x00, 0x0b, 8, 0, 16, 0, 16, 1, 1, 0x11, 0, 0xff, 0xda, 0x00, 0x08, 1, 1,
+            0, 0, 63, 0, 0x11, 0x22, 0xff, 0xd9,
+        ]);
         assert!(list_jpeg_segments(&scan).is_ok());
     }
 

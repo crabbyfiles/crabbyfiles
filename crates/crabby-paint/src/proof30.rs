@@ -420,7 +420,10 @@ mod tests {
     }
 
     fn jpeg(parts: &[Vec<u8>]) -> Vec<u8> {
+        // Honest fixtures carry the tables their scans
+        // name (proof33).
         let mut b = vec![0xff, 0xd8];
+        b.extend_from_slice(&crate::color_mgmt::jpeg_test_tables());
         for part in parts {
             b.extend_from_slice(part);
         }
