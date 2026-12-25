@@ -1003,8 +1003,46 @@ fn absolute_lexical(p: &Path) -> PathBuf {
 /// what the filesystem will actually use. A component that
 /// exists but cannot be canonicalized falls back to lexical.
 fn resolved_lexical(p: &Path) -> PathBuf {
-    let abs = absolute_lexical(p);
-    let mut existing = abs.as_path();
+    // Walk component by component WITHOUT folding `..` first:
+    // `link/../x` where link -> /a/deep resolves to /a/x on the
+    // filesystem, but lexical folding yields the parent of link.
+    // Resolve symlinks as they are crossed, and canonicalize
+    // before each `..` pop, so containment checks see the path
+    // the filesystem will actually use (backup5).
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(p)
+    };
+    let mut out = PathBuf::new();
+    for c in joined.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Ok(canon) = fs::canonicalize(&out) {
+                    out = canon;
+                }
+                out.pop();
+            }
+            Component::RootDir => out.push("/"),
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::Normal(name) => {
+                out.push(name);
+                if fs::symlink_metadata(&out)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    if let Ok(canon) = fs::canonicalize(&out) {
+                        out = canon;
+                    }
+                }
+            }
+        }
+    }
+    // Resolve any symlinked ancestor of a not-yet-existing tail.
+    let mut existing = out.as_path();
     let mut rest: Vec<std::ffi::OsString> = Vec::new();
     loop {
         if fs::symlink_metadata(existing).is_ok() {
@@ -1018,11 +1056,11 @@ fn resolved_lexical(p: &Path) -> PathBuf {
             _ => break,
         }
     }
-    let mut out = fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
+    let mut resolved = fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
     for name in rest.iter().rev() {
-        out.push(name);
+        resolved.push(name);
     }
-    out
+    resolved
 }
 
 // ---------------------------------------------------------------- manifest
@@ -1944,6 +1982,66 @@ pub(crate) fn parse_canonical_i32(s: &str) -> Option<i32> {
 
 /// Invisible format characters (bidi controls, zero-width,
 /// word joiner, BOM) that spoof rendered identities.
+/// Secret-shape heuristic for label/job fields that are
+/// stored and printed (backup5): marker words, long hex
+/// (a raw seed/key), grouped recovery-key shapes, and long
+/// single-token base64-ish material refuse. Ordinary labels
+/// and paths pass.
+pub(crate) fn looks_like_secret_material(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    for marker in [
+        "password",
+        "passphrase",
+        "secret",
+        "api_key",
+        "api-key",
+        "private key",
+        "recovery key",
+        "seed phrase",
+        "bearer ",
+        "bearer\t",
+        "token=",
+        "token:",
+    ] {
+        if lower.contains(marker) {
+            return true;
+        }
+    }
+    let stripped: String = text
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '-' | ':' | '\t'))
+        .collect();
+    if stripped.len() >= 32 && stripped.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
+    }
+    // Grouped key: >=4 short alphanumeric groups, >=32 chars.
+    let groups: Vec<&str> = text
+        .split(|c: char| c.is_whitespace() || c == '-')
+        .filter(|g| !g.is_empty())
+        .collect();
+    if groups.len() >= 4
+        && groups
+            .iter()
+            .all(|g| (3..=8).contains(&g.len()) && g.bytes().all(|b| b.is_ascii_alphanumeric()))
+        && groups.iter().map(|g| g.len()).sum::<usize>() >= 32
+        && groups.iter().any(|g| g.bytes().any(|b| b.is_ascii_digit()))
+    {
+        return true;
+    }
+    // Long single token with mixed letters+digits.
+    if text.len() >= 40
+        && !text.contains(char::is_whitespace)
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-'))
+        && text.bytes().any(|b| b.is_ascii_digit())
+        && text.bytes().any(|b| b.is_ascii_alphabetic())
+    {
+        return true;
+    }
+    false
+}
+
 pub(crate) fn has_invisible_format(s: &str) -> bool {
     // Canonical extended set (proof93-96 parity, proof98):
     // soft hyphen, combining grapheme joiner, Arabic letter
@@ -9803,10 +9901,13 @@ pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
     let (w, h) = (width as usize, height as usize);
     // Hostile dimensions must not overflow/OOM: cap at 64 Mpx
     // (house pattern) and refuse with an empty encoding.
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
     let Some(raw_len) = h.checked_mul(1 + w.saturating_mul(3)) else {
         return Vec::new();
     };
-    if w.checked_mul(h).is_none_or(|px| px > 64 * 1024 * 1024) {
+    if raw_len > 256 * 1024 * 1024 || w.checked_mul(h).is_none_or(|px| px > 64 * 1024 * 1024) {
         return Vec::new();
     }
     let mut raw = Vec::with_capacity(raw_len);
@@ -14145,5 +14246,130 @@ mod backup4_tests {
         assert!(pin_snapshot_in_job_dir(&job.job_dir(), "..").is_err());
         assert!(pin_snapshot_in_job_dir(&job.job_dir(), ".partial-x").is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod backup5_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    fn temp(tag: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("crabby-backup5-{}-{tag}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dotdot_after_symlink_containment_refuses() {
+        let dir = temp("dotdot-link");
+        let src = dir.join("src");
+        let deep = dir.join("deep");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&deep).unwrap();
+        // link -> deep; link/../src/backups resolves inside src.
+        std::os::unix::fs::symlink(&deep, dir.join("link")).unwrap();
+        let job = BackupJob::new("Docs", vec![src.clone()], dir.join("link/../src/backups"));
+        assert!(
+            job.validate().is_err(),
+            "destination inside source via link/.."
+        );
+        // Signing seed through the same spelling.
+        let mut job2 = BackupJob::new("Docs", vec![src], dir.join("dest"));
+        job2.signing_key_file = Some(dir.join("link/../src/seed.txt"));
+        assert!(job2.validate().is_err(), "seed inside source via link/..");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn png_zero_width_huge_height_refuses() {
+        assert!(encode_png_argb(&[], 0, u32::MAX).is_empty());
+        assert!(encode_png_argb(&[], u32::MAX, 0).is_empty());
+    }
+
+    #[test]
+    fn secret_shape_labels_refuse() {
+        assert!(looks_like_secret_material(&"ab".repeat(32)));
+        assert!(looks_like_secret_material(
+            "ABCD EFGH IJKL MNOP QRST UVWX YZ12 3456"
+        ));
+        assert!(looks_like_secret_material("bearer\tabcdef"));
+        assert!(!looks_like_secret_material("Home documents"));
+        assert!(!looks_like_secret_material("/mnt/backup/home-docs"));
+        assert!(crate::recovery_kit::validate_fingerprint(&"ab".repeat(32)).is_err());
+        assert!(crate::recovery_kit::RecoveryKitPlan::new(
+            "docs",
+            "ABCD EFGH IJKL MNOP QRST UVWX YZ12 3456",
+            "/mnt/backup",
+            "ab12 cd34 ef56 7890",
+            crate::recovery_kit::EscrowChoice::PrintOnly,
+            1,
+            1,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn planning_hostile_span_bounded_and_latest_honest() {
+        let mut job = BackupJob::new("Docs", vec![PathBuf::from("/src")], PathBuf::from("/dest"));
+        job.schedule = Schedule::Hourly;
+        let a = crate::planning::assess_job(&job, Some(0), u64::MAX - 3600, 0);
+        assert!(a.missed_count_capped);
+        assert_eq!(a.missed_occurrences, crate::planning::MAX_COUNTED_MISSED);
+        // Latest hourly occurrence <= now.
+        assert_eq!(a.latest_missed_unix, Some((u64::MAX - 3600) / 3600 * 3600));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hooks_and_catalog_symlink_refuse() {
+        let dir = temp("hooks-link");
+        let real = dir.join("real");
+        fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, dir.join("link")).unwrap();
+        let book = crate::hooks::HooksBook::default();
+        assert!(crate::hooks::save_hooks(&dir.join("link"), &book).is_err());
+        // Catalog through symlinked snapshots/.
+        let job_dir = dir.join("job");
+        fs::create_dir_all(&job_dir).unwrap();
+        std::os::unix::fs::symlink(&real, job_dir.join("snapshots")).unwrap();
+        assert!(crate::catalog_search::load_job_manifests(&job_dir).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_break_fabricated_plan_refuses() {
+        let dir = temp("lock-fab");
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, "keep me").unwrap();
+        let plan = crate::lock::LockBreakPlan {
+            job_dir: dir.clone(),
+            entries: vec![crate::lock::LockBreakEntry {
+                path: victim.clone(),
+                raw: "keep me".into(),
+                owner: None,
+            }],
+        };
+        assert!(crate::lock::execute_lock_break(&plan).is_err());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_record_extras_recordable() {
+        let rec = crate::verify_schedule::IntegrityRecord {
+            at_unix: 10,
+            snapshot_id: "20260101-000000".into(),
+            tier: crate::verify_schedule::VerifyTier::FullHash,
+            healthy: false,
+            checked_files: 1,
+            failures: 10,
+        };
+        assert!(rec.validate().is_ok());
     }
 }

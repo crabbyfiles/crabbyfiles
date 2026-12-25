@@ -150,17 +150,32 @@ pub fn assess_job(
     let mut latest = None;
     let mut capped = false;
     let mut cursor = last;
+    let mut jumped = false;
     while let Some(next) = job.schedule.next_after(cursor) {
         if next > now_unix {
             break;
         }
         if missed >= MAX_COUNTED_MISSED {
-            // Count is capped, but latest/overdue must stay
-            // honest: keep advancing to the most recent
-            // occurrence without storing them all. The loop
-            // is bounded by schedule density; hourly over a
-            // century is ~876k cheap iterations.
             capped = true;
+            if !jumped {
+                // Hostile spans (last=0, now=u64::MAX, hourly)
+                // must not iterate every occurrence (backup5):
+                // jump to just before now by more than one
+                // maximum period, then walk the last few.
+                jumped = true;
+                let window = match job.schedule {
+                    crate::Schedule::Hourly => 2 * 3600,
+                    crate::Schedule::Daily { .. } => 2 * 86_400,
+                    crate::Schedule::Weekly { .. } => 8 * 86_400,
+                    crate::Schedule::Monthly { .. } => 40 * 86_400,
+                    crate::Schedule::Manual => 0,
+                };
+                let target = now_unix.saturating_sub(window);
+                if target > cursor {
+                    cursor = target;
+                    continue;
+                }
+            }
             latest = Some(next);
             cursor = next;
             continue;

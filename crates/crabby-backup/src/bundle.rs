@@ -96,6 +96,10 @@ pub struct BundleInfo {
     /// sidecar is unsigned. Invalid signatures never reach
     /// here — inspect/import refuse them.
     pub signature: SignatureVerdict,
+    /// SHA-256 of the exact manifest bytes in the bundle.
+    /// Approval binding (backup5): counts/sizes alone let a
+    /// same-shape swapped bundle import unreviewed content.
+    pub manifest_sha256: String,
 }
 
 /// Trust policy for bundle inspect/plan/import (Leap-24).
@@ -139,6 +143,9 @@ impl BundleInfo {
             crate::human_bytes(self.content_bytes),
             crate::human_bytes(self.stored_bytes),
             self.signature.label(),
+        ) + &format!(
+            ", manifest sha256 {}",
+            self.manifest_sha256.chars().take(16).collect::<String>()
         )
     }
 }
@@ -351,6 +358,7 @@ pub fn export_bundle(snapshot_dir: &Path, out_path: &Path) -> Result<BundleInfo>
                 content_bytes: manifest.total_bytes(),
                 stored_bytes: stored,
                 signature,
+                manifest_sha256: hex(&foundation::crypto::sha256(manifest_text.as_bytes())),
             })
         }
         Err(e) => {
@@ -376,6 +384,10 @@ struct BundleReader {
 
 impl BundleReader {
     fn open(path: &Path) -> Result<Self> {
+        // Plain open is deliberate: streamed/FIFO bundles are
+        // supported, and import re-validates every record
+        // against the inspected manifest (manifest_sha256
+        // binds approval at the agent layer, backup5).
         let mut inner = std::io::BufReader::new(
             fs::File::open(path)
                 .map_err(|e| BackupError::NotFound(format!("bundle {}: {e}", path.display())))?,
@@ -635,6 +647,7 @@ fn inspect_bundle_full(
         content_bytes: manifest.total_bytes(),
         stored_bytes: stored,
         signature,
+        manifest_sha256: hex(&foundation::crypto::sha256(manifest_text.as_bytes())),
     };
     Ok((manifest, info, signature_text))
 }

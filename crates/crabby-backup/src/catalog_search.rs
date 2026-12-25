@@ -584,6 +584,21 @@ fn pattern_matches_lower(pattern: &str, path: &str) -> bool {
 /// Symlinked and dot-prefixed entries are skipped, matching
 /// `list_snapshots` (a symlinked snapshot is never trusted).
 pub fn load_job_manifests(job_dir: &Path) -> Result<Vec<crate::SnapshotManifest>, String> {
+    // A symlinked job/snapshots tree is a foreign catalog
+    // (backup5); refuse rather than present it as this job's.
+    for dir in [job_dir, &job_dir.join("snapshots")] {
+        match fs::symlink_metadata(dir) {
+            Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+            Ok(_) => {
+                return Err(format!(
+                "cannot search catalog: {} is not a real directory; refusing a redirected catalog",
+                dir.display()
+            ))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(format!("cannot search catalog: {}: {e}", dir.display())),
+        }
+    }
     let snapshots = job_dir.join("snapshots");
     let entries = match fs::read_dir(&snapshots) {
         Ok(entries) => entries,
@@ -597,7 +612,17 @@ pub fn load_job_manifests(job_dir: &Path) -> Result<Vec<crate::SnapshotManifest>
     };
     let mut manifests = Vec::new();
     let mut total_entries: usize = 0;
+    let mut scanned_entries: usize = 0;
     for entry in entries {
+        // Every entry counts toward the scan cap, including
+        // dotfiles/symlinks/junk that are skipped below.
+        scanned_entries += 1;
+        if scanned_entries > MAX_CATALOG_SNAPSHOTS.saturating_mul(4).saturating_add(64) {
+            return Err(
+                "cannot search catalog: too many entries in snapshots directory; refusing an unbounded scan"
+                    .into(),
+            );
+        }
         let entry = entry.map_err(|e| format!("cannot list snapshots: {e}"))?;
         let dir_name = entry.file_name().to_string_lossy().into_owned();
         if dir_name.starts_with('.') {

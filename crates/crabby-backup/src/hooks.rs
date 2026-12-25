@@ -1077,7 +1077,31 @@ pub fn load_hooks(dir: &Path) -> Result<Option<HooksBook>, String> {
 
 pub fn save_hooks(dir: &Path, book: &HooksBook) -> Result<PathBuf, String> {
     book.validate()?;
+    // Executable hook definitions must never land through a
+    // symlinked directory (backup5), and the encoded book must
+    // round-trip within its cap before anything is written.
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "hooks directory {} is not a real directory; refusing",
+                dir.display()
+            ));
+        }
+    }
+    let encoded = book.encode();
+    if encoded.len() > MAX_HOOKS_BYTES || HooksBook::decode(&encoded).is_err() {
+        return Err("hooks book does not round-trip within its size cap; refusing".into());
+    }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    if fs::symlink_metadata(dir)
+        .map(|m| m.file_type().is_symlink() || !m.is_dir())
+        .unwrap_or(true)
+    {
+        return Err(format!(
+            "hooks directory {} is not a real directory; refusing",
+            dir.display()
+        ));
+    }
     let path = hooks_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
         if meta.file_type().is_symlink() || !meta.is_file() {
@@ -1103,8 +1127,7 @@ pub fn save_hooks(dir: &Path, book: &HooksBook) -> Result<PathBuf, String> {
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(book.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {

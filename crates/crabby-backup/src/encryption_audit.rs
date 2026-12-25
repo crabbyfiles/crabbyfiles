@@ -37,13 +37,10 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     if text.chars().any(|c| c.is_control()) || crate::has_invisible_format(text) {
         return Err(format!("encryption audit {what} holds control characters"));
     }
-    let lower = text.to_ascii_lowercase();
-    for marker in ["password=", "token=", "secret=", "api_key=", "private key"] {
-        if lower.contains(marker) {
-            return Err(format!(
-                "encryption audit {what} carries {marker} material; refusing to store secrets"
-            ));
-        }
+    if crate::looks_like_secret_material(text) {
+        return Err(format!(
+            "encryption audit {what} looks like secret material; refusing to store secrets"
+        ));
     }
     Ok(())
 }

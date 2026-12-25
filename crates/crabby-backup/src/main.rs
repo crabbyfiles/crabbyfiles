@@ -15156,6 +15156,7 @@ mod backup3_gui_tests {
                     content_bytes: 0,
                     stored_bytes: 0,
                     signature: SignatureVerdict::Unsigned,
+                    manifest_sha256: "0".repeat(64),
                 },
                 job_dir: PathBuf::from("/tmp/x/docs"),
                 snapshot_dir: PathBuf::from("/tmp/x/docs/snapshots/20260101-000000"),

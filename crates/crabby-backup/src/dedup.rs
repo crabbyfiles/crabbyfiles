@@ -819,7 +819,8 @@ pub(crate) fn store_chunks(store: &Path) -> Result<(BTreeMap<String, u64>, Vec<S
             let name = entry.file_name().to_string_lossy().into_owned();
             let hash = format!("{fan_name}{name}");
             let md = fs::symlink_metadata(entry.path());
-            let ok = name.len() == 62
+            let ok = md.as_ref().map(|m| m.len()).unwrap_or(0) <= CHUNK_MAX_LEN as u64
+                && name.len() == 62
                 && name
                     .bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -872,7 +873,9 @@ pub fn plan_gc(job: &BackupJob) -> Result<GcPlan> {
         snapshots_scanned: scanned,
         referenced_chunks: referenced.len(),
         missing_referenced,
-        reclaimable_bytes: unreferenced.iter().map(|c| c.len).sum(),
+        reclaimable_bytes: unreferenced
+            .iter()
+            .fold(0u64, |acc, c| acc.saturating_add(c.len)),
         unreferenced,
         invalid_entries,
     })
@@ -926,7 +929,7 @@ pub fn execute_gc(job: &BackupJob, plan: &GcPlan) -> Result<GcReport> {
             Ok(md) if md.is_file() && !md.file_type().is_symlink() && md.len() == len => {
                 fs::remove_file(&path)?;
                 report.deleted_chunks += 1;
-                report.reclaimed_bytes += len;
+                report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(len);
             }
             // Changed since the fresh plan: keep it, say so.
             _ => report.kept_chunks += 1,
