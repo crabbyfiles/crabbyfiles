@@ -6,6 +6,24 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief cycle 2026-12-25 04:41 EST: parser/transaction hardening
+
+- Core: macOS plist entity declarations outside the internal subset
+  (after it closes, in a second subset, before it opens, inside other
+  markup declarations or nested DOCTYPEs) no longer declare entities.
+- Browser: legacy segmented letter/digit host spellings
+  (U+1CCD6..=U+1CCF9) canonicalize like their ASCII forms.
+- Mail: address-list resync recovers neighbours after unterminated
+  tag/angle material attached to a mailbox (#912 corpus, stays open).
+- Office: bibliography, figures index, and inspector books gain
+  whole-book validation; bibliography/figures/inspector/readability/
+  theme-variants/slide-master mutations are clone-and-commit, so a
+  refused mutation leaves the book unchanged.
+- Settings editor: fullwidth equals (U+FF1D) and colon (U+FF1A)
+  separators, unicode minus (U+2212) in numbers, VT/FF/NEL line
+  separators, internal whitespace in the `string list` kind, and
+  unicode-whitespace before scalar comments import correctly.
+
 ### Documentation: v0.2.0 download links (#1040)
 
 - Link directly to the published Windows, Linux, and macOS beta
