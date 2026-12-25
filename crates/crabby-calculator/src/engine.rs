@@ -80,16 +80,30 @@ impl AngleMode {
     }
     fn to_rad(self, v: f64) -> f64 {
         match self {
-            // Ratio first: `v * PI / 180` overflows for
-            // |v| > ~5.7e306 even though the radian value is
-            // comfortably finite (rad(1e308) ~ 1.7e306).
-            AngleMode::Deg => v * (std::f64::consts::PI / 180.0),
+            // Double-double pi/180: multiplying by the
+            // pre-rounded f64 factor was 1 ulp off the
+            // correctly rounded conversion in a large
+            // fraction of cases (proof33), and the DD
+            // product still cannot overflow before the
+            // result itself does (rad(1e308) ~ 1.7e306).
+            AngleMode::Deg => crate::numeric::Dd::from(v)
+                .mul(crate::numeric::Dd {
+                    hi: 0.017_453_292_519_943_295,
+                    lo: 2.948_652_270_870_168_7e-19,
+                })
+                .value(),
             AngleMode::Rad => v,
         }
     }
     fn from_rad(self, v: f64) -> f64 {
         match self {
-            AngleMode::Deg => v * (180.0 / std::f64::consts::PI),
+            // Double-double 180/pi, as in `to_rad`.
+            AngleMode::Deg => crate::numeric::Dd::from(v)
+                .mul(crate::numeric::Dd {
+                    hi: 57.295_779_513_082_32,
+                    lo: -1.987_849_567_057_628_3e-15,
+                })
+                .value(),
             AngleMode::Rad => v,
         }
     }
@@ -752,13 +766,14 @@ fn floored_mod(a: f64, b: f64) -> f64 {
 }
 
 /// Power with exact special cases, shared by `^` and `pow`:
-/// integer exponents go through repeated squaring
-/// (`1.1^2` is exactly `1.1 * 1.1`, where `powf` can land an
-/// ulp away), exponent 1/2 is `sqrt`, -1 is the reciprocal,
-/// and 0 is 1 even for a zero base. Everything else is
-/// `powf`, whose NaN/inf the callers map to typed errors —
-/// in particular `(-8)^(1/3)` stays a domain error; the real
-/// odd root is `nthroot`'s job.
+/// integer exponents go through double-double repeated
+/// squaring (`1.1^2` is exactly `1.1 * 1.1`, and `1.1^10`
+/// is correctly rounded where f64 `powi` landed an ulp
+/// away, proof33), exponent 1/2 is `sqrt`, -1 is the
+/// reciprocal, and 0 is 1 even for a zero base.
+/// Everything else is `powf`, whose NaN/inf the callers
+/// map to typed errors — in particular `(-8)^(1/3)` stays
+/// a domain error; the real odd root is `nthroot`'s job.
 fn pow_value(base: f64, exp: f64) -> f64 {
     if exp == 0.0 {
         1.0
@@ -771,7 +786,59 @@ fn pow_value(base: f64, exp: f64) -> f64 {
     } else if exp == -0.5 {
         1.0 / base.sqrt()
     } else if exp.fract() == 0.0 && exp.abs() <= 1024.0 {
-        base.powi(exp as i32)
+        if base == 0.0 {
+            // Signed zero / pole, as powi reported them.
+            return base.powi(exp as i32);
+        }
+        // DD squaring overflows its hi word exactly when
+        // the true power leaves f64 range by a wide
+        // margin; near the boundary the DD value still
+        // decides. A magnitude estimate far outside the
+        // range keeps powf's inf/0 classification.
+        let log2_mag = exp * base.abs().log2();
+        if !(-1100.0..=1100.0).contains(&log2_mag) {
+            return base.powf(exp);
+        }
+        use crate::numeric::Dd;
+        let mut e = (exp as i32).unsigned_abs();
+        // Reciprocal first for negative exponents, so
+        // 2^-1024 reaches its subnormal value instead of
+        // overflowing the positive power on the way.
+        let mut b = if exp < 0.0 {
+            Dd::from(1.0).div(Dd::from(base))
+        } else {
+            Dd::from(base)
+        };
+        let mut acc = Dd::from(1.0);
+        while e > 0 {
+            if e & 1 == 1 {
+                acc = acc.mul(b);
+            }
+            e >>= 1;
+            if e > 0 {
+                b = b.mul(b);
+            }
+        }
+        let value = acc.value();
+        if value.is_finite() {
+            value
+        } else if log2_mag > 1024.0 {
+            // True power past f64 range: signed infinity,
+            // never the NaN the overflowed DD hi/lo pair
+            // would otherwise report.
+            if base < 0.0 && (exp as i32) % 2 != 0 {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            }
+        } else {
+            // Underflow past the subnormals: signed zero.
+            if base < 0.0 && (exp as i32) % 2 != 0 {
+                -0.0
+            } else {
+                0.0
+            }
+        }
     } else if base == -1.0 && exp.fract() == 0.0 {
         // Parity is exact for every integer-valued f64
         // (past 2^53 every value is even).
@@ -817,7 +884,28 @@ fn trig_sin_cos(mode: AngleMode, x: f64) -> (f64, f64) {
             } else if r == 270.0 {
                 (-1.0, 0.0)
             } else {
-                mode.to_rad(r).sin_cos()
+                // Quadrant reduction (exact: r - 90*q is a
+                // Sterbenz subtraction) plus double-double
+                // radians and Taylor sin/cos, so exact
+                // degree angles keep their exact values:
+                // routing through the f64 radian value read
+                // sin(30) as 0.49999999999999994 and cos(60)
+                // as 0.5000000000000001 (proof33).
+                use crate::numeric::Dd;
+                let q = (r / 90.0).floor() as i32;
+                let rem = r - 90.0 * q as f64;
+                let rad = Dd::from(rem).mul(Dd {
+                    hi: 0.017_453_292_519_943_295,
+                    lo: 2.948_652_270_870_168_7e-19,
+                });
+                let (sin, cos) = rad.sin_cos();
+                let (sin, cos) = (sin.value(), cos.value());
+                match q {
+                    0 => (sin, cos),
+                    1 => (cos, -sin),
+                    2 => (-sin, -cos),
+                    _ => (-cos, sin),
+                }
             }
         }
     }
@@ -1112,8 +1200,8 @@ fn apply_function(name: &str, x: f64, mode: AngleMode) -> Result<f64, CalcError>
         "eta" => return applied_fn(name, x, crate::leap19::dirichlet_eta(x)),
         "ellipk" => return applied_fn(name, x, crate::leap19::elliptic_k(x)),
         "ellipe" => return applied_fn(name, x, crate::leap19::elliptic_e(x)),
-        "deg" => x * (180.0 / std::f64::consts::PI),
-        "rad" => x * (std::f64::consts::PI / 180.0),
+        "deg" => AngleMode::Deg.from_rad(x),
+        "rad" => AngleMode::Deg.to_rad(x),
         _ => return Err(CalcError::UnknownName(name.to_string())),
     };
     if v.is_nan() {
@@ -1450,6 +1538,7 @@ fn exact_sum(values: &[f64]) -> f64 {
 /// chunks so the scale factor itself never over/underflows.
 /// Exact unless the result overflows to infinity or underflows
 /// into the subnormals, where it rounds like hardware.
+#[cfg(test)]
 fn scalbn(v: f64, k: i32) -> f64 {
     let mut out = v;
     let mut rest = k;
@@ -1462,22 +1551,6 @@ fn scalbn(v: f64, k: i32) -> f64 {
         }
     }
     out
-}
-
-/// Decompose a finite non-zero value into `(mantissa, exp)`
-/// with `v = mantissa * 2^exp` and mantissa in [1, 2).
-fn frexp(v: f64) -> (f64, i32) {
-    debug_assert!(v.is_finite() && v != 0.0);
-    let bits = v.to_bits();
-    let exp_field = ((bits >> 52) & 0x7ff) as i32;
-    if exp_field == 0 {
-        // Subnormal: scale into the normal range first (exact
-        // for every subnormal), then decompose.
-        let (m, e) = frexp(v * f64::from_bits(1087u64 << 52));
-        return (m, e - 64);
-    }
-    let mantissa = f64::from_bits((bits & !(0x7ffu64 << 52)) | (1023u64 << 52));
-    (mantissa, exp_field - 1023)
 }
 
 /// Snap an approximate nth root to an exact integer root
@@ -1495,6 +1568,41 @@ fn exact_root(approx: f64, x: f64, n: f64) -> f64 {
     } else {
         approx
     }
+}
+
+/// 256-bit BigFloat of a finite f64, for the multi-arg
+/// functions whose exact result is a rational function of
+/// the represented inputs (product, pctchange, lerp,
+/// variance, rms, hypot, harmmean): f64 accumulation
+/// rounded at every step and landed ulps away from the
+/// correctly rounded value (proof33). Overflow past f64
+/// maps to signed infinity, which callers report as
+/// Overflow; underflow rounds through subnormals.
+const BF_PREC: usize = 256;
+
+fn bf(v: f64) -> Option<crate::leap14::BigFloat> {
+    crate::leap14::BigFloat::from_f64(v, BF_PREC)
+}
+
+fn bf_int(v: i64) -> Option<crate::leap14::BigFloat> {
+    crate::leap14::BigFloat::from_i64(v, BF_PREC)
+}
+
+fn bf_to_f64(v: &crate::leap14::BigFloat) -> f64 {
+    v.to_f64().unwrap_or(if v.signum() < 0 {
+        f64::NEG_INFINITY
+    } else {
+        f64::INFINITY
+    })
+}
+
+/// Positive nth root as exp(ln(x)/n) in double-double:
+/// powf(x, 1/n) amplified the f64 reciprocal's rounding
+/// by |ln x| (9.5e-15 relative off for a small index,
+/// proof33). Overflow/underflow classify as inf/0.
+fn nthroot_positive(x: f64, n: f64) -> f64 {
+    use crate::numeric::Dd;
+    Dd::from(x).ln().div(Dd::from(n)).exp_dd().value()
 }
 
 fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64, CalcError> {
@@ -1516,8 +1624,23 @@ fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64
                     "hypot takes at least 2 arguments".into(),
                 ));
             }
-            // f64::hypot is overflow-safe pairwise.
-            args.iter().copied().fold(0.0, f64::hypot)
+            // Exact sum of squares in BigFloat, one sqrt,
+            // one rounding: pairwise f64::hypot rounded at
+            // every fold (1 ulp off, proof33), and squares
+            // of huge/tiny arguments neither overflow nor
+            // underflow on the way.
+            let exact = (|| {
+                let mut sum = bf_int(0)?;
+                for &a in args {
+                    let a = bf(a)?;
+                    sum = sum.add(&a.mul(&a)?)?;
+                }
+                sum.sqrt()
+            })();
+            match exact {
+                Some(v) => bf_to_f64(&v),
+                None => args.iter().copied().fold(0.0, f64::hypot),
+            }
         }
         "gcd" | "lcm" => {
             if args.len() < 2 {
@@ -1578,7 +1701,12 @@ fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64
             } else if base == std::f64::consts::E {
                 x.ln()
             } else {
-                x.ln() / base.ln()
+                // Double-double ln ratio: f64 ln/ln rounded
+                // both logs first (1 ulp off, proof33), and
+                // a base near 1 needs the DD ln's exact
+                // argument reduction.
+                use crate::numeric::Dd;
+                Dd::from(x).ln().div(Dd::from(base).ln()).value()
             };
             // Exact powers come back exact: ln(8)/ln(2) and
             // ln(1000)/ln(10) land an ulp off 3, although 3
@@ -1616,7 +1744,7 @@ fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64
                     if n == 3.0 {
                         exact_root(x.cbrt(), x, n)
                     } else {
-                        exact_root(-((-x).powf(1.0 / n)), x, n)
+                        exact_root(-nthroot_positive(-x, n), x, n)
                     }
                 } else {
                     return Err(CalcError::Domain(
@@ -1630,7 +1758,7 @@ fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64
             } else if n == 3.0 {
                 exact_root(x.cbrt(), x, n)
             } else {
-                exact_root(x.powf(1.0 / n), x, n)
+                exact_root(nthroot_positive(x, n), x, n)
             }
         }
         "pow" => {
@@ -1647,17 +1775,16 @@ fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64
             // Exact summation: cancelling huge terms do not
             // swallow small ones (sum(1e308,-1e308,1) is 1),
             // subnormal terms survive (mean(5e-324,5e-324) is
-            // 5e-324, not 0 from dividing first), and the mean
-            // only divides first when the exact sum itself
+            // 5e-324, not 0 from dividing first), and the
+            // mean stays finite when the sum itself
             // overflows (mean(1e308,1e308) is 1e308).
-            let total = exact_sum(args);
             if name == "sum" {
-                total
-            } else if total.is_finite() {
-                total / args.len() as f64
+                exact_sum(args)
             } else {
-                let n = args.len() as f64;
-                exact_sum(&args.iter().map(|a| a / n).collect::<Vec<_>>())
+                // Correctly rounded mean: dividing the
+                // f64-rounded exact sum double-rounded
+                // (1 ulp off, proof33).
+                crate::numeric::exact_mean(args)
             }
         }
         "product" => {
@@ -1670,31 +1797,24 @@ fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64
                     0.0
                 }
             } else {
-                // Mantissa/exponent accumulation: intermediate
+                // BigFloat product: intermediate
                 // overflow/underflow that cancels back into
                 // range (product(1e308,10,1e-308) = 10) is
-                // computed, and exact products stay exact —
-                // the old log/exp route returned
-                // product(2,3) = 6.000000000000001 and was off
-                // by ~1e5 on product(123456789,987654321).
-                let mut sign = 1.0f64;
-                let mut mantissa = 1.0f64;
-                let mut exponent: i32 = 0;
-                for &a in args {
-                    if a < 0.0 {
-                        sign = -sign;
+                // computed, exact products stay exact, and
+                // the result is correctly rounded — f64
+                // mantissa accumulation rounded at every
+                // factor (1 ulp off, proof33).
+                let exact = (|| {
+                    let mut acc = bf_int(1)?;
+                    for &a in args {
+                        acc = acc.mul(&bf(a)?)?;
                     }
-                    let (m, e) = frexp(a.abs());
-                    mantissa *= m;
-                    exponent += e;
-                    if mantissa >= 2.0 {
-                        // Renormalise; mantissa < 4 here, so one
-                        // halving (exact) restores [1, 2).
-                        mantissa /= 2.0;
-                        exponent += 1;
-                    }
+                    Some(acc)
+                })();
+                match exact {
+                    Some(v) => bf_to_f64(&v),
+                    None => f64::INFINITY,
                 }
-                sign * scalbn(mantissa, exponent)
             }
         }
         "median" => {
@@ -1835,20 +1955,21 @@ fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64
             if old == 0.0 {
                 return Err(CalcError::Domain("pctchange from zero is undefined".into()));
             }
-            let diff = new - old;
-            if diff.is_finite() {
-                // Direct difference first: a 1-ulp change at
-                // 1e16 stays visible (dividing first would
-                // cancel it away).
-                diff / old.abs() * 100.0
-            } else {
-                // Opposite-signed extremes: the difference
-                // overflows although the percentage is small
-                // (pctchange(1e308, -1e308) is -200). Divide
-                // first only here, where the two terms add
-                // in magnitude instead of cancelling:
-                // (new - old)/|old| = new/|old| - sign(old).
-                (new / old.abs() - old.signum()) * 100.0
+            // BigFloat: (new - old) / |old| * 100 at the
+            // represented inputs, one rounding. The f64
+            // form rounded twice (1 ulp off, proof33), and
+            // the difference of opposite-signed extremes
+            // overflowed although the percentage is small
+            // (pctchange(1e308, -1e308) is -200).
+            let exact = (|| {
+                bf(new)?
+                    .sub(&bf(old)?)?
+                    .div(&bf(old.abs())?)?
+                    .mul(&bf_int(100)?)
+            })();
+            match exact {
+                Some(v) => bf_to_f64(&v),
+                None => f64::INFINITY,
             }
         }
         "lerp" => match args {
@@ -1858,21 +1979,21 @@ fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64
             [a, b, t] if a == b || *t == 0.0 => *a,
             [_, b, t] if *t == 1.0 => *b,
             [a, b, t] => {
-                // ScaledFloat: a*(1-t) + b*t overflowed in
-                // the cancelling terms (lerp(1,2,1e308) was
-                // -1e308 + inf = Overflow for a value that
-                // rounds to 1e308).
-                let v = crate::numeric::ScaledFloat::from_f64(*a)
-                    .mul(crate::numeric::ScaledFloat::from_f64(1.0 - t))
-                    .add(
-                        crate::numeric::ScaledFloat::from_f64(*b)
-                            .mul(crate::numeric::ScaledFloat::from_f64(*t)),
-                    );
-                v.to_f64().unwrap_or(if v.is_negative() {
-                    f64::NEG_INFINITY
-                } else {
-                    f64::INFINITY
-                })
+                // BigFloat a + (b - a) * t at the
+                // represented inputs, one rounding: the
+                // scaled-f64 form rounded 1 - t and every
+                // mantissa product (1 ulp off, proof33),
+                // and a*(1-t) + b*t overflowed in the
+                // cancelling terms (lerp(1,2,1e308) rounds
+                // to 1e308, not Overflow).
+                let exact = (|| {
+                    let a = bf(*a)?;
+                    a.add(&bf(*b)?.sub(&a)?.mul(&bf(*t)?)?)
+                })();
+                match exact {
+                    Some(v) => bf_to_f64(&v),
+                    None => f64::INFINITY,
+                }
             }
             _ => {
                 return Err(CalcError::WrongArity(format!(
@@ -1882,46 +2003,43 @@ fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64
             }
         },
         "variance" | "var" | "stdev" | "sd" => {
-            // Population variance/sd. Scale by a power of two
-            // (exact) based on the largest magnitude *before*
-            // forming deviations: the old deviation-based
-            // scale itself overflowed for three huge values
-            // (stdev(1.7e308,-1.7e308,1.7e308): the deviation
-            // of the negative value from the mean is -inf, so
-            // the scale was inf and the result NaN, although
-            // the true stdev ~1.6e308 is finite).
-            let max_abs = args.iter().map(|a| a.abs()).fold(0.0f64, f64::max);
-            if max_abs == 0.0 {
-                0.0
-            } else {
-                let (_, scale_exp) = frexp(max_abs);
-                let scaled: Vec<f64> = args.iter().map(|a| scalbn(*a, -scale_exp)).collect();
-                let n = args.len() as f64;
-                // Pivot on an actual input before forming the
-                // mean: the rounded mean can differ by 1 ulp
-                // from every identical input, and squaring
-                // that ulp at huge exponent fabricated
-                // dispersion (variance of five copies of
-                // f64::MAX read Overflow, stdev ~2e292).
-                // Deviations from the pivot are exact for
-                // identical/adjacent values.
-                let pivot = scaled[0];
-                let deviations: Vec<f64> = scaled.iter().map(|a| a - pivot).collect();
-                let mean_dev = exact_sum(&deviations) / n;
-                let scaled_var = exact_sum(
-                    &deviations
-                        .iter()
-                        .map(|d| (d - mean_dev).powi(2))
-                        .collect::<Vec<_>>(),
-                ) / n;
-                if name == "stdev" || name == "sd" {
-                    scalbn(scaled_var.sqrt(), scale_exp)
-                } else {
-                    // Chunked rescale: scale_exp * 2 can pass
-                    // the exponent range while the variance
-                    // itself is still finite.
-                    scalbn(scaled_var, scale_exp.saturating_mul(2))
+            // Population variance/sd in BigFloat, pivoting
+            // on an actual input: deviations from the pivot
+            // are exact for identical/adjacent huge values
+            // (variance of copies of f64::MAX is 0, not a
+            // fabricated dispersion from the rounded mean),
+            // squares neither overflow nor underflow on
+            // the way (stdev(1.7e308,-1.7e308,1.7e308) is
+            // finite), and the result is correctly rounded
+            // where scaled-f64 accumulation landed 1 ulp
+            // off (proof33). Variance past f64 range is
+            // honestly infinite (Overflow at the caller).
+            let exact = (|| {
+                let pivot = bf(args[0])?;
+                let mut deviations = Vec::with_capacity(args.len());
+                let mut sum = bf_int(0)?;
+                for &a in args {
+                    let d = bf(a)?.sub(&pivot)?;
+                    sum = sum.add(&d)?;
+                    deviations.push(d);
                 }
+                let n = bf_int(args.len() as i64)?;
+                let mean_dev = sum.div(&n)?;
+                let mut sq = bf_int(0)?;
+                for d in &deviations {
+                    let centred = d.sub(&mean_dev)?;
+                    sq = sq.add(&centred.mul(&centred)?)?;
+                }
+                let var = sq.div(&n)?;
+                if name == "stdev" || name == "sd" {
+                    var.sqrt()
+                } else {
+                    Some(var)
+                }
+            })();
+            match exact {
+                Some(v) => bf_to_f64(&v),
+                None => f64::INFINITY,
             }
         }
         "mode" => {
@@ -1947,22 +2065,18 @@ fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64
             if args.contains(&0.0) {
                 0.0
             } else {
-                // Mantissa/exponent route: exact for powers of
-                // two (geomean(2,8) is 4) and subnormals
-                // survive (geomean(5e-324,5e-324) is 5e-324,
-                // where exp(mean(ln)) underflows to 0).
-                let mut mantissa_prod = 1.0f64;
-                let mut exponent_sum: i64 = 0;
+                // Double-double log mean: mantissa-product
+                // plus powf rounded at every factor (1 ulp
+                // off, proof33); DD logs keep subnormals
+                // (geomean(5e-324,5e-324) is 5e-324, where
+                // f64 exp(mean(ln)) underflows to 0) and
+                // exact powers of two exact.
+                use crate::numeric::Dd;
+                let mut sum = Dd::from(0.0);
                 for &a in args {
-                    let (m, e) = frexp(a);
-                    mantissa_prod *= m;
-                    exponent_sum += e as i64;
+                    sum = sum.add(Dd::from(a).ln());
                 }
-                let n = args.len() as i64;
-                let root = mantissa_prod.powf(1.0 / n as f64);
-                let q = exponent_sum.div_euclid(n);
-                let r = exponent_sum.rem_euclid(n);
-                scalbn(root * (2.0f64).powf(r as f64 / n as f64), q as i32)
+                sum.div_f64(args.len() as f64).exp_dd().value()
             }
         }
         "harmmean" => {
@@ -1971,42 +2085,51 @@ fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64
                     "harmmean is undefined when a value is zero".into(),
                 ));
             }
-            // Scale reciprocals by the smallest-magnitude
-            // value: 1/a overflows for subnormal a, turning
-            // harmmean(5e-324,5e-324) into n/inf = 0.
-            // harmmean = n*s / sum(s/a) with s that value.
-            // Neither association is safe in plain f64: when
-            // reciprocals nearly cancel at subnormal scale
-            // (harmmean(5e-324,-5e-324,1) = 3), n / recip_sum
-            // overflows before rescaling by s; but s /
-            // recip_sum underflows for harmmean(5e-324,
-            // 5e-324). Scaled arithmetic decides overflow
-            // only on the true result.
-            let s = *args
-                .iter()
-                .min_by(|a, b| a.abs().total_cmp(&b.abs()))
-                .unwrap_or(&1.0);
-            let recip_sum = exact_sum(&args.iter().map(|a| s / a).collect::<Vec<_>>());
-            if recip_sum == 0.0 {
-                return Err(CalcError::Domain(
-                    "harmmean is undefined when reciprocals cancel".into(),
-                ));
+            // BigFloat n / sum(1/a) at the represented
+            // inputs: reciprocals of subnormals do not
+            // overflow (harmmean(5e-324,5e-324) is
+            // 5e-324), near-cancelling reciprocals keep
+            // their exact sum (harmmean(5e-324,-5e-324,1)
+            // is 3), overflow is decided on the true
+            // result with its sign, and the value is
+            // correctly rounded where rounded-reciprocal
+            // summation landed 1 ulp off (proof33).
+            let exact = (|| {
+                let mut sum = bf_int(0)?;
+                for &a in args {
+                    sum = sum.add(&bf(a)?.reciprocal()?)?;
+                }
+                if sum.is_zero() {
+                    return None;
+                }
+                bf_int(args.len() as i64)?.div(&sum)
+            })();
+            match exact {
+                Some(v) => bf_to_f64(&v),
+                None => {
+                    return Err(CalcError::Domain(
+                        "harmmean is undefined when reciprocals cancel".into(),
+                    ));
+                }
             }
-            crate::numeric::ScaledFloat::from_f64(args.len() as f64)
-                .mul(crate::numeric::ScaledFloat::from_f64(s))
-                .div(crate::numeric::ScaledFloat::from_f64(recip_sum))
-                .to_f64()
-                .unwrap_or(f64::INFINITY)
         }
         "rms" => {
-            let scale = args.iter().map(|a| a.abs()).fold(0.0f64, f64::max);
-            if scale == 0.0 {
-                0.0
-            } else {
-                let n = args.len() as f64;
-                scale
-                    * (exact_sum(&args.iter().map(|a| (a / scale).powi(2)).collect::<Vec<_>>()) / n)
-                        .sqrt()
+            // BigFloat sqrt(mean of squares), one
+            // rounding: scaled-f64 squares rounded at
+            // every term (1 ulp off, proof33), and huge
+            // or subnormal arguments neither overflow nor
+            // underflow through their squares.
+            let exact = (|| {
+                let mut sum = bf_int(0)?;
+                for &a in args {
+                    let a = bf(a)?;
+                    sum = sum.add(&a.mul(&a)?)?;
+                }
+                sum.div(&bf_int(args.len() as i64)?)?.sqrt()
+            })();
+            match exact {
+                Some(v) => bf_to_f64(&v),
+                None => f64::INFINITY,
             }
         }
         // Leap-18/19/20 two/three-argument functions. Degree
@@ -2608,6 +2731,49 @@ fn erfc_nonneg(x: f64) -> f64 {
         // True value is below half the smallest subnormal
         // (and x*x would overflow for huge x).
         return 0.0;
+    }
+    if x <= 8.0 {
+        // The same continued fraction in double-double:
+        // the f64 form carried 1.9e-15..2.4e-15 relative
+        // error just past the series switch (proof33).
+        // Past x = 8 the f64 form below is already within
+        // ~1 ulp and its split exponential keeps subnormal
+        // results rounding once.
+        use crate::numeric::Dd;
+        let xd = Dd::from(x);
+        let big_x = xd.mul(xd);
+        let tiny = Dd::from(1e-300);
+        let mut b = big_x.add(Dd::from(0.5));
+        let mut c = Dd::from(1.0).div(tiny);
+        let mut d = Dd::from(1.0).div(b);
+        let mut h = d;
+        for i in 1..=1000u32 {
+            let i = i as f64;
+            // -i*(i - 1/2) formed in DD: the f64 product
+            // rounds once i is large.
+            let an = Dd::from(i).mul(Dd::from(i).sub(Dd::from(0.5))).neg();
+            b = b.add(Dd::from(2.0));
+            d = an.mul(d).add(b);
+            if d.hi.abs() < 1e-300 {
+                d = tiny;
+            }
+            c = b.add(an.div(c));
+            if c.hi.abs() < 1e-300 {
+                c = tiny;
+            }
+            d = Dd::from(1.0).div(d);
+            let delta = d.mul(c);
+            h = h.mul(delta);
+            if delta.sub(Dd::from(1.0)).hi.abs() < 1e-32 {
+                break;
+            }
+        }
+        // exp(-x^2) * x/sqrt(pi) * h, all in DD.
+        let inv_sqrt_pi = Dd {
+            hi: 0.564_189_583_547_756_3,
+            lo: 7.667_729_806_582_94e-18,
+        };
+        return big_x.neg().exp_dd().mul(xd).mul(inv_sqrt_pi).mul(h).value();
     }
     // Continued fraction for Q(a, X) at a = 1/2, X = x^2:
     // erfc(x) = exp(-x^2) * x/sqrt(pi) * h.

@@ -267,17 +267,14 @@ fn exponent_of(v: f64) -> i32 {
     }
 }
 
-/// Mean of finite values, always finite: when the plain sum
-/// overflows (e.g. [1e308, 1e308]) each term is divided by the
-/// count first, which bounds every partial sum by max |value|.
+/// Mean of finite values, always finite and correctly
+/// rounded (see `exact_mean`).
 fn stable_mean(values: &[f64]) -> f64 {
-    let sum = compensated_sum(values);
-    if sum.is_finite() {
-        sum / values.len() as f64
-    } else {
-        let n = values.len() as f64;
-        compensated_sum(&values.iter().map(|v| v / n).collect::<Vec<_>>())
-    }
+    // Correctly rounded exact mean: dividing the
+    // f64-rounded exact sum double-rounded (1 ulp off,
+    // proof33), and the mean stays finite when the sum
+    // itself overflows ([1e308, 1e308] means 1e308).
+    crate::numeric::exact_mean(values)
 }
 
 /// Deviations from the mean, scaled by a power of two,
@@ -328,18 +325,60 @@ pub fn summarize(values: &[f64]) -> Option<Summary> {
     let count = values.len();
     let sum = compensated_sum(values);
     let mean = stable_mean(values);
-    let (devs, exp) = scaled_deviations(values);
-    let sq_scaled: f64 = devs.iter().map(|d| d * d).sum();
-    let stdev_population = scalbn((sq_scaled / count as f64).sqrt(), exp);
+    // Squared deviations summed in double-double around
+    // a pivot, scaled by a power of two: plain f64
+    // summation rounded at every term and variance was
+    // then reported as stdev^2, another rounding (mean
+    // 1 ulp, variance 2 ulp, stdev 1 ulp off on the
+    // proof33 dataset). Deviations from the pivot are
+    // exact for identical/adjacent huge values, so a
+    // tight cluster at 1e308 keeps its true dispersion.
+    use crate::numeric::Dd;
+    let scale_base = values.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    let exp = if scale_base == 0.0 {
+        0
+    } else {
+        exponent_of(scale_base) + 1
+    };
+    let reference = scalbn(values[0], -exp);
+    let shifted: Vec<Dd> = values
+        .iter()
+        .map(|v| Dd::from(scalbn(*v, -exp)).sub(Dd::from(reference)))
+        .collect();
+    let centre = shifted
+        .iter()
+        .fold(Dd::from(0.0), |acc, d| acc.add(*d))
+        .div_f64(count as f64);
+    let sq_scaled = shifted.iter().fold(Dd::from(0.0), |acc, d| {
+        let dev = d.sub(centre);
+        acc.add(dev.mul(dev))
+    });
+    let var_scaled = |denominator: f64| sq_scaled.div_f64(denominator);
+    let stdev_population = scalbn(var_scaled(count as f64).sqrt().value(), exp);
     let stdev_sample = if count > 1 {
-        Some(scalbn((sq_scaled / (count - 1) as f64).sqrt(), exp))
+        Some(scalbn(var_scaled((count - 1) as f64).sqrt().value(), exp))
     } else {
         None
     };
-    // Variance is stdev^2 and honestly overflows to infinity
-    // when the true variance exceeds f64 range.
-    let variance_population = stdev_population * stdev_population;
-    let variance_sample = stdev_sample.map(|sd| sd * sd);
+    // Variance honestly overflows to infinity when the
+    // true variance exceeds f64 range; forming it from
+    // the scaled DD value (not stdev^2) keeps it
+    // correctly rounded when it does fit.
+    let variance_of = |denominator: f64| {
+        let scaled = var_scaled(denominator).value();
+        let v = scalbn(scalbn(scaled, exp), exp);
+        if v.is_finite() || scaled == 0.0 {
+            v
+        } else {
+            f64::INFINITY
+        }
+    };
+    let variance_population = variance_of(count as f64);
+    let variance_sample = if count > 1 {
+        Some(variance_of((count - 1) as f64))
+    } else {
+        None
+    };
     // Modes: longest runs in the sorted data.
     let mut modes = Vec::new();
     let mut best = 1usize;
@@ -1573,10 +1612,6 @@ pub fn weighted_mean(values: &[f64], weights: &[f64]) -> Option<f64> {
     {
         return None;
     }
-    // Scale weights by their max and values by their max
-    // magnitude before multiplying: the weighted mean lies
-    // within [min, max] of the values, so neither huge weights
-    // nor huge values may overflow it into inf/NaN.
     let w_max = weights.iter().fold(0.0f64, |m, w| m.max(*w));
     if w_max <= 0.0 {
         return None;
@@ -1585,20 +1620,25 @@ pub fn weighted_mean(values: &[f64], weights: &[f64]) -> Option<f64> {
     if v_max == 0.0 {
         return Some(0.0);
     }
-    // Exact (compensated) summation of the scaled terms:
-    // in input order [1, 1e308, -1e308] scaled to
-    // [1e-308, 1, -1], and the 1e-308 was absorbed by the
-    // 1 before the -1 cancelled it, reporting mean 0
-    // instead of 1/3.
-    let terms: Vec<f64> = values
-        .iter()
-        .zip(weights.iter())
-        .map(|(v, w)| (v / v_max) * (w / w_max))
-        .collect();
-    let scaled_weights: Vec<f64> = weights.iter().map(|w| w / w_max).collect();
-    let num = compensated_sum(&terms);
-    let den = compensated_sum(&scaled_weights);
-    let result = v_max * (num / den);
+    // Scale values and weights by powers of two (exact)
+    // and accumulate in double-double: the weighted mean
+    // lies within [min, max] of the values, so neither
+    // huge weights nor huge values may overflow it into
+    // inf/NaN, cancelling terms keep their exact sum
+    // ([1, 1e308, -1e308] with unit weights means 1/3,
+    // not 0), and no term rounds before the final
+    // division (proof33).
+    use crate::numeric::Dd;
+    let ev = exponent_of(v_max) + 1;
+    let ew = exponent_of(w_max) + 1;
+    let mut num = Dd::from(0.0);
+    let mut den = Dd::from(0.0);
+    for (v, w) in values.iter().zip(weights.iter()) {
+        let w_scaled = scalbn(*w, -ew);
+        num = num.add(Dd::from(scalbn(*v, -ev)).mul(Dd::from(w_scaled)));
+        den = den.add(Dd::from(w_scaled));
+    }
+    let result = scalbn(num.div(den).value(), ev);
     result.is_finite().then_some(result)
 }
 
@@ -1660,7 +1700,9 @@ pub fn geometric_mean(values: &[f64]) -> Option<f64> {
     for v in values {
         sum = sum.add(Dd::from(*v).ln());
     }
-    Some(sum.div_f64(values.len() as f64).exp())
+    // exp_dd, not the f64 exp: the latter dropped the
+    // log sum's low word (1 ulp off, proof33).
+    Some(sum.div_f64(values.len() as f64).exp_dd().value())
 }
 
 /// Harmonic mean; `None` unless every value is positive.
@@ -1674,8 +1716,21 @@ pub fn harmonic_mean(values: &[f64]) -> Option<f64> {
     // Scale by the minimum: 1/v overflows for subnormal v
     // (giving a false 0 mean), while min/v stays in (0, 1].
     let min = values.iter().fold(f64::INFINITY, |m, v| m.min(*v));
-    let scaled: f64 = values.iter().map(|v| min / v).sum();
-    Some(min * (values.len() as f64 / scaled))
+    // Double-double reciprocal sum and final division:
+    // plain f64 summation rounded at every term.
+    use crate::numeric::Dd;
+    let scaled = values.iter().fold(Dd::from(0.0), |acc, v| {
+        acc.add(Dd::from(min).div(Dd::from(*v)))
+    });
+    // Divide before multiplying by min: min * n itself
+    // overflows for [1e308, 1e308], whose harmonic mean
+    // is 1e308.
+    Some(
+        Dd::from(values.len() as f64)
+            .div(scaled)
+            .mul(Dd::from(min))
+            .value(),
+    )
 }
 
 /// Business days (Mon-Fri) in `[from, to)`; negative when
@@ -2960,12 +3015,19 @@ pub fn root_mean_square(values: &[f64]) -> Option<f64> {
     if scale == 0.0 {
         return Some(0.0);
     }
-    let mean_sq: f64 = values
+    // Power-of-two scaling (exact) and double-double
+    // squares/sum/root: dividing by the max and summing
+    // in f64 rounded at every term (proof33).
+    use crate::numeric::Dd;
+    let exp = exponent_of(scale) + 1;
+    let mean_sq = values
         .iter()
-        .map(|v| (v / scale) * (v / scale))
-        .sum::<f64>()
-        / values.len() as f64;
-    let rms = scale * mean_sq.sqrt();
+        .fold(Dd::from(0.0), |acc, v| {
+            let scaled = Dd::from(scalbn(*v, -exp));
+            acc.add(scaled.mul(scaled))
+        })
+        .div_f64(values.len() as f64);
+    let rms = scalbn(mean_sq.sqrt().value(), exp);
     rms.is_finite().then_some(rms)
 }
 

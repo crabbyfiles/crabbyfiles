@@ -1782,17 +1782,38 @@ fn check_distribution(p: &[f64]) -> Option<()> {
     Some(())
 }
 
+/// Double-double log2 of a positive DD value. The
+/// entropy family below is formed in DD throughout:
+/// in f64, KL divergence subtracted entropy from
+/// cross-entropy and near-identical distributions read
+/// 9.6% low, JS 23% low through it, and mutual
+/// information of a near-independent joint 11% low
+/// (proof33).
+fn log2_dd(v: crate::numeric::Dd) -> crate::numeric::Dd {
+    use crate::numeric::Dd;
+    let ln2 = Dd {
+        hi: std::f64::consts::LN_2,
+        lo: 2.319_046_813_846_3e-17,
+    };
+    v.ln().div(ln2)
+}
+
+fn entropy_dd(p: &[f64]) -> crate::numeric::Dd {
+    use crate::numeric::Dd;
+    let mut h = Dd::from(0.0);
+    for &v in p {
+        if v > 0.0 {
+            h = h.sub(Dd::from(v).mul(log2_dd(Dd::from(v))));
+        }
+    }
+    h
+}
+
 /// Shannon entropy in bits. Zero-probability outcomes
 /// contribute nothing (the `0 log 0 = 0` convention).
 pub fn entropy_bits(p: &[f64]) -> Option<f64> {
     check_distribution(p)?;
-    let mut h = 0.0;
-    for &v in p {
-        if v > 0.0 {
-            h -= v * v.log2();
-        }
-    }
-    ok(h.max(0.0))
+    ok(entropy_dd(p).value().max(0.0))
 }
 
 /// Cross-entropy `H(p, q)` in bits; `None` when `q` assigns
@@ -1803,23 +1824,43 @@ pub fn cross_entropy_bits(p: &[f64], q: &[f64]) -> Option<f64> {
     if p.len() != q.len() {
         return None;
     }
-    let mut h = 0.0;
+    use crate::numeric::Dd;
+    let mut h = Dd::from(0.0);
     for (&pv, &qv) in p.iter().zip(q) {
         if pv > 0.0 {
             if qv == 0.0 {
                 return None;
             }
-            h -= pv * qv.log2();
+            h = h.sub(Dd::from(pv).mul(log2_dd(Dd::from(qv))));
         }
     }
-    ok(h)
+    ok(h.value())
+}
+
+fn kl_dd(p: &[f64], q: &[f64]) -> Option<crate::numeric::Dd> {
+    use crate::numeric::Dd;
+    let mut d = Dd::from(0.0);
+    for (&pv, &qv) in p.iter().zip(q) {
+        if pv > 0.0 {
+            if qv == 0.0 {
+                return None;
+            }
+            // Direct p*log2(p/q): cross-entropy minus
+            // entropy cancels catastrophically as q -> p.
+            d = d.add(Dd::from(pv).mul(log2_dd(Dd::from(pv)).sub(log2_dd(Dd::from(qv)))));
+        }
+    }
+    Some(d)
 }
 
 /// Kullback–Leibler divergence `D(p || q)` in bits (>= 0).
 pub fn kl_divergence_bits(p: &[f64], q: &[f64]) -> Option<f64> {
-    let cross = cross_entropy_bits(p, q)?;
-    let h = entropy_bits(p)?;
-    ok((cross - h).max(0.0))
+    check_distribution(p)?;
+    check_distribution(q)?;
+    if p.len() != q.len() {
+        return None;
+    }
+    ok(kl_dd(p, q)?.value().max(0.0))
 }
 
 /// Jensen–Shannon divergence in bits, in [0, 1].
@@ -1829,19 +1870,48 @@ pub fn js_divergence_bits(p: &[f64], q: &[f64]) -> Option<f64> {
     if p.len() != q.len() {
         return None;
     }
-    let m: Vec<f64> = p.iter().zip(q).map(|(a, b)| 0.5 * (a + b)).collect();
-    let d = 0.5 * kl_divergence_bits(p, &m)? + 0.5 * kl_divergence_bits(q, &m)?;
-    ok(d.clamp(0.0, 1.0))
+    // The midpoint distribution in DD: rounding it to
+    // f64 first perturbs both KL terms at exactly the
+    // scale JS measures when p and q are near-identical.
+    use crate::numeric::Dd;
+    let m: Vec<Dd> = p
+        .iter()
+        .zip(q)
+        .map(|(a, b)| Dd::from(*a).add(Dd::from(*b)).mul_f64(0.5))
+        .collect();
+    let kl_to_m = |dist: &[f64]| -> Option<Dd> {
+        let mut d = Dd::from(0.0);
+        for (&pv, &mv) in dist.iter().zip(&m) {
+            if pv > 0.0 {
+                if mv.hi == 0.0 {
+                    return None;
+                }
+                d = d.add(Dd::from(pv).mul(log2_dd(Dd::from(pv)).sub(log2_dd(mv))));
+            }
+        }
+        Some(d)
+    };
+    let d = kl_to_m(p)?.add(kl_to_m(q)?).mul_f64(0.5);
+    ok(d.value().clamp(0.0, 1.0))
 }
 
 /// Perplexity `2^H(p)`: the effective number of outcomes.
 pub fn perplexity(p: &[f64]) -> Option<f64> {
-    ok(2f64.powf(entropy_bits(p)?))
+    check_distribution(p)?;
+    // exp(H * ln 2) in DD, keeping the entropy's low word.
+    use crate::numeric::Dd;
+    let ln2 = Dd {
+        hi: std::f64::consts::LN_2,
+        lo: 2.319_046_813_846_3e-17,
+    };
+    ok(entropy_dd(p).mul(ln2).exp_dd().value())
 }
 
-/// Mutual information in bits from a joint distribution
-/// given as rows `joint[x][y]`.
-pub fn mutual_information_bits(joint: &[&[f64]]) -> Option<f64> {
+/// Marginals of a joint distribution in DD, with the
+/// joint itself validated (finite, non-negative, total
+/// mass ~1, rectangular and capped).
+fn joint_marginals(joint: &[&[f64]]) -> Option<(Vec<crate::numeric::Dd>, Vec<crate::numeric::Dd>)> {
+    use crate::numeric::Dd;
     if joint.is_empty() || joint.len() > 1024 {
         return None;
     }
@@ -1849,48 +1919,63 @@ pub fn mutual_information_bits(joint: &[&[f64]]) -> Option<f64> {
     if cols == 0 || cols > 1024 || joint.iter().any(|r| r.len() != cols) {
         return None;
     }
-    let mut px = vec![0.0; joint.len()];
-    let mut py = vec![0.0; cols];
-    let mut total = 0.0;
+    let mut px = vec![Dd::from(0.0); joint.len()];
+    let mut py = vec![Dd::from(0.0); cols];
+    let mut total = Dd::from(0.0);
     for (i, row) in joint.iter().enumerate() {
         for (j, &v) in row.iter().enumerate() {
             if !finite(v) || v < 0.0 {
                 return None;
             }
-            px[i] += v;
-            py[j] += v;
-            total += v;
+            px[i] = px[i].add(Dd::from(v));
+            py[j] = py[j].add(Dd::from(v));
+            total = total.add(Dd::from(v));
         }
     }
-    if (total - 1.0).abs() > 1e-6 {
+    if (total.value() - 1.0).abs() > 1e-6 {
         return None;
     }
-    let mut mi = 0.0;
+    Some((px, py))
+}
+
+/// Mutual information in bits from a joint distribution
+/// given as rows `joint[x][y]`.
+pub fn mutual_information_bits(joint: &[&[f64]]) -> Option<f64> {
+    use crate::numeric::Dd;
+    let (px, py) = joint_marginals(joint)?;
+    let mut mi = Dd::from(0.0);
     for (i, row) in joint.iter().enumerate() {
         for (j, &v) in row.iter().enumerate() {
             if v > 0.0 {
-                // Log-difference form: px*py underflowed to
-                // 0 for a 1e-200 cell, making the ratio
-                // infinite and refusing a ~0-bit result.
-                mi += v * (v.ln() - px[i].ln() - py[j].ln()) / std::f64::consts::LN_2;
+                // Log-difference form in DD: px*py
+                // underflowed to 0 for a 1e-200 cell, and
+                // f64 marginals/logs read a near-independent
+                // joint 11% low (proof33).
+                mi = mi.add(
+                    Dd::from(v).mul(log2_dd(Dd::from(v)).sub(log2_dd(px[i])).sub(log2_dd(py[j]))),
+                );
             }
         }
     }
-    ok(mi.max(0.0))
+    ok(mi.value().max(0.0))
 }
 
-/// Conditional entropy `H(X|Y) = H(X,Y) - H(Y)` in bits from
-/// a joint distribution given as rows `joint[x][y]`.
+/// Conditional entropy `H(X|Y)` in bits from a joint
+/// distribution given as rows `joint[x][y]`, formed
+/// directly as -sum joint*log2(joint / py) in DD rather
+/// than H(X) - I(X;Y) in f64.
 pub fn conditional_entropy_bits(joint: &[&[f64]]) -> Option<f64> {
-    let mi = mutual_information_bits(joint)?;
-    let mut px = vec![0.0; joint.len()];
-    for (i, row) in joint.iter().enumerate() {
-        px[i] = row.iter().sum();
+    use crate::numeric::Dd;
+    let (_px, py) = joint_marginals(joint)?;
+    let mut h = Dd::from(0.0);
+    for row in joint.iter() {
+        for (j, &v) in row.iter().enumerate() {
+            if v > 0.0 {
+                h = h.sub(Dd::from(v).mul(log2_dd(Dd::from(v)).sub(log2_dd(py[j]))));
+            }
+        }
     }
-    // Rows/cols with zero mass are fine for entropy_bits only
-    // if the marginal still sums to 1, which it does.
-    let hx = entropy_bits(&px)?;
-    ok((hx - mi).max(0.0))
+    ok(h.value().max(0.0))
 }
 
 /// Beta posterior for a Bernoulli rate.
