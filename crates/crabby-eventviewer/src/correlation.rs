@@ -71,6 +71,14 @@ fn sensitive_key(key: &str) -> bool {
         "secretkey",
         "encryptionkey",
         "connectionstring",
+        "passcode",
+        "sig",
+        "csrf",
+        "xsrf",
+        "totp",
+        "mfa",
+        "mnemonic",
+        "setcookie",
     ];
     if EXACT.contains(&normalized.as_str()) {
         return true;
@@ -97,6 +105,11 @@ fn sensitive_key(key: &str) -> bool {
         "otp",
         "dsn",
         "signature",
+        "passcode",
+        "sig",
+        "csrf",
+        "xsrf",
+        "totp",
     ];
     let mut segment = String::new();
     let mut prev_lower = false;
@@ -230,7 +243,7 @@ fn redact_sensitive(input: &str) -> String {
                 }
             }
             let mut sep_at = k;
-            while sep_at < bytes.len() && matches!(bytes[sep_at], b' ' | b'\t') {
+            while sep_at < bytes.len() && matches!(bytes[sep_at], b' ' | b'\t' | b'\n' | b'\r') {
                 sep_at += 1;
             }
             let has_sep = sep_at < bytes.len()
@@ -238,7 +251,9 @@ fn redact_sensitive(input: &str) -> String {
                 && !(bytes[sep_at] == b':' && input[sep_at..].starts_with("://"));
             if !key.is_empty() && has_sep && sensitive_key(key) {
                 let mut value_at = sep_at + 1;
-                while value_at < bytes.len() && matches!(bytes[value_at], b' ' | b'\t') {
+                while value_at < bytes.len()
+                    && matches!(bytes[value_at], b' ' | b'\t' | b'\n' | b'\r')
+                {
                     value_at += 1;
                 }
                 if value_at < bytes.len()
@@ -248,6 +263,17 @@ fn redact_sensitive(input: &str) -> String {
                     out.push_str("<redacted>");
                     if matches!(bytes[value_at], b'"' | b'\'') {
                         i = quoted_value_end(input, value_at);
+                    } else if key.eq_ignore_ascii_case("cookie")
+                        || key.eq_ignore_ascii_case("set-cookie")
+                        || key.eq_ignore_ascii_case("setcookie")
+                    {
+                        // Cookie headers carry many name=value
+                        // pairs separated by ';': redacting only
+                        // the first pair leaked the rest.
+                        i = input[value_at..]
+                            .find('\n')
+                            .map(|at| value_at + at)
+                            .unwrap_or(input.len());
                     } else {
                         let end = bare_value_end(input, value_at);
                         let value = &input[value_at..end];
@@ -287,7 +313,11 @@ fn redact_sensitive(input: &str) -> String {
                     } else {
                         let end = bare_value_end(input, value_at);
                         let value = &input[value_at..end];
-                        let looks = lower_key == "bearer"
+                        // Capitalised bare Basic/Bearer: the next
+                        // token is a credential by construction,
+                        // even a short alphabetic one. Lowercase
+                        // "basic authentication failed" is prose.
+                        let looks = matches!(key, "Basic" | "Bearer")
                             || value.len() >= 8
                                 && (value.bytes().any(|b| b.is_ascii_digit())
                                     || value.bytes().any(|b| b.is_ascii_uppercase())
@@ -328,7 +358,9 @@ pub fn fingerprint(message: &str) -> String {
     let bounded = truncate_to(message, 16_384);
     let redacted = redact_sensitive(bounded);
     let mut pieces: Vec<String> = Vec::new();
-    let mut truncated = false;
+    // Scan-bound omission is truncation even when the retained
+    // fingerprint is short ("ok" + 16KiB spaces + more).
+    let mut truncated = bounded.len() < message.len();
     for (n, token) in redacted.split_whitespace().enumerate() {
         if n >= 128 {
             truncated = true;
@@ -376,8 +408,10 @@ fn is_opaque(s: &str) -> bool {
     s.len() >= 16
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/' | '='))
-        && s.chars().any(|c| c.is_ascii_digit())
-        && s.chars().any(|c| c.is_ascii_alphabetic())
+        && ((s.chars().any(|c| c.is_ascii_digit())
+            && s.chars().any(|c| c.is_ascii_alphabetic()))
+            // Long purely-alphabetic tokens are opaque too.
+            || (s.len() >= 24 && s.chars().all(|c| c.is_ascii_alphabetic())))
 }
 
 /// Placeholder for a value that is recognisably a path / IP /
@@ -617,6 +651,30 @@ pub struct GroupReport {
     pub truncated: bool,
 }
 
+/// Canonical provider identity: trimmed, case-folded, sanitized
+/// and capped, with a hash suffix when capped so providers
+/// differing only past the cap do not merge. Raw multi-MiB /
+/// control-bearing provider strings are never retained/cloned
+/// into group keys, counts or CSV.
+fn provider_identity(raw: &str) -> String {
+    let cleaned = crate::sanitize_log_text(raw.trim(), 256);
+    let folded = cleaned.to_ascii_lowercase();
+    if raw.trim().chars().count() > 256 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in raw.trim().bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        format!("{folded}#{hash:016x}")
+    } else {
+        folded
+    }
+}
+
+fn provider_display(raw: &str) -> String {
+    crate::sanitize_log_text(raw.trim(), 256)
+}
+
 /// Group events by (provider, fingerprint), most frequent first
 /// (ties: more severe, then fingerprint for determinism),
 /// reporting any cap truncation.
@@ -626,17 +684,21 @@ pub fn group_events_report(events: &[Event]) -> GroupReport {
     let mut map: BTreeMap<(String, String), EventGroup> = BTreeMap::new();
     for e in &events[..considered] {
         let fp = fingerprint(&e.message);
-        let key = (e.provider.clone(), fp.clone());
+        let key = (provider_identity(&e.provider), fp.clone());
         let g = map.entry(key).or_insert_with(|| EventGroup {
             fingerprint: fp.clone(),
-            provider: e.provider.clone(),
+            provider: provider_display(&e.provider),
             count: 0,
             max_level: e.level,
             first_seen: None,
             last_seen: None,
             // Example is exported in summaries: the sanitized,
             // redacted fingerprint, never raw message text.
-            example: crate::sanitize_log_text(&fp, 300),
+            example: if fp.len() > 300 && fp.ends_with("<truncated>") {
+                format!("{} <truncated>", truncate_to(&fp, 288).trim_end())
+            } else {
+                crate::sanitize_log_text(&fp, 300)
+            },
         });
         g.count += 1;
         g.max_level = g.max_level.max(e.level);
@@ -687,7 +749,7 @@ pub fn detect_bursts(
     if window_secs <= 0 || min_count == 0 {
         return Vec::new();
     }
-    let mut points: Vec<(i64, Level)> = events
+    let mut points: Vec<(i64, Level)> = events[..events.len().min(MAX_ANALYSED_EVENTS)]
         .iter()
         .filter(|e| e.level >= min_level)
         .filter_map(|e| plausible_epoch(e.sort_key).map(|t| (t, e.level)))
@@ -746,10 +808,12 @@ pub struct TimelineBucket {
 
 impl TimelineBucket {
     pub fn total(&self) -> usize {
-        self.counts.iter().sum()
+        // Public fields: crafted counts must saturate, not
+        // overflow-panic (debug) or wrap (release).
+        self.counts.iter().fold(0usize, |a, c| a.saturating_add(*c))
     }
     pub fn errors(&self) -> usize {
-        self.counts[Level::Error as usize] + self.counts[Level::Critical as usize]
+        self.counts[Level::Error as usize].saturating_add(self.counts[Level::Critical as usize])
     }
 }
 
@@ -773,12 +837,14 @@ pub struct TimelineReport {
 pub fn timeline_report(events: &[Event], bucket_secs: i64) -> TimelineReport {
     const MAX_BUCKETS: usize = 10_000;
     if bucket_secs <= 0 {
+        // Invalid config must not masquerade as "all events
+        // untimestamped": report it as dropped/truncated.
         return TimelineReport {
             buckets: Vec::new(),
-            untimestamped: events.len(),
-            dropped_events: 0,
+            untimestamped: 0,
+            dropped_events: events.len(),
             dropped_buckets: 0,
-            truncated: false,
+            truncated: true,
         };
     }
     let considered = events.len().min(MAX_ANALYSED_EVENTS);
@@ -846,7 +912,7 @@ pub fn correlate(events: &[Event]) -> CorrelationReport {
     let bursts = detect_bursts(considered, 300, 10, Level::Warn);
     let mut providers: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     for e in considered {
-        let entry = providers.entry(e.provider.clone()).or_default();
+        let entry = providers.entry(provider_identity(&e.provider)).or_default();
         entry.0 += 1;
         if e.level >= Level::Error {
             entry.1 += 1;
@@ -962,13 +1028,19 @@ impl CorrelationReport {
                 self.groups.len() - top
             ));
         }
-        for b in &self.bursts {
+        for b in self.bursts.iter().take(100) {
             out.push_str(&format!(
                 "burst: {} events at {}+ between {} and {}\n",
                 b.count,
                 b.peak_level.label(),
                 format_epoch_offset(b.start, 0, "UTC").unwrap_or_default(),
                 format_epoch_offset(b.end, 0, "UTC").unwrap_or_default()
+            ));
+        }
+        if self.bursts.len() > 100 {
+            out.push_str(&format!(
+                "… {} more burst(s) not shown\n",
+                self.bursts.len() - 100
             ));
         }
         out
@@ -1161,8 +1233,10 @@ mod tests {
         // One token far past the cap: output is at most 512
         // bytes (previously the whole token was processed and
         // returned, the >512 check only breaking afterwards).
+        // Long alphabetic token collapses as opaque, with the
+        // scan-bound truncation disclosed.
         let fp = fingerprint(&"a".repeat(100_000));
-        assert_eq!(fp.len(), 512);
+        assert_eq!(fp, "<opaque> <truncated>");
         // Multi-byte token: cap lands on a char boundary.
         let fp = fingerprint(&"€".repeat(100_000));
         assert!(fp.len() <= 512, "{}", fp.len());
@@ -1172,7 +1246,7 @@ mod tests {
             .chars()
             .all(|c| c == '€'));
         // Huge digit run still collapses to the placeholder.
-        assert_eq!(fingerprint(&"9".repeat(100_000)), "<n>");
+        assert_eq!(fingerprint(&"9".repeat(100_000)), "<n> <truncated>");
         // Many tokens likewise stay within the cap, separator
         // included.
         let fp = fingerprint(&"word ".repeat(10_000));
@@ -1198,10 +1272,14 @@ mod tests {
         // leading-space formula and an embedded '\r'.
         let events = vec![ev(1, T0, Level::Info, " =cmd", "boom")];
         let csv = correlate(&events).groups_csv();
-        assert!(csv.contains("' =cmd"), "{csv}");
+        // Provider identity is trimmed, so the formula leads
+        // the cell and is guarded there.
+        assert!(csv.contains("'=cmd"), "{csv}");
+        // CR in a provider is sanitized at identity time, so
+        // it cannot split the CSV row either.
         let events = vec![ev(1, T0, Level::Info, "a\rb", "boom")];
         let csv = correlate(&events).groups_csv();
-        assert!(csv.contains("\"a\rb\""), "{csv}");
+        assert!(!csv.contains("a\rb"), "{csv}");
     }
 }
 

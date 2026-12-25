@@ -91,35 +91,57 @@ pub fn discover_crabby_logs_in(dirs: &[PathBuf]) -> Vec<Source> {
     const MAX_FILES: usize = 20;
     let mut files: Vec<PathBuf> = Vec::new();
     let mut scan_capped = false;
+    let mut unreadable_dirs = 0usize;
     for dir in dirs {
-        if let Ok(rd) = std::fs::read_dir(dir) {
-            let mut examined = 0usize;
-            for entry in rd {
-                if examined >= MAX_ENTRIES_PER_DIR {
-                    scan_capped = true;
-                    break;
-                }
-                examined += 1;
-                let Ok(e) = entry else { continue };
-                let path = e.path();
-                let name = e.file_name().to_string_lossy().to_lowercase();
-                if !(name.ends_with(".log") || name.ends_with(".txt")) {
-                    continue;
-                }
-                // Regular files only (symlinks to regular files
-                // count; FIFOs/devices/dirs named *.log do not).
-                // A path whose metadata fails (broken symlink,
-                // race) is listed unavailable rather than hidden.
-                match std::fs::metadata(&path) {
-                    Ok(md) if md.is_file() => files.push(path),
-                    Ok(_) => {}
-                    Err(_) => files.push(path),
+        match std::fs::read_dir(dir) {
+            Err(_) => unreadable_dirs += 1,
+            Ok(rd) => {
+                let mut examined = 0usize;
+                for entry in rd {
+                    if examined >= MAX_ENTRIES_PER_DIR {
+                        scan_capped = true;
+                        break;
+                    }
+                    examined += 1;
+                    let Ok(e) = entry else { continue };
+                    let path = e.path();
+                    let name = e.file_name().to_string_lossy().to_lowercase();
+                    if !(name.ends_with(".log") || name.ends_with(".txt")) {
+                        continue;
+                    }
+                    // Regular files only (symlinks to regular files
+                    // count; FIFOs/devices/dirs named *.log do not).
+                    // A path whose metadata fails (broken symlink,
+                    // race) is listed unavailable rather than hidden.
+                    match std::fs::metadata(&path) {
+                        Ok(md) if md.is_file() => files.push(path),
+                        Ok(_) => {}
+                        Err(_) => files.push(path),
+                    }
                 }
             }
         }
     }
     files.sort();
     files.dedup();
+    if files.is_empty() && (scan_capped || unreadable_dirs > 0) {
+        // Honest empty: capped/unreadable scan is not "none found".
+        return vec![Source {
+            id: "crabby:none".into(),
+            label: "Crabby logs".into(),
+            kind: SourceKind::CrabbyLog,
+            detail: "none found".into(),
+            available: false,
+            note: format!(
+                "log discovery incomplete: {unreadable_dirs} unreadable directorie(s){}",
+                if scan_capped {
+                    ", directory scan capped; some logs may be omitted"
+                } else {
+                    ""
+                }
+            ),
+        }];
+    }
     let total_found = files.len();
     let mut notes: Vec<String> = Vec::new();
     if total_found > MAX_FILES {
@@ -201,14 +223,31 @@ pub struct ProviderStat {
 /// Per-provider counts, busiest first (errors break ties).
 pub fn provider_rollup(events: &[Event]) -> Vec<ProviderStat> {
     let mut map: HashMap<String, ProviderStat> = HashMap::new();
-    for e in events {
-        let key = if e.provider.is_empty() {
-            "(unknown)".to_string()
+    // Analysis cap + bounded sanitized identity: distinct
+    // multi-MiB/control-bearing providers were cloned whole.
+    // Empty provider is "(no provider)", distinct from a real
+    // provider literally named "(unknown)".
+    for e in &events[..events.len().min(200_000)] {
+        // Internal sentinel key: display label "(no provider)"
+        // must not merge with a real provider of that name.
+        let (key, display) = if e.provider.trim().is_empty() {
+            ("\u{0}no-provider".to_string(), "(no provider)".to_string())
         } else {
-            e.provider.clone()
+            let cleaned = crate::sanitize_log_text(e.provider.trim(), 256);
+            if e.provider.trim().chars().count() > 256 {
+                let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+                for b in e.provider.trim().bytes() {
+                    hash ^= b as u64;
+                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+                let k = format!("{cleaned}#{hash:016x}");
+                (k.clone(), k)
+            } else {
+                (cleaned.clone(), cleaned)
+            }
         };
-        let s = map.entry(key.clone()).or_insert_with(|| ProviderStat {
-            provider: key,
+        let s = map.entry(key).or_insert_with(|| ProviderStat {
+            provider: display,
             ..Default::default()
         });
         s.total += 1;
@@ -229,8 +268,8 @@ pub fn provider_rollup(events: &[Event]) -> Vec<ProviderStat> {
 }
 
 /// Histogram of events over time: `buckets` equal slices between the
-/// oldest and newest sort_key. All-zero when there is nothing (or a
-/// single instant) to plot — the UI labels that honestly.
+/// oldest and newest sort_key. All-zero when empty; a single
+/// instant puts every event in the last bucket.
 ///
 /// `buckets` is clamped to `1..=4096` before any allocation, so a
 /// hostile/huge request (e.g. `usize::MAX`) cannot force a giant
@@ -305,7 +344,16 @@ pub fn sort_events(events: &mut [&Event], key: EventSort) {
     if key == EventSort::Provider {
         // Cached key: the lowercased provider is computed once
         // per event, not once per comparison.
-        events.sort_by_cached_key(|e| (e.provider.to_lowercase(), std::cmp::Reverse(e.sort_key)));
+        events.sort_by_cached_key(|e| {
+            (
+                e.provider
+                    .chars()
+                    .take(256)
+                    .collect::<String>()
+                    .to_lowercase(),
+                std::cmp::Reverse(e.sort_key),
+            )
+        });
         return;
     }
     events.sort_by(|a, b| match key {
@@ -411,7 +459,9 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].kind, SourceKind::CrabbyLog);
         assert!(found[0].id.starts_with("crabby:"));
-        assert!(discover_crabby_logs_in(&[dir.join("missing")]).is_empty());
+        let missing = discover_crabby_logs_in(&[dir.join("missing")]);
+        assert_eq!(missing.len(), 1);
+        assert!(!missing[0].available && missing[0].note.contains("unreadable"));
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
@@ -425,7 +475,7 @@ mod tests {
         let r = provider_rollup(&evs);
         assert_eq!(r[0].provider, "sshd");
         assert_eq!((r[0].total, r[0].errors, r[0].warnings), (2, 1, 1));
-        assert!(r.iter().any(|p| p.provider == "(unknown)"));
+        assert!(r.iter().any(|p| p.provider == "(no provider)"));
     }
     #[test]
     fn histogram_buckets_span() {

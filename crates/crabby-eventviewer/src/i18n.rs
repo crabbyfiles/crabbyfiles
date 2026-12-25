@@ -13,6 +13,10 @@ pub enum Locale {
 
 impl Locale {
     pub fn parse(s: &str) -> Option<Locale> {
+        // Bounded: never lowercase an unbounded hostile string.
+        if s.len() > 64 {
+            return None;
+        }
         match s.trim().to_ascii_lowercase().split(['-', '_']).next()? {
             "en" => Some(Locale::En),
             "fr" => Some(Locale::Fr),
@@ -26,6 +30,7 @@ impl Locale {
     /// The first non-empty value decides outright (POSIX locale
     /// semantics): `C`/`POSIX`/unknown resolve to English and do
     /// NOT fall through to a lower-precedence variable.
+    #[cfg(test)]
     fn resolve<'a>(values: impl IntoIterator<Item = Option<&'a str>>) -> Locale {
         for value in values {
             if let Some(v) = value.filter(|v| !v.trim().is_empty()) {
@@ -35,11 +40,18 @@ impl Locale {
         Locale::En
     }
     pub fn from_env() -> Locale {
-        let vars: Vec<Option<String>> = ["CRABBY_EV_LOCALE", "LC_ALL", "LC_MESSAGES", "LANG"]
-            .iter()
-            .map(|var| std::env::var(var).ok())
-            .collect();
-        Locale::resolve(vars.iter().map(|v| v.as_deref()))
+        // var_os: a set-but-non-UTF-8 variable is present and
+        // decisive (resolves to English), not "unset" falling
+        // through to a lower-precedence locale.
+        for var in ["CRABBY_EV_LOCALE", "LC_ALL", "LC_MESSAGES", "LANG"] {
+            if let Some(v) = std::env::var_os(var) {
+                if v.is_empty() {
+                    continue;
+                }
+                return v.to_str().and_then(Locale::parse).unwrap_or(Locale::En);
+            }
+        }
+        Locale::En
     }
     pub fn code(self) -> &'static str {
         match self {

@@ -435,6 +435,9 @@ fn scan_xml(xml: &str) -> Option<Vec<XmlElem>> {
             if j >= bytes.len() {
                 return None;
             }
+            if attrs.len() >= 64 || attr_name.len() > 256 || j - value_start > 65_536 {
+                return None;
+            }
             attrs.push((attr_name, xml[value_start..j].to_string()));
             j += 1;
         }
@@ -585,7 +588,7 @@ pub fn parse_windows_event_xml(xml: &str, source_id: &str, id: u64) -> Option<Ev
         .filter(|v| !v.is_empty() && v.trim() == v)
         .map(|v| cap_sanitize(&v, 256, true))
         .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| "Windows".into());
+        .unwrap_or_else(|| "Windows (unknown provider)".into());
     // EventID/Level are canonical numerals exactly as written:
     // padded, signed, leading-zero or oversized spellings mint no id.
     let canonical_num = |name: &str| {
@@ -630,13 +633,20 @@ pub fn parse_windows_event_xml(xml: &str, source_id: &str, id: u64) -> Option<Ev
             const MAX_DATA_FIELDS: usize = 12;
             let mut fields: Vec<String> = Vec::new();
             let mut omitted = 0usize;
-            for (ci, container) in elems.iter().enumerate() {
+            // Single pass over elements: rescanning all elems
+            // per container was quadratic on many-container docs.
+            for (di, data) in elems.iter().enumerate() {
+                if data.name != "Data" {
+                    continue;
+                }
+                let Some(ci) = data.parent else { continue };
+                let container = &elems[ci];
                 if container.parent != Some(0)
                     || !matches!(container.name.as_str(), "EventData" | "UserData")
                 {
                     continue;
                 }
-                for (di, data) in xml_children(&elems, ci, "Data") {
+                {
                     let Some(raw_value) = text_of(di, data) else {
                         continue;
                     };
@@ -740,6 +750,9 @@ pub fn parse_mac_log_ndjson(text: &str, source_id: &str) -> Vec<Event> {
     let mut out: std::collections::VecDeque<Event> =
         std::collections::VecDeque::with_capacity(MAX_MAC_EVENTS.min(1024));
     for line in text.lines() {
+        if line.len() > 1_048_576 {
+            continue;
+        }
         // Canonical ndjson: one exact JSON object per line. Padded,
         // truncated or junk-suffixed lines mint no event (a doubled
         // CR survives lines() as a trailing '\r' and is refused).
@@ -760,7 +773,7 @@ pub fn parse_mac_log_ndjson(text: &str, source_id: &str) -> Vec<Event> {
         let provider = crate::json_string(line, "subsystem")
             .filter(|s| !s.trim().is_empty())
             .or_else(|| crate::json_string(line, "process"))
-            .unwrap_or_else(|| "macOS".into());
+            .unwrap_or_else(|| "macOS (unknown provider)".into());
         let pid = crate::json_string(line, "processID").and_then(|v| crate::canonical_pid(&v));
         if out.len() >= MAX_MAC_EVENTS {
             out.pop_front();
@@ -791,6 +804,9 @@ pub fn parse_mac_log_ndjson(text: &str, source_id: &str) -> Vec<Event> {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn load_mac_unified(limit: usize) -> Result<Vec<Event>, String> {
+    if limit == 0 || limit > 20_000 {
+        return Err("invalid macOS unified log limit".into());
+    }
     // `log show` has no count limit; bound by time window and keep
     // the newest `limit`. 10 minutes of unified log is already a lot.
     let out = crate::run_bounded_cmd(
@@ -958,7 +974,13 @@ pub(crate) fn load_windows_channel(channel: &str, limit: usize) -> Result<Vec<Ev
     let _guard = EvtGuard(result_set);
     let source_id = format!("win:{channel}");
     let mut newest_first: Vec<Event> = Vec::new();
+    let mut scanned = 0usize;
     while newest_first.len() < limit {
+        // Unrenderable/unparseable events must not scan the
+        // whole channel looking for `limit` good ones.
+        if scanned > limit.saturating_mul(4).saturating_add(1024) {
+            break;
+        }
         let want = (limit - newest_first.len()).min(64) as u32;
         let mut handles = vec![0isize; want as usize];
         let mut returned: u32 = 0;
@@ -982,6 +1004,7 @@ pub(crate) fn load_windows_channel(channel: &str, limit: usize) -> Result<Vec<Ev
             ));
         }
         let mut seen_handles = std::collections::HashSet::new();
+        scanned = scanned.saturating_add(returned as usize);
         for &handle in &handles[..returned as usize] {
             if handle == 0 || !seen_handles.insert(handle) {
                 continue;
@@ -1239,7 +1262,7 @@ mod proof132_tests {
 <Execution ProcessID='111'/><Execution ProcessID='222'/>\
 <Channel>System</Channel><Channel>Security</Channel></System></Event>";
         let ev = parse_windows_event_xml(xml, "s", 0).unwrap();
-        assert_eq!(ev.provider, "Windows");
+        assert_eq!(ev.provider, "Windows (unknown provider)");
         assert_eq!(ev.level, Level::Warn);
         assert_eq!(ev.pid, None);
         assert_eq!(ev.time, "");
@@ -1249,7 +1272,7 @@ mod proof132_tests {
 <EventID>1</EventID><Level>4</Level></System></Event>";
         assert_eq!(
             parse_windows_event_xml(xml, "s", 0).unwrap().provider,
-            "Windows"
+            "Windows (unknown provider)"
         );
     }
 
@@ -1362,7 +1385,7 @@ mod audit_fix_tests {
         // Identity only in UserData mints no identity at all.
         let xml = "<Event><UserData><Provider Name='Spoof'/><Level>1</Level></UserData></Event>";
         let ev = parse_windows_event_xml(xml, "s", 0).unwrap();
-        assert_eq!(ev.provider, "Windows");
+        assert_eq!(ev.provider, "Windows (unknown provider)");
         assert_eq!(ev.level, Level::Warn);
         assert_eq!(ev.sort_key, -1);
     }

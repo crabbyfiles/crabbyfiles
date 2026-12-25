@@ -111,6 +111,11 @@ impl Text {
             let key = (ch, (ds * 16.0).round() as u32);
             let mut cache = self.cache.borrow_mut();
             if !cache.contains_key(&key) {
+                // Bounded cache: hostile logs with many distinct
+                // codepoints/sizes grew it for process lifetime.
+                if cache.len() >= 4096 {
+                    cache.clear();
+                }
                 let gid = font.glyph_id(ch);
                 let adv = font.advance(gid) * size / font.units_per_em() as f32;
                 cache.insert(key, (font.rasterize(gid, ds), adv));
@@ -261,25 +266,41 @@ impl App {
         };
         // Views load failure blocks save (never overwrite the
         // unread file) and is surfaced in status, not empty.
-        let (views, views_error) = match default_views_path() {
-            Some(path) => match load_views_strict(&path) {
-                Ok(v) => (v, None),
+        // Sample isolation: never load (or later save over) the
+        // real views store in a demo; view names are user data.
+        let (views, views_error) = if args.sample {
+            (
+                Vec::new(),
+                Some("Saved views are disabled in sample mode".into()),
+            )
+        } else {
+            match default_views_path_checked() {
+                Ok(Some(path)) => match load_views_strict(&path) {
+                    Ok(v) => (v, None),
+                    Err(e) => (
+                        Vec::new(),
+                        Some(format!(
+                            "saved views could not be loaded ({}); saving views is disabled",
+                            sanitize_terminal_text(&e, 512)
+                        )),
+                    ),
+                },
+                Ok(None) => (
+                    Vec::new(),
+                    Some(
+                        "no saved-views config directory could be resolved; \
+                     saving views is disabled"
+                            .into(),
+                    ),
+                ),
                 Err(e) => (
                     Vec::new(),
                     Some(format!(
-                        "saved views could not be loaded ({}); saving views is disabled",
+                        "{}; saving views is disabled",
                         sanitize_terminal_text(&e, 512)
                     )),
                 ),
-            },
-            None => (
-                Vec::new(),
-                Some(
-                    "no saved-views config directory could be resolved; \
-                     saving views is disabled"
-                        .into(),
-                ),
-            ),
+            }
         };
         let mut query = args.query.clone();
         query.truncate(MAX_GUI_QUERY_BYTES);
@@ -424,6 +445,12 @@ impl App {
     fn reload(&mut self) {
         self.scroll = 0;
         self.confirm_clear = None;
+        // Reload re-reads the file tail; a live watcher would
+        // re-append lines the reload already loaded (duplicates,
+        // inflated counts). Stop follow; Ctrl+F restarts it.
+        if self.follow.take().is_some() {
+            self.status = "Follow stopped by refresh (Ctrl+F to resume)".into();
+        }
         let Some(source) = self.current_source().cloned() else {
             self.load_error = Some("No log sources found on this system.".into());
             return;
@@ -546,12 +573,16 @@ impl App {
 
     fn save_current_view(&mut self) {
         self.cancel_confirm(None);
+        if self.current == "sample" {
+            self.status = "Saved views are disabled in sample mode".into();
+            return;
+        }
         if let Some(e) = &self.views_error {
             // Load failure / no config dir: never overwrite.
             self.status = e.clone();
             return;
         }
-        let base = if self.filter.query.trim().is_empty() {
+        let mut base = if self.filter.query.trim().is_empty() {
             format!("View {}", self.views.len() + 1)
         } else {
             self.filter
@@ -561,6 +592,26 @@ impl App {
                 .take(40)
                 .collect::<String>()
         };
+        // Auto-name must never silently replace an existing view
+        // (existing "View 2", or queries colliding at 40 chars):
+        // uniquify with a numeric suffix instead.
+        if self
+            .views
+            .iter()
+            .any(|v| v.name.eq_ignore_ascii_case(&base))
+        {
+            for n in 2..=MAX_VIEWS + 1 {
+                let candidate = format!("{} ({n})", base.chars().take(56).collect::<String>());
+                if !self
+                    .views
+                    .iter()
+                    .any(|v| v.name.eq_ignore_ascii_case(&candidate))
+                {
+                    base = candidate;
+                    break;
+                }
+            }
+        }
         match SavedView::new(
             &base,
             Some(self.current.clone()),
@@ -570,16 +621,23 @@ impl App {
             Ok(v) => {
                 let name = sanitize_terminal_text(&v.name, 128);
                 let prior = self.views.clone();
-                if let Some(path) = default_views_path() {
-                    if let Err(e) = check_saved_views_unchanged(&path, &prior) {
+                match default_views_path_checked() {
+                    Ok(Some(path)) => {
+                        if let Err(e) = check_saved_views_unchanged(&path, &prior) {
+                            self.status = sanitize_terminal_text(&e, 512);
+                            return;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
                         self.status = sanitize_terminal_text(&e, 512);
                         return;
                     }
                 }
                 match upsert_view(&mut self.views, v) {
                     Ok(()) => {
-                        self.status = match default_views_path() {
-                            Some(path) => match save_views(&path, &self.views) {
+                        self.status = match default_views_path_checked() {
+                            Ok(Some(path)) => match save_views(&path, &self.views) {
                                 Ok(()) => format!(
                                     "Saved view {name} ({} views, F6 cycles)",
                                     self.views.len()
@@ -591,9 +649,13 @@ impl App {
                                     format!("Save view failed: {}", sanitize_terminal_text(&e, 512))
                                 }
                             },
-                            None => {
+                            Ok(None) => {
                                 self.views = prior;
                                 "Save view failed: no config directory".into()
+                            }
+                            Err(e) => {
+                                self.views = prior;
+                                format!("Save view failed: {}", sanitize_terminal_text(&e, 512))
                             }
                         };
                     }
@@ -618,9 +680,11 @@ impl App {
             .view_idx
             .map(|i| (i + 1) % self.views.len())
             .unwrap_or(0);
-        self.view_idx = Some(next);
         let v = self.views[next].clone();
-        if let Some(src) = &v.source {
+        // Validate view source AND filter source before
+        // consuming the cycle position or claiming applied: a
+        // stale filter_source showed empty under a success status.
+        for src in [&v.source, &v.filter.source].into_iter().flatten() {
             if !self.sources.iter().any(|x| &x.id == src) {
                 self.status = format!(
                     "Saved view names unknown source (id_len={}); not applied",
@@ -628,6 +692,9 @@ impl App {
                 );
                 return;
             }
+        }
+        self.view_idx = Some(next);
+        if let Some(src) = &v.source {
             if *src != self.current {
                 self.current = src.clone();
                 self.follow = None;
@@ -692,7 +759,14 @@ impl App {
                 let n = batch.events.len();
                 let base = self.events.iter().map(|e| e.id).max().unwrap_or(0);
                 for (i, mut e) in batch.events.into_iter().enumerate() {
-                    e.id = base + 1 + i as u64;
+                    // Checked: id=u64::MAX panicked in debug and
+                    // wrapped to duplicate ids in release.
+                    let Some(id) = base.checked_add(1).and_then(|b| b.checked_add(i as u64)) else {
+                        self.status = "Follow stopped: event id space exhausted".into();
+                        self.follow = None;
+                        return true;
+                    };
+                    e.id = id;
                     self.events.push(e);
                 }
                 enforce_follow_caps(&mut self.events);
@@ -1992,7 +2066,7 @@ fn validate_source_and_view(args: &Args) -> Result<(), String> {
         }
     }
     if let Some(name) = &args.view {
-        let path = default_views_path()
+        let path = default_views_path_checked()?
             .ok_or("no saved-views config directory could be resolved; cannot apply --view")?;
         let views = load_views_strict(&path).map_err(|e| sanitize_terminal_text(&e, 512))?;
         let view = views
@@ -2017,7 +2091,7 @@ fn validate_source_and_view(args: &Args) -> Result<(), String> {
 }
 
 fn list_views_text() -> Result<String, String> {
-    let path = default_views_path()
+    let path = default_views_path_checked()?
         .ok_or("no saved-views config directory could be resolved; cannot list views")?;
     // Load failure is an error, never an empty list.
     let views = load_views_strict(&path).map_err(|e| sanitize_terminal_text(&e, 512))?;
@@ -2100,8 +2174,8 @@ fn print_once(args: &Args) -> Result<Option<String>, String> {
     // here so the applied filter is the file's current one).
     let view = match &args.view {
         Some(name) => {
-            let path =
-                default_views_path().ok_or("no saved-views config directory could be resolved")?;
+            let path = default_views_path_checked()?
+                .ok_or("no saved-views config directory could be resolved")?;
             let views = load_views_strict(&path).map_err(|e| sanitize_terminal_text(&e, 512))?;
             Some(
                 views
@@ -2184,10 +2258,16 @@ fn render_png(app: &mut App, text: &Text, path: &str) -> Result<String, String> 
             app.selected = Some(e);
         }
     }
-    match std::env::var("CRABBY_EV_DIALOG").as_deref() {
-        Ok("1") => app.request_clear(),
-        Ok("0") | Err(_) => {}
-        Ok(_) => return Err("CRABBY_EV_DIALOG must be 0 or 1".into()),
+    match std::env::var_os("CRABBY_EV_DIALOG") {
+        Some(v) if v == "1" => app.request_clear(),
+        Some(v) if v == "0" => {}
+        Some(_) => return Err("CRABBY_EV_DIALOG must be 0 or 1".into()),
+        None => {}
+    }
+    // Sample render must not print real view names.
+    if app.current == "sample" && std::env::var_os("CRABBY_EV_STATE").is_some_and(|v| v == "views")
+    {
+        return Err("CRABBY_EV_STATE=views is not available in sample mode".into());
     }
     match std::env::var("CRABBY_EV_STATE").as_deref() {
         Ok("filtered") => {
@@ -2223,6 +2303,9 @@ fn render_png(app: &mut App, text: &Text, path: &str) -> Result<String, String> 
             );
         }
         Ok(_) => return Err("CRABBY_EV_STATE must be filtered|empty|views|following".into()),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err("CRABBY_EV_STATE is not valid UTF-8".into())
+        }
         Err(_) => {}
     }
     let (w, h) = (1280u32, 800u32);
@@ -2267,6 +2350,36 @@ fn main() {
         );
     }
     let render_path = args.render.clone().or(render_env);
+    // Env selectors validated in every mode: set-but-invalid,
+    // non-UTF-8, or inapplicable values refuse instead of being
+    // silently ignored (flag combos already refuse in parse_args).
+    {
+        let gui_or_render = !args.help && !args.list_sources && !args.list_views && !args.once;
+        for (var, applicable) in [
+            ("CRABBY_EV_THEME", gui_or_render),
+            ("CRABBY_EV_LOCALE", gui_or_render),
+            ("CRABBY_EV_DIALOG", render_path.is_some()),
+            ("CRABBY_EV_STATE", render_path.is_some()),
+        ] {
+            if let Some(v) = std::env::var_os(var) {
+                if !applicable {
+                    fail(&format!("{var} is not applied by this mode; remove it"), 2);
+                }
+                let Some(v) = v.to_str() else {
+                    fail(&format!("{var} is not valid UTF-8"), 2);
+                };
+                let ok = match var {
+                    "CRABBY_EV_THEME" => parse_theme(v).is_some(),
+                    "CRABBY_EV_LOCALE" => Locale::parse(v).is_some(),
+                    "CRABBY_EV_DIALOG" => matches!(v, "0" | "1"),
+                    _ => matches!(v, "filtered" | "empty" | "views" | "following"),
+                };
+                if !ok {
+                    fail(&format!("unknown {var} value"), 2);
+                }
+            }
+        }
+    }
     if args.help {
         if let Err(e) = write_stdout(HELP) {
             fail(&e, 1);

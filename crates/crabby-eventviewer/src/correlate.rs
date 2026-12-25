@@ -37,6 +37,14 @@ fn provider_key(provider: &str) -> Option<String> {
     let joined = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     if joined.is_empty() {
         None
+    } else if provider.chars().count() > 1024 {
+        // Providers differing only past the cap must not merge.
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in provider.bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        Some(format!("{}#{hash:016x}", joined.to_lowercase()))
     } else {
         Some(joined.to_lowercase())
     }
@@ -46,7 +54,9 @@ fn provider_key(provider: &str) -> Option<String> {
 /// and burst provider counts dedupe on exactly the same identity
 /// as pairing (anonymous events group under `(unknown)` there).
 fn provider_group_key(provider: &str) -> String {
-    provider_key(provider).unwrap_or_else(|| "(unknown)".to_string())
+    // Internal sentinel distinct from a real provider literally
+    // named "(unknown)"; display labelling is separate.
+    provider_key(provider).unwrap_or_else(|| "\u{0}unknown".to_string())
 }
 
 /// Display name for a provider: sanitized, whitespace-collapsed,
@@ -161,7 +171,12 @@ impl BurstIncident {
             self.event_count,
             self.critical_count,
             self.peak_rate_per_min,
-            self.providers().join(", ")
+            self.providers()
+                .iter()
+                .take(10)
+                .copied()
+                .collect::<Vec<_>>()
+                .join(", ")
         )
     }
 }
@@ -695,14 +710,14 @@ pub fn provider_health(
         window_secs: config.window_secs,
         ..Default::default()
     };
-    if config.window_secs <= 0 || now_key <= 0 {
+    if config.window_secs <= 0 || !known_time(now_key) {
         report.config_error = Some(if config.window_secs <= 0 {
             format!(
                 "health window must be positive, got {}s",
                 config.window_secs
             )
         } else {
-            format!("health now_key must be a positive epoch, got {now_key}")
+            format!("health now_key must be a plausible epoch, got {now_key}")
         });
         report.excluded_unknown_time = events.iter().filter(|e| !known_time(e.sort_key)).count();
         report.excluded_outside_window = events.len() - report.excluded_unknown_time;
@@ -928,6 +943,8 @@ impl TextOp {
 /// (Non-ASCII bytes compare exactly; needles are pre-lowercased
 /// once per bulk evaluation, see `CompiledView::evaluate`.)
 fn ascii_ci_contains(haystack: &str, needle: &str) -> bool {
+    // KMP: windows().any(eq) was O(haystack x needle) per term
+    // on adversarial aaaa...b needles.
     let (h, n) = (haystack.as_bytes(), needle.as_bytes());
     if n.is_empty() {
         return true;
@@ -935,7 +952,31 @@ fn ascii_ci_contains(haystack: &str, needle: &str) -> bool {
     if n.len() > h.len() {
         return false;
     }
-    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+    let lower = |b: u8| b.to_ascii_lowercase();
+    let mut lps = vec![0usize; n.len()];
+    let mut len = 0usize;
+    for i in 1..n.len() {
+        while len > 0 && lower(n[i]) != lower(n[len]) {
+            len = lps[len - 1];
+        }
+        if lower(n[i]) == lower(n[len]) {
+            len += 1;
+        }
+        lps[i] = len;
+    }
+    let mut j = 0usize;
+    for &b in h {
+        while j > 0 && lower(b) != lower(n[j]) {
+            j = lps[j - 1];
+        }
+        if lower(b) == lower(n[j]) {
+            j += 1;
+            if j == n.len() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// One leaf predicate of a view query.
@@ -1814,8 +1855,14 @@ impl CorrelationPlan {
         {
             out.push_str(&format!("config error: {err}\n"));
         }
-        for incident in &self.bursts.incidents {
+        for incident in self.bursts.incidents.iter().take(100) {
             out.push_str(&format!("- {}\n", incident.summary()));
+        }
+        if self.bursts.incidents.len() > 100 {
+            out.push_str(&format!(
+                "… {} more incident(s) not shown\n",
+                self.bursts.incidents.len() - 100
+            ));
         }
         for provider in self.health.providers.iter().take(5) {
             out.push_str(&format!("- {}\n", provider.summary()));
@@ -1832,6 +1879,10 @@ pub fn plan_correlation(
     now_key: i64,
     config: &CorrelationConfig,
 ) -> CorrelationPlan {
+    // Shared analysis cap (see correlation::MAX_ANALYSED_EVENTS):
+    // threshold-1 configs otherwise mint an incident per event
+    // over unbounded input.
+    let events = &events[..events.len().min(200_000)];
     CorrelationPlan {
         bursts: detect_incidents(events, &config.burst),
         recoveries: pair_recoveries(events, config.recovery_horizon_secs),

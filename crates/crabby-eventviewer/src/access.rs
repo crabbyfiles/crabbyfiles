@@ -147,7 +147,8 @@ pub fn describe_view(
             sources.iter().filter(|s| s.available).count()
         ),
     ));
-    for s in sources {
+    const MAX_SOURCE_NODES: usize = 500;
+    for s in sources.iter().take(MAX_SOURCE_NODES) {
         // Source label/note are untrusted too (paths, platform
         // channel names, error text): sanitize, cap, flatten.
         let label = clean_field(&s.label, 128);
@@ -161,6 +162,16 @@ pub fn describe_view(
         );
         n.selected = s.id == current_source;
         nodes.push(n);
+    }
+    if sources.len() > MAX_SOURCE_NODES {
+        nodes.push(Node::new(
+            Role::Text,
+            format!(
+                "Showing first {MAX_SOURCE_NODES} of {} log sources; {} more not listed.",
+                sources.len(),
+                sources.len() - MAX_SOURCE_NODES
+            ),
+        ));
     }
     for (level, count) in level_counts {
         let mut n = Node::new(
