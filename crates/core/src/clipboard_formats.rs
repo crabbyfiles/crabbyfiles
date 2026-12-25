@@ -577,9 +577,13 @@ pub fn encode_mac_filenames_plist(paths: &[PathBuf]) -> String {
 /// stepped over whole, and markup nested inside any other element
 /// is not an entry or entry list. Markup outside its legal
 /// position is not harvested either: the top array sits directly
-/// inside the document's one `<plist>` root, and entity
+/// inside the document's one `<plist>` root, entity
 /// declarations count only in the one prolog DOCTYPE's subset,
-/// outside any conditional/CDATA section spelled there. Raw
+/// outside any conditional/CDATA section spelled there, and a
+/// conditional section spelled in the prolog or in content
+/// (where conditional sections cannot legally appear at all)
+/// is stepped over whole, so markup inside one is never the
+/// root, the top array, or an entry. Raw
 /// CR/CRLF line endings are normalized to LF before the scan
 /// (XML 2.11, applying to character data, CDATA, and entity
 /// values alike); a CR spelled
@@ -637,6 +641,20 @@ pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
         if let Some(after) = search.strip_prefix("<![CDATA[") {
             let end = after.find("]]>")?;
             search = &after[end + "]]>".len()..];
+            continue;
+        }
+        // A conditional section (`<![IGNORE[ ... ]]>`) belongs
+        // only in an external DTD subset: spelled in the prolog
+        // or inside the root it declares and contains nothing a
+        // conforming reader acts on (an IGNORE section's
+        // contents are excluded even where it is legal), so step
+        // over it whole — ending the bogus tag at the first `>`
+        // inside it would let a fake `<plist>`/`<array>` spelled
+        // there become the root/entry list and drop the real
+        // entries after it.
+        if search.starts_with("<![") {
+            let len = plist_bracket_section_len(search)?;
+            search = &search[len..];
             continue;
         }
         if let Some(after_name) = search.strip_prefix("<array") {
@@ -746,6 +764,17 @@ pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
         if let Some(after) = rest.strip_prefix("<![CDATA[") {
             match after.find("]]>") {
                 Some(end) => rest = &after[end + "]]>".len()..],
+                None => break,
+            }
+            continue;
+        }
+        // A conditional section at array level is likewise not
+        // an element (see the top-array search): step over it
+        // whole so a `<string>` spelled inside one is not
+        // harvested as an entry.
+        if rest.starts_with("<![") {
+            match plist_bracket_section_len(rest) {
+                Some(len) => rest = &rest[len..],
                 None => break,
             }
             continue;
@@ -905,13 +934,15 @@ fn plist_string_content<'a>(
 }
 
 /// Byte length of the `<![ ... ]]>` section `rest` opens (a
-/// conditional section or a CDATA section spelled in a DOCTYPE
+/// conditional section, or a CDATA section spelled in a DOCTYPE
 /// subset), nested sections included, or `None` when it never
-/// closes. Neither belongs in an internal subset — conditional
-/// sections exist only in an external subset, and an IGNORE
-/// section's contents are excluded even there — so a section
-/// spelled in the subset is stepped over whole: declarations
-/// inside it declare nothing, and its `]]>` must not be read
+/// closes. Neither belongs in an internal subset, and a
+/// conditional section belongs nowhere in the document proper
+/// either — conditional sections exist only in an external
+/// subset, and an IGNORE section's contents are excluded even
+/// there — so a section spelled in any of those positions is
+/// stepped over whole: declarations and markup inside it
+/// declare and contain nothing, and its `]]>` must not be read
 /// as closing the subset (which would end the DOCTYPE skip
 /// early and drop every real declaration after it).
 fn plist_bracket_section_len(rest: &str) -> Option<usize> {
@@ -2357,6 +2388,51 @@ mod tests {
         assert_eq!(
             parsed.paths,
             paths(&["&dir;/a.txt", "&cdata;/b.txt", "/tmp/c.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+    }
+
+    #[test]
+    fn seeded_mac_plist_conditional_sections_outside_doctype_are_not_markup() {
+        // Conditional sections (`<![IGNORE[ ... ]]>`,
+        // `<![INCLUDE[ ... ]]>`) exist only in an external DTD
+        // subset; spelled in the prolog or in content they are
+        // not markup a conforming reader acts on, and an IGNORE
+        // section's contents are excluded even where the section
+        // is legal. Stepping over one only inside a DOCTYPE
+        // subset (the previous pass) leaves the main scans to
+        // end the bogus tag at the first `>` inside the section,
+        // so a fake `<plist>`/`<array>` spelled there becomes
+        // the entry list and drops the real entries, and a fake
+        // `<string>` at array level is harvested as a file the
+        // sender never listed. The section must be stepped over
+        // whole wherever it is spelled, nested sections
+        // included, with the real entries after it still read.
+        let text = "<![IGNORE[ > <plist version=\"1.0\">\
+                    <array><string>/prolog-evil.txt</string></array></plist> ]]>\
+                    <plist version=\"1.0\"><array>\
+                    <string>/real.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["/real.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+        let text = "<plist version=\"1.0\">\
+                    <![IGNORE[ > <array><string>/shadow-evil.txt</string></array> ]]>\
+                    <array>\
+                    <![INCLUDE[ > <string>/array-evil.txt</string> ]]>\
+                    <![IGNORE[ <![IGNORE[ > ]]> \
+                    <string>/nested-evil.txt</string> ]]>\
+                    <string>/real.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["/real.txt"]),
             "got {:?}",
             parsed.paths
         );
