@@ -282,6 +282,25 @@ const SECRET_MARKERS: &[&str] = &[
     "?code=",
     "&code=",
     "#code=",
+    // Aligned with env/redact segment names (proof30).
+    "keystore",
+    "keyfile",
+    "cert=",
+    "_cert",
+    "seed=",
+    "_seed",
+    "hmac",
+    "sig=",
+    "_sig",
+    "verifier",
+    // OAuth state/nonce CSRF values in query/fragment
+    // context, as code= (proof30).
+    "?state=",
+    "&state=",
+    "#state=",
+    "?nonce=",
+    "&nonce=",
+    "#nonce=",
 ];
 
 /// Command prefix examined by analytics extractors. Past
@@ -348,6 +367,12 @@ fn credential_shape(command: &str) -> bool {
         "glpat-",
         "xoxb-",
         "xoxp-",
+        // Slack/AWS prefixes env/redact knew (proof30).
+        "xoxa-",
+        "xoxr-",
+        "xoxs-",
+        "ABIA",
+        "ACCA",
         "xapp-",
         "xoxe-",
         "sk_live_",
@@ -396,10 +421,29 @@ fn credential_shape(command: &str) -> bool {
     // docker login -p <secret> / redis-cli -a <secret> /
     // curl --oauth2-bearer <secret> carry no marker word.
     // Program-scoped so `ssh -p 22` / `ls -a` stay clean.
-    let program = tokens
-        .first()
-        .and_then(|t| t.rsplit(['/', '\\']).next())
-        .unwrap_or("");
+    // Wrapper/assignment prefixes must not defeat the
+    // program-scoped rules (proof30): `sudo mysql -p…`
+    // is still mysql.
+    let program_owned = extract_program(command).unwrap_or_else(|| {
+        tokens
+            .iter()
+            .filter_map(|t| t.rsplit(['/', '\\']).next())
+            .find(|t| {
+                matches!(
+                    *t,
+                    "mysql"
+                        | "mariadb"
+                        | "mysqldump"
+                        | "mariadb-dump"
+                        | "docker"
+                        | "podman"
+                        | "redis-cli"
+                )
+            })
+            .unwrap_or("")
+            .to_string()
+    });
+    let program = program_owned.as_str();
     for (i, token) in tokens.iter().enumerate() {
         if *token == "--oauth2-bearer"
             || token.starts_with("--oauth2-bearer=")

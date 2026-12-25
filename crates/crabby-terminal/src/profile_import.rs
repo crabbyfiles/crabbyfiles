@@ -405,6 +405,14 @@ fn strip_json_comments(src: &str) -> String {
             while i + 1 < b.len() && !(b[i] == '*' && b[i + 1] == '/') {
                 i += 1;
             }
+            if i + 1 >= b.len() {
+                // Unterminated block comment (proof30): the
+                // tail was swallowed and the valid prefix
+                // imported. Emit a sentinel the JSON parser
+                // refuses.
+                out.push('\u{1}');
+                break;
+            }
             i += 2;
         } else {
             out.push(b[i]);

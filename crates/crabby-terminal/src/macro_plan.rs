@@ -554,6 +554,22 @@ fn typed_contains_secret(steps: &[MacroStep]) -> bool {
                                 chars.remove(cursor);
                             }
                         }
+                        // Ctrl+T transposes the chars around
+                        // the cursor (proof30): a marker can
+                        // be assembled by transposition.
+                        Key::Char('t' | 'T') => {
+                            if chars.len() >= 2 {
+                                let at = if cursor == 0 {
+                                    0
+                                } else if cursor >= chars.len() {
+                                    chars.len() - 2
+                                } else {
+                                    cursor - 1
+                                };
+                                chars.swap(at, at + 1);
+                                cursor = (at + 2).min(chars.len());
+                            }
+                        }
                         _ => {}
                     }
                 } else if !m.ctrl && !m.alt && !m.meta {

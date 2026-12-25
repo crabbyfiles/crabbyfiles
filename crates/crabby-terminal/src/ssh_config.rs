@@ -1202,7 +1202,15 @@ pub fn audit(eff: &EffectiveHost) -> Vec<Risk> {
     // Trusted only modifies an enabled forwarding
     // (proof28): its mere presence masked the plain
     // forwarding risk, and alone it is inert.
-    if eff.extras.get("forwardx11").is_some_and(|v| truthy(v)) {
+    // ForwardX11 garbage audits as enabling, as
+    // ForwardAgent (proof29/30): anything not explicit-off.
+    let x11_enabled = eff.extras.get("forwardx11").is_some_and(|v| {
+        !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "no" | "false" | "off" | "0" | ""
+        )
+    });
+    if x11_enabled {
         if eff
             .extras
             .get("forwardx11trusted")
@@ -1258,6 +1266,28 @@ pub fn audit(eff: &EffectiveHost) -> Vec<Risk> {
             Severity::Warning,
             "known-hosts-command",
             "KnownHostsCommand set: host-key lookup runs a local command".into(),
+        );
+    }
+    // Provider options load a local library/binary on
+    // connect, the KnownHostsCommand class (proof30).
+    for key in ["pkcs11provider", "securitykeyprovider"] {
+        if eff.extras.contains_key(key) {
+            push(
+                Severity::Warning,
+                "provider-command",
+                format!("{key} set: connecting loads a local provider"),
+            );
+        }
+    }
+    if eff
+        .extras
+        .get("gssapidelegatecredentials")
+        .is_some_and(|v| truthy(v))
+    {
+        push(
+            Severity::Warning,
+            "gssapi-delegation",
+            "GSSAPIDelegateCredentials yes: credentials are delegated to the remote".into(),
         );
     }
     if eff.user == "root" {
@@ -1388,6 +1418,15 @@ fn command_hook_block(eff: &EffectiveHost) -> Option<String> {
         .unwrap_or(false);
     if eff.local_command.is_some() && permitted {
         return Some("LocalCommand is permitted; connecting would run a local command".to_string());
+    }
+    // Provider options load local code on connect
+    // (proof30), same block class as KnownHostsCommand.
+    for key in ["pkcs11provider", "securitykeyprovider"] {
+        if eff.extras.contains_key(key) {
+            return Some(format!(
+                "{key} is configured; connecting loads a local provider"
+            ));
+        }
     }
     if eff.extras.contains_key("knownhostscommand") {
         return Some(

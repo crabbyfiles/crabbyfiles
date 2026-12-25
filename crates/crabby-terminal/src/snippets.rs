@@ -407,7 +407,9 @@ fn placeholder_in_heredoc(body: &str, at: usize) -> bool {
                 {
                     j += 1;
                 }
-                if j > start && (bytes[start].is_ascii_alphabetic() || bytes[start] == b'_') {
+                // Digit-leading delimiters are shell words
+                // too (`<<123`, proof30).
+                if j > start {
                     queue.push_back((line[start..j].to_string(), strip_tabs, quoted));
                 }
                 i = j.max(i + 2);

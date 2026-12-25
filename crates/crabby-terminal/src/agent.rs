@@ -2333,6 +2333,10 @@ const REFUSED_PROGRAMS: &[&str] = &[
     "busybox",
     "toybox",
     "nu",
+    "nushell",
+    "mksh",
+    "pdksh",
+    "oksh",
     "elvish",
     "xonsh",
     "osh",
@@ -2402,6 +2406,11 @@ const REFUSED_PROGRAMS: &[&str] = &[
     "find",
     "parallel",
     "watch",
+    "numactl",
+    "fakeroot",
+    "perf",
+    "janet",
+    "fennel",
     "flock",
     "taskset",
     "chrt",
@@ -2847,6 +2856,9 @@ const REFUSED_EXTENSIONS: &[&str] = &[
     "zsh", "fish", "py", "pyw", "pl", "rb", "php", "lua", "tcl", "awk", "command", "mjs", "cjs",
     "jar", "desktop", "appimage", "workflow", "scpt", "pyz", "lnk", "url", "reg", "msi", "deb",
     "rpm", "pkg", "dmg", "iso", "wasm",
+    // Script extensions link_policy treats as executable
+    // (proof30).
+    "ksh", "csh", "tcsh", "ash", "dash", "nu", "elvish", "xonsh", "groovy", "exs", "clj", "dart",
 ];
 
 /// True when the resolved file starts with a `#!` line:

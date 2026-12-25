@@ -945,6 +945,9 @@ impl TabSession {
                     // OSC 22 pointer shape is host state too
                     // (proof29): RIS returns it to default.
                     self.pointer_shape = None;
+                    // Pending OSC 99 assembly is pre-reset
+                    // host state too (proof30).
+                    self.notification_assembler = crate::host_osc::NotificationAssembler::new();
                 }
                 ModeEvent::Osc(payload) => {
                     self.handle_host_osc(&payload, now_ms, &mut responses);

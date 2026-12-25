@@ -169,6 +169,9 @@ pub fn name_looks_secret(name: &str) -> bool {
                 | "PIN"
                 | "SIG"
                 | "VERIFIER"
+                // Aligned with redact/analytics (proof30).
+                | "PASSCODE"
+                | "SIGNATURE"
         )
     }) {
         return true;
@@ -207,6 +210,9 @@ pub fn name_looks_secret(name: &str) -> bool {
         "SIGNINGKEY",
         "AUTHKEY",
         "SESSIONKEY",
+        "ACCOUNTKEY",
+        "PASSCODE",
+        "SIGNATURE",
     ]
     .iter()
     .any(|needle| upper.contains(needle))
@@ -219,6 +225,11 @@ pub fn value_looks_secret(value: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "ghp_",
         "gho_",
+        // User/server/refresh families redact/analytics
+        // already knew (proof30).
+        "ghu_",
+        "ghs_",
+        "ghr_",
         "github_pat_",
         "sk-",
         "sk_live_",
