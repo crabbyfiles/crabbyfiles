@@ -1140,6 +1140,77 @@ mod tests {
     }
 
     #[test]
+    fn chief2011_full_kind_name_round_trip() {
+        // Case tolerance (#1143) folded the kind prefix, but
+        // only the abbreviated spellings export emits
+        // (`str:`/`num:`/`bool:`) are accepted. The editor UI
+        // labels these kinds String / Number / Boolean
+        // (kind_label), so a hand editor writing the full
+        // name (`string:dark`, `boolean:true`) counted
+        // corrupt and the setting was lost. The wrapper line
+        // is the odd one out in our own export — every tree
+        // line carries a kind prefix, it carries none — so
+        // copying that format onto it (`=bool:false`)
+        // counted corrupt and silently flipped the pref back
+        // to its default. Full kind names are unambiguous
+        // framing: the token before the colon is never data,
+        // the str:/list: payload after it stays byte-exact,
+        // and paths stay lowercase-only below.
+        let (settings, skipped) = ConfigEditorSettings::from_text_counted(
+            "config_editor.show_protected=bool:false\n\
+             ui.theme=string:Dark \n\
+             ui.recent=list:A|b\n\
+             ui.glass=boolean:True\n\
+             ui.size=number:5\n\
+             ui.offset=Number: -3",
+        )
+        .unwrap();
+        assert_eq!(skipped, 0, "full-kind-name lines counted corrupt");
+        assert!(!settings.show_protected, "wrapper pref lost to kind prefix");
+        assert_eq!(
+            settings.tree.get("ui.theme"),
+            Some(&ConfigValue::Str("Dark ".into())),
+            "string: payload must stay exact"
+        );
+        assert_eq!(
+            settings.tree.get("ui.recent"),
+            Some(&ConfigValue::List(vec!["A".into(), "b".into()]))
+        );
+        assert_eq!(
+            settings.tree.get("ui.glass"),
+            Some(&ConfigValue::Bool(true))
+        );
+        assert_eq!(settings.tree.get("ui.size"), Some(&ConfigValue::Number(5)));
+        assert_eq!(
+            settings.tree.get("ui.offset"),
+            Some(&ConfigValue::Number(-3))
+        );
+        // Full-name tolerance must not become a bypass: a
+        // full-name duplicate still counts (first wins),
+        // full-name protected/reserved lines still refuse,
+        // near-miss kinds stay corrupt, and a space before
+        // the kind colon stays corrupt as pinned before.
+        let (tree, skipped) = ConfigTree::import(
+            "ui.theme=string:dark\n\
+             ui.theme=str:light\n\
+             system.version=number:1\n\
+             config_editor.show_protected.x=boolean:true\n\
+             ui.a=strings:dark\n\
+             ui.b=boolish:true\n\
+             ui.c=string :dark",
+        )
+        .unwrap();
+        assert_eq!(
+            tree.get("ui.theme"),
+            Some(&ConfigValue::Str("dark".into())),
+            "full-name duplicate overrode the first value"
+        );
+        assert_eq!(tree.get("system.version"), None);
+        assert_eq!(tree.entries.len(), 1);
+        assert_eq!(skipped, 6);
+    }
+
+    #[test]
     fn proof8_remove_protected_subtree_empty_still_refused() {
         let mut tree = ConfigTree::default();
         assert!(matches!(
