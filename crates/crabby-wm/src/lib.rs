@@ -74,8 +74,9 @@ pub mod shortcuts;
 pub mod wayland_toplevels;
 
 pub use agent::{
-    ActionInfo, AgentApi, AgentPermissions, AuditEntry, MonitorView, WindowView, WorkspaceView,
-    MAX_AUDIT_ENTRIES,
+    ActionInfo, AgentApi, AgentPermissions, AuditEntry, CloseToken, ListTruncation, MonitorView,
+    WindowView, WorkspaceView, CLOSE_TOKEN_TTL_SECS, MAX_AUDIT_ENTRIES, MAX_LIST_MONITORS,
+    MAX_LIST_WINDOWS, MAX_LIST_WORKSPACES,
 };
 pub use drag::{
     clamp_titlebar_visible, hit_test, is_offscreen, keyboard_move, keyboard_resize,

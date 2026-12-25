@@ -126,18 +126,26 @@
 //! - On non-Unix targets there is no `0600` mode or parent-
 //!   directory fsync here: the created file inherits the
 //!   directory's ACLs. `create_new` exclusivity still holds.
-//! - Idle auto-lock is enforced here, driven by the GUI's
+//! - Idle auto-lock is enforced here, not only by the GUI's
 //!   tick: [`VaultForm::note_activity`] on any key/click in
 //!   the dialog, [`VaultForm::tick`] on every event-loop
-//!   wake. After [`AUTO_LOCK_SECS`] seconds (5 minutes, the
-//!   vault core's own default) without activity the tick
-//!   locks — wiping fields, summaries, reveal and edit state,
-//!   dropping the unlocked vault, and only then releasing the
-//!   session lock — even if the dialog
-//!   was left open untouched, and the form becomes a fresh
-//!   unlock form. A backwards clock never locks early (idle
-//!   time saturates at zero) and never extends the deadline
-//!   (activity is monotonic). The GUI must still call
+//!   wake, and every timed operation (reveal, add, select,
+//!   begin/save edit, request/confirm delete, escape,
+//!   re-submit) checks the idle deadline *before* recording
+//!   its own activity, so an operation arriving after the
+//!   deadline auto-locks and fails instead of reviving the
+//!   session and acting on it — enforcement does not depend
+//!   on a tick having fired first. After [`AUTO_LOCK_SECS`]
+//!   seconds (5 minutes, the vault core's own default)
+//!   without activity the form locks — wiping fields,
+//!   summaries, reveal and edit state, dropping the unlocked
+//!   vault, and only then releasing the session lock — even
+//!   if the dialog was left open untouched, and becomes a
+//!   fresh unlock form. A backwards clock never extends the
+//!   deadline (activity is monotonic) and a backwards
+//!   `note_activity` does not lock; a future-dated activity
+//!   stamp fails closed on tick/operation instead of riding
+//!   the stamp. The GUI must still call
 //!   [`VaultForm::lock`] (or drop the form) on dialog close
 //!   and page change; dropping wipes everything too. Until
 //!   lock, an unlocked form holds entry secrets in memory
@@ -152,6 +160,15 @@
 //!   same title/secret requirements as add-entry (passkey
 //!   references, which carry no secret, are the exception).
 //! - Delete needs an explicit request-then-confirm pair.
+//!   The confirmation is bound to the entry id *and* a title
+//!   snapshot, expires after [`DELETE_CONFIRM_SECS`] seconds,
+//!   is cancelled by typing or focus navigation, and is
+//!   cleared by any confirm attempt (successful or not), so a
+//!   stale or retargeted confirmation can never delete.
+//! - Typed locked secrets (password/confirmation) expire
+//!   after [`LOCKED_SECRET_EXPIRY_SECS`] seconds idle: the
+//!   tick wipes them, and typing/focus/submit self-expire
+//!   first if no tick fired.
 //!   The entry is removed, re-sealed and saved before
 //!   `Deleted` is claimed. If sealing/saving fails the form
 //!   fails closed and locks: the vault core's public API
@@ -165,10 +182,10 @@
 //!   rename reports failure even though the deletion may
 //!   already be on disk; unlocking shows the truth either
 //!   way, and no `Deleted` is claimed.
-//! - The mode is fixed at construction. After create + lock,
-//!   the same form is still a create form (submitting again
-//!   refuses with `AlreadyExists`); the GUI constructs a fresh
-//!   unlock form to reopen the vault.
+//! - The mode is fixed at construction, except that locking
+//!   a form that held an unlocked vault switches it to
+//!   `Unlock` (the vault exists; reopening is an unlock, not
+//!   a create that would refuse as `AlreadyExists`).
 
 use std::path::{Path, PathBuf};
 
@@ -182,6 +199,15 @@ pub const AUTO_LOCK_SECS: u64 = vault::DEFAULT_AUTO_LOCK_SECS;
 /// re-masks it, stated in the UI copy. Activity does not
 /// extend a reveal; only revealing again does.
 pub const REVEAL_SECS: u64 = 15;
+
+/// Seconds a delete confirmation stays armed. Confirming
+/// after this (or after typing/focus navigation, which
+/// cancels it) refuses and deletes nothing.
+pub const DELETE_CONFIRM_SECS: u64 = 120;
+
+/// Idle seconds after which typed locked secrets (master
+/// password and confirmation) are wiped by the tick.
+pub const LOCKED_SECRET_EXPIRY_SECS: u64 = 120;
 
 /// File name of the sealed vault inside the state directory,
 /// matching the rest of the Security Center.
@@ -280,6 +306,11 @@ pub enum VaultFormMessage {
 }
 
 impl VaultFormMessage {
+    /// Whether the attempted operation succeeded. `Locked`
+    /// and `AutoLocked` are *not* successes: they are the
+    /// session ending (manually or by idle timeout), and a
+    /// caller that treats them as success would refresh/
+    /// celebrate an operation that did not happen.
     pub fn is_success(&self) -> bool {
         matches!(
             self,
@@ -290,8 +321,6 @@ impl VaultFormMessage {
                 | VaultFormMessage::SecretHidden(_)
                 | VaultFormMessage::Edited(_)
                 | VaultFormMessage::Deleted(_)
-                | VaultFormMessage::Locked
-                | VaultFormMessage::AutoLocked
         )
     }
 
@@ -319,6 +348,15 @@ impl VaultFormMessage {
             VaultFormMessage::Failed(_) => "failed closed",
         }
     }
+}
+
+/// An armed delete confirmation: the entry, a snapshot of
+/// its title at request time (a retitled entry is not the
+/// entry the user agreed to delete), and when it was armed.
+struct PendingDelete {
+    id: u64,
+    title: String,
+    requested_unix: u64,
 }
 
 pub struct VaultForm {
@@ -351,7 +389,12 @@ pub struct VaultForm {
     /// editing, if any.
     editing_id: Option<u64>,
     /// Entry awaiting explicit delete confirmation, if any.
-    pending_delete_id: Option<u64>,
+    pending_delete: Option<PendingDelete>,
+    /// Last time a locked secret field (password/confirm)
+    /// was typed into, for [`LOCKED_SECRET_EXPIRY_SECS`]
+    /// expiry. `type_char` stamps it from the crate clock so
+    /// its signature (and the GUI caller) is unchanged.
+    locked_secret_typed_unix: Option<u64>,
     /// Last key/click/operation while unlocked, for idle
     /// auto-lock. `None` while locked.
     last_activity_unix: Option<u64>,
@@ -376,7 +419,10 @@ impl std::fmt::Debug for VaultForm {
             .field("selected_id", &self.selected_id)
             .field("revealed_id", &self.revealed.map(|(id, _)| id))
             .field("editing_id", &self.editing_id)
-            .field("pending_delete_id", &self.pending_delete_id)
+            .field(
+                "pending_delete_id",
+                &self.pending_delete.as_ref().map(|pending| pending.id),
+            )
             .field("message", &self.message)
             .finish()
     }
@@ -419,6 +465,11 @@ fn wipe(s: &mut String) {
 /// edit-rollback copy) before dropping it.
 fn wipe_entry_secrets(entry: &mut VaultEntry) {
     wipe(&mut entry.secret);
+    // Notes routinely hold recovery codes / answers; the
+    // entry's own `Drop` also wipes all three, this makes
+    // the wipe explicit before the rollback copy is dropped
+    // or moved back into the vault.
+    wipe(&mut entry.notes);
     if let Some(totp) = &mut entry.totp_secret_base32 {
         wipe(totp);
     }
@@ -551,7 +602,8 @@ impl VaultForm {
             selected_id: None,
             revealed: None,
             editing_id: None,
-            pending_delete_id: None,
+            pending_delete: None,
+            locked_secret_typed_unix: None,
             last_activity_unix: None,
         }
     }
@@ -589,8 +641,11 @@ impl VaultForm {
     pub fn focus_field(&mut self, field: VaultFormField) -> bool {
         if self.fields().contains(&field) {
             // Navigating to a field re-masks any revealed
-            // secret: reveal is a look, not a mode.
+            // secret and cancels an armed delete confirmation:
+            // both are looks/prompts, not modes.
             self.revealed = None;
+            self.pending_delete = None;
+            self.expire_locked_secrets(crate::now_unix());
             self.focus = field;
             true
         } else {
@@ -600,6 +655,8 @@ impl VaultForm {
 
     pub fn focus_next(&mut self) {
         self.revealed = None;
+        self.pending_delete = None;
+        self.expire_locked_secrets(crate::now_unix());
         let fields = self.fields();
         let at = fields.iter().position(|f| *f == self.focus).unwrap_or(0);
         self.focus = fields[(at + 1) % fields.len()];
@@ -607,6 +664,8 @@ impl VaultForm {
 
     pub fn focus_prev(&mut self) {
         self.revealed = None;
+        self.pending_delete = None;
+        self.expire_locked_secrets(crate::now_unix());
         let fields = self.fields();
         let at = fields.iter().position(|f| *f == self.focus).unwrap_or(0);
         self.focus = fields[(at + fields.len() - 1) % fields.len()];
@@ -618,6 +677,12 @@ impl VaultForm {
     /// title/username (the vault would reject the entry), or
     /// the field's length bound.
     pub fn type_char(&mut self, c: char) -> bool {
+        // Typing is a move away from any armed delete
+        // confirmation, whatever field it lands in and even
+        // if the character itself is refused.
+        self.pending_delete = None;
+        let now = crate::now_unix();
+        self.expire_locked_secrets(now);
         if c.is_control() {
             return false;
         }
@@ -629,8 +694,14 @@ impl VaultForm {
             VaultFormField::Username => (&mut self.username, MAX_USERNAME_BYTES),
             VaultFormField::Secret => (&mut self.secret, MAX_SECRET_BYTES),
         };
+        // Canonical crate set, not a local hand-list: the vault
+        // entry validator refuses the full invisible/format set
+        // (incl. U+13430..=U+1343F, U+FDD0..=U+FDEF,
+        // U+FFF0..=U+FFF8 and plane noncharacters), so the form
+        // must refuse the same chars at typing time instead of
+        // accepting a title/username submit then rejects.
         if matches!(self.focus, VaultFormField::Title | VaultFormField::Username)
-            && matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{feff}')
+            && crate::is_invisible_format_char(c)
         {
             return false;
         }
@@ -638,11 +709,26 @@ impl VaultForm {
             return false;
         }
         field.push(c);
+        if matches!(
+            self.focus,
+            VaultFormField::Password | VaultFormField::Confirm
+        ) {
+            self.locked_secret_typed_unix = Some(now);
+        }
         true
     }
 
     pub fn backspace(&mut self) {
         self.revealed = None;
+        self.pending_delete = None;
+        let now = crate::now_unix();
+        self.expire_locked_secrets(now);
+        if matches!(
+            self.focus,
+            VaultFormField::Password | VaultFormField::Confirm
+        ) {
+            self.locked_secret_typed_unix = Some(now);
+        }
         match self.focus {
             VaultFormField::Password => backspace_wiping(&mut self.password),
             VaultFormField::Confirm => backspace_wiping(&mut self.confirm),
@@ -703,7 +789,43 @@ impl VaultForm {
     }
 
     pub fn pending_delete_id(&self) -> Option<u64> {
-        self.pending_delete_id
+        self.pending_delete.as_ref().map(|pending| pending.id)
+    }
+
+    /// Wipe typed locked secrets if they have been idle for
+    /// [`LOCKED_SECRET_EXPIRY_SECS`] at `now_unix` (a stamp in
+    /// the future — clock rollback — also expires: fail
+    /// closed). Returns whether anything was wiped. No-op
+    /// while unlocked (password fields are already empty).
+    fn expire_locked_secrets(&mut self, now_unix: u64) -> bool {
+        if self.unlocked.is_some() {
+            return false;
+        }
+        let Some(last) = self.locked_secret_typed_unix else {
+            return false;
+        };
+        if last <= now_unix && now_unix - last < LOCKED_SECRET_EXPIRY_SECS {
+            return false;
+        }
+        let had_secret = !self.password.is_empty() || !self.confirm.is_empty();
+        wipe(&mut self.password);
+        wipe(&mut self.confirm);
+        self.locked_secret_typed_unix = None;
+        had_secret
+    }
+
+    /// Drop an armed delete confirmation whose window has
+    /// closed at `now_unix` (future stamps fail closed too).
+    fn expire_pending_delete(&mut self, now_unix: u64) -> bool {
+        if let Some(pending) = &self.pending_delete {
+            if pending.requested_unix > now_unix
+                || now_unix - pending.requested_unix >= DELETE_CONFIRM_SECS
+            {
+                self.pending_delete = None;
+                return true;
+            }
+        }
+        false
     }
 
     /// Row window the GUI should draw so the selected entry
@@ -729,6 +851,19 @@ impl VaultForm {
     /// idle auto-lock deadline. Monotonic: a backwards clock
     /// cannot shorten or extend it. No-op while locked.
     pub fn note_activity(&mut self, now_unix: u64) {
+        if self.unlocked.is_none() {
+            return;
+        }
+        // Activity arriving after the idle deadline must not
+        // revive the session: enforce first, exactly as the
+        // timed operations do. The one exception is a
+        // backwards clock (`now` before the last stamp): that
+        // is not idleness, it neither locks nor extends the
+        // deadline (the stamp stays where it was).
+        let backwards = matches!(self.last_activity_unix, Some(last) if now_unix < last);
+        if !backwards && self.enforce_idle(now_unix) {
+            return;
+        }
         if let Some(vault) = &mut self.unlocked {
             vault.touch(now_unix);
             self.last_activity_unix = Some(match self.last_activity_unix {
@@ -738,42 +873,89 @@ impl VaultForm {
         }
     }
 
+    /// Enforce the idle auto-lock deadline at `now_unix`
+    /// before an operation records its own activity. Returns
+    /// `true` when the form auto-locked (vault wiped and
+    /// dropped, session lock released, mode back to
+    /// `Unlock`, `AutoLocked` recorded) and the caller must
+    /// fail without touching the vault; `false` when locked
+    /// already or still within the deadline. A future-dated
+    /// activity stamp or a missing stamp while unlocked
+    /// fails closed, matching [`Self::tick`].
+    fn enforce_idle(&mut self, now_unix: u64) -> bool {
+        if self.unlocked.is_none() {
+            return false;
+        }
+        let idle = match self.last_activity_unix {
+            // Future stamp: fail closed (see auto_lock_remaining).
+            Some(last) if last > now_unix => AUTO_LOCK_SECS,
+            Some(last) => now_unix.saturating_sub(last),
+            // Unlocked with no activity stamp cannot happen
+            // through the public API; fail closed if it does.
+            None => AUTO_LOCK_SECS,
+        };
+        if idle < AUTO_LOCK_SECS {
+            return false;
+        }
+        self.lock_inner();
+        // The vault file exists; reopening is an unlock,
+        // not a create that would refuse as AlreadyExists.
+        self.mode = VaultFormMode::Unlock;
+        self.record(VaultFormMessage::AutoLocked);
+        true
+    }
+
     /// Idle seconds left before auto-lock; `None` while
-    /// locked. For display/tests; enforcement is [`Self::tick`].
+    /// locked. For display/tests; enforcement is
+    /// `enforce_idle`, driven by [`Self::tick`] and by every
+    /// timed operation before it records activity.
     pub fn auto_lock_remaining(&self, now_unix: u64) -> Option<u64> {
         let last = self.last_activity_unix?;
         if self.unlocked.is_none() {
             return None;
+        }
+        // Future-dated activity (clock jumped, then corrected)
+        // fails closed instead of extending the deadline.
+        if last > now_unix {
+            return Some(0);
         }
         Some(AUTO_LOCK_SECS.saturating_sub(now_unix.saturating_sub(last)))
     }
 
     /// Drive time-based state at `now_unix`. The GUI calls
     /// this on every event-loop wake while the dialog exists,
-    /// so both fire even if the dialog is left untouched:
-    /// a revealed secret re-masks at [`REVEAL_SECS`], and an
+    /// so these fire even if the dialog is left untouched:
+    /// a revealed secret re-masks at [`REVEAL_SECS`], an
     /// unlocked vault idle for [`AUTO_LOCK_SECS`] locks and
-    /// wipes (the form becomes a fresh unlock form). Returns
-    /// the message to display/audit, if anything changed.
-    /// Locked forms are unaffected. Boundary is exact: at
-    /// precisely the deadline, it fires.
+    /// wipes (the form becomes a fresh unlock form), an armed
+    /// delete confirmation expires at [`DELETE_CONFIRM_SECS`],
+    /// and typed locked secrets are wiped after
+    /// [`LOCKED_SECRET_EXPIRY_SECS`] idle. Returns the message
+    /// to display/audit, if anything changed. Boundary is
+    /// exact: at precisely the deadline, it fires.
     pub fn tick(&mut self, now_unix: u64) -> Option<VaultFormMessage> {
         if self.unlocked.is_none() {
             self.revealed = None;
+            self.pending_delete = None;
+            // Typed locked secrets do not sit in the form
+            // indefinitely waiting for a submit. Report it so
+            // the host redraws the now-empty masked fields.
+            if self.expire_locked_secrets(now_unix) {
+                return Some(self.record(VaultFormMessage::Failed(
+                    "the typed password expired after 120 seconds idle and was cleared".into(),
+                )));
+            }
             return None;
         }
-        let idle = match self.last_activity_unix {
-            Some(last) => now_unix.saturating_sub(last),
-            // Unlocked with no activity stamp cannot happen
-            // through the public API; fail closed if it does.
-            None => AUTO_LOCK_SECS,
-        };
-        if idle >= AUTO_LOCK_SECS {
-            self.lock_inner();
-            // The vault file exists; reopening is an unlock,
-            // not a create that would refuse as AlreadyExists.
-            self.mode = VaultFormMode::Unlock;
-            return Some(self.record(VaultFormMessage::AutoLocked));
+        // Auto-lock first: it clears the confirmation too,
+        // and must never be delayed by an expiry message.
+        if self.enforce_idle(now_unix) {
+            return Some(VaultFormMessage::AutoLocked);
+        }
+        if self.expire_pending_delete(now_unix) {
+            return Some(self.record(VaultFormMessage::Failed(
+                "the delete confirmation expired; nothing was deleted".into(),
+            )));
         }
         if let Some((id, until)) = self.revealed {
             if now_unix >= until {
@@ -788,19 +970,25 @@ impl VaultForm {
     /// a different entry re-masks any revealed secret and
     /// cancels a pending delete confirmation.
     pub fn select_entry(&mut self, id: u64, now_unix: u64) -> bool {
+        if self.enforce_idle(now_unix) {
+            return false;
+        }
         if self.unlocked.is_none() || !self.entries.iter().any(|e| e.id == id) {
             return false;
         }
         self.note_activity(now_unix);
         if self.selected_id != Some(id) {
             self.revealed = None;
-            self.pending_delete_id = None;
+            self.pending_delete = None;
             self.selected_id = Some(id);
         }
         true
     }
 
     fn select_step(&mut self, now_unix: u64, forward: bool) -> Option<u64> {
+        if self.enforce_idle(now_unix) {
+            return None;
+        }
         if self.unlocked.is_none() || self.entries.is_empty() {
             return None;
         }
@@ -818,7 +1006,7 @@ impl VaultForm {
         let id = self.entries[next].id;
         if self.selected_id != Some(id) {
             self.revealed = None;
-            self.pending_delete_id = None;
+            self.pending_delete = None;
             self.selected_id = Some(id);
         }
         Some(id)
@@ -844,6 +1032,9 @@ impl VaultForm {
     }
 
     fn reveal_inner(&mut self, id: u64, now_unix: u64) -> VaultFormMessage {
+        if self.enforce_idle(now_unix) {
+            return VaultFormMessage::AutoLocked;
+        }
         let Some(vault) = &self.unlocked else {
             return VaultFormMessage::Failed(
                 "the vault is locked; unlock it before revealing a secret".into(),
@@ -857,7 +1048,7 @@ impl VaultForm {
         }
         self.note_activity(now_unix);
         self.selected_id = Some(id);
-        self.pending_delete_id = None;
+        self.pending_delete = None;
         self.revealed = Some((id, now_unix.saturating_add(REVEAL_SECS)));
         VaultFormMessage::Revealed(id)
     }
@@ -870,7 +1061,11 @@ impl VaultForm {
     }
 
     pub fn is_revealed(&self, id: u64, now_unix: u64) -> bool {
-        matches!(self.revealed, Some((rid, until)) if rid == id && now_unix < until)
+        // Window is [until-REVEAL_SECS, until): a reveal stamped
+        // in the future is not yet (and must not become) visible
+        // for longer than REVEAL_SECS of real time.
+        matches!(self.revealed, Some((rid, until)) if rid == id
+            && until.saturating_sub(REVEAL_SECS) <= now_unix && now_unix < until)
     }
 
     /// The revealed secret, borrowed from the vault's own
@@ -880,7 +1075,7 @@ impl VaultForm {
     /// never enter a log, audit entry, or summary.
     pub fn revealed_secret(&self, now_unix: u64) -> Option<&str> {
         let (id, until) = self.revealed?;
-        if now_unix >= until {
+        if now_unix >= until || now_unix < until.saturating_sub(REVEAL_SECS) {
             return None;
         }
         let secret = &self.unlocked.as_ref()?.get(id)?.secret;
@@ -895,12 +1090,16 @@ impl VaultForm {
     /// secret, pending delete, in-progress edit) before the
     /// GUI closes the dialog. See [`VaultEscape`].
     pub fn escape(&mut self, now_unix: u64) -> VaultEscape {
+        if self.enforce_idle(now_unix) {
+            // Already locked and wiped; nothing left to peel.
+            return VaultEscape::CloseDialog;
+        }
         self.note_activity(now_unix);
         if self.revealed.is_some() {
             self.hide_secret();
             VaultEscape::HidSecret
-        } else if self.pending_delete_id.is_some() {
-            self.pending_delete_id = None;
+        } else if self.pending_delete.is_some() {
+            self.pending_delete = None;
             VaultEscape::CancelledDelete
         } else if self.editing_id.is_some() {
             self.cancel_edit();
@@ -937,12 +1136,20 @@ impl VaultForm {
         now_unix: u64,
         lock_timeout: std::time::Duration,
     ) -> VaultFormMessage {
+        // A submit arriving after the locked-secret idle
+        // window (no tick fired) must not use the stale typed
+        // password. Only a stamp at/before `now_unix` can be
+        // judged idle here; a future stamp is left for the
+        // tick's fail-closed expiry.
+        if matches!(self.locked_secret_typed_unix, Some(last) if last <= now_unix) {
+            self.expire_locked_secrets(now_unix);
+        }
         let message = self.submit_inner(state_dir, now_unix, lock_timeout);
         if self.unlocked.is_some() {
             self.last_activity_unix = Some(now_unix);
             self.revealed = None;
             self.editing_id = None;
-            self.pending_delete_id = None;
+            self.pending_delete = None;
             if self.selected_id.is_none()
                 || !self.entries.iter().any(|e| Some(e.id) == self.selected_id)
             {
@@ -951,6 +1158,7 @@ impl VaultForm {
         }
         wipe(&mut self.password);
         wipe(&mut self.confirm);
+        self.locked_secret_typed_unix = None;
         self.focus = if self.unlocked.is_some() {
             // Success, or a refused re-submit while unlocked:
             // either way the add-entry fields are what's live.
@@ -971,6 +1179,9 @@ impl VaultForm {
         now_unix: u64,
         lock_timeout: std::time::Duration,
     ) -> VaultFormMessage {
+        if self.enforce_idle(now_unix) {
+            return VaultFormMessage::AutoLocked;
+        }
         if self.unlocked.is_some() {
             return VaultFormMessage::Failed(
                 "the vault is already unlocked; lock it before creating or unlocking again".into(),
@@ -1105,8 +1316,13 @@ impl VaultForm {
     /// out of memory so memory matches disk (see module docs
     /// for the one post-rename ambiguity).
     pub fn add_entry(&mut self, state_dir: Option<&Path>, now_unix: u64) -> VaultFormMessage {
+        if self.enforce_idle(now_unix) {
+            // lock_inner already wiped every field (secret
+            // included) and reset focus to Password.
+            return VaultFormMessage::AutoLocked;
+        }
         self.note_activity(now_unix);
-        self.pending_delete_id = None;
+        self.pending_delete = None;
         let message = self.add_entry_inner(state_dir, now_unix);
         if let VaultFormMessage::Added(id) = &message {
             self.selected_id = Some(*id);
@@ -1114,6 +1330,9 @@ impl VaultForm {
         wipe(&mut self.secret);
         match &message {
             VaultFormMessage::Added(_) => {
+                // Success re-masks any revealed secret: the
+                // list just changed under it.
+                self.revealed = None;
                 wipe(&mut self.title);
                 wipe(&mut self.username);
                 self.focus = VaultFormField::Title;
@@ -1228,6 +1447,9 @@ impl VaultForm {
     /// copied into a form field just to edit a title.
     /// Re-masks any reveal and cancels a pending delete.
     pub fn begin_edit(&mut self, id: u64, now_unix: u64) -> bool {
+        if self.enforce_idle(now_unix) {
+            return false;
+        }
         let Some(vault) = &self.unlocked else {
             return false;
         };
@@ -1237,7 +1459,7 @@ impl VaultForm {
         let (title, username) = (entry.title.clone(), entry.username.clone());
         self.note_activity(now_unix);
         self.revealed = None;
-        self.pending_delete_id = None;
+        self.pending_delete = None;
         self.selected_id = Some(id);
         self.editing_id = Some(id);
         wipe(&mut self.title);
@@ -1270,8 +1492,11 @@ impl VaultForm {
     /// sealing/saving fails, the original entry is restored
     /// in memory so memory matches disk.
     pub fn save_edit(&mut self, state_dir: Option<&Path>, now_unix: u64) -> VaultFormMessage {
+        if self.enforce_idle(now_unix) {
+            return VaultFormMessage::AutoLocked;
+        }
         self.note_activity(now_unix);
-        self.pending_delete_id = None;
+        self.pending_delete = None;
         let message = self.save_edit_inner(state_dir, now_unix);
         wipe(&mut self.secret);
         match &message {
@@ -1374,18 +1599,33 @@ impl VaultForm {
     /// reveal, and arms the confirmation. Nothing is removed
     /// until [`Self::confirm_delete`].
     pub fn request_delete(&mut self, id: u64, now_unix: u64) -> bool {
-        if self.unlocked.is_none() || !self.entries.iter().any(|e| e.id == id) {
+        if self.enforce_idle(now_unix) {
             return false;
         }
+        if self.unlocked.is_none() {
+            return false;
+        }
+        let Some(title) = self
+            .entries
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| e.title.clone())
+        else {
+            return false;
+        };
         self.note_activity(now_unix);
         self.revealed = None;
         self.selected_id = Some(id);
-        self.pending_delete_id = Some(id);
+        self.pending_delete = Some(PendingDelete {
+            id,
+            title,
+            requested_unix: now_unix,
+        });
         true
     }
 
     pub fn cancel_delete(&mut self) {
-        self.pending_delete_id = None;
+        self.pending_delete = None;
     }
 
     /// Delete the entry armed by [`Self::request_delete`],
@@ -1394,8 +1634,16 @@ impl VaultForm {
     /// seal/save failure the form locks (fail-closed
     /// rollback; see module docs) and reports `Failed`.
     pub fn confirm_delete(&mut self, state_dir: Option<&Path>, now_unix: u64) -> VaultFormMessage {
+        // Any confirm attempt consumes the confirmation —
+        // including one that fails on the state directory,
+        // expiry, or a changed title — so it can never be
+        // replayed by a later stray confirm.
+        let pending = self.pending_delete.take();
+        if self.enforce_idle(now_unix) {
+            return VaultFormMessage::AutoLocked;
+        }
         self.note_activity(now_unix);
-        let message = self.confirm_delete_inner(state_dir, now_unix);
+        let message = self.confirm_delete_inner(pending, state_dir, now_unix);
         if self.unlocked.is_none() {
             self.focus = VaultFormField::Password;
         }
@@ -1404,6 +1652,7 @@ impl VaultForm {
 
     fn confirm_delete_inner(
         &mut self,
+        pending: Option<PendingDelete>,
         state_dir: Option<&Path>,
         now_unix: u64,
     ) -> VaultFormMessage {
@@ -1412,11 +1661,20 @@ impl VaultForm {
                 "the vault is locked; unlock it before deleting an entry".into(),
             );
         }
-        let Some(id) = self.pending_delete_id else {
+        let Some(pending) = pending else {
             return VaultFormMessage::Failed(
                 "deletion was not confirmed; nothing was deleted".into(),
             );
         };
+        if pending.requested_unix > now_unix
+            || now_unix - pending.requested_unix >= DELETE_CONFIRM_SECS
+        {
+            return VaultFormMessage::Failed(
+                "the delete confirmation expired; nothing was deleted — request deletion again"
+                    .into(),
+            );
+        }
+        let id = pending.id;
         // Check the save target before mutating anything, so
         // a wrong/missing directory refuses cleanly instead
         // of forcing the fail-closed lock below.
@@ -1429,7 +1687,23 @@ impl VaultForm {
                 "the vault session lock was lost; the vault was locked — unlock it again".into(),
             );
         }
-        self.pending_delete_id = None;
+        // Bound to the title snapshot: if the entry was
+        // retitled since the request, this is not the
+        // deletion the user confirmed.
+        match self.unlocked.as_ref().and_then(|v| v.get(id)) {
+            Some(entry) if entry.title == pending.title => {}
+            Some(_) => {
+                return VaultFormMessage::Failed(
+                    "that entry's title changed since deletion was requested; \
+                     nothing was deleted — request deletion again"
+                        .into(),
+                );
+            }
+            None => {
+                self.entries = summaries(self.unlocked.as_ref().expect("still unlocked"));
+                return VaultFormMessage::Failed("that entry no longer exists".into());
+            }
+        }
         self.revealed = None;
         let removed = self
             .unlocked
@@ -1476,13 +1750,19 @@ impl VaultForm {
     /// recording a message (callers record `Locked` or
     /// `AutoLocked`, or a `Failed` explaining the lock).
     fn lock_inner(&mut self) {
+        // A form that held an unlocked vault knows the vault
+        // exists: reopening is an unlock, never a create.
+        if self.unlocked.is_some() || self.vault_lock.is_some() {
+            self.mode = VaultFormMode::Unlock;
+        }
         let vault = self.unlocked.take();
         self.unlocked_dir = None;
         self.entries.clear();
         self.selected_id = None;
         self.revealed = None;
         self.editing_id = None;
-        self.pending_delete_id = None;
+        self.pending_delete = None;
+        self.locked_secret_typed_unix = None;
         self.last_activity_unix = None;
         wipe(&mut self.password);
         wipe(&mut self.confirm);
@@ -1952,8 +2232,8 @@ mod tests {
             (VaultFormMessage::SecretHidden(7), true, "hidden"),
             (VaultFormMessage::Edited(7), true, "edited"),
             (VaultFormMessage::Deleted(7), true, "deleted"),
-            (VaultFormMessage::Locked, true, "locked"),
-            (VaultFormMessage::AutoLocked, true, "auto-locked"),
+            (VaultFormMessage::Locked, false, "locked"),
+            (VaultFormMessage::AutoLocked, false, "auto-locked"),
             (
                 VaultFormMessage::PasswordRequired,
                 false,
@@ -2056,6 +2336,76 @@ mod tests {
         // A backwards clock neither locks nor extends.
         form.note_activity(lock_at - 1000);
         assert_eq!(form.auto_lock_remaining(lock_at), Some(AUTO_LOCK_SECS));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timed_ops_enforce_idle_auto_lock_without_a_tick() {
+        // Regression: idle enforcement used to live only in
+        // tick(), so a reveal (or add/edit/delete) arriving
+        // after the deadline recorded its own activity first
+        // and acted on a session that should have locked.
+        let dir = temp_dir("idle-op-lock");
+        let mut form = create_form(&dir);
+        let id = add_entry(&mut form, &dir, "Bank", ENTRY_SECRET);
+        // No tick: reveal an hour later must auto-lock and
+        // expose no secret.
+        assert_eq!(
+            form.reveal_entry(id, NOW + 3600),
+            VaultFormMessage::AutoLocked
+        );
+        assert!(!form.is_unlocked());
+        assert_eq!(form.mode(), VaultFormMode::Unlock);
+        assert_eq!(form.revealed_secret(NOW + 3600), None);
+        assert!(!form.is_revealed(id, NOW + 3600));
+        assert!(form.entries().is_empty());
+        assert_eq!(form.message(), Some(&VaultFormMessage::AutoLocked));
+        // The entry is still on disk; unlocking again works
+        // and the same reveal inside the deadline succeeds.
+        type_into(&mut form, VaultFormField::Password, MASTER);
+        assert_eq!(
+            form.submit(Some(&dir), NOW + 3600),
+            VaultFormMessage::Unlocked(1)
+        );
+        assert_eq!(
+            form.reveal_entry(id, NOW + 3600),
+            VaultFormMessage::Revealed(id)
+        );
+        assert_eq!(form.revealed_secret(NOW + 3600), Some(ENTRY_SECRET));
+        // Other timed ops fail closed the same way instead of
+        // reviving the session: select and delete-request
+        // after the deadline lock and report failure.
+        assert!(!form.select_entry(id, NOW + 3600 + AUTO_LOCK_SECS));
+        assert!(!form.is_unlocked());
+        type_into(&mut form, VaultFormField::Password, MASTER);
+        assert_eq!(
+            form.submit(Some(&dir), NOW + 3600 + AUTO_LOCK_SECS),
+            VaultFormMessage::Unlocked(1)
+        );
+        assert!(!form.request_delete(id, NOW + 3600 + 2 * AUTO_LOCK_SECS));
+        assert!(!form.is_unlocked());
+        assert_eq!(form.pending_delete_id(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof26_future_activity_stamp_locks_instead_of_extending() {
+        let dir = temp_dir("future-lock");
+        let mut form = create_form(&dir);
+        let id = add_entry(&mut form, &dir, "Bank", ENTRY_SECRET);
+        // Clock jumps far forward for one event: the reveal
+        // itself is past the idle deadline, so it auto-locks
+        // instead of revealing under a future stamp, and the
+        // corrected clock afterwards finds a locked form.
+        assert_eq!(
+            form.reveal_entry(id, NOW + 10 * AUTO_LOCK_SECS),
+            VaultFormMessage::AutoLocked
+        );
+        assert_eq!(form.revealed_secret(NOW), None);
+        assert!(!form.is_revealed(id, NOW));
+        assert_eq!(form.auto_lock_remaining(NOW), None);
+        assert_eq!(form.tick(NOW), None);
+        assert!(!form.is_unlocked());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2401,6 +2751,206 @@ mod tests {
             VaultFormMessage::Created
         );
         assert!(form.vault_lock.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof111_tests {
+    use super::*;
+
+    const EXTRA: [char; 10] = [
+        '\u{13430}',
+        '\u{1343f}',
+        '\u{fdd0}',
+        '\u{fdef}',
+        '\u{fff0}',
+        '\u{fff8}',
+        '\u{fffe}',
+        '\u{ffff}',
+        '\u{1fffe}',
+        '\u{10ffff}',
+    ];
+
+    #[test]
+    fn proof111_title_refuses_canonical_extra_format_set() {
+        let mut form = VaultForm::new(VaultFormMode::Unlock);
+        form.focus = VaultFormField::Title;
+        for c in EXTRA {
+            assert!(!form.type_char(c), "title accepted {c:?}");
+        }
+        assert_eq!(form.title(), "");
+        assert!(form.type_char('B'));
+    }
+
+    #[test]
+    fn proof111_username_refuses_canonical_extra_format_set() {
+        let mut form = VaultForm::new(VaultFormMode::Unlock);
+        form.focus = VaultFormField::Username;
+        for c in EXTRA {
+            assert!(!form.type_char(c), "username accepted {c:?}");
+        }
+        assert_eq!(form.username(), "");
+        assert!(form.type_char('a'));
+    }
+}
+
+#[cfg(test)]
+mod security3_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const NOW: u64 = 1_700_000_010;
+    const MASTER: &str = "correct horse battery staple";
+
+    fn temp_dir(name: &str) -> PathBuf {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-vault-gui-s3-{name}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        dir
+    }
+
+    fn type_into(form: &mut VaultForm, field: VaultFormField, text: &str) {
+        assert!(form.focus_field(field));
+        for c in text.chars() {
+            assert!(form.type_char(c));
+        }
+    }
+
+    fn created_with_entry(dir: &Path) -> (VaultForm, u64) {
+        let mut form = VaultForm::new(VaultFormMode::Create);
+        type_into(&mut form, VaultFormField::Password, MASTER);
+        type_into(&mut form, VaultFormField::Confirm, MASTER);
+        assert_eq!(form.submit(Some(dir), NOW), VaultFormMessage::Created);
+        type_into(&mut form, VaultFormField::Title, "Bank");
+        type_into(&mut form, VaultFormField::Username, "alice");
+        type_into(&mut form, VaultFormField::Secret, "entry-secret");
+        let id = match form.add_entry(Some(dir), NOW) {
+            VaultFormMessage::Added(id) => id,
+            other => panic!("add failed: {other:?}"),
+        };
+        (form, id)
+    }
+
+    #[test]
+    fn delete_confirmation_expires_and_cancels_on_typing_and_focus() {
+        let dir = temp_dir("delete-expiry");
+        let (mut form, id) = created_with_entry(&dir);
+        // Typing cancels.
+        assert!(form.request_delete(id, NOW));
+        assert!(form.type_char('x'));
+        assert_eq!(form.pending_delete_id(), None);
+        // Focus navigation cancels.
+        assert!(form.request_delete(id, NOW));
+        form.focus_next();
+        assert_eq!(form.pending_delete_id(), None);
+        // Tick expiry at exactly 120s.
+        assert!(form.request_delete(id, NOW));
+        assert_eq!(form.tick(NOW + DELETE_CONFIRM_SECS - 1), None);
+        assert_eq!(form.pending_delete_id(), Some(id));
+        assert!(matches!(
+            form.tick(NOW + DELETE_CONFIRM_SECS),
+            Some(VaultFormMessage::Failed(_))
+        ));
+        assert_eq!(form.pending_delete_id(), None);
+        // Confirm after expiry (no tick) refuses, deletes
+        // nothing, and clears the confirmation.
+        assert!(form.request_delete(id, NOW));
+        match form.confirm_delete(Some(&dir), NOW + DELETE_CONFIRM_SECS) {
+            VaultFormMessage::Failed(_) => {}
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        assert_eq!(form.pending_delete_id(), None);
+        assert_eq!(form.entries().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_confirm_attempt_always_clears_and_title_is_bound() {
+        let dir = temp_dir("delete-bound");
+        let (mut form, id) = created_with_entry(&dir);
+        // State-dir failure still consumes the confirmation.
+        assert!(form.request_delete(id, NOW));
+        assert_eq!(form.confirm_delete(None, NOW), VaultFormMessage::NoStateDir);
+        assert_eq!(form.pending_delete_id(), None);
+        match form.confirm_delete(Some(&dir), NOW) {
+            VaultFormMessage::Failed(_) => {}
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        assert_eq!(form.entries().len(), 1);
+        // Retitling after the request refuses the confirm.
+        assert!(form.request_delete(id, NOW));
+        let mut edited = form.unlocked.as_ref().unwrap().get(id).unwrap().clone();
+        edited.title = "Bank Renamed".into();
+        form.unlocked.as_mut().unwrap().update(edited, NOW).unwrap();
+        match form.confirm_delete(Some(&dir), NOW) {
+            VaultFormMessage::Failed(e) => assert!(e.contains("title changed"), "{e}"),
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        assert_eq!(form.pending_delete_id(), None);
+        assert_eq!(form.entries().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn locked_typed_secrets_expire_on_tick_and_submit() {
+        let mut form = VaultForm::new(VaultFormMode::Create);
+        type_into(&mut form, VaultFormField::Password, MASTER);
+        type_into(&mut form, VaultFormField::Confirm, MASTER);
+        form.locked_secret_typed_unix = Some(NOW);
+        assert_eq!(form.tick(NOW + LOCKED_SECRET_EXPIRY_SECS - 1), None);
+        assert!(!form.masked_password().is_empty());
+        assert!(matches!(
+            form.tick(NOW + LOCKED_SECRET_EXPIRY_SECS),
+            Some(VaultFormMessage::Failed(_))
+        ));
+        assert_eq!(form.masked_password(), "");
+        assert_eq!(form.masked_confirm(), "");
+        // Submit after the window does not use the stale
+        // password even without a tick.
+        type_into(&mut form, VaultFormField::Password, MASTER);
+        form.locked_secret_typed_unix = Some(NOW);
+        assert_eq!(
+            form.submit(None, NOW + LOCKED_SECRET_EXPIRY_SECS),
+            VaultFormMessage::PasswordRequired
+        );
+    }
+
+    #[test]
+    fn add_success_remasks_reveal_and_lock_switches_to_unlock() {
+        let dir = temp_dir("add-remask");
+        let (mut form, id) = created_with_entry(&dir);
+        assert_eq!(form.reveal_entry(id, NOW), VaultFormMessage::Revealed(id));
+        assert_eq!(form.revealed_secret(NOW), Some("entry-secret"));
+        // Fill the add fields directly (typing already
+        // re-masks) so only the add success can re-mask.
+        form.title = "Mail".into();
+        form.username = "alice".into();
+        form.secret = "mail-secret".into();
+        match form.add_entry(Some(&dir), NOW) {
+            VaultFormMessage::Added(_) => {}
+            other => panic!("add failed: {other:?}"),
+        }
+        assert_eq!(form.revealed_secret(NOW), None);
+        // Locking a form that held the vault: unlock mode.
+        assert_eq!(form.lock(), VaultFormMessage::Locked);
+        assert_eq!(form.mode(), VaultFormMode::Unlock);
+        assert!(!VaultFormMessage::Locked.is_success());
+        assert!(!VaultFormMessage::AutoLocked.is_success());
+        // A never-unlocked create form stays a create form.
+        let mut fresh = VaultForm::new(VaultFormMode::Create);
+        assert_eq!(fresh.lock(), VaultFormMessage::Locked);
+        assert_eq!(fresh.mode(), VaultFormMode::Create);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

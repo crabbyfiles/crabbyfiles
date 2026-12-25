@@ -12,65 +12,353 @@ use std::collections::BTreeMap;
 
 use crate::{civil_from_days, Event, Level};
 
-/// Normalise a message into a fingerprint template: numbers, hex
-/// blobs, UUIDs, IPs and paths collapse to placeholders so the same
-/// recurring failure groups together despite varying details.
-pub fn fingerprint(message: &str) -> String {
-    let mut out = String::with_capacity(message.len().min(512));
-    for token in message.split_whitespace().take(128) {
-        if !out.is_empty() {
-            out.push(' ');
+/// Hard cap on fingerprint length, in bytes.
+const MAX_FINGERPRINT: usize = 512;
+
+/// Longest prefix of `s` of at most `max` bytes that ends on a
+/// char boundary.
+fn truncate_to(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Is this key name credential-bearing? Matching is by whole
+/// key segment (split on `-`/`_`/`.` and camelCase humps), so
+/// `sessionId`, `x-api-key` and `user_password` match while
+/// `monkey`, `passage` and `shipping` do not.
+fn sensitive_key(key: &str) -> bool {
+    let normalized: String = key
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    const EXACT: &[&str] = &[
+        "password",
+        "passwd",
+        "pwd",
+        "pass",
+        "passphrase",
+        "token",
+        "accesstoken",
+        "refreshtoken",
+        "idtoken",
+        "secret",
+        "clientsecret",
+        "apikey",
+        "auth",
+        "authorization",
+        "credential",
+        "credentials",
+        "session",
+        "sessionid",
+        "cookie",
+        "privatekey",
+        "publickey",
+        "key",
+        "bearer",
+        "jwt",
+        "pin",
+        "otp",
+        "dsn",
+        "signature",
+        "accesskey",
+        "secretkey",
+        "encryptionkey",
+        "connectionstring",
+    ];
+    if EXACT.contains(&normalized.as_str()) {
+        return true;
+    }
+    const SEGMENTS: &[&str] = &[
+        "password",
+        "passwd",
+        "pwd",
+        "pass",
+        "passphrase",
+        "token",
+        "secret",
+        "auth",
+        "authorization",
+        "credential",
+        "credentials",
+        "session",
+        "cookie",
+        "private",
+        "key",
+        "bearer",
+        "jwt",
+        "pin",
+        "otp",
+        "dsn",
+        "signature",
+    ];
+    let mut segment = String::new();
+    let mut prev_lower = false;
+    let check = |segment: &str| SEGMENTS.contains(&segment);
+    for c in key.chars() {
+        if c.is_ascii_alphanumeric() {
+            if prev_lower && c.is_ascii_uppercase() {
+                if check(&segment) {
+                    return true;
+                }
+                segment.clear();
+            }
+            segment.extend(c.to_lowercase());
+            prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+        } else {
+            if check(&segment) {
+                return true;
+            }
+            segment.clear();
+            prev_lower = false;
         }
-        out.push_str(&fingerprint_token(token));
-        if out.len() > 512 {
-            break;
+    }
+    check(&segment)
+}
+
+/// End (exclusive) of a quoted value starting at `start` (the
+/// opening quote), honouring backslash escapes. Unterminated
+/// quotes run to the end of input.
+fn quoted_value_end(input: &str, start: usize) -> usize {
+    let quote = input.as_bytes()[start];
+    let bytes = input.as_bytes();
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b if b == quote => return i + 1,
+            _ => i += 1,
         }
+    }
+    input.len()
+}
+
+/// End of an unquoted value run starting at `start`.
+fn bare_value_end(input: &str, start: usize) -> usize {
+    let bytes = input.as_bytes();
+    let mut i = start;
+    while i < bytes.len()
+        && !matches!(
+            bytes[i],
+            b' ' | b'\t' | b'\n' | b'\r' | b',' | b';' | b'}' | b']' | b')'
+        )
+    {
+        i += 1;
+    }
+    i
+}
+
+/// Redact credential values in free text before tokenising, so
+/// multi-word quoted secrets cannot leak word by word. Handles
+/// `key=value`, `key: value`, JSON `"key": "value"` (and single
+/// quotes), `Authorization: Bearer/Basic <cred>`, bare
+/// `Bearer <cred>`, and URL userinfo (`scheme://user:pass@host`).
+fn redact_sensitive(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // URL userinfo: scheme://userinfo@host
+        if input[i..].starts_with("://") {
+            let rest = &input[i + 3..];
+            let authority_end = rest
+                .find(|c: char| matches!(c, '/' | '?' | '#' | ' ' | '\t' | '\n' | '\r'))
+                .unwrap_or(rest.len());
+            if let Some(at) = rest[..authority_end].rfind('@') {
+                if at > 0 {
+                    out.push_str("://<redacted>@");
+                    i += 3 + at + 1;
+                    continue;
+                }
+            }
+            out.push_str("://");
+            i += 3;
+            continue;
+        }
+        let c = bytes[i];
+        // Quoted multi-word path: "C:\\Program Files\\app" or
+        // "/home/user/my file" must not leak word by word.
+        if matches!(c, b'"' | b'\'') {
+            let end = quoted_value_end(input, i);
+            if end > i + 1 && bytes[end - 1] == c {
+                let content = &input[i + 1..end - 1];
+                let looks_path = content.contains(' ')
+                    && (content.starts_with('/')
+                        || content.starts_with("~/")
+                        || content.starts_with("\\\\")
+                        || content.contains('\\')
+                        || (content.len() >= 3
+                            && content.as_bytes()[1] == b':'
+                            && matches!(content.as_bytes()[2], b'\\' | b'/')));
+                if looks_path {
+                    out.push_str("<path>");
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        let prev_ok =
+            i == 0 || !matches!(bytes[i - 1], b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_');
+        if prev_ok && (c.is_ascii_alphabetic() || c == b'_' || c == b'"' || c == b'\'') {
+            // Try: [quote] key [quote] spaces (=|:) spaces value
+            let mut j = i;
+            let quote = if matches!(c, b'"' | b'\'') {
+                j += 1;
+                Some(c)
+            } else {
+                None
+            };
+            let key_start = j;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b'-' | b'.'))
+            {
+                j += 1;
+            }
+            let key = &input[key_start..j];
+            let mut k = j;
+            if let Some(q) = quote {
+                if k < bytes.len() && bytes[k] == q {
+                    k += 1;
+                } else {
+                    k = j; // not a quoted key; fall through
+                }
+            }
+            let mut sep_at = k;
+            while sep_at < bytes.len() && matches!(bytes[sep_at], b' ' | b'\t') {
+                sep_at += 1;
+            }
+            let has_sep = sep_at < bytes.len()
+                && matches!(bytes[sep_at], b'=' | b':')
+                && !(bytes[sep_at] == b':' && input[sep_at..].starts_with("://"));
+            if !key.is_empty() && has_sep && sensitive_key(key) {
+                let mut value_at = sep_at + 1;
+                while value_at < bytes.len() && matches!(bytes[value_at], b' ' | b'\t') {
+                    value_at += 1;
+                }
+                if value_at < bytes.len()
+                    && !matches!(bytes[value_at], b',' | b';' | b'}' | b']' | b')')
+                {
+                    out.push_str(&input[i..value_at]);
+                    out.push_str("<redacted>");
+                    if matches!(bytes[value_at], b'"' | b'\'') {
+                        i = quoted_value_end(input, value_at);
+                    } else {
+                        let end = bare_value_end(input, value_at);
+                        let value = &input[value_at..end];
+                        i = end;
+                        // Authorization: Bearer/Basic <cred> — the
+                        // scheme word is not the secret; consume
+                        // the credential after it too.
+                        if value.eq_ignore_ascii_case("bearer")
+                            || value.eq_ignore_ascii_case("basic")
+                        {
+                            let mut cred_at = i;
+                            while cred_at < bytes.len() && matches!(bytes[cred_at], b' ' | b'\t') {
+                                cred_at += 1;
+                            }
+                            if cred_at > i && cred_at < bytes.len() {
+                                i = if matches!(bytes[cred_at], b'"' | b'\'') {
+                                    quoted_value_end(input, cred_at)
+                                } else {
+                                    bare_value_end(input, cred_at)
+                                };
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+            // Bare Bearer/Basic scheme: `Bearer <cred>`.
+            let lower_key = key.to_ascii_lowercase();
+            if quote.is_none() && (lower_key == "bearer" || lower_key == "basic") {
+                let mut value_at = j;
+                while value_at < bytes.len() && matches!(bytes[value_at], b' ' | b'\t') {
+                    value_at += 1;
+                }
+                if value_at > j && value_at < bytes.len() {
+                    let (end, looks_cred) = if matches!(bytes[value_at], b'"' | b'\'') {
+                        (quoted_value_end(input, value_at), true)
+                    } else {
+                        let end = bare_value_end(input, value_at);
+                        let value = &input[value_at..end];
+                        let looks = lower_key == "bearer"
+                            || value.len() >= 8
+                                && (value.bytes().any(|b| b.is_ascii_digit())
+                                    || value.bytes().any(|b| b.is_ascii_uppercase())
+                                        && value.bytes().any(|b| b.is_ascii_lowercase())
+                                    || value.bytes().any(|b| {
+                                        matches!(b, b'-' | b'_' | b'.' | b'/' | b'+' | b'=')
+                                    }));
+                        (end, looks)
+                    };
+                    if looks_cred && end > value_at {
+                        out.push_str(&input[i..value_at]);
+                        out.push_str("<redacted>");
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+        }
+        // Copy one char verbatim.
+        let ch_len = input[i..].chars().next().map_or(1, |c| c.len_utf8());
+        out.push_str(&input[i..i + ch_len]);
+        i += ch_len;
     }
     out
 }
 
-fn fingerprint_token(token: &str) -> String {
-    let core = token.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']'));
-    let lower = core.to_ascii_lowercase();
-    // UUID
-    if core.len() == 36
-        && core.chars().filter(|c| *c == '-').count() == 4
-        && core.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
-    {
-        return "<uuid>".into();
-    }
-    // IPv4 (optionally :port)
-    let ip_part = core.split(':').next().unwrap_or(core);
-    let octets: Vec<&str> = ip_part.split('.').collect();
-    if octets.len() == 4
-        && octets
-            .iter()
-            .all(|o| !o.is_empty() && o.len() <= 3 && o.chars().all(|c| c.is_ascii_digit()))
-    {
-        return "<ip>".into();
-    }
-    if core.starts_with('/') && core.len() > 1 {
-        return "<path>".into();
-    }
-    if lower.starts_with("0x")
-        && lower.len() > 2
-        && lower[2..].chars().all(|c| c.is_ascii_hexdigit())
-    {
-        return "<hex>".into();
-    }
-    // key=value keeps the key, collapses a numeric/hex value.
-    if let Some((k, v)) = core.split_once('=') {
-        if !v.is_empty()
-            && v.chars()
-                .all(|c| c.is_ascii_digit() || c.is_ascii_hexdigit() && v.len() >= 8)
-        {
-            return format!("{k}=<n>");
+/// Normalise a message into a fingerprint template: credentials,
+/// numbers, hex blobs, UUIDs, IPs, MACs, emails and paths
+/// collapse to placeholders so the same recurring failure groups
+/// together despite varying details, and secrets do not leak
+/// into exported fingerprints. Output is capped at
+/// [`MAX_FINGERPRINT`] bytes; when content was actually omitted
+/// by a cap the fingerprint ends with ` <truncated>` rather
+/// than silently pretending to be the whole message.
+pub fn fingerprint(message: &str) -> String {
+    // Bound the scan: a multi-MiB message must not be copied or
+    // walked whole to produce a 512-byte fingerprint.
+    let bounded = truncate_to(message, 16_384);
+    let redacted = redact_sensitive(bounded);
+    let mut pieces: Vec<String> = Vec::new();
+    let mut truncated = false;
+    for (n, token) in redacted.split_whitespace().enumerate() {
+        if n >= 128 {
+            truncated = true;
+            break;
         }
+        let piece = fingerprint_token(truncate_to(token, MAX_FINGERPRINT));
+        if token.len() > MAX_FINGERPRINT && piece.len() > MAX_FINGERPRINT - 4 {
+            truncated = true;
+        }
+        // Sanitized per piece: ESC/bidi/control in a token never
+        // reaches a summary, CSV or terminal via a fingerprint.
+        pieces.push(crate::sanitize_log_text(&piece, MAX_FINGERPRINT));
     }
-    // Replace digit runs inside the token.
-    let mut out = String::with_capacity(core.len());
+    let mut out = pieces.join(" ");
+    const MARKER: &str = " <truncated>";
+    if out.len() > MAX_FINGERPRINT {
+        truncated = true;
+    }
+    if truncated {
+        let keep = MAX_FINGERPRINT - MARKER.len();
+        out = format!("{}{MARKER}", truncate_to(&out, keep).trim_end());
+    }
+    debug_assert!(out.len() <= MAX_FINGERPRINT);
+    out
+}
+
+fn collapse_digits_lower(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
     let mut in_digits = false;
-    for c in core.chars() {
+    for c in s.chars() {
         if c.is_ascii_digit() {
             if !in_digits {
                 out.push_str("<n>");
@@ -82,6 +370,203 @@ fn fingerprint_token(token: &str) -> String {
         }
     }
     out.to_ascii_lowercase()
+}
+
+fn is_opaque(s: &str) -> bool {
+    s.len() >= 16
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/' | '='))
+        && s.chars().any(|c| c.is_ascii_digit())
+        && s.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+/// Placeholder for a value that is recognisably a path / IP /
+/// MAC / email / UUID / hex blob, if it is one.
+fn value_placeholder(v: &str) -> Option<&'static str> {
+    let core = v.trim_matches(|c: char| {
+        matches!(
+            c,
+            ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '`'
+        )
+    });
+    let lower = core.to_ascii_lowercase();
+    if core.len() == 36
+        && core.chars().filter(|c| *c == '-').count() == 4
+        && core.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+    {
+        return Some("<uuid>");
+    }
+    // MAC: aa:bb:cc:dd:ee:ff / aa-bb-… / aabb.ccdd.eeff
+    for (sep, groups, width) in [(':', 6, 2), ('-', 6, 2), ('.', 3, 4)] {
+        let parts: Vec<&str> = core.split(sep).collect();
+        if parts.len() == groups
+            && parts
+                .iter()
+                .all(|g| g.len() == width && g.chars().all(|c| c.is_ascii_hexdigit()))
+            && core.chars().any(|c| c.is_ascii_alphabetic())
+        {
+            return Some("<mac>");
+        }
+    }
+    // IPv6 (optionally bracketed, zone id, or :port on brackets).
+    let v6 = core
+        .strip_prefix('[')
+        .and_then(|c| c.split(']').next())
+        .unwrap_or(core);
+    let v6 = v6.split('%').next().unwrap_or(v6);
+    if v6.contains("::")
+        && v6
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.'))
+    {
+        return Some("<ip>");
+    }
+    let v6_parts: Vec<&str> = v6.split(':').collect();
+    if v6_parts.len() >= 4
+        && v6_parts
+            .iter()
+            .all(|g| !g.is_empty() && g.len() <= 4 && g.chars().all(|c| c.is_ascii_hexdigit()))
+        && (v6_parts.len() >= 8 || v6.chars().any(|c| c.is_ascii_alphabetic()))
+    {
+        return Some("<ip>");
+    }
+    // IPv4 (optionally :port), octets validated.
+    let ip_part = core
+        .trim_start_matches('[')
+        .split(|c| c == ':' || c == ']')
+        .next()
+        .unwrap_or(core);
+    let octets: Vec<&str> = ip_part.split('.').collect();
+    if octets.len() == 4
+        && octets.iter().all(|o| {
+            !o.is_empty()
+                && o.len() <= 3
+                && o.chars().all(|c| c.is_ascii_digit())
+                && o.parse::<u32>().is_ok_and(|n| n <= 255)
+        })
+    {
+        return Some("<ip>");
+    }
+    // Email.
+    if let Some((local, domain)) = core.split_once('@') {
+        if !local.is_empty()
+            && !domain.contains('@')
+            && domain.contains('.')
+            && domain
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+            && domain
+                .rsplit('.')
+                .next()
+                .is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()))
+        {
+            return Some("<email>");
+        }
+    }
+    // Windows drive / UNC / backslash paths, unix paths.
+    let bytes = core.as_bytes();
+    if (bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/'))
+        || core.starts_with("\\\\")
+        || (core.contains('\\') && core.split('\\').filter(|seg| !seg.is_empty()).count() >= 2)
+        || (core.starts_with('/') && core.len() > 1)
+        || core.starts_with("~/")
+        || core.starts_with("./")
+        || core.starts_with("../")
+    {
+        return Some("<path>");
+    }
+    if lower.starts_with("0x")
+        && lower.len() > 2
+        && lower[2..].chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return Some("<hex>");
+    }
+    // JWT: three long base64url segments.
+    let jwt_parts: Vec<&str> = core.split('.').collect();
+    if jwt_parts.len() == 3
+        && core.len() >= 32
+        && jwt_parts.iter().all(|g| {
+            g.len() >= 8
+                && g.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        })
+    {
+        return Some("<jwt>");
+    }
+    None
+}
+
+fn fingerprint_token(token: &str) -> String {
+    if token.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '[' | ']')) == "<redacted>"
+    {
+        return "<redacted>".into();
+    }
+    let core = token.trim_matches(|c: char| {
+        matches!(
+            c,
+            ',' | ';' | ':' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '`'
+        )
+    });
+    if core.is_empty() {
+        return String::new();
+    }
+    // URL: userinfo already redacted; host/path/query collapse too.
+    if let Some((scheme, _)) = core.split_once("://") {
+        if !scheme.is_empty()
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        {
+            return format!("{}://<url>", scheme.to_ascii_lowercase());
+        }
+    }
+    if let Some(ph) = value_placeholder(core) {
+        return ph.into();
+    }
+    // key=value / key:value keeps the (lowercased) key, collapses
+    // the value. Sensitive keys collapse regardless of charset.
+    let sep_at = core.find(['=', ':']).filter(|&at| {
+        at > 0
+            && core[..at]
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            && core[..at]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+    });
+    if let Some(at) = sep_at {
+        let (k, v) = (&core[..at], &core[at + 1..]);
+        let sep = &core[at..at + 1];
+        let kl = k.to_ascii_lowercase();
+        if v.is_empty() {
+            return format!("{kl}{sep}");
+        }
+        if sensitive_key(k) {
+            return format!("{kl}{sep}<redacted>");
+        }
+        if let Some(ph) = value_placeholder(v) {
+            return format!("{kl}{sep}{ph}");
+        }
+        if v.chars().all(|c| c.is_ascii_digit()) {
+            return format!("{kl}{sep}<n>");
+        }
+        if v.len() >= 8 && v.chars().all(|c| c.is_ascii_hexdigit()) {
+            return format!("{kl}{sep}<hex>");
+        }
+        if is_opaque(v) {
+            return format!("{kl}{sep}<opaque>");
+        }
+        return format!("{kl}{sep}{}", collapse_digits_lower(v));
+    }
+    // Bare opaque token (no key=): collapse at 16+ chars.
+    if is_opaque(core) {
+        return "<opaque>".into();
+    }
+    collapse_digits_lower(core)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -117,21 +602,41 @@ fn plausible_epoch(sort_key: i64) -> Option<i64> {
         .then_some(sort_key)
 }
 
+/// Analysis cap shared by grouping/timeline/correlation: inputs
+/// beyond this are dropped and the drop is reported, never silent.
+pub const MAX_ANALYSED_EVENTS: usize = 200_000;
+
+/// Grouping result with truncation honesty.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroupReport {
+    pub groups: Vec<EventGroup>,
+    /// Events actually grouped (at most [`MAX_ANALYSED_EVENTS`]).
+    pub considered: usize,
+    /// Events dropped by the analysis cap.
+    pub dropped_events: usize,
+    pub truncated: bool,
+}
+
 /// Group events by (provider, fingerprint), most frequent first
-/// (ties: more severe, then fingerprint for determinism).
-pub fn group_events(events: &[Event]) -> Vec<EventGroup> {
+/// (ties: more severe, then fingerprint for determinism),
+/// reporting any cap truncation.
+pub fn group_events_report(events: &[Event]) -> GroupReport {
+    let considered = events.len().min(MAX_ANALYSED_EVENTS);
+    let dropped_events = events.len() - considered;
     let mut map: BTreeMap<(String, String), EventGroup> = BTreeMap::new();
-    for e in events.iter().take(200_000) {
+    for e in &events[..considered] {
         let fp = fingerprint(&e.message);
         let key = (e.provider.clone(), fp.clone());
         let g = map.entry(key).or_insert_with(|| EventGroup {
-            fingerprint: fp,
+            fingerprint: fp.clone(),
             provider: e.provider.clone(),
             count: 0,
             max_level: e.level,
             first_seen: None,
             last_seen: None,
-            example: e.message.chars().take(300).collect(),
+            // Example is exported in summaries: the sanitized,
+            // redacted fingerprint, never raw message text.
+            example: crate::sanitize_log_text(&fp, 300),
         });
         g.count += 1;
         g.max_level = g.max_level.max(e.level);
@@ -140,14 +645,26 @@ pub fn group_events(events: &[Event]) -> Vec<EventGroup> {
             g.last_seen = Some(g.last_seen.map_or(t, |l| l.max(t)));
         }
     }
-    let mut out: Vec<EventGroup> = map.into_values().collect();
-    out.sort_by(|a, b| {
+    let mut groups: Vec<EventGroup> = map.into_values().collect();
+    groups.sort_by(|a, b| {
         b.count
             .cmp(&a.count)
             .then_with(|| b.max_level.cmp(&a.max_level))
             .then_with(|| a.fingerprint.cmp(&b.fingerprint))
+            .then_with(|| a.provider.cmp(&b.provider))
     });
-    out
+    GroupReport {
+        groups,
+        considered,
+        dropped_events,
+        truncated: dropped_events > 0,
+    }
+}
+
+/// Group events by (provider, fingerprint). See
+/// [`group_events_report`] for the truncation-reporting form.
+pub fn group_events(events: &[Event]) -> Vec<EventGroup> {
+    group_events_report(events).groups
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -178,19 +695,30 @@ pub fn detect_bursts(
     points.sort_by_key(|(t, _)| *t);
     let mut bursts: Vec<Burst> = Vec::new();
     let mut i = 0;
+    // Two-pointer: j only moves forward. Rescanning j from i per
+    // point was O(n^2) when min_count exceeded the window size.
+    let mut j = 0usize;
     while i < points.len() {
-        // Extend j to the last point inside [t_i, t_i + window].
-        let mut j = i;
+        if j < i {
+            j = i;
+        }
         while j + 1 < points.len() && points[j + 1].0 - points[i].0 <= window_secs {
             j += 1;
         }
         if j + 1 - i >= min_count {
-            // Grow the burst while the next point keeps a dense window.
+            // Grow while the next point completes a dense window
+            // that overlaps this burst. The overlap check matters
+            // at min_count == 1: every point alone is a dense
+            // window, but a far-away point must start a new burst,
+            // not extend this one across the gap.
             let mut end_idx = j;
-            while end_idx + 1 < points.len()
-                && points[end_idx + 1].0 - points[end_idx + 1 - (min_count - 1)].0 <= window_secs
-            {
-                end_idx += 1;
+            while end_idx + 1 < points.len() {
+                let next = end_idx + 1;
+                let dense_start = next + 1 - min_count;
+                if dense_start > end_idx || points[next].0 - points[dense_start].0 > window_secs {
+                    break;
+                }
+                end_idx = next;
             }
             bursts.push(Burst {
                 start: points[i].0,
@@ -225,31 +753,75 @@ impl TimelineBucket {
     }
 }
 
-/// Bucket epoch-timestamped events into fixed-width timeline cells
-/// aligned to the epoch. Returns (buckets, untimestamped_count).
-pub fn timeline(events: &[Event], bucket_secs: i64) -> (Vec<TimelineBucket>, usize) {
+/// Timeline result with cap/truncation honesty.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimelineReport {
+    pub buckets: Vec<TimelineBucket>,
+    pub untimestamped: usize,
+    /// Events dropped by the analysis cap or the bucket cap.
+    pub dropped_events: usize,
+    /// Buckets dropped by the bucket cap.
+    pub dropped_buckets: usize,
+    pub truncated: bool,
+}
+
+/// Bucket epoch-timestamped events into fixed-width timeline
+/// cells aligned to the epoch, reporting truncation. At most
+/// 10,000 buckets are retained — deterministically the earliest
+/// bucket starts, regardless of input order — and events in
+/// dropped buckets are counted in `dropped_events`.
+pub fn timeline_report(events: &[Event], bucket_secs: i64) -> TimelineReport {
+    const MAX_BUCKETS: usize = 10_000;
     if bucket_secs <= 0 {
-        return (Vec::new(), events.len());
+        return TimelineReport {
+            buckets: Vec::new(),
+            untimestamped: events.len(),
+            dropped_events: 0,
+            dropped_buckets: 0,
+            truncated: false,
+        };
     }
+    let considered = events.len().min(MAX_ANALYSED_EVENTS);
+    let mut dropped_events = events.len() - considered;
     let mut map: BTreeMap<i64, [usize; 5]> = BTreeMap::new();
     let mut untimestamped = 0usize;
-    for e in events.iter().take(200_000) {
+    for e in &events[..considered] {
         match plausible_epoch(e.sort_key) {
             Some(t) => {
                 let start = t.div_euclid(bucket_secs) * bucket_secs;
-                if map.len() < 10_000 || map.contains_key(&start) {
-                    map.entry(start).or_default()[e.level as usize] += 1;
-                }
+                map.entry(start).or_default()[e.level as usize] += 1;
             }
             None => untimestamped += 1,
         }
     }
-    (
-        map.into_iter()
-            .map(|(start, counts)| TimelineBucket { start, counts })
-            .collect(),
+    // BTreeMap iterates in bucket-start order: keeping the first
+    // MAX_BUCKETS is the deterministic earliest-buckets cap.
+    let mut dropped_buckets = 0usize;
+    let mut buckets = Vec::with_capacity(map.len().min(MAX_BUCKETS));
+    for (start, counts) in map {
+        if buckets.len() < MAX_BUCKETS {
+            buckets.push(TimelineBucket { start, counts });
+        } else {
+            dropped_buckets += 1;
+            dropped_events += counts.iter().sum::<usize>();
+        }
+    }
+    TimelineReport {
+        buckets,
         untimestamped,
-    )
+        dropped_events,
+        dropped_buckets,
+        truncated: dropped_events > 0 || dropped_buckets > 0,
+    }
+}
+
+/// Bucket epoch-timestamped events into fixed-width timeline
+/// cells aligned to the epoch. Returns (buckets,
+/// untimestamped_count). See [`timeline_report`] for the
+/// truncation-reporting form.
+pub fn timeline(events: &[Event], bucket_secs: i64) -> (Vec<TimelineBucket>, usize) {
+    let report = timeline_report(events, bucket_secs);
+    (report.buckets, report.untimestamped)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -259,13 +831,21 @@ pub struct CorrelationReport {
     pub groups: Vec<EventGroup>,
     pub bursts: Vec<Burst>,
     pub provider_counts: Vec<(String, usize, usize)>, // (provider, total, errors+)
+    /// Events actually analysed (at most [`MAX_ANALYSED_EVENTS`]);
+    /// groups, bursts and provider counts all cover exactly
+    /// these, so their totals agree.
+    pub considered: usize,
+    /// Events dropped by the analysis cap.
+    pub dropped_events: usize,
+    pub truncated: bool,
 }
 
 pub fn correlate(events: &[Event]) -> CorrelationReport {
-    let groups = group_events(events);
-    let bursts = detect_bursts(events, 300, 10, Level::Warn);
+    let group_report = group_events_report(events);
+    let considered = &events[..group_report.considered];
+    let bursts = detect_bursts(considered, 300, 10, Level::Warn);
     let mut providers: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-    for e in events {
+    for e in considered {
         let entry = providers.entry(e.provider.clone()).or_default();
         entry.0 += 1;
         if e.level >= Level::Error {
@@ -279,24 +859,69 @@ pub fn correlate(events: &[Event]) -> CorrelationReport {
     provider_counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     CorrelationReport {
         total: events.len(),
-        untimestamped: events
+        untimestamped: considered
             .iter()
             .filter(|e| plausible_epoch(e.sort_key).is_none())
             .count(),
-        groups,
+        groups: group_report.groups,
         bursts,
         provider_counts,
+        considered: group_report.considered,
+        dropped_events: group_report.dropped_events,
+        truncated: group_report.truncated,
     }
 }
 
-fn csv_cell(s: &str) -> String {
+/// Single-line display cleaning for summaries: ESC/bidi/control
+/// (including CR/LF/TAB) cannot forge lines or drive a terminal.
+fn clean_display(s: &str) -> String {
+    crate::sanitize_log_text(s, 512)
+        .chars()
+        .map(|c| {
+            if matches!(c, '\n' | '\t' | '\r') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+fn csv_cell(raw: &str) -> String {
+    // ESC/bidi/other controls are neutralised before quoting;
+    // \n/\r/\t keep RFC 4180 quoting semantics below.
+    fn bad(c: char) -> bool {
+        (c as u32 & 0xffff) >= 0xfffe
+            || c.is_control() && !matches!(c, '\t' | '\n' | '\r')
+            || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+            | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}'
+            | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
+    }
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if bad(c) { '\u{fffd}' } else { c })
+        .collect();
+    let s = &cleaned;
     // Spreadsheet formula-injection guard plus RFC 4180 quoting.
-    let guarded = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+    // Leading spaces/tabs do not disarm a formula in common
+    // spreadsheets (" =cmd" still evaluates), so probe past them.
+    let probe = s.trim_start_matches([' ', '\t']);
+    let guarded = if s.starts_with(['=', '+', '-', '@', '\t', '\r'])
+        || probe.starts_with(['=', '+', '-', '@'])
+    {
         format!("'{s}")
     } else {
         s.to_string()
     };
-    if guarded.contains([',', '"', '\n']) {
+    // A bare '\r' also forces quoting: unquoted it can be read
+    // as a row terminator, splitting one cell into two rows.
+    if guarded.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", guarded.replace('"', "\"\""))
     } else {
         guarded
@@ -312,17 +937,29 @@ impl CorrelationReport {
             self.groups.len(),
             self.bursts.len()
         );
+        if self.truncated {
+            out.push_str(&format!(
+                "truncated: {} of {} events analysed, {} dropped by the {}-event cap\n",
+                self.considered, self.total, self.dropped_events, MAX_ANALYSED_EVENTS
+            ));
+        }
         for g in self.groups.iter().take(top) {
             out.push_str(&format!(
                 "- {}x [{}] {}: {}\n",
                 g.count,
                 g.max_level.label(),
                 if g.provider.is_empty() {
-                    "(no provider)"
+                    "(no provider)".to_string()
                 } else {
-                    &g.provider
+                    clean_display(&g.provider)
                 },
-                g.fingerprint
+                clean_display(&g.fingerprint)
+            ));
+        }
+        if self.groups.len() > top {
+            out.push_str(&format!(
+                "… {} more group(s) not shown\n",
+                self.groups.len() - top
             ));
         }
         for b in &self.bursts {
@@ -361,8 +998,15 @@ pub fn format_epoch_offset(secs: i64, offset_minutes: i32, label: &str) -> Optio
     if !(-720..=840).contains(&offset_minutes) {
         return None;
     }
-    let label: String = label.chars().filter(|c| !c.is_control()).take(32).collect();
+    let label = clean_display(label);
+    let label: String = label.chars().take(32).collect();
     let shifted = secs.checked_add(offset_minutes as i64 * 60)?;
+    // Refuse instants outside the 4-digit-year range instead of
+    // letting civil_from_days clamp them into a wrong date.
+    // (0000-01-01T00:00:00Z ..= 9999-12-31T23:59:59Z)
+    if !(-62_167_219_200..=253_402_300_799).contains(&shifted) {
+        return None;
+    }
     let days = shifted.div_euclid(86_400);
     let tod = shifted.rem_euclid(86_400);
     let (y, m, d) = civil_from_days(days);
@@ -503,15 +1147,84 @@ mod tests {
 
     #[test]
     fn csv_formula_guard() {
-        let events = vec![ev(1, T0, Level::Info, "=cmd", "hello, \"world\"")];
+        let events = vec![ev(1, T0, Level::Info, "=cmd", "hello world")];
         let csv = correlate(&events).groups_csv();
         assert!(csv.contains("'=cmd"), "{csv}");
-        assert!(csv.contains("\"hello \"\"world\"\"\""), "{csv}");
+        // Comma/quote in a provider cell are RFC 4180 quoted.
+        let events = vec![ev(1, T0, Level::Info, "a,\"b\"", "hello")];
+        let csv = correlate(&events).groups_csv();
+        assert!(csv.contains("\"a,\"\"b\"\"\""), "{csv}");
+    }
+
+    #[test]
+    fn fingerprint_single_huge_token_capped_during_processing() {
+        // One token far past the cap: output is at most 512
+        // bytes (previously the whole token was processed and
+        // returned, the >512 check only breaking afterwards).
+        let fp = fingerprint(&"a".repeat(100_000));
+        assert_eq!(fp.len(), 512);
+        // Multi-byte token: cap lands on a char boundary.
+        let fp = fingerprint(&"€".repeat(100_000));
+        assert!(fp.len() <= 512, "{}", fp.len());
+        assert!(fp.ends_with(" <truncated>"), "{fp}");
+        assert!(fp
+            .trim_end_matches(" <truncated>")
+            .chars()
+            .all(|c| c == '€'));
+        // Huge digit run still collapses to the placeholder.
+        assert_eq!(fingerprint(&"9".repeat(100_000)), "<n>");
+        // Many tokens likewise stay within the cap, separator
+        // included.
+        let fp = fingerprint(&"word ".repeat(10_000));
+        assert!(fp.len() <= 512, "{}", fp.len());
+        // Ordinary messages are unchanged.
+        assert_eq!(fingerprint("disk full"), "disk full");
+    }
+
+    #[test]
+    fn csv_cr_quoted_and_leading_space_formula_guarded() {
+        // Bare '\r' must be quoted, not read as a row break.
+        assert_eq!(csv_cell("a\rb"), "\"a\rb\"");
+        assert_eq!(csv_cell("\r"), "\"'\r\"");
+        // Leading space/tab does not disarm a formula.
+        assert_eq!(csv_cell(" =cmd"), "' =cmd");
+        assert_eq!(csv_cell("  +cmd"), "'  +cmd");
+        assert_eq!(csv_cell("\t@cmd"), "'\t@cmd");
+        assert_eq!(csv_cell(" -cmd"), "' -cmd");
+        // Plain cells are untouched.
+        assert_eq!(csv_cell("plain"), "plain");
+        assert_eq!(csv_cell(" spaced"), " spaced");
+        // End-to-end through groups_csv: provider with a
+        // leading-space formula and an embedded '\r'.
+        let events = vec![ev(1, T0, Level::Info, " =cmd", "boom")];
+        let csv = correlate(&events).groups_csv();
+        assert!(csv.contains("' =cmd"), "{csv}");
+        let events = vec![ev(1, T0, Level::Info, "a\rb", "boom")];
+        let csv = correlate(&events).groups_csv();
+        assert!(csv.contains("\"a\rb\""), "{csv}");
     }
 }
 
-/// Days since 1970-01-01 for a civil date.
+/// Days since 1970-01-01 for a civil date. Inputs are clamped
+/// to a real date in year 0..=9999 (month 1..=12, day within the
+/// month, leap years honoured) so hostile values cannot overflow
+/// or mint a nonexistent date like Feb 31.
 pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y.clamp(0, 9999);
+    let m = m.clamp(1, 12);
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let dim = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+    };
+    let d = d.clamp(1, dim);
     let y_adj = if m <= 2 { y - 1 } else { y };
     let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
     let yoe = (y_adj - era * 400) as u64;
@@ -519,4 +1232,193 @@ pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let doy = (153 * mp + 2) / 5 + d as u64 - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe as i64 - 719_468
+}
+
+#[cfg(test)]
+mod audit_fix_tests {
+    use super::*;
+
+    fn ev(id: u64, t: i64, level: Level, provider: &str, message: &str) -> Event {
+        Event {
+            id,
+            time: String::new(),
+            sort_key: t,
+            level,
+            source: "journal".into(),
+            provider: provider.into(),
+            pid: None,
+            message: message.into(),
+            raw: message.into(),
+        }
+    }
+    const T0: i64 = 1_766_000_000;
+
+    #[test]
+    fn fingerprint_redaction_broadened() {
+        let cases: &[(&str, &str)] = &[
+            ("login password: hunter2 ok", "hunter2"),
+            ("{\"password\": \"correct horse battery\"}", "correct"),
+            (
+                "{\"user\":\"bob\",\"sessionId\":\"abc123secret\"}",
+                "abc123secret",
+            ),
+            (
+                "Authorization: Bearer abc123secrettoken",
+                "abc123secrettoken",
+            ),
+            (
+                "Authorization: Basic dXNlcjpwYXNzd29yZA==",
+                "dXNlcjpwYXNzd29yZA",
+            ),
+            ("Bearer abc123secrettoken expired", "abc123secrettoken"),
+            (
+                "connect postgres://user:s3cr3tpass@db.example.com/app",
+                "s3cr3tpass",
+            ),
+            ("pass=hunter2 pin=1234 otp=987654", "hunter2"),
+            (
+                "jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart",
+                "eyJhbGci",
+            ),
+            ("dsn=postgres://u:p@host/db", "postgres://u:p"),
+            ("code=0xdeadbeefcafe", "deadbeefcafe"),
+            ("peer fe80::1ff:fe23:4567 down", "fe80"),
+            ("peer 2001:db8:85a3::8a2e:370:7334 down", "2001"),
+            ("nic aa:bb:cc:dd:ee:ff link", "aa:bb"),
+            ("mail bob.smith@example.com failed", "bob.smith"),
+            ("open C:\\Users\\bob\\secret.txt failed", "bob"),
+            ("open \\\\server\\share\\secret.txt failed", "server"),
+            ("password=\"correct horse battery staple\"", "horse"),
+            ("token abc123def456ghi7 end", "abc123def456ghi7"),
+        ];
+        for (msg, secret) in cases {
+            let fp = fingerprint(msg);
+            assert!(!fp.contains(secret), "{msg:?} -> {fp:?} leaks {secret:?}");
+        }
+        // Ordinary words that merely contain a sensitive substring
+        // are not redacted.
+        assert!(fingerprint("monkey=banana shipping=fast").contains("banana"));
+        assert!(fingerprint("basic authentication failed").contains("authentication"));
+    }
+
+    #[test]
+    fn truncation_reported_in_report_and_summary() {
+        let events: Vec<Event> = (0..(MAX_ANALYSED_EVENTS + 3))
+            .map(|i| ev(i as u64, T0, Level::Info, "svc", "same message"))
+            .collect();
+        let report = correlate(&events);
+        assert!(report.truncated);
+        assert_eq!(report.dropped_events, 3);
+        assert_eq!(report.considered, MAX_ANALYSED_EVENTS);
+        assert_eq!(report.groups[0].count, MAX_ANALYSED_EVENTS);
+        let summary = report.summary_text(5);
+        assert!(summary.contains("truncated"), "{summary}");
+        assert!(summary.contains("3 dropped"), "{summary}");
+        // Top-N group disclosure.
+        let events: Vec<Event> = (0..5)
+            .map(|i| {
+                ev(
+                    i,
+                    T0,
+                    Level::Info,
+                    "svc",
+                    [
+                        "alpha failed",
+                        "beta failed",
+                        "gamma failed",
+                        "delta failed",
+                        "epsilon failed",
+                    ][i as usize],
+                )
+            })
+            .collect();
+        let summary = correlate(&events).summary_text(2);
+        assert!(summary.contains("more group(s) not shown"), "{summary}");
+    }
+
+    #[test]
+    fn timeline_bucket_cap_deterministic_and_disclosed() {
+        // 10,001 hourly buckets, newest first: the earliest
+        // 10,000 buckets are kept regardless of input order.
+        let events: Vec<Event> = (0..10_001)
+            .rev()
+            .map(|i| ev(i, T0 + i as i64 * 3600, Level::Info, "svc", "x"))
+            .collect();
+        let report = timeline_report(&events, 3600);
+        assert_eq!(report.buckets.len(), 10_000);
+        assert_eq!(report.dropped_buckets, 1);
+        assert_eq!(report.dropped_events, 1);
+        assert!(report.truncated);
+        assert_eq!(report.buckets[0].start, T0.div_euclid(3600) * 3600);
+    }
+
+    #[test]
+    fn bursts_min_count_one_does_not_merge_across_gaps() {
+        let events = vec![
+            ev(1, T0, Level::Error, "svc", "a"),
+            ev(2, T0 + 100_000, Level::Error, "svc", "b"),
+            ev(3, T0 + 200_000, Level::Error, "svc", "c"),
+        ];
+        let bursts = detect_bursts(&events, 300, 1, Level::Error);
+        assert_eq!(bursts.len(), 3);
+        assert!(bursts.iter().all(|b| b.count == 1));
+        // Close points still form one burst.
+        let close = vec![
+            ev(1, T0, Level::Error, "svc", "a"),
+            ev(2, T0 + 10, Level::Error, "svc", "b"),
+        ];
+        let bursts = detect_bursts(&close, 300, 1, Level::Error);
+        assert_eq!(bursts.len(), 1);
+        assert_eq!(bursts[0].count, 2);
+    }
+
+    #[test]
+    fn summary_and_csv_sanitize_esc_bidi_control() {
+        let events = vec![ev(
+            1,
+            T0,
+            Level::Error,
+            "svc\u{1b}[31m\u{202e}spoof\nline",
+            "boom\u{1b}[31m\u{202e}",
+        )];
+        let report = correlate(&events);
+        let summary = report.summary_text(5);
+        assert!(
+            !summary.contains('\u{1b}') && !summary.contains('\u{202e}'),
+            "{summary:?}"
+        );
+        let csv = report.groups_csv();
+        assert!(
+            !csv.contains('\u{1b}') && !csv.contains('\u{202e}'),
+            "{csv:?}"
+        );
+    }
+
+    #[test]
+    fn format_epoch_offset_refuses_out_of_range() {
+        assert!(format_epoch_offset(i64::MAX, 0, "UTC").is_none());
+        assert!(format_epoch_offset(i64::MIN, 0, "UTC").is_none());
+        assert!(format_epoch_offset(253_402_300_800, 0, "UTC").is_none());
+        assert!(format_epoch_offset(253_402_300_799, 0, "UTC").is_some());
+        let out = format_epoch_offset(T0, 0, "UTC\u{1b}[31m\u{202e}").unwrap();
+        assert!(
+            !out.contains('\u{1b}') && !out.contains('\u{202e}'),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn days_from_civil_clamps_to_real_dates() {
+        assert_eq!(
+            days_from_civil(100_000, 13, 40),
+            days_from_civil(9999, 12, 31)
+        );
+        assert_eq!(days_from_civil(2023, 2, 31), days_from_civil(2023, 2, 28));
+        assert_eq!(days_from_civil(2024, 2, 31), days_from_civil(2024, 2, 29));
+        assert_eq!(days_from_civil(-5, 0, 0), days_from_civil(0, 1, 1));
+        assert_eq!(
+            days_from_civil(i64::MAX, u32::MAX, u32::MAX),
+            days_from_civil(9999, 12, 31)
+        );
+    }
 }

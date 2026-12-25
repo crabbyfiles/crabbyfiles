@@ -13,8 +13,8 @@
 //! Library facade only, not a network service; see README.
 
 use crate::model::{
-    AccessibilitySettings, AutoLockPolicy, BatteryState, BatteryStatus, LockController, LockPhase,
-    MediaSession, NetworkKind, NetworkStatus, PlaybackState,
+    AccessibilitySettings, AutoLockPolicy, BatteryState, BatteryStatus, ConfiguredMethods,
+    LockController, LockPhase, MediaSession, NetworkKind, NetworkStatus, PlaybackState,
 };
 use crate::shell::{self, AccessNode, Diagnostic};
 
@@ -30,8 +30,11 @@ pub struct AgentPermissions {
 }
 
 impl Default for AgentPermissions {
+    /// Fail closed: a default-constructed permission set grants
+    /// nothing. Read access must be opted into explicitly with
+    /// `AgentPermissions { can_read: true }`.
     fn default() -> Self {
-        Self { can_read: true }
+        Self { can_read: false }
     }
 }
 
@@ -55,6 +58,10 @@ pub struct ActionInfo {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LockSnapshot {
     pub locked: bool,
+    /// True only in the verified-unlocked phase. `locked`
+    /// stays `phase == Locked`, so a demo/preview unlock is
+    /// neither `locked` nor `unlocked_verified`.
+    pub unlocked_verified: bool,
     /// Display name of the selected user (already visible on the
     /// lock screen itself); no account id or credential data.
     pub selected_user: Option<String>,
@@ -68,10 +75,17 @@ pub struct LockSnapshot {
     pub failed_attempts: u32,
     pub auto_lock_idle_minutes: Option<u32>,
     pub lock_on_suspend: bool,
+    /// Enforced configured sign-in methods, when installed
+    /// (already visible on the lock surface; never a
+    /// credential). `None` = unrestricted preview/demo.
+    pub configured_methods: Option<ConfiguredMethods>,
 }
 
 pub struct AgentApi {
-    pub permissions: AgentPermissions,
+    // Sealed: permissions are fixed at construction and can
+    // only be read back through `permissions()`, so a holder
+    // of the API cannot escalate its own access.
+    permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
     audit_dropped: usize,
 }
@@ -83,6 +97,11 @@ impl AgentApi {
             audit: Vec::new(),
             audit_dropped: 0,
         }
+    }
+
+    /// The permissions this API was constructed with.
+    pub fn permissions(&self) -> AgentPermissions {
+        self.permissions
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool) {
@@ -103,7 +122,12 @@ impl AgentApi {
 
     /// Audit entries dropped because the trail hit its bound.
     pub fn audit_dropped(&self) -> usize {
-        self.audit_dropped
+        // Audit is a read like any other (proof22).
+        if self.permissions.can_read {
+            self.audit_dropped
+        } else {
+            0
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -123,29 +147,64 @@ impl AgentApi {
         let lockout = controller.current_lockout();
         Ok(LockSnapshot {
             locked: controller.phase == LockPhase::Locked,
-            selected_user: controller
-                .current_user()
-                .map(|u| shell::sanitize_display_text(&u.display_name, shell::MAX_LABEL_CHARS)),
+            unlocked_verified: controller.phase == LockPhase::UnlockedVerified,
+            selected_user: controller.current_user().map(|u| {
+                let label = shell::sanitize_display_text(&u.display_name, shell::MAX_LABEL_CHARS);
+                if label.trim().is_empty() {
+                    // Parity with the accessibility tree: an
+                    // empty/hostile-only name still identifies
+                    // the selected account by position.
+                    format!("User {}", controller.selected.saturating_add(1))
+                } else if controller.users.iter().enumerate().any(|(i, other)| {
+                    i != controller.selected
+                        && shell::sanitize_display_text(&other.display_name, shell::MAX_LABEL_CHARS)
+                            == label
+                }) {
+                    // Duplicate display names (lock4): lockout
+                    // fields in this snapshot belong to the
+                    // selected id, so the label must say which
+                    // same-named account that is (position,
+                    // never the id).
+                    format!("{label} (User {})", controller.selected.saturating_add(1))
+                } else {
+                    label
+                }
+            }),
             notification_count,
-            media_playing: media
-                .map(|m| m.state == PlaybackState::Playing)
-                .unwrap_or(false),
+            // Respect the same policy gate as the tree: media
+            // state is not reported when controls are hidden.
+            media_playing: policy.show_media_controls
+                && media
+                    .map(|m| m.state == PlaybackState::Playing)
+                    .unwrap_or(false),
             battery_percent: match battery.state {
                 BatteryState::NoBattery => None,
-                _ => battery.percent.map(|p| p.min(100)),
+                // Forged out-of-range percent is unknown,
+                // not clamped to a plausible 100% (proof17).
+                _ => battery.percent.filter(|p| *p <= 100),
             },
             battery_charging: battery.state == BatteryState::Charging,
             network: match network.kind {
                 NetworkKind::Wifi => "wifi",
                 NetworkKind::Ethernet => "ethernet",
+                NetworkKind::Tunnel => "tunnel",
                 NetworkKind::Offline => "offline",
                 NetworkKind::AirplaneMode => "airplane",
             },
-            vpn_active: network.vpn_active,
+            vpn_active: network.vpn_active
+                && matches!(
+                    network.kind,
+                    crate::model::NetworkKind::Wifi
+                        | crate::model::NetworkKind::Ethernet
+                        | crate::model::NetworkKind::Tunnel
+                ),
             lockout_remaining_secs: lockout.remaining_secs(now_unix),
             failed_attempts: lockout.consecutive_failures,
-            auto_lock_idle_minutes: policy.idle_minutes,
+            // Directly-constructed policies are not trusted:
+            // report the same clamped range persist enforces.
+            auto_lock_idle_minutes: policy.idle_minutes.map(|m| m.clamp(1, 480)),
             lock_on_suspend: policy.lock_on_suspend,
+            configured_methods: controller.configured_methods(),
         })
     }
 
@@ -287,10 +346,22 @@ impl AgentApi {
             action,
             "lock_snapshot" | "accessibility_tree" | "diagnostics"
         );
-        // The verb name is caller-controlled: sanitise and cap
-        // it before it reaches the audit detail or the error,
-        // never embed it raw.
-        let action_clean = shell::sanitize_display_text(action, 64);
+        let known = known_read
+            || matches!(
+                action,
+                "unlock"
+                    | "submit_credential"
+                    | "switch_user"
+                    | "read_notifications"
+                    | "change_policy"
+            );
+        // The verb name is caller-controlled. Known catalogue
+        // verbs are reported as-is; anything else is
+        // canonicalised to "unknown_action" so caller text
+        // (a secret, a spreadsheet formula, log-injection
+        // payload) is never echoed in the error or stored in
+        // the audit trail, even in sanitised form.
+        let action_clean = if known { action } else { "unknown_action" };
         let detail = if known_read {
             format!("refused: {action_clean} is a read verb; use its dedicated method")
         } else if confirmed {
@@ -300,14 +371,18 @@ impl AgentApi {
         } else {
             format!("refused: {action_clean} is never allowed for agents")
         };
-        self.log(now_unix, action, detail, false);
+        self.log(now_unix, action_clean, detail, false);
         Err(format!(
             "refused: the agent API cannot perform {action_clean}"
         ))
     }
 
     pub fn audit(&self) -> &[AuditEntry] {
-        &self.audit
+        if self.permissions.can_read {
+            &self.audit
+        } else {
+            &[]
+        }
     }
 }
 
@@ -338,6 +413,7 @@ mod tests {
             can_next: true,
             can_previous: true,
             can_play_pause: true,
+            can_control: true,
         };
         let battery = BatteryStatus::new(82, BatteryState::Discharging, Some(215));
         let network = NetworkStatus {
@@ -354,7 +430,7 @@ mod tests {
             at_unix: 0,
             sensitive: false,
         }];
-        let api = AgentApi::new(AgentPermissions::default());
+        let api = AgentApi::new(AgentPermissions { can_read: true });
         let snap = api
             .snapshot(
                 &controller,
@@ -381,7 +457,7 @@ mod tests {
 
     #[test]
     fn no_unlock_action_and_attempts_are_audited() {
-        let mut api = AgentApi::new(AgentPermissions::default());
+        let mut api = AgentApi::new(AgentPermissions { can_read: true });
         let actions = api.actions();
         let unlock = actions.iter().find(|a| a.name == "unlock").unwrap();
         assert!(!unlock.allowed);
@@ -420,7 +496,7 @@ mod shell_depth_tests {
             vpn_active: false,
         };
         let policy = AutoLockPolicy::default();
-        let mut api = AgentApi::new(AgentPermissions::default());
+        let mut api = AgentApi::new(AgentPermissions { can_read: true });
         let tree = api
             .accessibility_tree(
                 &controller,
@@ -465,7 +541,7 @@ mod shell_depth_tests {
 
     #[test]
     fn hostile_action_name_cannot_bloat_or_inject_audit() {
-        let mut api = AgentApi::new(AgentPermissions::default());
+        let mut api = AgentApi::new(AgentPermissions { can_read: true });
         let hostile = format!("evil\n\u{202e}{}", "x".repeat(100_000));
         let err = api.attempt_action(&hostile, true, 1_000).unwrap_err();
         assert!(err.chars().count() <= 128, "error bounded: {}", err.len());
@@ -481,11 +557,227 @@ mod shell_depth_tests {
 
     #[test]
     fn audit_trail_is_bounded_and_counted() {
-        let mut api = AgentApi::new(AgentPermissions::default());
+        let mut api = AgentApi::new(AgentPermissions { can_read: true });
         for i in 0..(MAX_AUDIT_ENTRIES + 5) {
             let _ = api.attempt_unlock(i as i64);
         }
         assert_eq!(api.audit().len(), MAX_AUDIT_ENTRIES);
         assert_eq!(api.audit_dropped(), 5);
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+    use crate::model::CredentialKind;
+
+    #[test]
+    fn proof17_forged_battery_percent_is_unknown_not_clamped() {
+        // BatteryStatus::new treats out-of-range readings as
+        // unknown; a directly-constructed forged percent
+        // must not be clamped into a plausible 100% either.
+        let controller = LockController::new(vec![], CredentialKind::Pin);
+        let battery = BatteryStatus {
+            percent: Some(200),
+            state: BatteryState::Discharging,
+            minutes_remaining: None,
+        };
+        let network = NetworkStatus {
+            kind: NetworkKind::Offline,
+            ssid: None,
+            signal_bars: 0,
+            vpn_active: false,
+        };
+        let api = AgentApi::new(AgentPermissions { can_read: true });
+        let snap = api
+            .snapshot(
+                &controller,
+                0,
+                None,
+                &battery,
+                &network,
+                &AutoLockPolicy::default(),
+                1_000,
+            )
+            .unwrap();
+        assert_eq!(
+            snap.battery_percent, None,
+            "forged 200% battery reported as {:?}",
+            snap.battery_percent
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_audit_reads_gated_by_can_read() {
+        let mut api = AgentApi::new(AgentPermissions { can_read: false });
+        let _ = api.attempt_unlock(1_000);
+        assert!(api.audit().is_empty(), "audit readable without can_read");
+        assert_eq!(api.audit_dropped(), 0);
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+    use crate::model::{CredentialKind, UserAccount};
+
+    fn media() -> MediaSession {
+        MediaSession {
+            title: "Track".into(),
+            artist: "Someone".into(),
+            album: "Album".into(),
+            state: PlaybackState::Playing,
+            position_secs: 10,
+            duration_secs: 200,
+            volume: Some(50),
+            can_next: true,
+            can_previous: true,
+            can_play_pause: true,
+            can_control: true,
+        }
+    }
+
+    fn snapshot(
+        api: &AgentApi,
+        controller: &LockController,
+        policy: &AutoLockPolicy,
+        media: Option<&MediaSession>,
+    ) -> LockSnapshot {
+        api.snapshot(
+            controller,
+            0,
+            media,
+            &BatteryStatus::new(82, BatteryState::Discharging, None),
+            &NetworkStatus {
+                kind: NetworkKind::Offline,
+                ssid: None,
+                signal_bars: 0,
+                vpn_active: false,
+            },
+            policy,
+            1_000,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn default_permissions_fail_closed_and_getter_reports_them() {
+        let api = AgentApi::new(AgentPermissions::default());
+        assert!(!api.permissions().can_read);
+        assert_eq!(api.permissions(), AgentPermissions::default());
+        assert!(!api.actions()[0].allowed);
+        let controller = LockController::new(vec![], CredentialKind::Pin);
+        assert!(api
+            .snapshot(
+                &controller,
+                0,
+                None,
+                &BatteryStatus::new(82, BatteryState::Discharging, None),
+                &NetworkStatus {
+                    kind: NetworkKind::Offline,
+                    ssid: None,
+                    signal_bars: 0,
+                    vpn_active: false,
+                },
+                &AutoLockPolicy::default(),
+                1_000,
+            )
+            .is_err());
+        let api = AgentApi::new(AgentPermissions { can_read: true });
+        assert!(api.permissions().can_read);
+    }
+
+    #[test]
+    fn unknown_action_is_canonicalised_and_never_echoed() {
+        let mut api = AgentApi::new(AgentPermissions { can_read: true });
+        for payload in ["=SUM(A1:A2)", "hunter2-secret", "unlock\nforged"] {
+            let err = api.attempt_action(payload, true, 1_000).unwrap_err();
+            assert_eq!(err, "refused: the agent API cannot perform unknown_action");
+            let entry = api.audit().last().unwrap();
+            assert_eq!(entry.action, "unknown_action");
+            assert!(entry.detail.contains("unknown_action"));
+            assert!(!entry.detail.contains(payload), "audit stored caller text");
+            assert!(!format!("{entry:?}").contains("hunter2"));
+        }
+        // Known catalogue verbs are still reported as themselves.
+        for verb in ["unlock", "lock_snapshot", "change_policy"] {
+            let _ = api.attempt_action(verb, false, 1_000);
+            assert_eq!(api.audit().last().unwrap().action, verb);
+        }
+    }
+
+    #[test]
+    fn snapshot_verified_phase_media_policy_and_empty_name_fallback() {
+        let api = AgentApi::new(AgentPermissions { can_read: true });
+        let mut controller = LockController::new(
+            vec![
+                UserAccount::new("a", "Alice", "Signed in", true),
+                UserAccount::new("b", "\u{202e}  ", "Not signed in", false),
+            ],
+            CredentialKind::Pin,
+        );
+        let policy = AutoLockPolicy::default();
+        let snap = snapshot(&api, &controller, &policy, Some(&media()));
+        assert!(snap.locked && !snap.unlocked_verified);
+        assert_eq!(snap.selected_user.as_deref(), Some("Alice"));
+        assert!(snap.media_playing);
+
+        // Media state respects show_media_controls, as in the tree.
+        let hidden = AutoLockPolicy {
+            show_media_controls: false,
+            ..AutoLockPolicy::default()
+        };
+        assert!(!snapshot(&api, &controller, &hidden, Some(&media())).media_playing);
+
+        // Empty sanitised name falls back by position, tree parity.
+        controller.selected = 1;
+        let snap = snapshot(&api, &controller, &policy, None);
+        assert_eq!(snap.selected_user.as_deref(), Some("User 2"));
+
+        controller.phase = LockPhase::UnlockedVerified;
+        let snap = snapshot(&api, &controller, &policy, None);
+        assert!(!snap.locked && snap.unlocked_verified);
+    }
+}
+
+#[cfg(test)]
+mod lock4_tests {
+    use super::*;
+    use crate::model::{CredentialKind, UserAccount};
+
+    #[test]
+    fn duplicate_display_names_disambiguated() {
+        let controller = LockController::new(
+            vec![
+                UserAccount::new("alice1", "Alice", "", true),
+                UserAccount::new("alice2", "Alice", "", true),
+            ],
+            CredentialKind::Pin,
+        );
+        let api = AgentApi::new(AgentPermissions {
+            can_read: true,
+            ..AgentPermissions::default()
+        });
+        let snap = api
+            .snapshot(
+                &controller,
+                0,
+                None,
+                &BatteryStatus::new(50, BatteryState::Discharging, None),
+                &NetworkStatus {
+                    kind: NetworkKind::Offline,
+                    ssid: None,
+                    signal_bars: 0,
+                    vpn_active: false,
+                },
+                &AutoLockPolicy::default(),
+                0,
+            )
+            .unwrap();
+        assert_eq!(snap.selected_user.as_deref(), Some("Alice (User 1)"));
     }
 }

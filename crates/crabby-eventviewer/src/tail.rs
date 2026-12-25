@@ -1,9 +1,12 @@
 //! Live tail/follow for plain log files: poll-based append reader.
-//! Detects truncation/rotation (file shrank, or inode changed on
-//! Unix) and restarts from the beginning, labelled via `rotated`.
-//! Partial last lines are held until their newline arrives, so an
-//! event is never emitted half-written. Read-only: never writes to
-//! or truncates the followed file.
+//! Detects truncation/rotation (file shrank, or (device, inode)
+//! changed on Unix) and restarts from the beginning, labelled via
+//! `rotated`; a rotation to a symlink or to another owner's file
+//! is refused. Each poll is byte- and line-capped and advances
+//! only past consumed input. Partial last lines are held until
+//! their newline arrives, so an event is never emitted
+//! half-written. Read-only: never writes to or truncates the
+//! followed file.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -14,8 +17,20 @@ pub struct TailWatcher {
     path: PathBuf,
     source_id: String,
     offset: u64,
-    inode: Option<u64>,
-    partial: String,
+    /// (device, inode) of the followed file on Unix; inode alone
+    /// is not an identity across filesystems/mounts.
+    identity: Option<(u64, u64)>,
+    /// Owner uid of the followed file on Unix: a rotation to a
+    /// file owned by someone else is refused, not followed.
+    owner: Option<u32>,
+    // Held as bytes: a multi-byte UTF-8 sequence split across
+    // polls must decode whole, never as replacement chars.
+    partial: Vec<u8>,
+    /// The file was missing at the last poll: partial/pending
+    /// state was cleared and the next appearance is a rotation
+    /// restart (identity/owner are kept for the swap checks, so
+    /// a recreated file cannot launder a new owner/symlink).
+    missing: bool,
     next_id: u64,
 }
 
@@ -26,16 +41,45 @@ pub struct TailBatch {
     pub rotated: bool,
 }
 
-fn inode_of(path: &Path) -> Option<u64> {
+/// Per-poll caps: one poll never emits more than this many
+/// lines/events, and the offset advances only past consumed
+/// input, so a burst is drained over successive polls with
+/// nothing dropped or duplicated.
+const MAX_POLL_LINES: usize = 5000;
+const MAX_POLL_BYTES: u64 = 1024 * 1024;
+const MAX_PARTIAL: usize = 64 * 1024;
+
+/// Open once, nonblocking on Unix (a FIFO swapped in must not
+/// block), and let the caller fstat the fd: stat-then-open let
+/// a swap change the file between check and read.
+fn open_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(path).ok().map(|m| m.ino())
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // O_NONBLOCK raw value (no libc dep): Linux/Android
+        // 0o4000, macOS/BSD 0x0004. The Linux value is O_EXCL
+        // on macOS, so a FIFO would block the open there.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let nonblock = 0o4000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let nonblock = 0x0004;
+        opts.custom_flags(nonblock);
+    }
+    opts.open(path)
+}
+
+fn identity_owner(meta: &std::fs::Metadata) -> (Option<(u64, u64)>, Option<u32>) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        (Some((meta.dev(), meta.ino())), Some(meta.uid()))
     }
     #[cfg(not(unix))]
     {
-        let _ = path;
-        None
+        let _ = meta;
+        (None, None)
     }
 }
 
@@ -43,7 +87,9 @@ impl TailWatcher {
     /// Start following at end-of-file (only new lines), or from the
     /// start when `from_start` is set.
     pub fn open(path: &Path, source_id: &str, from_start: bool) -> Result<Self, String> {
-        let meta = std::fs::metadata(path)
+        let f = open_follow(path).map_err(|e| format!("cannot follow {}: {e}", path.display()))?;
+        let meta = f
+            .metadata()
             .map_err(|e| format!("cannot follow {}: {e}", path.display()))?;
         if !meta.is_file() {
             return Err(format!(
@@ -51,12 +97,15 @@ impl TailWatcher {
                 path.display()
             ));
         }
+        let (identity, owner) = identity_owner(&meta);
         Ok(TailWatcher {
             path: path.to_path_buf(),
             source_id: source_id.to_string(),
             offset: if from_start { 0 } else { meta.len() },
-            inode: inode_of(path),
-            partial: String::new(),
+            identity,
+            owner,
+            partial: Vec::new(),
+            missing: false,
             next_id: 1,
         })
     }
@@ -66,105 +115,167 @@ impl TailWatcher {
     }
 
     /// Read any appended complete lines. Missing file (mid-rotation)
-    /// is an empty batch, not an error; other IO errors surface.
+    /// is an empty batch, not an error, and clears held partial/
+    /// pending state; other IO errors surface. State is committed
+    /// only after a fully successful poll: an error leaves the
+    /// watcher exactly as it was, so the next poll retries the
+    /// same input instead of skipping or duplicating it.
     pub fn poll(&mut self) -> Result<TailBatch, String> {
-        let meta = match std::fs::metadata(&self.path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(TailBatch::default()),
-            Err(e) => return Err(format!("cannot stat {}: {e}", self.path.display())),
+        let mut f = match open_follow(&self.path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.partial.clear();
+                self.offset = 0;
+                self.missing = true;
+                return Ok(TailBatch::default());
+            }
+            Err(e) => return Err(format!("cannot open {}: {e}", self.path.display())),
         };
+        let meta = f
+            .metadata()
+            .map_err(|e| format!("cannot stat {}: {e}", self.path.display()))?;
         if !meta.is_file() {
             return Err(format!(
                 "cannot follow {}: not a regular file",
                 self.path.display()
             ));
         }
+        let (identity, owner) = identity_owner(&meta);
+        // Work on locals; commit to self only at the end.
+        let mut offset = self.offset;
+        let mut partial = self.partial.clone();
         let mut rotated = false;
-        let inode = inode_of(&self.path);
-        if meta.len() < self.offset || (self.inode.is_some() && inode != self.inode) {
-            // Truncated or replaced: start over, drop held partial.
-            self.offset = 0;
-            self.partial.clear();
+        let identity_changed = self.identity.is_some() && identity != self.identity;
+        if self.missing || identity_changed || meta.len() < offset {
+            // Rotation/truncation/reappearance: before following
+            // the new file, refuse a symlink swap or an owner
+            // change. (The initial open may legitimately follow
+            // a symlink, e.g. /var/log/syslog; a swap to one
+            // mid-follow may not redirect the tail.)
+            if self.missing || identity_changed {
+                #[cfg(unix)]
+                if std::fs::symlink_metadata(&self.path)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    return Err(format!(
+                        "cannot follow {}: rotated to a symlink; refusing",
+                        self.path.display()
+                    ));
+                }
+                if self.owner.is_some() && owner != self.owner {
+                    return Err(format!(
+                        "cannot follow {}: rotated to a file owned by another user; refusing",
+                        self.path.display()
+                    ));
+                }
+            }
+            offset = 0;
+            partial.clear();
             rotated = true;
         }
-        self.inode = inode;
-        if meta.len() == self.offset {
+        if meta.len() == offset {
+            self.offset = offset;
+            self.partial = partial;
+            self.identity = identity;
+            self.owner = owner;
+            self.missing = false;
             return Ok(TailBatch {
                 events: Vec::new(),
                 rotated,
             });
         }
-        // Open nonblocking + fstat: a FIFO swapped in after the
-        // metadata check must not block the poll.
-        let mut opts = std::fs::OpenOptions::new();
-        opts.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.custom_flags(0o4000); // O_NONBLOCK
-        }
-        let mut f = opts
-            .open(&self.path)
-            .map_err(|e| format!("cannot open {}: {e}", self.path.display()))?;
-        match f.metadata() {
-            Ok(m) if m.is_file() => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt as _;
-                    if self.inode.is_some() && Some(m.ino()) != self.inode {
-                        // Swapped between stat and open: treat as
-                        // rotation and re-read from the start.
-                        self.offset = 0;
-                        self.partial.clear();
-                        rotated = true;
-                        self.inode = Some(m.ino());
-                    }
-                }
-            }
-            _ => {
-                return Err(format!(
-                    "cannot follow {}: not a regular file",
-                    self.path.display()
-                ))
-            }
-        }
-        f.seek(SeekFrom::Start(self.offset))
+        f.seek(SeekFrom::Start(offset))
             .map_err(|e| format!("cannot seek {}: {e}", self.path.display()))?;
-        // Bounded per poll: a burst/rotation to a huge file is
-        // drained over successive polls, never one giant read.
-        const MAX_POLL_BYTES: u64 = 1024 * 1024;
-        const MAX_PARTIAL: usize = 64 * 1024;
         let mut buf = Vec::new();
-        f.take(MAX_POLL_BYTES)
+        f.by_ref()
+            .take(MAX_POLL_BYTES)
             .read_to_end(&mut buf)
             .map_err(|e| format!("cannot read {}: {e}", self.path.display()))?;
-        self.offset += buf.len() as u64;
-        let text = format!("{}{}", self.partial, String::from_utf8_lossy(&buf));
-        let (mut complete, mut rest) = match text.rfind('\n') {
-            Some(i) => (text[..=i].to_string(), text[i + 1..].to_string()),
-            None => (String::new(), text),
+        // The file must not have been truncated under the read:
+        // bytes past the new EOF were not stable input. Refuse
+        // without committing; the next poll sees the rotation.
+        if let Ok(after) = f.metadata() {
+            let (after_identity, _) = identity_owner(&after);
+            if after_identity != identity || after.len() < offset + buf.len() as u64 {
+                return Err(format!(
+                    "cannot follow {}: file changed during read",
+                    self.path.display()
+                ));
+            }
+        }
+        // Logical stream position of data[0]: the held partial
+        // was already consumed from the file, so it sits just
+        // before `offset`.
+        let base = offset - partial.len() as u64;
+        let mut data = partial;
+        data.extend_from_slice(&buf);
+        // Cap complete lines: cut after the MAX_POLL_LINES-th
+        // newline and leave the rest in the file (offset only
+        // advances past consumed bytes) for the next poll.
+        let mut complete_end = data.len();
+        let mut lines = 0usize;
+        for (i, b) in data.iter().enumerate() {
+            if *b == b'\n' {
+                lines += 1;
+                if lines == MAX_POLL_LINES {
+                    complete_end = i + 1;
+                    break;
+                }
+            }
+        }
+        let capped = complete_end < data.len() && data[complete_end..].iter().any(|b| *b == b'\n');
+        let (complete_bytes, mut rest) = if lines == MAX_POLL_LINES && capped {
+            (data[..complete_end].to_vec(), Vec::new())
+        } else {
+            match data.iter().rposition(|b| *b == b'\n') {
+                Some(i) => (data[..=i].to_vec(), data[i + 1..].to_vec()),
+                None => (Vec::new(), data),
+            }
         };
-        // A never-terminated line must not grow without bound across
-        // polls: flush MAX_PARTIAL-sized chunks as events and retain
-        // at most MAX_PARTIAL bytes of partial line.
-        while rest.len() > MAX_PARTIAL {
+        let complete_len = complete_bytes.len();
+        let mut complete = String::from_utf8_lossy(&complete_bytes).into_owned();
+        // A never-terminated line must not grow without bound
+        // across polls: flush MAX_PARTIAL-sized chunks as events
+        // (within the remaining per-poll event budget) and hold
+        // at most MAX_PARTIAL bytes. Any excess stays in the
+        // file: the committed offset is rewound by the unheld
+        // amount and the next poll re-reads it as continuation.
+        let mut budget = MAX_POLL_LINES.saturating_sub(lines.min(MAX_POLL_LINES));
+        let mut flushed = 0usize;
+        while rest.len() > MAX_PARTIAL && budget > 0 {
             let mut cut = MAX_PARTIAL;
-            while cut > 0 && !rest.is_char_boundary(cut) {
+            while cut > 0 && (rest[cut] & 0xc0) == 0x80 {
                 cut -= 1;
             }
             if cut == 0 {
-                break;
+                // All continuation bytes: no char boundary to
+                // back off to; flush a cap-sized chunk lossily
+                // rather than retain the partial unbounded.
+                cut = MAX_PARTIAL;
             }
-            complete.push_str(&rest[..cut]);
+            complete.push_str(&String::from_utf8_lossy(&rest[..cut]));
             complete.push('\n');
-            rest = rest[cut..].to_string();
+            flushed += cut;
+            budget -= 1;
+            rest = rest[cut..].to_vec();
         }
-        self.partial = rest;
+        let held = rest.len().min(MAX_PARTIAL);
+        let new_partial = rest[..held].to_vec();
+        let new_offset = base + (complete_len + flushed + held) as u64;
         let mut events = parse_log_text(&complete, &self.source_id);
+        let mut next_id = self.next_id;
         for e in &mut events {
-            e.id = self.next_id;
-            self.next_id = self.next_id.saturating_add(1);
+            e.id = next_id;
+            next_id = next_id.saturating_add(1);
         }
+        // Commit only now that the poll has fully succeeded.
+        self.offset = new_offset;
+        self.partial = new_partial;
+        self.identity = identity;
+        self.owner = owner;
+        self.missing = false;
+        self.next_id = next_id;
         Ok(TailBatch { events, rotated })
     }
 }
@@ -225,6 +336,29 @@ mod tests {
         let _ = std::fs::remove_file(&p);
     }
 
+    #[test]
+    fn partial_line_all_continuation_bytes_stays_bounded() {
+        // All-0x80: every byte is a UTF-8 continuation byte, so
+        // backing the cut off to a char boundary reached 0 and
+        // the old code broke, retaining the partial unbounded
+        // across polls.
+        let p = tmp("cont");
+        std::fs::write(&p, vec![0x80u8; 200_000]).unwrap();
+        let mut w = TailWatcher::open(&p, "file:test", true).unwrap();
+        let b = w.poll().unwrap();
+        assert!(!b.events.is_empty(), "oversized partial flushed lossily");
+        assert!(w.partial.len() <= 64 * 1024, "partial {}", w.partial.len());
+        // Another huge unterminated continuation-byte chunk:
+        // still bounded after the next poll.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+        f.write_all(&vec![0x80u8; 200_000]).unwrap();
+        drop(f);
+        let b = w.poll().unwrap();
+        assert!(!b.events.is_empty());
+        assert!(w.partial.len() <= 64 * 1024, "partial {}", w.partial.len());
+        let _ = std::fs::remove_file(&p);
+    }
+
     #[cfg(unix)]
     #[test]
     fn fifo_is_refused() {
@@ -258,7 +392,8 @@ mod chunk3_tail_tests {
     use std::io::Write as _;
     #[test]
     fn partial_line_never_grows_across_polls() {
-        let p = std::env::temp_dir().join(format!("crabby-ev-tail-partial-{}.log", std::process::id()));
+        let p =
+            std::env::temp_dir().join(format!("crabby-ev-tail-partial-{}.log", std::process::id()));
         let _ = std::fs::remove_file(&p);
         std::fs::write(&p, "x".repeat(200_000)).unwrap();
         let mut w = TailWatcher::open(&p, "file:test", true).unwrap();
@@ -271,6 +406,150 @@ mod chunk3_tail_tests {
         drop(f);
         let _ = w.poll().unwrap();
         assert!(w.partial.len() <= 64 * 1024, "partial {}", w.partial.len());
+        let _ = std::fs::remove_file(&p);
+    }
+}
+
+#[cfg(test)]
+mod proof132_tail_tests {
+    use super::*;
+    use std::io::Write as _;
+
+    #[test]
+    fn proof132_utf8_split_across_polls() {
+        let p =
+            std::env::temp_dir().join(format!("crabby-ev-tail-utf8-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        std::fs::write(&p, b"").unwrap();
+        let mut w = TailWatcher::open(&p, "file:test", true).unwrap();
+        // 'é' = 0xC3 0xA9 split across two polls must decode as é,
+        // never as replacement chars minted from half a sequence.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+        f.write_all(b"caf\xc3").unwrap();
+        drop(f);
+        assert!(w.poll().unwrap().events.is_empty());
+        let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+        f.write_all(b"\xa9 open\n").unwrap();
+        drop(f);
+        let b = w.poll().unwrap();
+        assert_eq!(b.events.len(), 1);
+        assert!(
+            b.events[0].message.contains("café open"),
+            "{}",
+            b.events[0].message
+        );
+        assert!(
+            !b.events[0].message.contains('\u{fffd}'),
+            "{}",
+            b.events[0].message
+        );
+        let _ = std::fs::remove_file(&p);
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+    use std::io::Write as _;
+
+    fn tmp(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "crabby-ev-tail-hard-{}-{name}.log",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&p);
+        p
+    }
+
+    #[test]
+    fn poll_line_cap_advances_only_past_consumed() {
+        let p = tmp("cap");
+        let mut text = String::new();
+        for i in 0..6000 {
+            text.push_str(&format!("host app[1]: line {i}\n"));
+        }
+        std::fs::write(&p, &text).unwrap();
+        let mut w = TailWatcher::open(&p, "file:test", true).unwrap();
+        let b = w.poll().unwrap();
+        assert_eq!(b.events.len(), MAX_POLL_LINES);
+        assert!(b.events.last().unwrap().message.contains("line 4999"));
+        let b = w.poll().unwrap();
+        assert_eq!(b.events.len(), 1000, "remainder drained, none lost/duped");
+        assert!(b.events.first().unwrap().message.contains("line 5000"));
+        assert!(b.events.last().unwrap().message.contains("line 5999"));
+        assert_eq!(b.events.last().unwrap().id, 6000);
+        assert!(w.poll().unwrap().events.is_empty());
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn missing_file_clears_partial_and_reappearance_rotates() {
+        let p = tmp("missing");
+        std::fs::write(&p, "host app[1]: first\nstale-partial").unwrap();
+        let mut w = TailWatcher::open(&p, "file:test", true).unwrap();
+        assert_eq!(w.poll().unwrap().events.len(), 1);
+        assert!(!w.partial.is_empty());
+        std::fs::remove_file(&p).unwrap();
+        assert!(w.poll().unwrap().events.is_empty());
+        assert!(w.partial.is_empty(), "missing clears held partial");
+        // Recreated (possibly reusing the inode, larger than the
+        // old offset): stale partial must not prefix new content.
+        std::fs::write(&p, "host app[1]: fresh line that is longer than before\n").unwrap();
+        let b = w.poll().unwrap();
+        assert!(b.rotated);
+        assert_eq!(b.events.len(), 1);
+        assert!(
+            b.events[0].message.contains("fresh line"),
+            "{}",
+            b.events[0].message
+        );
+        assert!(!b.events[0].message.contains("stale"));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_swap_on_rotation_refused_state_unchanged() {
+        let p = tmp("swap");
+        let other = tmp("swap-target");
+        let saved = tmp("swap-saved");
+        std::fs::write(&p, "host app[1]: original\n").unwrap();
+        std::fs::write(&other, "host app[1]: redirected secret\n").unwrap();
+        let mut w = TailWatcher::open(&p, "file:test", true).unwrap();
+        assert_eq!(w.poll().unwrap().events.len(), 1);
+        // Swap the followed path for a symlink to another file.
+        std::fs::rename(&p, &saved).unwrap();
+        std::os::unix::fs::symlink(&other, &p).unwrap();
+        assert!(w.poll().is_err(), "symlink rotation refused");
+        // State unchanged: restoring the original file resumes
+        // exactly where the tail left off.
+        std::fs::remove_file(&p).unwrap();
+        std::fs::rename(&saved, &p).unwrap();
+        let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+        writeln!(f, "host app[1]: appended").unwrap();
+        drop(f);
+        let b = w.poll().unwrap();
+        assert!(!b.rotated);
+        assert_eq!(b.events.len(), 1);
+        assert!(b.events[0].message.contains("appended"));
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(&other);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replaced_file_same_size_is_rotation() {
+        let p = tmp("ident");
+        let replacement = tmp("ident-new");
+        std::fs::write(&p, "host app[1]: aaaa\n").unwrap();
+        let mut w = TailWatcher::open(&p, "file:test", false).unwrap();
+        // New inode (created while the original exists), same size.
+        std::fs::write(&replacement, "host app[1]: bbbb\n").unwrap();
+        std::fs::rename(&replacement, &p).unwrap();
+        let b = w.poll().unwrap();
+        assert!(b.rotated, "(dev,ino) change detected at same size");
+        assert_eq!(b.events.len(), 1);
+        assert!(b.events[0].message.contains("bbbb"));
         let _ = std::fs::remove_file(&p);
     }
 }

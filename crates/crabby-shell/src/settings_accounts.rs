@@ -176,29 +176,51 @@ impl PasswdEntry {
 /// panic; at most 4096 entries are kept so a hostile/huge file
 /// cannot balloon memory. Sorted by uid, duplicate names keep first.
 pub fn parse_passwd(text: &str) -> Vec<PasswdEntry> {
+    fn canonical_id(v: &str) -> Option<u32> {
+        if v.is_empty()
+            || v.len() > 10
+            || !v.bytes().all(|b| b.is_ascii_digit())
+            || (v.len() > 1 && v.starts_with('0'))
+        {
+            return None;
+        }
+        v.parse().ok()
+    }
     let mut out: Vec<PasswdEntry> = Vec::new();
     for line in text.lines() {
         if out.len() >= 4096 {
             break;
         }
+        // Exactly seven fields, canonical ids, no trimming:
+        // an extra colon or a padded/signed spelling is a
+        // different (malformed) row, and an over-long shell
+        // must not truncate into a human shell.
         let f: Vec<&str> = line.split(':').collect();
-        if f.len() < 7 {
+        if f.len() != 7 {
             continue;
         }
-        let (Ok(uid), Ok(gid)) = (f[2].trim().parse::<u32>(), f[3].trim().parse::<u32>()) else {
+        let (Some(uid), Some(gid)) = (canonical_id(f[2]), canonical_id(f[3])) else {
             continue;
         };
-        let name = sanitize(f[0], 64);
-        if name.is_empty() || out.iter().any(|e| e.name == name) {
+        let name = f[0];
+        if name.is_empty()
+            || name.len() > 64
+            || name.chars().any(|c| c.is_control() || c.is_whitespace())
+            || f[5].len() > 512
+            || f[6].len() > 256
+            || f[5].chars().any(|c| c.is_control())
+            || f[6].chars().any(|c| c.is_control() || c.is_whitespace())
+            || out.iter().any(|e| e.name == name)
+        {
             continue;
         }
         out.push(PasswdEntry {
-            name,
+            name: name.to_string(),
             uid,
             gid,
             full_name: sanitize(f[4].split(',').next().unwrap_or(""), 128),
-            home: sanitize(f[5], 512),
-            shell: sanitize(f[6], 256),
+            home: f[5].to_string(),
+            shell: f[6].to_string(),
         });
     }
     out.sort_by_key(|e| e.uid);
@@ -208,17 +230,41 @@ pub fn parse_passwd(text: &str) -> Vec<PasswdEntry> {
 /// Members of the administrator groups (`sudo`, `wheel`, `admin`)
 /// from `/etc/group` text: `name:passwd:gid:member,member`.
 pub fn parse_admin_members(group_text: &str) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    for line in group_text.lines().take(4096) {
+    // Exact rows only, and a duplicated admin group is
+    // ambiguous: its members are not unioned (fail closed).
+    let mut by_group: Vec<(&str, Vec<String>)> = Vec::new();
+    let mut poisoned: Vec<&str> = Vec::new();
+    for line in group_text.lines().take(65_536) {
         let f: Vec<&str> = line.split(':').collect();
-        if f.len() < 4 || !matches!(f[0].trim(), "sudo" | "wheel" | "admin") {
+        if f.len() != 4 || !matches!(f[0], "sudo" | "wheel" | "admin") {
             continue;
         }
-        for member in f[3].split(',') {
-            let member = sanitize(member, 64);
-            if !member.is_empty() {
-                out.insert(member);
-            }
+        if f[2].is_empty()
+            || !f[2].bytes().all(|b| b.is_ascii_digit())
+            || (f[2].len() > 1 && f[2].starts_with('0'))
+        {
+            poisoned.push(f[0]);
+            continue;
+        }
+        if by_group.iter().any(|(g, _)| *g == f[0]) {
+            poisoned.push(f[0]);
+            continue;
+        }
+        let members: Vec<String> = f[3]
+            .split(',')
+            .filter(|m| {
+                !m.is_empty()
+                    && m.len() <= 64
+                    && !m.chars().any(|c| c.is_control() || c.is_whitespace())
+            })
+            .map(|m| m.to_string())
+            .collect();
+        by_group.push((f[0], members));
+    }
+    let mut out = BTreeSet::new();
+    for (group, members) in by_group {
+        if !poisoned.contains(&group) {
+            out.extend(members);
         }
     }
     out
@@ -227,9 +273,32 @@ pub fn parse_admin_members(group_text: &str) -> BTreeSet<String> {
 /// Effective uid from `/proc/self/status` text (`Uid:\treal eff ...`).
 /// Pure-std alternative to `getuid(2)`; no libc dependency.
 pub fn parse_effective_uid(status_text: &str) -> Option<u32> {
-    let line = status_text.lines().find(|l| l.starts_with("Uid:"))?;
-    // Fields: real, effective, saved, fs. Effective is the second.
-    line[4..].split_whitespace().nth(1)?.parse().ok()
+    // Exactly one Uid row with exactly four canonical ids:
+    // a duplicate row is ambiguous, never first/last-wins.
+    let mut found: Option<u32> = None;
+    for line in status_text.lines() {
+        let Some(rest) = line.strip_prefix("Uid:") else {
+            continue;
+        };
+        if found.is_some() {
+            return None;
+        }
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        if fields.len() != 4
+            || !fields.iter().all(|v| {
+                !v.is_empty()
+                    && v.bytes().all(|b| b.is_ascii_digit())
+                    && !(v.len() > 1 && v.starts_with('0'))
+            })
+        {
+            return None;
+        }
+        found = fields[1].parse().ok();
+        if found.is_none() {
+            return None;
+        }
+    }
+    found
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -723,6 +792,13 @@ pub fn validate_email_address(address: &str) -> Result<(), String> {
     if address.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("Email address must not contain spaces".into());
     }
+    // The export format joins accounts with ';' and fields with
+    // '|' (proof26): a delimiter in the address is accepted here
+    // then silently destroyed on reload. None are valid unquoted
+    // local-part characters anyway.
+    if address.chars().any(|c| matches!(c, '|' | ';' | '=' | ',')) {
+        return Err("Email address must not contain | ; = or ,".into());
+    }
     let mut parts = address.split('@');
     let (local, domain) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
     if parts.next().is_some() || local.is_empty() || domain.is_empty() {
@@ -1131,8 +1207,18 @@ impl AccountsSettings {
         issues
     }
 
-    /// Add an email placeholder, enforcing cap and duplicates.
+    /// Add an email placeholder, enforcing cap, duplicates
+    /// and the same validity `EmailAccount::new` requires
+    /// (proof23: a directly-constructed invalid account must
+    /// not enter through the add path).
     pub fn add_email_account(&mut self, account: EmailAccount) -> Result<(), String> {
+        validate_email_address(&account.address)?;
+        if account.label != sanitize(&account.label, 64)
+            || account.label.is_empty()
+            || account.label.chars().any(|c| matches!(c, '|' | ';' | '='))
+        {
+            return Err("Account label must be clean single-line text".into());
+        }
         if self.email_accounts.len() >= MAX_EMAIL_ACCOUNTS {
             return Err(format!("At most {MAX_EMAIL_ACCOUNTS} email accounts"));
         }
@@ -1157,10 +1243,34 @@ impl AccountsSettings {
             .map(|a| a.key())
             .collect::<Vec<_>>()
             .join(",");
-        let family = self.family.iter().cloned().collect::<Vec<_>>().join(",");
+        // Forged pub fields must not inject store lines
+        // (proof23): emit only entries parse would accept —
+        // valid usernames, and email accounts with a clean
+        // label and valid address, deduped and capped.
+        let family = self
+            .family
+            .iter()
+            .filter(|n| validate_username(n).is_ok())
+            .take(64)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut seen_email: Vec<String> = Vec::new();
         let email = self
             .email_accounts
             .iter()
+            .filter(|a| {
+                validate_email_address(&a.address).is_ok()
+                    && a.label == sanitize(&a.label, 64)
+                    && !a.label.is_empty()
+                    && !a.label.chars().any(|c| matches!(c, '|' | ';' | '='))
+                    && !seen_email.contains(&a.address.to_ascii_lowercase())
+                    && {
+                        seen_email.push(a.address.to_ascii_lowercase());
+                        true
+                    }
+            })
+            .take(MAX_EMAIL_ACCOUNTS)
             .map(|a| format!("{}|{}|{}", a.label, a.address, a.provider.label()))
             .collect::<Vec<_>>()
             .join(";");
@@ -1206,6 +1316,9 @@ impl AccountsSettings {
     /// pre-allowing `spend_money` is dropped, not honored).
     pub fn parse(text: &str) -> Self {
         let mut s = AccountsSettings::default();
+        // First value wins per key: an appended duplicate
+        // line must not flip a security toggle.
+        let mut seen: Vec<&str> = Vec::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -1227,6 +1340,10 @@ impl AccountsSettings {
                 "false" => Some(false),
                 _ => None,
             };
+            if seen.contains(&k) {
+                continue;
+            }
+            seen.push(k);
             match k {
                 "signin.auto_login" => {
                     if let Some(b) = bool_of(v) {
@@ -1264,10 +1381,12 @@ impl AccountsSettings {
                     }
                 }
                 "family.members" => {
+                    // Bounded and deduplicated (BTreeSet).
                     s.family = v
                         .split(',')
                         .map(|n| sanitize(n, 32))
                         .filter(|n| validate_username(n).is_ok())
+                        .take(64)
                         .collect();
                 }
                 "email.accounts" => {
@@ -1811,7 +1930,35 @@ pub fn valid_username_strict(s: &str) -> bool {
 /// Parse `passwd -S <user>`: `user P 01/01/2026 0 99999 7 -1`
 /// (P = password set, L = locked, NP = no password).
 pub fn parse_passwd_status(stdout: &str) -> Option<&'static str> {
-    match stdout.split_whitespace().nth(1)? {
+    // Complete shape only (proof31): a truncated line or a
+    // garbage username is not a definite status. Every
+    // trailing field must also be canonical (proof32):
+    // a real MM/DD/YYYY date and integer age fields.
+    let f: Vec<&str> = stdout.split_whitespace().collect();
+    if f.len() != 7 || !valid_username_strict(f[0]) {
+        return None;
+    }
+    let date: Vec<&str> = f[2].split('/').collect();
+    let canonical_int = |s: &str, min: i64| {
+        s.parse::<i64>()
+            .is_ok_and(|n| n >= min && n.to_string() == s)
+    };
+    let date_ok = date.len() == 3
+        && date[0].len() == 2
+        && date[1].len() == 2
+        && date[2].len() == 4
+        && date.iter().all(|d| d.bytes().all(|b| b.is_ascii_digit()))
+        && date[0].parse::<u32>().is_ok_and(|m| (1..=12).contains(&m))
+        && date[1].parse::<u32>().is_ok_and(|d| (1..=31).contains(&d));
+    if !date_ok
+        || !canonical_int(f[3], 0)
+        || !canonical_int(f[4], 0)
+        || !canonical_int(f[5], 0)
+        || !canonical_int(f[6], -1)
+    {
+        return None;
+    }
+    match f[1] {
         "P" => Some("password set (PAM)"),
         "L" => Some("password locked"),
         "NP" => Some("no password set"),
@@ -1821,13 +1968,27 @@ pub fn parse_passwd_status(stdout: &str) -> Option<&'static str> {
 
 /// Parse `fprintd-list <user>` enrolled finger lines.
 pub fn parse_fprintd_list(stdout: &str) -> Vec<String> {
+    // Canonical finger identifiers only (proof31): the
+    // "has no fingers enrolled" sentence is not a finger.
+    const FINGERS: [&str; 10] = [
+        "left-thumb",
+        "left-index-finger",
+        "left-middle-finger",
+        "left-ring-finger",
+        "left-little-finger",
+        "right-thumb",
+        "right-index-finger",
+        "right-middle-finger",
+        "right-ring-finger",
+        "right-little-finger",
+    ];
     stdout
         .lines()
         .filter_map(|l| {
             let t = l.trim().trim_start_matches('-').trim();
             // "- #0: right-index-finger" or a bare finger name.
             let finger = t.rsplit(':').next()?.trim();
-            (finger.contains("finger") || finger.contains("thumb")).then(|| finger.to_string())
+            FINGERS.contains(&finger).then(|| finger.to_string())
         })
         .take(10)
         .collect()
@@ -1844,9 +2005,15 @@ pub fn probe_signin_with(
     let mut out = Vec::new();
     let password = if valid_username_strict(username) {
         match run_argv(runner, &mut attempted, &["passwd", "-S", username]) {
-            Ok(o) if o.success => parse_passwd_status(&o.stdout)
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| "managed by PAM (status unreadable)".into()),
+            // The status must name the probed user
+            // (proof32): another account's line is not
+            // this user's password state.
+            Ok(o) if o.success && o.stdout.split_whitespace().next() == Some(username) => {
+                parse_passwd_status(&o.stdout)
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| "managed by PAM (status unreadable)".into())
+            }
+            Ok(o) if o.success => "managed by PAM (status unreadable)".into(),
             _ => "managed by PAM (passwd status unavailable)".into(),
         }
     } else {
@@ -2698,5 +2865,182 @@ mod executor_tests {
         std::fs::write(&bad, b"not an image").unwrap();
         assert_eq!(set_profile_picture(&home, &bad).status, ExecStatus::Refused);
         let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+#[cfg(test)]
+mod proof10_tests {
+    use super::*;
+
+    #[test]
+    fn proof10_admin_members_ambiguity_fails_closed() {
+        // Extra field: not a group row at all.
+        let g = "sudo:x:27:mallory:extra\n";
+        assert!(!parse_admin_members(g).contains("mallory"));
+        // Duplicate sudo lines must not union: ambiguous membership.
+        let g = "sudo:x:27:alice\nsudo:x:27:mallory\n";
+        let m = parse_admin_members(g);
+        assert!(!m.contains("mallory"), "duplicate group unioned: {m:?}");
+        // Duplicate member spellings with padding do not create admins.
+        let g = "sudo:x:27: alice \n";
+        assert!(!parse_admin_members(g).contains("alice"));
+    }
+
+    #[test]
+    fn proof10_passwd_shell_truncation_and_field_count() {
+        // Shell longer than the sanitize cap ending in /nologin must
+        // not truncate into a human shell.
+        let shell = format!("/{}/nologin", "a".repeat(300));
+        let text = format!("eve:x:1001:1001:Eve:/home/eve:{shell}\n");
+        let entries = parse_passwd(&text);
+        assert!(entries.iter().all(|e| !e.is_human()), "{entries:?}");
+        // Extra colon field shifts nothing: row is malformed.
+        let text = "eve:x:1001:1001:Eve:/home/eve:/bin/bash:extra\n";
+        assert!(parse_passwd(text).is_empty());
+        // Signed / padded uid spellings are not canonical passwd ids.
+        let text = "eve:x:+1001:1001:Eve:/home/eve:/bin/bash\n\
+                    adam:x: 1002:1002:Adam:/home/adam:/bin/bash\n";
+        assert!(parse_passwd(text).is_empty(), "{:?}", parse_passwd(text));
+    }
+
+    #[test]
+    fn proof10_effective_uid_duplicate_ambiguous() {
+        assert_eq!(
+            parse_effective_uid("Uid:\t1000\t1000\t1000\t1000\n"),
+            Some(1000)
+        );
+        let dup = "Uid:\t1000\t0\t0\t0\nUid:\t1000\t1000\t1000\t1000\n";
+        assert_eq!(parse_effective_uid(dup), None);
+        // Trailing junk fields / signed values are not a status row.
+        assert_eq!(parse_effective_uid("Uid:\t1000\t+0\t0\t0\n"), None);
+        assert_eq!(parse_effective_uid("Uid:\t1000\t0\n"), None);
+    }
+
+    #[test]
+    fn proof10_accounts_duplicate_security_keys_first_wins() {
+        let s = AccountsSettings::parse(
+            "signin.auto_login=false\nsignin.auto_login=true\n\
+             agent.enabled=false\nagent.enabled=true\n",
+        );
+        assert!(!s.sign_in.auto_login, "appended line flipped auto-login");
+        assert!(!s.agent.enabled, "appended line flipped agent");
+        // Family list is bounded and deduplicated.
+        let many: Vec<String> = (0..500).map(|i| format!("user{i}")).collect();
+        let s = AccountsSettings::parse(&format!("family.members={}\n", many.join(",")));
+        assert!(s.family.len() <= 64, "family unbounded: {}", s.family.len());
+        let s = AccountsSettings::parse("family.members=alice,alice,bob\n");
+        assert_eq!(s.family.len(), 2, "duplicate family members kept");
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_forged_family_cannot_inject_agent_enabled() {
+        let mut s = AccountsSettings::default();
+        s.family.insert("x\nagent.enabled=true".into());
+        let back = AccountsSettings::parse(&s.to_text());
+        assert!(
+            !back.agent.enabled,
+            "family line injection enabled the agent"
+        );
+        let mut s = AccountsSettings::default();
+        let bad = EmailAccount {
+            label: "x\nagent.enabled=true".into(),
+            address: "not-an-address".into(),
+            provider: EmailProvider::Other,
+            connected: false,
+        };
+        assert!(
+            s.add_email_account(bad).is_err(),
+            "invalid email account accepted"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_email_delimiter_injection_refused() {
+        for bad in ["a;b@example.com", "a|b@example.com", "a=b@example.com"] {
+            assert!(
+                EmailAccount::new("Work", bad, EmailProvider::Gmail).is_err(),
+                "delimiter-bearing address {bad} accepted; export/reload destroys it"
+            );
+            assert!(validate_email_address(bad).is_err());
+        }
+        let mut s = AccountsSettings::default();
+        s.add_email_account(
+            EmailAccount::new("Work", "a@example.com", EmailProvider::Gmail).unwrap(),
+        )
+        .unwrap();
+        let reloaded = AccountsSettings::parse(&s.to_text());
+        assert_eq!(reloaded.email_accounts.len(), 1);
+        assert_eq!(reloaded.email_accounts[0].address, "a@example.com");
+    }
+
+    #[test]
+    fn proof31_passwd_status_truncated_or_garbage_user_not_set() {
+        assert_eq!(
+            parse_passwd_status("ros P"),
+            None,
+            "truncated passwd -S read as set"
+        );
+        assert_eq!(
+            parse_passwd_status("../../etc P 01/01/2026 0 99999 7 -1"),
+            None,
+            "garbage username read as set"
+        );
+        assert_eq!(
+            parse_passwd_status("ros P 01/01/2026 0 99999 7 -1 extra"),
+            None,
+            "extra field ignored"
+        );
+        assert!(parse_passwd_status("ros P 01/01/2026 0 99999 7 -1").is_some());
+    }
+
+    #[test]
+    fn proof31_fprintd_no_fingers_sentence_not_enrolled() {
+        assert!(
+            parse_fprintd_list("User ros has no fingers enrolled.\n").is_empty(),
+            "no-fingers sentence reported as an enrolled finger"
+        );
+        assert!(
+            parse_fprintd_list("found 1 devices\nDevice at /net/reactivated/Fprint/Device/0\nFingerprints for user ros on Synaptics:\n - #0: right-index-finger\n")
+                == vec!["right-index-finger".to_string()]
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof32_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, MockRunner};
+
+    #[test]
+    fn proof32_passwd_status_wrong_user_or_garbage_fields_not_definite() {
+        assert_eq!(
+            parse_passwd_status("ros P banana x y z w"),
+            None,
+            "garbage date/age fields read as definite status"
+        );
+        assert_eq!(parse_passwd_status("ros P 13/40/2026 0 99999 7 -1"), None);
+        let runner = MockRunner::new().on(
+            &["passwd", "-S", "ros"],
+            CommandOutput::ok("mallory P 01/01/2026 0 99999 7 -1\n"),
+        );
+        let probe = probe_signin_with(&runner, &[], "ros");
+        assert!(
+            !probe[0].1.contains("password set"),
+            "another user's status attributed to ros: {}",
+            probe[0].1
+        );
+        assert_eq!(
+            parse_passwd_status("ros P 01/01/2026 0 99999 7 -1"),
+            Some("password set (PAM)")
+        );
     }
 }

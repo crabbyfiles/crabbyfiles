@@ -6,8 +6,9 @@
 //! copy. It never truncates, rotates or deletes operating-system
 //! logs — that stays with the platform tooling (see
 //! [`crate::request_clear_system_logs`], which refuses). Imported
-//! events are marked with source `imported` unless the file carries
-//! its own source column, so they are never mistaken for live logs.
+//! events always carry an imported source (`imported`, or
+//! `imported:<claimed>` when the file names a source), so they
+//! are never mistaken for live logs.
 
 use std::collections::HashMap;
 
@@ -49,7 +50,9 @@ impl RetentionPolicy {
     /// `max_events`, which the report makes visible.
     pub fn prune(&self, events: &mut Vec<Event>, now_key: i64) -> PruneReport {
         let mut report = PruneReport::default();
-        if let Some(max_age) = self.max_age_secs {
+        // A negative max age is a broken policy, not "prune
+        // everything": the age rule simply does not run.
+        if let Some(max_age) = self.max_age_secs.filter(|a| *a >= 0) {
             let cutoff = now_key.saturating_sub(max_age);
             let before = events.len();
             events.retain(|e| self.protected(e) || e.sort_key <= 0 || e.sort_key >= cutoff);
@@ -118,7 +121,13 @@ pub fn source_counts(events: &[Event]) -> Vec<(String, usize)> {
 /// Events without a known time (`sort_key <= 0`) are excluded and
 /// counted in the returned second value so nothing vanishes quietly.
 pub fn time_histogram(events: &[Event], bucket_secs: i64) -> (Vec<(i64, usize)>, usize) {
-    let width = bucket_secs.max(1);
+    // A non-positive width has no honest buckets; silently using
+    // 1-second buckets would fabricate a histogram. Everything
+    // is reported excluded instead.
+    if bucket_secs <= 0 {
+        return (Vec::new(), events.len());
+    }
+    let width = bucket_secs;
     let mut map: HashMap<i64, usize> = HashMap::new();
     let mut untimed = 0usize;
     for e in events {
@@ -134,19 +143,70 @@ pub fn time_histogram(events: &[Event], bucket_secs: i64) -> (Vec<(i64, usize)>,
     (out, untimed)
 }
 
+/// Imported fields are display data from an untrusted file:
+/// control/format characters (bidi overrides, zero-width, ESC,
+/// interlinear annotation anchors U+FFF9..=U+FFFB) in
+/// time/source/provider, or anywhere but message newlines/tabs,
+/// refuse the row instead of spoofing the viewer. CR is never
+/// admitted in any field, message included: a bare CR can
+/// overwrite the displayed line in terminals/log sinks.
+fn clean_import_field(s: &str, message: bool) -> bool {
+    if !message && s.trim() != s {
+        return false;
+    }
+    if s.contains('\r') || s.chars().any(|c| matches!(c, '\u{fff9}'..='\u{fffb}')) {
+        return false;
+    }
+    let stripped: String = s
+        .chars()
+        .filter(|c| !(message && matches!(c, '\n' | '\t')))
+        .collect();
+    crate::sanitize_untrusted(&stripped, stripped.chars().count()) == stripped
+}
+
+/// Source label for an imported event: always visibly imported,
+/// never the file's claimed live source verbatim. An already
+/// `imported:`-prefixed claim is kept as-is so re-importing an
+/// export of imported events does not stack prefixes.
+fn imported_source(claimed: &str) -> String {
+    if claimed.is_empty() {
+        "imported".into()
+    } else if claimed == "imported" || claimed.starts_with("imported:") {
+        claimed.to_string()
+    } else {
+        format!("imported:{claimed}")
+    }
+}
+
+/// The exporter emits exact level labels; aliases/casing/padding
+/// in an import file are not the exporter's shape.
+fn exact_level(s: &str) -> Option<Level> {
+    Level::ALL.into_iter().find(|l| l.label() == s)
+}
+
 // ------------------------------------------------------------ CSV import
 
 /// Split CSV text into rows of fields (RFC 4180 quoting: `""` inside
 /// a quoted field is a literal quote; quoted fields may contain
 /// commas and newlines).
 fn parse_csv_rows(text: &str) -> Result<Vec<Vec<String>>, String> {
+    // Caps enforced DURING parsing: checking after materialising
+    // Vec<Vec<String>> let 32 MiB of commas allocate ~33M fields
+    // (OOM) before the bound ever ran.
+    const MAX_ROWS: usize = 100_001;
+    const MAX_FIELDS: usize = 64;
+    const MAX_FIELD_CHARS: usize = 65_536;
     let mut rows = Vec::new();
     let mut row: Vec<String> = Vec::new();
     let mut field = String::new();
     let mut chars = text.chars().peekable();
     let mut in_quotes = false;
     let mut field_started = false;
+    let mut after_quote = false;
     while let Some(c) = chars.next() {
+        if rows.len() > MAX_ROWS || row.len() > MAX_FIELDS || field.len() > MAX_FIELD_CHARS * 4 {
+            return Err("CSV import exceeds row/field bounds".into());
+        }
         if in_quotes {
             if c == '"' {
                 if chars.peek() == Some(&'"') {
@@ -154,27 +214,40 @@ fn parse_csv_rows(text: &str) -> Result<Vec<Vec<String>>, String> {
                     field.push('"');
                 } else {
                     in_quotes = false;
+                    after_quote = true;
                 }
             } else {
                 field.push(c);
             }
         } else {
             match c {
-                '"' if !field_started => {
+                '"' if !field_started && !after_quote => {
                     in_quotes = true;
                     field_started = true;
                 }
                 ',' => {
                     row.push(std::mem::take(&mut field));
                     field_started = false;
+                    after_quote = false;
                 }
                 '\n' => {
                     row.push(std::mem::take(&mut field));
                     field_started = false;
+                    after_quote = false;
                     rows.push(std::mem::take(&mut row));
+                    if rows.len() > MAX_ROWS {
+                        return Err("CSV import exceeds row/field bounds".into());
+                    }
                 }
-                '\r' => {}
+                // CR is only legal as half of CRLF; a bare CR
+                // inside a field is not silently deleted data.
+                '\r' if chars.peek() == Some(&'\n') => {}
                 _ => {
+                    if after_quote || c == '\r' {
+                        return Err(
+                            "CSV field has data after its closing quote or a bare CR".into()
+                        );
+                    }
                     field.push(c);
                     field_started = true;
                 }
@@ -197,12 +270,27 @@ fn parse_csv_rows(text: &str) -> Result<Vec<Vec<String>>, String> {
 /// for those fields; `sort_key` is unknown for imported rows (0)
 /// because the CSV carries display time only.
 pub fn import_events_csv(text: &str) -> Result<Vec<Event>, String> {
+    // Bounded import: an unbounded file/row/field is refused
+    // whole, never partially imported into a clean-looking set.
+    if text.len() > 32 * 1024 * 1024 {
+        return Err("CSV import exceeds 32 MiB".into());
+    }
     let rows = parse_csv_rows(text)?;
+    if rows.len() > 100_001
+        || rows
+            .iter()
+            .any(|r| r.iter().any(|f| f.chars().count() > 65_536))
+    {
+        return Err("CSV import exceeds row/field bounds".into());
+    }
     let mut rows = rows.into_iter();
     let header = rows.next().ok_or("CSV export is empty")?;
     if header != ["time", "level", "source", "provider", "pid", "message"] {
+        // Bounded, no echo: the header is untrusted and may be
+        // megabytes of hostile text destined for a log/terminal.
         return Err(format!(
-            "unexpected CSV header {header:?}; expected a Crabby Event Viewer export"
+            "unexpected CSV header ({} fields); expected a Crabby Event Viewer export",
+            header.len()
         ));
     }
     let mut out = Vec::new();
@@ -217,15 +305,24 @@ pub fn import_events_csv(text: &str) -> Result<Vec<Event>, String> {
                 row.len()
             ));
         }
-        let level = Level::parse(&row[1])
-            .ok_or_else(|| format!("CSV row {}: unknown level '{}'", i + 2, row[1]))?;
+        let level =
+            exact_level(&row[1]).ok_or_else(|| format!("CSV row {}: unknown level", i + 2))?;
+        if !clean_import_field(&row[0], false)
+            || !clean_import_field(&row[2], false)
+            || !clean_import_field(&row[3], false)
+            || !clean_import_field(&row[5], true)
+        {
+            return Err(format!(
+                "CSV row {}: control/format characters in field",
+                i + 2
+            ));
+        }
         let pid = if row[4].is_empty() {
             None
         } else {
             Some(
-                row[4]
-                    .parse::<u32>()
-                    .map_err(|_| format!("CSV row {}: bad pid '{}'", i + 2, row[4]))?,
+                crate::canonical_pid(&row[4])
+                    .ok_or_else(|| format!("CSV row {}: bad pid", i + 2))?,
             )
         };
         out.push(Event {
@@ -233,11 +330,7 @@ pub fn import_events_csv(text: &str) -> Result<Vec<Event>, String> {
             time: row[0].clone(),
             sort_key: 0,
             level,
-            source: if row[2].is_empty() {
-                "imported".into()
-            } else {
-                row[2].clone()
-            },
+            source: imported_source(&row[2]),
             provider: row[3].clone(),
             pid,
             message: row[5].clone(),
@@ -249,17 +342,20 @@ pub fn import_events_csv(text: &str) -> Result<Vec<Event>, String> {
 
 // ------------------------------------------------------------ JSON import
 
-/// Extract a `"key": "value"` string field from one exported JSON
-/// object line, handling the escapes [`crate::export_events`] emits.
-fn json_string_field(obj: &str, key: &str) -> Option<String> {
+/// Parse one `"key": "value"` field at the cursor, handling the
+/// escapes [`crate::export_events`] emits. Returns the value and
+/// the remainder after the closing quote. Exact exporter shape,
+/// in order: extra/reordered/duplicate fields and field-like
+/// text inside earlier values cannot shadow the real field.
+fn json_string_field<'a>(obj: &'a str, key: &str) -> Option<(String, &'a str)> {
     let needle = format!("\"{key}\": \"");
-    let start = obj.find(&needle)? + needle.len();
+    let rest = obj.strip_prefix(&needle)?;
     let mut out = String::new();
-    let mut chars = obj[start..].chars();
-    while let Some(c) = chars.next() {
+    let mut chars = rest.char_indices();
+    while let Some((i, c)) = chars.next() {
         match c {
-            '"' => return Some(out),
-            '\\' => match chars.next()? {
+            '"' => return Some((out, &rest[i + 1..])),
+            '\\' => match chars.next()?.1 {
                 '"' => out.push('"'),
                 '\\' => out.push('\\'),
                 '/' => out.push('/'),
@@ -267,62 +363,116 @@ fn json_string_field(obj: &str, key: &str) -> Option<String> {
                 'r' => out.push('\r'),
                 't' => out.push('\t'),
                 'u' => {
-                    let hex: String = chars.by_ref().take(4).collect();
+                    let hex: String = chars.by_ref().take(4).map(|(_, c)| c).collect();
+                    if hex.len() != 4 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return None;
+                    }
                     let code = u32::from_str_radix(&hex, 16).ok()?;
                     out.push(char::from_u32(code)?);
                 }
                 _ => return None,
             },
+            c if c.is_control() => return None,
             _ => out.push(c),
         }
     }
     None
 }
 
-fn json_pid_field(obj: &str) -> Option<Option<u32>> {
-    let needle = "\"pid\": ";
-    let start = obj.find(needle)? + needle.len();
-    let rest = &obj[start..];
-    if rest.starts_with("null") {
-        return Some(None);
+fn json_pid_field(obj: &str) -> Option<(Option<u32>, &str)> {
+    let rest = obj.strip_prefix("\"pid\": ")?;
+    // Value must end at the field boundary: 5abc, 5.5 and nullx
+    // are not a pid.
+    let end = rest.find(',')?;
+    let value = &rest[..end];
+    if value == "null" {
+        return Some((None, &rest[end..]));
     }
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse::<u32>().ok().map(Some)
+    crate::canonical_pid(value).map(|pid| (Some(pid), &rest[end..]))
 }
 
-/// Import events exported with [`crate::ExportFormat::Json`]
-/// (one object per line inside a JSON array, as emitted).
+/// Import events exported with [`crate::ExportFormat::Json`].
+/// Exact exporter shape only, no trim repair: a `[` line, one
+/// two-space-indented object per line (comma-terminated except
+/// the last), a `]` line, and at most one trailing newline.
+/// Padded, blank, CRLF or trailing-content lines are refused,
+/// never repaired into a canonical-looking import.
 pub fn import_events_json(text: &str) -> Result<Vec<Event>, String> {
+    if text.len() > 32 * 1024 * 1024 {
+        return Err("JSON import exceeds 32 MiB".into());
+    }
     let mut out = Vec::new();
-    for (i, line) in text.lines().enumerate() {
-        let line = line.trim().trim_end_matches(',');
-        if line.is_empty() || line == "[" || line == "]" {
-            continue;
-        }
-        if !line.starts_with('{') {
-            return Err(format!("JSON line {} is not an event object", i + 1));
-        }
-        let field = |key: &str| {
-            json_string_field(line, key)
-                .ok_or_else(|| format!("JSON line {}: missing '{key}'", i + 1))
+    // split('\n'), not lines(): lines() would strip a CR and
+    // repair CRLF into the exporter's LF shape.
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    if lines.last() == Some(&"") {
+        lines.pop(); // the single trailing newline the exporter emits
+    }
+    if lines.len() < 2 || lines.first() != Some(&"[") || lines.last() != Some(&"]") {
+        return Err("JSON import is not a complete [ ... ] array".into());
+    }
+    let objects = &lines[1..lines.len() - 1];
+    for (i, line) in objects.iter().enumerate() {
+        let bad = |what: &str| format!("JSON line {}: {what}", i + 2);
+        // Comma discipline is positional: every object but the
+        // last ends `},`, the last ends `}` with no comma.
+        let line = if i + 1 < objects.len() {
+            line.strip_suffix(',').ok_or_else(|| bad("missing ','"))?
+        } else if line.ends_with(',') {
+            return Err(bad("trailing ','"));
+        } else {
+            line
         };
-        let level_s = field("level")?;
-        let level = Level::parse(&level_s)
-            .ok_or_else(|| format!("JSON line {}: unknown level '{level_s}'", i + 1))?;
-        let source = field("source")?;
+        let mut cur = line
+            .strip_prefix("  {")
+            .ok_or_else(|| bad("not an event object"))?;
+        let field = |cur: &mut &str, key: &str| -> Result<String, String> {
+            let (value, rest) =
+                json_string_field(cur, key).ok_or_else(|| bad(&format!("missing '{key}'")))?;
+            *cur = rest
+                .strip_prefix(", ")
+                .ok_or_else(|| bad("field separator"))?;
+            Ok(value)
+        };
+        let time = field(&mut cur, "time")?;
+        let level_s = field(&mut cur, "level")?;
+        let source = field(&mut cur, "source")?;
+        let provider = field(&mut cur, "provider")?;
+        let (pid, rest) = json_pid_field(cur).ok_or_else(|| bad("bad pid"))?;
+        cur = rest
+            .strip_prefix(", ")
+            .ok_or_else(|| bad("field separator"))?;
+        let (message, rest) =
+            json_string_field(cur, "message").ok_or_else(|| bad("missing 'message'"))?;
+        if rest != "}" {
+            return Err(bad("trailing data after message"));
+        }
+        if level_s.len() > 64
+            || [&time, &source, &provider, &message]
+                .iter()
+                .any(|f| f.chars().count() > 65_536)
+            || out.len() >= 100_000
+        {
+            return Err(bad("import exceeds row/field bounds"));
+        }
+        let level = exact_level(&level_s)
+            .ok_or_else(|| bad(&format!("unknown level ({} chars)", level_s.len())))?;
+        if !clean_import_field(&time, false)
+            || !clean_import_field(&source, false)
+            || !clean_import_field(&provider, false)
+            || !clean_import_field(&message, true)
+        {
+            return Err(bad("control/format characters in field"));
+        }
         out.push(Event {
             id: out.len() as u64,
-            time: field("time")?,
+            time,
             sort_key: 0,
             level,
-            source: if source.is_empty() {
-                "imported".into()
-            } else {
-                source
-            },
-            provider: field("provider")?,
-            pid: json_pid_field(line).ok_or_else(|| format!("JSON line {}: bad pid", i + 1))?,
-            message: field("message")?,
+            source: imported_source(&source),
+            provider,
+            pid,
+            message,
             raw: String::new(),
         });
     }
@@ -362,7 +512,7 @@ mod tests {
         for (a, b) in events.iter().zip(&back) {
             assert_eq!(a.time, b.time);
             assert_eq!(a.level, b.level);
-            assert_eq!(a.source, b.source);
+            assert_eq!(b.source, format!("imported:{}", a.source));
             assert_eq!(a.provider, b.provider);
             assert_eq!(a.pid, b.pid);
             assert_eq!(a.message, b.message);
@@ -470,5 +620,166 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(query_events(&events, &f).len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod proof55_tests {
+    use super::*;
+    #[test]
+    fn proof55_csv_import_strict() {
+        let hdr = "time,level,source,provider,pid,message\n";
+        assert!(import_events_csv(&format!("{hdr}t,Info,s,p,+5,m\n")).is_err());
+        assert!(import_events_csv(&format!("{hdr}t,Info,s,p,005,m\n")).is_err());
+        assert!(import_events_csv(&format!("{hdr}t,Info,s,p,5,\"abc\"x\n")).is_err());
+        assert!(import_events_csv(&format!("{hdr}t,Info,s,p,5,ab\rc\n")).is_err());
+    }
+    #[test]
+    fn proof55_json_import_strict() {
+        let wrap = |obj: &str| format!("[\n  {obj}\n]\n");
+        let good = wrap("{\"time\": \"t\", \"level\": \"Info\", \"source\": \"s\", \"provider\": \"p\", \"pid\": 5, \"message\": \"m\"}");
+        assert!(import_events_json(&good).is_ok());
+        for bad in [
+            "{\"time\": \"t\", \"level\": \"Info\", \"source\": \"s\", \"provider\": \"p\", \"pid\": 5abc, \"message\": \"m\"}",
+            "{\"time\": \"t\", \"level\": \"Info\", \"source\": \"s\", \"provider\": \"p\", \"pid\": nullx, \"message\": \"m\"}",
+            "{\"time\": \"t\", \"level\": \"Info\", \"source\": \"s\", \"provider\": \"p\", \"pid\": 005, \"message\": \"m\"}",
+            "{\"time\": \"t\", \"level\": \"Critical\", \"level\": \"Info\", \"source\": \"s\", \"provider\": \"p\", \"pid\": 5, \"message\": \"m\"}",
+            "{\"time\": \"t\", \"level\": \"Info\", \"source\": \"s\", \"provider\": \"p\", \"pid\": 5, \"message\": \"m\"}junk",
+        ] {
+            assert!(import_events_json(&wrap(bad)).is_err(), "{bad}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof72_tests {
+    use super::*;
+    fn ev(id: u64, sort_key: i64, level: Level, provider: &str, msg: &str) -> Event {
+        Event {
+            id,
+            time: format!("t{sort_key}"),
+            sort_key,
+            level,
+            source: "journal".into(),
+            provider: provider.into(),
+            pid: Some(42),
+            message: msg.into(),
+            raw: String::new(),
+        }
+    }
+    #[test]
+    fn proof72_negative_age_and_histogram_width() {
+        let mut events = vec![
+            ev(0, 1000, Level::Info, "p", "m"),
+            ev(1, 2000, Level::Info, "p", "m"),
+        ];
+        let report = RetentionPolicy {
+            max_events: None,
+            max_age_secs: Some(-5),
+            keep_at_least: None,
+        }
+        .prune(&mut events, 2000);
+        assert_eq!((report.removed_by_age, events.len()), (0, 2));
+        for w in [0, -3600] {
+            assert_eq!(time_histogram(&events, w), (Vec::new(), 2), "w={w}");
+        }
+    }
+    #[test]
+    fn proof72_import_spoof_fields_refused() {
+        let hdr = "time,level,source,provider,pid,message\n";
+        for row in [
+            "t,err,s,p,5,m\n",
+            "t, info ,s,p,5,m\n",
+            "t,Info,s\u{202e},p,5,m\n",
+            "t,Info,s,p,5,m\u{200b}\n",
+            "t\u{7},Info,s,p,5,m\n",
+        ] {
+            assert!(
+                import_events_csv(&format!("{hdr}{row}")).is_err(),
+                "{row:?}"
+            );
+        }
+        assert!(import_events_csv(&format!("{hdr}t,Warning,s,p,5,line1\n")).is_ok());
+        let wrap = |obj: &str| format!("[\n  {obj}\n]\n");
+        let good = "{\"time\": \"t\", \"level\": \"Warning\", \"source\": \"s\", \"provider\": \"p\", \"pid\": 5, \"message\": \"m\"}";
+        assert!(import_events_json(&wrap(good)).is_ok());
+        for bad in [
+            "{\"time\": \"t\", \"level\": \"warn\", \"source\": \"s\", \"provider\": \"p\", \"pid\": 5, \"message\": \"m\"}",
+            "{\"time\": \"t\", \"level\": \"Info\", \"source\": \"s\", \"provider\": \"p\", \"pid\": 5, \"message\": \"m\\u0000x\"}",
+            "{\"time\": \"t\", \"level\": \"Info\", \"source\": \"s\\u202e\", \"provider\": \"p\", \"pid\": 5, \"message\": \"m\"}",
+            "{\"time\": \"t\", \"level\": \"Info\", \"source\": \"s\", \"provider\": \"p\", \"pid\": 5, \"message\": \"m\", \"extra\": 1}",
+            "{\"level\": \"Info\", \"time\": \"t\", \"source\": \"s\", \"provider\": \"p\", \"pid\": 5, \"message\": \"m\"}",
+        ] {
+            assert!(import_events_json(&wrap(bad)).is_err(), "{bad}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    const HDR: &str = "time,level,source,provider,pid,message\n";
+    fn wrap(obj: &str) -> String {
+        format!("[\n  {obj}\n]\n")
+    }
+    const OBJ: &str = "{\"time\": \"t\", \"level\": \"Info\", \"source\": \"journal\", \"provider\": \"p\", \"pid\": 5, \"message\": \"m\"}";
+
+    #[test]
+    fn cr_and_annotation_anchors_refused_in_import_fields() {
+        // CR inside a quoted CSV message / JSON \r escape.
+        assert!(import_events_csv(&format!("{HDR}t,Info,s,p,5,\"a\rb\"\n")).is_err());
+        assert!(import_events_csv(&format!("{HDR}\"t\rx\",Info,s,p,5,m\n")).is_err());
+        let obj = OBJ.replace("\"m\"", "\"a\\rb\"");
+        assert!(import_events_json(&wrap(&obj)).is_err());
+        // U+FFF9..=U+FFFB anywhere, either format.
+        for c in ['\u{fff9}', '\u{fffa}', '\u{fffb}'] {
+            assert!(
+                import_events_csv(&format!("{HDR}t,Info,s,p,5,m{c}x\n")).is_err(),
+                "{c:?}"
+            );
+            let obj = OBJ.replace("\"journal\"", &format!("\"s{c}x\""));
+            assert!(import_events_json(&wrap(&obj)).is_err(), "{c:?}");
+        }
+        // Message newline/tab remain admitted.
+        assert!(import_events_csv(&format!("{HDR}t,Info,s,p,5,\"a\nb\tc\"\n")).is_ok());
+    }
+
+    #[test]
+    fn imported_source_is_forced_and_header_error_bounded() {
+        let back = import_events_csv(&format!("{HDR}t,Info,journal,p,5,m\n")).unwrap();
+        assert_eq!(back[0].source, "imported:journal");
+        let back = import_events_csv(&format!("{HDR}t,Info,,p,5,m\n")).unwrap();
+        assert_eq!(back[0].source, "imported");
+        let back = import_events_json(&wrap(OBJ)).unwrap();
+        assert_eq!(back[0].source, "imported:journal");
+        // Hostile header is never echoed into the error.
+        let hostile = format!("{}\n", "x\u{1b}[31m".repeat(10_000));
+        let err = import_events_csv(&hostile).unwrap_err();
+        assert!(err.len() < 120, "{err:?}");
+        assert!(!err.contains('\u{1b}'), "{err:?}");
+    }
+
+    #[test]
+    fn json_shape_is_exact_no_trim_repair() {
+        assert!(import_events_json(&wrap(OBJ)).is_ok());
+        assert!(import_events_json("[\n]\n").unwrap().is_empty());
+        // Two objects: comma only between them.
+        assert!(import_events_json(&format!("[\n  {OBJ},\n  {OBJ}\n]\n")).is_ok());
+        for bad in [
+            format!(" [\n  {OBJ}\n]\n"),         // padded open
+            format!("[\n{OBJ}\n]\n"),            // missing indent
+            format!("[\n   {OBJ}\n]\n"),         // extra indent
+            format!("[\n  {OBJ} \n]\n"),         // trailing space
+            format!("[\n\n  {OBJ}\n]\n"),        // blank line
+            format!("[\r\n  {OBJ}\r\n]\r\n"),    // CRLF
+            format!("[\n  {OBJ},\n]\n"),         // trailing comma
+            format!("[\n  {OBJ}\n  {OBJ}\n]\n"), // missing comma
+            format!("[\n  {OBJ}\n]\n\n"),        // extra trailing newline
+            format!("[\n  {OBJ}\n]"),            // (ok shape minus newline: handled below)
+        ] {
+            let is_last_ok = bad.ends_with(']') && !bad.ends_with("]\n");
+            assert_eq!(import_events_json(&bad).is_ok(), is_last_ok, "{bad:?}");
+        }
     }
 }
