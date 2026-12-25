@@ -361,7 +361,7 @@ pub fn accessibility_tree(wm: &Wm) -> Vec<AccessNode> {
         // Reserve the last slot for a truncation node when
         // more windows remain than fit.
         if nodes.len() >= MAX_ACCESS_NODES
-            || (nodes.len() + 1 >= MAX_ACCESS_NODES && emitted + 1 < total_windows)
+            || (nodes.len() + 1 >= MAX_ACCESS_NODES && (truncated || emitted + 1 < total_windows))
         {
             break;
         }

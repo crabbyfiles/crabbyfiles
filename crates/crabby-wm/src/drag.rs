@@ -608,19 +608,19 @@ impl ResizeDrag {
         // Magnetic snap of the moving edge to work-area edges.
         let mut guides = Vec::new();
         if self.config.snap_distance > 0 {
-            for a in work_areas {
+            for a in work_areas.iter().take(128) {
                 if self.handle.affects_right()
                     && (rect.right() as i64 - a.right() as i64).abs()
                         <= self.config.snap_distance as i64
                 {
-                    rect.w = (a.right() - rect.x).max(1);
+                    rect.w = a.right().saturating_sub(rect.x).max(1);
                     guides.push(Guide::Vertical(a.right()));
                 }
                 if self.handle.affects_bottom()
                     && (rect.bottom() as i64 - a.bottom() as i64).abs()
                         <= self.config.snap_distance as i64
                 {
-                    rect.h = (a.bottom() - rect.y).max(1);
+                    rect.h = a.bottom().saturating_sub(rect.y).max(1);
                     guides.push(Guide::Horizontal(a.bottom()));
                 }
                 if self.handle.affects_left()
@@ -628,7 +628,7 @@ impl ResizeDrag {
                 {
                     let right = rect.right();
                     rect.x = a.x;
-                    rect.w = (right - a.x).max(1);
+                    rect.w = right.saturating_sub(a.x).max(1);
                     guides.push(Guide::Vertical(a.x));
                 }
                 if self.handle.affects_top()
@@ -636,7 +636,7 @@ impl ResizeDrag {
                 {
                     let bottom = rect.bottom();
                     rect.y = a.y;
-                    rect.h = (bottom - a.y).max(1);
+                    rect.h = bottom.saturating_sub(a.y).max(1);
                     guides.push(Guide::Horizontal(a.y));
                 }
             }
@@ -645,10 +645,10 @@ impl ResizeDrag {
             // anchored edge fixed.
             let (cw, ch) = self.constraints.apply(rect.w, rect.h);
             if self.handle.affects_left() && !self.from_center {
-                rect.x = rect.right() - cw;
+                rect.x = rect.right().saturating_sub(cw);
             }
             if self.handle.affects_top() && !self.from_center {
-                rect.y = rect.bottom() - ch;
+                rect.y = rect.bottom().saturating_sub(ch);
             }
             rect.w = cw;
             rect.h = ch;
@@ -742,8 +742,14 @@ pub fn rescue_offscreen(
             let step = 28i32;
             let off = (n as i32 % 8) * step;
             let rescued = Geo::new(
-                primary.x + (primary.w - w) / 2 + off,
-                primary.y + (primary.h - h) / 2 + off,
+                primary
+                    .x
+                    .saturating_add(primary.w.saturating_sub(w) / 2)
+                    .saturating_add(off),
+                primary
+                    .y
+                    .saturating_add(primary.h.saturating_sub(h) / 2)
+                    .saturating_add(off),
                 w,
                 h,
             )
@@ -1119,5 +1125,30 @@ mod proof22_tests {
         assert!(h > 1_000_000, "aspect height wrapped to {h}");
         let (_, h2) = c.apply(500_000_000, 10);
         assert_eq!(h2, i32::MAX);
+    }
+}
+
+#[cfg(test)]
+mod resume1_tests {
+    use super::*;
+    #[test]
+    fn magnetic_snap_and_rescue_do_not_overflow() {
+        let mut d = ResizeDrag::begin(
+            Geo::new(0, 0, 100, 100),
+            ResizeHandle::East,
+            100,
+            50,
+            SizeConstraints::default(),
+            DragConfig::default(),
+        );
+        d.from_center = true;
+        let _ = d.update(i32::MAX, 50, &[Geo::new(0, 0, i32::MAX, 1080)]);
+        let out = rescue_offscreen(
+            &[(1, Geo::new(10000, 10000, 100, 100))],
+            &[Geo::new(0, 0, 1920, 1080)],
+            Geo::new(i32::MAX, 0, i32::MAX, 1080),
+            32,
+        );
+        assert_eq!(out.len(), 1);
     }
 }

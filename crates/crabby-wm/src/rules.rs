@@ -55,7 +55,9 @@ pub(crate) fn is_format_char(c: char) -> bool {
 }
 
 fn has_hostile_text(s: &str) -> bool {
-    s.chars().any(|c| c.is_control() || is_format_char(c))
+    s.chars()
+        .take(8192)
+        .any(|c| c.is_control() || is_format_char(c))
 }
 
 /// Rule name as it may appear in matched lists / traces:
@@ -423,7 +425,10 @@ pub fn validate_rule(index: usize, rule: &WindowRule) -> Vec<RuleDiagnostic> {
                     _ => "title pattern is empty and will never match",
                 });
             }
-            if p.kind != MatchKind::Glob && (p.text.contains('*') || p.text.contains('?')) {
+            if p.text.len() <= 4096
+                && p.kind != MatchKind::Glob
+                && (p.text.contains('*') || p.text.contains('?'))
+            {
                 push("pattern contains glob characters but kind is not glob");
             }
             if has_hostile_text(&p.text) {
@@ -537,6 +542,34 @@ fn resolution_seal(set_id: u64, rules: &[WindowRule], resolved: &ResolvedPlaceme
         // mark_fired must not transfer once-consumption to a
         // rule that never matched. Debug covers every field.
         match rules.get(*index) {
+            // Bounded seal: Debug-formatting a forged rule with
+            // a huge name/pattern allocated it whole. Overlong
+            // fields bind by length + bounded prefix instead.
+            Some(rule)
+                if rule.name.len() > 4096
+                    || rule.app.as_ref().is_some_and(|p| p.text.len() > 4096)
+                    || rule.title.as_ref().is_some_and(|p| p.text.len() > 4096) =>
+            {
+                mix(rule.name.len().to_le_bytes().as_slice());
+                mix(rule
+                    .name
+                    .as_bytes()
+                    .get(..512)
+                    .unwrap_or(rule.name.as_bytes()));
+                for pat in [&rule.app, &rule.title] {
+                    match pat {
+                        Some(pat) => {
+                            mix(pat.text.len().to_le_bytes().as_slice());
+                            mix(pat
+                                .text
+                                .as_bytes()
+                                .get(..512)
+                                .unwrap_or(pat.text.as_bytes()));
+                        }
+                        None => mix(&[0xfb]),
+                    }
+                }
+            }
             Some(rule) => mix(format!("{rule:?}").as_bytes()),
             None => mix(&[0xfd]),
         }
