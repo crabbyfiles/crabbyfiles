@@ -2146,6 +2146,51 @@ mod tests {
     }
 
     #[test]
+    fn seeded_mac_plist_raw_cr_is_line_ending_normalized() {
+        // XML line-ending normalization (spec 2.11) happens
+        // before parsing: a raw CR or CRLF in character data, a
+        // CDATA section, or an entity value reads as a single
+        // LF in every conforming reader, so a plist spelled
+        // with CRLF (e.g. saved by a Windows editor) names the
+        // LF path, not a CR-bearing one that does not exist.
+        // A CR spelled as a character reference (`&#13;`) is
+        // not normalized and stays a CR — which is also how
+        // the encoder must spell a CR in a path, since a raw
+        // CR it emits would read back as LF everywhere else.
+        let text = "<!DOCTYPE plist [\n\
+                    <!ENTITY dir \"/tmp/x\r\ny\">\n\
+                    ]>\n\
+                    <plist version=\"1.0\"><array>\n\
+                    <string>/tmp/a\r\nb.txt</string>\n\
+                    <string>/tmp/c\rd.txt</string>\n\
+                    <string>&dir;/e.txt</string>\n\
+                    <string><![CDATA[/tmp/f\r\ng.txt]]></string>\n\
+                    <string>/tmp/h&#13;i.txt</string>\n\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&[
+                "/tmp/a\nb.txt",
+                "/tmp/c\nd.txt",
+                "/tmp/x\ny/e.txt",
+                "/tmp/f\ng.txt",
+                "/tmp/h\ri.txt",
+            ]),
+            "got {:?}",
+            parsed.paths
+        );
+        let src = paths(&["/tmp/a\rb.txt"]);
+        let encoded = encode_mac_filenames_plist(&src);
+        assert!(
+            encoded.contains("/tmp/a&#13;b.txt") && !encoded.contains('\r'),
+            "got {encoded:?}"
+        );
+        let parsed = decode_mac_filenames_plist(&encoded).unwrap();
+        assert_eq!(parsed.paths, src);
+    }
+
+    #[test]
     fn mac_plist_entity_expansion_is_bounded() {
         // Nested entities must not amplify a tiny payload into
         // unbounded work or memory (billion-laughs shape): an
