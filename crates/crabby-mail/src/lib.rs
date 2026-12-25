@@ -770,9 +770,12 @@ pub fn is_valid_email(email: &str) -> bool {
 /// inside a closed
 /// comment/quote is data, never a resync point. A separator
 /// inside a display tag after a complete entry (including a
-/// bare mailbox inside a tag opened before it) is likewise
-/// tag data if the tag closes; only a tag that never closes
-/// resyncs at that separator.
+/// bare mailbox inside a tag opened before it, with tag words
+/// or comment/quoted/bracket material attached to or after
+/// that mailbox, and an unterminated angle-addr inside the
+/// tag) is likewise tag data if the tag (or that angle)
+/// closes; only a tag that never closes resyncs at that
+/// separator.
 pub fn parse_address_list(raw: &str) -> Vec<Address> {
     parse_address_list_inner(raw, 0)
 }
@@ -1055,6 +1058,79 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
                             .is_some_and(is_valid_email))
             })
     }
+    // Whether some complete mailbox token appears anywhere
+    // in the entry, not only as its last token: tag words
+    // after a bare mailbox inside an unterminated tag
+    // (`[EXTERNAL maya@example.com note`), an unterminated
+    // angle-addr inside that tag (`[EXTERNAL Maya
+    // <maya@example.com note`), and comment, quoted, or
+    // bracket material attached directly to either mailbox
+    // (`maya@example.com(note)`, `<maya@example.com"note"`,
+    // `<maya@[127.0.0.1][note]`) all leave a complete
+    // mailbox token that `entry_is_complete` cannot see.
+    // Strippings compose: suffix after the token's last
+    // '<', then the prefix before each '(', '"', or '[' in
+    // that candidate (each, not just the first, so a domain
+    // literal's own '[' does not hide the attached one).
+    // A quoted local part containing a space is not one
+    // whitespace token, so it is also accepted as a prefix
+    // ending at a whitespace, '(', '"', or '[' boundary.
+    // Like `entry_is_complete`, this only earns a deferred
+    // resync recording: the broken entry itself still fails
+    // `Address::parse`, so only neighbours are recovered,
+    // and a tag or angle that later closes clears it.
+    fn entry_has_bare_mailbox_token(cur: &str) -> bool {
+        if cur.split([' ', '\t']).any(|token| {
+            let candidate = token.rsplit_once('<').map_or(token, |(_, suffix)| suffix);
+            is_valid_email(candidate)
+                || candidate
+                    .char_indices()
+                    .filter(|(_, ch)| *ch == '(' || *ch == '"' || *ch == '[')
+                    .any(|(i, _)| is_valid_email(&candidate[..i]))
+        }) {
+            return true;
+        }
+        cur.char_indices()
+            .filter(|(_, ch)| *ch == '"')
+            .any(|(start, _)| {
+                let suffix = &cur[start..];
+                suffix.char_indices().any(|(i, ch)| {
+                    i > 0
+                        && (ch == ' ' || ch == '\t' || ch == '(' || ch == '"' || ch == '[')
+                        && Address::parse(&suffix[..i]).is_some()
+                })
+            })
+    }
+    // Whether the recorded entry contains an unmatched '<'
+    // (more '<' than '>' outside quotes): when a later '>'
+    // returns the angle depth to zero, that angle did
+    // close, so separators recorded inside it were angle
+    // data, exactly as a closing ']' clears the recording
+    // for tag data.
+    fn entry_has_unmatched_angle(entry: &str) -> bool {
+        let mut depth = 0i32;
+        let mut in_quotes = false;
+        let mut escaped = false;
+        for ch in entry.chars() {
+            if in_quotes {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_quotes = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_quotes = true,
+                '<' => depth += 1,
+                '>' if depth > 0 => depth -= 1,
+                _ => {}
+            }
+        }
+        depth > 0
+    }
     for ch in raw.chars() {
         if let Some((_, _, _, tail)) = &mut resync {
             tail.push(ch);
@@ -1165,6 +1241,17 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
                     depth -= 1;
                     if depth == 0 {
                         angle_closed = true;
+                        // The angle that a deferred tag
+                        // resync was recorded inside did
+                        // close: its separators were angle
+                        // data, so clear the recording as a
+                        // closing ']' does for tag data.
+                        if tag_resync
+                            .as_ref()
+                            .is_some_and(|(entry, _)| entry_has_unmatched_angle(entry))
+                        {
+                            tag_resync = None;
+                        }
                     }
                 }
                 cur.push(ch);
@@ -1195,24 +1282,42 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
             }
             // Separator inside a display tag after a complete
             // entry (including a bare mailbox inside a tag
-            // opened before it, where neither flag is set):
-            // record the first one as a deferred
-            // resync point and keep reading the tag whole.
-            // If the tag closes, the separator was tag data
-            // (cleared in the ']' arm); if it never closes,
-            // the recorded tail is parsed at end of field.
-            // Later separators inside the tag are already in
-            // the recorded tail. A separator inside a domain
-            // literal, or inside a reopened '<', still resyncs
-            // immediately in the arms below.
+            // opened before it, where neither flag is set, tag
+            // words or attached comment/quoted/bracket
+            // material after that mailbox, and an unterminated
+            // angle-addr inside the tag): record the first one
+            // as a deferred resync point and keep reading the
+            // tag whole. If the tag closes, the separator was
+            // tag data (cleared in the ']' arm); if the angle
+            // closes, it was angle data (cleared in the '>'
+            // arm); if neither closes, the recorded tail is
+            // parsed at end of field. Later separators inside
+            // the tag are already in the recorded tail. At
+            // angle depth above zero the recording is scoped
+            // to an angle that has not closed, and the
+            // `tag_after_mailbox` case (bracket material
+            // attached to the angle mailbox set it) is admitted
+            // only on complete-mailbox-token proof, so a
+            // reopened '<' after a complete entry still
+            // resyncs immediately in the arms below, as does a
+            // separator inside a domain literal.
             ',' | ';'
                 if !in_quotes
-                    && depth <= 0
                     && !bracket_stack.is_empty()
                     && !bracket_stack.contains(&true)
-                    && (angle_closed
-                        || tag_after_mailbox
-                        || (tag_resync.is_none() && entry_is_complete(&cur, angle_closed))) =>
+                    && ((depth <= 0
+                        && (angle_closed
+                            || tag_after_mailbox
+                            || (tag_resync.is_none()
+                                && (entry_is_complete(&cur, angle_closed)
+                                    || entry_has_bare_mailbox_token(&cur)))))
+                        || (depth > 0
+                            && !angle_closed
+                            && tag_resync.is_none()
+                            && ((!tag_after_mailbox
+                                && (entry_is_complete(&cur, angle_closed)
+                                    || entry_has_bare_mailbox_token(&cur)))
+                                || (tag_after_mailbox && entry_has_bare_mailbox_token(&cur))))) =>
             {
                 if tag_resync.is_none() {
                     tag_resync = Some((cur.clone(), String::new()));
@@ -12830,6 +12935,239 @@ mod address_list_corpus_912_tests {
                 "lee@example.com, [EXTERNAL maya@example.com",
                 &["lee@example.com"],
             ),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(emails(raw), *expected, "input {raw:?}");
+        }
+    }
+    /// Issue #912 follow-up: tag words after a bare mailbox
+    /// inside an unterminated tag, and comment material
+    /// attached directly to that mailbox, must not swallow
+    /// neighbours after the first separator. The broken
+    /// entry itself stays refused; only neighbours recover.
+    #[test]
+    fn issue912_unterminated_tag_words_after_bare_mailbox_resyncs() {
+        let cases: &[(&str, &[&str])] = &[
+            // Tag words after the bare mailbox inside the
+            // unterminated tag: comment-shaped, plain, and
+            // closed-comment spellings.
+            ("[EXTERNAL maya@example.com (note, sam@example.com", &["sam@example.com"]),
+            ("[EXTERNAL maya@example.com (note; sam@example.com", &["sam@example.com"]),
+            ("[EXTERNAL maya@example.com note, sam@example.com", &["sam@example.com"]),
+            ("[EXTERNAL maya@example.com (note) , sam@example.com", &["sam@example.com"]),
+            // Quote-shaped words: may already pass on base via
+            // entry_is_complete's cut-at-quote fallback; pinned
+            // either way.
+            ("[EXTERNAL maya@example.com \"note, sam@example.com", &["sam@example.com"]),
+            // Display name before and words after the mailbox;
+            // quoted local part and domain literal with words.
+            ("[EXTERNAL Maya maya@example.com note, sam@example.com", &["sam@example.com"]),
+            ("[EXTERNAL \"a b\"@example.com note, sam@example.com", &["sam@example.com"]),
+            ("[EXTERNAL maya@[127.0.0.1] note, sam@example.com", &["sam@example.com"]),
+            // Neighbours before and after survive; an angle-addr
+            // neighbour in the tail parses whole.
+            (
+                "lee@example.com, [EXTERNAL maya@example.com note, sam@example.com, bob@example.com",
+                &["lee@example.com", "sam@example.com", "bob@example.com"],
+            ),
+            (
+                "[EXTERNAL maya@example.com note, Bob <bob@example.com>, sam@example.com",
+                &["bob@example.com", "sam@example.com"],
+            ),
+            // Group member: the group ';' inside the tag is the
+            // resync separator.
+            ("Team: [EXTERNAL maya@example.com note; sam@example.com;", &["sam@example.com"]),
+            // A separator before the mailbox completes is tag
+            // data; the first separator after it (words and all)
+            // resyncs.
+            ("[EXTERNAL Maya, maya@example.com note, sam@example.com", &["sam@example.com"]),
+            // The tag closes: its separators were tag data, never
+            // extracted, and the entry stays refused.
+            ("[EXTERNAL maya@example.com note, sam@example.com]", &[]),
+            ("[EXTERNAL maya@example.com note], sam@example.com", &["sam@example.com"]),
+            // Incomplete mailbox before the words: no resync
+            // point, the tail stays untrusted.
+            ("[EXTERNAL maya@example note, sam@example.com", &[]),
+            ("[EXTERNAL maya note, sam@example.com", &[]),
+            // No separator inside the unterminated tag: dropped
+            // whole, completed neighbours kept.
+            ("[EXTERNAL maya@example.com note", &[]),
+            (
+                "lee@example.com, [EXTERNAL maya@example.com note",
+                &["lee@example.com"],
+            ),
+            // Comment attached directly to the mailbox, closed
+            // and unterminated: no whitespace token is the mailbox.
+            ("[EXTERNAL maya@example.com(note), sam@example.com", &["sam@example.com"]),
+            ("[EXTERNAL maya@example.com(note, sam@example.com", &["sam@example.com"]),
+            // Guards: attached comment on an incomplete mailbox
+            // earns no resync; a tag that closes stays refused.
+            ("[EXTERNAL maya@example(note), sam@example.com", &[]),
+            ("[EXTERNAL maya@example.com(note), sam@example.com]", &[]),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(emails(raw), *expected, "input {raw:?}");
+        }
+    }
+    /// Issue #912 follow-up: an unterminated angle-addr inside
+    /// an unterminated tag, including comment, quoted, and
+    /// bracket material attached directly to the angle
+    /// mailbox, must not swallow neighbours after the first
+    /// separator. The broken entry itself stays refused; a
+    /// tag or angle that later closes makes its separators
+    /// data again.
+    #[test]
+    fn issue912_unterminated_angle_inside_unterminated_tag_resyncs() {
+        let cases: &[(&str, &[&str])] = &[
+            // Unterminated angle-addr inside the unterminated
+            // tag, with and without tag words after the mailbox:
+            // the '<' depth must not block the deferred recording.
+            ("[EXTERNAL Maya <maya@example.com, sam@example.com", &["sam@example.com"]),
+            (
+                "[EXTERNAL Maya <maya@example.com note, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "[EXTERNAL Maya <maya@example.com note; sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "[EXTERNAL Maya <maya@[127.0.0.1] note, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "[EXTERNAL Maya <\"a b\"@example.com note, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // Neighbours before and after survive; an angle-addr
+            // neighbour in the tail parses whole; group member.
+            (
+                "lee@example.com, [EXTERNAL Maya <maya@example.com note, sam@example.com, bob@example.com",
+                &["lee@example.com", "sam@example.com", "bob@example.com"],
+            ),
+            (
+                "[EXTERNAL Maya <maya@example.com note, Bob <bob@example.com>, sam@example.com",
+                &["bob@example.com", "sam@example.com"],
+            ),
+            (
+                "Team: [EXTERNAL Maya <maya@example.com note; sam@example.com;",
+                &["sam@example.com"],
+            ),
+            // Guards: incomplete mailbox in the angle earns no
+            // resync; the tag closing clears the recording; the
+            // angle closing after the separator makes it angle
+            // data (only the later neighbour is recovered); no
+            // separator drops the entry whole.
+            ("[EXTERNAL Maya <maya@example note, sam@example.com", &[]),
+            ("[EXTERNAL Maya <maya@example.com note, sam@example.com]", &[]),
+            (
+                "[EXTERNAL Maya <maya@example.com, sam@example.com>, lee@example.com",
+                &["lee@example.com"],
+            ),
+            ("[EXTERNAL Maya <maya@example.com note", &[]),
+            // Comment attached directly to the angle mailbox,
+            // closed and unterminated, and on a domain literal:
+            // neither the '<' stripping nor the '(' stripping
+            // alone leaves a valid candidate; composed they do.
+            (
+                "[EXTERNAL Maya <maya@example.com(note), sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "[EXTERNAL Maya <maya@example.com(note, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "[EXTERNAL Maya <maya@[127.0.0.1](note), sam@example.com",
+                &["sam@example.com"],
+            ),
+            // Quoted local part with attached comment: may
+            // already pass under the quoted-prefix check;
+            // pinned either way.
+            (
+                "[EXTERNAL Maya <\"a b\"@example.com(note), sam@example.com",
+                &["sam@example.com"],
+            ),
+            // Guards: incomplete mailbox earns no resync; the
+            // tag closing clears the recording; the angle
+            // closing after the separator makes it angle data.
+            ("[EXTERNAL Maya <maya@example(note), sam@example.com", &[]),
+            ("[EXTERNAL Maya <maya@example.com(note), sam@example.com]", &[]),
+            (
+                "[EXTERNAL Maya <maya@example.com(note), sam@example.com>, lee@example.com",
+                &["lee@example.com"],
+            ),
+            // Quoted material attached directly to the angle
+            // mailbox, closed and unterminated, and on a domain
+            // literal and a quoted local part: the cut-at-quote
+            // fallback that covers the bare spelling leaves a
+            // '<'-carrying token here, and neither the '<'
+            // stripping nor a '(' stripping leaves a valid
+            // candidate; stripping at the quote does.
+            (
+                "[EXTERNAL Maya <maya@example.com\"note\", sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "[EXTERNAL Maya <maya@example.com\"note, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "[EXTERNAL Maya <maya@[127.0.0.1]\"note\", sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "[EXTERNAL Maya <\"a b\"@example.com\"note\", sam@example.com",
+                &["sam@example.com"],
+            ),
+            // Guards: incomplete mailbox earns no resync; the
+            // tag closing clears the recording; the angle
+            // closing after the separator makes it angle data;
+            // the bare attached-quote spelling already resyncs
+            // on base via the cut-at-quote fallback.
+            ("[EXTERNAL Maya <maya@example\"note\", sam@example.com", &[]),
+            ("[EXTERNAL Maya <maya@example.com\"note\", sam@example.com]", &[]),
+            (
+                "[EXTERNAL Maya <maya@example.com\"note\", sam@example.com>, lee@example.com",
+                &["lee@example.com"],
+            ),
+            ("[EXTERNAL maya@example.com\"note\", sam@example.com", &["sam@example.com"]),
+            // Bracket material attached directly to the angle
+            // mailbox, closed and unterminated, and on a domain
+            // literal and a quoted local part: the attached '['
+            // sets tag_after_mailbox (the entry read complete
+            // via the '<' branch), which the depth>0 resync
+            // excludes, and neither the '<' stripping nor a
+            // '('/quote stripping leaves a valid candidate;
+            // stripping at the bracket does.
+            (
+                "[EXTERNAL Maya <maya@example.com[note], sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "[EXTERNAL Maya <maya@example.com[note, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "[EXTERNAL Maya <maya@[127.0.0.1][note], sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "[EXTERNAL Maya <\"a b\"@example.com[note], sam@example.com",
+                &["sam@example.com"],
+            ),
+            // Guards: incomplete mailbox earns no resync; the
+            // tag closing clears the recording; the angle
+            // closing after the separator makes it angle data;
+            // the bare attached-bracket spelling already
+            // resyncs on base via tag_after_mailbox at depth 0.
+            ("[EXTERNAL Maya <maya@example[note], sam@example.com", &[]),
+            ("[EXTERNAL Maya <maya@example.com[note], sam@example.com]", &[]),
+            (
+                "[EXTERNAL Maya <maya@example.com[note], sam@example.com>, lee@example.com",
+                &["lee@example.com"],
+            ),
+            ("[EXTERNAL maya@example.com[note], sam@example.com", &["sam@example.com"]),
         ];
         for (raw, expected) in cases {
             assert_eq!(emails(raw), *expected, "input {raw:?}");
