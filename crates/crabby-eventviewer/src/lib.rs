@@ -380,10 +380,17 @@ pub fn discover_log_files(dir: &Path) -> Vec<Source> {
     ];
     const SKIP_NAME: [&str; 5] = ["btmp", "wtmp", "lastlog", "faillog", "tallylog"];
     let mut files: Vec<PathBuf> = Vec::new();
+    let mut scan_truncated = false;
     if let Ok(rd) = std::fs::read_dir(dir) {
         // Bounded scan: a directory with millions of entries must
         // not cost unbounded time/memory at startup.
-        for e in rd.flatten().take(8192) {
+        let mut scanned = 0usize;
+        for e in rd.flatten() {
+            scanned += 1;
+            if scanned > 8192 {
+                scan_truncated = true;
+                break;
+            }
             let path = e.path();
             // Non-UTF8 names would lossy-collide into the same
             // source id and load the wrong file; skip them.
@@ -403,7 +410,9 @@ pub fn discover_log_files(dir: &Path) -> Vec<Source> {
         }
     }
     files.sort();
-    files
+    let total_found = files.len();
+    let list_truncated = total_found > 40;
+    let mut out: Vec<Source> = files
         .into_iter()
         .take(40)
         .map(|path| {
@@ -426,18 +435,130 @@ pub fn discover_log_files(dir: &Path) -> Vec<Source> {
             }
             s
         })
-        .collect()
+        .collect();
+    if scan_truncated || list_truncated {
+        // Honest truncation note (the return type has no side
+        // channel): attached to the last listed source and shown
+        // by --list-sources; never silently pretend completeness.
+        let note = if scan_truncated {
+            "discovery truncated: directory scan stopped at 8192 entries; \
+             more log files may exist"
+                .to_string()
+        } else {
+            format!("discovery truncated: showing first 40 of {total_found} log files")
+        };
+        match out.last_mut() {
+            Some(last) => {
+                if last.note.is_empty() {
+                    last.note = note;
+                } else {
+                    last.note = format!("{}; {note}", last.note);
+                }
+            }
+            None => {
+                let mut s = Source::new(
+                    "file:discovery-truncated",
+                    "Log file discovery",
+                    SourceKind::LogFile,
+                    "discovery truncated",
+                );
+                s.available = false;
+                s.note = note;
+                out.push(s);
+            }
+        }
+    }
+    out
 }
 
 /// Load up to `limit` most recent events from one source, oldest
 /// first. Errors are returned verbatim (permission, missing tool)
 /// so callers can show them instead of an empty list.
+
+/// Validate that a source's id, kind and detail agree. `Source`
+/// fields are public, so a hand-built or spliced source must not
+/// relabel an arbitrary path as the journal (or a malformed
+/// Windows channel as System) and have the loader silently fall
+/// back to a different target than the id names. Errors are
+/// shape-only: raw id/detail values are never echoed.
+pub fn validate_source(source: &Source) -> Result<(), String> {
+    let bad = |what: &str| -> String {
+        format!(
+            "invalid log source: {what} (id_len={}, detail_len={})",
+            source.id.len(),
+            source.detail.len()
+        )
+    };
+    if source.id.is_empty()
+        || source.label.is_empty()
+        || source.detail.is_empty()
+        || [&source.id, &source.label, &source.detail]
+            .iter()
+            .any(|v| v.chars().any(|c| c.is_control() || is_format_spoof_char(c)))
+    {
+        return Err(bad("empty or control/format characters in id/label/detail"));
+    }
+    let file_path = |prefix: &str| -> Result<(), String> {
+        let Some(path) = source.id.strip_prefix(prefix) else {
+            return Err(bad("id prefix does not match source kind"));
+        };
+        if path.is_empty() || !Path::new(path).is_absolute() || source.detail != path {
+            return Err(bad("file id/detail mismatch or non-absolute path"));
+        }
+        Ok(())
+    };
+    match source.kind {
+        SourceKind::Journal if source.id == "journal" => Ok(()),
+        SourceKind::Dmesg if source.id == "dmesg" => Ok(()),
+        SourceKind::Sample if source.id == "sample" => Ok(()),
+        SourceKind::MacUnifiedLog if source.id == "mac:unified" => Ok(()),
+        SourceKind::WindowsEventLog => match source.id.strip_prefix("win:") {
+            Some("Application" | "System" | "Security") => Ok(()),
+            // Malformed channel id refuses; never System fallback.
+            _ => Err(bad("unknown Windows event channel in id")),
+        },
+        SourceKind::LogFile => file_path("file:"),
+        SourceKind::CrabbyLog => {
+            if source.id == "crabby:none" {
+                if source.available {
+                    Err(bad("crabby:none placeholder cannot be available"))
+                } else {
+                    Ok(())
+                }
+            } else {
+                file_path("crabby:")
+            }
+        }
+        _ => Err(bad("id does not match source kind")),
+    }
+}
+
+/// Refuse a source list containing duplicate ids: selection by id
+/// would otherwise be ambiguous (first match wins silently).
+pub fn validate_source_ids(sources: &[Source]) -> Result<(), String> {
+    let mut seen: Vec<&str> = Vec::with_capacity(sources.len());
+    for s in sources {
+        if seen.contains(&s.id.as_str()) {
+            return Err(format!(
+                "duplicate log source id (id_len={}); refusing ambiguous selection",
+                s.id.len()
+            ));
+        }
+        seen.push(&s.id);
+    }
+    Ok(())
+}
+
 pub fn load_source(source: &Source, limit: usize) -> Result<Vec<Event>, String> {
+    validate_source(source)?;
     if !source.available {
         return Err(if source.note.is_empty() {
-            format!("{} is not available on this system", source.label)
+            format!(
+                "{} is not available on this system",
+                sanitize_terminal_text(&source.label, 128)
+            )
         } else {
-            source.note.clone()
+            sanitize_terminal_text(&source.note, 512)
         });
     }
     let limit = limit.clamp(1, 20_000);
@@ -445,18 +566,18 @@ pub fn load_source(source: &Source, limit: usize) -> Result<Vec<Event>, String> 
         SourceKind::Journal => load_journal(limit),
         SourceKind::Dmesg => load_dmesg(limit),
         SourceKind::LogFile => {
-            let path = source.id.strip_prefix("file:").unwrap_or(&source.detail);
+            let path = source.id.strip_prefix("file:").unwrap_or_default();
             load_log_file(Path::new(path), &source.id, limit)
         }
         SourceKind::Sample => Ok(sample_events()),
         SourceKind::CrabbyLog => {
-            let path = source.id.strip_prefix("crabby:").unwrap_or(&source.detail);
+            let path = source.id.strip_prefix("crabby:").unwrap_or_default();
             load_log_file(Path::new(path), &source.id, limit)
         }
         SourceKind::WindowsEventLog => {
             #[cfg(windows)]
             {
-                let channel = source.id.strip_prefix("win:").unwrap_or("System");
+                let channel = source.id.strip_prefix("win:").unwrap_or_default();
                 winmac::load_windows_channel(channel, limit)
             }
             #[cfg(not(windows))]
@@ -499,7 +620,9 @@ fn run_capture(program: &str, args: &[&str]) -> Result<String, String> {
         )),
         Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).into_owned()),
         Ok(o) => {
-            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            // Tool stderr is untrusted at every sink (terminal,
+            // GUI status, audit): cap + strip control/bidi.
+            let err = sanitize_terminal_text(String::from_utf8_lossy(&o.stderr).trim(), 512);
             Err(if err.is_empty() {
                 format!("{program} exited with {}", o.status)
             } else if err.starts_with(program) {
@@ -521,10 +644,24 @@ fn load_journal(limit: usize) -> Result<Vec<Event>, String> {
     Ok(parse_journal_json(&text, "journal"))
 }
 
+fn is_unknown_option_error(err: &str) -> bool {
+    let e = err.to_ascii_lowercase();
+    e.contains("unrecognized option")
+        || e.contains("unknown option")
+        || e.contains("invalid option")
+        || e.contains("unrecognized argument")
+        || e.contains("unexpected argument")
+}
+
 fn load_dmesg(limit: usize) -> Result<Vec<Event>, String> {
-    // --color=never is supported by util-linux dmesg; if an older
-    // dmesg rejects it, fall back to plain output.
-    let text = run_capture("dmesg", &["--color=never"]).or_else(|_| run_capture("dmesg", &[]))?;
+    // --color=never is supported by util-linux dmesg; only an
+    // unknown-option rejection justifies plain-output fallback.
+    // Permission/timeout/truncation errors surface as themselves.
+    let text = match run_capture("dmesg", &["--color=never"]) {
+        Ok(t) => t,
+        Err(e) if is_unknown_option_error(&e) => run_capture("dmesg", &[])?,
+        Err(e) => return Err(e),
+    };
     let mut events = parse_dmesg(&text, "dmesg");
     if events.len() > limit {
         events.drain(..events.len() - limit);
@@ -535,10 +672,17 @@ fn load_dmesg(limit: usize) -> Result<Vec<Event>, String> {
 /// Read the tail of a log file (last ~2 MiB) and parse its lines.
 pub fn load_log_file(path: &Path, source_id: &str, limit: usize) -> Result<Vec<Event>, String> {
     use std::io::{Read, Seek, SeekFrom};
-    let meta =
-        std::fs::metadata(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let meta = std::fs::metadata(path).map_err(|e| {
+        format!(
+            "cannot open {}: {e}",
+            sanitize_terminal_text(&path.display().to_string(), 512)
+        )
+    })?;
     if !meta.is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
+        return Err(format!(
+            "{} is not a regular file",
+            sanitize_terminal_text(&path.display().to_string(), 512)
+        ));
     }
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
@@ -554,24 +698,43 @@ pub fn load_log_file(path: &Path, source_id: &str, limit: usize) -> Result<Vec<E
         let nonblock = 0x0004;
         opts.custom_flags(nonblock);
     }
-    let mut f = opts
-        .open(path)
-        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-    let meta = f
-        .metadata()
-        .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+    let mut f = opts.open(path).map_err(|e| {
+        format!(
+            "cannot open {}: {e}",
+            sanitize_terminal_text(&path.display().to_string(), 512)
+        )
+    })?;
+    let meta = f.metadata().map_err(|e| {
+        format!(
+            "cannot stat {}: {e}",
+            sanitize_terminal_text(&path.display().to_string(), 512)
+        )
+    })?;
     if !meta.is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
+        return Err(format!(
+            "{} is not a regular file",
+            sanitize_terminal_text(&path.display().to_string(), 512)
+        ));
     }
     let len = meta.len();
     const TAIL: u64 = 2 * 1024 * 1024;
     if len > TAIL {
-        let _ = f.seek(SeekFrom::Start(len - TAIL));
+        // Seek failure propagates: reading from offset 0 would
+        // silently present the head of the file as its tail.
+        f.seek(SeekFrom::Start(len - TAIL)).map_err(|e| {
+            format!(
+                "cannot seek {}: {e}",
+                sanitize_terminal_text(&path.display().to_string(), 512)
+            )
+        })?;
     }
     let mut buf = Vec::new();
-    f.take(TAIL)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    f.take(TAIL).read_to_end(&mut buf).map_err(|e| {
+        format!(
+            "cannot read {}: {e}",
+            sanitize_terminal_text(&path.display().to_string(), 512)
+        )
+    })?;
     let text = String::from_utf8_lossy(&buf);
     // If we seeked into the middle, drop the partial first line.
     let text: &str = if len > TAIL {
@@ -738,6 +901,7 @@ fn json_field<'a>(line: &'a str, key: &str) -> Option<JsonValue<'a>> {
 
     let mut rest = skip_ws(line).strip_prefix('{')?;
     let mut found: Option<JsonValue<'a>> = None;
+    let mut seen_keys: Vec<String> = Vec::new();
     let mut after_comma = false;
     loop {
         rest = skip_ws(rest);
@@ -749,10 +913,25 @@ fn json_field<'a>(line: &'a str, key: &str) -> Option<JsonValue<'a>> {
         }
         let key_body = rest.strip_prefix('"')?;
         let key_len = scan_string(key_body)?;
+        if !valid_json_string_body(&key_body[..key_len - 1]) {
+            return None;
+        }
         let (decoded_key, _) = parse_json_string(&key_body[..key_len - 1]);
+        // Duplicate keys anywhere poison the record, not just a
+        // duplicate of the field being read.
+        if seen_keys.contains(&decoded_key) {
+            return None;
+        }
+        seen_keys.push(decoded_key.clone());
         rest = skip_ws(&key_body[key_len..]);
         rest = skip_ws(rest.strip_prefix(':')?);
         let value_len = scan_value(rest)?;
+        // Malformed sibling values reject the whole record: a
+        // clean MESSAGE beside `"X":truely` / `[999]` / nested
+        // object is not journald output and must not mint trust.
+        if !valid_journal_value(&rest[..value_len]) {
+            return None;
+        }
         if decoded_key == key {
             if found.is_some() {
                 return None;
@@ -775,6 +954,8 @@ fn json_field<'a>(line: &'a str, key: &str) -> Option<JsonValue<'a>> {
 
 enum JsonValue<'a> {
     Str(String),
+    /// Byte-array value decoded lossily (journald MESSAGE form).
+    Bytes(String),
     Raw(&'a str),
 }
 
@@ -808,9 +989,9 @@ fn parse_json_value(s: &str) -> JsonValue<'_> {
             }
         }
         if valid {
-            JsonValue::Str(String::from_utf8_lossy(&bytes).into_owned())
+            JsonValue::Bytes(String::from_utf8_lossy(&bytes).into_owned())
         } else {
-            JsonValue::Str("\u{fffd}".into())
+            JsonValue::Bytes("\u{fffd}".into())
         }
     } else {
         let end = s
@@ -897,7 +1078,7 @@ fn canonical_num(s: &str, signed: bool) -> bool {
 /// Exact JSON raw literal: `true`/`false` or a canonical JSON
 /// number. `truely`/`01`/`+1`/`NaN` mint no field identity.
 fn valid_json_raw(r: &str) -> bool {
-    if matches!(r, "true" | "false") {
+    if matches!(r, "true" | "false" | "null") {
         return true;
     }
     let (mantissa, exp) = match r.split_once(['e', 'E']) {
@@ -925,33 +1106,104 @@ fn valid_json_raw(r: &str) -> bool {
         && !(int.len() > 1 && int.starts_with('0'))
 }
 
+/// Strict JSON string-body escapes: only \" \\ \/ \b \f \n \r
+/// \t and \uXXXX. `\q` / `\uZZZZ` are malformed, not identity.
+fn valid_json_string_body(body: &str) -> bool {
+    let mut chars = body.chars();
+    while let Some(c) = chars.next() {
+        if c.is_control() {
+            return false;
+        }
+        if c == '\\' {
+            match chars.next() {
+                Some('"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't') => {}
+                Some('u') => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    if hex.len() != 4 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+/// A journald field value: string, canonical raw literal, or a
+/// byte array of canonical bytes. Nested objects / arrays of
+/// non-bytes / malformed literals are not journald output.
+fn valid_journal_value(s: &str) -> bool {
+    if let Some(rest) = s.strip_prefix('"') {
+        return rest.strip_suffix('"').is_some_and(valid_json_string_body);
+    }
+    if s.starts_with('[') {
+        let Some(inner) = s.strip_prefix('[').and_then(|v| v.strip_suffix(']')) else {
+            return false;
+        };
+        let inner = inner.trim();
+        return inner.is_empty()
+            || inner.split(',').all(|v| {
+                let v = v.trim();
+                !v.is_empty()
+                    && v.bytes().all(|c| c.is_ascii_digit())
+                    && !(v.len() > 1 && v.starts_with('0'))
+                    && v.parse::<u16>().is_ok_and(|n| n <= 255)
+            });
+    }
+    if s.starts_with('{') {
+        return false;
+    }
+    valid_json_raw(s)
+}
+
+fn sanitize_json_field(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_control() && !matches!(c, '\t' | '\n' | '\r') || is_format_spoof_char(c) {
+                '\u{fffd}'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 fn json_string(line: &str, key: &str) -> Option<String> {
     match json_field(line, key) {
-        Some(JsonValue::Str(s)) if !s.is_empty() => Some(
-            // Decoded format/bidi/control chars (e.g. \u202e in a
-            // message or provider) are replacement-marked, never
-            // handed to the UI as spoofing identity. \n/\t/\r in a
-            // message body stay.
-            s.chars()
-                .map(|c| {
-                    if (c as u32 & 0xffff) >= 0xfffe
-                        || c.is_control() && !matches!(c, '\t' | '\n' | '\r')
-                        || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
-                        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
-                        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
-                        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-                        | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
-                        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
-                        | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}' | '\u{fffe}' | '\u{ffff}')
-                    {
-                        '\u{fffd}'
-                    } else {
-                        c
-                    }
-                })
-                .collect(),
-        ),
+        Some(JsonValue::Str(s) | JsonValue::Bytes(s)) if !s.is_empty() => {
+            Some(sanitize_json_field(&s))
+        }
+        Some(JsonValue::Raw(r)) if valid_json_raw(r) => Some(r.to_string()),
+        _ => None,
+    }
+}
+
+/// Textual field: a real JSON string only. A numeric/boolean/
+/// byte-array MESSAGE or provider is malformed journal output,
+/// never coerced into log identity.
+fn json_text_field(line: &str, key: &str) -> Option<String> {
+    match json_field(line, key) {
+        Some(JsonValue::Str(s)) if !s.is_empty() => Some(sanitize_json_field(&s)),
+        _ => None,
+    }
+}
+
+/// MESSAGE field: string or journald byte-array form only.
+fn json_message_field(line: &str) -> Option<String> {
+    match json_field(line, "MESSAGE") {
+        Some(JsonValue::Str(s) | JsonValue::Bytes(s)) if !s.is_empty() => {
+            Some(sanitize_json_field(&s))
+        }
+        _ => None,
+    }
+}
+
+/// Numeric field as text: canonical string or raw number only
+/// (byte arrays / booleans mint no numeric identity).
+fn json_numeric_field(line: &str, key: &str) -> Option<String> {
+    match json_field(line, key) {
+        Some(JsonValue::Str(s)) if !s.is_empty() => Some(s),
         Some(JsonValue::Raw(r)) if valid_json_raw(r) => Some(r.to_string()),
         _ => None,
     }
@@ -961,6 +1213,30 @@ fn json_string(line: &str, key: &str) -> Option<String> {
 /// a multi-MiB message/raw that every redraw/export re-copies.
 pub const MAX_EVENT_MESSAGE_CHARS: usize = 65_536;
 pub const MAX_EVENT_RAW_CHARS: usize = 65_536;
+
+/// Bidi/format/noncharacter spoofing set shared by every sink
+/// sanitizer (log text, terminal, JSON, CSV, audit).
+pub(crate) fn is_format_spoof_char(c: char) -> bool {
+    (c as u32 & 0xffff) >= 0xfffe
+        || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+            | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}'
+            | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
+}
+
+/// Cap + strip control (C0/C1/DEL) and bidi/format chars for a
+/// terminal/GUI/status sink, yielding a single safe line.
+pub fn sanitize_terminal_text(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() && !is_format_spoof_char(*c))
+        .take(max_chars)
+        .collect()
+}
 
 /// Neutralise terminal/log injection in untrusted log text:
 /// control chars (ESC/CR/LF included; tab kept) and bidi/format
@@ -973,18 +1249,7 @@ pub(crate) fn sanitize_log_text(text: &str, max_chars: usize) -> String {
         .map(|c| {
             if matches!(c, '\t' | '\n') {
                 c
-            } else if c.is_control()
-                || (c as u32 & 0xffff) >= 0xfffe
-                || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
-                    | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
-                    | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                    | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
-                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-                    | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
-                    | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
-                    | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}'
-                    | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
-            {
+            } else if c.is_control() || is_format_spoof_char(c) {
                 '\u{fffd}'
             } else {
                 c
@@ -996,6 +1261,9 @@ pub(crate) fn sanitize_log_text(text: &str, max_chars: usize) -> String {
 
 /// Parse `journalctl -o json` output (one JSON object per line).
 pub fn parse_journal_json(text: &str, source_id: &str) -> Vec<Event> {
+    // Epoch clamp shared by display time and sort_key so the two
+    // can never disagree (9999-12-31 23:59:59 UTC).
+    const MAX_EPOCH_SECS: i64 = 253_402_300_799;
     let mut out = Vec::new();
     // split, not lines(): lines() would strip a CR and repair
     // CRLF into canonical ndjson.
@@ -1005,47 +1273,74 @@ pub fn parse_journal_json(text: &str, source_id: &str) -> Vec<Event> {
         if line.is_empty() || !line.starts_with('{') || !line.ends_with('}') {
             continue;
         }
-        // An object with no MESSAGE mints no event: `{}` or a
-        // priority-only record is not a log line and must not
-        // inflate counts (even as Critical).
-        let Some(message) = json_string(line, "MESSAGE") else {
+        // An object with no textual MESSAGE mints no event: `{}`
+        // or a priority-only / numeric-MESSAGE record is not a
+        // log line and must not inflate counts (even as Critical).
+        let Some(message) = json_message_field(line) else {
             continue;
         };
-        let message = sanitize_log_text(&message, MAX_EVENT_MESSAGE_CHARS);
-        let priority: u8 = json_string(line, "PRIORITY")
-            .filter(|v| canonical_num(v, false))
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(6);
-        let micros: i64 = json_string(line, "__REALTIME_TIMESTAMP")
-            .filter(|v| canonical_num(v, true))
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
-        let provider = json_string(line, "_SYSTEMD_UNIT")
-            .or_else(|| json_string(line, "SYSLOG_IDENTIFIER"))
-            .or_else(|| json_string(line, "_COMM"))
+        let mut markers = String::new();
+        // Priority present but non-canonical or out of 0..=7 is
+        // marked in the message and read as Info, never silently
+        // folded into a real severity (99 must not become Debug,
+        // "+3" must not become Error).
+        let priority: u8 = match json_numeric_field(line, "PRIORITY") {
+            None => {
+                if json_field(line, "PRIORITY").is_some() {
+                    markers.push_str("[invalid PRIORITY] ");
+                }
+                6
+            }
+            Some(v) => match v
+                .parse::<u8>()
+                .ok()
+                .filter(|_| canonical_num(&v, false) && v.len() == 1)
+            {
+                Some(p) if p <= 7 => p,
+                _ => {
+                    markers.push_str("[invalid PRIORITY] ");
+                    6
+                }
+            },
+        };
+        let micros: i64 = match json_numeric_field(line, "__REALTIME_TIMESTAMP") {
+            None => {
+                if json_field(line, "__REALTIME_TIMESTAMP").is_some() {
+                    markers.push_str("[invalid timestamp] ");
+                }
+                0
+            }
+            Some(v) => match v.parse::<i64>().ok().filter(|_| canonical_num(&v, true)) {
+                Some(m) if m >= 0 => m,
+                _ => {
+                    markers.push_str("[invalid timestamp] ");
+                    0
+                }
+            },
+        };
+        let provider = json_text_field(line, "_SYSTEMD_UNIT")
+            .or_else(|| json_text_field(line, "SYSLOG_IDENTIFIER"))
+            .or_else(|| json_text_field(line, "_COMM"))
             .unwrap_or_else(|| "system".into());
-        let pid = json_string(line, "_PID")
-            .or_else(|| json_string(line, "SYSLOG_PID"))
+        let pid = json_numeric_field(line, "_PID")
+            .or_else(|| json_numeric_field(line, "SYSLOG_PID"))
             .filter(|v| canonical_num(v, false))
             .and_then(|v| v.parse().ok());
         let id = out.len() as u64;
+        let epoch_secs = (micros / 1_000_000).clamp(0, MAX_EPOCH_SECS);
         out.push(Event {
             id,
             time: if micros > 0 {
-                format_epoch_utc(micros / 1_000_000)
+                format_epoch_utc(epoch_secs)
             } else {
                 String::new()
             },
-            sort_key: if micros > 0 {
-                micros / 1_000_000
-            } else {
-                id as i64
-            },
+            sort_key: if micros > 0 { epoch_secs } else { id as i64 },
             level: Level::from_syslog_priority(priority),
             source: source_id.into(),
             provider: sanitize_log_text(&provider, 256),
             pid,
-            message,
+            message: sanitize_log_text(&format!("{markers}{message}"), MAX_EVENT_MESSAGE_CHARS),
             raw: sanitize_log_text(line, MAX_EVENT_RAW_CHARS),
         });
     }
@@ -1090,32 +1385,74 @@ pub fn parse_syslog_line(line: &str, source_id: &str, id: u64) -> Event {
         if let (Some(date), Some(time), Some(after_time)) =
             (line.get(..10), line.get(11..19), line.get(19..))
         {
-            let date_ok = crate::winmac::parse_iso8601_epoch(&format!("{date}T{time}Z")).is_some();
-            if let (true, Some(secs)) = (date_ok, hms_to_secs(time)) {
-                let rest = after_time.trim_start_matches(|c: char| {
-                    c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | ':' | 'Z' | ' ')
-                });
-                // rest is usually "host unit[pid]: msg"; some writers
-                // omit the host, so retry without the first token.
-                let (provider, pid, message) = match split_provider(rest) {
-                    (p, pid, m) if !p.is_empty() => (p, pid, m),
-                    _ => match rest.split_once(char::is_whitespace) {
-                        Some((_, after_host)) => split_provider(after_host.trim_start()),
-                        None => split_provider(rest),
-                    },
+            // Structural timestamp tail: ["." digits] [offset],
+            // then whitespace. The offset is applied to an epoch
+            // sort_key (not a ymd*86400 pseudo-key), and a
+            // malformed fraction/offset falls back whole rather
+            // than being trimmed away into a different instant.
+            let mut tail = after_time;
+            let mut frac = "";
+            if let Some(rest) = tail.strip_prefix('.') {
+                let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+                if (1..=9).contains(&digits) {
+                    frac = &tail[..1 + digits];
+                    tail = &rest[digits..];
+                }
+            }
+            let mut offset = "Z";
+            let mut tail_ok = true;
+            if let Some(rest) = tail.strip_prefix('Z') {
+                tail = rest;
+            } else if tail.starts_with(['+', '-']) {
+                // +HH:MM (6) or +HHMM (5); validity (range) is
+                // checked by parse_iso8601_epoch below.
+                let take = if tail.as_bytes().get(3) == Some(&b':') {
+                    6
+                } else {
+                    5
                 };
-                let ymd: i64 = date.replace('-', "").parse().unwrap_or(0);
-                return Event {
-                    id,
-                    time: format!("{date} {time}"),
-                    sort_key: ymd * 86_400 + secs,
-                    level: infer_level(&message),
-                    source: source_id.into(),
-                    provider: sanitize_log_text(&provider, 256),
-                    pid,
-                    message: sanitize_log_text(&message, MAX_EVENT_MESSAGE_CHARS),
-                    raw,
-                };
+                match tail.get(..take) {
+                    Some(off) => {
+                        offset = off;
+                        tail = &tail[take..];
+                    }
+                    None => tail_ok = false,
+                }
+            }
+            let epoch = if tail_ok && (tail.starts_with([' ', '\t'])) {
+                crate::winmac::parse_iso8601_epoch(&format!("{date}T{time}{frac}{offset}"))
+            } else {
+                None
+            };
+            if let Some(epoch) = epoch {
+                let rest = tail.trim_start_matches([' ', '\t']);
+                if !rest.is_empty() {
+                    // Structural tokens: "host unit[pid]: msg", or
+                    // hostless "unit[pid]: msg". A colon later in
+                    // the message mints no provider.
+                    let after_host = rest
+                        .split_once([' ', '\t'])
+                        .map(|(_, r)| r.trim_start_matches([' ', '\t']))
+                        .unwrap_or("");
+                    let (provider, pid, message) = match split_provider(after_host) {
+                        (p, pid, m) if !p.is_empty() => (p, pid, m),
+                        _ => match split_provider(rest) {
+                            (p, pid, m) if !p.is_empty() => (p, pid, m),
+                            _ => (String::new(), None, rest.to_string()),
+                        },
+                    };
+                    return Event {
+                        id,
+                        time: format!("{date} {time}"),
+                        sort_key: epoch,
+                        level: infer_level(&message),
+                        source: source_id.into(),
+                        provider: sanitize_log_text(&provider, 256),
+                        pid,
+                        message: sanitize_log_text(&message, MAX_EVENT_MESSAGE_CHARS),
+                        raw,
+                    };
+                }
             }
         }
     }
@@ -1178,32 +1515,55 @@ pub fn parse_syslog_line(line: &str, source_id: &str, id: u64) -> Event {
 }
 
 /// "unit[123]: message" / "unit: message" / "message" ->
-/// (provider, pid, message).
+/// (provider, pid, message). Structural: only the first
+/// whitespace-delimited token may be the provider head, it must
+/// end at its colon, and the name must be provider-shaped
+/// (letters/digits and `-_./@`). A colon later in the message,
+/// or a head like `a=b:` / `[1934]:`, mints no provider.
 fn split_provider(rest: &str) -> (String, Option<u32>, String) {
-    let rest = rest.trim();
-    if let Some(colon) = rest.find(": ") {
-        let head = &rest[..colon];
-        // A provider head is short and has no spaces.
-        if !head.is_empty() && head.len() <= 64 && !head.contains(' ') {
-            let (provider, pid) = match head.split_once('[') {
-                // Exactly "name[pid]": canonical pid spelling and a
-                // single closing bracket. "[+1934]"/"[01934]"/
-                // "[1934]]"/unclosed are not a pid, and an empty
-                // name is not a provider.
-                Some((name, pid_part)) if !name.is_empty() => (
-                    name.to_string(),
-                    pid_part
-                        .strip_suffix(']')
-                        .filter(|p| !p.contains(']'))
-                        .and_then(canonical_pid),
-                ),
-                Some(_) => (String::new(), None),
-                None => (head.to_string(), None),
-            };
-            return (provider, pid, rest[colon + 2..].trim().to_string());
-        }
+    let rest = rest.trim_start_matches([' ', '\t']);
+    let token_end = rest.find([' ', '\t']).unwrap_or(rest.len());
+    let token = &rest[..token_end];
+    let Some(colon) = token.find(':') else {
+        return (String::new(), None, rest.trim().to_string());
+    };
+    let head = &token[..colon];
+    if head.is_empty() || head.len() > 64 {
+        return (String::new(), None, rest.trim().to_string());
     }
-    (String::new(), None, rest.to_string())
+    let (name, pid) = match head.split_once('[') {
+        // Exactly "name[pid]": canonical pid spelling and a
+        // single closing bracket.
+        Some((name, pid_part)) => {
+            let pid = pid_part
+                .strip_suffix(']')
+                .filter(|p| !p.contains(']'))
+                .and_then(canonical_pid);
+            if pid.is_none() {
+                return (String::new(), None, rest.trim().to_string());
+            }
+            (name, pid)
+        }
+        None => (head, None),
+    };
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '@'))
+    {
+        return (String::new(), None, rest.trim().to_string());
+    }
+    // Message: remainder of the token after the colon, plus the
+    // rest of the line.
+    let mut message = token[colon + 1..].to_string();
+    let after = rest[token_end..].trim_start_matches([' ', '\t']);
+    if !after.is_empty() {
+        if !message.is_empty() {
+            message.push(' ');
+        }
+        message.push_str(after);
+    }
+    (name.to_string(), pid, message.trim().to_string())
 }
 
 /// Parse a whole plain-text log (syslog lines and anything else).
@@ -1381,22 +1741,32 @@ impl ExportFormat {
 }
 
 fn csv_escape(s_in: &str) -> String {
-    // CR is preserved (quoted below, RFC-safe) via a placeholder;
-    // every other control/bidi char is neutralised.
-    let owned = sanitize_log_text(&s_in.replace('\r', "\u{e000}"), MAX_EVENT_MESSAGE_CHARS)
-        .replace('\u{e000}', "\r");
+    // No placeholder character: a literal U+E000 in the input
+    // must survive as itself, never be laundered into CR.
+    // CR/TAB/LF are preserved (quoted below, RFC-safe); every
+    // other control/bidi/format char is replacement-marked.
+    let owned: String = s_in
+        .chars()
+        .map(|c| {
+            if matches!(c, '\r' | '\t' | '\n') {
+                c
+            } else if c.is_control() || is_format_spoof_char(c) {
+                '\u{fffd}'
+            } else {
+                c
+            }
+        })
+        .take(MAX_EVENT_MESSAGE_CHARS)
+        .collect();
     let s = &owned;
-    // Formula-injection guard: log text is attacker-controlled.
-    // Spreadsheet importers may trim leading whitespace (spaces,
-    // tabs, CR) before deciding a cell is a formula, so the
-    // guard looks past it — `" =cmd"`, `"\t=cmd"` and
-    // `"\r=cmd"` are guarded exactly like `"=cmd"`.
-    // Importers may also strip BOM/zero-width/control prefixes
-    // before formula detection; look past those too.
-    let probe = s_in.trim_start_matches(|c: char| {
-        c.is_whitespace()
-            || c.is_control()
-            || matches!(c, '\u{feff}' | '\u{200b}'..='\u{200f}' | '\u{2060}')
+    // Formula-injection guard on the FINAL value (after
+    // sanitization): spreadsheet importers may trim leading
+    // whitespace/control/BOM/zero-width prefixes before deciding
+    // a cell is a formula. Sanitization turned those prefixes
+    // into U+FFFD, so the probe looks past whitespace, controls,
+    // format chars and replacement marks alike.
+    let probe = s.trim_start_matches(|c: char| {
+        c.is_whitespace() || c.is_control() || c == '\u{fffd}' || is_format_spoof_char(c)
     });
     let guarded = if probe.starts_with(['=', '+', '-', '@']) {
         format!("'{s}")
@@ -1425,12 +1795,26 @@ fn json_escape(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            // C0, DEL, C1 (U+0080..=U+009F) and the full
+            // bidi/format/noncharacter set are \u-escaped: raw
+            // U+202E/U+0085 in exported JSON must not spoof a
+            // downstream viewer. Astral format chars need a
+            // surrogate pair in \u form.
             c if (c as u32) < 0x20
-                || c == '\u{7f}'
-                || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                    | '\u{2060}'..='\u{206f}' | '\u{feff}') =>
+                || ('\u{7f}'..='\u{9f}').contains(&c)
+                || is_format_spoof_char(c) =>
             {
-                out.push_str(&format!("\\u{:04x}", c as u32))
+                let cp = c as u32;
+                if cp <= 0xffff {
+                    out.push_str(&format!("\\u{cp:04x}"));
+                } else {
+                    let v = cp - 0x1_0000;
+                    out.push_str(&format!(
+                        "\\u{:04x}\\u{:04x}",
+                        0xd800 + (v >> 10),
+                        0xdc00 + (v & 0x3ff)
+                    ));
+                }
             }
             c => out.push(c),
         }
@@ -1528,9 +1912,47 @@ pub fn request_clear_system_logs(source: &Source, confirmed: bool) -> Result<(),
          Use the platform retention tool instead (journalctl --vacuum-time, \
          Event Viewer channel policy, or log retention settings). \
          Clearing the in-memory view is available and safe.",
-        source.label,
+        sanitize_terminal_text(&source.label, 128),
         source.kind.label()
     ))
+}
+
+/// Load saved views strictly: a file with malformed/skipped
+/// blocks is an error, not a partial list — otherwise the next
+/// save would silently drop those blocks from the file.
+pub fn load_views_strict(path: &Path) -> Result<Vec<SavedView>, String> {
+    let views = load_views(path)?;
+    if path.exists() {
+        let text = read_bounded_text(path, 256 * 1024).ok_or_else(|| {
+            format!(
+                "cannot read saved views {}",
+                sanitize_terminal_text(&path.display().to_string(), 512)
+            )
+        })?;
+        let (parsed, skipped) = parse_views(&text);
+        if skipped > 0 || parsed != views {
+            return Err(format!(
+                "saved views {} contains {skipped} malformed block(s); \
+                 refusing to list or overwrite it",
+                sanitize_terminal_text(&path.display().to_string(), 512)
+            ));
+        }
+    }
+    Ok(views)
+}
+
+/// Anti-clobber check before persisting views: the file on disk
+/// must still hold exactly `expected` (what this process loaded).
+/// External modification, deletion, or malformation since load
+/// refuses the save instead of overwriting someone else's views.
+pub fn check_saved_views_unchanged(path: &Path, expected: &[SavedView]) -> Result<(), String> {
+    let current = load_views_strict(path)?;
+    if current != expected {
+        return Err("saved views file changed since it was loaded; \
+             refusing to overwrite it (restart to reload)"
+            .into());
+    }
+    Ok(())
 }
 
 // ---------- semantic agent API (permissions + audit) ----------
@@ -1546,6 +1968,12 @@ pub enum Permission {
     /// Clear system logs. Grantable in name only: the operation
     /// itself is gated and always refuses (see above).
     ClearSystemLogs,
+    /// Read the audit log (`audit_log`/`audit_text`/
+    /// `audit_dropped`). Additive variant: the crabby-agent host
+    /// grants permissions by construction and never matches on
+    /// this enum exhaustively, so existing grants keep working;
+    /// audit access is denied until this is granted explicitly.
+    ReadAudit,
 }
 
 impl Permission {
@@ -1555,6 +1983,7 @@ impl Permission {
             Permission::ExportLogs => "export_logs",
             Permission::ClearView => "clear_view",
             Permission::ClearSystemLogs => "clear_system_logs",
+            Permission::ReadAudit => "read_audit",
         }
     }
 }
@@ -1571,6 +2000,17 @@ pub struct AuditEntry {
 /// pixels: `list_sources`, `load`, `query`, `export`, `clear_view`.
 /// Every call is permission-checked and appended to the audit log,
 /// including denials.
+/// How this API's saved views are bound to disk. Only `Bound`
+/// may persist: an injected (`with_data`) API must never write
+/// the user's default views file (its empty view list would
+/// clobber real views), and a failed load must block any later
+/// save from overwriting the file that could not be read.
+enum ViewsBinding {
+    Bound(PathBuf),
+    UnboundInjected,
+    Unavailable(String),
+}
+
 pub struct AgentApi {
     granted: Vec<Permission>,
     audit: Vec<AuditEntry>,
@@ -1579,24 +2019,53 @@ pub struct AgentApi {
     sources: Vec<Source>,
     events: Vec<Event>,
     views: Vec<SavedView>,
+    views_binding: ViewsBinding,
 }
 
 impl AgentApi {
     pub fn new(granted: Vec<Permission>) -> Self {
-        AgentApi {
+        let (views, views_binding) = match default_views_path() {
+            Some(path) => match load_views_strict(&path) {
+                Ok(views) => (views, ViewsBinding::Bound(path)),
+                // Load failure is surfaced (list/save/delete/
+                // apply refuse with this error) and blocks any
+                // save that would overwrite the unread file.
+                Err(e) => (
+                    Vec::new(),
+                    ViewsBinding::Unavailable(format!(
+                        "saved views could not be loaded ({});                          refusing to list or overwrite them",
+                        sanitize_terminal_text(&e, 512)
+                    )),
+                ),
+            },
+            None => (
+                Vec::new(),
+                ViewsBinding::Unavailable(
+                    "no saved-views config directory could be resolved;                      refusing to list or save views"
+                        .into(),
+                ),
+            ),
+        };
+        let mut api = AgentApi {
             granted,
             audit: Vec::new(),
             audit_dropped: 0,
             next_seq: 1,
             sources: discover_sources(),
             events: Vec::new(),
-            views: default_views_path()
-                .and_then(|p| load_views(&p).ok())
-                .unwrap_or_default(),
+            views,
+            views_binding,
+        };
+        if let ViewsBinding::Unavailable(e) = &api.views_binding {
+            let detail = format!("saved views unavailable ({} chars)", e.len());
+            api.record("saved_views_load", detail, false);
         }
+        api
     }
 
     /// For tests and the sample preview: inject sources/events.
+    /// Unbound: `save_view`/`delete_view` refuse rather than
+    /// persist injected state over the default views file.
     pub fn with_data(granted: Vec<Permission>, sources: Vec<Source>, events: Vec<Event>) -> Self {
         AgentApi {
             granted,
@@ -1606,6 +2075,61 @@ impl AgentApi {
             sources,
             events,
             views: Vec::new(),
+            views_binding: ViewsBinding::UnboundInjected,
+        }
+    }
+
+    /// Saved-views load/binding error, when views are unavailable.
+    /// Shape-only audit; the error text itself is sanitized.
+    pub fn views_error(&mut self) -> Result<Option<String>, String> {
+        self.require(Permission::ReadLogs, "views_error")?;
+        let out = match &self.views_binding {
+            ViewsBinding::Unavailable(e) => Some(e.clone()),
+            _ => None,
+        };
+        self.record(
+            "views_error",
+            format!("unavailable={}", out.is_some()),
+            true,
+        );
+        Ok(out)
+    }
+
+    fn views_unavailable(&self) -> Option<String> {
+        match &self.views_binding {
+            ViewsBinding::Unavailable(e) => Some(e.clone()),
+            _ => None,
+        }
+    }
+
+    fn check_filter(&mut self, action: &str, filter: &Filter) -> Result<(), String> {
+        if filter.query.len() > MAX_QUERY_LEN {
+            let msg = format!("query exceeds {MAX_QUERY_LEN} bytes");
+            self.record(action, msg.clone(), false);
+            return Err(msg);
+        }
+        Ok(())
+    }
+
+    fn find_source_unique(&mut self, action: &str, source_id: &str) -> Result<Source, String> {
+        let mut matches = self.sources.iter().filter(|s| s.id == source_id);
+        match (matches.next(), matches.next()) {
+            (Some(source), None) => Ok(source.clone()),
+            (Some(_), Some(_)) => {
+                // Shape-only: unknown/duplicate ids are caller
+                // input and may carry secrets or terminal escapes.
+                let msg = format!(
+                    "duplicate source id (id_len={}); refusing ambiguous selection",
+                    source_id.len()
+                );
+                self.record(action, msg.clone(), false);
+                Err(msg)
+            }
+            _ => {
+                let msg = format!("unknown source (id_len={})", source_id.len());
+                self.record(action, msg.clone(), false);
+                Err(msg)
+            }
         }
     }
 
@@ -1627,8 +2151,13 @@ impl AgentApi {
         }
     }
     /// Older audit entries dropped by the retention cap.
-    pub fn audit_dropped(&self) -> u64 {
-        self.audit_dropped
+    /// Requires `Permission::ReadAudit`; the access is audited
+    /// (the returned snapshot predates its own audit entry).
+    pub fn audit_dropped(&mut self) -> Result<u64, String> {
+        self.require(Permission::ReadAudit, "audit_dropped")?;
+        let out = self.audit_dropped;
+        self.record("audit_dropped", format!("dropped={out}"), true);
+        Ok(out)
     }
 
     fn require(&mut self, perm: Permission, action: &str) -> Result<(), String> {
@@ -1643,27 +2172,34 @@ impl AgentApi {
 
     pub fn list_sources(&mut self) -> Result<Vec<Source>, String> {
         self.require(Permission::ReadLogs, "list_sources")?;
+        if let Err(e) = validate_source_ids(&self.sources) {
+            self.record("list_sources", "duplicate source ids".into(), false);
+            return Err(e);
+        }
         self.record(
             "list_sources",
             format!("{} sources", self.sources.len()),
             true,
         );
-        Ok(self.sources.clone())
+        // Label/detail/note are display sinks: sanitize clones
+        // (ids stay exact so selection still works).
+        Ok(self
+            .sources
+            .iter()
+            .map(|src| {
+                let mut src = src.clone();
+                src.label = sanitize_terminal_text(&src.label, 256);
+                src.detail = sanitize_terminal_text(&src.detail, 512);
+                src.note = sanitize_terminal_text(&src.note, 512);
+                src
+            })
+            .collect())
     }
 
     /// Load (or reload) one source into the view; returns count.
     pub fn load(&mut self, source_id: &str, limit: usize) -> Result<usize, String> {
         self.require(Permission::ReadLogs, "load")?;
-        let source = self
-            .sources
-            .iter()
-            .find(|s| s.id == source_id)
-            .cloned()
-            .ok_or_else(|| {
-                let msg = format!("unknown source {source_id:?}");
-                self.record("load", msg.clone(), false);
-                msg
-            })?;
+        let source = self.find_source_unique("load", source_id)?;
         match load_source(&source, limit) {
             Ok(events) => {
                 let n = events.len();
@@ -1681,6 +2217,7 @@ impl AgentApi {
 
     pub fn query(&mut self, filter: &Filter, limit: usize) -> Result<Vec<Event>, String> {
         self.require(Permission::ReadLogs, "query")?;
+        self.check_filter("query", filter)?;
         let out: Vec<Event> = query_events(&self.events, filter)
             .into_iter()
             .take(limit.clamp(1, 20_000))
@@ -1702,11 +2239,24 @@ impl AgentApi {
     }
 
     pub fn export(&mut self, format: ExportFormat, filter: &Filter) -> Result<String, String> {
+        self.export_sorted(format, filter, EventSort::Newest)
+    }
+
+    /// Export in an explicit sort order (saved views carry one;
+    /// applying a view must not silently export newest-first).
+    pub fn export_sorted(
+        &mut self,
+        format: ExportFormat,
+        filter: &Filter,
+        sort: EventSort,
+    ) -> Result<String, String> {
         // Export discloses log content: ExportLogs alone (without
         // ReadLogs) must not exfiltrate loaded events.
         self.require(Permission::ReadLogs, "export")?;
         self.require(Permission::ExportLogs, "export")?;
-        let rows = query_events(&self.events, filter);
+        self.check_filter("export", filter)?;
+        let mut rows = query_events(&self.events, filter);
+        sort_events(&mut rows, sort);
         let n = rows.len();
         let text = export_events(&rows, format);
         self.record(
@@ -1735,26 +2285,24 @@ impl AgentApi {
     /// confirmation; the attempt is audited either way.
     pub fn clear_system_logs(&mut self, source_id: &str, confirmed: bool) -> Result<(), String> {
         self.require(Permission::ClearSystemLogs, "clear_system_logs")?;
-        let source = self
-            .sources
-            .iter()
-            .find(|s| s.id == source_id)
-            .cloned()
-            .ok_or_else(|| {
-                let msg = format!("unknown source {source_id:?}");
-                self.record("clear_system_logs", "unknown source".into(), false);
-                msg
-            })?;
+        let source = self.find_source_unique("clear_system_logs", source_id)?;
         let result = request_clear_system_logs(&source, confirmed);
         self.record("clear_system_logs", "gated refusal".into(), false);
         result
     }
 
-    pub fn audit_log(&self) -> &[AuditEntry] {
-        &self.audit
+    /// Audit entries snapshot. Requires `Permission::ReadAudit`;
+    /// the access itself is audited after the snapshot is taken.
+    pub fn audit_log(&mut self) -> Result<Vec<AuditEntry>, String> {
+        self.require(Permission::ReadAudit, "audit_log")?;
+        let out = self.audit.clone();
+        self.record("audit_log", format!("{} entries", out.len()), true);
+        Ok(out)
     }
 
-    pub fn audit_text(&self) -> String {
+    /// Audit log as text. Requires `Permission::ReadAudit`.
+    pub fn audit_text(&mut self) -> Result<String, String> {
+        self.require(Permission::ReadAudit, "audit_text")?;
         let mut lines: Vec<String> = Vec::new();
         if self.audit_dropped > 0 {
             lines.push(format!(
@@ -1771,45 +2319,84 @@ impl AgentApi {
                 a.detail
             )
         }));
-        lines.join("\n")
+        let out = lines.join("\n");
+        self.record("audit_text", format!("{} bytes", out.len()), true);
+        Ok(out)
     }
 
     /// Loaded events. Permission-checked like every other call:
     /// an unaudited ungated accessor bypassed the whole model.
     pub fn events(&mut self) -> Result<&[Event], String> {
         self.require(Permission::ReadLogs, "events")?;
+        // Successful access is audited like every other call.
+        self.record("events", format!("{} events", self.events.len()), true);
         Ok(&self.events)
     }
 
-    /// Saved-view summaries (name + filter shape).
+    /// Saved-view summaries (name + filter shape). A views load
+    /// failure is an error here, never an empty list.
     pub fn list_views(&mut self) -> Result<Vec<String>, String> {
         self.require(Permission::ReadLogs, "list_views")?;
-        let out: Vec<String> = self.views.iter().map(|v| v.summary()).collect();
+        if let Some(e) = self.views_unavailable() {
+            self.record("list_views", "views unavailable".into(), false);
+            return Err(e);
+        }
+        let out: Vec<String> = self
+            .views
+            .iter()
+            .map(|v| sanitize_terminal_text(&v.summary(), 1024))
+            .collect();
         self.record("list_views", format!("{} views", out.len()), true);
         Ok(out)
     }
 
-    /// Save/replace a named view; persists to the default views
-    /// file when one is resolvable. Viewer state only.
+    fn bound_views_path(&mut self, action: &str) -> Result<PathBuf, String> {
+        match &self.views_binding {
+            ViewsBinding::Bound(path) => Ok(path.clone()),
+            ViewsBinding::UnboundInjected => {
+                let msg = "saved views are unbound (injected data); \
+                           refusing to persist over the default views file"
+                    .to_string();
+                self.record(action, "unbound views".into(), false);
+                Err(msg)
+            }
+            ViewsBinding::Unavailable(e) => {
+                let msg = e.clone();
+                self.record(action, "views unavailable".into(), false);
+                Err(msg)
+            }
+        }
+    }
+
+    /// Save/replace a named view and persist it. Viewer state
+    /// only. Permission: `ClearView` is the viewer-state
+    /// mutation permission (it also gates clearing the in-memory
+    /// view); there is no separate saved-view permission, and
+    /// `ReadLogs` alone can never mutate persisted views.
+    /// Unbound (`with_data`) and load-failed APIs refuse, so
+    /// injected/empty state can never clobber the views file.
     pub fn save_view(&mut self, view: SavedView) -> Result<(), String> {
         self.require(Permission::ClearView, "save_view")?;
+        let path = self.bound_views_path("save_view")?;
         // View names can be query text (GUI names views after the
         // search, which may contain the secret searched for):
         // audit the shape, never the name.
         let name_len = view.name.len();
         let prior = self.views.clone();
+        if let Err(e) = check_saved_views_unchanged(&path, &prior) {
+            self.record("save_view", "views file changed".into(), false);
+            return Err(sanitize_terminal_text(&e, 512));
+        }
         upsert_view(&mut self.views, view).map_err(|e| {
             self.record("save_view", "rejected".into(), false);
             e
         })?;
-        if let Some(path) = default_views_path() {
-            if let Err(e) = save_views(&path, &self.views) {
-                // Roll back: a failed persist must not leave the
-                // view live in memory while reporting DENY.
-                self.views = prior;
-                self.record("save_view", "persist failed".into(), false);
-                return Err(e);
-            }
+        if let Err(e) = save_views(&path, &self.views) {
+            // Roll back: a failed persist must not leave the
+            // view live in memory while reporting DENY.
+            self.views = prior;
+            self.record("save_view", "persist failed".into(), false);
+            return Err(sanitize_terminal_text(&e, 512));
         }
         self.record(
             "save_view",
@@ -1819,22 +2406,32 @@ impl AgentApi {
         Ok(())
     }
 
+    /// Delete a named view and persist. Same `ClearView`
+    /// viewer-state mutation permission and binding rules as
+    /// `save_view`.
     pub fn delete_view(&mut self, name: &str) -> Result<bool, String> {
         self.require(Permission::ClearView, "delete_view")?;
+        let path = self.bound_views_path("delete_view")?;
         let prior = self.views.clone();
+        if let Err(e) = check_saved_views_unchanged(&path, &prior) {
+            self.record("delete_view", "views file changed".into(), false);
+            return Err(sanitize_terminal_text(&e, 512));
+        }
         let removed = delete_view(&mut self.views, name);
         if removed {
-            if let Some(path) = default_views_path() {
-                if let Err(e) = save_views(&path, &self.views) {
-                    // Honest failure + rollback, not Ok(true) with
-                    // the view resurrecting next launch.
-                    self.views = prior;
-                    self.record("delete_view", "persist failed".into(), false);
-                    return Err(e);
-                }
+            if let Err(e) = save_views(&path, &self.views) {
+                // Honest failure + rollback, not Ok(true) with
+                // the view resurrecting next launch.
+                self.views = prior;
+                self.record("delete_view", "persist failed".into(), false);
+                return Err(sanitize_terminal_text(&e, 512));
             }
         }
-        self.record("delete_view", format!("removed={removed}"), true);
+        self.record(
+            "delete_view",
+            format!("removed={removed} name_len={}", name.len()),
+            true,
+        );
         Ok(removed)
     }
 
@@ -1842,13 +2439,17 @@ impl AgentApi {
     /// source when one is named and known.
     pub fn apply_view(&mut self, name: &str, limit: usize) -> Result<(Filter, EventSort), String> {
         self.require(Permission::ReadLogs, "apply_view")?;
+        if let Some(e) = self.views_unavailable() {
+            self.record("apply_view", "views unavailable".into(), false);
+            return Err(e);
+        }
         let view = self
             .views
             .iter()
             .find(|v| v.name.eq_ignore_ascii_case(name.trim()))
             .cloned()
             .ok_or_else(|| {
-                let msg = format!("unknown saved view {name:?}");
+                let msg = format!("unknown saved view (name_len={})", name.len());
                 self.record("apply_view", msg.clone(), false);
                 msg
             })?;
@@ -1858,8 +2459,8 @@ impl AgentApi {
             } else {
                 // Never silently apply over the previous source's
                 // stale events and report success.
-                let msg = format!("saved view names unknown source {src:?}");
-                self.record("apply_view", "unknown source".into(), false);
+                let msg = format!("saved view names unknown source (id_len={})", src.len());
+                self.record("apply_view", msg.clone(), false);
                 return Err(msg);
             }
         }
@@ -1874,6 +2475,12 @@ impl AgentApi {
         current_source: &str,
     ) -> Result<Vec<String>, String> {
         self.require(Permission::ReadLogs, "describe")?;
+        self.check_filter("describe", filter)?;
+        if !current_source.is_empty() && !self.sources.iter().any(|s| s.id == current_source) {
+            let msg = format!("unknown current source (id_len={})", current_source.len());
+            self.record("describe", msg.clone(), false);
+            return Err(msg);
+        }
         let visible = query_events(&self.events, filter);
         let counts = level_counts(&self.events);
         let nodes = describe_view(
@@ -1886,7 +2493,10 @@ impl AgentApi {
             visible.first().map(|e| e.id),
         );
         self.record("describe", format!("{} nodes", nodes.len()), true);
-        Ok(nodes.iter().map(|n| n.describe()).collect())
+        Ok(nodes
+            .iter()
+            .map(|n| sanitize_terminal_text(&n.describe(), 1024))
+            .collect())
     }
 }
 
@@ -2145,65 +2755,132 @@ pub fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<
 /// itself and every existing parent component must be plain
 /// (macOS canonical /tmp, /var, /etc links exempt).
 pub fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err("render destination is empty".into());
+    }
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(format!(
                 "refusing symlinked/non-regular render destination {}",
-                path.display()
+                sanitize_terminal_text(&path.display().to_string(), 512)
             ));
         }
     }
+    // Walk EVERY ancestor, not just up to the first missing one:
+    // `linkdir/new/sub/out.png` has a missing immediate parent,
+    // but creating it would still go through the symlinked
+    // `linkdir`. Missing ancestors are fine (created later,
+    // one verified level at a time); existing ones must be
+    // plain directories (macOS canonical /tmp, /var, /etc links
+    // exempt).
     let mut cur = path.parent();
     while let Some(dir) = cur {
         if dir.as_os_str().is_empty() {
             break;
         }
-        match std::fs::symlink_metadata(dir) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    let canonical = std::fs::canonicalize(dir).unwrap_or_default();
-                    let exempt = matches!(dir.to_str(), Some("/tmp" | "/var" | "/etc"))
-                        && canonical
-                            .to_str()
-                            .map(|c| c.starts_with("/private/"))
-                            .unwrap_or(false);
-                    if !exempt {
-                        return Err(format!(
-                            "refusing symlinked render parent {}",
-                            dir.display()
-                        ));
-                    }
-                } else if !meta.is_dir() {
+        if let Ok(meta) = std::fs::symlink_metadata(dir) {
+            if meta.file_type().is_symlink() {
+                let canonical = std::fs::canonicalize(dir).unwrap_or_default();
+                let exempt = matches!(dir.to_str(), Some("/tmp" | "/var" | "/etc"))
+                    && canonical
+                        .to_str()
+                        .map(|c| c.starts_with("/private/"))
+                        .unwrap_or(false);
+                if !exempt {
                     return Err(format!(
-                        "render parent is not a directory: {}",
-                        dir.display()
+                        "refusing symlinked render parent {}",
+                        sanitize_terminal_text(&dir.display().to_string(), 512)
                     ));
                 }
+            } else if !meta.is_dir() {
+                return Err(format!(
+                    "render parent is not a directory: {}",
+                    sanitize_terminal_text(&dir.display().to_string(), 512)
+                ));
             }
-            Err(_) => break,
         }
         cur = dir.parent();
     }
     Ok(())
 }
 
-/// Write a render PNG through the destination guard; errors, never panics.
-/// Open-once with O_NOFOLLOW on Unix, singly-linked regular-file
-/// check on the fd (a pre-planted hardlink must not truncate its
-/// victim inode), write through the handle, owner-only mode:
-/// screenshots contain log contents.
+/// Create missing parent directories one level at a time under
+/// the verified ancestor chain (never `create_dir_all` through
+/// an unchecked symlink), re-verifying each level after creation
+/// so a raced-in symlink is refused before descending into it.
+fn create_render_parents(parent: &std::path::Path) -> Result<(), String> {
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    // Missing ancestors, deepest first; create shallowest first.
+    let mut missing: Vec<&std::path::Path> = Vec::new();
+    let mut cur = Some(parent);
+    while let Some(dir) = cur {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        match std::fs::symlink_metadata(dir) {
+            Ok(_) => break,
+            Err(_) => {
+                missing.push(dir);
+                cur = dir.parent();
+            }
+        }
+    }
+    for dir in missing.iter().rev() {
+        match std::fs::create_dir(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("create render parent: {e}")),
+        }
+        let meta =
+            std::fs::symlink_metadata(dir).map_err(|e| format!("create render parent: {e}"))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "refusing symlinked/non-directory render parent {}",
+                sanitize_terminal_text(&dir.display().to_string(), 512)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate PNG bytes before any filesystem side effect:
+/// non-empty, PNG signature, IHDR with non-zero dimensions.
+fn validate_png_bytes(png: &[u8]) -> Result<(), String> {
+    if png.is_empty() {
+        return Err("refusing to write empty render PNG".into());
+    }
+    if png.len() < 33 || png[..8] != [137, 80, 78, 71, 13, 10, 26, 10] || &png[12..16] != b"IHDR" {
+        return Err("refusing to write non-PNG render output".into());
+    }
+    let width = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
+    let height = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
+    if width == 0 || height == 0 {
+        return Err("refusing render PNG with zero dimensions".into());
+    }
+    Ok(())
+}
+
+/// Write a render PNG through the destination guard; errors,
+/// never panics. No-clobber (`create_new`): an existing file,
+/// symlink or hardlink at the destination is refused untouched.
+/// Owner-only mode is pinned and a chmod failure is an error
+/// (partial file removed), because screenshots contain logs.
 pub fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
     use std::io::Write as _;
+    if path.is_empty() {
+        return Err("render destination is empty".into());
+    }
+    validate_png_bytes(png)?;
     let dest = std::path::Path::new(path);
     check_render_destination(dest)?;
     if let Some(parent) = dest.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("create render parent: {e}"))?;
-            check_render_destination(dest)?;
-        }
+        create_render_parents(parent)?;
+        check_render_destination(dest)?;
     }
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true); // truncate only after fd checks
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -2214,28 +2891,41 @@ pub fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
         let nofollow = 0x0100;
         opts.custom_flags(nofollow).mode(0o600);
     }
-    let mut f = opts
-        .open(dest)
-        .map_err(|e| format!("write screenshot png: {e}"))?;
-    let meta = f
-        .metadata()
-        .map_err(|e| format!("write screenshot png: {e}"))?;
-    if !meta.is_file() {
-        return Err("refusing non-regular render destination".into());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if meta.nlink() != 1 {
-            return Err("refusing hardlinked render destination".into());
+    let mut f = opts.open(dest).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            format!(
+                "render destination {} already exists; refusing to overwrite it",
+                sanitize_terminal_text(path, 512)
+            )
+        } else {
+            format!("write screenshot png: {e}")
         }
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+    })?;
+    // Any failure from here removes the file we just created, so
+    // a failed render never leaves a partial screenshot behind.
+    let finish = |f: &mut std::fs::File| -> Result<(), String> {
+        let meta = f
+            .metadata()
+            .map_err(|e| format!("write screenshot png: {e}"))?;
+        if !meta.is_file() {
+            return Err("refusing non-regular render destination".into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("write screenshot png: chmod 0600 failed: {e}"))?;
+        }
+        f.write_all(png)
+            .and_then(|()| f.sync_all())
+            .map_err(|e| format!("write screenshot png: {e}"))
+    };
+    if let Err(e) = finish(&mut f) {
+        drop(f);
+        let _ = std::fs::remove_file(dest);
+        return Err(e);
     }
-    f.set_len(0)
-        .map_err(|e| format!("write screenshot png: {e}"))?;
-    f.write_all(png)
-        .map_err(|e| format!("write screenshot png: {e}"))
+    Ok(())
 }
 
 /// In-memory audit retention cap (oldest dropped, counted).
@@ -2247,24 +2937,7 @@ pub const AUDIT_FIELD_CAP: usize = 512;
 /// strings (device names, audit fields, partition names, ...).
 #[allow(dead_code)]
 pub(crate) fn sanitize_untrusted(text: &str, max_chars: usize) -> String {
-    text.chars()
-        .filter(|c| {
-            !c.is_control()
-                && (*c as u32 & 0xffff) < 0xfffe
-                && !matches!(
-                    c,
-                    '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
-                        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
-                        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
-                        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-                        | '\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
-                        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
-                        | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
-                )
-        })
-        .take(max_chars)
-        .collect()
+    sanitize_terminal_text(text, max_chars)
 }
 
 #[allow(dead_code)]
@@ -2378,6 +3051,7 @@ impl BoundedOutput {
 fn drain_capped<R: std::io::Read + Send + 'static>(
     mut pipe: R,
     cap: usize,
+    cap_exceeded: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
     std::thread::spawn(move || {
         let mut kept = Vec::new();
@@ -2393,10 +3067,14 @@ fn drain_capped<R: std::io::Read + Send + 'static>(
                     }
                     if n > room {
                         truncated = true;
+                        // Signal the waiter to kill the child:
+                        // output past the cap is refused anyway,
+                        // so a spewing tool must not run to its
+                        // deadline (or forever) being drained.
+                        cap_exceeded.store(true, std::sync::atomic::Ordering::SeqCst);
                     }
-                    // Keep draining past the cap: a spewing child
-                    // must never block on a full pipe (deadlock /
-                    // false timeout).
+                    // Keep draining until the kill lands: the
+                    // child must never block on a full pipe.
                 }
                 Err(_) => break,
             }
@@ -2408,7 +3086,7 @@ fn drain_capped<R: std::io::Read + Send + 'static>(
 /// Run a tool with pinned PATH, cleared environment (small allowlist
 /// passthrough for session buses / display / Windows system vars),
 /// stdin closed, stdout+stderr drained on threads with byte caps,
-/// and a deadline kill. Never a shell.
+/// killed on cap exceed or deadline. Never a shell.
 #[allow(dead_code)]
 pub(crate) fn run_bounded_cmd<S: AsRef<std::ffi::OsStr>>(
     prog: &str,
@@ -2444,14 +3122,27 @@ pub(crate) fn run_bounded_cmd<S: AsRef<std::ffi::OsStr>>(
         }
     }
     let mut child = cmd.spawn()?;
-    let out_thread = child.stdout.take().map(|p| drain_capped(p, cap));
-    let err_thread = child.stderr.take().map(|p| drain_capped(p, cap));
+    let cap_exceeded = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let out_thread = child
+        .stdout
+        .take()
+        .map(|p| drain_capped(p, cap, cap_exceeded.clone()));
+    let err_thread = child
+        .stderr
+        .take()
+        .map(|p| drain_capped(p, cap, cap_exceeded.clone()));
     let deadline = std::time::Instant::now() + timeout;
     let mut timed_out = false;
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
             Ok(None) => {
+                if cap_exceeded.load(std::sync::atomic::Ordering::SeqCst) {
+                    // Cap exceeded: kill now, truncated output
+                    // is refused by callers either way.
+                    let _ = child.kill();
+                    break child.wait()?;
+                }
                 if std::time::Instant::now() >= deadline {
                     timed_out = true;
                     let _ = child.kill();
@@ -2505,16 +3196,34 @@ mod chunk3_guard_tests {
             std::os::unix::fs::symlink(base.join("real/victim.png"), base.join("link.png"))
                 .unwrap();
             std::os::unix::fs::symlink(base.join("real"), base.join("linkdir")).unwrap();
-            assert!(write_render_png(base.join("link.png").to_str().unwrap(), b"evil").is_err());
+            let png = encode_png_argb(&[0xff00_0000], 1, 1);
+            assert!(write_render_png(base.join("link.png").to_str().unwrap(), &png).is_err());
             assert!(
-                write_render_png(base.join("linkdir/new.png").to_str().unwrap(), b"evil").is_err()
+                write_render_png(base.join("linkdir/new.png").to_str().unwrap(), &png).is_err()
             );
+            // Missing subdirs under a symlinked ancestor must not
+            // be created through the link.
+            assert!(write_render_png(
+                base.join("linkdir/sub/deep/out.png").to_str().unwrap(),
+                &png
+            )
+            .is_err());
+            assert!(!base.join("real/sub").exists());
             assert_eq!(
                 std::fs::read(base.join("real/victim.png")).unwrap(),
                 b"keep"
             );
         }
-        assert!(write_render_png(base.join("real/new.png").to_str().unwrap(), b"png").is_ok());
+        let png = encode_png_argb(&[0xff00_0000], 1, 1);
+        assert!(write_render_png(base.join("real/new.png").to_str().unwrap(), &png).is_ok());
+        // No-clobber: second write to the same path refuses and
+        // leaves the first file byte-identical.
+        assert!(write_render_png(base.join("real/new.png").to_str().unwrap(), &png).is_err());
+        assert_eq!(std::fs::read(base.join("real/new.png")).unwrap(), png);
+        // Empty / non-PNG / zero-dimension output refuses.
+        assert!(write_render_png(base.join("real/e.png").to_str().unwrap(), b"").is_err());
+        assert!(write_render_png(base.join("real/e.png").to_str().unwrap(), b"png").is_err());
+        assert!(!base.join("real/e.png").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
     #[test]
@@ -2528,21 +3237,21 @@ mod chunk3_guard_tests {
     #[cfg(unix)]
     #[test]
     fn bounded_cmd_drains_stderr_spew_and_caps() {
-        // ~200KB to stderr: must not deadlock/false-timeout.
+        // ~200KB to stderr then sleep: cap exceed kills the
+        // child promptly (no deadlock, no waiting for deadline).
         let out = run_bounded_cmd(
             "sh",
             &[
                 "-c",
-                "i=0; while [ $i -lt 3000 ]; do echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx >&2; i=$((i+1)); done; echo done",
+                "i=0; while [ $i -lt 3000 ]; do echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx >&2; i=$((i+1)); done; echo done; sleep 30",
             ],
             std::time::Duration::from_secs(20),
             4096,
         )
         .unwrap();
         assert!(!out.timed_out, "stderr spew false-timed-out");
-        assert!(out.success());
+        assert!(!out.success(), "cap exceed must kill the child");
         assert!(out.stderr.len() <= 4096 && out.truncated);
-        assert!(out.stdout_text().contains("done"));
     }
     #[cfg(unix)]
     #[test]
@@ -2606,7 +3315,7 @@ pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
 pub fn parse_args<I: Iterator<Item = String>>(it: I) -> Result<Args, String> {
     fn no_value(inline: &Option<String>, name: &str) -> Result<(), String> {
         match inline {
-            Some(v) => Err(format!("{name} takes no value, got {v:?}")),
+            Some(v) => Err(format!("{name} takes no value (value_len={})", v.len())),
             None => Ok(()),
         }
     }
@@ -2696,23 +3405,32 @@ pub fn parse_args<I: Iterator<Item = String>>(it: I) -> Result<Args, String> {
             "--locale" => {
                 let v = take_value(inline, &mut it, "--locale")?;
                 a.locale =
-                    Some(Locale::parse(&v).ok_or(format!("unknown locale {v:?} (en|fr|de|es)"))?);
+                    Some(Locale::parse(&v).ok_or("unknown locale (en|fr|de|es)".to_string())?);
             }
             "--theme" => {
                 let v = take_value(inline, &mut it, "--theme")?;
-                a.theme = Some(parse_theme(&v).ok_or(format!("unknown theme {v:?}"))?);
+                a.theme =
+                    Some(parse_theme(&v).ok_or("unknown theme (light|dark|glass)".to_string())?);
             }
             "--render" => a.render = Some(take_value(inline, &mut it, "--render")?),
             "--source" => a.source = Some(take_value(inline, &mut it, "--source")?),
-            "--query" => a.query = take_value(inline, &mut it, "--query")?,
+            "--query" => {
+                let v = take_value(inline, &mut it, "--query")?;
+                if v.len() > MAX_QUERY_LEN {
+                    return Err(format!("--query exceeds {MAX_QUERY_LEN} bytes"));
+                }
+                a.query = v;
+            }
             "--level" => {
                 let v = take_value(inline, &mut it, "--level")?;
-                a.min_level = Some(Level::parse(&v).ok_or(format!("unknown level {v:?}"))?);
+                a.min_level = Some(Level::parse(&v).ok_or("unknown level".to_string())?);
             }
             "--export" => {
                 let v = take_value(inline, &mut it, "--export")?;
-                a.export =
-                    Some(ExportFormat::parse(&v).ok_or(format!("unknown export format {v:?}"))?);
+                a.export = Some(
+                    ExportFormat::parse(&v)
+                        .ok_or("unknown export format (text|csv|json)".to_string())?,
+                );
             }
             "--out" => a.out = Some(take_value(inline, &mut it, "--out")?),
             "--limit" => {
@@ -2723,9 +3441,74 @@ pub fn parse_args<I: Iterator<Item = String>>(it: I) -> Result<Args, String> {
                     // Honest bound: load clamps to 20_000, so a
                     // larger --limit must refuse, not silently shrink.
                     .filter(|n| *n > 0 && *n <= 20_000)
-                    .ok_or(format!("invalid --limit {v:?}"))?;
+                    .ok_or("invalid --limit (1..=20000)".to_string())?;
             }
-            other => return Err(format!("unknown argument {other:?} (try --help)")),
+            other => {
+                return Err(format!(
+                    "unknown argument (arg_len={}) (try --help)",
+                    other.len()
+                ))
+            }
+        }
+    }
+    // Mode exclusivity: every flag must be applied by the chosen
+    // mode, never silently ignored or fall through to another
+    // mode. Errors name flags only, never raw values.
+    let has = |flag: &str| seen.contains(&flag);
+    let modes: Vec<&str> = [
+        ("--help", a.help),
+        ("--list-sources", a.list_sources),
+        ("--list-views", a.list_views),
+        ("--once", a.once),
+        ("--render", a.render.is_some()),
+    ]
+    .iter()
+    .filter(|(_, on)| *on)
+    .map(|(name, _)| *name)
+    .collect();
+    if modes.len() > 1 {
+        return Err(format!(
+            "incompatible modes: {} (choose one)",
+            modes.join(" + ")
+        ));
+    }
+    if a.out.is_some() && !a.once {
+        return Err("--out requires --once".into());
+    }
+    if a.help || a.list_sources || a.list_views {
+        // List/help modes apply no filter/source/view/theme flags.
+        for flag in [
+            "--sample", "--view", "--locale", "--theme", "--source", "--query", "--level",
+            "--export", "--out", "--limit",
+        ] {
+            if has(flag) {
+                return Err(format!("{flag} is not applied by this mode; remove it"));
+            }
+        }
+    }
+    if a.once {
+        for flag in ["--theme", "--locale", "--render"] {
+            if has(flag) {
+                return Err(format!("{flag} is not applied with --once; remove it"));
+            }
+        }
+    }
+    if a.render.is_some() {
+        for flag in ["--export", "--out"] {
+            if has(flag) {
+                return Err(format!("{flag} is not applied with --render; remove it"));
+            }
+        }
+    }
+    if a.view.is_some() {
+        // A saved view defines source+filter; combining it with
+        // explicit overrides is ambiguous, never silently merged.
+        for flag in ["--source", "--query", "--level"] {
+            if has(flag) {
+                return Err(format!(
+                    "{flag} cannot be combined with --view (the view defines it)"
+                ));
+            }
         }
     }
     Ok(a)
@@ -2742,8 +3525,9 @@ Usage: crabby-eventviewer [--theme light|dark|glass] [--render out.png]
 
   --theme <name>   Start in Light, Dark or Glass (default: glass;
                    env CRABBY_EV_THEME works too)
-  --render <path>  Render one frame headlessly to a PNG and exit
-                   (env CRABBY_EV_RENDER works too)
+  --render <path>  Render one frame headlessly to a new PNG file
+                   and exit; refuses to overwrite an existing
+                   path (env CRABBY_EV_RENDER works too)
   --once           Print matching events to stdout and exit
   --list-sources   List discovered log sources and exit
   --source <id>    Source id from --list-sources (default: journal
@@ -2761,6 +3545,11 @@ Usage: crabby-eventviewer [--theme light|dark|glass] [--render out.png]
   --sample         Preview with clearly labelled sample data
                    (visual QA / demos; never the default)
   --help           This text
+
+Modes are exclusive: --help, --list-sources, --list-views,
+--once and --render cannot be combined, --out requires --once,
+and flags a mode would not apply are refused. Unknown --source
+or --view values are errors in every mode.
 
 In the window: click a source, toggle levels, type to search,
 Up/Down select, Ctrl+E export, F5 refresh. Clearing only ever
@@ -2815,6 +3604,9 @@ fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
 pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
     // Hostile dimensions must not overflow capacity arithmetic or
     // OOM: refuse oversized frames with an empty encoding.
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
     let (w, h) = (width as usize, height as usize);
     let Some(raw_len) = h.checked_mul(
         1usize
@@ -3071,7 +3863,7 @@ mod tests {
     #[test]
     fn agent_api_permissions_and_audit() {
         let mut api = AgentApi::with_data(
-            vec![Permission::ReadLogs],
+            vec![Permission::ReadLogs, Permission::ReadAudit],
             vec![sample_source()],
             sample_events(),
         );
@@ -3090,11 +3882,11 @@ mod tests {
         assert!(api.export(ExportFormat::Csv, &Filter::default()).is_err());
         assert!(api.clear_view(true).is_err());
         assert!(api.clear_system_logs("sample", true).is_err());
-        let audit = api.audit_text();
+        assert_eq!(api.audit_log().unwrap().len(), 5);
+        let audit = api.audit_text().unwrap();
         assert!(audit.contains("ALLOW list_sources"), "{audit}");
         assert!(audit.contains("DENY  export"), "{audit}");
         assert!(audit.contains("DENY  clear_system_logs"), "{audit}");
-        assert_eq!(api.audit_log().len(), 5);
         // Query text itself is never written to the audit log.
         let _ = api.query(
             &Filter {
@@ -3103,7 +3895,7 @@ mod tests {
             },
             5,
         );
-        assert!(!api.audit_text().contains("hunter2-secret"));
+        assert!(!api.audit_text().unwrap().contains("hunter2-secret"));
 
         // With permissions, export + clear work; system clear still gated.
         let mut api = AgentApi::with_data(
@@ -3171,7 +3963,6 @@ mod tests {
     fn args_parse() {
         let a = parse_args(
             [
-                "--theme=dark",
                 "--once",
                 "--query",
                 "sshd",
@@ -3185,7 +3976,6 @@ mod tests {
             .map(String::from),
         )
         .unwrap();
-        assert_eq!(a.theme, Some(ThemeChoice::Dark));
         assert!(a.once);
         assert_eq!(a.query, "sshd");
         assert_eq!(a.min_level, Some(Level::Warn));
@@ -3227,17 +4017,22 @@ mod chunk3_audit_tests {
     use super::*;
     #[test]
     fn audit_cap_dropped_and_monotonic_seq() {
-        let mut api = AgentApi::with_data(vec![], vec![], vec![]);
+        let mut api = AgentApi::with_data(vec![Permission::ReadAudit], vec![], vec![]);
         let long = "z".repeat(5000);
         for _ in 0..(AUDIT_CAP + 4) {
             api.record("act", long.clone(), true);
         }
-        assert_eq!(api.audit_log().len(), AUDIT_CAP);
-        assert_eq!(api.audit_dropped(), 4);
-        assert_eq!(api.audit_log()[0].seq, 5);
-        assert_eq!(api.audit_log().last().unwrap().seq, (AUDIT_CAP + 4) as u64);
-        assert!(api.audit_log()[0].detail.chars().count() <= AUDIT_FIELD_CAP);
-        assert!(api.audit_text().contains("4 older audit entries dropped"));
+        // Snapshots predate their own audit entry.
+        let log = api.audit_log().unwrap();
+        assert_eq!(log.len(), AUDIT_CAP);
+        assert_eq!(log[0].seq, 5);
+        assert_eq!(log.last().unwrap().seq, (AUDIT_CAP + 4) as u64);
+        assert!(log[0].detail.chars().count() <= AUDIT_FIELD_CAP);
+        assert!(api
+            .audit_text()
+            .unwrap()
+            .contains("5 older audit entries dropped"));
+        assert_eq!(api.audit_dropped().unwrap(), 6);
     }
 }
 
@@ -3251,15 +4046,16 @@ mod chunk3_defect_tests {
     }
     #[test]
     fn proof38_journal_json_strict_escapes_and_numbers() {
-        // Invalid escape is not identity-laundered; lone surrogate does
-        // not eat following text.
-        let e = super::parse_journal_json(r#"{"MESSAGE":"a\qb"}"#, "j");
-        assert_eq!(e[0].message, "a\u{fffd}b");
+        // Invalid escape is malformed JSON: the record is
+        // rejected, never identity-laundered. Lone surrogate
+        // does not eat following text.
+        assert!(super::parse_journal_json(r#"{"MESSAGE":"a\qb"}"#, "j").is_empty());
         let e = super::parse_journal_json(r#"{"MESSAGE":"\ud83dhello!"}"#, "j");
         assert_eq!(e[0].message, "\u{fffd}hello!");
         let e = super::parse_journal_json(r#"{"MESSAGE":"\ud83d\ude00"}"#, "j");
         assert_eq!(e[0].message, "\u{1f600}");
-        // Non-canonical priority/pid/timestamp fall back, never parse.
+        // Non-canonical priority/pid/timestamp never parse into
+        // identity; priority/timestamp are marked in the message.
         let e = super::parse_journal_json(
             r#"{"PRIORITY":"+3","_PID":"001","__REALTIME_TIMESTAMP":"+1797370413000000","MESSAGE":"x"}"#,
             "j",
@@ -3267,6 +4063,16 @@ mod chunk3_defect_tests {
         assert_eq!(e[0].level, super::Level::Info);
         assert_eq!(e[0].pid, None);
         assert_eq!(e[0].time, "");
+        assert!(
+            e[0].message.contains("[invalid PRIORITY]"),
+            "{}",
+            e[0].message
+        );
+        assert!(
+            e[0].message.contains("[invalid timestamp]"),
+            "{}",
+            e[0].message
+        );
         assert_eq!(super::sanitize_untrusted("a\u{200b}b\u{2060}c", 99), "abc");
     }
 }
@@ -3293,14 +4099,12 @@ mod proof55_tests {
             assert_eq!(ev[0].sort_key, 0, "{bad}");
             assert!(!ev[0].time.contains("since boot"), "{bad} {}", ev[0].time);
         }
-        // Duplicate PRIORITY: first (spoofed low) must not win over real.
+        // Duplicate keys anywhere reject the record.
         let line = "{\"MESSAGE\":\"m\",\"PRIORITY\":\"6\",\"PRIORITY\":\"0\"}";
-        let ev = parse_journal_json(line, "j");
-        assert_eq!(ev[0].level, Level::Info);
-        // Byte-array MESSAGE with invalid entries must not silently drop bytes into a clean message.
+        assert!(parse_journal_json(line, "j").is_empty());
+        // Byte-array MESSAGE with invalid entries rejects.
         let line = "{\"MESSAGE\":[104,999,105],\"PRIORITY\":\"6\"}";
-        let ev = parse_journal_json(line, "j");
-        assert_ne!(ev[0].message, "hi");
+        assert!(parse_journal_json(line, "j").is_empty());
     }
 }
 
@@ -3414,9 +4218,10 @@ mod proof150_tests {
             let ev = parse_journal_json(&format!("{{\"MESSAGE\":{v}}}\n"), "j");
             assert!(ev.iter().all(|e| e.message.is_empty()), "{v}: {ev:?}");
         }
-        // Canonical raw number still reads.
-        let ev = parse_journal_json("{\"MESSAGE\":42}\n", "j");
-        assert_eq!(ev[0].message, "42");
+        // Numeric MESSAGE is malformed journal output: rejected,
+        // never coerced into log identity.
+        assert!(parse_journal_json("{\"MESSAGE\":42}\n", "j").is_empty());
+        assert!(parse_journal_json("{\"MESSAGE\":true}\n", "j").is_empty());
     }
     #[test]
     fn proof150_json_bracket_mismatch_mints_nothing() {
@@ -3571,8 +4376,304 @@ mod hardening_resume2_tests {
         std::fs::write(&victim, b"keep").unwrap();
         let link = dir.join("link.png");
         std::fs::hard_link(&victim, &link).unwrap();
-        assert!(write_render_png(link.to_str().unwrap(), b"evil").is_err());
+        assert!(write_render_png(
+            link.to_str().unwrap(),
+            &encode_png_argb(&[0xff00_0000], 1, 1)
+        )
+        .is_err());
         assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod audit_resume1_tests {
+    use super::*;
+
+    fn parse(v: &[&str]) -> Result<Args, String> {
+        parse_args(v.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn cli_mode_exclusivity_and_no_raw_echo() {
+        for bad in [
+            vec!["--once", "--render", "x.png"],
+            vec!["--once", "--list-views"],
+            vec!["--list-sources", "--list-views"],
+            vec!["--list-views", "--source", "journal"],
+            vec!["--help", "--once"],
+            vec!["--out", "x.txt"],
+            vec!["--render", "x.png", "--export", "csv"],
+            vec!["--once", "--theme", "dark"],
+            vec!["--once", "--view", "v", "--query", "q"],
+            vec!["--once", "--view", "v", "--source", "journal"],
+            vec!["--list-sources", "--limit", "5"],
+        ] {
+            assert!(parse(&bad).is_err(), "{bad:?}");
+        }
+        // Applied combinations still parse.
+        assert!(parse(&["--once", "--view", "v", "--export", "csv", "--out", "x"]).is_ok());
+        assert!(parse(&["--render", "x.png", "--view", "v", "--theme", "dark"]).is_ok());
+        assert!(parse(&["--theme", "dark"]).is_ok());
+        // Errors never echo raw values.
+        let err = parse(&["--theme", "evil\u{1b}[2Jsecret"]).unwrap_err();
+        assert!(!err.contains("secret") && !err.contains('\u{1b}'), "{err}");
+        let err = parse(&["--bogus-secret-flag"]).unwrap_err();
+        assert!(!err.contains("secret"), "{err}");
+        let err = parse(&["--limit", "99999secret"]).unwrap_err();
+        assert!(!err.contains("secret"), "{err}");
+    }
+
+    #[test]
+    fn with_data_views_unbound_and_audit_gated() {
+        let mut api = AgentApi::with_data(
+            vec![
+                Permission::ReadLogs,
+                Permission::ClearView,
+                Permission::ExportLogs,
+            ],
+            vec![sample_source()],
+            sample_events(),
+        );
+        let view = SavedView::new("v", None, Filter::default(), EventSort::Newest).unwrap();
+        // Injected API must not persist over the default file.
+        assert!(api.save_view(view).is_err());
+        assert!(api.delete_view("v").is_err());
+        assert!(api.list_views().unwrap().is_empty());
+        // Audit access denied without ReadAudit, denial audited.
+        assert!(api.audit_log().is_err());
+        assert!(api.audit_text().is_err());
+        assert!(api.audit_dropped().is_err());
+        // Successful events() is audited.
+        let before = api.audit.len();
+        assert!(!api.events().unwrap().is_empty());
+        assert_eq!(api.audit.len(), before + 1);
+        assert_eq!(api.audit.last().unwrap().action, "events");
+        assert!(api.audit.last().unwrap().allowed);
+        // Unknown ids: shape-only in error and audit.
+        let err = api.load("secret\u{1b}[2Jid", 10).unwrap_err();
+        assert!(!err.contains("secret"), "{err}");
+        assert!(!api.audit.last().unwrap().detail.contains("secret"));
+        let err = api.apply_view("secret-view", 10).unwrap_err();
+        assert!(!err.contains("secret"), "{err}");
+        // With ReadAudit, audit reads succeed.
+        let mut api = AgentApi::with_data(
+            vec![Permission::ReadAudit],
+            vec![sample_source()],
+            sample_events(),
+        );
+        assert!(api.audit_log().is_ok());
+        assert!(api.audit_text().is_ok());
+        assert_eq!(api.audit_dropped().unwrap(), 0);
+    }
+
+    #[test]
+    fn duplicate_source_ids_refused() {
+        let mut api = AgentApi::with_data(
+            vec![Permission::ReadLogs],
+            vec![sample_source(), sample_source()],
+            vec![],
+        );
+        assert!(api.list_sources().is_err());
+        assert!(api.load("sample", 10).is_err());
+        assert!(validate_source_ids(&[sample_source(), sample_source()]).is_err());
+    }
+
+    #[test]
+    fn load_source_id_kind_detail_consistency() {
+        let mk = |id: &str, kind: SourceKind, detail: &str| Source {
+            id: id.into(),
+            label: "x".into(),
+            kind,
+            detail: detail.into(),
+            available: true,
+            note: String::new(),
+        };
+        // Relabelled path as journal, malformed windows channel,
+        // file id/detail mismatch, relative path: all refuse.
+        assert!(load_source(&mk("file:/etc/passwd", SourceKind::Journal, "x"), 5).is_err());
+        assert!(load_source(&mk("win:Bogus", SourceKind::WindowsEventLog, "x"), 5).is_err());
+        assert!(load_source(&mk("win:", SourceKind::WindowsEventLog, "x"), 5).is_err());
+        assert!(load_source(
+            &mk("file:/var/log/syslog", SourceKind::LogFile, "/etc/passwd"),
+            5
+        )
+        .is_err());
+        assert!(load_source(
+            &mk("file:relative.log", SourceKind::LogFile, "relative.log"),
+            5
+        )
+        .is_err());
+        assert!(load_source(&mk("journal", SourceKind::LogFile, "journal"), 5).is_err());
+        assert!(load_source(&mk("crabby:none", SourceKind::CrabbyLog, "none found"), 5).is_err());
+        // Consistent sample still loads.
+        assert!(load_source(&sample_source(), 5).is_ok());
+    }
+
+    #[test]
+    fn csv_placeholder_collision_and_final_probe() {
+        let mut e = sample_events().remove(0);
+        e.message = "a\u{e000}b\rc".into();
+        let csv = export_events(&[&e], ExportFormat::Csv);
+        assert!(csv.contains("a\u{e000}b\rc"), "{csv:?}");
+        // Formula after sanitized-away prefix: probe final value.
+        for evil in ["\u{feff}=cmd", "\u{200b}=cmd", "\u{1b}=cmd", "\u{fffd}=cmd"] {
+            e.message = evil.into();
+            let csv = export_events(&[&e], ExportFormat::Csv);
+            assert!(csv.contains("'"), "{evil:?} in {csv:?}");
+            assert!(!csv.contains(",'\u{fffd}=") || csv.contains("'"), "{csv:?}");
+        }
+        e.message = "\u{e000}=cmd".into();
+        let csv = export_events(&[&e], ExportFormat::Csv);
+        assert!(!csv.contains("\r=cmd"), "placeholder laundering: {csv:?}");
+    }
+
+    #[test]
+    fn json_escape_c1_bidi_format() {
+        let mut e = sample_events().remove(0);
+        e.message = "a\u{85}b\u{202e}c\u{2060}d\u{feff}e\u{e0001}f".into();
+        let json = export_events(&[&e], ExportFormat::Json);
+        for raw in ['\u{85}', '\u{202e}', '\u{2060}', '\u{feff}', '\u{e0001}'] {
+            assert!(!json.contains(raw), "{raw:?} raw in {json:?}");
+        }
+        assert!(json.contains("\\u0085"), "{json}");
+        assert!(json.contains("\\u202e"), "{json}");
+        assert!(json.contains("\\udb40\\udc01"), "astral pair: {json}");
+    }
+
+    #[test]
+    fn iso_syslog_offset_epoch_and_structural_provider() {
+        let utc = parse_syslog_line(
+            "2026-12-15T21:33:33+00:00 myhost systemd[1]: Started.",
+            "file:/x",
+            0,
+        );
+        let plus2 = parse_syslog_line(
+            "2026-12-15T21:33:33+02:00 myhost systemd[1]: Started.",
+            "file:/x",
+            0,
+        );
+        assert_eq!(utc.sort_key - plus2.sort_key, 7200);
+        assert_eq!(utc.sort_key, 1_797_370_413);
+        assert_eq!(utc.provider, "systemd");
+        assert_eq!(utc.pid, Some(1));
+        let frac = parse_syslog_line("2026-12-15T21:33:33.123456Z myhost cron: job", "file:/x", 0);
+        assert_eq!(frac.sort_key, utc.sort_key);
+        assert_eq!(frac.provider, "cron");
+        // Malformed offset falls back, never trimmed into place.
+        let bad = parse_syslog_line("2026-12-15T21:33:33+99:00 myhost cron: job", "file:/x", 7);
+        assert_eq!(bad.sort_key, 7);
+        // Colon later in message mints no provider.
+        let e = parse_syslog_line(
+            "2026-12-15T21:33:33Z myhost something failed: badly",
+            "file:/x",
+            0,
+        );
+        assert!(e.provider.is_empty(), "{e:?}");
+        assert!(e.message.contains("something failed: badly"), "{e:?}");
+        // Hostless provider still works.
+        let e = parse_syslog_line("2026-12-15T21:33:33Z sshd[9]: Accepted", "file:/x", 0);
+        assert_eq!(e.provider, "sshd");
+        assert_eq!(e.pid, Some(9));
+    }
+
+    #[test]
+    fn journal_siblings_priority_timestamp() {
+        // Malformed siblings reject the whole record.
+        for line in [
+            r#"{"MESSAGE":"hi","X":truely}"#,
+            r#"{"MESSAGE":"hi","X":01}"#,
+            r#"{"MESSAGE":"hi","X":[999]}"#,
+            r#"{"MESSAGE":"hi","X":{"nested":1}}"#,
+            r#"{"MESSAGE":"hi","X":"bad\q"}"#,
+            r#"{"MESSAGE":"hi","X":1,"X":2}"#,
+        ] {
+            assert!(parse_journal_json(line, "j").is_empty(), "{line}");
+        }
+        // Priority out of range marked, read as Info.
+        let e = parse_journal_json(r#"{"MESSAGE":"hi","PRIORITY":"99"}"#, "j");
+        assert_eq!(e[0].level, Level::Info);
+        assert!(
+            e[0].message.contains("[invalid PRIORITY]"),
+            "{}",
+            e[0].message
+        );
+        let e = parse_journal_json(r#"{"MESSAGE":"hi","PRIORITY":3}"#, "j");
+        assert_eq!(e[0].level, Level::Error);
+        // Timestamp clamp: display and sort_key agree at max.
+        let e = parse_journal_json(
+            r#"{"MESSAGE":"hi","__REALTIME_TIMESTAMP":"999999999999999999"}"#,
+            "j",
+        );
+        assert_eq!(e[0].sort_key, 253_402_300_799);
+        assert!(e[0].time.starts_with("9999-12-31"), "{}", e[0].time);
+    }
+
+    #[test]
+    fn dmesg_fallback_only_unknown_option() {
+        assert!(is_unknown_option_error(
+            "dmesg: unrecognized option '--color=never'"
+        ));
+        assert!(is_unknown_option_error("dmesg: invalid option -- 'c'"));
+        assert!(!is_unknown_option_error(
+            "dmesg: read kernel buffer failed: Operation not permitted"
+        ));
+        assert!(!is_unknown_option_error("dmesg timed out after 15s"));
+    }
+
+    #[test]
+    fn png_zero_dims_and_discovery_truncation_note() {
+        assert!(encode_png_argb(&[], 0, 10).is_empty());
+        assert!(encode_png_argb(&[], 10, 0).is_empty());
+        let dir = std::env::temp_dir().join(format!("crabby-ev-trunc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..45 {
+            std::fs::write(dir.join(format!("log{i:02}.log")), "x\n").unwrap();
+        }
+        let sources = discover_log_files(&dir);
+        assert_eq!(sources.len(), 40);
+        assert!(
+            sources.last().unwrap().note.contains("discovery truncated"),
+            "{:?}",
+            sources.last().unwrap().note
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn views_strict_load_and_unchanged_check() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-ev-views-strict-{}-audit1",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let path = dir.join("views.txt");
+        // Missing file: empty, unchanged-check passes for empty.
+        assert!(load_views_strict(&path).unwrap().is_empty());
+        assert!(check_saved_views_unchanged(&path, &[]).is_ok());
+        let view = SavedView::new("v", None, Filter::default(), EventSort::Newest).unwrap();
+        save_views(&path, std::slice::from_ref(&view)).unwrap();
+        assert_eq!(load_views_strict(&path).unwrap(), vec![view.clone()]);
+        assert!(check_saved_views_unchanged(&path, &[view]).is_ok());
+        // External change since load: save must refuse.
+        assert!(check_saved_views_unchanged(&path, &[]).is_err());
+        // Malformed block: strict load errors, not partial.
+        std::fs::write(&path, "[view]\nname=Ok\nlevels=99\n").unwrap();
+        assert!(load_views_strict(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_terminal_caps_and_strips() {
+        let out = sanitize_terminal_text("a\u{1b}[2Jb\r\nc\u{202e}d\u{85}e", 100);
+        assert_eq!(out, "a[2Jbcde");
+        assert_eq!(sanitize_terminal_text("abcdef", 3), "abc");
     }
 }

@@ -41,7 +41,7 @@ impl SavedView {
             v.chars().any(|c| {
                 c.is_control()
                     || (c as u32 & 0xffff) >= 0xfffe
-                    || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fffc}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
+                    || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
             })
         };
         if bad_text(name) || name.contains(['[', ']']) {
@@ -75,24 +75,40 @@ impl SavedView {
         })
     }
 
-    /// One-line summary for lists/agent output.
+    /// One-line summary for lists/agent output. Fields are
+    /// public, so a hand-built view may carry hostile text:
+    /// every field is sanitized, capped and flattened here so
+    /// the summary is always exactly one clean line.
     pub fn summary(&self) -> String {
+        fn clean(s: &str, cap: usize) -> String {
+            crate::sanitize_log_text(s, cap)
+                .chars()
+                .map(|c| {
+                    if matches!(c, '\n' | '\r' | '\t') {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
+                .collect()
+        }
         let levels: Vec<&str> = Level::ALL
             .iter()
             .filter(|l| self.filter.levels.contains(**l))
             .map(|l| l.label())
             .collect();
         format!(
-            "{}: source={} levels={} query={:?} provider={} sort={}",
-            self.name,
-            self.source.as_deref().unwrap_or("any"),
+            "{}: source={} filter_source={} levels={} query={:?} provider={} sort={}",
+            clean(&self.name, MAX_NAME),
+            clean(self.source.as_deref().unwrap_or("any"), MAX_FIELD),
+            clean(self.filter.source.as_deref().unwrap_or("any"), MAX_FIELD),
             if levels.is_empty() {
                 "none".into()
             } else {
                 levels.join("+")
             },
-            self.filter.query,
-            self.filter.provider.as_deref().unwrap_or("any"),
+            clean(&self.filter.query, MAX_FIELD),
+            clean(self.filter.provider.as_deref().unwrap_or("any"), MAX_FIELD),
             self.sort.label(),
         )
     }
@@ -145,6 +161,11 @@ pub fn serialize_views(views: &[SavedView]) -> String {
         out.push_str(&format!("name={}\n", esc(&v.name)));
         if let Some(s) = &v.source {
             out.push_str(&format!("source={}\n", esc(s)));
+        }
+        // The filter's own source restriction is distinct from
+        // the view's source and must round-trip, not vanish.
+        if let Some(s) = &v.filter.source {
+            out.push_str(&format!("filter_source={}\n", esc(s)));
         }
         out.push_str(&format!("levels={}\n", v.filter.levels.0 & 0b1_1111));
         if !v.filter.query.is_empty() {
@@ -232,7 +253,15 @@ pub fn parse_views(text: &str) -> (Vec<SavedView>, usize) {
             || seen.iter().any(|x| x == k)
             || !matches!(
                 k,
-                "name" | "source" | "levels" | "query" | "provider" | "from" | "to" | "sort"
+                "name"
+                    | "source"
+                    | "filter_source"
+                    | "levels"
+                    | "query"
+                    | "provider"
+                    | "from"
+                    | "to"
+                    | "sort"
             )
         {
             *bad = true;
@@ -253,6 +282,10 @@ pub fn parse_views(text: &str) -> (Vec<SavedView>, usize) {
             },
             "source" => match unesc(val) {
                 Some(v) => *source = Some(v),
+                None => *bad = true,
+            },
+            "filter_source" => match unesc(val) {
+                Some(v) => filter.source = Some(v),
                 None => *bad = true,
             },
             "levels" => match canonical_i64(val) {
@@ -311,6 +344,57 @@ pub fn default_views_path() -> Option<PathBuf> {
         .map(|h| h.join(".config/crabby/eventviewer-views.txt"))
 }
 
+/// Effective uid on Unix (no libc crate; the symbol is in the
+/// system C library every Unix target already links).
+#[cfg(unix)]
+fn euid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    unsafe { geteuid() }
+}
+
+/// On Unix the views file and its parent directory must belong
+/// to the effective user and not be group/world-writable:
+/// otherwise another local user could plant or rewrite views
+/// that this process then trusts (and a later save would
+/// launder them into an owner-only file).
+#[cfg(unix)]
+fn check_owner_mode(meta: &std::fs::Metadata, what: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt as _;
+    if meta.uid() != euid() {
+        return Err(format!(
+            "saved views {} is not owned by the current user; refusing",
+            what.display()
+        ));
+    }
+    if meta.mode() & 0o022 != 0 {
+        return Err(format!(
+            "saved views {} is group/world-writable; refusing",
+            what.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_parent(path: &Path) -> Result<(), String> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let meta = std::fs::metadata(parent)
+        .map_err(|e| format!("cannot stat saved views parent {}: {e}", parent.display()))?;
+    if !meta.is_dir() {
+        return Err(format!(
+            "saved views parent {} is not a directory",
+            parent.display()
+        ));
+    }
+    check_owner_mode(&meta, parent)
+}
+
 pub fn load_views(path: &Path) -> Result<Vec<SavedView>, String> {
     use std::io::Read;
     // Open once, nonblocking + no-follow on Unix, fstat the fd:
@@ -341,6 +425,11 @@ pub fn load_views(path: &Path) -> Result<Vec<SavedView>, String> {
             path.display()
         ));
     }
+    #[cfg(unix)]
+    {
+        check_owner_mode(&meta, path)?;
+        check_parent(path)?;
+    }
     if meta.len() > MAX_VIEWS_BYTES {
         return Err(format!(
             "saved views {} exceeds {MAX_VIEWS_BYTES} bytes; refusing to load",
@@ -358,24 +447,74 @@ pub fn load_views(path: &Path) -> Result<Vec<SavedView>, String> {
             path.display()
         ));
     }
-    Ok(parse_views(&text).0)
+    let (views, skipped) = parse_views(&text);
+    if skipped > 0 {
+        // A partially-parseable file must surface as an error,
+        // never as a shorter view list: a caller that then saves
+        // would silently clobber the skipped blocks for good.
+        return Err(format!(
+            "saved views {} has {skipped} malformed/duplicate block(s); refusing to load a partial list",
+            path.display()
+        ));
+    }
+    Ok(views)
 }
 
 /// Atomic save: write sibling temp file, rename over target.
 pub fn save_views(path: &Path, views: &[SavedView]) -> Result<(), String> {
-    // Revalidate: public fields let hand-built views bypass
-    // SavedView::new; serialize must not silently truncate to
-    // MAX_VIEWS or mask level bits into a different view.
+    // Revalidate AND serialize the normalized views: public
+    // fields let hand-built views bypass SavedView::new (a
+    // padded name would serialize into a block parse_views then
+    // poisons). Case-insensitive duplicates are refused rather
+    // than written into a file whose load would skip one.
     if views.len() > MAX_VIEWS {
         return Err(format!("saved-view limit ({MAX_VIEWS}) exceeded"));
     }
+    let mut normalized: Vec<SavedView> = Vec::with_capacity(views.len());
     for v in views {
-        SavedView::new(&v.name, v.source.clone(), v.filter.clone(), v.sort)?;
+        let v = SavedView::new(&v.name, v.source.clone(), v.filter.clone(), v.sort)?;
+        if normalized
+            .iter()
+            .any(|x: &SavedView| x.name.eq_ignore_ascii_case(&v.name))
+        {
+            return Err(format!("duplicate saved view name {:?}", v.name));
+        }
+        normalized.push(v);
     }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
+            // Newly created parents are owner-only (0700) on
+            // Unix, not umask-default world-readable.
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            builder
+                .create(parent)
                 .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+    }
+    #[cfg(unix)]
+    {
+        check_parent(path)?;
+        // An existing target must be ours and not group/world-
+        // writable, and never a symlink (load refuses those;
+        // save must not launder one into a regular file).
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(format!(
+                        "saved views {} is not a regular file; refusing to replace it",
+                        path.display()
+                    ));
+                }
+                check_owner_mode(&meta, path)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("cannot stat {}: {e}", path.display())),
         }
     }
     // Unique create_new temp (never follow a planted symlink at a
@@ -404,7 +543,7 @@ pub fn save_views(path: &Path, views: &[SavedView]) -> Result<(), String> {
         file.ok_or_else(|| format!("cannot create temp file beside {}", path.display()))?;
     use std::io::Write;
     if let Err(e) = file
-        .write_all(serialize_views(views).as_bytes())
+        .write_all(serialize_views(&normalized).as_bytes())
         .and_then(|()| file.sync_all())
     {
         drop(file);
@@ -412,6 +551,14 @@ pub fn save_views(path: &Path, views: &[SavedView]) -> Result<(), String> {
         return Err(format!("cannot write {}: {e}", tmp.display()));
     }
     drop(file);
+    // Re-check the parent right before the rename: it must not
+    // have been swapped for a foreign/writable directory while
+    // the temp file was being written.
+    #[cfg(unix)]
+    if let Err(e) = check_parent(path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("cannot replace {}: {e}", path.display()));
@@ -429,7 +576,11 @@ pub fn save_views(path: &Path, views: &[SavedView]) -> Result<(), String> {
 }
 
 /// Insert or replace by name (case-insensitive); enforces MAX_VIEWS.
+/// The incoming view is revalidated/normalized first (public
+/// fields can bypass `SavedView::new`); on error `views` is
+/// left unchanged.
 pub fn upsert_view(views: &mut Vec<SavedView>, view: SavedView) -> Result<(), String> {
+    let view = SavedView::new(&view.name, view.source, view.filter, view.sort)?;
     if let Some(slot) = views
         .iter_mut()
         .find(|v| v.name.eq_ignore_ascii_case(&view.name))
@@ -663,5 +814,137 @@ mod proof168_tests {
             let (v, _) = parse_views(&format!("[view]\nname=Ok\nsort={val}\n"));
             assert_eq!(!v.is_empty(), ok, "{val:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    fn tmpdir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-ev-views-hard-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn view(name: &str) -> SavedView {
+        SavedView::new(name, None, Filter::default(), EventSort::Newest).unwrap()
+    }
+
+    #[test]
+    fn filter_source_round_trips_distinctly() {
+        let v = SavedView::new(
+            "Scoped",
+            Some("journal".into()),
+            Filter {
+                source: Some("file:/var/log/syslog".into()),
+                ..Default::default()
+            },
+            EventSort::Newest,
+        )
+        .unwrap();
+        let text = serialize_views(std::slice::from_ref(&v));
+        assert!(
+            text.contains("filter_source=file:/var/log/syslog\n"),
+            "{text}"
+        );
+        let (back, skipped) = parse_views(&text);
+        assert_eq!(skipped, 0);
+        assert_eq!(back, vec![v]);
+    }
+
+    #[test]
+    fn load_refuses_partial_list_and_save_normalizes() {
+        let dir = tmpdir("partial");
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let path = dir.join("views.txt");
+        // One good block + one malformed: load must error, not
+        // hand back a shorter list a later save would clobber with.
+        std::fs::write(
+            &path,
+            "[view]\nname=Good\nlevels=31\n[view]\nname=Bad\nlevels=99\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(load_views(&path).is_err());
+        // Hand-built padded name: save serializes the normalized
+        // view, so the file loads back instead of poisoning.
+        let mut padded = view("Padded");
+        padded.name = "  Padded  ".into();
+        save_views(&path, &[padded]).unwrap();
+        assert_eq!(load_views(&path).unwrap(), vec![view("Padded")]);
+        // Case-insensitive duplicates refused, file untouched.
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert!(save_views(&path, &[view("Dup"), view("dup")]).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upsert_revalidates_and_summary_is_one_clean_line() {
+        let mut views = vec![view("Keep")];
+        let mut bad = view("Keep");
+        bad.name = "bad\u{fff9}name".into();
+        assert!(upsert_view(&mut views, bad).is_err());
+        assert_eq!(views, vec![view("Keep")], "unchanged on error");
+        for c in ['\u{fff9}', '\u{fffb}'] {
+            assert!(
+                SavedView::new(
+                    &format!("a{c}b"),
+                    None,
+                    Filter::default(),
+                    EventSort::Newest
+                )
+                .is_err(),
+                "{c:?}"
+            );
+        }
+        let mut hostile = view("Ok");
+        hostile.name = "evil\nfake: source=x".repeat(20);
+        hostile.filter.query = "q\t[31m\u{202e}".into();
+        let summary = hostile.summary();
+        assert!(
+            !summary.contains(['\n', '\r', '\t', '\u{202e}']),
+            "{summary:?}"
+        );
+        assert!(summary.chars().count() < 400, "{summary:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parent_created_0700_and_writable_parent_or_file_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tmpdir("modes");
+        let path = dir.join("nested/views.txt");
+        save_views(&path, &[view("One")]).unwrap();
+        for d in [&dir, &dir.join("nested")] {
+            let mode = std::fs::metadata(d).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{}", d.display());
+        }
+        // Group/world-writable file: load and save both refuse.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(load_views(&path).is_err());
+        assert!(save_views(&path, &[view("Two")]).is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // Group/world-writable parent: load and save both refuse.
+        let parent = dir.join("nested");
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(load_views(&path).is_err());
+        assert!(save_views(&path, &[view("Two")]).is_err());
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(load_views(&path).unwrap(), vec![view("One")]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
