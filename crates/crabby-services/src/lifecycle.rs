@@ -274,8 +274,21 @@ impl DependencyGraph {
                 }
             }
         }
+        // Topologically sort only the affected subgraph: sorting
+        // the whole closure pulled in sibling dependencies of
+        // affected nodes (app->db, app->cache stopping db also
+        // stopped cache, which does not depend on db).
+        let mut sub = DependencyGraph::default();
+        for id in &affected {
+            sub.deps.entry(id.clone()).or_default();
+            for d in self.dependencies_of(id) {
+                if affected.contains(d) {
+                    sub.add_dependency(id, d)?;
+                }
+            }
+        }
         let affected_refs: Vec<&str> = affected.iter().map(String::as_str).collect();
-        let mut order = self.start_order(&affected_refs)?;
+        let mut order = sub.start_order(&affected_refs)?;
         order.reverse();
         order.retain(|id| {
             !matches!(
@@ -520,7 +533,12 @@ impl RestartPolicy {
 /// plain seconds and `Ns`/`Nmin` are handled, anything else keeps
 /// the default delay rather than guessing.
 pub fn parse_restart_policy(show_text: &str) -> RestartPolicy {
-    let mut policy = RestartPolicy::default();
+    // systemd's default is Restart=no: a missing/malformed
+    // Restart= must not invent an on-failure rapid-restart policy.
+    let mut policy = RestartPolicy {
+        mode: RestartMode::Never,
+        ..RestartPolicy::default()
+    };
     // First occurrence wins (even when malformed): a duplicated
     // key later in hostile `show` text must not replace the real
     // restart mode/delay with a spoofed one.
@@ -544,6 +562,9 @@ pub fn parse_restart_policy(show_text: &str) -> RestartPolicy {
                 // Clamped variant: a syntactically valid huge span
                 // must not collapse to the 1s default (rapid loop).
                 if let Some(secs) = parse_systemd_span_secs_clamped(value) {
+                    // RestartSec=0 / sub-second spans floor at 1s:
+                    // a zero-delay restart loop is never intended.
+                    let secs = secs.max(1);
                     policy.base_delay_secs = secs;
                     policy.max_delay_secs = policy.max_delay_secs.max(secs);
                 }
@@ -604,12 +625,23 @@ fn parse_systemd_span_secs_inner(s: &str) -> Option<(u64, bool)> {
         if i >= 64 || part.is_empty() {
             return None;
         }
+        // Full systemd span units; sub-second values ceil to 1s
+        // (handled by the caller's floor), never collapse to a
+        // guessed 1s-from-malformed or a zero delay.
         let (num, unit, mult) = if let Some(n) = part.strip_suffix("min") {
             (n, "min", 60u64)
+        } else if let Some(n) = part.strip_suffix("ms") {
+            (n, "ms", 0)
+        } else if let Some(n) = part.strip_suffix("us") {
+            (n, "us", 0)
         } else if let Some(n) = part.strip_suffix('s') {
             (n, "s", 1)
+        } else if let Some(n) = part.strip_suffix('h') {
+            (n, "h", 3600)
+        } else if let Some(n) = part.strip_suffix('d') {
+            (n, "d", 86_400)
         } else {
-            (part.strip_suffix('h')?, "h", 3600)
+            (part.strip_suffix('w')?, "w", 604_800)
         };
         // `5s 5s` is not a span systemd prints; refuse rather
         // than summing a spliced value.
@@ -844,8 +876,8 @@ mod tests {
         );
         assert_eq!(
             p.mode,
-            RestartMode::OnFailure,
-            "default kept, spoof ignored"
+            RestartMode::Never,
+            "systemd default (no restart) kept, spoof ignored"
         );
         assert_eq!(p.base_delay_secs, 1);
         // An overflowing span must not collapse to the 1s default
@@ -940,7 +972,7 @@ mod proof147_tests {
         // and the later spoof is ignored (first-wins).
         let p =
             parse_restart_policy("Restart= always\nRestart=no\nRestartSec= 30s\nRestartSec=5s\n");
-        assert_eq!(p.mode, RestartMode::OnFailure);
+        assert_eq!(p.mode, RestartMode::Never);
         assert_eq!(p.base_delay_secs, 1);
         let p = parse_restart_policy(" Restart=no\nRestart=always\n");
         assert_eq!(p.mode, RestartMode::Always);
@@ -960,5 +992,32 @@ mod proof147_tests {
         assert_eq!(parse_systemd_span_secs(" 1min 30s"), None);
         assert_eq!(parse_systemd_span_secs("1min 30s "), None);
         assert_eq!(parse_systemd_span_secs("1min 30s"), Some(90));
+    }
+}
+
+#[cfg(test)]
+mod resume1_guard_tests {
+    use super::*;
+    #[test]
+    fn stop_order_excludes_sibling_dependencies() {
+        let mut g = DependencyGraph::default();
+        g.add_dependency("app.service", "db.service").unwrap();
+        g.add_dependency("app.service", "cache.service").unwrap();
+        let order = g.stop_order(&["db.service"], &HashMap::new()).unwrap();
+        assert_eq!(order, vec!["app.service", "db.service"]);
+    }
+    #[test]
+    fn restart_policy_defaults_never_and_full_spans() {
+        assert_eq!(parse_restart_policy("").mode, RestartMode::Never);
+        assert_eq!(
+            parse_restart_policy("Restart=bogus\n").mode,
+            RestartMode::Never
+        );
+        let p = parse_restart_policy("Restart=on-failure\nRestartSec=1d\n");
+        assert_eq!(p.base_delay_secs, 86_400);
+        let p = parse_restart_policy("Restart=always\nRestartSec=0\n");
+        assert_eq!(p.base_delay_secs, 1);
+        let p = parse_restart_policy("Restart=always\nRestartSec=500ms\n");
+        assert_eq!(p.base_delay_secs, 1);
     }
 }

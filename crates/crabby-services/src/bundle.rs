@@ -369,8 +369,51 @@ pub fn load_prefs() -> Prefs {
 
 pub fn save_prefs(p: &Prefs) -> Result<(), String> {
     let path = prefs_path().ok_or("no HOME for preferences")?;
+    // Refuse a symlinked parent component chain tail: writing
+    // through ~/.config/crabby-services -> elsewhere would drop
+    // the prefs file (and rename over a file) in a directory the
+    // user never chose. Existing parents must be real dirs.
     if let Some(parent) = path.parent() {
+        let mut cur = std::path::PathBuf::new();
+        for comp in parent.components() {
+            cur.push(comp.as_os_str());
+            if let Ok(md) = std::fs::symlink_metadata(&cur) {
+                if md.file_type().is_symlink() {
+                    return Err(format!(
+                        "refusing to save preferences through symlinked directory {}",
+                        cur.display()
+                    ));
+                }
+            }
+        }
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        // Re-check after creation (swap race in a shared parent).
+        if std::fs::symlink_metadata(parent)
+            .map(|md| md.file_type().is_symlink())
+            .unwrap_or(true)
+        {
+            return Err("preferences directory is not a real directory".into());
+        }
+    }
+    // Never rename over an existing non-regular file, and never
+    // clobber a regular file that is not recognisably ours when
+    // the env override points somewhere unexpected: an existing
+    // file must parse as prefs (or be empty).
+    if let Ok(md) = std::fs::symlink_metadata(&path) {
+        if !md.is_file() {
+            return Err("preferences path exists and is not a regular file".into());
+        }
+        let existing = std::fs::read(&path).unwrap_or_default();
+        if !existing.is_empty()
+            && existing.len() <= 64 * 1024
+            && parse_prefs(&String::from_utf8_lossy(&existing)) == Prefs::default()
+            && !String::from_utf8_lossy(&existing).contains('=')
+        {
+            return Err(
+                "refusing to overwrite a file that does not look like Crabby Services preferences"
+                    .into(),
+            );
+        }
     }
     // Atomic save via unique create_new temp (0600 on Unix) + fsync +
     // rename: never follows a symlink at the prefs path.
@@ -378,7 +421,14 @@ pub fn save_prefs(p: &Prefs) -> Result<(), String> {
     let parent = path.parent().ok_or("prefs path has no parent")?;
     let mut last_err = String::new();
     for attempt in 0..16u32 {
-        let tmp = parent.join(format!(".prefs.tmp-{}-{attempt}", std::process::id()));
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = parent.join(format!(
+            ".prefs.tmp-{}-{nonce}-{attempt}",
+            std::process::id()
+        ));
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -396,10 +446,17 @@ pub fn save_prefs(p: &Prefs) -> Result<(), String> {
                     let _ = std::fs::remove_file(&tmp);
                     return Err(e.to_string());
                 }
-                return std::fs::rename(&tmp, &path).map_err(|e| {
+                let renamed = std::fs::rename(&tmp, &path).map_err(|e| {
                     let _ = std::fs::remove_file(&tmp);
                     e.to_string()
                 });
+                if renamed.is_ok() {
+                    // Durable rename: fsync the directory.
+                    if let Ok(dir) = std::fs::File::open(parent) {
+                        let _ = dir.sync_all();
+                    }
+                }
+                return renamed;
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last_err = e.to_string(),
             Err(e) => return Err(e.to_string()),

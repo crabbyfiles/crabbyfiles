@@ -179,7 +179,7 @@ fn split_list(v: &str) -> Vec<String> {
 /// unit files routinely carry `--password=...` / `--token ...`.
 /// Environment= lines are never parsed at all.
 pub(crate) fn redact_exec(exec: &str) -> String {
-    const KEYS: [&str; 17] = [
+    const KEYS: [&str; 22] = [
         "password",
         "passwd",
         "token",
@@ -197,6 +197,11 @@ pub(crate) fn redact_exec(exec: &str) -> String {
         "access-key",
         "session",
         "cookie",
+        "privatekey",
+        "signingkey",
+        "encryptionkey",
+        "signing_key",
+        "encryption_key",
     ];
     let mut out: Vec<String> = Vec::new();
     let mut redact_next = false;
@@ -220,6 +225,12 @@ pub(crate) fn redact_exec(exec: &str) -> String {
                 } else {
                     redact_next = false;
                 }
+                continue;
+            }
+            // `password = hunter2`: the standalone `=` is not the
+            // credential; keep waiting for the value.
+            if arg == "=" {
+                out.push(arg.to_string());
                 continue;
             }
             // `Authorization: Bearer <token>`: the scheme word is
@@ -289,7 +300,11 @@ pub(crate) fn redact_exec(exec: &str) -> String {
             k.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
                 .any(|seg| {
                     let seg = norm(seg);
-                    !seg.is_empty() && KEYS.iter().any(|s| seg.contains(s))
+                    !seg.is_empty()
+                        && (seg == "key"
+                            || seg.ends_with("_key")
+                            || seg.ends_with("-key")
+                            || KEYS.iter().any(|s| seg.contains(s)))
                 })
         };
         if let Some((k, v)) = lower.split_once('=') {
@@ -300,6 +315,11 @@ pub(crate) fn redact_exec(exec: &str) -> String {
                 ));
                 // `--password="two words"`: the tail arg is
                 // still credential until the closing quote.
+                // `password= hunter2`: empty value, credential is
+                // the next token.
+                if v.is_empty() {
+                    redact_next = true;
+                }
                 if let Some(q) = v.chars().next().filter(|c| matches!(c, '"' | '\'')) {
                     if v.len() < 2 || !v[1..].contains(q) {
                         redact_next = true;
@@ -667,7 +687,12 @@ pub fn enumerate_unit_files_in_kinds(dirs: &[PathBuf], include_templates: bool) 
                             if scanned > MAX_UNITS * 4 {
                                 break;
                             }
-                            if enabled.len() < MAX_UNITS {
+                            // Only a symlink counts as enablement: a
+                            // regular file/dir/broken entry in a
+                            // .wants dir enables nothing.
+                            if enabled.len() < MAX_UNITS
+                                && link.file_type().map(|t| t.is_symlink()).unwrap_or(false)
+                            {
                                 enabled.insert(link.file_name().to_string_lossy().into_owned());
                             }
                         }
@@ -697,8 +722,19 @@ pub fn enumerate_unit_files_in_kinds(dirs: &[PathBuf], include_templates: bool) 
                 continue;
             }
             let path = e.path();
+            // Masked by resolved target: relative masks
+            // (../../dev/null) count too, not only the exact
+            // "/dev/null" spelling.
             let masked = std::fs::read_link(&path)
-                .map(|t| t == Path::new("/dev/null"))
+                .map(|t| {
+                    t == Path::new("/dev/null")
+                        || t.components()
+                            .rev()
+                            .take(2)
+                            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                            .collect::<Vec<_>>()
+                            == ["null", "dev"]
+                })
                 .unwrap_or(false);
             let mut u = if masked {
                 UnitFile {
@@ -718,7 +754,18 @@ pub fn enumerate_unit_files_in_kinds(dirs: &[PathBuf], include_templates: bool) 
                         &path.display().to_string(),
                         &String::from_utf8_lossy(&bytes),
                     ),
-                    None => continue,
+                    // Tombstone: a higher-precedence unit that
+                    // cannot be read (unreadable/FIFO/oversized/
+                    // dangling) shadows lower-precedence copies;
+                    // resurrecting the vendor unit would list a
+                    // definition systemd would not use.
+                    None => UnitFile {
+                        id: name.clone(),
+                        path: path.display().to_string(),
+                        description: "unreadable unit file (shadows lower-precedence copies)"
+                            .into(),
+                        ..Default::default()
+                    },
                 }
             };
             u.enabled_link = enabled.contains(&name);
@@ -1478,5 +1525,56 @@ mod proof147_tests {
             assert!(!out.contains("hunter2"), "{exec:?} -> {out:?}");
         }
         assert_eq!(redact_exec("/bin/x --verbose"), "/bin/x --verbose");
+    }
+}
+
+#[cfg(test)]
+mod resume1_guard_tests {
+    use super::*;
+    #[test]
+    fn redact_spaced_equals_and_key_names() {
+        for exec in [
+            "/bin/x password = hunter2",
+            "/bin/x --token = hunter2",
+            "/bin/x password= hunter2",
+            "/bin/x --key=hunter2",
+            "/bin/x privateKey=hunter2",
+            "/bin/x signing_key=hunter2",
+            "/bin/x encryptionKey=hunter2",
+        ] {
+            let out = redact_exec(exec);
+            assert!(!out.contains("hunter2"), "{exec:?} -> {out:?}");
+        }
+        assert!(redact_exec("/bin/x monkey=banana").contains("banana"));
+    }
+    #[test]
+    fn unreadable_higher_precedence_unit_tombstones_vendor() {
+        let base = std::env::temp_dir().join(format!("crabby-svc-tomb-{}", std::process::id()));
+        let hi = base.join("hi");
+        let lo = base.join("lo");
+        std::fs::create_dir_all(&hi).unwrap();
+        std::fs::create_dir_all(&lo).unwrap();
+        // Dangling symlink in hi (unreadable), real unit in lo.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(base.join("gone"), hi.join("foo.service")).unwrap();
+        std::fs::write(
+            lo.join("foo.service"),
+            "[Unit]\nDescription=Vendor\n[Service]\nExecStart=/bin/true\n",
+        )
+        .unwrap();
+        // Relative mask in hi shadows lo copy.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../../dev/null", hi.join("bar.service")).unwrap();
+        std::fs::write(
+            lo.join("bar.service"),
+            "[Unit]\nDescription=VendorBar\n[Service]\nExecStart=/bin/true\n",
+        )
+        .unwrap();
+        let units = enumerate_unit_files_in(&[hi, lo]);
+        let foo = units.iter().find(|u| u.id == "foo.service").unwrap();
+        assert!(!foo.description.contains("Vendor"), "{foo:?}");
+        let bar = units.iter().find(|u| u.id == "bar.service").unwrap();
+        assert!(bar.masked, "{bar:?}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
