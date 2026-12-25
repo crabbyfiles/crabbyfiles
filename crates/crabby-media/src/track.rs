@@ -1389,6 +1389,9 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// degrees. Tabular UNDEFINED tags (OECF,
 /// SpatialFrequencyResponse, DeviceSetting-
 /// Description) state their whole table/grid.
+/// CFAPattern states the one-chip colour area
+/// sensor's pattern, so never beside a stated
+/// SensingMethod naming another sensor.
 /// MakerNote is manufacturer-opaque UNDEFINED;
 /// no vendor internal form is stated here.
 fn png_exif_exact(data: &[u8]) -> bool {
@@ -1485,6 +1488,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let (mut white_point, mut primaries) = (None::<Vec<(u32, u32)>>, None::<Vec<(u32, u32)>>);
         let (mut composite_state, mut source_number, mut source_times) =
             (None::<u16>, false, false);
+        let (mut sensing_value, mut cfa_stated) = (None::<u16>, false);
         let (mut cell_width, mut cell_length) = (false, false);
         let mut thresholding_value: Option<u16> = None;
         let (mut number_of_inks, mut dot_range_count) = (None::<u64>, None::<u64>);
@@ -2777,14 +2781,21 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 // SensingMethod: 6 is unassigned (1 not
                 // defined, 2/3/4 chip counts, 5/8 colour-
                 // sequential, 7 trilinear).
-                0xA217 => ty == 3 && n == 1 && matches!(short1(value), 1 | 2 | 3 | 4 | 5 | 7 | 8),
+                0xA217 => {
+                    sensing_value = (ty == 3 && n == 1).then(|| short1(value));
+                    ty == 3 && n == 1 && matches!(short1(value), 1 | 2 | 3 | 4 | 5 | 7 | 8)
+                }
                 0xA300 => ty == 7 && n == 1 && value[0] == 3,
                 0xA301 => ty == 7 && n == 1 && value[0] == 1,
                 0xA302 => {
                     // CFAPattern: repeat rows/columns as
                     // SHORTs, then that many colour codes
                     // 0..=6 (red, green, blue, cyan,
-                    // magenta, yellow, white).
+                    // magenta, yellow, white). It states
+                    // the pattern when a one-chip colour
+                    // area sensor is used, checked below
+                    // against a stated SensingMethod.
+                    cfa_stated = true;
                     ty == 7 && n >= 5 && {
                         let grid = shorts(&value[..4]);
                         let (rows, cols) = (grid[0] as u64, grid[1] as u64);
@@ -3027,6 +3038,19 @@ fn png_exif_exact(data: &[u8]) -> bool {
         // they contradict CompositeImage 2 (explicitly
         // not a composite).
         if composite_state == Some(2) && (source_number || source_times) {
+            return false;
+        }
+        // CFAPattern states the colour filter array
+        // pattern when a one-chip colour area sensor
+        // is used; it does not apply to all sensing
+        // methods. Beside a stated SensingMethod
+        // naming another sensor (two-chip, three-
+        // chip, colour-sequential, or trilinear) it
+        // states a pattern for a sensor the other
+        // tag denies. Alone, beside the one-chip
+        // value, and beside not defined, it states
+        // as before.
+        if cfa_stated && sensing_value.is_some_and(|v| matches!(v, 3 | 4 | 5 | 7 | 8)) {
             return false;
         }
         // CellWidth/CellLength state one matrix.
@@ -42334,7 +42358,10 @@ mod proof223b_tests {
         for (png, label) in [
             (exif(&[cfa()]), "pin: CFAPattern alone"),
             (exif(&[sensing(2), cfa()]), "pin: CFAPattern one-chip"),
-            (exif(&[sensing(1), cfa()]), "pin: CFAPattern sensing not defined"),
+            (
+                exif(&[sensing(1), cfa()]),
+                "pin: CFAPattern sensing not defined",
+            ),
             (exif(&[sensing(3)]), "pin: SensingMethod two-chip alone"),
             (exif(&[sensing(7)]), "pin: SensingMethod trilinear alone"),
         ] {
@@ -42343,7 +42370,10 @@ mod proof223b_tests {
         for (png, label) in [
             (exif(&[sensing(3), cfa()]), "CFAPattern two-chip"),
             (exif(&[sensing(4), cfa()]), "CFAPattern three-chip"),
-            (exif(&[sensing(5), cfa()]), "CFAPattern colour-sequential area"),
+            (
+                exif(&[sensing(5), cfa()]),
+                "CFAPattern colour-sequential area",
+            ),
             (exif(&[sensing(7), cfa()]), "CFAPattern trilinear"),
             (
                 exif(&[sensing(8), cfa()]),
