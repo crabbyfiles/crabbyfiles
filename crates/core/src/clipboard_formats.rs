@@ -2205,6 +2205,70 @@ mod tests {
     }
 
     #[test]
+    fn seeded_mac_plist_markup_outside_its_legal_position_is_not_harvested() {
+        // The top array is the `<array>` directly inside the
+        // document's one `<plist>` root, and entity declarations
+        // only count in that document's one DOCTYPE, in the
+        // prolog before the root. Markup spelled outside its
+        // legal position is not a filename list or a declaration
+        // in any conforming reader: a `<plist>` spelled only in
+        // a comment does not make a bare `<array>` a plist, an
+        // array after a self-closed or already-closed root (or
+        // in a second root) is trailing junk, a DOCTYPE inside
+        // the root declares nothing, and a declaration inside a
+        // conditional section in the internal subset (conditional
+        // sections exist only in an external subset; an IGNORE
+        // section's contents are excluded even there) or inside
+        // a CDATA section spelled in the subset declares nothing
+        // either. Harvesting any of these pastes files — or
+        // expands a directory prefix — the sender's document
+        // never actually listed or declared, and stepping over
+        // a conditional section at its `]]>` as if it closed
+        // the DOCTYPE also drops the real declaration after it.
+        for text in [
+            "<!-- <plist> --><array><string>/evil.txt</string></array>",
+            "<plist version=\"1.0\"/><array><string>/evil.txt</string></array>",
+            "<plist version=\"1.0\"></plist>\
+             <plist version=\"1.0\"><array><string>/evil.txt</string></array></plist>",
+            "<foo/><plist version=\"1.0\"><array><string>/evil.txt</string></array></plist>",
+        ] {
+            assert!(
+                decode_mac_filenames_plist(text).is_none(),
+                "got {:?} for {text:?}",
+                decode_mac_filenames_plist(text).map(|p| p.paths)
+            );
+        }
+        let text = "<plist version=\"1.0\">\
+                    <!DOCTYPE plist [<!ENTITY dir \"/evil\">]>\
+                    <array><string>&dir;/a.txt</string>\
+                    <string>/real.txt</string></array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["&dir;/a.txt", "/real.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+        let text = "<!DOCTYPE plist [\
+                    <![IGNORE[ <!ENTITY dir \"/evil\"> ]]>\
+                    <![CDATA[ <!ENTITY cdata \"/evil\"> ]]>\
+                    <!ENTITY real \"/tmp\">\
+                    ]>\
+                    <plist version=\"1.0\"><array>\
+                    <string>&dir;/a.txt</string>\
+                    <string>&cdata;/b.txt</string>\
+                    <string>&real;/c.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["&dir;/a.txt", "&cdata;/b.txt", "/tmp/c.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+    }
+
+    #[test]
     fn mac_plist_entity_expansion_is_bounded() {
         // Nested entities must not amplify a tiny payload into
         // unbounded work or memory (billion-laughs shape): an
