@@ -513,6 +513,90 @@ pub struct Address {
     pub email: String,
 }
 
+/// Length in chars of the well-formed RFC 2047
+/// encoded-word starting at `chars[0]`, if any:
+/// `=?charset?B-or-Q?payload?=` within the 75-char limit,
+/// charset a token (optional `*language`, the spellings
+/// `decode_header_value` accepts), payload printable
+/// ASCII other than '?' or SPACE. That payload may carry
+/// raw list specials (`,`, `;`, `:`, `<`, `>`, `(`, `)`,
+/// '"'): encoded-text is data, so every address scanner
+/// must step over the whole word instead of reading
+/// those bytes as separators, group labels, angles,
+/// comments, or quotes. A malformed lookalike (bad
+/// encoding letter, bad Q escape, non-base64 B payload,
+/// space in the payload, no terminator, overlong) is not
+/// an encoded-word and earns no such protection.
+fn encoded_word_len(chars: &[char]) -> Option<usize> {
+    if chars.len() < 10 || chars[0] != '=' || chars[1] != '?' {
+        return None;
+    }
+    let limit = chars.len().min(75);
+    let mut i = 2;
+    while i < limit && chars[i] != '?' {
+        i += 1;
+    }
+    if i >= limit || i == 2 {
+        return None;
+    }
+    let charset = &chars[2..i];
+    if !charset[0].is_ascii_alphanumeric()
+        || !charset
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '*'))
+        || charset.iter().filter(|c| **c == '*').count() > 1
+        || charset.last() == Some(&'*')
+    {
+        return None;
+    }
+    // Encoding is one letter between the two '?'.
+    if i + 2 >= limit || chars[i + 2] != '?' {
+        return None;
+    }
+    let encoding = chars[i + 1];
+    if !matches!(encoding, 'B' | 'b' | 'Q' | 'q') {
+        return None;
+    }
+    let payload_start = i + 3;
+    let mut j = payload_start;
+    while j < limit && chars[j] != '?' {
+        if !('!'..='~').contains(&chars[j]) {
+            return None;
+        }
+        j += 1;
+    }
+    if j >= limit || j == payload_start || chars.get(j + 1) != Some(&'=') {
+        return None;
+    }
+    let payload = &chars[payload_start..j];
+    let payload_ok = if matches!(encoding, 'B' | 'b') {
+        let padding = payload.iter().rev().take_while(|c| **c == '=').count();
+        padding <= 2
+            && payload[..payload.len() - padding]
+                .iter()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/'))
+    } else {
+        let mut k = 0;
+        let mut ok = true;
+        while k < payload.len() {
+            if payload[k] == '=' {
+                if k + 2 >= payload.len()
+                    || !payload[k + 1].is_ascii_hexdigit()
+                    || !payload[k + 2].is_ascii_hexdigit()
+                {
+                    ok = false;
+                    break;
+                }
+                k += 3;
+            } else {
+                k += 1;
+            }
+        }
+        ok
+    };
+    payload_ok.then_some(j + 2)
+}
+
 /// Strip RFC 5322 comments (CFWS) outside quoted strings,
 /// replacing each with one space so tokens never join across a
 /// comment. `None` on an unterminated comment/quote: the tail
@@ -522,7 +606,22 @@ fn strip_address_comments(raw: &str) -> Option<String> {
     let mut in_quotes = false;
     let mut escaped = false;
     let mut comment_depth = 0i32;
-    for ch in raw.chars() {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut idx = 0usize;
+    while idx < chars.len() {
+        let ch = chars[idx];
+        idx += 1;
+        // Encoded-word payload is data: a '(' or '"' inside
+        // it opens no comment or quoted-string. Inside a
+        // quoted-string or comment it earns no protection
+        // (an encoded-word must not appear there).
+        if comment_depth == 0 && !in_quotes && !escaped && ch == '=' {
+            if let Some(len) = encoded_word_len(&chars[idx - 1..]) {
+                out.extend(&chars[idx - 1..idx - 1 + len]);
+                idx = idx - 1 + len;
+                continue;
+            }
+        }
         if comment_depth > 0 {
             match ch {
                 '\\' if !escaped => escaped = true,
@@ -597,6 +696,9 @@ fn strip_address_comments(raw: &str) -> Option<String> {
 /// be a whole word: material glued to its closing quote
 /// is not a phrase another reader would agree on.
 ///
+/// A word that is exactly one well-formed encoded-word
+/// is an atom word however many specials its payload
+/// carries (they are encoded-text, not phrase syntax).
 /// Each word is returned with whether it was a
 /// quoted-string: RFC 2047 encoded-words may replace an
 /// atom phrase word but MUST NOT appear within a
@@ -643,6 +745,25 @@ fn parse_display_phrase(raw: &str, group_label: bool) -> Option<Vec<(String, boo
             words.push((word, true));
         } else {
             let start = i;
+            // A word that is exactly one well-formed
+            // encoded-word is a phrase word however many
+            // specials its payload carries; they are
+            // encoded-text, decoded by the caller, never
+            // phrase syntax. Material glued to it makes
+            // the whole space-delimited word fail this
+            // check and fall through to the atom scan,
+            // which refuses the specials as before.
+            {
+                let mut end = i;
+                while end < chars.len() && chars[end] != ' ' && chars[end] != '\t' {
+                    end += 1;
+                }
+                if encoded_word_len(&chars[start..end]) == Some(end - start) {
+                    words.push((chars[start..end].iter().collect(), false));
+                    i = end;
+                    continue;
+                }
+            }
             while i < chars.len() && chars[i] != ' ' && chars[i] != '\t' {
                 let c = chars[i];
                 if matches!(c, '"' | '<' | '>' | '(' | ')' | ':' | ';' | ',') {
@@ -795,11 +916,23 @@ impl Address {
         // address is not one address another reader agrees on.
         {
             // Last '>' outside any quoted-string: a '>' inside
-            // a quoted local part (`"c>d"@example.com`) is data.
+            // a quoted local part (`"c>d"@example.com`) or an
+            // encoded-word payload is data.
             let mut in_quotes = false;
             let mut escaped = false;
             let mut last_gt = None;
-            for (i, ch) in raw.char_indices() {
+            let indexed: Vec<(usize, char)> = raw.char_indices().collect();
+            let chars: Vec<char> = indexed.iter().map(|(_, ch)| *ch).collect();
+            let mut idx = 0usize;
+            while idx < chars.len() {
+                let (i, ch) = indexed[idx];
+                idx += 1;
+                if !in_quotes && !escaped && ch == '=' {
+                    if let Some(len) = encoded_word_len(&chars[idx - 1..]) {
+                        idx = idx - 1 + len;
+                        continue;
+                    }
+                }
                 if escaped {
                     escaped = false;
                 } else if ch == '\\' && in_quotes {
@@ -832,7 +965,19 @@ impl Address {
             let mut in_quotes = false;
             let mut escaped = false;
             let mut comment_depth = 0i32;
-            for (i, &ch) in chars.iter().enumerate() {
+            let mut idx = 0usize;
+            while idx < chars.len() {
+                let i = idx;
+                let ch = chars[idx];
+                idx += 1;
+                // A '(' inside an encoded-word payload is
+                // data, not a comment glued to anything.
+                if comment_depth == 0 && !in_quotes && !escaped && ch == '=' {
+                    if let Some(len) = encoded_word_len(&chars[i..]) {
+                        idx = i + len;
+                        continue;
+                    }
+                }
                 if comment_depth > 0 {
                     match ch {
                         '\\' if !escaped => escaped = true,
@@ -872,13 +1017,25 @@ impl Address {
             return None;
         }
         // Angle brackets inside a quoted-string (display name
-        // or quoted local part) are data, not syntax:
-        // `"a<b" <"c>d"@example.com>` is one mailbox.
+        // or quoted local part) or an encoded-word payload
+        // are data, not syntax: `"a<b" <"c>d"@example.com>`
+        // is one mailbox.
         let (mut lt, mut gt) = (None, None);
         {
             let mut in_quotes = false;
             let mut escaped = false;
-            for (i, ch) in raw.char_indices() {
+            let indexed: Vec<(usize, char)> = raw.char_indices().collect();
+            let chars: Vec<char> = indexed.iter().map(|(_, ch)| *ch).collect();
+            let mut idx = 0usize;
+            while idx < chars.len() {
+                let (i, ch) = indexed[idx];
+                idx += 1;
+                if !in_quotes && !escaped && ch == '=' {
+                    if let Some(len) = encoded_word_len(&chars[idx - 1..]) {
+                        idx = idx - 1 + len;
+                        continue;
+                    }
+                }
                 if escaped {
                     escaped = false;
                 } else if ch == '\\' && in_quotes {
@@ -1442,8 +1599,30 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
         }
         depth > 0
     }
-    let mut chars = raw.chars().peekable();
-    while let Some(ch) = chars.next() {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut idx = 0usize;
+    while idx < chars.len() {
+        let ch = chars[idx];
+        idx += 1;
+        // A well-formed encoded-word is one phrase token:
+        // specials in its payload are encoded-text, never
+        // list separators, group labels, angles, comments,
+        // or quotes, so consume it whole. Inside a
+        // quoted-string or comment it earns no protection.
+        if comment_depth == 0 && !in_quotes && ch == '=' {
+            if let Some(len) = encoded_word_len(&chars[idx - 1..]) {
+                let word: String = chars[idx - 1..idx - 1 + len].iter().collect();
+                if let Some((_, _, _, tail)) = &mut resync {
+                    tail.push_str(&word);
+                }
+                if let Some((_, tail)) = &mut tag_resync {
+                    tail.push_str(&word);
+                }
+                cur.push_str(&word);
+                idx = idx - 1 + len;
+                continue;
+            }
+        }
         if let Some((_, _, _, tail)) = &mut resync {
             tail.push(ch);
         }
@@ -1482,7 +1661,7 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
                         // parse as usual. (The single-address
                         // path checks the raw spelling for
                         // the same glue.)
-                        if comment_after_at || chars.peek() == Some(&'@') {
+                        if comment_after_at || chars.get(idx) == Some(&'@') {
                             cur.push(':');
                         } else {
                             cur.push(' ');
@@ -14424,5 +14603,198 @@ mod address_list_corpus_912_tests {
         // `is_valid_email` stays the strict stored-form
         // check; CFWS is address syntax, not a mailbox.
         assert!(!is_valid_email("maya @ example.com"));
+    }
+
+    /// Issue #912 follow-up: specials inside a well-formed
+    /// RFC 2047 encoded-word are encoded-text data, not
+    /// address-list syntax. Encoded-text is printable ASCII
+    /// other than '?' or SPACE, so a Q payload may carry a
+    /// raw ',', ';', ':', '<', '>', '(', ')' or '"' (other
+    /// readers decode `=?UTF-8?Q?Chen,_Maya?=` as the name
+    /// "Chen, Maya"). The list scanner, comment stripper,
+    /// angle scan, and phrase parser all treated those
+    /// bytes as syntax: a comma/colon/semicolon mangled
+    /// the name to the fragment after it, '<' lost the
+    /// entry to the unterminated-angle resync, and '(' or
+    /// '"' opened a comment/quote that never closed and
+    /// swallowed every neighbour. A malformed lookalike
+    /// (bad encoding letter, bad Q escape, space in the
+    /// payload, no terminator, over the 75-char limit) is
+    /// not an encoded-word: it earns no protection, its
+    /// separators stay syntax, and neighbours still
+    /// survive. Glued material and quoted encoded-words
+    /// keep their pinned literal/refused readings.
+    #[test]
+    fn issue912_encoded_word_specials_are_data_not_list_syntax() {
+        let cases: &[(&str, &[(&str, Option<&str>)])] = &[
+            (
+                "=?UTF-8?Q?Chen,_Maya?= <maya@example.com>, sam@example.com",
+                &[
+                    ("maya@example.com", Some("Chen, Maya")),
+                    ("sam@example.com", None),
+                ],
+            ),
+            (
+                "=?UTF-8?Q?Ops:_Team?= <maya@example.com>, sam@example.com",
+                &[
+                    ("maya@example.com", Some("Ops: Team")),
+                    ("sam@example.com", None),
+                ],
+            ),
+            (
+                "=?UTF-8?Q?Chen;_Maya?= <maya@example.com>, sam@example.com",
+                &[
+                    ("maya@example.com", Some("Chen; Maya")),
+                    ("sam@example.com", None),
+                ],
+            ),
+            (
+                "=?UTF-8?Q?Maya<Chen?= <maya@example.com>, sam@example.com",
+                &[
+                    ("maya@example.com", Some("Maya<Chen")),
+                    ("sam@example.com", None),
+                ],
+            ),
+            (
+                "=?UTF-8?Q?Maya>Chen?= <maya@example.com>, sam@example.com",
+                &[
+                    ("maya@example.com", Some("Maya>Chen")),
+                    ("sam@example.com", None),
+                ],
+            ),
+            (
+                "=?UTF-8?Q?Maya_(Chen?= <maya@example.com>, sam@example.com",
+                &[
+                    ("maya@example.com", Some("Maya (Chen")),
+                    ("sam@example.com", None),
+                ],
+            ),
+            (
+                "=?UTF-8?Q?Maya_(Ops)?= <maya@example.com>, sam@example.com",
+                &[
+                    ("maya@example.com", Some("Maya (Ops)")),
+                    ("sam@example.com", None),
+                ],
+            ),
+            (
+                "=?UTF-8?Q?Maya_\"Chen?= <maya@example.com>, sam@example.com",
+                &[
+                    ("maya@example.com", Some("Maya \"Chen")),
+                    ("sam@example.com", None),
+                ],
+            ),
+            // Beside atom words, in a group, as a group
+            // label, and adjacent encoded-words still join
+            // without the separator between them.
+            (
+                "Maya =?UTF-8?Q?Chen,_Ops?= <maya@example.com>, sam@example.com",
+                &[
+                    ("maya@example.com", Some("Maya Chen, Ops")),
+                    ("sam@example.com", None),
+                ],
+            ),
+            (
+                "Team: =?UTF-8?Q?Chen,_Maya?= <maya@example.com>, sam@example.com;",
+                &[
+                    ("maya@example.com", Some("Chen, Maya")),
+                    ("sam@example.com", None),
+                ],
+            ),
+            (
+                "=?UTF-8?Q?Team,_Ops?= : maya@example.com, sam@example.com;",
+                &[("maya@example.com", None), ("sam@example.com", None)],
+            ),
+            (
+                "=?UTF-8?Q?Chen,?= =?UTF-8?Q?_Maya?= <maya@example.com>, sam@example.com",
+                &[
+                    ("maya@example.com", Some("Chen, Maya")),
+                    ("sam@example.com", None),
+                ],
+            ),
+            // Quoted encoded-word stays literal, specials
+            // and all (pinned by the quoted-string rule).
+            (
+                "\"=?UTF-8?Q?Chen,_Maya?=\" <maya@example.com>, sam@example.com",
+                &[
+                    ("maya@example.com", Some("=?UTF-8?Q?Chen,_Maya?=")),
+                    ("sam@example.com", None),
+                ],
+            ),
+            // Glued to a phrase word on either side: not a
+            // separated encoded-word, and the unquoted
+            // comma makes the phrase invalid, so the entry
+            // is refused and only the neighbour survives.
+            (
+                "Maya=?UTF-8?Q?Chen,_Ops?= <maya@example.com>, sam@example.com",
+                &[("sam@example.com", None)],
+            ),
+            (
+                "=?UTF-8?Q?Chen,_Maya?=Chen <maya@example.com>, sam@example.com",
+                &[("sam@example.com", None)],
+            ),
+        ];
+        let failures: Vec<(&str, Vec<(String, Option<String>)>)> = cases
+            .iter()
+            .filter_map(|(raw, expected)| {
+                let got: Vec<(String, Option<String>)> = parse_address_list(raw)
+                    .into_iter()
+                    .map(|a| (a.email, a.name))
+                    .collect();
+                let expected: Vec<(String, Option<String>)> = expected
+                    .iter()
+                    .map(|(email, name)| (email.to_string(), name.map(str::to_string)))
+                    .collect();
+                (got != expected).then_some((*raw, got))
+            })
+            .collect();
+        assert!(
+            failures.is_empty(),
+            "{} of {} seed cases failed: {failures:?}",
+            failures.len(),
+            cases.len()
+        );
+        // Malformed lookalikes earn no protection: their
+        // separators stay list syntax and neighbours
+        // survive either way.
+        for raw in [
+            "=?UTF-8?X?Chen,_Maya?= <maya@example.com>, sam@example.com",
+            "=?UTF-8?Q?Chen,_Maya=ZZ?= <maya@example.com>, sam@example.com",
+            "=?UTF-8?Q?Chen, Maya?= <maya@example.com>, sam@example.com",
+            "=?UTF-8?Q?Chen,_Maya <maya@example.com>, sam@example.com",
+            "=?UTF-8/?Q?Chen,_Maya?= <maya@example.com>, sam@example.com",
+        ] {
+            assert_eq!(
+                emails(raw),
+                ["maya@example.com", "sam@example.com"],
+                "input {raw:?}"
+            );
+        }
+        // Over the RFC 2047 75-char encoded-word limit:
+        // not an encoded-word, same neighbour survival.
+        let overlong = format!(
+            "=?UTF-8?Q?{},{}?= <maya@example.com>, sam@example.com",
+            "a".repeat(40),
+            "b".repeat(40)
+        );
+        assert_eq!(emails(&overlong), ["maya@example.com", "sam@example.com"]);
+        // Single-address path agrees, and the decoded
+        // comma name renders quoted so it reparses whole.
+        let named = Address::parse("=?UTF-8?Q?Chen,_Maya?= <maya@example.com>").unwrap();
+        assert_eq!(named.name.as_deref(), Some("Chen, Maya"));
+        assert_eq!(named.full(), "\"Chen, Maya\" <maya@example.com>");
+        assert_eq!(
+            Address::parse("=?UTF-8?Q?Maya_(Chen?= <maya@example.com>")
+                .unwrap()
+                .name
+                .as_deref(),
+            Some("Maya (Chen")
+        );
+        assert_eq!(
+            Address::parse("=?UTF-8?Q?Ops:_Team?= <maya@example.com>")
+                .unwrap()
+                .name
+                .as_deref(),
+            Some("Ops: Team")
+        );
     }
 }
