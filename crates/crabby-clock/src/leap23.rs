@@ -280,7 +280,12 @@ pub fn reynolds_number23(
     {
         return None;
     }
-    ok23(density_kg_m3 * velocity_m_s * diameter_m / dynamic_viscosity_pa_s)
+    // Scaled: rho v landed deep subnormal although
+    // D / mu restores range (proof 29).
+    ok23(scaled_prod_div23(
+        &[density_kg_m3, velocity_m_s, diameter_m],
+        &[dynamic_viscosity_pa_s],
+    ))
 }
 
 /// Reynolds number from kinematic viscosity: `v D / nu`.
@@ -295,7 +300,12 @@ pub fn reynolds_kinematic23(
     {
         return None;
     }
-    ok23(velocity_m_s * diameter_m / kinematic_viscosity_m2_s)
+    // Scaled: v D landed deep subnormal although
+    // 1/nu restores range (proof 29).
+    ok23(scaled_prod_div23(
+        &[velocity_m_s, diameter_m],
+        &[kinematic_viscosity_m2_s],
+    ))
 }
 
 /// Flow regime for a Reynolds number (2300 / 4000 band).
@@ -364,11 +374,16 @@ pub fn pipe_transit_time23(length_m: f64, flow_m3_s: f64, diameter_m: f64) -> Op
     if !nonnegative23(length_m, 1.0e9) {
         return None;
     }
-    let v = mean_velocity_from_flow23(flow_m3_s, diameter_m)?;
-    if v <= 0.0 {
+    if !nonnegative23(flow_m3_s, 1.0e12) || !positive23(diameter_m, 1.0e6) || flow_m3_s == 0.0 {
         return None;
     }
-    ok23(length_m / v)
+    // Scaled directly, not via the mean velocity: that
+    // underflowed to a false zero (and refusal) although
+    // L pi D^2 / (4 Q) is representable (proof 29).
+    ok23(scaled_prod_div23(
+        &[length_m, std::f64::consts::PI, diameter_m, diameter_m],
+        &[4.0, flow_m3_s],
+    ))
 }
 
 /// Mean residence time of a vessel, `V / Q`, seconds.
@@ -842,7 +857,9 @@ pub fn entrance_length_laminar23(reynolds: f64, diameter_m: f64) -> Option<f64> 
     if !nonnegative23(reynolds, 1.0e15) || !positive23(diameter_m, 1.0e6) {
         return None;
     }
-    ok23(0.05 * reynolds * diameter_m)
+    // Scaled: 0.05 Re landed subnormal although D
+    // restores range (proof 29).
+    ok23(scaled_prod_div23(&[0.05, reynolds, diameter_m], &[]))
 }
 
 /// Manning mean velocity `(1/n) R^(2/3) S^(1/2)`, m/s.
@@ -853,7 +870,12 @@ pub fn manning_velocity23(manning_n: f64, hydraulic_radius_m: f64, slope: f64) -
     {
         return None;
     }
-    ok23(hydraulic_radius_m.powf(2.0 / 3.0) * slope.sqrt() / manning_n)
+    // Scaled: R^(2/3) sqrt(S) landed deep subnormal
+    // although 1/n restores range (proof 29).
+    ok23(scaled_prod_div23(
+        &[hydraulic_radius_m.powf(2.0 / 3.0), slope.sqrt()],
+        &[manning_n],
+    ))
 }
 
 /// Manning flow for a channel cross-section, m^3/s.
@@ -963,14 +985,36 @@ pub fn v_notch_weir_flow23(discharge_coeff: f64, notch_angle_deg: f64, head_m: f
     {
         return None;
     }
+    // Scaled: for a tiny notch angle tan(theta/2) itself
+    // landed on the subnormal grid and the formed
+    // product went deeper, although H^2.5 restores
+    // range; below 1e-6 degrees tan(theta/2) equals
+    // theta pi / 360 to far below f64 precision, so
+    // that form rides as scaled factors (proof 29).
+    if notch_angle_deg < 1.0e-6 {
+        return ok23(scaled_prod_div23(
+            &[
+                8.0,
+                discharge_coeff,
+                (2.0 * STANDARD_GRAVITY23).sqrt(),
+                notch_angle_deg,
+                std::f64::consts::PI,
+                head_m.powf(2.5),
+            ],
+            &[15.0, 360.0],
+        ));
+    }
     let half = (notch_angle_deg.to_radians() / 2.0).tan();
-    ok23(
-        (8.0 / 15.0)
-            * discharge_coeff
-            * (2.0 * STANDARD_GRAVITY23).sqrt()
-            * half
-            * head_m.powf(2.5),
-    )
+    ok23(scaled_prod_div23(
+        &[
+            8.0,
+            discharge_coeff,
+            (2.0 * STANDARD_GRAVITY23).sqrt(),
+            half,
+            head_m.powf(2.5),
+        ],
+        &[15.0],
+    ))
 }
 
 /// Elastic water-hammer wave speed in a thin-walled pipe:
@@ -1022,7 +1066,12 @@ pub fn joukowsky_pressure_rise23(
     {
         return None;
     }
-    ok23(density_kg_m3 * wave_speed_m_s * velocity_change_m_s)
+    // Scaled: rho a landed subnormal although delta_v
+    // restores range (proof 29).
+    ok23(scaled_prod_div23(
+        &[density_kg_m3, wave_speed_m_s, velocity_change_m_s],
+        &[],
+    ))
 }
 
 /// Joukowsky head surge `a delta_v / g`, metres.
@@ -1082,10 +1131,17 @@ pub fn capillary_rise23(
     {
         return None;
     }
-    ok23(
-        2.0 * surface_tension_n_m * contact_angle_deg.to_radians().cos()
-            / (density_kg_m3 * STANDARD_GRAVITY23 * tube_radius_m),
-    )
+    // Scaled: the formed denominator rho g r landed
+    // deep subnormal although the equally tiny
+    // numerator makes the rise representable (proof 29).
+    ok23(scaled_prod_div23(
+        &[
+            2.0,
+            surface_tension_n_m,
+            contact_angle_deg.to_radians().cos(),
+        ],
+        &[density_kg_m3, STANDARD_GRAVITY23, tube_radius_m],
+    ))
 }
 
 /// Quadratic-drag terminal velocity of a sphere:
@@ -1104,11 +1160,17 @@ pub fn terminal_velocity_sphere23(
     {
         return None;
     }
-    ok23(
-        (4.0 * STANDARD_GRAVITY23 * diameter_m * (particle_density_kg_m3 - fluid_density_kg_m3)
-            / (3.0 * drag_coeff * fluid_density_kg_m3))
-            .sqrt(),
-    )
+    // Sqrt of scaled sides: the formed denominator
+    // underflowed to a false inf although the root of
+    // the ratio is representable (proof 29).
+    ok23(scaled_prod_div23(
+        &[
+            (4.0 * STANDARD_GRAVITY23).sqrt(),
+            diameter_m.sqrt(),
+            (particle_density_kg_m3 - fluid_density_kg_m3).sqrt(),
+        ],
+        &[3.0f64.sqrt(), drag_coeff.sqrt(), fluid_density_kg_m3.sqrt()],
+    ))
 }
 
 /// Cavitation number `(p - p_vapour) / (rho v^2 / 2)`.
@@ -1120,11 +1182,19 @@ pub fn cavitation_number23(
 ) -> Option<f64> {
     if !nonnegative23(pressure_pa, 1.0e12)
         || !nonnegative23(vapour_pressure_pa, 1.0e12)
+        || !positive23(density_kg_m3, 1.0e6)
         || !positive23(velocity_m_s, 1.0e6)
     {
         return None;
     }
-    ok23((pressure_pa - vapour_pressure_pa) / dynamic_pressure23(density_kg_m3, velocity_m_s)?)
+    // Scaled directly, not via the dynamic pressure:
+    // that underflowed to a false zero denominator
+    // although 2 dp / (rho v^2) is representable
+    // (proof 29).
+    ok23(scaled_prod_div23(
+        &[2.0, pressure_pa - vapour_pressure_pa],
+        &[density_kg_m3, velocity_m_s, velocity_m_s],
+    ))
 }
 
 /// Peclet number for plug-flow dispersion, `v L / D_ax`.
@@ -1135,7 +1205,12 @@ pub fn peclet_number23(velocity_m_s: f64, length_m: f64, dispersion_m2_s: f64) -
     {
         return None;
     }
-    ok23(velocity_m_s * length_m / dispersion_m2_s)
+    // Scaled: v L landed deep subnormal although
+    // 1/D restores range (proof 29).
+    ok23(scaled_prod_div23(
+        &[velocity_m_s, length_m],
+        &[dispersion_m2_s],
+    ))
 }
 
 // ---------------------------------------------------------------------
@@ -1162,7 +1237,16 @@ pub fn diffusion_rms_displacement23(
     if !nonnegative23(diffusivity_m2_s, 1.0e3) || !nonnegative23(elapsed_secs, 1.0e15) {
         return None;
     }
-    ok23((2.0 * d * diffusivity_m2_s * elapsed_secs).sqrt())
+    // Sqrt of scaled sides: 2 d D t landed deep
+    // subnormal although its root is normal (proof 29).
+    ok23(scaled_prod_div23(
+        &[
+            (2.0 * d).sqrt(),
+            diffusivity_m2_s.sqrt(),
+            elapsed_secs.sqrt(),
+        ],
+        &[],
+    ))
 }
 
 /// Characteristic diffusion time over a length in one
@@ -1201,10 +1285,18 @@ pub fn stokes_einstein_diffusivity23(
     {
         return None;
     }
-    ok23(
-        BOLTZMANN23 * temperature_k
-            / (6.0 * std::f64::consts::PI * dynamic_viscosity_pa_s * particle_radius_m),
-    )
+    // Scaled: k_B T and 6 pi mu r both underflowed
+    // (0/0 refusal) although the diffusivity is
+    // representable (proof 29).
+    ok23(scaled_prod_div23(
+        &[BOLTZMANN23, temperature_k],
+        &[
+            6.0,
+            std::f64::consts::PI,
+            dynamic_viscosity_pa_s,
+            particle_radius_m,
+        ],
+    ))
 }
 
 /// Hydrodynamic radius implied by a measured diffusivity,
@@ -1220,10 +1312,18 @@ pub fn hydrodynamic_radius23(
     {
         return None;
     }
-    ok23(
-        BOLTZMANN23 * temperature_k
-            / (6.0 * std::f64::consts::PI * dynamic_viscosity_pa_s * diffusivity_m2_s),
-    )
+    // Scaled: k_B T and 6 pi mu D both underflowed
+    // (0/0 refusal) although the radius is
+    // representable (proof 29).
+    ok23(scaled_prod_div23(
+        &[BOLTZMANN23, temperature_k],
+        &[
+            6.0,
+            std::f64::consts::PI,
+            dynamic_viscosity_pa_s,
+            diffusivity_m2_s,
+        ],
+    ))
 }
 
 /// Rotational diffusivity of a sphere,
@@ -1239,15 +1339,20 @@ pub fn rotational_diffusivity23(
     {
         return None;
     }
-    // Sequential division: r^3 underflows for tiny r.
-    ok23(
-        BOLTZMANN23 * temperature_k
-            / (8.0 * std::f64::consts::PI)
-            / dynamic_viscosity_pa_s
-            / particle_radius_m
-            / particle_radius_m
-            / particle_radius_m,
-    )
+    // Scaled with r^3 expanded: k_B T underflowed to a
+    // false zero although mu r^3 restores range
+    // (proof 29).
+    ok23(scaled_prod_div23(
+        &[BOLTZMANN23, temperature_k],
+        &[
+            8.0,
+            std::f64::consts::PI,
+            dynamic_viscosity_pa_s,
+            particle_radius_m,
+            particle_radius_m,
+            particle_radius_m,
+        ],
+    ))
 }
 
 /// Rotational correlation time `1 / (6 D_r)`, seconds.
@@ -1271,7 +1376,12 @@ pub fn membrane_permeability23(
     {
         return None;
     }
-    ok23(partition_coeff * membrane_diffusivity_m2_s / thickness_m)
+    // Scaled: K D_m landed deep subnormal although
+    // 1/thickness restores range (proof 29).
+    ok23(scaled_prod_div23(
+        &[partition_coeff, membrane_diffusivity_m2_s],
+        &[thickness_m],
+    ))
 }
 
 /// Membrane flux `P delta_C`, mol/(m^2 s) for a molar
@@ -1298,7 +1408,12 @@ pub fn osmotic_pressure23(conc_mol_m3: f64, temperature_k: f64) -> Option<f64> {
     if !nonnegative23(conc_mol_m3, 1.0e9) || !positive23(temperature_k, 1.0e6) {
         return None;
     }
-    ok23(conc_mol_m3 * GAS_CONSTANT23 * temperature_k)
+    // Scaled: c R landed subnormal although T restores
+    // range (proof 29).
+    ok23(scaled_prod_div23(
+        &[conc_mol_m3, GAS_CONSTANT23, temperature_k],
+        &[],
+    ))
 }
 
 /// Dialysis half-time for a well-mixed volume exchanging
@@ -1311,7 +1426,13 @@ pub fn dialysis_half_time23(volume_m3: f64, permeability_m_s: f64, area_m2: f64)
     {
         return None;
     }
-    ok23(std::f64::consts::LN_2 * volume_m3 / (permeability_m_s * area_m2))
+    // Scaled: P A underflowed to a false zero
+    // denominator although ln2 V / (P A) is
+    // representable (proof 29).
+    ok23(scaled_prod_div23(
+        &[std::f64::consts::LN_2, volume_m3],
+        &[permeability_m_s, area_m2],
+    ))
 }
 
 /// Stokes sedimentation velocity
@@ -1330,13 +1451,20 @@ pub fn stokes_settling_velocity23(
     {
         return None;
     }
-    // Sequential: r^2 underflows to a false zero for tiny
-    // r against a tiny viscosity.
-    ok23(
-        2.0 * STANDARD_GRAVITY23 / 9.0 * particle_radius_m / dynamic_viscosity_pa_s
-            * (particle_density_kg_m3 - fluid_density_kg_m3)
-            * particle_radius_m,
-    )
+    // Scaled with r^2 expanded: the sequential form
+    // overflowed at the density gap although the final
+    // radius factor brings the velocity back into
+    // range (proof 29).
+    ok23(scaled_prod_div23(
+        &[
+            2.0,
+            STANDARD_GRAVITY23,
+            particle_radius_m,
+            particle_radius_m,
+            particle_density_kg_m3 - fluid_density_kg_m3,
+        ],
+        &[9.0, dynamic_viscosity_pa_s],
+    ))
 }
 
 /// Time to settle (or rise) a given height at the Stokes
@@ -1351,16 +1479,27 @@ pub fn settling_time23(
     if !nonnegative23(height_m, 1.0e9) {
         return None;
     }
-    let v = stokes_settling_velocity23(
-        particle_radius_m,
-        particle_density_kg_m3,
-        fluid_density_kg_m3,
-        dynamic_viscosity_pa_s,
-    )?;
-    if v == 0.0 {
+    if !positive23(particle_radius_m, 1.0)
+        || !positive23(particle_density_kg_m3, 1.0e7)
+        || !positive23(fluid_density_kg_m3, 1.0e6)
+        || !positive23(dynamic_viscosity_pa_s, 1.0e6)
+        || particle_density_kg_m3 == fluid_density_kg_m3
+    {
         return None;
     }
-    ok23(height_m / v.abs())
+    // Scaled directly, not via the Stokes velocity:
+    // that can over/underflow although the settling
+    // time itself is representable (proof 29).
+    ok23(scaled_prod_div23(
+        &[height_m, 9.0, dynamic_viscosity_pa_s],
+        &[
+            2.0,
+            STANDARD_GRAVITY23,
+            particle_radius_m,
+            particle_radius_m,
+            (particle_density_kg_m3 - fluid_density_kg_m3).abs(),
+        ],
+    ))
 }
 
 /// Relative centrifugal force (multiples of g) from rotor
@@ -1370,7 +1509,12 @@ pub fn centrifuge_rcf23(rotor_radius_cm: f64, rpm: f64) -> Option<f64> {
     if !positive23(rotor_radius_cm, 1.0e4) || !nonnegative23(rpm, 1.0e7) {
         return None;
     }
-    ok23(1.118e-5 * rotor_radius_cm * rpm * rpm)
+    // Scaled: 1.118e-5 r landed subnormal although
+    // rpm^2 restores range (proof 29).
+    ok23(scaled_prod_div23(
+        &[1.118e-5, rotor_radius_cm, rpm, rpm],
+        &[],
+    ))
 }
 
 /// Rotor speed in rpm for a target RCF at a radius in cm.
@@ -1405,7 +1549,18 @@ pub fn sedimentation_coefficient_svedberg23(
     {
         return None;
     }
-    ok23(velocity_m_s / (angular_velocity_rad_s * angular_velocity_rad_s * radius_m) / 1.0e-13)
+    // Scaled: omega^2 underflowed to a false zero
+    // denominator although the coefficient is
+    // representable (proof 29).
+    ok23(scaled_prod_div23(
+        &[velocity_m_s],
+        &[
+            angular_velocity_rad_s,
+            angular_velocity_rad_s,
+            radius_m,
+            1.0e-13,
+        ],
+    ))
 }
 
 /// Time to pellet from radius `r1` to `r2` for a particle
@@ -1449,7 +1604,12 @@ pub fn electrophoretic_mobility23(
     {
         return None;
     }
-    ok23(permittivity_f_m * zeta_potential_v / dynamic_viscosity_pa_s)
+    // Scaled: epsilon zeta landed deep subnormal
+    // although 1/mu restores range (proof 29).
+    ok23(scaled_prod_div23(
+        &[permittivity_f_m, zeta_potential_v],
+        &[dynamic_viscosity_pa_s],
+    ))
 }
 
 /// Migration time over a distance at mobility `mu` in a
@@ -1466,7 +1626,13 @@ pub fn electrophoresis_time23(
     {
         return None;
     }
-    ok23(distance_m / (mobility_m2_v_s * field_v_m).abs())
+    // Scaled: mu E landed deep subnormal although the
+    // equally tiny distance makes the time tame
+    // (proof 29).
+    ok23(scaled_prod_div23(
+        &[distance_m],
+        &[mobility_m2_v_s.abs(), field_v_m],
+    ))
 }
 
 /// Chromatographic retention factor `k' = (t_R - t_M)/t_M`.
@@ -1613,7 +1779,12 @@ pub fn column_void_volume23(radius_m: f64, length_m: f64, porosity: f64) -> Opti
     if !positive23(radius_m, 1.0e3) || !positive23(length_m, 1.0e6) || !positive23(porosity, 1.0) {
         return None;
     }
-    ok23(porosity * std::f64::consts::PI * radius_m * radius_m * length_m)
+    // Scaled: pi r^2 landed deep subnormal although
+    // the column length restores range (proof 29).
+    ok23(scaled_prod_div23(
+        &[porosity, std::f64::consts::PI, radius_m, radius_m, length_m],
+        &[],
+    ))
 }
 
 /// Gaussian peak height from area and standard deviation:
@@ -1697,14 +1868,18 @@ pub fn mean_free_path23(
     {
         return None;
     }
-    ok23(
-        BOLTZMANN23 * temperature_k
-            / (std::f64::consts::SQRT_2
-                * std::f64::consts::PI
-                * collision_diameter_m
-                * collision_diameter_m
-                * pressure_pa),
-    )
+    // Scaled: k_B T underflowed to a false zero
+    // although d^2 p restores range (proof 29).
+    ok23(scaled_prod_div23(
+        &[BOLTZMANN23, temperature_k],
+        &[
+            std::f64::consts::SQRT_2,
+            std::f64::consts::PI,
+            collision_diameter_m,
+            collision_diameter_m,
+            pressure_pa,
+        ],
+    ))
 }
 
 // ---------------------------------------------------------------------
