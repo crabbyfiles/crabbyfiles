@@ -42392,4 +42392,136 @@ mod proof223b_tests {
             "PNG eXIf CFAPattern sensing cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof305_png_exif_sensitivity_type_agreement() {
+        // SensitivityType states which sensitivity
+        // parameter the recorded sensitivity tags
+        // state: 1 standard output sensitivity
+        // (SOS), 2 recommended exposure index (REI),
+        // 3 ISO speed, 4 SOS and REI, 5 SOS and ISO
+        // speed, 6 REI and ISO speed, and 7 all
+        // three; 0 states unknown. Beside a stated
+        // type naming a set that excludes a stated
+        // StandardOutputSensitivity,
+        // RecommendedExposureIndex, or ISOSpeed tag,
+        // that tag states a parameter the type
+        // denies. Alone, beside a type naming it,
+        // and beside unknown, they state as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        // IFD0 states only the Exif pointer (at 26);
+        // the Exif entries state in tag order
+        // (SensitivityType, then the sensitivity
+        // tags), all inline.
+        let exif = |entries: &[(u16, u16, Vec<u8>)]| {
+            let mut built = Vec::new();
+            for (tag, ty, bytes) in entries {
+                let unit = if *ty == 3 { 2 } else { 4 };
+                let count = (bytes.len() / unit) as u32;
+                let mut field = [0u8; 4];
+                field[..bytes.len()].copy_from_slice(bytes);
+                built.push(entry(*tag, *ty, count, field));
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&1u16.to_le_bytes());
+            d.extend_from_slice(&entry(0x8769, 4, 1, 26u32.to_le_bytes()));
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&(built.len() as u16).to_le_bytes());
+            for e in &built {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            rgb(d)
+        };
+        let sens_type = |v: u16| (0x8830u16, 3u16, v.to_le_bytes().to_vec());
+        let sos = || (0x8831u16, 4u16, 100u32.to_le_bytes().to_vec());
+        let rei = || (0x8832u16, 4u16, 100u32.to_le_bytes().to_vec());
+        let iso = || (0x8833u16, 4u16, 100u32.to_le_bytes().to_vec());
+        for (png, label) in [
+            (exif(&[sos()]), "pin: SOS alone"),
+            (exif(&[rei()]), "pin: REI alone"),
+            (exif(&[iso()]), "pin: ISO speed alone"),
+            (exif(&[sens_type(1)]), "pin: SensitivityType SOS alone"),
+            (exif(&[sens_type(1), sos()]), "pin: type SOS with SOS"),
+            (exif(&[sens_type(2), rei()]), "pin: type REI with REI"),
+            (exif(&[sens_type(3), iso()]), "pin: type ISO with ISO"),
+            (
+                exif(&[sens_type(4), sos(), rei()]),
+                "pin: type SOS+REI with both",
+            ),
+            (
+                exif(&[sens_type(5), sos(), iso()]),
+                "pin: type SOS+ISO with both",
+            ),
+            (
+                exif(&[sens_type(6), rei(), iso()]),
+                "pin: type REI+ISO with both",
+            ),
+            (
+                exif(&[sens_type(7), sos(), rei(), iso()]),
+                "pin: type all three with all",
+            ),
+            (
+                exif(&[sens_type(0), sos(), rei(), iso()]),
+                "pin: type unknown with all",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (exif(&[sens_type(1), rei()]), "type SOS with REI"),
+            (exif(&[sens_type(1), iso()]), "type SOS with ISO"),
+            (exif(&[sens_type(2), sos()]), "type REI with SOS"),
+            (exif(&[sens_type(2), iso()]), "type REI with ISO"),
+            (exif(&[sens_type(3), sos()]), "type ISO with SOS"),
+            (exif(&[sens_type(3), rei()]), "type ISO with REI"),
+            (exif(&[sens_type(4), iso()]), "type SOS+REI with ISO"),
+            (exif(&[sens_type(5), rei()]), "type SOS+ISO with REI"),
+            (exif(&[sens_type(6), sos()]), "type REI+ISO with SOS"),
+            (
+                exif(&[sens_type(1), sos(), rei()]),
+                "type SOS with SOS and REI",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf SensitivityType agreement cases wrong: {bad:?}"
+        );
+    }
 }
