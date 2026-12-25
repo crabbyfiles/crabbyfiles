@@ -330,6 +330,8 @@ pub(crate) fn path_alias_key(path: &str) -> String {
                 | '\u{20d0}'..='\u{20ff}'
                 | '\u{fe20}'..='\u{fe2f}' => {}
                 '\u{df}' => out.push_str("ss"),
+                '\u{3c2}' => out.push('\u{3c3}'),
+                '\u{131}' => out.push('i'),
                 '\u{e6}' => out.push_str("ae"),
                 '\u{153}' => out.push_str("oe"),
                 '\u{133}' => out.push_str("ij"),
@@ -406,6 +408,44 @@ pub fn manifest_path_ok(path: &str) -> bool {
         .any(|c| c.is_control() || crate::is_format_char(c))
     {
         return false;
+    }
+    // Alias folding covers Latin precomposed/combining only.
+    // A path carrying combining marks, or precomposed letters
+    // outside that coverage (Greek/Cyrillic tonos/breve etc.),
+    // can alias a differently-spelled twin on a
+    // normalization-insensitive filesystem while folding to a
+    // distinct key here: fail closed instead of verifying
+    // both spellings as distinct files.
+    if path.chars().any(|c| {
+        matches!(c, '\u{300}'..='\u{36f}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}' | '\u{fe20}'..='\u{fe2f}')
+            || (c as u32) >= 0x370 && (c as u32) <= 0x52f && c.is_alphabetic()
+    }) {
+        // Combining marks after a Latin base are folded
+        // correctly; only refuse when a non-Latin letter is
+        // present or a mark follows a non-Latin base. The
+        // simple rule above would refuse plain Greek names,
+        // so refine: refuse only if any combining mark is
+        // present alongside a non-Latin letter, or the path
+        // mixes precomposed non-Latin letters that have
+        // canonical decompositions we cannot fold. Plain
+        // non-Latin names without marks are accepted.
+        let has_mark = path.chars().any(|c| {
+            matches!(c, '\u{300}'..='\u{36f}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}' | '\u{fe20}'..='\u{fe2f}')
+        });
+        let has_non_latin = path
+            .chars()
+            .any(|c| (0x370..=0x52f).contains(&(c as u32)) && c.is_alphabetic());
+        if has_mark && has_non_latin {
+            return false;
+        }
+        // Precomposed Greek/Cyrillic letters with canonical
+        // decompositions (tonos/dialytika/breve families):
+        // their decomposed twins fold differently here.
+        if path.chars().any(|c| {
+            matches!(c, '\u{386}' | '\u{388}'..='\u{38a}' | '\u{38c}' | '\u{38e}'..='\u{390}' | '\u{3ac}'..='\u{3b0}' | '\u{3ca}'..='\u{3d7}' | '\u{400}'..='\u{40f}' | '\u{419}' | '\u{439}' | '\u{450}'..='\u{45f}')
+        }) {
+            return false;
+        }
     }
     // No empty, `.` or `..` components, no trailing dot/space
     // (Windows strips them, aliasing another file), no reserved
@@ -521,6 +561,7 @@ pub struct ManifestDiff {
     /// Counts stay exact for the examined entries; the diff
     /// as a whole is partial and must not read as clean.
     pub truncated: bool,
+    pub identity_blockers: Vec<String>,
 }
 
 impl ManifestDiff {
@@ -532,6 +573,7 @@ impl ManifestDiff {
             && self.duplicate_count == 0
             && self.invalid_count == 0
             && self.ancestor_count == 0
+            && self.identity_blockers.is_empty()
             && !self.truncated
     }
     pub fn summary(&self) -> String {
@@ -734,6 +776,32 @@ pub fn diff_manifests(older: &Manifest, newer: &Manifest) -> ManifestDiff {
         ancestor_collisions,
         ancestor_count,
         truncated,
+        identity_blockers: {
+            let mut blockers = Vec::new();
+            for (label, m) in [("older", older), ("newer", newer)] {
+                if m.snapshot_id.trim().is_empty() {
+                    blockers.push(format!("{label} manifest has an empty snapshot id"));
+                }
+                if !sane_point_time(m.created_unix, now_unix()) {
+                    blockers.push(format!(
+                        "{label} manifest creation time is insane or future-dated"
+                    ));
+                }
+                if m.entries.is_empty() {
+                    blockers.push(format!("{label} manifest is empty: no coverage proven"));
+                }
+            }
+            if !older.snapshot_id.trim().is_empty()
+                && older.snapshot_id == newer.snapshot_id
+                && older.created_unix != newer.created_unix
+            {
+                blockers.push(
+                    "both manifests claim the same snapshot id with different creation times"
+                        .to_string(),
+                );
+            }
+            blockers
+        },
     }
 }
 
@@ -765,6 +833,10 @@ pub struct VerifyReport {
     pub invalid_count: usize,
     pub ancestor_count: usize,
     pub extra_count: usize,
+    /// Manifest identity/coverage problems (empty id, insane
+    /// creation time, entries modified after creation):
+    /// clean requires none.
+    pub identity_blockers: Vec<String>,
     /// A report list was capped, or the manifest exceeded
     /// [`MAX_MANIFEST_ENTRIES`]: the verification is partial
     /// and must not read as clean.
@@ -784,6 +856,7 @@ impl VerifyReport {
             && self.invalid_count == 0
             && self.ancestor_count == 0
             && self.extra_count == 0
+            && self.identity_blockers.is_empty()
             && !self.truncated
     }
     pub fn summary(&self) -> String {
@@ -864,7 +937,27 @@ pub fn verify_manifest(manifest: &Manifest, actual: &BTreeMap<String, Vec<u8>>) 
     let (missing, missing_count) = capped_report_distinct(&missing);
     let (unverifiable, unverifiable_count) = capped_report_distinct(&unverifiable);
     let (extra, extra_count) = capped_report_distinct(&extra_refs);
-    let truncated = audit.report_truncated
+    let mut identity_blockers = Vec::new();
+    if manifest.snapshot_id.trim().is_empty() {
+        identity_blockers.push("manifest has an empty snapshot id".to_string());
+    }
+    if !sane_point_time(manifest.created_unix, now_unix()) {
+        identity_blockers.push("manifest creation time is insane or future-dated".to_string());
+    }
+    if manifest
+        .considered()
+        .iter()
+        .any(|e| e.modified_unix > manifest.created_unix.saturating_add(86_400))
+    {
+        identity_blockers.push("an entry was modified after the snapshot was created".to_string());
+    }
+    if manifest.entries.is_empty() {
+        identity_blockers.push("manifest is empty: no coverage proven".to_string());
+    }
+    // Bounded actual map: extras beyond the cap are partial.
+    let actual_truncated = actual.len() > MAX_MANIFEST_ENTRIES;
+    let truncated = actual_truncated
+        || audit.report_truncated
         || mismatched_count > mismatched.len()
         || missing_count > missing.len()
         || unverifiable_count > unverifiable.len()
@@ -885,6 +978,7 @@ pub fn verify_manifest(manifest: &Manifest, actual: &BTreeMap<String, Vec<u8>>) 
         invalid_count: audit.invalid_count,
         ancestor_count: audit.ancestor_count,
         extra_count,
+        identity_blockers,
         truncated,
     }
 }
@@ -945,18 +1039,41 @@ fn normalize_point_id(id: &str) -> String {
         }
         _ => lowered,
     };
-    let mut parts: Vec<&str> = Vec::new();
+    // GUID hyphenation is spelling, not identity.
+    let unbraced = {
+        let hexish = unbraced
+            .rsplit(':')
+            .next()
+            .unwrap_or("")
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || c == '-');
+        if hexish && unbraced.contains('-') {
+            unbraced.replace('-', "")
+        } else {
+            unbraced
+        }
+    };
+    let mut parts: Vec<String> = Vec::new();
     for part in unbraced.split('/') {
+        // Windows strips trailing dots/spaces per component.
+        let part = part.trim_end_matches(['.', ' ']);
         if part.is_empty() || part == "." {
             continue;
         }
-        parts.push(part);
+        if part == ".." {
+            // Lexical parent resolution: /a/../a/x is /a/x.
+            parts.pop();
+            continue;
+        }
+        parts.push(part.to_string());
     }
     let mut out = parts.join("/");
     if unbraced.starts_with('/') {
         out.insert(0, '/');
     }
-    out
+    // Accent/case alias folding (NFC vs NFD spellings of the
+    // same point must collide).
+    path_alias_key(&out)
 }
 
 fn normalize_provider_id(provider_id: &str) -> String {
@@ -994,6 +1111,24 @@ pub fn plan_retention(
             })
             .collect();
     }
+    // Bounded work: an unbounded point list or identity
+    // strings must not pin quadratic normalization. Over
+    // cap, keep everything (never prune from a partial view).
+    if points.len() > 65_536
+        || points
+            .iter()
+            .any(|p| p.id.len() > 4096 || p.provider_id.len() > 512)
+    {
+        return points
+            .iter()
+            .map(|p| RetentionDecision {
+                point_id: p.id.clone(),
+                provider_id: p.provider_id.clone(),
+                keep: true,
+                reason: "Retention input over examination cap; nothing pruned".into(),
+            })
+            .collect();
+    }
     let day = 86_400i64;
     // Index-based throughout: duplicate point ids each get their
     // own decision (reported, kept), never collapsed into one.
@@ -1025,6 +1160,10 @@ pub fn plan_retention(
         .filter(|(i, p)| {
             let normalized = normalize_point_id(&p.id);
             normalized.is_empty()
+                || provider_key[*i].is_empty()
+                || p.provider_id
+                    .chars()
+                    .any(|c| c.is_control() || crate::is_format_char(c))
                 || p.id.chars().any(|c| c.is_control())
                 || id_counts
                     .get(&(provider_key[*i].clone(), normalized))
@@ -1046,22 +1185,34 @@ pub fn plan_retention(
         let created = points[i].created_unix.unwrap();
         created >= SANE_POINT_TIME_FLOOR && created <= now_unix
     };
-    let mut newest_by_provider: std::collections::BTreeMap<&str, usize> =
+    // Newest *timestamp* per provider: every point tied for
+    // newest (or newest-verified) is kept; input order must
+    // not decide which twin is pruned.
+    let mut newest_by_provider: std::collections::BTreeMap<&str, i64> =
         std::collections::BTreeMap::new();
-    let mut newest_verified_by_provider: std::collections::BTreeMap<&str, usize> =
+    let mut newest_verified_by_provider: std::collections::BTreeMap<&str, i64> =
         std::collections::BTreeMap::new();
     for &i in &dated {
         if sane_dated(i) {
+            let created = points[i].created_unix.unwrap();
             newest_by_provider
                 .entry(provider_key[i].as_str())
-                .or_insert(i);
+                .or_insert(created);
             if points[i].verified {
                 newest_verified_by_provider
                     .entry(provider_key[i].as_str())
-                    .or_insert(i);
+                    .or_insert(created);
             }
         }
     }
+    let is_newest = |i: usize| {
+        newest_by_provider.get(provider_key[i].as_str()) == points[i].created_unix.as_ref()
+    };
+    let is_newest_verified = |i: usize| {
+        points[i].verified
+            && newest_verified_by_provider.get(provider_key[i].as_str())
+                == points[i].created_unix.as_ref()
+    };
     // Points kept by an overriding safety rule do not consume
     // keep_last rank or daily/weekly buckets: they must not
     // shrink the window for ordinary points.
@@ -1072,7 +1223,7 @@ pub fn plan_retention(
             || created > now_unix
             || created < SANE_POINT_TIME_FLOOR
             || matches!(point.kind, SnapshotKind::Manual | SnapshotKind::Unknown)
-            || newest_verified_by_provider.get(provider_key[i].as_str()) == Some(&i)
+            || is_newest_verified(i)
     };
     let mut eligible_rank: std::collections::BTreeMap<usize, usize> =
         std::collections::BTreeMap::new();
@@ -1119,12 +1270,12 @@ pub fn plan_retention(
                 true,
                 "Unknown-kind restore point (never prune what cannot be classified)".to_string(),
             )
-        } else if newest_by_provider.get(provider_key[idx].as_str()) == Some(&idx) {
+        } else if is_newest(idx) {
             (
                 true,
                 "Newest restore point for its provider (always kept)".to_string(),
             )
-        } else if newest_verified_by_provider.get(provider_key[idx].as_str()) == Some(&idx) {
+        } else if is_newest_verified(idx) {
             (
                 true,
                 "Newest verified restore point for its provider (always kept)".to_string(),
@@ -1193,6 +1344,12 @@ pub struct RestorePlan {
     pub steps: Vec<String>,
     pub files_to_restore: usize,
     pub files_to_remove: usize,
+    /// No current manifest: removals are unknown, and
+    /// `files_to_remove == 0` must not read as proven none.
+    pub removals_unknown: bool,
+    pub target_created_unix: i64,
+    pub current_snapshot_id: Option<String>,
+    pub current_created_unix: Option<i64>,
     pub bytes_to_write: u64,
     pub blockers: Vec<String>,
     pub executable: bool,
@@ -1422,6 +1579,23 @@ pub fn plan_restore(target: &Manifest, current: Option<&Manifest>) -> RestorePla
                 current_audit.malformed_count
             ));
         }
+        if !current.snapshot_id.trim().is_empty()
+            && current.snapshot_id == target.snapshot_id
+            && (current.created_unix != target.created_unix
+                || current.entries.len() != target.entries.len())
+        {
+            blockers.push(
+                "Target and current manifests claim the same snapshot id with different contents; which state is which cannot be verified".to_string(),
+            );
+        }
+        if sane_point_time(target.created_unix, now_unix())
+            && sane_point_time(current.created_unix, now_unix())
+            && target.created_unix > current.created_unix
+        {
+            blockers.push(
+                "Target snapshot is newer than the current-state manifest; restoring forward is not a rollback and the diff direction cannot be trusted".to_string(),
+            );
+        }
         if !cross_refused_aliases.is_empty() {
             blockers.push(
                 "Target and current manifests collide on alias or ancestor/descendant paths; those entries are refused until the collision is resolved"
@@ -1434,6 +1608,11 @@ pub fn plan_restore(target: &Manifest, current: Option<&Manifest>) -> RestorePla
         steps,
         files_to_restore,
         files_to_remove,
+        removals_unknown: current.is_none(),
+        target_created_unix: target.created_unix,
+        current_snapshot_id: current
+            .map(|c| sanitize_text(&c.snapshot_id.chars().take(256).collect::<String>())),
+        current_created_unix: current.map(|c| c.created_unix),
         bytes_to_write,
         blockers,
         executable: false,
@@ -1449,7 +1628,7 @@ mod tests {
     fn manifest(id: &str, files: &[(&str, &[u8], i64)]) -> Manifest {
         Manifest {
             snapshot_id: id.into(),
-            created_unix: 1_800_000_000,
+            created_unix: 1_700_000_000,
             entries: files
                 .iter()
                 .map(|(p, c, t)| ManifestEntry::from_contents(p, c, *t))
@@ -1804,7 +1983,7 @@ mod hostile_audit_tests {
     fn proof33_alias_and_path_format_depth() {
         let m = Manifest {
             snapshot_id: "s".into(),
-            created_unix: 1_800_000_000,
+            created_unix: 1_700_000_000,
             entries: vec![
                 entry("\u{101}.txt", 1, None),
                 entry("a\u{304}.txt", 1, None),
@@ -1827,12 +2006,12 @@ mod hostile_audit_tests {
         // Current-state malformed checksum + empty target id block.
         let target = Manifest {
             snapshot_id: String::new(),
-            created_unix: 1_800_000_000,
+            created_unix: 1_700_000_000,
             entries: vec![ManifestEntry::from_contents("a", b"x", 1)],
         };
         let mut current = Manifest {
             snapshot_id: "cur".into(),
-            created_unix: 1_800_000_000,
+            created_unix: 1_700_000_000,
             entries: vec![ManifestEntry::from_contents("a", b"x", 1)],
         };
         current.entries[0].sha256_hex = Some("ZZZ".into());
@@ -1998,7 +2177,7 @@ mod resume1_tests {
     fn refused_entries_not_counted_or_verified() {
         let mut m = Manifest {
             snapshot_id: "s".into(),
-            created_unix: 1_800_000_000,
+            created_unix: 1_700_000_000,
             entries: vec![
                 ManifestEntry::from_contents("../escape", b"evil", 1),
                 ManifestEntry::from_contents("ok", b"fine", 1),
@@ -2073,7 +2252,7 @@ mod resume2_tests {
     fn manifest(entries: Vec<ManifestEntry>) -> Manifest {
         Manifest {
             snapshot_id: "s".into(),
-            created_unix: 1_800_000_000,
+            created_unix: 1_700_000_000,
             entries,
         }
     }
@@ -2347,5 +2526,64 @@ mod resume2_tests {
         assert!(get("last-verified").reason.contains("verified"), "{d:?}");
         assert!(!get("older-verified").keep, "{d:?}");
         assert!(get("ts-verified").keep, "{d:?}");
+    }
+}
+
+#[cfg(test)]
+mod recovery4_tests {
+    use super::*;
+
+    fn pt(id: &str, provider: &str, created: i64) -> RestorePoint {
+        RestorePoint {
+            id: id.into(),
+            provider_id: provider.into(),
+            label: id.into(),
+            created_unix: Some(created),
+            created_label: String::new(),
+            kind: SnapshotKind::Scheduled,
+            size_bytes: None,
+            description: String::new(),
+            verified: true,
+            tags: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn retention_alias_ties_and_empty_provider_kept() {
+        let now = 1_800_000_000;
+        let old = now - 400 * 86_400;
+        // NFC/NFD + .. spellings of one point: both kept.
+        let points = vec![
+            pt("/Volumes/caf\u{e9}/2026-01-01", "tm", old),
+            pt("/Volumes/cafe\u{301}/../cafe\u{301}/2026-01-01", "tm", old),
+            pt("x", "", old),
+        ];
+        let decisions = plan_retention(&points, &RetentionPolicy::default(), now);
+        assert!(decisions.iter().all(|d| d.keep), "{decisions:?}");
+        // Newest tie beyond window: both kept.
+        let points = vec![pt("a", "tm", old), pt("b", "tm", old)];
+        let decisions = plan_retention(&points, &RetentionPolicy::default(), now);
+        assert!(decisions.iter().all(|d| d.keep), "{decisions:?}");
+    }
+
+    #[test]
+    fn verify_identity_and_restore_unknown_removals() {
+        let m = Manifest {
+            snapshot_id: String::new(),
+            created_unix: 1_700_000_000,
+            entries: vec![ManifestEntry::from_contents("a.txt", b"hi", 1_700_000_000)],
+        };
+        let mut actual = BTreeMap::new();
+        actual.insert("a.txt".to_string(), b"hi".to_vec());
+        let report = verify_manifest(&m, &actual);
+        assert!(!report.is_clean());
+        assert!(!report.identity_blockers.is_empty());
+        let plan = plan_restore(&m, None);
+        assert!(plan.removals_unknown);
+        assert_eq!(plan.files_to_remove, 0);
+        // Non-Latin decomposed alias path refused.
+        assert!(!manifest_path_ok("\u{3b1}\u{301}.txt"));
+        assert!(!manifest_path_ok("\u{3ac}.txt"));
+        assert!(manifest_path_ok("\u{3b1}.txt"));
     }
 }

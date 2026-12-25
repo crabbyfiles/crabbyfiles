@@ -2705,8 +2705,17 @@ fn theme_from(choice: ThemeChoice) -> Theme {
     }
 }
 
+fn write_stdout(text: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    if out.write_all(text.as_bytes()).is_err() || out.flush().is_err() {
+        // Broken pipe etc.: quiet nonzero, never a panic.
+        std::process::exit(1);
+    }
+}
+
 fn print_once(state: &RecoveryState) {
-    print!("{}", render_once(state));
+    write_stdout(&render_once(state));
 }
 
 /// One-shot report text. Every interpolated string is
@@ -2715,7 +2724,7 @@ fn print_once(state: &RecoveryState) {
 /// inject terminal escapes or flood the output.
 fn render_once(state: &RecoveryState) -> String {
     use std::fmt::Write as _;
-    let clean = |v: &str| echo_capped(&sanitize_text(v));
+    let clean = |v: &str| echo_capped(&sanitize_text(&v.chars().take(1024).collect::<String>()));
     let now = now_unix();
     let (score, reasons) = state.readiness(now);
     let mut out = String::new();
@@ -2735,7 +2744,7 @@ fn render_once(state: &RecoveryState) -> String {
         let _ = writeln!(out, "  - {}", clean(reason));
     }
     let _ = writeln!(out, "Providers:");
-    for p in &state.providers {
+    for p in state.providers.iter().take(1024) {
         let _ = writeln!(
             out,
             "  {:<28} {:<16} {}",
@@ -2745,7 +2754,7 @@ fn render_once(state: &RecoveryState) -> String {
         );
     }
     let _ = writeln!(out, "Restore points ({}):", state.points.len());
-    for point in &state.points {
+    for point in state.points.iter().take(1024) {
         let _ = writeln!(
             out,
             "  {:<34} {:<16} {:<22} {}",
@@ -2759,7 +2768,7 @@ fn render_once(state: &RecoveryState) -> String {
         );
     }
     let _ = writeln!(out, "Backups:");
-    for b in &state.backups {
+    for b in state.backups.iter().take(1024) {
         let dest = b
             .destination
             .as_deref()
@@ -2775,8 +2784,18 @@ fn render_once(state: &RecoveryState) -> String {
         );
     }
     let _ = writeln!(out, "Reset options (all disabled):");
-    for r in &state.reset_options {
+    for r in state.reset_options.iter().take(1024) {
         let _ = writeln!(out, "  {:<40} {}", clean(&r.title), clean(r.danger.label()));
+    }
+    if state.providers.len() > 1024
+        || state.points.len() > 1024
+        || state.backups.len() > 1024
+        || state.reset_options.len() > 1024
+    {
+        let _ = writeln!(
+            out,
+            "  ... and more (report capped at 1024 entries per section)"
+        );
     }
     let _ = writeln!(
         out,
@@ -2788,6 +2807,31 @@ fn render_once(state: &RecoveryState) -> String {
 /// Refuse a render destination that would be written through a symlink:
 /// the destination file itself and every existing parent component must
 /// be plain (macOS canonical /tmp, /var, /etc links exempt).
+#[cfg(unix)]
+fn current_uid() -> u32 {
+    // No libc dep: /proc/self/status Uid line on Linux;
+    // elsewhere fall back to u32::MAX so owner checks fail
+    // closed only where we cannot prove ownership... except
+    // that would refuse every render on macOS. Use the
+    // owner of $HOME as the practical identity there.
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                if let Some(uid) = rest.split_whitespace().next() {
+                    if let Ok(uid) = uid.parse() {
+                        return uid;
+                    }
+                }
+            }
+        }
+    }
+    use std::os::unix::fs::MetadataExt;
+    std::env::var_os("HOME")
+        .and_then(|h| std::fs::metadata(h).ok())
+        .map(|m| m.uid())
+        .unwrap_or(u32::MAX)
+}
+
 fn check_render_destination(path: &std::path::Path) -> Result<bool, String> {
     // Absolute only: a relative destination resolves under
     // whatever cwd the app was launched from, so a flag/env
@@ -2828,6 +2872,15 @@ fn check_render_destination(path: &std::path::Path) -> Result<bool, String> {
                         echo_capped(&path.display().to_string())
                     ));
                 }
+                // Foreign-owned or group/world-accessible
+                // destination: truncating it would leave the
+                // screenshot readable/replaceable by others.
+                if meta.uid() != current_uid() {
+                    return Err(format!(
+                        "refusing render destination not owned by the current user: {}",
+                        echo_capped(&path.display().to_string())
+                    ));
+                }
             }
             true
         }
@@ -2839,6 +2892,23 @@ fn check_render_destination(path: &std::path::Path) -> Result<bool, String> {
             ))
         }
     };
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = std::fs::metadata(parent) {
+            if meta.is_dir() && (meta.uid() != current_uid() || meta.mode() & 0o002 != 0) {
+                // /tmp-style sticky world-writable parents are
+                // the standard screenshot location; sticky bit
+                // prevents replacement by others.
+                if meta.mode() & 0o1000 == 0 {
+                    return Err(format!(
+                        "refusing render parent not owned by the current user or world-writable: {}",
+                        echo_capped(&parent.display().to_string())
+                    ));
+                }
+            }
+        }
+    }
     let mut cur = path.parent();
     while let Some(dir) = cur {
         if dir.as_os_str().is_empty() {
@@ -2906,59 +2976,79 @@ fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
             std::fs::create_dir_all(parent).map_err(|e| format!("create render parent: {e}"))?;
         }
     }
-    let existed = check_render_destination(dest)?;
-    // Open with O_NOFOLLOW and write via the fd: a destination
-    // swapped for a symlink after the check is refused by the
-    // open itself, not written through. (Parent-component swap
-    // in the same window remains a named residual race.)
+    check_render_destination(dest)?;
+    // Atomic: unique 0600 temp in the same directory +
+    // fsync + rename + parent fsync. A crash/disk-full
+    // mid-write never destroys the previous PNG or leaves a
+    // partial file at the destination, and success is not
+    // reported for a directory entry that may vanish.
     use std::io::Write;
-    let mut opts = std::fs::OpenOptions::new();
-    // No truncate at open: identity (regular, singly-linked) is
-    // verified on the fd first, then set_len(0). Truncating at
-    // open destroyed a hardlink alias swapped in after the
-    // path check before any recheck could refuse. O_NONBLOCK
-    // keeps a swapped-in FIFO from hanging the open.
-    // A newly created screenshot is 0600: it can show
-    // restore-point labels and backup destinations.
-    opts.write(true).create(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        const FLAGS: i32 = 0o400000 | 0o4000;
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        const FLAGS: i32 = 0x0100 | 0x0004;
-        opts.custom_flags(FLAGS).mode(0o600);
-    }
-    let mut file = opts
-        .open(dest)
-        .map_err(|e| format!("write screenshot png: {e}"))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("cannot inspect opened render destination: {e}"))?;
-    if !meta.is_file() {
-        return Err("refusing non-regular render destination".into());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.nlink() > 1 {
-            return Err("refusing hard-linked render destination".into());
+    let parent = dest.parent().unwrap_or_else(|| std::path::Path::new("/"));
+    let stem = dest
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "render".into());
+    let mut temp_path = None;
+    let mut file = None;
+    for attempt in 0..64u32 {
+        let candidate = parent.join(format!(
+            ".{stem}.crabby-render-{}-{attempt}.tmp",
+            std::process::id()
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
-        if !existed {
-            // Guarantee 0600 regardless of umask (mode() at
-            // open is masked by it).
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| format!("write screenshot png: {e}"))?;
+        match opts.open(&candidate) {
+            Ok(f) => {
+                temp_path = Some(candidate);
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("write screenshot png: {e}")),
         }
     }
-    file.set_len(0)
-        .map_err(|e| format!("write screenshot png: {e}"))?;
-    file.write_all(png)
-        .map_err(|e| format!("write screenshot png: {e}"))?;
-    file.sync_all()
-        .map_err(|e| format!("write screenshot png: {e}"))
+    let (temp_path, mut file) = match (temp_path, file) {
+        (Some(t), Some(f)) => (t, f),
+        _ => return Err("write screenshot png: could not create temp file".into()),
+    };
+    let cleanup = |temp: &std::path::Path| {
+        let _ = std::fs::remove_file(temp);
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+            cleanup(&temp_path);
+            return Err(format!("write screenshot png: {e}"));
+        }
+    }
+    if let Err(e) = file.write_all(png).and_then(|_| file.sync_all()) {
+        cleanup(&temp_path);
+        return Err(format!("write screenshot png: {e}"));
+    }
+    drop(file);
+    // Re-validate destination identity immediately before
+    // rename (symlink/hardlink/owner/mode planted meanwhile).
+    if let Err(e) = check_render_destination(dest) {
+        cleanup(&temp_path);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&temp_path, dest) {
+        cleanup(&temp_path);
+        return Err(format!("write screenshot png: {e}"));
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
 }
 
 fn render_png(app: &App, text: &Text, path: &str) {
@@ -2968,9 +3058,10 @@ fn render_png(app: &App, text: &Text, path: &str) {
     let png = encode_png_argb(fb.pixels(), w, h);
     if let Err(e) = write_render_png(path, &png) {
         eprintln!("crabby-recovery: {}", echo_capped(&e));
-        std::process::exit(2);
+        // I/O failure is exit 1; 2 is reserved for usage.
+        std::process::exit(1);
     }
-    println!("rendered {} ({w}x{h})", echo_capped(path));
+    write_stdout(&format!("rendered {} ({w}x{h})\n", echo_capped(path)));
 }
 
 /// Validated environment overrides. An invalid env value is a
@@ -3027,13 +3118,26 @@ fn validate_modes_and_env(
     cmdline_env: Option<std::ffi::OsString>,
     prefs_env_invalid: bool,
 ) -> Result<EnvOverrides, String> {
-    if prefs_env_invalid {
+    // --help is never blocked by environment state.
+    if args.help {
+        return Ok(EnvOverrides::default());
+    }
+    let rendering = args.render.is_some() || render_env.is_some();
+    let one_shot = args.boot_status || args.export_csv || args.once || args.json;
+    if prefs_env_invalid && !rendering && !one_shot {
         return Err(
             "CRABBY_RECOVERY_PREFS must be an absolute path ending in /prefs.txt (try --help)"
                 .into(),
         );
     }
     let mut env = EnvOverrides::default();
+    // Theme/locale env only matter to GUI/render; cmdline env
+    // only to --boot-status. Irrelevant env must not block a
+    // mode that never consumes it, and a consumed-but-invalid
+    // value still errors in its mode.
+    let theme_env = if one_shot { None } else { theme_env };
+    let locale_env = if one_shot { None } else { locale_env };
+    let cmdline_env = if args.boot_status { cmdline_env } else { None };
     if let Some(v) = env_string("CRABBY_RECOVERY_THEME", theme_env)? {
         env.theme = Some(parse_theme(&v).ok_or_else(|| {
             format!(
@@ -3065,6 +3169,14 @@ fn validate_modes_and_env(
     }
     if let Some(path) = &args.render {
         validate_render_path(path)?;
+        if let Some(env_path) = &env.render {
+            if env_path != path {
+                return Err(
+                    "CRABBY_RECOVERY_RENDER and --render name different destinations (try --help)"
+                        .into(),
+                );
+            }
+        }
     }
     // --dialog is a screenshot/QA affordance: it requires a
     // render (CLI or env), never a bare GUI launch with a
@@ -3105,7 +3217,7 @@ fn main() {
         }
     };
     if args.help {
-        print!("{HELP}");
+        write_stdout(HELP);
         return;
     }
     if args.boot_status {
@@ -3127,9 +3239,9 @@ fn main() {
             )),
         };
         if args.boot_status_json {
-            print!("{}", status.render_json());
+            write_stdout(&status.render_json());
         } else {
-            print!("{}", status.render_text());
+            write_stdout(&status.render_text());
         }
         std::process::exit(status.mode.exit_code());
     }
@@ -3139,7 +3251,7 @@ fn main() {
         } else {
             scan_system()
         };
-        print!("{}", export_inventory_csv(&state));
+        write_stdout(&export_inventory_csv(&state));
         return;
     }
     if args.once || args.json {
@@ -3158,7 +3270,7 @@ fn main() {
                 &AgentRequest::new("recovery.summary"),
                 &mut audit,
             );
-            println!("{}", resp.data.to_string());
+            write_stdout(&format!("{}\n", resp.data.to_string()));
         } else {
             print_once(&state);
         }
@@ -3167,7 +3279,9 @@ fn main() {
     // --render is hermetic: saved prefs never change a screenshot;
     // explicit --theme/--section/--locale (or theme env) still win.
     let rendering = args.render.is_some() || env.render.is_some();
-    let prefs = if rendering {
+    // Render and demo are hermetic: real prefs never change
+    // a screenshot or a QA session (demo already never saved).
+    let prefs = if rendering || args.demo {
         Prefs::default()
     } else {
         Prefs::load()
@@ -3200,12 +3314,17 @@ fn main() {
                 app.focus = Field::Phrase;
             }
             "drive" => app.dialog = Some(Dialog::Drive),
-            "reset" => {
-                if let Some(first) = app.state.reset_options.first() {
-                    app.dialog = Some(Dialog::Reset(first.id.clone()));
+            "reset" => match app.state.reset_options.first() {
+                Some(first) => app.dialog = Some(Dialog::Reset(first.id.clone())),
+                None => {
+                    eprintln!("crabby-recovery: --dialog reset but no reset options exist");
+                    std::process::exit(1);
                 }
+            },
+            other => {
+                eprintln!("crabby-recovery: unknown --dialog {}", echo_capped(other));
+                std::process::exit(2);
             }
-            _ => {}
         }
     }
     let text = Text::load();
@@ -3260,11 +3379,18 @@ fn main() {
                         },
                         extra: prefs.extra.clone(),
                     };
-                    if let Err(e) = to_save.save() {
-                        eprintln!(
-                            "crabby-recovery: could not save preferences: {}",
-                            echo_capped(&e)
-                        );
+                    // Save only on actual change: an
+                    // open-and-close must not clobber a
+                    // corrupt/future/concurrent prefs file
+                    // with the startup snapshot.
+                    if to_save != prefs {
+                        if let Err(e) = to_save.save() {
+                            eprintln!(
+                                "crabby-recovery: could not save preferences: {}",
+                                echo_capped(&e)
+                            );
+                            std::process::exit(1);
+                        }
                     }
                 }
                 break;
@@ -3564,7 +3690,16 @@ mod hardening_tests {
         assert!(validate_modes_and_env(&gui, None, os("banana"), None, None, false).is_err());
         assert!(validate_modes_and_env(&gui, None, None, os("xx"), None, false).is_err());
         assert!(validate_modes_and_env(&gui, os(""), None, None, None, false).is_err());
-        assert!(validate_modes_and_env(&gui, None, None, None, os(""), false).is_err());
+        // Cmdline env is irrelevant outside --boot-status: it
+        // must not block a GUI launch, but errors in its mode.
+        assert!(validate_modes_and_env(&gui, None, None, None, os(""), false).is_ok());
+        let mut boot = Args::default();
+        boot.boot_status = true;
+        assert!(validate_modes_and_env(&boot, None, None, None, os(""), false).is_err());
+        // --help is never blocked by env state.
+        let mut help = Args::default();
+        help.help = true;
+        assert!(validate_modes_and_env(&help, os(""), os("banana"), None, None, true).is_ok());
         assert!(validate_modes_and_env(&gui, None, None, None, None, true).is_err());
         let env = validate_modes_and_env(&gui, None, os("dark"), os("fr"), None, false).unwrap();
         assert_eq!(env.theme, Some(ThemeChoice::Dark));
