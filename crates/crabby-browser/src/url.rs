@@ -351,6 +351,64 @@ fn mathematical_alphanumeric_ascii(c: char) -> Option<char> {
         .map(|(first, _, base)| (base + (cp - first) as u8) as char)
 }
 
+/// The plain ASCII letter a modifier letter maps to
+/// under UTS46, or `None`: the spacing modifiers
+/// (U+02B0..=U+02E3), phonetic-extension modifier
+/// capitals/smalls and subscript i/r/u/v
+/// (U+1D2C..=U+1D65), and modifier small c/f/z
+/// (U+1D9C, U+1DA0, U+1DBB). Only the forms whose
+/// compatibility decomposition is a single ASCII
+/// letter are listed (capitals keep their case;
+/// callers lowercase); neighbours such as U+1D2F map
+/// to non-ASCII and stay unmapped.
+fn modifier_letter_ascii(c: char) -> Option<char> {
+    Some(match c {
+        '\u{2b0}' => 'h',
+        '\u{2b2}' => 'j',
+        '\u{2b3}' | '\u{1d63}' => 'r',
+        '\u{2b7}' => 'w',
+        '\u{2b8}' => 'y',
+        '\u{2e1}' => 'l',
+        '\u{2e2}' => 's',
+        '\u{2e3}' => 'x',
+        '\u{1d2c}' => 'A',
+        '\u{1d2e}' => 'B',
+        '\u{1d30}' => 'D',
+        '\u{1d31}' => 'E',
+        '\u{1d33}' => 'G',
+        '\u{1d34}' => 'H',
+        '\u{1d35}' => 'I',
+        '\u{1d36}' => 'J',
+        '\u{1d37}' => 'K',
+        '\u{1d38}' => 'L',
+        '\u{1d39}' => 'M',
+        '\u{1d3a}' => 'N',
+        '\u{1d3c}' => 'O',
+        '\u{1d3e}' => 'P',
+        '\u{1d3f}' => 'R',
+        '\u{1d40}' => 'T',
+        '\u{1d41}' => 'U',
+        '\u{1d42}' => 'W',
+        '\u{1d43}' => 'a',
+        '\u{1d47}' => 'b',
+        '\u{1d48}' => 'd',
+        '\u{1d49}' => 'e',
+        '\u{1d4d}' => 'g',
+        '\u{1d4f}' => 'k',
+        '\u{1d50}' => 'm',
+        '\u{1d52}' => 'o',
+        '\u{1d56}' => 'p',
+        '\u{1d57}' => 't',
+        '\u{1d58}' | '\u{1d64}' => 'u',
+        '\u{1d5b}' | '\u{1d65}' => 'v',
+        '\u{1d62}' => 'i',
+        '\u{1d9c}' => 'c',
+        '\u{1da0}' => 'f',
+        '\u{1dbb}' => 'z',
+        _ => return None,
+    })
+}
+
 /// Decode one host spelling the WHATWG way: percent-decode
 /// once (UTF-8), then apply the UTS46 compatibility maps
 /// domain-to-ASCII performs before IDNA/IP parsing:
@@ -371,8 +429,12 @@ fn mathematical_alphanumeric_ascii(c: char) -> Option<char> {
 /// unmapped), and the Latin ligatures (U+FB00..=U+FB06,
 /// expanding to two-to-three ASCII letters; the
 /// Armenian/Hebrew presentation forms after them map to
-/// non-ASCII and stay unmapped), so such a spelling is
-/// the same host as the plain form (enclosed/script
+/// non-ASCII and stay unmapped), and the modifier
+/// letters whose compatibility form is a single ASCII
+/// letter (spacing modifiers, phonetic-extension
+/// modifier capitals/smalls, subscript i/r/u/v), so
+/// such a spelling is the same host as the plain form
+/// (enclosed/script
 /// loopback included),
 /// never a distinct origin. Forms UTS46 maps to
 /// non-alphanumeric ASCII (parenthesized letters to
@@ -478,7 +540,7 @@ fn decode_host_spelling(host: &str) -> Option<String> {
                 const LIGATURES: [&str; 7] = ["ff", "fi", "fl", "ffi", "ffl", "st", "st"];
                 mapped.push_str(LIGATURES[(c as u32 - 0xfb00) as usize]);
             }
-            c => match mathematical_alphanumeric_ascii(c) {
+            c => match mathematical_alphanumeric_ascii(c).or_else(|| modifier_letter_ascii(c)) {
                 Some(ascii) => mapped.push(ascii),
                 None => mapped.push(c),
             },
@@ -3033,5 +3095,118 @@ mod tests {
                 ""
             );
         }
+    }
+
+    #[test]
+    fn modifier_letter_host_spellings_canonicalize() {
+        // Next UTS46 class after Latin ligatures: the
+        // modifier letters (spacing modifiers, phonetic
+        // extension capitals/smalls, and the subscript
+        // i/r/u/v) that map to plain ASCII in
+        // domain-to-ASCII, so they are the same host as
+        // the ASCII spelling, never a distinct origin --
+        // and modifier-spelled localhost is loopback, not
+        // a public domain. (Verified against Node's
+        // WHATWG URL parser, codepoint by codepoint;
+        // neighbours such as U+1D2F map to non-ASCII and
+        // stay unmapped.)
+        for (raw, host) in [
+            ("\u{2b0}", "h"),
+            ("\u{2b2}", "j"),
+            ("\u{2b3}", "r"),
+            ("\u{2b7}", "w"),
+            ("\u{2b8}", "y"),
+            ("\u{2e1}", "l"),
+            ("\u{2e2}", "s"),
+            ("\u{2e3}", "x"),
+            ("\u{1d2c}", "a"),
+            ("\u{1d2e}", "b"),
+            ("\u{1d30}", "d"),
+            ("\u{1d31}", "e"),
+            ("\u{1d33}", "g"),
+            ("\u{1d34}", "h"),
+            ("\u{1d35}", "i"),
+            ("\u{1d36}", "j"),
+            ("\u{1d37}", "k"),
+            ("\u{1d38}", "l"),
+            ("\u{1d39}", "m"),
+            ("\u{1d3a}", "n"),
+            ("\u{1d3c}", "o"),
+            ("\u{1d3e}", "p"),
+            ("\u{1d3f}", "r"),
+            ("\u{1d40}", "t"),
+            ("\u{1d41}", "u"),
+            ("\u{1d42}", "w"),
+            ("\u{1d43}", "a"),
+            ("\u{1d47}", "b"),
+            ("\u{1d48}", "d"),
+            ("\u{1d49}", "e"),
+            ("\u{1d4d}", "g"),
+            ("\u{1d4f}", "k"),
+            ("\u{1d50}", "m"),
+            ("\u{1d52}", "o"),
+            ("\u{1d56}", "p"),
+            ("\u{1d57}", "t"),
+            ("\u{1d58}", "u"),
+            ("\u{1d5b}", "v"),
+            ("\u{1d62}", "i"),
+            ("\u{1d63}", "r"),
+            ("\u{1d64}", "u"),
+            ("\u{1d65}", "v"),
+            ("\u{1d9c}", "c"),
+            ("\u{1da0}", "f"),
+            ("\u{1dbb}", "z"),
+        ] {
+            let u = parse_absolute(&format!("https://x{raw}y.example.com/a"))
+                .unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, format!("x{host}y.example.com"), "{raw}");
+            assert!(!u.is_local(), "{raw}");
+        }
+        // Modifiers compose inside a label, mixed with
+        // plain ASCII; percent-encoded UTF-8 decodes,
+        // then maps.
+        for (raw, host) in [
+            ("https://\u{1d31}xample.com/a", "example.com"),
+            (
+                "https://%cb%a1ocalhost.example.com/a",
+                "localhost.example.com",
+            ),
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, host, "{raw}");
+            assert!(!u.is_local(), "{raw}");
+        }
+        // A non-mapping neighbour stays a distinct host,
+        // never folded to ASCII.
+        assert_eq!(
+            parse_absolute("https://\u{1d2f}.example.com/a")
+                .unwrap()
+                .host,
+            "\u{1d2f}.example.com"
+        );
+        // Mapping happens before the ends-in-a-number
+        // rule, so a modifier-x hex TLD cannot smuggle
+        // past it.
+        assert!(parse_absolute("https://example.0\u{2e3}7f/a").is_none());
+        // Fully modifier-spelled localhost canonicalizes
+        // and classifies local in every entry point.
+        let modifier_localhost =
+            "\u{2e1}\u{1d52}\u{1d9c}\u{1d43}\u{2e1}\u{2b0}\u{1d52}\u{2e2}\u{1d57}";
+        let local = parse_absolute(&format!("http://{modifier_localhost}/app")).unwrap();
+        assert_eq!(local.host, "localhost");
+        assert!(local.is_local());
+        assert!(is_local_host(modifier_localhost));
+        assert!(is_local_host(&format!("dev.{modifier_localhost}")));
+        assert_eq!(
+            web(&format!("{modifier_localhost}:8080/app")).display(),
+            "http://localhost:8080/app"
+        );
+        // A modifier localhost file host is the empty host.
+        assert_eq!(
+            parse_absolute(&format!("file://{modifier_localhost}/share"))
+                .unwrap()
+                .host,
+            ""
+        );
     }
 }
