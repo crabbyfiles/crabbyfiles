@@ -115,6 +115,7 @@ pub mod proof27;
 pub mod proof28;
 pub mod proof29;
 pub mod proof3;
+pub mod proof30;
 pub mod proof4;
 pub mod proof5;
 pub mod proof6;
@@ -260,10 +261,12 @@ pub fn unsupported_bmff_brand(data: &[u8]) -> Option<&'static str> {
     None
 }
 
-/// GIF bytes after the 0x3B trailer (proof29): audit
-/// errors and the animation preflight already refuses,
-/// but the render still decoder ignored appended data.
-/// Walk blocks/sub-blocks only; anything the walk cannot
+/// GIF bytes after the 0x3B trailer (proof29), and a
+/// missing trailer (proof30): audit errors on both and
+/// the animation preflight already refuses, but the
+/// render still decoder ignored appended data and
+/// claimed a truncated stream as a clean still. Walk
+/// blocks/sub-blocks only; anything the walk cannot
 /// account for is left to the decoder's own verdict.
 fn gif_trailing_bytes(data: &[u8]) -> bool {
     if data.len() < 13 || !(data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a")) {
@@ -315,7 +318,9 @@ fn gif_trailing_bytes(data: &[u8]) -> bool {
             _ => return false,
         }
     }
-    false
+    // The walk consumed whole blocks to exactly EOF
+    // without meeting the trailer: truncated, not clean.
+    pos == data.len()
 }
 
 /// BMP bytes after the pixel array (proof29): audit
@@ -347,6 +352,15 @@ fn bmp_trailing_bytes(data: &[u8]) -> bool {
     {
         return false;
     }
+    // Header size fields that disagree with the file
+    // (proof30): bfSize and biSizeImage are exact when
+    // nonzero, and the reserved bytes are zero. Audit
+    // errors on all three; the render decoder ignored
+    // them and claimed the still as clean.
+    let declared = le32(2) as u64;
+    if (declared != 0 && declared != data.len() as u64) || data[6..10].iter().any(|&b| b != 0) {
+        return true;
+    }
     let pixel_offset = le32(10) as u64;
     let stride = ((width as u64 * bpp as u64).div_ceil(32)) * 4;
     let Some(pixel_end) = stride
@@ -355,6 +369,10 @@ fn bmp_trailing_bytes(data: &[u8]) -> bool {
     else {
         return false;
     };
+    let size_image = le32(34) as u64;
+    if size_image != 0 && size_image != pixel_end - pixel_offset {
+        return true;
+    }
     if pixel_end >= data.len() as u64 {
         return false;
     }
@@ -373,6 +391,142 @@ fn bmp_trailing_bytes(data: &[u8]) -> bool {
         }
     }
     true
+}
+
+/// Structural-completeness gates for the render-decoder
+/// formats (proof30, continuing proof29's GIF/BMP
+/// trailing-byte gates): a container the audit errors on
+/// as truncated or size-lying, and strip/embed refuse,
+/// must not render as a clean still. Each gate judges
+/// only the accounting its format makes exact; bytes
+/// after PNG IEND / JPEG EOI stay tolerated (audit
+/// warning only), and anything a gate cannot account for
+/// is left to the decoder's own verdict.
+fn still_gate_refusal(data: &[u8]) -> Option<String> {
+    // PNM carries no metadata payload, so the audit is
+    // the whole story: trailing samples, samples over
+    // maxval, and a CRLF/comment separator that shifts
+    // every sample all rendered as clean stills.
+    if data.len() >= 2 && data[0] == b'P' && matches!(data[1], b'2' | b'3' | b'5' | b'6') {
+        let report = hostile::audit_pnm(data);
+        if report.has_errors() {
+            return Some(format!("PNM: {}", report.summary()));
+        }
+        return None;
+    }
+    if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+        // Chunk-header walk to IEND; a walk that ends at
+        // EOF (or in a partial chunk) without it is a
+        // truncated PNG however complete the IDAT was.
+        let mut pos = 8usize;
+        loop {
+            let Some(header) = data.get(pos..pos + 8) else {
+                return Some("PNG: missing IEND (truncated)".into());
+            };
+            let len = u32::from_be_bytes(header[0..4].try_into().unwrap()) as usize;
+            if &header[4..8] == b"IEND" {
+                return None;
+            }
+            let Some(next) = pos.checked_add(12).and_then(|v| v.checked_add(len)) else {
+                return Some("PNG: missing IEND (truncated)".into());
+            };
+            if next > data.len() {
+                return Some("PNG: missing IEND (truncated)".into());
+            }
+            pos = next;
+        }
+    }
+    if data.starts_with(&[0xFF, 0xD8]) {
+        // Segment/entropy walk to EOI, mirroring the
+        // metadata walk: entropy runs to the next real
+        // marker (FF00 stuffed, RSTn inline, fill FFs
+        // skipped). Ending anywhere else is truncated.
+        let mut pos = 2usize;
+        loop {
+            if data.get(pos) != Some(&0xFF) {
+                return Some("JPEG: missing EOI (truncated)".into());
+            }
+            let mut marker_at = pos + 1;
+            while data.get(marker_at) == Some(&0xFF) {
+                marker_at += 1;
+            }
+            let Some(&marker) = data.get(marker_at) else {
+                return Some("JPEG: missing EOI (truncated)".into());
+            };
+            if marker == 0xD9 {
+                return None;
+            }
+            if marker == 0x00 || marker == 0xD8 {
+                return Some("JPEG: missing EOI (truncated)".into());
+            }
+            if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+                pos = marker_at + 1;
+                continue;
+            }
+            let len_at = marker_at + 1;
+            let (Some(&hi), Some(&lo)) = (data.get(len_at), data.get(len_at + 1)) else {
+                return Some("JPEG: missing EOI (truncated)".into());
+            };
+            let len = u16::from_be_bytes([hi, lo]) as usize;
+            if len < 2 || len_at + len > data.len() {
+                return Some("JPEG: missing EOI (truncated)".into());
+            }
+            pos = len_at + len;
+            if marker == 0xDA {
+                let mut i = pos;
+                loop {
+                    if i + 1 >= data.len() {
+                        return Some("JPEG: missing EOI (truncated)".into());
+                    }
+                    if data[i] == 0xFF && !matches!(data[i + 1], 0x00 | 0xD0..=0xD7) {
+                        if data[i + 1] == 0xFF {
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += if data[i] == 0xFF { 2 } else { 1 };
+                }
+                pos = i;
+            }
+        }
+    }
+    if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        // Exact RIFF accounting, as the metadata readers
+        // already require: a nonzero RIFF size ends
+        // exactly at EOF (size 0 is the streaming-writer
+        // placeholder, proof27) and the chunk walk tiles
+        // the file with no partial trailing chunk.
+        let riff_len = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+        let end = if riff_len == 0 {
+            data.len()
+        } else {
+            match 8usize.checked_add(riff_len) {
+                Some(end) if end == data.len() => end,
+                _ => return Some("WebP: RIFF size disagrees with the file".into()),
+            }
+        };
+        let mut pos = 12usize;
+        while pos < end {
+            let Some(header) = data.get(pos..pos + 8) else {
+                return Some("WebP: partial trailing chunk".into());
+            };
+            let len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+            let Some(next) = pos
+                .checked_add(8)
+                .and_then(|v| v.checked_add(len))
+                .and_then(|v| v.checked_add(len % 2))
+            else {
+                return Some("WebP: partial trailing chunk".into());
+            };
+            if next > end {
+                return Some("WebP: partial trailing chunk".into());
+            }
+            pos = next;
+        }
+        return None;
+    }
+    None
 }
 
 fn decode_still_page_raw(data: &[u8], page: usize) -> Result<Image, String> {
@@ -426,10 +580,13 @@ fn decode_still_page_raw(data: &[u8], page: usize) -> Result<Image, String> {
     } else if tiff::is_tiff(data) {
         tiff::decode_tiff_page(data, page)
     } else if page == 0 && gif_trailing_bytes(data) {
-        Err("GIF: trailing bytes after the trailer".into())
+        Err("GIF: trailing bytes after the trailer, or trailer missing".into())
     } else if page == 0 && bmp_trailing_bytes(data) {
-        Err("BMP: trailing bytes after the pixel array".into())
+        Err("BMP: trailing bytes after the pixel array, or header size fields disagree".into())
     } else if page == 0 {
+        if let Some(refusal) = still_gate_refusal(data) {
+            return Err(refusal);
+        }
         // TGA has no magic: only claim it after every magic
         // format has declined, so nothing else is misread.
         render::decode_image(data)

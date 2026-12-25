@@ -384,7 +384,7 @@ pub fn audit_image(data: &[u8]) -> AuditReport {
     } else if data.len() >= 3
         && data[0] == b'P'
         && matches!(data[1], b'1'..=b'6')
-        && data[2].is_ascii_whitespace()
+        && (data[2].is_ascii_whitespace() || data[2] == b'#')
     {
         audit_pnm(data)
     } else if crate::exif::is_svg(data) {
@@ -443,10 +443,18 @@ pub fn audit_pnm(data: &[u8]) -> AuditReport {
         while *pos < data.len() && data[*pos].is_ascii_digit() {
             *pos += 1;
         }
-        if start == *pos || *pos - start > 10 {
+        if start == *pos {
             return None;
         }
-        std::str::from_utf8(&data[start..*pos]).ok()?.parse().ok()
+        // Leading zeros are legal decimal tokens; only a
+        // value that overflows is an invalid header token.
+        let mut value: u64 = 0;
+        for &digit in &data[start..*pos] {
+            value = value
+                .checked_mul(10)
+                .and_then(|v| v.checked_add((digit - b'0') as u64))?;
+        }
+        Some(value)
     };
     let (Some(w), Some(h)) = (next_token(&mut pos), next_token(&mut pos)) else {
         report.error("pnm-bad-header", "width/height tokens missing or invalid");
@@ -534,10 +542,19 @@ pub fn audit_pnm(data: &[u8]) -> AuditReport {
                     pos += 1;
                 }
                 let token = &data[start..pos];
-                let value = if token.len() <= 10 && token.iter().all(|b| b.is_ascii_digit()) {
-                    std::str::from_utf8(token)
-                        .ok()
-                        .and_then(|t| t.parse::<u64>().ok())
+                let value = if !token.is_empty() && token.iter().all(|b| b.is_ascii_digit()) {
+                    let mut value: u64 = 0;
+                    let mut overflow = false;
+                    for &digit in token {
+                        match value
+                            .checked_mul(10)
+                            .and_then(|v| v.checked_add((digit - b'0') as u64))
+                        {
+                            Some(v) => value = v,
+                            None => overflow = true,
+                        }
+                    }
+                    (!overflow).then_some(value)
                 } else {
                     None
                 };
