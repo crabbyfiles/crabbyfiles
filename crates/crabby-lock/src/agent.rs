@@ -155,6 +155,17 @@ impl AgentApi {
                     // empty/hostile-only name still identifies
                     // the selected account by position.
                     format!("User {}", controller.selected.saturating_add(1))
+                } else if controller.users.iter().enumerate().any(|(i, other)| {
+                    i != controller.selected
+                        && shell::sanitize_display_text(&other.display_name, shell::MAX_LABEL_CHARS)
+                            == label
+                }) {
+                    // Duplicate display names (lock4): lockout
+                    // fields in this snapshot belong to the
+                    // selected id, so the label must say which
+                    // same-named account that is (position,
+                    // never the id).
+                    format!("{label} (User {})", controller.selected.saturating_add(1))
                 } else {
                     label
                 }
@@ -730,5 +741,43 @@ mod hardening_tests {
         controller.phase = LockPhase::UnlockedVerified;
         let snap = snapshot(&api, &controller, &policy, None);
         assert!(!snap.locked && snap.unlocked_verified);
+    }
+}
+
+#[cfg(test)]
+mod lock4_tests {
+    use super::*;
+    use crate::model::{CredentialKind, UserAccount};
+
+    #[test]
+    fn duplicate_display_names_disambiguated() {
+        let controller = LockController::new(
+            vec![
+                UserAccount::new("alice1", "Alice", "", true),
+                UserAccount::new("alice2", "Alice", "", true),
+            ],
+            CredentialKind::Pin,
+        );
+        let api = AgentApi::new(AgentPermissions {
+            can_read: true,
+            ..AgentPermissions::default()
+        });
+        let snap = api
+            .snapshot(
+                &controller,
+                0,
+                None,
+                &BatteryStatus::new(50, BatteryState::Discharging, None),
+                &NetworkStatus {
+                    kind: NetworkKind::Offline,
+                    ssid: None,
+                    signal_bars: 0,
+                    vpn_active: false,
+                },
+                &AutoLockPolicy::default(),
+                0,
+            )
+            .unwrap();
+        assert_eq!(snap.selected_user.as_deref(), Some("Alice (User 1)"));
     }
 }

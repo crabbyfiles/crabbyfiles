@@ -1164,26 +1164,36 @@ pub fn network_status(
 }
 
 pub fn read_network() -> (NetworkStatus, String) {
-    let route =
-        read_bounded(Path::new("/proc/net/route"), MAX_SMALL_FILE_BYTES).unwrap_or_default();
+    // Route first (lock4): only the default-route
+    // interface's operstate is ever used, so scanning
+    // every veth/container interface each refresh was
+    // pure UI-thread stall. A route read failure is
+    // source-unavailable, not genuine offline.
+    let route = match read_bounded(Path::new("/proc/net/route"), 1024 * 1024) {
+        Ok(route) => route,
+        Err(_) => {
+            return (
+                NetworkStatus {
+                    kind: NetworkKind::Offline,
+                    ssid: None,
+                    signal_bars: 0,
+                    vpn_active: false,
+                },
+                "network source unavailable (/proc/net/route unreadable)".into(),
+            );
+        }
+    };
     let wireless =
         read_bounded(Path::new("/proc/net/wireless"), MAX_SMALL_FILE_BYTES).unwrap_or_default();
     let mut operstates = Vec::new();
-    if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
-        // >128 interfaces is realistic (containers/veth);
-        // the default-route iface must not be crowded out
-        // into a false Offline (proof18).
-        for entry in entries.take(65_536).filter_map(|e| e.ok()) {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !is_valid_iface(&name) {
-                continue;
-            }
-            let raw = read_bounded(&entry.path().join("operstate"), 4096).unwrap_or_default();
-            // Exact sysfs spelling (one trailing newline); a
-            // padded operstate stays padded and reads offline.
-            let state = sysfs_exact(&raw).unwrap_or(&raw).to_string();
-            operstates.push((name, state));
-        }
+    if let Some(iface) = parse_default_route(&route).filter(|n| is_valid_iface(n)) {
+        let raw = read_bounded(
+            &Path::new("/sys/class/net").join(&iface).join("operstate"),
+            4096,
+        )
+        .unwrap_or_default();
+        let state = sysfs_exact(&raw).unwrap_or(&raw).to_string();
+        operstates.push((iface, state));
     }
     let status = network_status(&route, &wireless, &operstates);
     (
@@ -1572,12 +1582,67 @@ impl UnixChkpwdAuthenticator {
     }
 }
 
+/// Production helper trust (lock4): the fixed system path
+/// alone is not trust — a writable/symlinked/non-root
+/// helper would receive the password and could accept
+/// anything. Require root-owned regular file, executable,
+/// not group/world-writable, setuid or setgid (distro
+/// variants), under root-owned non-group/world-writable
+/// parents. Injectable test helpers are exempt by design
+/// (they never receive a real secret in tests).
+fn production_helper_trusted(helper: &Path) -> bool {
+    if helper != Path::new(UNIX_CHKPWD_PATH) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(md) = std::fs::symlink_metadata(helper) else {
+            return false;
+        };
+        if !md.is_file()
+            || md.file_type().is_symlink()
+            || md.uid() != 0
+            || md.mode() & 0o022 != 0
+            || md.mode() & 0o111 == 0
+            || md.mode() & 0o6000 == 0
+        {
+            return false;
+        }
+        let mut cur = helper.parent();
+        while let Some(dir) = cur {
+            if dir.as_os_str().is_empty() {
+                break;
+            }
+            match std::fs::symlink_metadata(dir) {
+                Ok(md) => {
+                    if !md.is_dir()
+                        || md.file_type().is_symlink()
+                        || md.uid() != 0
+                        || md.mode() & 0o022 != 0
+                    {
+                        return false;
+                    }
+                }
+                Err(_) => return false,
+            }
+            cur = dir.parent();
+        }
+        true
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 impl SecureAuthenticator for UnixChkpwdAuthenticator {
     fn verify_secure(&mut self, ctx: &AuthContext<'_>, secret: &[u8]) -> AuthOutcome {
         // The helper can only verify the invoking user; refusing
         // anyone else here keeps a switched-to account from being
         // checked against the wrong password (or penalised).
         if ctx.user_id != self.current_user
+            || !production_helper_trusted(&self.helper)
             || !self.helper.is_absolute()
             || !is_valid_username(&self.current_user)
             || secret.is_empty()
@@ -1633,7 +1698,11 @@ impl SecureAuthenticator for UnixChkpwdAuthenticator {
         // panic; Builder::spawn returns the error) still
         // leaves the payload here to wipe, with the helper
         // killed and reaped and the verdict failing closed.
-        let mut payload = secret.to_vec();
+        // Capacity for the NUL up front (lock4): to_vec +
+        // push reallocates and frees the secret-bearing
+        // buffer unwiped.
+        let mut payload = Vec::with_capacity(secret.len() + 1);
+        payload.extend_from_slice(secret);
         payload.push(0);
         let mut stdin = child.stdin.take();
         let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();

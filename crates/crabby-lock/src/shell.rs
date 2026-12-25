@@ -82,8 +82,12 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
                     // no legitimate place in a lock-screen label.
                     | '\u{0600}'..='\u{0605}' | '\u{06DD}' | '\u{070F}'
                     | '\u{0890}'..='\u{0891}' | '\u{08E2}'
+                    | '\u{110BD}' | '\u{110CD}'
                     | '\u{FDD0}'..='\u{FDEF}' | '\u{FFFE}' | '\u{FFFF}'
-            );
+            )
+            // Supplementary-plane noncharacters xFFFE/xFFFF
+            // in every plane (lock4).
+            || (c as u32) & 0xFFFE == 0xFFFE && (c as u32) > 0xFFFF;
         if c.is_whitespace() {
             pending_space = !out.is_empty();
             continue;
@@ -114,6 +118,15 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
         }
         out.push(c);
         chars += 1;
+    }
+    // Scan-cap truncation is truncation (lock4): input past
+    // the scan bound was never examined, so mark it rather
+    // than presenting a prefix as the whole label.
+    if text.chars().nth(MAX_SANITIZE_SCAN_CHARS).is_some() && max_chars > 0 {
+        if chars >= max_chars {
+            out.pop();
+        }
+        out.push('\u{2026}');
     }
     out
 }
@@ -305,7 +318,7 @@ pub fn accessibility_tree(
             true,
         ));
     }
-    if controller.users.len() > MAX_TREE_USERS {
+    if shown_users < controller.users.len() {
         nodes.push(node(
             "status:users-truncated".into(),
             AccessRole::Status,
@@ -331,7 +344,7 @@ pub fn accessibility_tree(
     nodes.push(node(
         "credential".into(),
         AccessRole::TextField,
-        format!("{} entry", controller.entry.kind.label()),
+        format!("{} entry", controller.entry.kind().label()),
         if controller.entry.is_empty() {
             "empty".into()
         } else {
@@ -578,10 +591,20 @@ pub fn diagnose(
             "Selected user index is out of range".into(),
         ));
     }
-    // Duplicate/label checks scan the whole list (proof21,
-    // mirroring login proof19): stopping at the tree cap
-    // diagnosed a duplicate/hostile label past it as clean.
-    // HashSet keeps it linear; the tree builder stays capped.
+    // Duplicate/label checks scan past the tree cap
+    // (proof21) but not without bound (lock4): a forged
+    // million-user controller must not make diagnose
+    // allocate unbounded sets. Past the scan cap the
+    // check is honestly truncated, never clean-by-default.
+    const MAX_DIAGNOSE_USERS: usize = 8192;
+    if controller.users.len() > MAX_DIAGNOSE_USERS {
+        out.push(diag(
+            DiagnosticSeverity::Warning,
+            "duplicate-check-truncated",
+            "Account list exceeds the duplicate-check cap; duplicates past it were not checked"
+                .into(),
+        ));
+    }
     if controller.users.len() > MAX_TREE_USERS {
         out.push(diag(
             DiagnosticSeverity::Warning,
@@ -590,7 +613,7 @@ pub fn diagnose(
         ));
     }
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for user in controller.users.iter() {
+    for user in controller.users.iter().take(MAX_DIAGNOSE_USERS) {
         if !seen.insert(user.id.as_str()) {
             out.push(diag(
                 DiagnosticSeverity::Warning,
@@ -606,7 +629,7 @@ pub fn diagnose(
     // with the tree's positional fallback for empty names;
     // each label is bounded by the sanitize cap.
     let mut seen_labels: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for (i, user) in controller.users.iter().enumerate() {
+    for (i, user) in controller.users.iter().take(MAX_DIAGNOSE_USERS).enumerate() {
         let label = sanitize_display_text(&user.display_name, MAX_LABEL_CHARS);
         let label = if label.trim().is_empty() {
             format!("User {}", i + 1)
@@ -625,6 +648,7 @@ pub fn diagnose(
     if controller
         .users
         .iter()
+        .take(MAX_DIAGNOSE_USERS)
         .any(|u| !is_clean_label(&u.display_name, MAX_LABEL_CHARS))
     {
         out.push(diag(
@@ -823,9 +847,9 @@ mod tests {
             "abcdef"
         );
         let hostile = format!("{}x", "\u{202e}".repeat(100_000));
-        assert_eq!(sanitize_display_text(&hostile, 80), "");
+        assert_eq!(sanitize_display_text(&hostile, 80), "\u{2026}");
         let hostile = format!("{}x", " ".repeat(100_000));
-        assert_eq!(sanitize_display_text(&hostile, 80), "");
+        assert_eq!(sanitize_display_text(&hostile, 80), "\u{2026}");
     }
 
     #[test]
@@ -1255,5 +1279,42 @@ mod hardening_tests {
         assert!(diags(&controller)
             .iter()
             .any(|d| d.code == "duplicate-display-label"));
+    }
+}
+
+#[cfg(test)]
+mod lock4_tests {
+    use super::*;
+    use crate::model::{CredentialKind, UserAccount};
+
+    #[test]
+    fn sanitiser_cf_noncharacters_and_scan_cap() {
+        assert_eq!(sanitize_display_text("Alice\u{1fffe}", 80), "Alice");
+        assert_eq!(sanitize_display_text("a\u{110bd}b", 80), "ab");
+        assert!(!is_clean_label("Alice\u{10ffff}", 80));
+        let long = "x".repeat(9000);
+        assert!(sanitize_display_text(&long, 10000).ends_with('\u{2026}'));
+    }
+
+    #[test]
+    fn diagnose_cap_and_tree_truncation_honest() {
+        let users: Vec<UserAccount> = (0..9000)
+            .map(|i| UserAccount::new(format!("u{i}"), format!("User {i}"), "", true))
+            .collect();
+        let c = LockController::new(users, CredentialKind::Pin);
+        let diags = diagnose(
+            &c,
+            None,
+            &BatteryStatus::new(50, BatteryState::Discharging, None),
+            &NetworkStatus {
+                kind: NetworkKind::Offline,
+                ssid: None,
+                signal_bars: 0,
+                vpn_active: false,
+            },
+            &AutoLockPolicy::default(),
+            0,
+        );
+        assert!(diags.iter().any(|d| d.code == "duplicate-check-truncated"));
     }
 }

@@ -708,7 +708,20 @@ fn read_prefs(path: &Path) -> PrefsRead {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
+        // Per-OS O_NOFOLLOW|O_NONBLOCK values (lock4):
+        // the BSD numbers are O_CREAT|O_NDELAY on illumos,
+        // which created the prefs file on a missing load.
+        #[cfg(any(
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
         options.custom_flags(0x0100 | 0x0004);
+        #[cfg(any(target_os = "illumos", target_os = "solaris"))]
+        options.custom_flags(0x20000 | 0x0004);
+        // Other fallback Unix: no guessed numeric flags;
+        // the symlink pre-check above is the guard.
     }
     let file = match options.open(path) {
         Ok(f) => f,
@@ -769,6 +782,19 @@ fn check_parent_components(parent: &Path) -> std::io::Result<()> {
                 ),
             ));
         }
+        // Ancestor authentication (lock4): a world-writable
+        // non-sticky ancestor lets anyone rename the final
+        // directory away (deletion-to-defaults / swap).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if md.mode() & 0o002 != 0 && md.mode() & 0o1000 == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "prefs directory ancestor is world-writable and not sticky",
+                ));
+            }
+        }
     }
     // Authenticate the final directory where the platform
     // exposes ownership/mode: it must belong to the
@@ -781,7 +807,7 @@ fn check_parent_components(parent: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::MetadataExt;
         match std::fs::symlink_metadata(&parent) {
             Ok(md) => {
-                if md.uid() != effective_uid() || md.mode() & 0o002 != 0 {
+                if md.uid() != effective_uid() || md.mode() & 0o022 != 0 {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
                         "prefs directory is not owned by the effective user or is group/world-writable",
@@ -886,9 +912,19 @@ fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(&parent)?;
     #[cfg(unix)]
     for dir in &missing_dirs {
-        // Best-effort: the final-directory authentication
-        // below still refuses a group/world-writable result.
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        // Never chmod through a planted symlink (lock4):
+        // recheck immediately before, refuse links and
+        // non-owned dirs; the authentication below then
+        // refuses the save outright.
+        use std::os::unix::fs::MetadataExt;
+        match std::fs::symlink_metadata(dir) {
+            Ok(md)
+                if md.is_dir() && !md.file_type().is_symlink() && md.uid() == effective_uid() =>
+            {
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            }
+            _ => {}
+        }
     }
     check_parent_components(&parent)?;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1179,6 +1215,10 @@ pub struct LockInhibitor {
     pub holder: String,
     pub reason: String,
     pub expires_at: i64,
+    /// When the grant was taken (lock4): an expiry alone
+    /// cannot distinguish a legit long grant from one
+    /// taken under a forward-jumped clock.
+    pub granted_at: i64,
 }
 
 pub const MAX_INHIBITOR_SECS: i64 = 4 * 3600;
@@ -1274,6 +1314,7 @@ impl IdleTracker {
             let old_expiry = existing.expires_at;
             existing.reason = reason;
             existing.expires_at = expires_at;
+            existing.granted_at = now;
             if expires_at < old_expiry && self.inhibited_until == old_expiry {
                 // Shortened renewal: idle credit must not extend
                 // to the old, longer expiry.
@@ -1295,6 +1336,7 @@ impl IdleTracker {
                 holder,
                 reason,
                 expires_at,
+                granted_at: now,
             });
         }
         self.inhibited_until = self.inhibited_until.max(expires_at);
@@ -1351,9 +1393,22 @@ impl IdleTracker {
     pub fn active_inhibitors(&mut self, now: i64) -> &[LockInhibitor] {
         // Same future-poison pruning as decide(): an expiry
         // implausibly far ahead is not a live inhibitor.
+        let before = self.inhibitors.len();
         self.inhibitors.retain(|i| {
-            i.expires_at > now && i.expires_at.saturating_sub(now) <= MAX_INHIBITOR_SECS + 300
+            i.expires_at > now
+                && i.expires_at.saturating_sub(now) <= MAX_INHIBITOR_SECS + 300
+                && i.granted_at.saturating_sub(now) <= 300
         });
+        if self.inhibitors.len() != before && self.inhibited_until > now {
+            // Future-granted credit dies with its inhibitor.
+            self.inhibited_until = self
+                .inhibitors
+                .iter()
+                .map(|i| i.expires_at)
+                .max()
+                .unwrap_or(self.last_input_at)
+                .max(self.last_input_at);
+        }
         &self.inhibitors
     }
 
@@ -1381,7 +1436,11 @@ impl IdleTracker {
         // forged; it cannot legitimately still be live.
         self.inhibitors.retain(|i| {
             i.expires_at.saturating_sub(now) <= MAX_INHIBITOR_SECS + MAX_CLOCK_SKEW_SECS
+                && i.granted_at.saturating_sub(now) <= MAX_CLOCK_SKEW_SECS
         });
+        if self.inhibitors.is_empty() && self.inhibited_until > now {
+            self.inhibited_until = self.last_input_at;
+        }
         if self.inhibited_until.saturating_sub(now) > MAX_INHIBITOR_SECS + MAX_CLOCK_SKEW_SECS {
             self.inhibited_until = self.last_input_at;
         }
@@ -2307,5 +2366,26 @@ mod audit_tests {
         prefs.save_to(&locked).unwrap();
         assert_eq!(LockPrefs::load_from(&locked), prefs);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod lock4_tests {
+    use super::*;
+
+    #[test]
+    fn future_granted_inhibitor_does_not_block() {
+        let mut t = IdleTracker::new(0);
+        // Granted under a forward-jumped clock.
+        assert!(t.inhibit("video", "film", 4600, 60));
+        let policy = AutoLockPolicy {
+            idle_minutes: Some(5),
+            ..AutoLockPolicy::default()
+        };
+        assert_eq!(t.decide(&policy, 1000), IdleDecision::LockNow);
+        // Legit long grant still works.
+        let mut t2 = IdleTracker::new(1000);
+        assert!(t2.inhibit("video", "film", 1000, MAX_INHIBITOR_SECS));
+        assert_eq!(t2.decide(&policy, 2000), IdleDecision::KeepUnlocked);
     }
 }
