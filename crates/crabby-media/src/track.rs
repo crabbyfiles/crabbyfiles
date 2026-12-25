@@ -1360,7 +1360,10 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// (every stated sample depth agreeing); WhitePoint
 /// and PrimaryChromaticities state chromaticities
 /// with positive y, the white lying inside (or on)
-/// the primaries triangle when both state, ColorMap
+/// the primaries triangle when both state (the
+/// primaries stating the three colour components,
+/// so never beside fewer than three samples or a
+/// one-component photometric), ColorMap
 /// states a palette image, the YCbCr tags a YCbCr
 /// image (YCbCrCoefficients positive luma weights
 /// summing to exactly one), ReferenceBlackWhite
@@ -3271,6 +3274,19 @@ fn png_exif_exact(data: &[u8]) -> bool {
         // components the other tags deny. Alone it
         // states as before.
         if transfer_range_stated
+            && (spp_value.is_some_and(|spp| spp < 3)
+                || components.is_some_and(|components| components != 3))
+        {
+            return false;
+        }
+        // PrimaryChromaticities likewise states the
+        // red, green, and blue primaries, so beside
+        // fewer than three stated samples, or a
+        // one-component photometric, it states
+        // primaries the other tags deny. Alone it
+        // states as before, as WhitePoint does beside
+        // gray.
+        if primaries.is_some()
             && (spp_value.is_some_and(|spp| spp < 3)
                 || components.is_some_and(|components| components != 3))
         {
@@ -6458,7 +6474,9 @@ fn icc_tag_element_exact(
 /// version minor/bugfix byte is BCD, a version 2
 /// profile states no version 4 element type
 /// (mluc/mAB/mBA/para/clro/clrt/ncl2/psei/dict/cicp)
-/// and a pre-4.3 version 4 profile no psei element,
+/// and neither version 4 tag carrying an older
+/// element type (chad/rig0), and a pre-4.3 version 4
+/// profile no psei element,
 /// the creation
 /// date is a real calendar date, and a non-zero
 /// profile ID is the MD5 of the profile with flags,
@@ -6657,8 +6675,16 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
         // an earlier minor version than 4.3 states no
         // psei element. The dict/cicp minor-version
         // axis stays unpinned: they state at 4.3.
+        // Two version 4 tags carry element types
+        // version 2 already states, so the element
+        // gate cannot state them: chad (an sf32
+        // adaptation to the D50 PCS) and rig0 (a sig
+        // naming the perceptual reference medium
+        // gamut) are absent from the version 2 tag
+        // list, so a version 2 profile states
+        // neither tag.
         if (profile[8] == 2
-            && matches!(
+            && (matches!(
                 &profile[offset..offset + 4],
                 b"mluc"
                     | b"mAB "
@@ -6670,7 +6696,7 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
                     | b"psei"
                     | b"dict"
                     | b"cicp"
-            ))
+            ) || matches!(&sig, b"chad" | b"rig0")))
             || (profile[8] == 4 && profile[9] >> 4 < 3 && &profile[offset..offset + 4] == b"psei")
         {
             return None;
