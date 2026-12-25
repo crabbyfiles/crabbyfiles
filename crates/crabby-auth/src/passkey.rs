@@ -15,7 +15,15 @@
 //!   WebAuthn JSON uses for ids and challenges.
 //! - A credential registry (register/list/revoke, last-used,
 //!   sign-counter regression = possible cloned authenticator).
-//! - A ceremony state machine with challenge expiry.
+//! - A ceremony state machine with challenge expiry, bound to
+//!   the exact options it was issued from (RP, challenge,
+//!   user, allow/exclude lists, algorithms, UV policy).
+//!   [`Ceremony::complete_assertion`] verifies an assertion
+//!   against the *registered* credential's stored COSE key —
+//!   never a caller-supplied key — and
+//!   [`Ceremony::complete_registration`] registers only the
+//!   attested credential answering the issued creation
+//!   options, under the ceremony's user/RP identity.
 //!
 //! - COSE_Key parsing (strict CBOR subset: EC2/P-256, OKP/
 //!   Ed25519, RSA) and assertion signature verification
@@ -1600,10 +1608,21 @@ pub fn check_client_data(
 pub struct RegisteredPasskey {
     pub credential_id: Vec<u8>,
     pub rp_id: String,
+    /// Opaque user handle (WebAuthn user.id) this credential
+    /// was registered for. Assertions are bound to it.
+    pub user_id: Vec<u8>,
     pub user_name: String,
     pub algorithm: CoseAlgorithm,
+    /// The credential's COSE public key, exactly as attested.
+    /// Assertion signatures verify against this stored key;
+    /// a registry entry without key material could never
+    /// authenticate anyone and is refused at registration.
+    pub cose_public_key: Vec<u8>,
     pub transports: Vec<AuthenticatorTransport>,
     pub discoverable: bool,
+    /// Backup eligibility (BE) is fixed at registration;
+    /// an assertion flipping it is refused.
+    pub backup_eligible: bool,
     pub backed_up: bool,
     pub sign_count: u32,
     pub created_unix: i64,
@@ -1671,6 +1690,30 @@ impl PasskeyRegistry {
         }
         .validate()?;
         validate_display_name(&credential.user_name, "user name")?;
+        if credential.user_id.is_empty() || credential.user_id.len() > 64 {
+            return Err(PasskeyError::Validation(
+                "credential user id must be 1..=64 bytes".into(),
+            ));
+        }
+        // The stored key must parse exactly and match the
+        // claimed algorithm, or assertions could be verified
+        // against different key material than was registered.
+        let (key, consumed) = parse_cose_public_key(&credential.cose_public_key)?;
+        if consumed != credential.cose_public_key.len() {
+            return Err(PasskeyError::Malformed(
+                "trailing bytes after registered COSE key".into(),
+            ));
+        }
+        if key.algorithm() != credential.algorithm {
+            return Err(PasskeyError::Validation(
+                "registered COSE key does not match the claimed algorithm".into(),
+            ));
+        }
+        if credential.backed_up && !credential.backup_eligible {
+            return Err(PasskeyError::Validation(
+                "backed-up credential without backup eligibility".into(),
+            ));
+        }
         if credential.created_unix < 0
             || credential
                 .last_used_unix
@@ -1716,13 +1759,17 @@ impl PasskeyRegistry {
             false
         }
     }
-    /// Record a successful assertion's sign counter and check for
-    /// clone signals. Only call after real signature verification
-    /// exists; today nothing can reach this through a ceremony.
-    pub fn record_assertion(
+    /// Record a verified assertion's sign counter / backup
+    /// state and check for clone signals. Private on purpose:
+    /// only [`Ceremony::complete_assertion`], after signature
+    /// verification against the registered key, may record an
+    /// assertion — a caller-asserted "success" must not move
+    /// counters or last-used history.
+    fn record_assertion(
         &mut self,
         credential_id: &[u8],
         presented_sign_count: u32,
+        backed_up: bool,
         now_unix: i64,
     ) -> PasskeyResult<SignCountVerdict> {
         let credential = self
@@ -1751,6 +1798,7 @@ impl PasskeyRegistry {
         };
         if verdict == SignCountVerdict::Ok {
             credential.sign_count = presented_sign_count;
+            credential.backed_up = backed_up;
             credential.last_used_unix = Some(now_unix);
         }
         Ok(verdict)
@@ -1769,26 +1817,85 @@ pub enum CeremonyState {
     Expired,
 }
 
-/// One ceremony's lifecycle. The challenge is single-use: once the
-/// ceremony completes, fails or expires, the same challenge can
-/// never be presented again.
+/// What a backend returns from an authentication ceremony:
+/// the raw assertion, untrusted until
+/// [`Ceremony::complete_assertion`] binds it to the issued
+/// challenge/RP/user and verifies the signature against the
+/// registered credential's stored key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Assertion {
+    pub credential_id: Vec<u8>,
+    pub authenticator_data: Vec<u8>,
+    pub client_data_json: String,
+    pub signature: Vec<u8>,
+    /// Authenticator-returned user handle (discoverable flow).
+    pub user_handle: Option<Vec<u8>>,
+}
+
+/// What a backend returns from a registration ceremony.
+/// Only `attestation_format == "none"` can complete here:
+/// attestation-statement verification is not implemented, so
+/// a `packed`/`fido-u2f`/etc. response is refused by name
+/// rather than silently trusted. With `none`, the attested
+/// credential data is bound to the ceremony by the
+/// clientData challenge/origin/RP checks; it is not proof
+/// of authenticator model or trustworthiness.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegistrationResponse {
+    pub authenticator_data: Vec<u8>,
+    pub client_data_json: String,
+    pub attestation_format: String,
+    pub transports: Vec<AuthenticatorTransport>,
+    /// Whether the backend created a discoverable
+    /// (resident) credential, as reported by the platform.
+    pub discoverable: bool,
+}
+
+/// The result of a fully verified assertion: the registered
+/// identity the signature actually authenticated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedAssertion {
+    pub credential_id: Vec<u8>,
+    pub user_id: Vec<u8>,
+    pub user_name: String,
+    pub user_verified: bool,
+    pub backed_up: bool,
+    pub sign_count: u32,
+}
+
+/// One ceremony's lifecycle, bound at issue time to the exact
+/// options it answers. The challenge is single-use: once the
+/// ceremony completes, fails or expires, the same challenge
+/// can never be presented again, and a failed verification
+/// consumes it (no signature-oracle retries). Identity
+/// fields are private so they cannot be swapped after the
+/// challenge is issued.
 // No Clone: cloning would copy the challenge and defeat
 // single-use (both copies could complete) and the wipe on
 // completion/failure/expiry.
 pub struct Ceremony {
-    pub kind: CeremonyType,
-    pub rp_id: String,
+    kind: CeremonyType,
+    rp: RelyingParty,
     challenge: Vec<u8>,
     issued_unix: i64,
     timeout_ms: u64,
     state: CeremonyState,
+    user_verification: UserVerification,
+    // Get binding.
+    allow_credentials: Vec<CredentialDescriptor>,
+    expected_user_id: Option<Vec<u8>>,
+    // Create binding.
+    user_id: Vec<u8>,
+    user_name: String,
+    algorithms: Vec<CoseAlgorithm>,
+    exclude_credentials: Vec<CredentialDescriptor>,
 }
 
 impl std::fmt::Debug for Ceremony {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Ceremony")
             .field("kind", &self.kind)
-            .field("rp_id", &self.rp_id)
+            .field("rp_id", &self.rp.id)
             .field("challenge", &"<redacted>")
             .field("state", &self.state)
             .finish()
@@ -1796,33 +1903,85 @@ impl std::fmt::Debug for Ceremony {
 }
 
 impl Ceremony {
-    pub fn issue(
-        kind: CeremonyType,
-        rp_id: &str,
-        challenge: Vec<u8>,
-        timeout_ms: u64,
-        now_unix: i64,
-    ) -> PasskeyResult<Self> {
-        validate_challenge(&challenge)?;
-        validate_timeout(timeout_ms)?;
-        RelyingParty {
-            id: rp_id.to_string(),
-            name: "x".into(),
-        }
-        .validate()?;
+    /// Issue a registration ceremony bound to `options`:
+    /// the credential it registers will carry the options'
+    /// RP, user id/name and an offered algorithm, and must
+    /// not be on the exclude list.
+    pub fn issue_for_creation(options: &CreationOptions, now_unix: i64) -> PasskeyResult<Self> {
+        options.validate()?;
         if now_unix < 0 {
             return Err(PasskeyError::Validation(
                 "ceremony issue time is negative".into(),
             ));
         }
         Ok(Self {
-            kind,
-            rp_id: rp_id.to_string(),
-            challenge,
+            kind: CeremonyType::Create,
+            rp: options.rp.clone(),
+            challenge: options.challenge.clone(),
             issued_unix: now_unix,
-            timeout_ms,
+            timeout_ms: options.timeout_ms,
             state: CeremonyState::ChallengeIssued,
+            user_verification: options.user_verification,
+            allow_credentials: Vec::new(),
+            expected_user_id: None,
+            user_id: options.user_id.clone(),
+            user_name: options.user_name.clone(),
+            algorithms: options.algorithms.clone(),
+            exclude_credentials: options.exclude_credentials.clone(),
         })
+    }
+
+    /// Issue an authentication ceremony bound to `options`.
+    /// `expected_user_id` pins the account being signed into
+    /// (username-first flow); in the discoverable flow pass
+    /// `None` and the assertion's user handle must match the
+    /// registered credential's user.
+    pub fn issue_for_request(
+        options: &RequestOptions,
+        expected_user_id: Option<&[u8]>,
+        now_unix: i64,
+    ) -> PasskeyResult<Self> {
+        options.validate()?;
+        if now_unix < 0 {
+            return Err(PasskeyError::Validation(
+                "ceremony issue time is negative".into(),
+            ));
+        }
+        if let Some(user_id) = expected_user_id {
+            if user_id.is_empty() || user_id.len() > 64 {
+                return Err(PasskeyError::Validation(
+                    "expected user id must be 1..=64 bytes".into(),
+                ));
+            }
+        }
+        Ok(Self {
+            kind: CeremonyType::Get,
+            // RequestOptions carries no RP display name; the
+            // placeholder is never exposed (only `rp_id()`),
+            // it exists so origin-scope validation can run.
+            rp: RelyingParty {
+                id: options.rp_id.clone(),
+                name: "x".into(),
+            },
+            challenge: options.challenge.clone(),
+            issued_unix: now_unix,
+            timeout_ms: options.timeout_ms,
+            state: CeremonyState::ChallengeIssued,
+            user_verification: options.user_verification,
+            allow_credentials: options.allow_credentials.clone(),
+            expected_user_id: expected_user_id.map(|u| u.to_vec()),
+            user_id: Vec::new(),
+            user_name: String::new(),
+            algorithms: Vec::new(),
+            exclude_credentials: Vec::new(),
+        })
+    }
+
+    pub fn kind(&self) -> CeremonyType {
+        self.kind
+    }
+    pub fn rp_id(&self) -> &str {
+        &self.rp.id
     }
     pub fn state(&self) -> CeremonyState {
         self.state
@@ -1856,6 +2015,13 @@ impl Ceremony {
         self.challenge.clear();
         self.challenge.shrink_to_fit();
     }
+    /// Consume the ceremony on verification failure: the
+    /// challenge must not survive for a second attempt.
+    fn fail_with(&mut self, error: PasskeyError) -> PasskeyError {
+        self.state = CeremonyState::Failed;
+        self.wipe_challenge();
+        error
+    }
     pub fn begin_authenticator(&mut self, now_unix: i64) -> PasskeyResult<()> {
         if self.state != CeremonyState::ChallengeIssued {
             return Err(PasskeyError::WrongCeremonyState(format!(
@@ -1867,19 +2033,6 @@ impl Ceremony {
         self.state = CeremonyState::AwaitingAuthenticator;
         Ok(())
     }
-    pub fn complete(&mut self, now_unix: i64) -> PasskeyResult<()> {
-        if self.state != CeremonyState::AwaitingAuthenticator {
-            return Err(PasskeyError::WrongCeremonyState(format!(
-                "cannot complete from {:?}",
-                self.state
-            )));
-        }
-        self.check_live(now_unix)?;
-        self.state = CeremonyState::Completed;
-        // Single-use: the challenge does not survive completion.
-        self.wipe_challenge();
-        Ok(())
-    }
     pub fn fail(&mut self) {
         if matches!(
             self.state,
@@ -1889,17 +2042,266 @@ impl Ceremony {
             self.wipe_challenge();
         }
     }
+
+    /// Gate shared by both completions: right kind, begun,
+    /// and still live. A wrong-state/kind call is a no-op
+    /// error; once live verification starts, any failure
+    /// consumes the challenge via `fail_with`.
+    fn begin_completion(&mut self, kind: CeremonyType, now_unix: i64) -> PasskeyResult<()> {
+        if self.kind != kind {
+            return Err(PasskeyError::WrongCeremonyState(
+                "ceremony kind does not match this completion".into(),
+            ));
+        }
+        if self.state != CeremonyState::AwaitingAuthenticator {
+            return Err(PasskeyError::WrongCeremonyState(format!(
+                "cannot complete from {:?}",
+                self.state
+            )));
+        }
+        self.check_live(now_unix)
+    }
+
+    /// Verify an assertion end to end and record it: client
+    /// data (type, issued challenge, origin in RP scope, no
+    /// cross-origin), authenticator data (rpIdHash, UP, UV
+    /// policy, no attested data in an assertion), credential
+    /// binding (registered, this RP, on the allow list when
+    /// one was issued, user handle / expected user match,
+    /// backup-eligibility unchanged), signature against the
+    /// registered COSE key, and sign-counter clone detection
+    /// (a possible clone fails closed, never authenticates).
+    pub fn complete_assertion(
+        &mut self,
+        registry: &mut PasskeyRegistry,
+        assertion: &Assertion,
+        now_unix: i64,
+    ) -> PasskeyResult<VerifiedAssertion> {
+        self.begin_completion(CeremonyType::Get, now_unix)?;
+        match self.verify_assertion(registry, assertion, now_unix) {
+            Ok(verified) => {
+                self.state = CeremonyState::Completed;
+                self.wipe_challenge();
+                Ok(verified)
+            }
+            Err(e) => Err(self.fail_with(e)),
+        }
+    }
+
+    fn verify_assertion(
+        &mut self,
+        registry: &mut PasskeyRegistry,
+        assertion: &Assertion,
+        now_unix: i64,
+    ) -> PasskeyResult<VerifiedAssertion> {
+        if assertion.credential_id.is_empty()
+            || assertion.credential_id.len() > MAX_CREDENTIAL_ID_LEN
+        {
+            return Err(PasskeyError::Validation(
+                "assertion credential id length out of range".into(),
+            ));
+        }
+        let client_data = parse_client_data_json(&assertion.client_data_json)?;
+        check_client_data(&client_data, CeremonyType::Get, &self.challenge, &self.rp)?;
+        let auth_data = parse_authenticator_data(&assertion.authenticator_data)?;
+        check_authenticator_data_policy(
+            &auth_data,
+            &rp_id_hash(&self.rp.id),
+            self.user_verification,
+        )?;
+        if auth_data.attested.is_some() {
+            return Err(PasskeyError::Validation(
+                "assertion carries attested credential data".into(),
+            ));
+        }
+        if !self.allow_credentials.is_empty()
+            && !self
+                .allow_credentials
+                .iter()
+                .any(|d| d.id == assertion.credential_id)
+        {
+            return Err(PasskeyError::Validation(
+                "assertion credential is not on the allow list".into(),
+            ));
+        }
+        // Bind to the registered credential: RP, user and
+        // key material all come from the registry entry,
+        // never from the assertion or the caller.
+        let credential = registry
+            .list()
+            .iter()
+            .find(|c| c.credential_id == assertion.credential_id)
+            .ok_or_else(|| PasskeyError::Validation("unknown credential".into()))?
+            .clone();
+        if credential.rp_id != self.rp.id {
+            return Err(PasskeyError::Validation(
+                "credential is registered for a different RP".into(),
+            ));
+        }
+        if let Some(expected) = &self.expected_user_id {
+            if &credential.user_id != expected {
+                return Err(PasskeyError::Validation(
+                    "credential belongs to a different user".into(),
+                ));
+            }
+        }
+        match &assertion.user_handle {
+            Some(handle) => {
+                if handle.is_empty() || handle.len() > 64 || handle != &credential.user_id {
+                    return Err(PasskeyError::Validation(
+                        "assertion user handle does not match the credential".into(),
+                    ));
+                }
+            }
+            None if self.allow_credentials.is_empty() => {
+                return Err(PasskeyError::Validation(
+                    "discoverable assertion carries no user handle".into(),
+                ));
+            }
+            None => {}
+        }
+        if auth_data.backup_eligible != credential.backup_eligible {
+            return Err(PasskeyError::Validation(
+                "backup eligibility changed since registration".into(),
+            ));
+        }
+        verify_assertion_signature(
+            credential.algorithm,
+            &credential.cose_public_key,
+            &assertion.authenticator_data,
+            &client_data_hash(&assertion.client_data_json),
+            &assertion.signature,
+        )?;
+        let verdict = registry.record_assertion(
+            &assertion.credential_id,
+            auth_data.sign_count,
+            auth_data.backed_up,
+            now_unix,
+        )?;
+        if let SignCountVerdict::PossibleClone { .. } = verdict {
+            return Err(PasskeyError::Validation(
+                "sign counter regressed; possible cloned authenticator".into(),
+            ));
+        }
+        Ok(VerifiedAssertion {
+            credential_id: credential.credential_id,
+            user_id: credential.user_id,
+            user_name: credential.user_name,
+            user_verified: auth_data.user_verified,
+            backed_up: auth_data.backed_up,
+            sign_count: auth_data.sign_count,
+        })
+    }
+
+    /// Verify a registration response against the issued
+    /// creation options and register the attested credential
+    /// under the ceremony's RP/user identity (never identity
+    /// fields from the response): client data (type, issued
+    /// challenge, origin scope), authenticator data
+    /// (rpIdHash, UP, UV policy, attested credential present),
+    /// algorithm offered, credential not excluded and not
+    /// already registered. Non-`none` attestation formats
+    /// are refused: their statements are not verified here.
+    pub fn complete_registration(
+        &mut self,
+        registry: &mut PasskeyRegistry,
+        response: &RegistrationResponse,
+        now_unix: i64,
+    ) -> PasskeyResult<RegisteredPasskey> {
+        self.begin_completion(CeremonyType::Create, now_unix)?;
+        match self.verify_registration(registry, response, now_unix) {
+            Ok(registered) => {
+                self.state = CeremonyState::Completed;
+                self.wipe_challenge();
+                Ok(registered)
+            }
+            Err(e) => Err(self.fail_with(e)),
+        }
+    }
+
+    fn verify_registration(
+        &mut self,
+        registry: &mut PasskeyRegistry,
+        response: &RegistrationResponse,
+        now_unix: i64,
+    ) -> PasskeyResult<RegisteredPasskey> {
+        if response.attestation_format != "none" {
+            return Err(PasskeyError::NotImplemented(
+                "attestation statement verification",
+            ));
+        }
+        let client_data = parse_client_data_json(&response.client_data_json)?;
+        check_client_data(
+            &client_data,
+            CeremonyType::Create,
+            &self.challenge,
+            &self.rp,
+        )?;
+        let auth_data = parse_authenticator_data(&response.authenticator_data)?;
+        check_authenticator_data_policy(
+            &auth_data,
+            &rp_id_hash(&self.rp.id),
+            self.user_verification,
+        )?;
+        let attested = auth_data.attested.ok_or_else(|| {
+            PasskeyError::Validation("registration carries no attested credential".into())
+        })?;
+        if self
+            .exclude_credentials
+            .iter()
+            .any(|d| d.id == attested.credential_id)
+        {
+            return Err(PasskeyError::Validation(
+                "credential is on the exclude list".into(),
+            ));
+        }
+        let (key, consumed) = parse_cose_public_key(&attested.cose_public_key)?;
+        if consumed != attested.cose_public_key.len() {
+            return Err(PasskeyError::Malformed(
+                "trailing bytes after attested COSE key".into(),
+            ));
+        }
+        if !self.algorithms.contains(&key.algorithm()) {
+            return Err(PasskeyError::Validation(
+                "attested algorithm was not offered".into(),
+            ));
+        }
+        let registered = RegisteredPasskey {
+            credential_id: attested.credential_id,
+            rp_id: self.rp.id.clone(),
+            user_id: self.user_id.clone(),
+            user_name: self.user_name.clone(),
+            algorithm: key.algorithm(),
+            cose_public_key: attested.cose_public_key,
+            transports: response.transports.clone(),
+            discoverable: response.discoverable,
+            backup_eligible: auth_data.backup_eligible,
+            backed_up: auth_data.backed_up,
+            sign_count: auth_data.sign_count,
+            created_unix: now_unix,
+            last_used_unix: None,
+        };
+        // register() re-validates key/algorithm/user binding
+        // and refuses duplicates and a full registry.
+        registry.register(registered.clone())?;
+        Ok(registered)
+    }
 }
 
 /// The seam where a real authenticator stack plugs in (CTAP2 over
 /// USB/NFC/BLE, Windows Hello, Touch ID, Android Credential
-/// Manager). Implementations must perform the platform ceremony;
-/// this crate only models options and validates shapes.
+/// Manager). Implementations perform the platform ceremony and
+/// return the raw response; the caller must still complete the
+/// bound [`Ceremony`] against the registry — a backend result
+/// on its own is never an authenticated identity.
 pub trait PasskeyBackend {
     fn backend_label(&self) -> &'static str;
     fn is_available(&self) -> bool;
-    fn create_credential(&mut self, options: &CreationOptions) -> PasskeyResult<RegisteredPasskey>;
-    fn get_assertion(&mut self, options: &RequestOptions) -> PasskeyResult<AuthenticatorData>;
+    fn create_credential(
+        &mut self,
+        options: &CreationOptions,
+    ) -> PasskeyResult<RegistrationResponse>;
+    fn get_assertion(&mut self, options: &RequestOptions) -> PasskeyResult<Assertion>;
 }
 
 /// Default backend: none. Every ceremony fails closed with
@@ -1914,11 +2316,14 @@ impl PasskeyBackend for UnavailablePasskeyBackend {
     fn is_available(&self) -> bool {
         false
     }
-    fn create_credential(&mut self, options: &CreationOptions) -> PasskeyResult<RegisteredPasskey> {
+    fn create_credential(
+        &mut self,
+        options: &CreationOptions,
+    ) -> PasskeyResult<RegistrationResponse> {
         options.validate()?;
         Err(PasskeyError::BackendUnavailable)
     }
-    fn get_assertion(&mut self, options: &RequestOptions) -> PasskeyResult<AuthenticatorData> {
+    fn get_assertion(&mut self, options: &RequestOptions) -> PasskeyResult<Assertion> {
         options.validate()?;
         Err(PasskeyError::BackendUnavailable)
     }
@@ -1935,8 +2340,11 @@ pub fn client_data_hash(client_data_json: &str) -> [u8; 32] {
     foundation::crypto::sha256(client_data_json.as_bytes())
 }
 
-/// Verify an assertion signature (WebAuthn §7.2 step 20):
-/// ES256/RS256 are ECDSA/RSA over SHA-256 of
+/// Low-level signature check only (WebAuthn §7.2 step 20):
+/// the key is caller-supplied, so `Ok` here is NOT an
+/// authenticated identity — use
+/// [`Ceremony::complete_assertion`], which binds challenge,
+/// RP, user and the registered key. ES256/RS256 are ECDSA/RSA over SHA-256 of
 /// `authenticatorData || clientDataHash`; EdDSA is pure
 /// Ed25519 over the same concatenation. The COSE key is parsed
 /// strictly and must match `algorithm`; a key whose embedded
@@ -2195,10 +2603,13 @@ mod tests {
         let credential = RegisteredPasskey {
             credential_id: b"cred-1234567890".to_vec(),
             rp_id: "example.com".into(),
+            user_id: vec![9, 9],
             user_name: "roshan".into(),
             algorithm: CoseAlgorithm::Es256,
+            cose_public_key: cose_ec2(),
             transports: vec![AuthenticatorTransport::Internal],
             discoverable: true,
+            backup_eligible: true,
             backed_up: true,
             sign_count: 0,
             created_unix: 100,
@@ -2209,7 +2620,7 @@ mod tests {
         assert_eq!(registry.for_rp("example.com").len(), 1);
         assert_eq!(
             registry
-                .record_assertion(b"cred-1234567890", 5, 200)
+                .record_assertion(b"cred-1234567890", 5, true, 200)
                 .unwrap(),
             SignCountVerdict::Ok
         );
@@ -2217,7 +2628,7 @@ mod tests {
         // stored counter must not move backwards.
         assert_eq!(
             registry
-                .record_assertion(b"cred-1234567890", 5, 300)
+                .record_assertion(b"cred-1234567890", 5, true, 300)
                 .unwrap(),
             SignCountVerdict::PossibleClone {
                 previous: 5,
@@ -2226,7 +2637,7 @@ mod tests {
         );
         assert_eq!(
             registry
-                .record_assertion(b"cred-1234567890", 3, 300)
+                .record_assertion(b"cred-1234567890", 3, true, 300)
                 .unwrap(),
             SignCountVerdict::PossibleClone {
                 previous: 5,
@@ -2346,21 +2757,22 @@ mod tests {
 
     #[test]
     fn ceremony_clock_rollback_and_single_use() {
-        let mut c = Ceremony::issue(
-            CeremonyType::Get,
-            "example.com",
-            (0..32u8).collect(),
-            60_000,
-            1_000,
-        )
-        .unwrap();
+        let request = RequestOptions::new("example.com", (0..32u8).collect()).unwrap();
+        let mut c = Ceremony::issue_for_request(&request, None, 1_000).unwrap();
+        assert_eq!(c.kind(), CeremonyType::Get);
+        assert_eq!(c.rp_id(), "example.com");
         assert!(c.begin_authenticator(999).is_err());
         assert_eq!(c.state(), CeremonyState::Expired);
         assert!(c.challenge().is_empty(), "challenge wiped on expiry");
         assert!(!format!("{c:?}").contains("0, 1, 2"));
-        assert!(
-            Ceremony::issue(CeremonyType::Get, "bad..id", (0..32u8).collect(), 60_000, 0).is_err()
-        );
+        // Options are validated at issue: a hand-mutated RP id
+        // or challenge cannot bind a ceremony.
+        let mut bad = request.clone();
+        bad.rp_id = "bad..id".into();
+        assert!(Ceremony::issue_for_request(&bad, None, 0).is_err());
+        let mut bad = request;
+        bad.challenge = vec![1u8; 4];
+        assert!(Ceremony::issue_for_request(&bad, None, 0).is_err());
     }
 
     #[test]
@@ -2389,33 +2801,13 @@ mod tests {
 
     #[test]
     fn ceremony_lifecycle_expiry_and_backend_fail_closed() {
-        let mut ceremony = Ceremony::issue(
-            CeremonyType::Get,
-            "example.com",
-            (0..32u8).collect(),
-            60_000,
-            1_000,
-        )
-        .unwrap();
-        assert_eq!(ceremony.state(), CeremonyState::ChallengeIssued);
-        assert!(ceremony.complete(1_001).is_err(), "must begin first");
-        ceremony.begin_authenticator(1_001).unwrap();
-        ceremony.complete(1_002).unwrap();
-        assert_eq!(ceremony.state(), CeremonyState::Completed);
+        // There is no unbound "complete": finishing requires a
+        // verified assertion/registration (auth2 tests below).
         // Expiry: 61 seconds later with a 60s timeout.
-        let mut stale = Ceremony::issue(
-            CeremonyType::Create,
-            "example.com",
-            (0..32u8).collect(),
-            60_000,
-            1_000,
-        )
-        .unwrap();
+        let creation = CreationOptions::new(rp(), vec![1], "roshan", (0..32u8).collect()).unwrap();
+        let mut stale = Ceremony::issue_for_creation(&creation, 1_000).unwrap();
         assert_eq!(stale.begin_authenticator(1_061), Err(PasskeyError::Expired));
         assert_eq!(stale.state(), CeremonyState::Expired);
-        assert!(
-            Ceremony::issue(CeremonyType::Get, "example.com", vec![1u8; 4], 60_000, 0).is_err()
-        );
         // The shipped backend fails closed, with an honest label.
         let mut backend = UnavailablePasskeyBackend;
         assert!(!backend.is_available());
@@ -2648,10 +3040,13 @@ mod tests {
             .register(RegisteredPasskey {
                 credential_id: vec![1, 2, 3],
                 rp_id: "example.com".into(),
+                user_id: vec![1],
                 user_name: "alice".into(),
                 algorithm: CoseAlgorithm::Es256,
+                cose_public_key: cose_ec2(),
                 transports: vec![],
                 discoverable: true,
+                backup_eligible: false,
                 backed_up: false,
                 sign_count: 0,
                 created_unix: 1,
@@ -2730,5 +3125,259 @@ mod proof173_tests {
                 "{good} must validate"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod auth2_binding_tests {
+    use super::*;
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+    // OpenSSL Ed25519 vector: authData rpIdHash=SHA256(example.com),
+    // flags UP|UV|BE|BS, signCount 41; clientDataJSON is the
+    // webauthn.get echo of challenge 0..32 at https://example.com.
+    fn cose_okp() -> Vec<u8> {
+        hex("a401010327200621582052388b5da7a9e8c79e7924edfdc09adf3ee707cf2390fb8a89487caee6baf0fb")
+    }
+    fn assertion() -> Assertion {
+        Assertion {
+            credential_id: b"cred-1234567890".to_vec(),
+            authenticator_data: hex(
+                "a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19471d00000029",
+            ),
+            client_data_json: build_client_data_json(
+                CeremonyType::Get,
+                &(0..32u8).collect::<Vec<_>>(),
+                "https://example.com",
+                false,
+            ),
+            signature: hex(
+                "faa4ef42af1b9b66e8381b9ab33b788467bd27afa138f6a6b9eef21edd2675960343396ebfd06c9cd98b5d759ab8a7a627ff5b55bc40dc40750d1a6d0a56b80a",
+            ),
+            user_handle: Some(vec![9, 9]),
+        }
+    }
+    fn registration() -> RegistrationResponse {
+        RegistrationResponse {
+            // UP|UV|BE|BS|AT, signCount 0, AAGUID 0, cred id, COSE OKP.
+            authenticator_data: hex(
+                "a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19475d0000000000000000000000000000000000000000000f637265642d31323334353637383930a401010327200621582052388b5da7a9e8c79e7924edfdc09adf3ee707cf2390fb8a89487caee6baf0fb",
+            ),
+            client_data_json: build_client_data_json(
+                CeremonyType::Create,
+                &(0..32u8).collect::<Vec<_>>(),
+                "https://example.com",
+                false,
+            ),
+            attestation_format: "none".into(),
+            transports: vec![AuthenticatorTransport::Internal],
+            discoverable: true,
+        }
+    }
+    fn creation() -> CreationOptions {
+        CreationOptions::new(
+            RelyingParty {
+                id: "example.com".into(),
+                name: "Example".into(),
+            },
+            vec![9, 9],
+            "roshan",
+            (0..32u8).collect(),
+        )
+        .unwrap()
+    }
+    fn registered_registry() -> PasskeyRegistry {
+        let mut registry = PasskeyRegistry::new();
+        let mut ceremony = Ceremony::issue_for_creation(&creation(), 1_000).unwrap();
+        ceremony.begin_authenticator(1_001).unwrap();
+        let registered = ceremony
+            .complete_registration(&mut registry, &registration(), 1_002)
+            .unwrap();
+        assert_eq!(registered.user_id, vec![9, 9]);
+        assert_eq!(registered.cose_public_key, cose_okp());
+        assert_eq!(registered.algorithm, CoseAlgorithm::EdDsa);
+        assert!(registered.backup_eligible && registered.backed_up);
+        assert_eq!(ceremony.state(), CeremonyState::Completed);
+        registry
+    }
+    fn get_ceremony(allow: bool, expected: Option<&[u8]>) -> Ceremony {
+        let mut request = RequestOptions::new("example.com", (0..32u8).collect()).unwrap();
+        if allow {
+            request.allow_credentials.push(CredentialDescriptor {
+                id: b"cred-1234567890".to_vec(),
+                transports: vec![],
+            });
+        }
+        let mut ceremony = Ceremony::issue_for_request(&request, expected, 2_000).unwrap();
+        ceremony.begin_authenticator(2_001).unwrap();
+        ceremony
+    }
+
+    #[test]
+    fn auth2_bound_registration_then_assertion() {
+        let mut registry = registered_registry();
+        // Discoverable flow: user handle binds the identity.
+        let mut ceremony = get_ceremony(false, None);
+        let verified = ceremony
+            .complete_assertion(&mut registry, &assertion(), 2_002)
+            .unwrap();
+        assert_eq!(verified.user_id, vec![9, 9]);
+        assert_eq!(verified.user_name, "roshan");
+        assert!(verified.user_verified && verified.backed_up);
+        assert_eq!(verified.sign_count, 41);
+        assert_eq!(registry.list()[0].sign_count, 41);
+        assert_eq!(registry.list()[0].last_used_unix, Some(2_002));
+        // Replay of the same counter is a possible clone and
+        // fails closed, even with a valid signature.
+        let mut ceremony = get_ceremony(false, None);
+        assert!(ceremony
+            .complete_assertion(&mut registry, &assertion(), 2_003)
+            .is_err());
+        assert_eq!(ceremony.state(), CeremonyState::Failed);
+    }
+
+    #[test]
+    fn auth2_assertion_binding_refusals_consume_challenge() {
+        // Wrong user handle.
+        let mut registry = registered_registry();
+        let mut bad = assertion();
+        bad.user_handle = Some(vec![1]);
+        let mut ceremony = get_ceremony(false, None);
+        assert!(ceremony
+            .complete_assertion(&mut registry, &bad, 2_002)
+            .is_err());
+        // The challenge is consumed: the good assertion cannot
+        // retry on the same ceremony.
+        assert!(ceremony
+            .complete_assertion(&mut registry, &assertion(), 2_002)
+            .is_err());
+        assert_eq!(registry.list()[0].sign_count, 0, "nothing recorded");
+        // Missing user handle in discoverable flow.
+        let mut bad = assertion();
+        bad.user_handle = None;
+        let mut ceremony = get_ceremony(false, None);
+        assert!(ceremony
+            .complete_assertion(&mut registry, &bad, 2_002)
+            .is_err());
+        // Expected-user mismatch (username-first flow).
+        let mut ceremony = get_ceremony(true, Some(&[1]));
+        assert!(ceremony
+            .complete_assertion(&mut registry, &assertion(), 2_002)
+            .is_err());
+        // Credential not on the allow list.
+        let mut request = RequestOptions::new("example.com", (0..32u8).collect()).unwrap();
+        request.allow_credentials.push(CredentialDescriptor {
+            id: b"other-credential".to_vec(),
+            transports: vec![],
+        });
+        let mut ceremony = Ceremony::issue_for_request(&request, None, 2_000).unwrap();
+        ceremony.begin_authenticator(2_001).unwrap();
+        assert!(ceremony
+            .complete_assertion(&mut registry, &assertion(), 2_002)
+            .is_err());
+        // Tampered signature against the registered key.
+        let mut bad = assertion();
+        bad.signature[0] ^= 1;
+        let mut ceremony = get_ceremony(true, Some(&[9, 9]));
+        assert_eq!(
+            ceremony.complete_assertion(&mut registry, &bad, 2_002),
+            Err(PasskeyError::SignatureInvalid)
+        );
+        // Unknown credential id: no caller-supplied key path.
+        let mut bad = assertion();
+        bad.credential_id = b"attacker-cred".to_vec();
+        let mut ceremony = get_ceremony(false, None);
+        assert!(ceremony
+            .complete_assertion(&mut registry, &bad, 2_002)
+            .is_err());
+        // Wrong ceremony kind / not begun.
+        let mut ceremony = Ceremony::issue_for_creation(&creation(), 2_000).unwrap();
+        assert!(ceremony
+            .complete_assertion(&mut registry, &assertion(), 2_001)
+            .is_err());
+        let request = RequestOptions::new("example.com", (0..32u8).collect()).unwrap();
+        let mut ceremony = Ceremony::issue_for_request(&request, None, 2_000).unwrap();
+        assert!(
+            ceremony
+                .complete_assertion(&mut registry, &assertion(), 2_001)
+                .is_err(),
+            "must begin first"
+        );
+    }
+
+    #[test]
+    fn auth2_registration_binding_refusals() {
+        // Non-none attestation is refused, never silently trusted.
+        let mut registry = PasskeyRegistry::new();
+        let mut response = registration();
+        response.attestation_format = "packed".into();
+        let mut ceremony = Ceremony::issue_for_creation(&creation(), 1_000).unwrap();
+        ceremony.begin_authenticator(1_001).unwrap();
+        assert_eq!(
+            ceremony.complete_registration(&mut registry, &response, 1_002),
+            Err(PasskeyError::NotImplemented(
+                "attestation statement verification"
+            ))
+        );
+        assert!(registry.list().is_empty());
+        // Excluded credential.
+        let mut opts = creation();
+        opts.exclude_credentials.push(CredentialDescriptor {
+            id: b"cred-1234567890".to_vec(),
+            transports: vec![],
+        });
+        let mut ceremony = Ceremony::issue_for_creation(&opts, 1_000).unwrap();
+        ceremony.begin_authenticator(1_001).unwrap();
+        assert!(ceremony
+            .complete_registration(&mut registry, &registration(), 1_002)
+            .is_err());
+        // Algorithm not offered.
+        let mut opts = creation();
+        opts.algorithms = vec![CoseAlgorithm::Es256];
+        let mut ceremony = Ceremony::issue_for_creation(&opts, 1_000).unwrap();
+        ceremony.begin_authenticator(1_001).unwrap();
+        assert!(ceremony
+            .complete_registration(&mut registry, &registration(), 1_002)
+            .is_err());
+        // Wrong challenge echo.
+        let mut response = registration();
+        response.client_data_json = build_client_data_json(
+            CeremonyType::Create,
+            &(32..64u8).collect::<Vec<_>>(),
+            "https://example.com",
+            false,
+        );
+        let mut ceremony = Ceremony::issue_for_creation(&creation(), 1_000).unwrap();
+        ceremony.begin_authenticator(1_001).unwrap();
+        assert!(ceremony
+            .complete_registration(&mut registry, &response, 1_002)
+            .is_err());
+        assert!(registry.list().is_empty(), "no partial registration");
+        // Duplicate registration of the same credential.
+        let mut registry = registered_registry();
+        let mut ceremony = Ceremony::issue_for_creation(&creation(), 3_000).unwrap();
+        ceremony.begin_authenticator(3_001).unwrap();
+        assert!(ceremony
+            .complete_registration(&mut registry, &registration(), 3_002)
+            .is_err());
+        // Registry refuses key/algorithm mismatch, empty user
+        // id, and backed-up without eligibility.
+        let mut bad = registry.list()[0].clone();
+        bad.credential_id = b"another-cred".to_vec();
+        bad.algorithm = CoseAlgorithm::Es256;
+        assert!(PasskeyRegistry::new().register(bad).is_err());
+        let mut bad = registry.list()[0].clone();
+        bad.credential_id = b"another-cred".to_vec();
+        bad.user_id = Vec::new();
+        assert!(PasskeyRegistry::new().register(bad).is_err());
+        let mut bad = registry.list()[0].clone();
+        bad.credential_id = b"another-cred".to_vec();
+        bad.backup_eligible = false;
+        assert!(PasskeyRegistry::new().register(bad).is_err());
     }
 }
