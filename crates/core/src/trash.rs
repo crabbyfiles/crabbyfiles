@@ -741,7 +741,11 @@ fn absolute(path: &Path) -> io::Result<PathBuf> {
 /// characters (NUL/newline injection) or `..` components, and
 /// relative/root original paths are all refused. Unknown keys
 /// are ignored (the spec is extensible); a missing date stays
-/// undated rather than invented.
+/// undated rather than invented. Keys only bind inside the
+/// `[Trash Info]` group: a later group header (foreign or
+/// malformed) ends the group, so its `Path=`/`DeletionDate=`
+/// lines are extension data, never the restore target, and a
+/// second `[Trash Info]` group is refused rather than merged.
 fn parse_trashinfo(bytes: &[u8]) -> Option<(PathBuf, String)> {
     let content = std::str::from_utf8(bytes).ok()?;
     let mut lines = content.lines();
@@ -749,9 +753,20 @@ fn parse_trashinfo(bytes: &[u8]) -> Option<(PathBuf, String)> {
         return None;
     }
     let (mut original, mut date) = (None, None);
+    let mut in_trash_info = true;
     for line in lines {
         let line = line.trim_end_matches('\r');
         if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            if line == "[Trash Info]" {
+                return None;
+            }
+            in_trash_info = false;
+            continue;
+        }
+        if !in_trash_info {
             continue;
         }
         if let Some(v) = line.strip_prefix("Path=") {
@@ -1109,6 +1124,70 @@ mod tests {
             assert!(base.join("Trash/files/item").exists(), "case {tag}");
             let _ = fs::remove_dir_all(&base);
         }
+    }
+
+    #[test]
+    fn trashinfo_keys_outside_trash_info_group_do_not_bind() {
+        // `Path=`/`DeletionDate=` only mean anything inside the
+        // `[Trash Info]` group. A key under a later foreign (or
+        // malformed) group header must not decide where restore
+        // writes, and a second `[Trash Info]` group is ambiguous
+        // rather than a merge. An extension group after a valid
+        // entry is ignored, not fatal.
+        #[cfg(not(windows))]
+        let abs = "/tmp";
+        #[cfg(windows)]
+        let abs = "C:/tmp";
+        let refused: Vec<(&str, String)> = vec![
+            (
+                "foreign-group-path",
+                format!("[Trash Info]\n[Other]\nPath={abs}/evil.txt\n"),
+            ),
+            (
+                "malformed-group-path",
+                format!("[Trash Info]\n[Trash Info\nPath={abs}/evil.txt\n"),
+            ),
+            (
+                "duplicate-group",
+                format!(
+                    "[Trash Info]\nPath={abs}/x.txt\n[Trash Info]\nDeletionDate=2026-01-01T00:00:00\n"
+                ),
+            ),
+        ];
+        for (tag, info) in refused {
+            let base = temp_dir(&format!("group-{tag}"));
+            let trash = Trash::at(base.join("Trash"));
+            fs::create_dir_all(base.join("Trash/info")).unwrap();
+            fs::create_dir_all(base.join("Trash/files")).unwrap();
+            fs::write(base.join("Trash/info/item.trashinfo"), &info).unwrap();
+            fs::write(base.join("Trash/files/item"), b"payload").unwrap();
+            assert!(trash.list().unwrap().is_empty(), "case {tag} must not list");
+            assert!(trash.restore("item").is_err(), "case {tag}");
+            assert!(base.join("Trash/files/item").exists(), "case {tag}");
+            let _ = fs::remove_dir_all(&base);
+        }
+        // Extension group after a valid entry: its keys are
+        // ignored, the recorded entry still lists as written.
+        let base = temp_dir("group-extension");
+        let trash = Trash::at(base.join("Trash"));
+        fs::create_dir_all(base.join("Trash/info")).unwrap();
+        fs::create_dir_all(base.join("Trash/files")).unwrap();
+        fs::write(
+            base.join("Trash/info/item.trashinfo"),
+            format!(
+                "[Trash Info]\nPath={abs}/real.txt\n[X-Extension]\nPath={abs}/evil.txt\nDeletionDate=2026-01-01T00:00:00\n"
+            ),
+        )
+        .unwrap();
+        fs::write(base.join("Trash/files/item"), b"payload").unwrap();
+        let listed = trash.list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            listed[0].original_path,
+            PathBuf::from(format!("{abs}/real.txt"))
+        );
+        assert_eq!(listed[0].deletion_date, "");
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
