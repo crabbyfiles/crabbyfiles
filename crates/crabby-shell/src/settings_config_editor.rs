@@ -105,7 +105,12 @@ impl ConfigValue {
         // kind names the editor UI labels these with
         // (`string:`/`number:`/`boolean:`/`string list:`,
         // kind_label) are the same framing token spelled out.
-        match kind.to_ascii_lowercase().as_str() {
+        // Space before the colon (`num : 5`, `str :dark`) is
+        // the same hand-edit framing as space after it and
+        // around `=`: only the kind token's ends are
+        // trimmed, so the internal space in `string list`
+        // survives and the payload stays byte-exact.
+        match kind.trim().to_ascii_lowercase().as_str() {
             // str:/list: are exact to end of line; num:/bool:
             // have no whitespace-, `#`-, or `;`-bearing form,
             // so hand-edited space around the scalar payload
@@ -601,12 +606,24 @@ impl ConfigEditorSettings {
                     // or an annotated wrapper line flips the
                     // pref back to its default.
                     let v = strip_scalar_comment(v.trim()).trim_end();
-                    let lower = v.to_ascii_lowercase();
-                    let bool_text = ["bool:", "boolean:"]
-                        .iter()
-                        .find(|p| lower.starts_with(**p))
-                        .map(|p| v[p.len()..].trim())
-                        .unwrap_or(v);
+                    // Space before the kind colon is the
+                    // same framing as in
+                    // ConfigValue::from_text (`=bool :false`,
+                    // `=boolean : false`): split on the
+                    // colon and trim the kind token's ends
+                    // rather than prefix-matching, so the
+                    // inserted space cannot shift the
+                    // payload slice. A junk kind falls back
+                    // to the whole value and counts below.
+                    let bool_text = match v.split_once(':') {
+                        Some((head, rest))
+                            if head.trim().eq_ignore_ascii_case("bool")
+                                || head.trim().eq_ignore_ascii_case("boolean") =>
+                        {
+                            rest.trim()
+                        }
+                        _ => v,
+                    };
                     match bool_text.to_ascii_lowercase().as_str() {
                         "true" | "false" if !seen_wrapper => {
                             seen_wrapper = true;
@@ -976,7 +993,9 @@ mod tests {
         // Spacing must not become a bypass: a spaced duplicate
         // still counts (first wins), spaced protected and
         // reserved keys still refuse, and whitespace inside
-        // the path or before the kind colon stays corrupt.
+        // the path stays corrupt. (Space before the kind
+        // colon, pinned corrupt here originally, is
+        // tolerated since chief0041.)
         let (tree, skipped) = ConfigTree::import(
             "ui.theme=str:dark\n\
              ui.theme = str:light\n\
@@ -993,8 +1012,8 @@ mod tests {
         );
         assert_eq!(tree.get("system.version"), None);
         assert_eq!(tree.get("ui.glass"), None);
-        assert_eq!(tree.get("ui.size"), None);
-        assert_eq!(skipped, 5);
+        assert_eq!(tree.get("ui.size"), Some(&ConfigValue::Number(5)));
+        assert_eq!(skipped, 4);
     }
 
     #[test]
@@ -1249,8 +1268,9 @@ mod tests {
         // Full-name tolerance must not become a bypass: a
         // full-name duplicate still counts (first wins),
         // full-name protected/reserved lines still refuse,
-        // near-miss kinds stay corrupt, and a space before
-        // the kind colon stays corrupt as pinned before.
+        // and near-miss kinds stay corrupt. (A space before
+        // the kind colon, pinned corrupt here originally,
+        // is tolerated since chief0041.)
         let (tree, skipped) = ConfigTree::import(
             "ui.theme=string:dark\n\
              ui.theme=str:light\n\
@@ -1267,8 +1287,9 @@ mod tests {
             "full-name duplicate overrode the first value"
         );
         assert_eq!(tree.get("system.version"), None);
-        assert_eq!(tree.entries.len(), 1);
-        assert_eq!(skipped, 6);
+        assert_eq!(tree.get("ui.c"), Some(&ConfigValue::Str("dark".into())));
+        assert_eq!(tree.entries.len(), 2);
+        assert_eq!(skipped, 5);
     }
 
     #[test]
@@ -1307,9 +1328,10 @@ mod tests {
         );
         // Full-name tolerance must not become a bypass: a
         // string-list duplicate still counts (first wins),
-        // protected/reserved lines still refuse, near-miss
-        // kinds stay corrupt, and a space before the kind
-        // colon stays corrupt as pinned before.
+        // protected/reserved lines still refuse, and
+        // near-miss kinds stay corrupt. (A space before the
+        // kind colon, pinned corrupt here originally, is
+        // tolerated since chief0041.)
         let (tree, skipped) = ConfigTree::import(
             "ui.recent=string list:a|b\n\
              ui.recent=list:c|d\n\
@@ -1326,8 +1348,9 @@ mod tests {
             "string-list duplicate overrode the first value"
         );
         assert_eq!(tree.get("system.version"), None);
-        assert_eq!(tree.entries.len(), 1);
-        assert_eq!(skipped, 6);
+        assert_eq!(tree.get("ui.c"), Some(&ConfigValue::List(vec!["a".into()])));
+        assert_eq!(tree.entries.len(), 2);
+        assert_eq!(skipped, 5);
     }
 
     #[test]
@@ -1536,10 +1559,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(skipped, 0, "space-before-colon lines counted corrupt");
-        assert_eq!(
-            tree.get("appearance.size"),
-            Some(&ConfigValue::Number(5))
-        );
+        assert_eq!(tree.get("appearance.size"), Some(&ConfigValue::Number(5)));
         assert_eq!(
             tree.get("appearance.theme"),
             Some(&ConfigValue::Str("dark".into()))
@@ -1598,10 +1618,9 @@ mod tests {
         assert_eq!(skipped, 5);
         // A junk wrapper kind still counts and leaves the
         // pref at its default.
-        let (settings, skipped) = ConfigEditorSettings::from_text_counted(
-            "config_editor.show_protected=boolx :false",
-        )
-        .unwrap();
+        let (settings, skipped) =
+            ConfigEditorSettings::from_text_counted("config_editor.show_protected=boolx :false")
+                .unwrap();
         assert!(settings.show_protected, "junk wrapper kind applied");
         assert_eq!(skipped, 1);
     }
