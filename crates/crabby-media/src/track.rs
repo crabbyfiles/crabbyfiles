@@ -5214,6 +5214,70 @@ fn png_exif_exact(data: &[u8]) -> bool {
                         }
                     }
                 }
+                // Beside no stated RowsPerStrip the
+                // same non-YCbCr strips still
+                // partition the stated rows: every
+                // strip but the last holds the same
+                // whole number of rows, the last no
+                // more, and together exactly the
+                // stated ImageLength rows; planar
+                // strips do so per plane in turn,
+                // with the same row counts in every
+                // plane. Any side alone states as
+                // before.
+                if compression == Some(1)
+                    && matches!(photometric, Some(0 | 1 | 2 | 3))
+                    && planar.is_some()
+                    && rows_per_strip.is_none()
+                {
+                    if let (Some(width), Some(length), Some(bps), Some(spp)) =
+                        (image_width, image_length, &bps_values, spp_value)
+                    {
+                        if bps.len() == usize::from(spp) && width > 0 && length > 0 {
+                            let planes = if planar == Some(2) {
+                                usize::from(spp)
+                            } else {
+                                1
+                            };
+                            let packed = planes > 0 && counts.len() % planes == 0 && {
+                                let per_plane = counts.len() / planes;
+                                let row_counts: Vec<Vec<u128>> = (0..planes)
+                                    .map(|plane| {
+                                        let bits: u128 = if planar == Some(2) {
+                                            u128::from(bps[plane])
+                                        } else {
+                                            bps.iter().map(|v| u128::from(*v)).sum()
+                                        };
+                                        let row_bytes = (u128::from(width) * bits).div_ceil(8);
+                                        counts[plane * per_plane..(plane + 1) * per_plane]
+                                            .iter()
+                                            .map(|count| {
+                                                if u128::from(*count) % row_bytes == 0 {
+                                                    u128::from(*count) / row_bytes
+                                                } else {
+                                                    0
+                                                }
+                                            })
+                                            .collect()
+                                    })
+                                    .collect();
+                                per_plane > 0
+                                    && row_counts.iter().all(|rows| {
+                                        rows.iter().all(|count| *count > 0)
+                                            && rows.iter().sum::<u128>() == u128::from(length)
+                                            && rows[..per_plane - 1]
+                                                .iter()
+                                                .all(|count| *count == rows[0])
+                                            && rows[per_plane - 1] <= rows[0]
+                                    })
+                                    && row_counts.iter().all(|rows| rows == &row_counts[0])
+                            };
+                            if !packed {
+                                return false;
+                            }
+                        }
+                    }
+                }
                 // Chunky YCbCr strips state data
                 // units instead: beside the same
                 // stated uncompressed Compression, a
@@ -5450,6 +5514,30 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     }
                     if offsets.len() as u128 != expected {
                         return false;
+                    }
+                }
+                // Beside only one stated dimension
+                // the tile count still states whole
+                // tile rows or columns: a multiple
+                // of the stated dimension's tile
+                // count, times SamplesPerPixel
+                // under planar configuration 2
+                // beside a stated sample count.
+                // No stated dimension states as
+                // before.
+                if image_width.is_some() != image_length.is_some() {
+                    if let (Some(tile_w), Some(tile_l)) = (tile_width, tile_length) {
+                        let mut factor = match (image_width, image_length) {
+                            (Some(width), None) => width.div_ceil(tile_w),
+                            (None, Some(length)) => length.div_ceil(tile_l),
+                            _ => 0,
+                        };
+                        if planar == Some(2) {
+                            factor = spp_value.map_or(0, |spp| factor * u64::from(spp));
+                        }
+                        if factor > 0 && offsets.len() as u64 % factor != 0 {
+                            return false;
+                        }
                     }
                 }
                 // TileByteCounts likewise states each
