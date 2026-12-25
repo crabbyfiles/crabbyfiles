@@ -3,17 +3,20 @@
 //! dependencies, no emojis: icons are drawn vectors, dialogs opaque).
 //!
 //!   crabby-recovery [--theme light|dark|glass] [--section points|backup|startup|reset|drive]
-//!   crabby-recovery --render out.png [--demo] [--dialog create|drive|reset]
-//!   crabby-recovery --once | --json [--demo]
+//!   crabby-recovery --render /abs/out.png [--demo] [--dialog create|drive|reset]
+//!   crabby-recovery --once | --json | --export-csv [--demo]
 //!   crabby-recovery --boot-status[-json] [--cmdline-file path]
-//! Env equivalents: CRABBY_RECOVERY_THEME, CRABBY_RECOVERY_RENDER.
+//! Env equivalents: CRABBY_RECOVERY_THEME, CRABBY_RECOVERY_RENDER
+//! (absolute .png), CRABBY_RECOVERY_LOCALE, CRABBY_CMDLINE_FILE.
+//! Invalid env values and mode conflicts are usage errors (exit 2);
+//! --dialog requires a render.
 //!
 //! Scanning is read-only. Restore / reset / drive writes are
 //! disabled; creating a point stops at a gated plan (see lib docs).
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crabby_recovery::*;
 use crabby_suite_ui::chrome as suite;
@@ -29,6 +32,27 @@ const GREEN: Color = Color::rgb(0x22, 0xc5, 0x5e);
 const AMBER: Color = Color::rgb(0xf5, 0x9e, 0x0b);
 const BLUE: Color = Color::rgb(0x4c, 0xc2, 0xff);
 const PURPLE: Color = Color::rgb(0xa7, 0x8b, 0xfa);
+
+/// Every string the GUI draws passes through here (via
+/// Text::width/draw/fit/wrap): scan-derived labels, details,
+/// paths and status text must not smuggle control/format
+/// characters (bidi overrides, zero-width, escapes) into the
+/// window, and a hostile megabyte-long label is capped
+/// before it is measured or rasterised.
+fn gui_clean(s: &str) -> String {
+    sanitize_text(&s.chars().take(4096).collect::<String>())
+}
+
+/// Sanitized, capped echo of a path/value in terminal output:
+/// a hostile path must not inject escapes or flood stderr.
+fn echo_capped(s: &str) -> String {
+    let clean = sanitize_text(&s.chars().take(256).collect::<String>());
+    if s.chars().count() > 256 {
+        format!("{clean}…")
+    } else {
+        clean
+    }
+}
 
 // ---------- text (same glyph-cache approach as the explorer/shell) ----------
 struct Text {
@@ -50,14 +74,16 @@ impl Text {
     }
     fn width(&self, s: &str, size: f32) -> f32 {
         let size = size * crabby_suite_ui::current_density().text();
+        let s = gui_clean(s);
         self.font
             .as_ref()
-            .map(|f| f.measure(s, size))
+            .map(|f| f.measure(&s, size))
             .unwrap_or(s.len() as f32 * size * 0.55)
     }
     fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
         let size = size * crabby_suite_ui::current_density().text();
         let Some(font) = &self.font else { return };
+        let s = gui_clean(s);
         let k = p.scale();
         let ds = size * k;
         let mut pen = x;
@@ -107,6 +133,7 @@ impl Text {
         self.draw(p, s, cx - self.width(s, size) / 2.0, baseline, size, color);
     }
     fn fit(&self, s: &str, size: f32, max: f32) -> String {
+        let s = &gui_clean(s);
         // Incremental width with a char ceiling: re-measuring a
         // growing prefix per char is O(n^2) on a hostile label
         // (e.g. hundreds of thousands of zero-width chars).
@@ -134,6 +161,7 @@ impl Text {
         out
     }
     fn wrap(&self, s: &str, size: f32, max_w: f32, max_lines: usize) -> Vec<String> {
+        let s = &gui_clean(s);
         let mut lines: Vec<String> = Vec::new();
         let mut cur = String::new();
         for word in s.split_whitespace().take(256) {
@@ -211,11 +239,28 @@ struct App {
     create_label: String,
     create_phrase: String,
     create_admin: bool,
+    /// When the current confirmation (phrase and/or admin
+    /// acknowledgement) began; it expires after
+    /// CONFIRM_TTL so a phrase typed long ago, for a state
+    /// of the machine that may have changed, cannot be
+    /// reviewed as if fresh.
+    create_confirm_since: Option<Instant>,
     focus: Field,
-    dialog_result: Option<String>,
+    /// Review outcome plus the gate verdict at review time
+    /// (the confirmation is consumed by reviewing, so the
+    /// live gates no longer describe this result).
+    dialog_result: Option<(String, bool)>,
     locale: Locale,
     a11y: SuiteA11y,
+    /// User actually changed theme/section in the GUI (vs an
+    /// ephemeral CLI/env override at launch): only then is
+    /// the new value persisted on close.
+    theme_changed_by_user: bool,
+    section_changed_by_user: bool,
 }
+
+/// A typed confirmation is fresh for two minutes.
+const CONFIRM_TTL: Duration = Duration::from_secs(120);
 
 impl App {
     fn new(theme: Theme, demo: bool, section: Section, locale: Locale) -> Self {
@@ -255,14 +300,87 @@ impl App {
             create_label: String::new(),
             create_phrase: String::new(),
             create_admin: false,
+            create_confirm_since: None,
             focus: Field::Label,
             dialog_result: None,
             locale,
             a11y: SuiteA11y::load(),
+            theme_changed_by_user: false,
+            section_changed_by_user: false,
         }
     }
 
+    /// Confirmation is bound to the reviewed action: any
+    /// rescan, label edit or dialog reopen voids the typed
+    /// phrase and admin acknowledgement (provider re-pick on
+    /// refresh must not inherit a phrase typed for another).
+    fn clear_create_confirmation(&mut self) {
+        self.create_phrase.clear();
+        self.create_admin = false;
+        self.create_confirm_since = None;
+        self.dialog_result = None;
+    }
+
+    /// Track confirmation age: the TTL clock starts at the
+    /// first confirming input (phrase char or admin tick)
+    /// and stops when both are cleared.
+    fn touch_create_confirmation(&mut self) {
+        if self.create_phrase.is_empty() && !self.create_admin {
+            self.create_confirm_since = None;
+        } else if self.create_confirm_since.is_none() {
+            self.create_confirm_since = Some(Instant::now());
+        }
+    }
+
+    /// Expire a stale confirmation. Called on the event
+    /// loop's timer tick and before reviewing, so expiry
+    /// does not depend on further input.
+    fn expire_create_confirmation(&mut self) -> bool {
+        self.expire_create_confirmation_at(Instant::now())
+    }
+
+    fn expire_create_confirmation_at(&mut self, now: Instant) -> bool {
+        let stale = self
+            .create_confirm_since
+            .map(|since| now.duration_since(since) > CONFIRM_TTL)
+            .unwrap_or(false);
+        if stale {
+            self.clear_create_confirmation();
+            self.status =
+                "Create confirmation expired; type the phrase and acknowledge again.".into();
+        }
+        stale
+    }
+
+    /// Any gate input change voids a previous review result.
+    fn toggle_create_admin(&mut self) {
+        self.create_admin = !self.create_admin;
+        self.touch_create_confirmation();
+        self.dialog_result = None;
+    }
+
+    /// Closing any dialog (Cancel, Close, Escape, click
+    /// outside) clears the create confirmation: reopening
+    /// never inherits a phrase/admin tick from before.
+    fn close_dialog(&mut self) {
+        self.dialog = None;
+        self.clear_create_confirmation();
+    }
+
+    fn open_create_dialog(&mut self) {
+        self.clear_create_confirmation();
+        self.dialog = Some(Dialog::Create);
+        self.focus = Field::Label;
+    }
+
     fn refresh(&mut self) {
+        // Modal: refresh (button, F5, Ctrl-R, AT) is blocked
+        // behind any dialog, so the state a confirmation was
+        // typed against cannot change under it.
+        if self.dialog.is_some() {
+            return;
+        }
+        self.clear_create_confirmation();
         if self.state.sample_data {
             self.status = "Sample data (--demo): refresh keeps the sample set.".into();
             return;
@@ -326,6 +444,10 @@ impl App {
     }
 
     fn review_create_plan(&mut self) {
+        if self.expire_create_confirmation() {
+            self.dialog_result = Some((self.status.clone(), false));
+            return;
+        }
         let perms: BTreeSet<Permission> =
             [Permission::Read, Permission::Plan].into_iter().collect();
         let mut req = AgentRequest::new("recovery.plan_create");
@@ -333,9 +455,23 @@ impl App {
         req.label = self.create_label.clone();
         req.admin_acknowledged = self.create_admin;
         req.typed_phrase = Some(self.create_phrase.clone());
+        let gates_passed = plan_create_point(
+            &self.state,
+            &self.create_provider_id(),
+            &self.create_label,
+            self.create_admin,
+            Some(&self.create_phrase),
+        )
+        .gates_passed();
         let resp = agent_dispatch(&self.state, Actor::Human, &perms, &req, &mut self.audit);
-        self.dialog_result = Some(resp.message.clone());
+        self.dialog_result = Some((resp.message.clone(), gates_passed));
         self.status = resp.message;
+        // Consumed: one confirmation reviews once. Re-review
+        // needs the phrase typed and admin ticked again; the
+        // result above stays until a gate input changes.
+        self.create_phrase.clear();
+        self.create_admin = false;
+        self.create_confirm_since = None;
     }
 
     fn request_restore(&mut self) {
@@ -354,8 +490,8 @@ impl App {
         req.target = format!("reset:{reset_id}");
         let resp = agent_dispatch(&self.state, Actor::Human, &perms, &req, &mut self.audit);
         self.status = resp.message;
+        self.clear_create_confirmation();
         self.dialog = Some(Dialog::Reset(reset_id.to_string()));
-        self.dialog_result = None;
     }
 
     fn open_drive_dialog(&mut self) {
@@ -369,8 +505,8 @@ impl App {
             &mut self.audit,
         );
         self.status = resp.message;
+        self.clear_create_confirmation();
         self.dialog = Some(Dialog::Drive);
-        self.dialog_result = None;
     }
 }
 
@@ -812,6 +948,12 @@ fn section_key(section: Section) -> I18nKey {
 /// Activation reuses click() at the rect centre, so pointer,
 /// keyboard and AT cannot drift apart.
 fn build_hits(app: &App, w: f32, h: f32) -> (Hits, Vec<(String, Rect)>) {
+    // Modal: no background semantic hits (refresh, nav,
+    // theme, footer) are exposed to keyboard/AT while a
+    // dialog is open.
+    if app.dialog.is_some() {
+        return (Hits::default(), Vec::new());
+    }
     let l = layout(w, h);
     let mut hits = Hits::default();
     let mut rects = Vec::new();
@@ -2230,7 +2372,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 12.0,
                 t.text_muted,
             );
-            if let Some(result) = &app.dialog_result {
+            if let Some((result, gates_passed)) = &app.dialog_result {
                 text.draw_wrapped(
                     p,
                     result,
@@ -2239,7 +2381,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     12.0,
                     r.width() - 48.0,
                     2,
-                    if plan.gates_passed() { AMBER } else { t.danger },
+                    if *gates_passed { AMBER } else { t.danger },
                 );
             }
             button(app, text, p, dl.close_btn, "Cancel", ButtonStyle::Normal);
@@ -2423,12 +2565,11 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 } else if dl.admin_box.contains(pt)
                     || Rect::new(dl.admin_box.x(), dl.admin_box.y() - 4.0, 420.0, 30.0).contains(pt)
                 {
-                    app.create_admin = !app.create_admin;
+                    app.toggle_create_admin();
                 } else if dl.primary_btn.contains(pt) {
                     app.review_create_plan();
                 } else if dl.close_btn.contains(pt) || !dl.rect.contains(pt) {
-                    app.dialog = None;
-                    app.dialog_result = None;
+                    app.close_dialog();
                 }
             }
             Some(Dialog::Drive) => {
@@ -2444,12 +2585,12 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                     );
                     app.status = resp.message;
                 } else if dl.close_btn.contains(pt) || !dl.rect.contains(pt) {
-                    app.dialog = None;
+                    app.close_dialog();
                 }
             }
             Some(Dialog::Reset(_)) => {
                 if dl.close_btn.contains(pt) || !dl.rect.contains(pt) {
-                    app.dialog = None;
+                    app.close_dialog();
                 } else if dl.primary_btn.contains(pt) {
                     app.status =
                         "Reset is disabled in Crabby Recovery and will not run from here.".into();
@@ -2466,6 +2607,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         .enumerate()
     {
         if l.theme_btns[i].contains(pt) {
+            app.theme_changed_by_user = true;
             app.theme = match kind {
                 ThemeKind::Light => suite::theme_for(ThemeKind::Light),
                 ThemeKind::Dark => suite::theme_for(ThemeKind::Dark),
@@ -2481,6 +2623,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     for (i, section) in Section::ALL.iter().enumerate() {
         if l.nav[i].contains(pt) {
             app.section = *section;
+            app.section_changed_by_user = true;
             return;
         }
     }
@@ -2494,11 +2637,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                     app.open_reset_dialog(&id);
                 }
             }
-            _ => {
-                app.dialog = Some(Dialog::Create);
-                app.dialog_result = None;
-                app.focus = Field::Label;
-            }
+            _ => app.open_create_dialog(),
         }
         return;
     }
@@ -2567,82 +2706,139 @@ fn theme_from(choice: ThemeChoice) -> Theme {
 }
 
 fn print_once(state: &RecoveryState) {
+    print!("{}", render_once(state));
+}
+
+/// One-shot report text. Every interpolated string is
+/// sanitized (including nominally-static provider/platform/
+/// status names) and capped, so scan-derived text cannot
+/// inject terminal escapes or flood the output.
+fn render_once(state: &RecoveryState) -> String {
+    use std::fmt::Write as _;
+    let clean = |v: &str| echo_capped(&sanitize_text(v));
     let now = now_unix();
     let (score, reasons) = state.readiness(now);
-    println!(
-        "Crabby Recovery — {} · readiness {}% ({}){}",
-        state.platform.label(),
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Crabby Recovery \u{2014} {} \u{b7} readiness {}% ({}){}",
+        clean(state.platform.label()),
         score,
-        RecoveryState::readiness_label(score),
+        clean(RecoveryState::readiness_label(score)),
         if state.sample_data {
-            " · SAMPLE DATA"
+            " \u{b7} SAMPLE DATA"
         } else {
             ""
         }
     );
     for reason in &reasons {
-        println!("  - {}", sanitize_text(reason));
+        let _ = writeln!(out, "  - {}", clean(reason));
     }
-    println!("Providers:");
+    let _ = writeln!(out, "Providers:");
     for p in &state.providers {
-        println!(
+        let _ = writeln!(
+            out,
             "  {:<28} {:<16} {}",
-            p.name(),
-            p.status.label(),
-            sanitize_text(&p.detail)
+            clean(p.name()),
+            clean(p.status.label()),
+            clean(&p.detail)
         );
     }
-    println!("Restore points ({}):", state.points.len());
+    let _ = writeln!(out, "Restore points ({}):", state.points.len());
     for point in &state.points {
-        println!(
+        let _ = writeln!(
+            out,
             "  {:<34} {:<16} {:<22} {}",
-            sanitize_text(&point.label),
-            sanitize_text(&point.provider_id),
-            sanitize_text(&point.created_label),
+            clean(&point.label),
+            clean(&point.provider_id),
+            clean(&point.created_label),
             point
                 .size_bytes
                 .map(format_bytes)
                 .unwrap_or_else(|| "-".into())
         );
     }
-    println!("Backups:");
+    let _ = writeln!(out, "Backups:");
     for b in &state.backups {
-        println!(
-            "  {:<16} {:<16} {}",
-            sanitize_text(&b.provider_id),
-            b.state.label(),
-            sanitize_text(&b.detail)
+        let dest = b
+            .destination
+            .as_deref()
+            .map(|d| format!(" ({})", clean(d)))
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "  {:<16} {:<16} {}{}",
+            clean(&b.provider_id),
+            clean(b.state.label()),
+            clean(&b.detail),
+            dest
         );
     }
-    println!("Reset options (all disabled):");
+    let _ = writeln!(out, "Reset options (all disabled):");
     for r in &state.reset_options {
-        println!("  {:<40} {}", sanitize_text(&r.title), r.danger.label());
+        let _ = writeln!(out, "  {:<40} {}", clean(&r.title), clean(r.danger.label()));
     }
-    println!("Destructive actions are disabled; create stops at a gated plan.");
+    let _ = writeln!(
+        out,
+        "Destructive actions are disabled; create stops at a gated plan."
+    );
+    out
 }
 
 /// Refuse a render destination that would be written through a symlink:
 /// the destination file itself and every existing parent component must
 /// be plain (macOS canonical /tmp, /var, /etc links exempt).
-fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(format!(
-                "refusing symlinked/non-regular render destination {}",
-                sanitize_text(&path.display().to_string())
-            ));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if meta.nlink() > 1 {
+fn check_render_destination(path: &std::path::Path) -> Result<bool, String> {
+    // Absolute only: a relative destination resolves under
+    // whatever cwd the app was launched from, so a flag/env
+    // typo could truncate a same-named file there.
+    if !path.is_absolute() {
+        return Err(format!(
+            "render destination must be an absolute .png path: {}",
+            echo_capped(&path.display().to_string())
+        ));
+    }
+    if path
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err(format!(
+            "render destination must not contain '..': {}",
+            echo_capped(&path.display().to_string())
+        ));
+    }
+    // Metadata errors are distinguished: only NotFound means
+    // "does not exist yet". Permission/IO errors refuse with
+    // their own message instead of being read as absence
+    // (which would let create/truncate proceed blind).
+    let exists = match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
                 return Err(format!(
-                    "refusing hard-linked render destination {}",
-                    sanitize_text(&path.display().to_string())
+                    "refusing symlinked/non-regular render destination {}",
+                    echo_capped(&path.display().to_string())
                 ));
             }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() > 1 {
+                    return Err(format!(
+                        "refusing hard-linked render destination {}",
+                        echo_capped(&path.display().to_string())
+                    ));
+                }
+            }
+            true
         }
-    }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(format!(
+                "cannot inspect render destination {}: {e}",
+                echo_capped(&path.display().to_string())
+            ))
+        }
+    };
     let mut cur = path.parent();
     while let Some(dir) = cur {
         if dir.as_os_str().is_empty() {
@@ -2661,58 +2857,107 @@ fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
                     if !exempt {
                         return Err(format!(
                             "refusing symlinked render parent {}",
-                            sanitize_text(&dir.display().to_string())
+                            echo_capped(&dir.display().to_string())
                         ));
                     }
                 } else if !meta.is_dir() {
                     return Err(format!(
                         "render parent is not a directory: {}",
-                        sanitize_text(&dir.display().to_string())
+                        echo_capped(&dir.display().to_string())
                     ));
                 }
             }
             // Missing component: keep walking existing ancestors
             // so a symlinked grandparent is refused before
             // create_dir_all creates anything inside its target.
-            Err(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "cannot inspect render parent {}: {e}",
+                    echo_capped(&dir.display().to_string())
+                ))
+            }
         }
         cur = dir.parent();
     }
-    Ok(())
+    Ok(exists)
 }
 
 fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
+    if png.is_empty() {
+        return Err("render produced an empty PNG; refusing to report success".into());
+    }
     let dest = std::path::Path::new(path);
+    // Render truncates its destination: require a .png name so
+    // an env/flag typo cannot overwrite an arbitrary config.
+    if dest
+        .extension()
+        .map(|e| !e.eq_ignore_ascii_case("png"))
+        .unwrap_or(true)
+    {
+        return Err("render destination must end in .png".into());
+    }
+    // All validation (absolute, .png, symlink/hardlink/
+    // non-regular, parent components) happens before the
+    // destination is created or truncated.
     check_render_destination(dest)?;
     if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|e| format!("create render parent: {e}"))?;
-            check_render_destination(dest)?;
         }
     }
+    let existed = check_render_destination(dest)?;
     // Open with O_NOFOLLOW and write via the fd: a destination
     // swapped for a symlink after the check is refused by the
     // open itself, not written through. (Parent-component swap
     // in the same window remains a named residual race.)
     use std::io::Write;
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    // No truncate at open: identity (regular, singly-linked) is
+    // verified on the fd first, then set_len(0). Truncating at
+    // open destroyed a hardlink alias swapped in after the
+    // path check before any recheck could refuse. O_NONBLOCK
+    // keeps a swapped-in FIFO from hanging the open.
+    // A newly created screenshot is 0600: it can show
+    // restore-point labels and backup destinations.
+    opts.write(true).create(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        const O_NOFOLLOW: i32 = 0o400000;
+        const FLAGS: i32 = 0o400000 | 0o4000;
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        const O_NOFOLLOW: i32 = 0x0100;
-        opts.custom_flags(O_NOFOLLOW).mode(0o644);
+        const FLAGS: i32 = 0x0100 | 0x0004;
+        opts.custom_flags(FLAGS).mode(0o600);
     }
     let mut file = opts
         .open(dest)
         .map_err(|e| format!("write screenshot png: {e}"))?;
-    if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot inspect opened render destination: {e}"))?;
+    if !meta.is_file() {
         return Err("refusing non-regular render destination".into());
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() > 1 {
+            return Err("refusing hard-linked render destination".into());
+        }
+        if !existed {
+            // Guarantee 0600 regardless of umask (mode() at
+            // open is masked by it).
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("write screenshot png: {e}"))?;
+        }
+    }
+    file.set_len(0)
+        .map_err(|e| format!("write screenshot png: {e}"))?;
     file.write_all(png)
+        .map_err(|e| format!("write screenshot png: {e}"))?;
+    file.sync_all()
         .map_err(|e| format!("write screenshot png: {e}"))
 }
 
@@ -2722,10 +2967,112 @@ fn render_png(app: &App, text: &Text, path: &str) {
     draw(app, text, &mut fb, w as f32, h as f32, 1.0);
     let png = encode_png_argb(fb.pixels(), w, h);
     if let Err(e) = write_render_png(path, &png) {
-        eprintln!("crabby-recovery: {e}");
+        eprintln!("crabby-recovery: {}", echo_capped(&e));
         std::process::exit(2);
     }
-    println!("rendered {} ({w}x{h})", sanitize_text(path));
+    println!("rendered {} ({w}x{h})", echo_capped(path));
+}
+
+/// Validated environment overrides. An invalid env value is a
+/// usage error (exit 2), never a silent fallback: a typo'd
+/// CRABBY_RECOVERY_THEME=banana must not quietly launch with
+/// the persisted theme, and an empty/relative render env must
+/// not become a GUI launch or a cwd-relative truncation.
+#[derive(Default)]
+struct EnvOverrides {
+    render: Option<String>,
+    theme: Option<ThemeChoice>,
+    locale: Option<Locale>,
+    cmdline_file: Option<String>,
+}
+
+fn env_string(name: &str, v: Option<std::ffi::OsString>) -> Result<Option<String>, String> {
+    match v {
+        None => Ok(None),
+        Some(v) => match v.into_string() {
+            Ok(s) if !s.is_empty() && s.len() <= 4096 => Ok(Some(s)),
+            _ => Err(format!(
+                "{name} is empty, too long, or not UTF-8 (try --help)"
+            )),
+        },
+    }
+}
+
+fn validate_render_path(path: &str) -> Result<(), String> {
+    let p = std::path::Path::new(path);
+    if !p.is_absolute()
+        || p.components().any(|c| c == std::path::Component::ParentDir)
+        || sanitize_text(path) != path
+        || p.extension()
+            .map(|e| !e.eq_ignore_ascii_case("png"))
+            .unwrap_or(true)
+    {
+        return Err(format!(
+            "render destination must be an absolute .png path: {} (try --help)",
+            echo_capped(path)
+        ));
+    }
+    Ok(())
+}
+
+/// Mode conflicts that parse_args cannot see because one side
+/// comes from the environment, plus --dialog's render
+/// requirement. CLI-vs-CLI conflicts are parse_args' job;
+/// every refusal here exits 2 in main.
+fn validate_modes_and_env(
+    args: &Args,
+    render_env: Option<std::ffi::OsString>,
+    theme_env: Option<std::ffi::OsString>,
+    locale_env: Option<std::ffi::OsString>,
+    cmdline_env: Option<std::ffi::OsString>,
+    prefs_env_invalid: bool,
+) -> Result<EnvOverrides, String> {
+    if prefs_env_invalid {
+        return Err(
+            "CRABBY_RECOVERY_PREFS must be an absolute path ending in /prefs.txt (try --help)"
+                .into(),
+        );
+    }
+    let mut env = EnvOverrides::default();
+    if let Some(v) = env_string("CRABBY_RECOVERY_THEME", theme_env)? {
+        env.theme = Some(parse_theme(&v).ok_or_else(|| {
+            format!(
+                "CRABBY_RECOVERY_THEME is not light|dark|glass: {} (try --help)",
+                echo_capped(&v)
+            )
+        })?);
+    }
+    if let Some(v) = env_string("CRABBY_RECOVERY_LOCALE", locale_env)? {
+        env.locale = Some(Locale::parse(&v).ok_or_else(|| {
+            format!(
+                "CRABBY_RECOVERY_LOCALE is not en|fr|de|es: {} (try --help)",
+                echo_capped(&v)
+            )
+        })?);
+    }
+    env.cmdline_file = env_string("CRABBY_CMDLINE_FILE", cmdline_env)?;
+    if let Some(v) = env_string("CRABBY_RECOVERY_RENDER", render_env)? {
+        validate_render_path(&v)?;
+        // The render env is a mode: beside a one-shot CLI
+        // mode it would be silently dropped by dispatch.
+        if args.help || args.boot_status || args.export_csv || args.once || args.json {
+            return Err(
+                "CRABBY_RECOVERY_RENDER cannot be combined with --help/--boot-status/--export-csv/--once/--json (try --help)"
+                    .into(),
+            );
+        }
+        env.render = Some(v);
+    }
+    if let Some(path) = &args.render {
+        validate_render_path(path)?;
+    }
+    // --dialog is a screenshot/QA affordance: it requires a
+    // render (CLI or env), never a bare GUI launch with a
+    // pre-opened dialog.
+    if args.dialog.is_some() && args.render.is_none() && env.render.is_none() {
+        return Err("--dialog requires --render (try --help)".into());
+    }
+    Ok(env)
 }
 
 fn main() {
@@ -2739,7 +3086,21 @@ fn main() {
     let args = match parse_args(argv.into_iter()) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("crabby-recovery: {e}");
+            eprintln!("crabby-recovery: {}", echo_capped(&e));
+            std::process::exit(2);
+        }
+    };
+    let env = match validate_modes_and_env(
+        &args,
+        std::env::var_os("CRABBY_RECOVERY_RENDER"),
+        std::env::var_os("CRABBY_RECOVERY_THEME"),
+        std::env::var_os("CRABBY_RECOVERY_LOCALE"),
+        std::env::var_os("CRABBY_CMDLINE_FILE"),
+        std::env::var_os("CRABBY_RECOVERY_PREFS").is_some() && Prefs::path().is_none(),
+    ) {
+        Ok(env) => env,
+        Err(e) => {
+            eprintln!("crabby-recovery: {}", echo_capped(&e));
             std::process::exit(2);
         }
     };
@@ -2748,26 +3109,22 @@ fn main() {
         return;
     }
     if args.boot_status {
-        let path = match args.cmdline_file.clone() {
-            Some(p) => p,
-            None => match std::env::var_os("CRABBY_CMDLINE_FILE") {
-                Some(v) => match v.into_string() {
-                    Ok(p) if !p.is_empty() => p,
-                    _ => {
-                        eprintln!(
-                            "crabby-recovery: CRABBY_CMDLINE_FILE is empty or not UTF-8 (try --help)"
-                        );
-                        std::process::exit(2);
-                    }
-                },
-                None => "/proc/cmdline".to_string(),
-            },
-        };
+        let path = args
+            .cmdline_file
+            .clone()
+            .or_else(|| env.cmdline_file.clone())
+            .unwrap_or_else(|| "/proc/cmdline".to_string());
         // Lossy UTF-8: a hostile/non-UTF8 command line must classify
         // (or fail closed), never panic.
         let status = match boot_mode::read_cmdline_file(std::path::Path::new(&path)) {
             Ok(bytes) => boot_status_from_cmdline(&String::from_utf8_lossy(&bytes)),
-            Err(e) => boot_status_unknown(&format!("cannot read {path}: {e}")),
+            // Path echo is sanitized and capped: it may come
+            // from the environment and contain escapes.
+            Err(e) => boot_status_unknown(&format!(
+                "cannot read {}: {}",
+                echo_capped(&path),
+                echo_capped(&e.to_string())
+            )),
         };
         if args.boot_status_json {
             print!("{}", status.render_json());
@@ -2809,39 +3166,19 @@ fn main() {
     }
     // --render is hermetic: saved prefs never change a screenshot;
     // explicit --theme/--section/--locale (or theme env) still win.
-    // An empty CRABBY_RECOVERY_RENDER is a usage error, not a
-    // render to "" or a silent GUI launch.
-    if args.render.is_none() {
-        if let Some(v) = std::env::var_os("CRABBY_RECOVERY_RENDER") {
-            if v.is_empty() || v.to_str().is_none() {
-                eprintln!(
-                    "crabby-recovery: CRABBY_RECOVERY_RENDER is empty or not UTF-8 (try --help)"
-                );
-                std::process::exit(2);
-            }
-        }
-    }
-    let rendering = args.render.is_some() || std::env::var_os("CRABBY_RECOVERY_RENDER").is_some();
+    let rendering = args.render.is_some() || env.render.is_some();
     let prefs = if rendering {
         Prefs::default()
     } else {
         Prefs::load()
     };
-    let choice = args
-        .theme
-        .or_else(|| {
-            std::env::var("CRABBY_RECOVERY_THEME")
-                .ok()
-                .and_then(|v| parse_theme(&v))
-        })
-        .unwrap_or(prefs.theme);
-    let locale = args.locale.unwrap_or_else(|| {
-        if std::env::var_os("CRABBY_RECOVERY_LOCALE").is_some() {
-            Locale::from_env()
-        } else {
-            prefs.locale
-        }
-    });
+    // Ephemeral launch overrides: persisted on close only if
+    // the user actually changed that setting in the GUI.
+    let theme_ephemeral = args.theme.is_some() || env.theme.is_some();
+    let section_ephemeral = args.section.is_some();
+    let locale_ephemeral = args.locale.is_some() || env.locale.is_some();
+    let choice = args.theme.or(env.theme).unwrap_or(prefs.theme);
+    let locale = args.locale.or(env.locale).unwrap_or(prefs.locale);
     let mut app = App::new(
         theme_from(choice),
         args.demo,
@@ -2851,13 +3188,15 @@ fn main() {
     if let Some(dialog) = &args.dialog {
         match dialog.as_str() {
             "create" => {
-                app.dialog = Some(Dialog::Create);
+                app.open_create_dialog();
                 // QA prefill so the gate list is legible in screenshots;
                 // the phrase is deliberately left for the user to type.
                 if app.create_label.is_empty() {
                     app.create_label = "Before driver update".into();
                 }
-                app.create_admin = true;
+                // Admin acknowledgement is never pre-checked:
+                // a QA screenshot path must not mint consent.
+                app.create_admin = false;
                 app.focus = Field::Phrase;
             }
             "drive" => app.dialog = Some(Dialog::Drive),
@@ -2871,11 +3210,7 @@ fn main() {
     }
     let text = Text::load();
 
-    if let Some(path) = args
-        .render
-        .clone()
-        .or_else(|| std::env::var("CRABBY_RECOVERY_RENDER").ok())
-    {
+    if let Some(path) = args.render.clone().or_else(|| env.render.clone()) {
         render_png(&app, &text, &path);
         return;
     }
@@ -2888,25 +3223,50 @@ fn main() {
     let mut window = match create_window(&config) {
         Ok(w) => w,
         Err(e) => {
-            eprintln!("crabby-recovery: {e}");
+            eprintln!("crabby-recovery: {}", echo_capped(&e.to_string()));
             std::process::exit(1);
         }
     };
     let (mut w, mut h) = window.size();
     loop {
+        app.expire_create_confirmation();
         let mut dirty = true;
         match window.next_event(Duration::from_millis(250)) {
             Some(Event::Close) => {
-                let _ = Prefs {
-                    theme: match app.theme.kind {
-                        ThemeKind::Light => ThemeChoice::Light,
-                        ThemeKind::Dark => ThemeChoice::Dark,
-                        ThemeKind::Glass => ThemeChoice::Glass,
-                    },
-                    section: app.section,
-                    locale: app.locale,
+                app.clear_create_confirmation();
+                // Demo is a QA session: it never writes prefs.
+                if !args.demo {
+                    let to_save = Prefs {
+                        theme: if theme_ephemeral && !app.theme_changed_by_user {
+                            prefs.theme
+                        } else {
+                            match app.theme.kind {
+                                ThemeKind::Light => ThemeChoice::Light,
+                                ThemeKind::Dark => ThemeChoice::Dark,
+                                ThemeKind::Glass => ThemeChoice::Glass,
+                            }
+                        },
+                        section: if section_ephemeral && !app.section_changed_by_user {
+                            prefs.section
+                        } else {
+                            app.section
+                        },
+                        // No GUI locale changer: an ephemeral
+                        // locale override is never persisted.
+                        locale: if locale_ephemeral {
+                            prefs.locale
+                        } else {
+                            app.locale
+                        },
+                        extra: prefs.extra.clone(),
+                    };
+                    if let Err(e) = to_save.save() {
+                        eprintln!(
+                            "crabby-recovery: could not save preferences: {}",
+                            echo_capped(&e)
+                        );
+                    }
                 }
-                .save();
                 break;
             }
             Some(Event::Resize { width, height }) => {
@@ -2937,10 +3297,16 @@ fn main() {
                         Field::Label => {
                             let take = room(&app.create_label);
                             app.create_label.extend(s.chars().take(take));
+                            // Label changed after confirming:
+                            // phrase/admin no longer bind.
+                            app.create_phrase.clear();
+                            app.create_admin = false;
+                            app.create_confirm_since = None;
                         }
                         Field::Phrase => {
                             let take = room(&app.create_phrase);
                             app.create_phrase.extend(s.chars().take(take));
+                            app.touch_create_confirmation();
                         }
                     }
                     app.dialog_result = None;
@@ -2955,8 +3321,7 @@ fn main() {
             }) => match key {
                 Key::Escape => {
                     if app.dialog.is_some() {
-                        app.dialog = None;
-                        app.dialog_result = None;
+                        app.close_dialog();
                     }
                 }
                 Key::Tab => {
@@ -2981,9 +3346,13 @@ fn main() {
                         match app.focus {
                             Field::Label => {
                                 app.create_label.pop();
+                                app.create_phrase.clear();
+                                app.create_admin = false;
+                                app.create_confirm_since = None;
                             }
                             Field::Phrase => {
                                 app.create_phrase.pop();
+                                app.touch_create_confirmation();
                             }
                         }
                         app.dialog_result = None;
@@ -3005,12 +3374,14 @@ fn main() {
                 Key::Down => {
                     if app.dialog.is_none() {
                         app.section = Section::Points;
+                        app.section_changed_by_user = true;
                         app.move_selection(1);
                     }
                 }
                 Key::Up => {
                     if app.dialog.is_none() {
                         app.section = Section::Points;
+                        app.section_changed_by_user = true;
                         app.move_selection(-1);
                     }
                 }
@@ -3019,6 +3390,7 @@ fn main() {
                 Key::Char(c @ '1'..='5') => {
                     if app.dialog.is_none() {
                         app.section = Section::ALL[(c as usize) - ('1' as usize)];
+                        app.section_changed_by_user = true;
                     }
                 }
                 _ => dirty = false,
@@ -3068,11 +3440,22 @@ mod render_dest_tests {
 /// (rc101) on a non-UTF8 argument; a usage error is the honest
 /// refusal, so collect via `args_os` and convert explicitly.
 fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<String>, String> {
-    args.map(|a| {
-        a.into_string()
-            .map_err(|_| "argument is not valid UTF-8".to_string())
-    })
-    .collect()
+    // Count/length caps before collecting: unbounded argv must
+    // not be retained (and echoed) whole.
+    let mut out = Vec::new();
+    for a in args {
+        if out.len() >= 64 {
+            return Err("too many arguments".to_string());
+        }
+        if a.len() > 4096 {
+            return Err("argument too long".to_string());
+        }
+        out.push(
+            a.into_string()
+                .map_err(|_| "argument is not valid UTF-8".to_string())?,
+        );
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -3092,5 +3475,171 @@ mod utf8_args_tests {
         use std::os::unix::ffi::OsStringExt;
         let bad = OsString::from_vec(vec![0xff, 0xfe]);
         assert!(utf8_args([OsString::from("ok"), bad].into_iter()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    fn demo_app() -> App {
+        App::new(
+            theme_from(ThemeChoice::Glass),
+            true,
+            Section::Points,
+            Locale::En,
+        )
+    }
+
+    #[test]
+    fn confirmation_cleared_on_cancel_reopen_and_consumed_by_review() {
+        let mut app = demo_app();
+        app.open_create_dialog();
+        app.create_label = "x".into();
+        app.create_phrase = CREATE_PHRASE.into();
+        app.create_admin = true;
+        app.touch_create_confirmation();
+        app.dialog_result = Some(("old".into(), true));
+        // Cancel/close clears phrase, admin, TTL and result.
+        app.close_dialog();
+        assert!(app.dialog.is_none());
+        assert!(app.create_phrase.is_empty() && !app.create_admin);
+        assert!(app.create_confirm_since.is_none() && app.dialog_result.is_none());
+        // Reopen starts clean even if fields were set behind it.
+        app.create_phrase = CREATE_PHRASE.into();
+        app.create_admin = true;
+        app.open_create_dialog();
+        assert!(app.create_phrase.is_empty() && !app.create_admin);
+        // Review consumes the confirmation but keeps its result.
+        app.create_phrase = CREATE_PHRASE.into();
+        app.create_admin = true;
+        app.touch_create_confirmation();
+        app.review_create_plan();
+        assert!(app.create_phrase.is_empty() && !app.create_admin);
+        assert!(app.create_confirm_since.is_none());
+        assert!(app.dialog_result.is_some());
+        // A gate change invalidates the stored result.
+        app.toggle_create_admin();
+        assert!(app.dialog_result.is_none() && app.create_admin);
+    }
+
+    #[test]
+    fn confirmation_ttl_expiry_and_modal_refresh_block() {
+        let mut app = demo_app();
+        app.open_create_dialog();
+        app.create_phrase = CREATE_PHRASE.into();
+        app.touch_create_confirmation();
+        let since = app.create_confirm_since.unwrap();
+        assert!(!app.expire_create_confirmation_at(since + CONFIRM_TTL - Duration::from_secs(1)));
+        assert!(app.expire_create_confirmation_at(since + CONFIRM_TTL + Duration::from_secs(1)));
+        assert!(app.create_phrase.is_empty());
+        // Refresh is blocked behind the modal dialog.
+        app.status = "marker".into();
+        app.refresh();
+        assert_eq!(app.status, "marker");
+        // No background semantic hits while modal.
+        let (_, rects) = build_hits(&app, 1180.0, 800.0);
+        assert!(rects.is_empty());
+        app.close_dialog();
+        let (_, rects) = build_hits(&app, 1180.0, 800.0);
+        assert!(!rects.is_empty());
+    }
+
+    #[test]
+    fn dialog_requires_render_and_env_conflicts_are_usage_errors() {
+        let os = |s: &str| Some(std::ffi::OsString::from(s));
+        let mut args = Args::default();
+        args.dialog = Some("create".into());
+        assert!(validate_modes_and_env(&args, None, None, None, None, false).is_err());
+        args.render = Some("/tmp/x.png".into());
+        assert!(validate_modes_and_env(&args, None, None, None, None, false).is_ok());
+        // Relative render (CLI or env) refuses.
+        args.render = Some("rel/x.png".into());
+        assert!(validate_modes_and_env(&args, None, None, None, None, false).is_err());
+        let mut once = Args::default();
+        once.once = true;
+        assert!(validate_modes_and_env(&once, os("/tmp/x.png"), None, None, None, false).is_err());
+        // Invalid env values refuse instead of falling back.
+        let gui = Args::default();
+        assert!(validate_modes_and_env(&gui, None, os("banana"), None, None, false).is_err());
+        assert!(validate_modes_and_env(&gui, None, None, os("xx"), None, false).is_err());
+        assert!(validate_modes_and_env(&gui, os(""), None, None, None, false).is_err());
+        assert!(validate_modes_and_env(&gui, None, None, None, os(""), false).is_err());
+        assert!(validate_modes_and_env(&gui, None, None, None, None, true).is_err());
+        let env = validate_modes_and_env(&gui, None, os("dark"), os("fr"), None, false).unwrap();
+        assert_eq!(env.theme, Some(ThemeChoice::Dark));
+        assert_eq!(env.locale, Some(Locale::Fr));
+    }
+
+    #[test]
+    fn render_absolute_0600_hardlink_and_metadata_errors() {
+        assert!(write_render_png("rel/out.png", b"png").is_err());
+        let base = std::env::temp_dir().join(format!("crabby-render-hard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let dest = base.join("out.png");
+        write_render_png(dest.to_str().unwrap(), b"png-bytes").unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"png-bytes");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            // Hard-linked destination refuses, alias untouched
+            // (no truncate-before-validate).
+            let alias = base.join("alias.png");
+            std::fs::hard_link(&dest, &alias).unwrap();
+            assert!(write_render_png(dest.to_str().unwrap(), b"new").is_err());
+            assert_eq!(std::fs::read(&alias).unwrap(), b"png-bytes");
+            std::fs::remove_file(&alias).unwrap();
+            // Symlinked destination refuses.
+            let link = base.join("link.png");
+            std::os::unix::fs::symlink(&dest, &link).unwrap();
+            assert!(write_render_png(link.to_str().unwrap(), b"new").is_err());
+            assert_eq!(std::fs::read(&dest).unwrap(), b"png-bytes");
+        }
+        // Parent component is a file: metadata error is
+        // distinguished, not read as "missing".
+        let err = check_render_destination(&dest.join("child.png")).unwrap_err();
+        assert!(
+            err.contains("cannot inspect") || err.contains("not a directory"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gui_and_once_strings_sanitized_demo_marked() {
+        assert!(!gui_clean("a\u{1b}[31m\u{202e}b").contains('\u{1b}'));
+        assert!(!gui_clean("a\u{202e}b").contains('\u{202e}'));
+        let capped = echo_capped(&format!("/tmp/{}\u{1b}[31m", "x".repeat(1000)));
+        assert!(!capped.contains('\u{1b}') && capped.chars().count() < 300);
+        let mut state = sample_state(now_unix());
+        state.providers[0].detail = "evil\u{1b}[31m detail".into();
+        if let Some(point) = state.points.first_mut() {
+            point.label = "label\u{202e}evil".into();
+        }
+        let text = render_once(&state);
+        assert!(text.contains("SAMPLE DATA"), "{text}");
+        assert!(
+            !text.contains('\u{1b}') && !text.contains('\u{202e}'),
+            "{text}"
+        );
+        // Demo markers in CSV and JSON summary data.
+        assert!(export_inventory_csv(&state).contains("sample_data"));
+        let mut audit = AuditLog::new();
+        let perms: BTreeSet<Permission> = [Permission::Read].into_iter().collect();
+        let resp = agent_dispatch(
+            &state,
+            Actor::Agent,
+            &perms,
+            &AgentRequest::new("recovery.summary"),
+            &mut audit,
+        );
+        assert!(
+            resp.data.to_string().contains("\"sample_data\":true"),
+            "{}",
+            resp.data.to_string()
+        );
     }
 }

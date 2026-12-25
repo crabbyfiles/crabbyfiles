@@ -12,10 +12,27 @@
 //!
 //! Library facade only, not a network service; see README.
 
-use crate::model::{
-    sanitize_text, Center, FocusMode, HistoryEntry, NewNotification, Notification, PostOutcome,
-    Urgency,
+use crate::digest::{
+    DigestPolicy, DigestStatus, MAX_DIGEST_INTERVAL_SECS, MAX_DIGEST_MAX_AGE_SECS,
+    MAX_DIGEST_THRESHOLD, MIN_DIGEST_INTERVAL_SECS, MIN_DIGEST_MAX_AGE_SECS,
 };
+use crate::model::{
+    canonical_app_id, sanitize_text, AppPermission, Center, DigestOutcome, FocusMode, HistoryEntry,
+    NewNotification, Notification, PostOutcome, Urgency,
+};
+
+/// Result of an agent `flush_digest`: counts and delivery
+/// only, never the summarized titles. `total`/`critical`
+/// count the delivered summary, or — when `delivery` says
+/// blocked/suppressed/not-due — the entries still held, so
+/// a held flush never reports a dishonest zero.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DigestFlushReport {
+    pub total: usize,
+    pub critical: usize,
+    pub summary_id: Option<u64>,
+    pub delivery: String,
+}
 
 /// Agent posting rate cap: at most this many accepted posts
 /// per rolling minute, however the caller is granted.
@@ -108,11 +125,32 @@ pub struct RedactedNotification {
     pub has_body: bool,
 }
 
+/// The facade owns the center and the grants. Both fields
+/// are private: a public `center` let any holder read bodies
+/// and mutate state (dismiss, restore, reconfigure
+/// permissions) with no gate and no audit, and a public
+/// `permissions` let a holder grant itself every capability.
+/// Grants are fixed at construction by the host; hosts that
+/// need snapshots, undo, or persistence use the gated verbs
+/// (`get`, `snapshot_items`, `restore_items`,
+/// `set_snoozed_until`, `app_permission`, `focus_mode`) or
+/// consume the facade with `into_center`.
 pub struct AgentApi {
-    pub center: Center,
-    pub permissions: AgentPermissions,
+    center: Center,
+    permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
-    post_times: Vec<i64>,
+    /// Accepted-post instants for the rate cap. Monotonic
+    /// (`Instant`), never caller-supplied wall time: a
+    /// backdated or fast-forwarded `now` cannot age entries
+    /// out of the rolling minute.
+    post_times: Vec<std::time::Instant>,
+    /// Items this facade itself handed out via `get` /
+    /// `snapshot_items` (host undo provenance). `restore_items`
+    /// only accepts exact matches from this registry, consumed
+    /// on use: agent-supplied fabricated notifications are not
+    /// an injection path around `post`'s attribution/urgency/
+    /// action restrictions.
+    issued_snapshots: Vec<Notification>,
 }
 
 impl AgentApi {
@@ -122,11 +160,281 @@ impl AgentApi {
             permissions,
             audit: Vec::new(),
             post_times: Vec::new(),
+            issued_snapshots: Vec::new(),
         }
     }
 
     pub fn audit(&self) -> &[AuditEntry] {
-        &self.audit
+        // Audit details name apps/schedules/actions: reading
+        // them needs the read grant, like every other content
+        // surface. Denied holders see an empty log.
+        if self.permissions.can_read {
+            &self.audit
+        } else {
+            &[]
+        }
+    }
+
+    fn register_issued(&mut self, items: &[Notification]) {
+        for item in items {
+            if !self.issued_snapshots.contains(item) {
+                self.issued_snapshots.push(item.clone());
+            }
+        }
+        // Bounded registry: oldest provenance expires first.
+        let cap = self.center.item_cap().saturating_mul(2).max(1);
+        if self.issued_snapshots.len() > cap {
+            let excess = self.issued_snapshots.len() - cap;
+            self.issued_snapshots.drain(..excess);
+        }
+    }
+
+    /// The grants fixed at construction (read-only; there is
+    /// deliberately no re-grant verb).
+    pub fn permissions(&self) -> AgentPermissions {
+        self.permissions
+    }
+
+    /// Consume the facade and hand the center back to the
+    /// host (e.g. to persist it). Consuming is the point: no
+    /// live facade remains that could be driven ungated.
+    pub fn into_center(self) -> Center {
+        self.center
+    }
+
+    /// One live notification by id, cloned (host undo
+    /// snapshots). Read-gated and audited like `list`:
+    /// titles/bodies are content.
+    pub fn get(&mut self, id: u64, now: i64) -> Result<Option<Notification>, String> {
+        self.gate_read("get", now)?;
+        let item = self.center.get(id).cloned();
+        if let Some(item) = &item {
+            self.register_issued(std::slice::from_ref(item));
+        }
+        self.log(
+            now,
+            "get",
+            format!(
+                "id {id}: {}",
+                if item.is_some() { "found" } else { "not found" }
+            ),
+            true,
+            "read only",
+        );
+        Ok(item)
+    }
+
+    /// Clone of every live item (host undo snapshot before
+    /// `clear_all`). Read-gated and audited.
+    pub fn snapshot_items(&mut self, now: i64) -> Result<Vec<Notification>, String> {
+        self.gate_read("snapshot_items", now)?;
+        let items = self.center.items().to_vec();
+        self.register_issued(&items);
+        self.log(
+            now,
+            "snapshot_items",
+            format!("{} live", items.len()),
+            true,
+            "read only",
+        );
+        Ok(items)
+    }
+
+    /// Current manual focus mode (host undo bookkeeping).
+    /// Gated by the focus-management grant and audited.
+    pub fn focus_mode(&mut self, now: i64) -> Result<FocusMode, String> {
+        self.gate(
+            "focus_mode",
+            self.permissions.can_manage_focus,
+            "change focus mode for",
+            false,
+            false,
+            now,
+        )?;
+        let mode = self.center.focus;
+        self.log(
+            now,
+            "focus_mode",
+            format!("focus = {}", mode.label()),
+            true,
+            "read only",
+        );
+        Ok(mode)
+    }
+
+    /// One app's permission row, cloned (host undo
+    /// bookkeeping). Gated by the permission-management
+    /// grant and audited.
+    pub fn app_permission(
+        &mut self,
+        app_id: &str,
+        now: i64,
+    ) -> Result<Option<AppPermission>, String> {
+        self.gate(
+            "app_permission",
+            self.permissions.can_manage_permissions,
+            "manage app permissions for",
+            false,
+            false,
+            now,
+        )?;
+        // Non-canonical ids refuse rather than sanitizing
+        // onto another app's row (`mail\u{200b}` reading
+        // `mail`'s row).
+        let app_id = match canonical_app_id(app_id) {
+            Ok(id) => id,
+            Err(e) => {
+                self.log(
+                    now,
+                    "app_permission",
+                    format!("refused: {e}"),
+                    false,
+                    "no state changed",
+                );
+                return Err(e);
+            }
+        };
+        let row = self.center.permission(&app_id).cloned();
+        self.log(
+            now,
+            "app_permission",
+            format!(
+                "{app_id}: {}",
+                if row.is_some() { "found" } else { "no row" }
+            ),
+            true,
+            "read only",
+        );
+        Ok(row)
+    }
+
+    /// Restore previously dismissed/cleared items (host
+    /// undo). Dismiss-class and confirmation-gated: restored
+    /// content re-enters the inbox, so it is never a silent
+    /// side channel around the dismiss gate. Returns how
+    /// many items came back.
+    pub fn restore_items(
+        &mut self,
+        snapshot: Vec<Notification>,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<usize, String> {
+        self.gate(
+            "restore_items",
+            self.permissions.can_dismiss,
+            "dismiss",
+            true,
+            confirmed,
+            now,
+        )?;
+        // Cap the input before scanning it: more items than
+        // this facade ever issued cannot all carry provenance,
+        // and an unbounded snapshot would make the exact-match
+        // scan below quadratic work for a guaranteed refusal.
+        if snapshot.len() > self.issued_snapshots.len() {
+            self.log(
+                now,
+                "restore_items",
+                "refused: snapshot larger than issued provenance".into(),
+                false,
+                "no state changed",
+            );
+            return Err("restore refused: items must come from get/snapshot_items".into());
+        }
+        // Provenance: every item must exactly match one this
+        // facade issued via get/snapshot_items. Anything else
+        // is fabricated content and the whole restore refuses
+        // (no partial injection), consuming no provenance.
+        let mut remaining = self.issued_snapshots.clone();
+        for item in &snapshot {
+            match remaining.iter().position(|issued| issued == item) {
+                Some(pos) => {
+                    remaining.remove(pos);
+                }
+                None => {
+                    self.log(
+                        now,
+                        "restore_items",
+                        "refused: item not from an issued snapshot".into(),
+                        false,
+                        "no state changed",
+                    );
+                    return Err("restore refused: items must come from get/snapshot_items".into());
+                }
+            }
+        }
+        // Consume provenance only for items that actually
+        // came back: a restore that restores nothing (inbox
+        // full, ids already live) must not burn the snapshot,
+        // or a later retry after making room would refuse a
+        // genuine undo. A restored item's provenance is
+        // consumed so it cannot be replayed after a later
+        // dismiss without a fresh snapshot.
+        let live_before: std::collections::HashSet<u64> =
+            self.center.items().iter().map(|n| n.id).collect();
+        let snapshot_empty = snapshot.is_empty();
+        // Bounded by the cap above (<= issued provenance).
+        let snapshot_copy = snapshot.clone();
+        let restored = self.center.restore_items(snapshot);
+        for item in &snapshot_copy {
+            if !live_before.contains(&item.id) && self.center.get(item.id).is_some() {
+                if let Some(pos) = self.issued_snapshots.iter().position(|i| i == item) {
+                    self.issued_snapshots.remove(pos);
+                }
+            }
+        }
+        self.log(
+            now,
+            "restore_items",
+            format!("restored {restored}"),
+            restored > 0 || snapshot_empty,
+            "dismiss the restored ids",
+        );
+        Ok(restored)
+    }
+
+    /// Set or clear one live item's snooze deadline (host
+    /// undo of a snooze, replacing the old direct-field
+    /// dismiss+restore hack). Snooze-gated and audited.
+    pub fn set_snoozed_until(
+        &mut self,
+        id: u64,
+        until: Option<i64>,
+        now: i64,
+    ) -> Result<bool, String> {
+        self.gate(
+            "set_snoozed_until",
+            self.permissions.can_snooze,
+            "snooze",
+            false,
+            false,
+            now,
+        )?;
+        // Same horizon as the snooze verb (7 days): an
+        // arbitrary far-future deadline would hide an item
+        // indefinitely under a snooze-only grant.
+        if let Some(until) = until {
+            let limit = crate::model::clamp_timestamp(now).saturating_add(10_080 * 60);
+            if until > limit {
+                self.log(
+                    now,
+                    "set_snoozed_until",
+                    format!("id {id}: refused, deadline beyond 7 days"),
+                    false,
+                    "no state changed",
+                );
+                return Err("snooze deadline beyond 7 days".into());
+            }
+        }
+        let ok = self.center.set_snoozed_until(id, until);
+        self.log(
+            now,
+            "set_snoozed_until",
+            format!("id {id}: {}", if ok { "updated" } else { "not found" }),
+            ok,
+            "snooze again or clear the deadline",
+        );
+        Ok(ok)
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
@@ -135,12 +443,27 @@ impl AgentApi {
         // megabyte string into the audit surface. Callers must
         // still keep notification titles/bodies out of details
         // (redaction), this is only the backstop.
+        //
+        // Eviction is failure-first: a refusal flood (e.g. a
+        // holder with no grants hammering gated verbs) evicts
+        // older refusals, never the record of granted/successful
+        // actions. A refusal arriving when the ring holds only
+        // successes is dropped rather than displacing one; a
+        // success evicts the oldest refusal, else the oldest
+        // success (ordinary ring behaviour for granted work).
         if self.audit.len() >= MAX_AUDIT_ENTRIES {
-            self.audit
-                .drain(..self.audit.len() - (MAX_AUDIT_ENTRIES - 1));
+            match self.audit.iter().position(|e| !e.ok) {
+                Some(idx) => {
+                    self.audit.remove(idx);
+                }
+                None if ok => {
+                    self.audit.remove(0);
+                }
+                None => return,
+            }
         }
         self.audit.push(AuditEntry {
-            at_unix: now,
+            at_unix: crate::model::clamp_timestamp(now),
             action: sanitize_text(action, 64, false),
             detail: sanitize_text(&detail, 240, false),
             ok,
@@ -288,9 +611,24 @@ impl AgentApi {
             confirmed,
             now,
         )?;
-        // Future timestamps count too: alternating caller clocks
-        // must not erase the rate window.
-        self.post_times.retain(|t| now.saturating_sub(*t) < 60);
+        // Clamp the caller clock to a window around wall time
+        // so a backdated post cannot land (or expire) in the
+        // distant past and a future-dated one cannot poison
+        // timestamps: [wall - 60, wall + 300]. The rate cap
+        // itself runs on a monotonic clock, so no caller
+        // `now` — backdated, fast-forwarded in synthetic
+        // steps, or rewound — can age accepted posts out of
+        // the rolling minute; only real elapsed time does.
+        let wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(now);
+        let wall = crate::model::clamp_timestamp(wall);
+        let now = crate::model::clamp_timestamp(now)
+            .clamp(wall.saturating_sub(60), wall.saturating_add(300));
+        let mono = std::time::Instant::now();
+        self.post_times
+            .retain(|t| mono.duration_since(*t) < std::time::Duration::from_secs(60));
         if self.post_times.len() >= MAX_AGENT_POSTS_PER_MINUTE {
             self.log(
                 now,
@@ -311,13 +649,16 @@ impl AgentApi {
         new.source = crate::model::Source::Local;
         new.category = None;
         new.group_key = None;
+        new.transient = false;
+        new.suppress_sound = false;
+        new.sound_name = None;
         new.expires_in_secs = match new.expires_in_secs {
             Some(secs) if secs > 0 => Some(secs.min(7 * 24 * 3600)),
             _ => None,
         };
         match crate::post::post_coalescing(&mut self.center, new, now) {
             Ok(outcome) => {
-                self.post_times.push(now);
+                self.post_times.push(mono);
                 // Redacted audit: id + delivery only, never the
                 // title/body the agent posted.
                 let detail = format!(
@@ -391,7 +732,7 @@ impl AgentApi {
                 self.log(
                     now,
                     "snooze",
-                    format!("id {id} for {minutes}m"),
+                    format!("id {id} for {}m", minutes.clamp(1, 10_080)),
                     true,
                     "wakes automatically",
                 );
@@ -548,8 +889,12 @@ impl AgentApi {
         Ok(removed)
     }
 
-    /// Change one per-app permission field:
-    /// `allowed`, `banners`, `allow_in_focus`, `keep_history`.
+    /// Change one per-app permission field: `allowed`,
+    /// `banners`, `allow_in_focus`, `keep_history`, `digest`,
+    /// `sound` (turning `digest` off also drops the app's
+    /// queued digest entries; `sound` gates future posts'
+    /// recorded sound decision, which the sound engine
+    /// plays at the post site).
     pub fn set_app_permission(
         &mut self,
         app_id: &str,
@@ -572,7 +917,7 @@ impl AgentApi {
         // the audit claimed "no state changed".
         if !matches!(
             field,
-            "allowed" | "banners" | "allow_in_focus" | "keep_history"
+            "allowed" | "banners" | "allow_in_focus" | "keep_history" | "digest" | "sound"
         ) {
             let e = format!(
                 "unknown permission field {:?}",
@@ -587,21 +932,23 @@ impl AgentApi {
             );
             return Err(e);
         }
-        let app_id = sanitize_text(app_id, 128, false);
-        if app_id.is_empty() {
-            let e = "app id is empty".to_string();
-            self.log(
-                now,
-                "set_app_permission",
-                e.clone(),
-                false,
-                "no state changed",
-            );
-            return Err(e);
-        }
-        if self.center.permission(&app_id).is_none()
-            && self.center.permissions.len() >= crate::model::MAX_PERMISSIONS
-        {
+        // Non-canonical ids refuse rather than sanitizing
+        // onto another app's row (`mail\u{200b}` blocking
+        // `mail`, or a truncated long id colliding).
+        let app_id = match canonical_app_id(app_id) {
+            Ok(id) => id,
+            Err(e) => {
+                self.log(
+                    now,
+                    "set_app_permission",
+                    format!("refused: {e}"),
+                    false,
+                    "no state changed",
+                );
+                return Err(e);
+            }
+        };
+        if !self.center.can_store_permission(&app_id) {
             let e = "permission table is full".to_string();
             self.log(
                 now,
@@ -612,21 +959,191 @@ impl AgentApi {
             );
             return Err(e);
         }
-        let perm = self.center.permission_mut(&app_id, app_name);
-        match field {
-            "allowed" => perm.allowed = value,
-            "banners" => perm.banners = value,
-            "allow_in_focus" => perm.allow_in_focus = value,
-            _ => perm.keep_history = value,
+        // An empty/whitespace name would create a row the
+        // store drops on reload, silently un-blocking the
+        // app; fall back to the id as display name.
+        let app_name_owned;
+        let app_name = if crate::model::sanitize_text(app_name, 60, false).is_empty() {
+            app_name_owned = app_id.clone();
+            &app_name_owned
+        } else {
+            app_name
+        };
+        let mut dropped = 0usize;
+        if field == "digest" {
+            match self.center.set_app_digest(&app_id, app_name, value) {
+                Ok(n) => dropped = n,
+                Err(e) => {
+                    self.log(
+                        now,
+                        "set_app_permission",
+                        format!("refused: {e}"),
+                        false,
+                        "no state changed",
+                    );
+                    return Err(e);
+                }
+            }
+        } else {
+            let perm = self.center.permission_mut(&app_id, app_name);
+            match field {
+                "allowed" => perm.allowed = value,
+                "banners" => perm.banners = value,
+                "allow_in_focus" => perm.allow_in_focus = value,
+                "sound" => perm.sound = value,
+                _ => perm.keep_history = value,
+            }
+            // Blocking an app also drops its queued digest
+            // titles; turning history off purges its existing
+            // history bodies ("off means gone").
+            if field == "allowed" && !value {
+                dropped = self.center.digest.remove_app(&app_id);
+            }
+            if field == "keep_history" && !value {
+                self.center.purge_history_for_app(&app_id);
+                // The queued digest titles are retained copies
+                // too: drop them with the history bodies.
+                dropped = self.center.digest.remove_app(&app_id);
+            }
         }
+        let _ = dropped;
         self.log(
             now,
             "set_app_permission",
-            format!("{app_id} {field} = {value}"),
+            format!("{app_id} {field} = {value} (digest entries dropped: {dropped})"),
             true,
             "toggle the same field back",
         );
         Ok(())
+    }
+
+    /// Counts-only digest state (queued/critical/apps,
+    /// policy, due/deferred). No titles: reading status
+    /// must not become a content oracle.
+    pub fn digest_status(&mut self, now: i64) -> Result<DigestStatus, String> {
+        self.gate_read("digest_status", now)?;
+        let status = self.center.digest_status(now);
+        self.log(
+            now,
+            "digest_status",
+            format!("{} queued", status.queued),
+            true,
+            "read only",
+        );
+        Ok(status)
+    }
+
+    /// Replace the digest policy. Permission-management
+    /// gated and confirmation-gated; out-of-range values
+    /// are refused (audited, no state changed), never
+    /// silently clamped into a policy nobody configured.
+    pub fn set_digest_policy(
+        &mut self,
+        policy: DigestPolicy,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<DigestPolicy, String> {
+        self.gate(
+            "set_digest_policy",
+            self.permissions.can_manage_permissions,
+            "manage app permissions for",
+            true,
+            confirmed,
+            now,
+        )?;
+        let valid = (MIN_DIGEST_INTERVAL_SECS..=MAX_DIGEST_INTERVAL_SECS)
+            .contains(&policy.interval_secs)
+            && (1..=MAX_DIGEST_THRESHOLD).contains(&policy.flush_threshold)
+            && (MIN_DIGEST_MAX_AGE_SECS..=MAX_DIGEST_MAX_AGE_SECS).contains(&policy.max_age_secs);
+        if !valid {
+            let e = "digest policy out of range".to_string();
+            self.log(
+                now,
+                "set_digest_policy",
+                e.clone(),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let applied = self.center.set_digest_policy(policy);
+        self.log(
+            now,
+            "set_digest_policy",
+            format!(
+                "enabled={} interval={} threshold={} max_age={}",
+                applied.enabled,
+                applied.interval_secs,
+                applied.flush_threshold,
+                applied.max_age_secs
+            ),
+            true,
+            "set the previous policy back",
+        );
+        Ok(applied)
+    }
+
+    /// Flush the digest now into one summary notification.
+    /// Dismiss-class (it drains the queue) and
+    /// confirmation-gated. An empty/blocked queue is an
+    /// honest `Ok(None)`-style report with total 0, not an
+    /// error; the report carries counts only.
+    pub fn flush_digest(&mut self, confirmed: bool, now: i64) -> Result<DigestFlushReport, String> {
+        self.gate(
+            "flush_digest",
+            self.permissions.can_dismiss,
+            "dismiss",
+            true,
+            confirmed,
+            now,
+        )?;
+        let outcome = self.center.deliver_due_digest(now, true);
+        // Honest counts in every branch: a blocked/suppressed
+        // flush still holds entries, and reporting 0 would
+        // tell the caller the queue drained when it did not.
+        let held_critical = self
+            .center
+            .digest
+            .entries()
+            .iter()
+            .filter(|e| e.urgency == Urgency::Critical)
+            .count();
+        let report = match &outcome {
+            DigestOutcome::Delivered { summary, outcome } => DigestFlushReport {
+                total: summary.total,
+                critical: summary.critical,
+                summary_id: outcome.id,
+                delivery: outcome.delivery.label(),
+            },
+            DigestOutcome::Suppressed { summary, .. } => DigestFlushReport {
+                total: summary.total,
+                critical: summary.critical,
+                summary_id: None,
+                delivery: outcome.label(),
+            },
+            DigestOutcome::Blocked { queued }
+            | DigestOutcome::NotDue { queued, .. }
+            | DigestOutcome::DeferredFocus { queued, .. } => DigestFlushReport {
+                total: *queued,
+                critical: held_critical,
+                summary_id: None,
+                delivery: outcome.label(),
+            },
+            DigestOutcome::Empty => DigestFlushReport {
+                total: 0,
+                critical: 0,
+                summary_id: None,
+                delivery: outcome.label(),
+            },
+        };
+        self.log(
+            now,
+            "flush_digest",
+            format!("{} notifications ({})", report.total, report.delivery),
+            report.summary_id.is_some() || report.total == 0,
+            "dismiss the summary id; queued entries are not restored",
+        );
+        Ok(report)
     }
 
     /// Capability catalog for agent discovery, with honest
@@ -757,10 +1274,73 @@ impl AgentApi {
             },
             ActionInfo {
                 name: "set_app_permission",
-                description: "Toggle per-app allowed/banners/allow_in_focus/keep_history",
+                description: "Toggle per-app allowed/banners/allow_in_focus/keep_history/digest/sound",
                 allowed: p.can_manage_permissions,
                 requires_confirmation: p.require_confirmation,
                 reason: confirm_reason(p.can_manage_permissions, "manage app permissions"),
+            },
+            ActionInfo {
+                name: "digest_status",
+                description: "Digest queue counts and policy (no titles)",
+                allowed: p.can_read,
+                requires_confirmation: false,
+                reason: reason(p.can_read, "read notifications"),
+            },
+            ActionInfo {
+                name: "set_digest_policy",
+                description: "Set digest enabled/interval/threshold/max-age (confirmation required)",
+                allowed: p.can_manage_permissions,
+                requires_confirmation: p.require_confirmation,
+                reason: confirm_reason(p.can_manage_permissions, "manage app permissions"),
+            },
+            ActionInfo {
+                name: "get",
+                description: "One live notification by id (host undo snapshot)",
+                allowed: p.can_read,
+                requires_confirmation: false,
+                reason: reason(p.can_read, "read notifications"),
+            },
+            ActionInfo {
+                name: "snapshot_items",
+                description: "Clone of every live notification (host undo snapshot)",
+                allowed: p.can_read,
+                requires_confirmation: false,
+                reason: reason(p.can_read, "read notifications"),
+            },
+            ActionInfo {
+                name: "focus_mode",
+                description: "Current manual focus mode",
+                allowed: p.can_manage_focus,
+                requires_confirmation: false,
+                reason: reason(p.can_manage_focus, "change focus mode"),
+            },
+            ActionInfo {
+                name: "app_permission",
+                description: "One app's permission row",
+                allowed: p.can_manage_permissions,
+                requires_confirmation: false,
+                reason: reason(p.can_manage_permissions, "manage app permissions"),
+            },
+            ActionInfo {
+                name: "restore_items",
+                description: "Restore dismissed/cleared notifications from a snapshot (confirmation required)",
+                allowed: p.can_dismiss,
+                requires_confirmation: p.require_confirmation,
+                reason: confirm_reason(p.can_dismiss, "dismiss notifications"),
+            },
+            ActionInfo {
+                name: "set_snoozed_until",
+                description: "Set or clear one notification's snooze deadline",
+                allowed: p.can_snooze,
+                requires_confirmation: false,
+                reason: reason(p.can_snooze, "snooze notifications"),
+            },
+            ActionInfo {
+                name: "flush_digest",
+                description: "Deliver the queued digest summary now (confirmation required, counts-only report)",
+                allowed: p.can_dismiss,
+                requires_confirmation: p.require_confirmation,
+                reason: confirm_reason(p.can_dismiss, "dismiss notifications"),
             },
         ]
     }
@@ -797,8 +1377,16 @@ mod tests {
         assert!(api
             .set_app_permission("mail", "Mail", "allowed", false, true, NOW)
             .is_err());
-        assert_eq!(api.audit().len(), 11);
-        assert!(api.audit().iter().all(|a| !a.ok));
+        assert!(api.digest_status(NOW).is_err());
+        assert!(api
+            .set_digest_policy(DigestPolicy::default(), true, NOW)
+            .is_err());
+        assert!(api.flush_digest(true, NOW).is_err());
+        // Refusals are recorded internally, but a holder with
+        // no read grant cannot read the audit log back.
+        assert_eq!(api.audit.len(), 14);
+        assert!(api.audit.iter().all(|a| !a.ok));
+        assert!(api.audit().is_empty());
         assert!(api.actions().iter().all(|a| !a.allowed));
         // Nothing changed.
         assert_eq!(api.center.items().len(), 7);
@@ -832,6 +1420,7 @@ mod tests {
     #[test]
     fn invoke_action_flow() {
         let perms = AgentPermissions {
+            can_read: true,
             can_invoke_actions: true,
             ..AgentPermissions::default()
         };
@@ -849,6 +1438,94 @@ mod tests {
         assert_eq!(api.invoke_action(id, "open", true, NOW).unwrap(), "Open");
         assert!(api.center.items().is_empty());
         assert!(api.audit().iter().any(|a| a.ok));
+    }
+
+    #[test]
+    fn sound_permission_field_gated_and_audited() {
+        let mut api = AgentApi::new(Center::default(), AgentPermissions::default());
+        // Deny-by-default: no grant, no change.
+        assert!(api
+            .set_app_permission("mail", "Mail", "sound", false, true, NOW)
+            .is_err());
+        api.permissions.can_manage_permissions = true;
+        api.permissions.can_read = true;
+        // Confirmation still required.
+        assert!(api
+            .set_app_permission("mail", "Mail", "sound", false, false, NOW)
+            .is_err());
+        api.set_app_permission("mail", "Mail", "sound", false, true, NOW)
+            .unwrap();
+        assert!(!api.center.permission("mail").unwrap().sound);
+        assert!(api
+            .audit()
+            .iter()
+            .any(|e| e.action == "set_app_permission" && e.detail.contains("sound")));
+    }
+
+    #[test]
+    fn digest_verbs_gated_counts_only_and_optout_field() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_dismiss: true,
+            can_manage_permissions: true,
+            ..AgentPermissions::default()
+        };
+        let mut center = Center::default();
+        center.focus = FocusMode::DoNotDisturb;
+        center
+            .post(
+                NewNotification::new("mail", "Mail", "Secret title", "body"),
+                NOW,
+            )
+            .unwrap();
+        center
+            .post(NewNotification::new("chat", "Chat", "Hello", ""), NOW)
+            .unwrap();
+        let mut api = AgentApi::new(center, perms);
+        let status = api.digest_status(NOW).unwrap();
+        assert_eq!(status.queued, 2);
+        assert_eq!(status.apps, 2);
+        // Policy: confirmation + range validation.
+        assert!(api
+            .set_digest_policy(DigestPolicy::default(), false, NOW)
+            .is_err());
+        let wild = DigestPolicy {
+            interval_secs: 5,
+            ..DigestPolicy::default()
+        };
+        assert!(api.set_digest_policy(wild, true, NOW).is_err());
+        assert_eq!(api.center.digest.policy.interval_secs, 3600);
+        let tuned = DigestPolicy {
+            interval_secs: 1800,
+            ..DigestPolicy::default()
+        };
+        assert_eq!(
+            api.set_digest_policy(tuned, true, NOW)
+                .unwrap()
+                .interval_secs,
+            1800
+        );
+        // Per-app opt-out through set_app_permission drops queued.
+        api.set_app_permission("mail", "Mail", "digest", false, true, NOW)
+            .unwrap();
+        assert_eq!(api.digest_status(NOW).unwrap().queued, 1);
+        // Flush needs confirmation; report is counts-only and
+        // the audit never carries the summarized titles.
+        assert!(api.flush_digest(false, NOW).is_err());
+        let report = api.flush_digest(true, NOW).unwrap();
+        assert_eq!(report.total, 1);
+        assert!(report.summary_id.is_some());
+        assert!(api.center.digest.is_empty());
+        assert!(api
+            .audit()
+            .iter()
+            .all(|a| !a.detail.contains("Secret title") && !a.detail.contains("Hello")));
+        // Empty flush is an honest zero, not an error.
+        assert_eq!(api.flush_digest(true, NOW).unwrap().total, 0);
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for verb in ["digest_status", "set_digest_policy", "flush_digest"] {
+            assert!(names.contains(&verb), "{verb}");
+        }
     }
 
     #[test]
@@ -935,7 +1612,8 @@ mod tests {
         for i in 0..(MAX_AUDIT_ENTRIES + 500) {
             let _ = denied.list(NOW + i as i64);
         }
-        assert_eq!(denied.audit().len(), MAX_AUDIT_ENTRIES);
+        assert_eq!(denied.audit.len(), MAX_AUDIT_ENTRIES);
+        assert!(denied.audit().is_empty());
     }
 
     #[test]
@@ -1014,8 +1692,323 @@ mod tests {
         assert!(api
             .post(NewNotification::new("x", "y", "spam", ""), true, NOW + 2)
             .is_err());
-        assert!(api.audit().iter().any(|a| !a.ok));
+        assert!(api.audit.iter().any(|a| !a.ok));
+        assert!(api.audit().is_empty());
         // Health is read-gated.
         assert!(api.health(NOW).is_err());
+    }
+
+    #[test]
+    fn private_fields_gated_snapshot_undo_verbs() {
+        // Deny-by-default: snapshot/undo/config verbs refuse
+        // and audit, exactly like the original verbs. (The
+        // fields themselves are private, so there is no
+        // `api.center` / `api.permissions` bypass to test at
+        // runtime; grants come only from construction.)
+        let mut denied = seeded(AgentPermissions::default());
+        assert_eq!(denied.permissions(), AgentPermissions::default());
+        assert!(denied.get(1, NOW).is_err());
+        assert!(denied.snapshot_items(NOW).is_err());
+        assert!(denied.focus_mode(NOW).is_err());
+        assert!(denied.app_permission("mail", NOW).is_err());
+        assert!(denied.restore_items(Vec::new(), true, NOW).is_err());
+        assert!(denied.set_snoozed_until(1, None, NOW).is_err());
+        assert_eq!(denied.audit.len(), 6);
+        assert!(denied.audit.iter().all(|a| !a.ok));
+        assert!(denied.audit().is_empty());
+        for verb in [
+            "get",
+            "snapshot_items",
+            "focus_mode",
+            "app_permission",
+            "restore_items",
+            "set_snoozed_until",
+        ] {
+            assert!(
+                denied
+                    .actions()
+                    .iter()
+                    .any(|a| a.name == verb && !a.allowed),
+                "{verb}"
+            );
+        }
+
+        // Granted host flow: snapshot, dismiss, restore;
+        // snooze deadline set/clear; config readback.
+        let perms = AgentPermissions {
+            can_read: true,
+            can_dismiss: true,
+            can_snooze: true,
+            can_manage_focus: true,
+            can_manage_permissions: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = seeded(perms);
+        assert_eq!(api.permissions(), perms);
+        let item = api.get(1, NOW).unwrap().expect("seeded item 1");
+        assert_eq!(api.snapshot_items(NOW).unwrap().len(), 7);
+        assert_eq!(api.focus_mode(NOW).unwrap(), FocusMode::Off);
+        assert!(api
+            .app_permission("crabby-calendar", NOW)
+            .unwrap()
+            .is_some());
+        assert!(api.app_permission("nope", NOW).unwrap().is_none());
+        assert!(api.set_snoozed_until(1, Some(NOW + 900), NOW).unwrap());
+        assert_eq!(
+            api.get(1, NOW).unwrap().unwrap().snoozed_until_unix,
+            Some(NOW + 900)
+        );
+        assert!(api.set_snoozed_until(1, None, NOW).unwrap());
+        assert!(!api.set_snoozed_until(999_999, None, NOW).unwrap());
+        assert!(api.dismiss(1, NOW).unwrap());
+        // Restore is confirmation-gated.
+        assert!(api.restore_items(vec![item.clone()], false, NOW).is_err());
+        assert_eq!(api.restore_items(vec![item], true, NOW).unwrap(), 1);
+        assert!(api.get(1, NOW).unwrap().is_some());
+        // Consuming hand-back for host persistence.
+        let center = api.into_center();
+        assert_eq!(center.items().len(), 7);
+    }
+
+    #[test]
+    fn agent_set_app_permission_blockable_on_minted_full_table() {
+        let perms = AgentPermissions {
+            can_manage_permissions: true,
+            ..AgentPermissions::default()
+        };
+        let mut center = Center::default();
+        for i in 0..crate::model::MAX_PERMISSIONS {
+            center.permission_mut(&format!("minted{i}"), "Minted");
+        }
+        let mut api = AgentApi::new(center, perms);
+        // Previously "permission table is full": the spammer
+        // that filled the table could not be blocked.
+        api.set_app_permission("spam", "Spam", "allowed", false, true, NOW)
+            .unwrap();
+        assert!(!api.app_permission("spam", NOW).unwrap().unwrap().allowed);
+    }
+
+    #[test]
+    fn empty_name_block_survives_and_agent_post_strips_transient_sound() {
+        let perms = AgentPermissions {
+            can_post: true,
+            can_manage_permissions: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = AgentApi::new(Center::default(), perms);
+        api.set_app_permission("mail", "  ", "allowed", false, true, NOW)
+            .unwrap();
+        let perm = api.center.permission("mail").unwrap();
+        assert!(!perm.allowed && !perm.app_name.is_empty());
+        let text = crate::persist::serialize(&api.center);
+        let loaded = crate::persist::deserialize(&text).unwrap();
+        assert!(!loaded.permission("mail").unwrap().allowed);
+        let mut fake = NewNotification::new("x", "y", "Hi", "b");
+        fake.transient = true;
+        fake.suppress_sound = true;
+        fake.sound_name = Some("../../etc/passwd".into());
+        let out = api.post(fake, true, NOW).unwrap();
+        let item = api.center.get(out.id.unwrap()).unwrap();
+        assert!(!item.transient && item.sound_name.is_none());
+    }
+}
+
+#[cfg(test)]
+mod third_pass_tests {
+    use super::*;
+    const NOW: i64 = 1_797_372_330;
+
+    #[test]
+    fn restore_requires_issued_snapshot_provenance() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_dismiss: true,
+            can_snooze: true,
+            ..AgentPermissions::default()
+        };
+        let mut center = Center::default();
+        center
+            .post(NewNotification::new("mail", "Mail", "Hi", "body"), NOW)
+            .unwrap();
+        let mut api = AgentApi::new(center, perms);
+        // Fabricated critical bank item with an action: refused
+        // whole, inbox unchanged.
+        let mut fake = api.snapshot_items(NOW).unwrap()[0].clone();
+        fake.id = 999;
+        fake.app_id = "bank".into();
+        fake.app_name = "Bank".into();
+        fake.urgency = Urgency::Critical;
+        assert!(api.restore_items(vec![fake], true, NOW).is_err());
+        assert_eq!(api.center.items().len(), 1);
+        assert!(api.center.get(999).is_none());
+        // Genuine snapshot restores once; provenance consumed.
+        let item = api.get(1, NOW).unwrap().unwrap();
+        assert!(api.dismiss(1, NOW).unwrap());
+        assert_eq!(api.restore_items(vec![item.clone()], true, NOW).unwrap(), 1);
+        assert!(api.dismiss(1, NOW).unwrap());
+        assert!(api.restore_items(vec![item], true, NOW).is_err());
+        // Snooze deadline beyond 7 days refused.
+        assert!(api
+            .set_snoozed_until(1, Some(NOW + 8 * 24 * 3600), NOW)
+            .is_err());
+        // Audit timestamps clamped; no-read holder sees none.
+        let mut denied = AgentApi::new(Center::default(), AgentPermissions::default());
+        let _ = denied.list(i64::MAX);
+        assert!(denied.audit().is_empty());
+        assert!(denied.audit[0].at_unix <= crate::model::MAX_TIMESTAMP_UNIX);
+    }
+
+    #[test]
+    fn backdated_or_fast_forwarded_clock_cannot_bypass_post_rate() {
+        let perms = AgentPermissions {
+            can_post: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = AgentApi::new(Center::default(), perms);
+        // Synthetic-clock progression (each batch a synthetic
+        // hour apart, then rewound) happens in one real
+        // instant: the monotonic window must still cap at 10.
+        for i in 0..MAX_AGENT_POSTS_PER_MINUTE {
+            api.post(
+                NewNotification::new("x", "y", format!("n{i}"), ""),
+                true,
+                NOW + (i as i64) * 3600,
+            )
+            .unwrap();
+        }
+        assert!(api
+            .post(
+                NewNotification::new("x", "y", "spam", ""),
+                true,
+                NOW - 86_400
+            )
+            .is_err());
+        assert!(api
+            .post(
+                NewNotification::new("x", "y", "spam2", ""),
+                true,
+                NOW + 86_400
+            )
+            .is_err());
+        // Backdated posts are clamped near wall time, not
+        // landed in the distant past.
+        let wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        assert!(api
+            .center
+            .items()
+            .iter()
+            .all(|n| n.created_unix >= wall - 120 && n.created_unix <= wall + 300));
+    }
+
+    #[test]
+    fn refusal_flood_does_not_evict_audit_successes() {
+        let perms = AgentPermissions {
+            can_read: true,
+            ..AgentPermissions::default()
+        };
+        let mut center = Center::default();
+        crate::model::seed_demo(&mut center, NOW);
+        let mut api = AgentApi::new(center, perms);
+        assert!(api.list(NOW).is_ok());
+        assert!(api.summary(NOW).is_ok());
+        // No dismiss grant: flood refusals past the ring cap.
+        for _ in 0..(MAX_AUDIT_ENTRIES + 500) {
+            assert!(api.dismiss(1, NOW).is_err());
+        }
+        assert_eq!(api.audit.len(), MAX_AUDIT_ENTRIES);
+        let successes: Vec<&str> = api
+            .audit
+            .iter()
+            .filter(|e| e.ok)
+            .map(|e| e.action.as_str())
+            .collect();
+        assert_eq!(successes, vec!["list", "summary"], "successes survive");
+        // A later granted success still records (evicting a
+        // refusal, not a success).
+        assert!(api.list(NOW).is_ok());
+        assert_eq!(api.audit.iter().filter(|e| e.ok).count(), 3);
+        assert_eq!(api.audit.len(), MAX_AUDIT_ENTRIES);
+    }
+
+    #[test]
+    fn restore_caps_input_and_keeps_provenance_when_nothing_restores() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_dismiss: true,
+            ..AgentPermissions::default()
+        };
+        let mut center = Center::default();
+        center
+            .post(NewNotification::new("mail", "Mail", "Hi", "body"), NOW)
+            .unwrap();
+        let mut api = AgentApi::new(center, perms);
+        let item = api.get(1, NOW).unwrap().unwrap();
+        // Oversized input refuses before scanning and burns
+        // no provenance.
+        let huge = vec![item.clone(); 10_000];
+        assert!(api.restore_items(huge, true, NOW).is_err());
+        // Restoring a still-live item restores 0 and must not
+        // consume provenance: after dismissing, the same
+        // snapshot still restores.
+        assert_eq!(api.restore_items(vec![item.clone()], true, NOW).unwrap(), 0);
+        assert!(api.dismiss(1, NOW).unwrap());
+        assert_eq!(api.restore_items(vec![item.clone()], true, NOW).unwrap(), 1);
+        // Now provenance is consumed: replay refuses.
+        assert!(api.dismiss(1, NOW).unwrap());
+        assert!(api.restore_items(vec![item], true, NOW).is_err());
+    }
+
+    #[test]
+    fn non_canonical_app_id_refused_and_blocked_flush_counts_honest() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_dismiss: true,
+            can_manage_permissions: true,
+            ..AgentPermissions::default()
+        };
+        let mut center = Center::default();
+        center.focus = FocusMode::DoNotDisturb;
+        center
+            .post(NewNotification::new("mail", "Mail", "Invoice", ""), NOW)
+            .unwrap();
+        center.permission_mut("sec", "Security").banners = false;
+        center
+            .post(
+                NewNotification::new("sec", "Security", "Alert", "").urgency(Urgency::Critical),
+                NOW,
+            )
+            .unwrap();
+        let mut api = AgentApi::new(center, perms);
+        assert_eq!(api.center.digest.len(), 2);
+        // Invisible-suffix id must not block/read `mail`.
+        assert!(api
+            .set_app_permission("mail\u{200b}", "Mail", "allowed", false, true, NOW)
+            .is_err());
+        assert!(api.center.permission("mail").unwrap().allowed);
+        assert!(api.app_permission("mail\u{200b}", NOW).is_err());
+        // keep_history off drops the queued digest title too.
+        api.set_app_permission("mail", "Mail", "keep_history", false, true, NOW)
+            .unwrap();
+        assert_eq!(api.center.digest.len(), 1);
+        assert_eq!(api.center.digest.entries()[0].app_id, "sec");
+        // Blocked digest app: flush reports the held counts,
+        // not a dishonest zero, and drains nothing.
+        api.set_app_permission(
+            crate::model::DIGEST_APP_ID,
+            "Crabby Digest",
+            "allowed",
+            false,
+            true,
+            NOW,
+        )
+        .unwrap();
+        let report = api.flush_digest(true, NOW).unwrap();
+        assert_eq!(report.total, 1);
+        assert_eq!(report.critical, 1);
+        assert!(report.summary_id.is_none());
+        assert_eq!(api.center.digest.len(), 1, "held, not drained");
     }
 }

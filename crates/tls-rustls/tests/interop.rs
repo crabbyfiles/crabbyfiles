@@ -225,6 +225,18 @@ fn provider_aes_gcm_suites_have_record_limits() {
         confidentiality_limit(TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256),
         u64::MAX
     );
+    // Fail closed for suites outside the provider's list: an
+    // AES-CCM/CBC/PSK suite (or one added upstream later) must
+    // get the conservative cap, never an unlimited default.
+    assert_eq!(confidentiality_limit(TLS13_AES_128_CCM_SHA256), 1 << 24);
+    assert_eq!(
+        confidentiality_limit(TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA),
+        1 << 24
+    );
+    assert_eq!(
+        confidentiality_limit(TLS_PSK_WITH_AES_128_GCM_SHA256),
+        1 << 24
+    );
     // And the provider actually carries the corrected suites
     // (same names/order as the pinned list above).
     let names: Vec<String> = provider()
@@ -247,6 +259,22 @@ fn client_config_rejects_bad_alpn_and_disables_resumption() {
     assert!(!config.enable_early_data, "0-RTT must stay off");
     assert!(config.check_selected_alpn);
     assert!(config.require_ems, "TLS 1.2 EMS must be required");
+    assert!(config.enable_sni, "SNI must stay on");
+    assert!(
+        !config.enable_secret_extraction,
+        "secret extraction must stay off"
+    );
+}
+
+#[test]
+fn reversed_version_preference_rejected() {
+    // Offering TLS 1.2 ahead of TLS 1.3 invites downgrade when
+    // both are enabled; pinning one version stays legal.
+    let (roots, _, _) = roots_from_pem_bundle(CA_PEM);
+    assert!(client_config_with_versions(roots, &[], &[&TLS12, &TLS13]).is_err());
+    assert!(server_config_from_pem(RSA_LEAF_PEM, RSA_KEY_PEM, &[&TLS12, &TLS13]).is_err());
+    let (roots, _, _) = roots_from_pem_bundle(CA_PEM);
+    assert!(client_config_with_versions(roots, &[], V12).is_ok());
 }
 
 #[test]
@@ -292,4 +320,236 @@ fn connect_over_and_shutdown_close_notify() {
     stream.read_exact(&mut buf).expect("read echo");
     assert_eq!(&buf, b"ping");
     stream.shutdown().expect("shutdown");
+}
+
+#[test]
+fn roots_counts_are_honest() {
+    // Duplicate + malformed blocks count as skipped, not invisible.
+    let mut bundle = CA_PEM.to_vec();
+    bundle.extend_from_slice(CA_PEM);
+    bundle.extend_from_slice(
+        b"-----BEGIN CERTIFICATE-----\nnot base64!!\n-----END CERTIFICATE-----\n",
+    );
+    let (_roots, added, skipped) = roots_from_pem_bundle(&bundle);
+    assert_eq!((added, skipped), (1, 2));
+    // Oversized bundle: skipped is the marker count, not a fake 1.
+    let mut big = vec![b'#'; 4 * 1024 * 1024 + 1];
+    big.extend_from_slice(CA_PEM);
+    big.extend_from_slice(CA_PEM);
+    let (_roots, added, skipped) = roots_from_pem_bundle(&big);
+    assert_eq!((added, skipped), (0, 2));
+}
+
+#[test]
+fn server_config_rejects_ambiguous_pem() {
+    // Duplicate cert in chain.
+    let mut chain = RSA_LEAF_PEM.to_vec();
+    chain.extend_from_slice(RSA_LEAF_PEM);
+    assert!(server_config_from_pem(&chain, RSA_KEY_PEM, V13).is_err());
+    // Malformed extra cert block must not vanish.
+    let mut chain = RSA_LEAF_PEM.to_vec();
+    chain.extend_from_slice(b"-----BEGIN CERTIFICATE-----\njunk\n-----END CERTIFICATE-----\n");
+    assert!(server_config_from_pem(&chain, RSA_KEY_PEM, V13).is_err());
+    // Extra (encrypted) key block alongside a usable key.
+    let mut key = RSA_KEY_PEM.to_vec();
+    key.extend_from_slice(
+        b"-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n",
+    );
+    assert!(server_config_from_pem(RSA_LEAF_PEM, &key, V13).is_err());
+    // No resumption / early data on the server either.
+    let config = server_config_from_pem(RSA_LEAF_PEM, RSA_KEY_PEM, V13).expect("server config");
+    assert_eq!(config.send_tls13_tickets, 0);
+    assert_eq!(config.max_early_data_size, 0);
+    // Server suite preference wins and EMS is required from
+    // clients (builder defaults are client-order / FIPS-only).
+    assert!(config.ignore_client_order);
+    assert!(config.require_ems);
+    assert!(!config.enable_secret_extraction);
+}
+
+#[test]
+fn ipish_hostnames_rejected_before_dns() {
+    let (roots, _, _) = roots_from_pem_bundle(CA_PEM);
+    let config = client_config(roots, &[]).expect("client config");
+    for host in [
+        "127.1",
+        "2130706433",
+        "0x7f000001",
+        "0177.0.0.1",
+        "example.123",
+    ] {
+        assert!(
+            connect(host, 443, config.clone()).is_err(),
+            "{host} must be refused"
+        );
+    }
+}
+
+#[test]
+fn connect_falls_back_past_broken_first_address() {
+    // If ::1 resolves first, a listener there that accepts and
+    // drops must not mask the good IPv4 server (and vice versa
+    // this still passes by connecting directly). Every attempt
+    // verifies the same hostname.
+    let port = spawn_echo_server(RSA_LEAF_PEM, RSA_KEY_PEM, V13);
+    if let Ok(v6) = TcpListener::bind(("::1", port)) {
+        thread::spawn(move || {
+            if let Ok((sock, _)) = v6.accept() {
+                drop(sock);
+            }
+        });
+    }
+    let (roots, _, _) = roots_from_pem_bundle(CA_PEM);
+    let config = client_config(roots, &[b"echo"]).expect("client config");
+    let mut stream = connect("localhost", port, config).expect("connect with fallback");
+    stream.write_all(b"ping").expect("write");
+    let mut buf = [0u8; 4];
+    stream.read_exact(&mut buf).expect("read echo");
+    assert_eq!(&buf, b"ping");
+}
+
+#[test]
+fn pem_accounting_counts_other_block_types() {
+    // A private key riding in a roots bundle is skipped material
+    // the caller must hear about, not silently stepped over.
+    let mut bundle = CA_PEM.to_vec();
+    bundle.extend_from_slice(RSA_KEY_PEM);
+    let (_roots, added, skipped) = roots_from_pem_bundle(&bundle);
+    assert_eq!((added, skipped), (1, 1));
+    // A stray END marker is a skipped block too.
+    let mut bundle = CA_PEM.to_vec();
+    bundle.extend_from_slice(b"-----END CERTIFICATE-----\n");
+    let (_roots, added, skipped) = roots_from_pem_bundle(&bundle);
+    assert_eq!((added, skipped), (1, 1));
+
+    // Server inputs: any block beyond the expected certs/key is
+    // ambiguity, whatever its label or indentation.
+    let mut chain = RSA_LEAF_PEM.to_vec();
+    chain.extend_from_slice(RSA_KEY_PEM);
+    assert!(server_config_from_pem(&chain, RSA_KEY_PEM, V13).is_err());
+    let mut chain = RSA_LEAF_PEM.to_vec();
+    chain.extend_from_slice(b"-----END CERTIFICATE-----\n");
+    assert!(server_config_from_pem(&chain, RSA_KEY_PEM, V13).is_err());
+    let mut key = RSA_KEY_PEM.to_vec();
+    key.extend_from_slice(RSA_LEAF_PEM);
+    assert!(server_config_from_pem(RSA_LEAF_PEM, &key, V13).is_err());
+    // Indented encrypted-key block: pem_blocks ignores it and a
+    // line-anchored marker scan used to miss it entirely.
+    let mut key = RSA_KEY_PEM.to_vec();
+    key.extend_from_slice(
+        b"  -----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n  -----END ENCRYPTED PRIVATE KEY-----\n",
+    );
+    assert!(server_config_from_pem(RSA_LEAF_PEM, &key, V13).is_err());
+    let mut key = RSA_KEY_PEM.to_vec();
+    key.extend_from_slice(b"-----END PRIVATE KEY-----\n");
+    assert!(server_config_from_pem(RSA_LEAF_PEM, &key, V13).is_err());
+}
+
+#[test]
+fn server_config_rejects_mismatched_key() {
+    // RSA leaf with the ECDSA key (and vice versa) must fail at
+    // config time, not at first handshake.
+    assert!(server_config_from_pem(RSA_LEAF_PEM, ECDSA_KEY_PEM, V13).is_err());
+    assert!(server_config_from_pem(ECDSA_LEAF_PEM, RSA_KEY_PEM, V13).is_err());
+}
+
+#[test]
+fn client_config_rejects_duplicate_and_oversized_anchors() {
+    // Caller-assembled stores: anchors are public fields, so a
+    // duplicated or blob-carrying anchor must be refused by
+    // client_config, not handed to chain building.
+    let (mut roots, added, _) = roots_from_pem_bundle(CA_PEM);
+    assert_eq!(added, 1);
+    let duplicate = roots.roots[0].clone();
+    roots.roots.push(duplicate);
+    assert!(client_config(roots, &[]).is_err());
+
+    let (mut roots, _, _) = roots_from_pem_bundle(CA_PEM);
+    roots.roots[0].subject = vec![0u8; 8192].into();
+    assert!(client_config(roots, &[]).is_err());
+
+    let (mut roots, _, _) = roots_from_pem_bundle(CA_PEM);
+    roots.roots[0].subject_public_key_info = Vec::new().into();
+    assert!(client_config(roots, &[]).is_err());
+}
+
+#[test]
+fn connect_rejects_weakened_caller_config() {
+    // connect()/connect_over() enforce the pinned policy on the
+    // inspectable config fields: a caller weakening them after
+    // client_config (or building their own config) is refused
+    // before any handshake bytes are sent.
+    fn assert_rejected(mutate: impl FnOnce(&mut rustls::ClientConfig)) {
+        let (roots, _, _) = roots_from_pem_bundle(CA_PEM);
+        let mut config = client_config(roots, &[b"echo"]).expect("client config");
+        mutate(Arc::get_mut(&mut config).expect("sole owner"));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let sock = std::net::TcpStream::connect(("127.0.0.1", port)).expect("tcp connect");
+        let result = connect_over(sock, "localhost", config, std::time::Duration::from_secs(5));
+        assert!(result.is_err(), "weakened config must be refused");
+    }
+    assert_rejected(|c| c.enable_early_data = true);
+    assert_rejected(|c| c.enable_secret_extraction = true);
+    assert_rejected(|c| c.enable_sni = false);
+    assert_rejected(|c| c.require_ems = false);
+    assert_rejected(|c| c.check_selected_alpn = false);
+    assert_rejected(|c| {
+        c.send_ticket_request = Some(rustls::client::TicketRequest {
+            new_session_count: 1,
+            resumption_count: 0,
+        })
+    });
+    assert_rejected(|c| c.alpn_protocols.push(vec![0x1b]));
+    assert_rejected(|c| c.max_fragment_size = Some(32));
+}
+
+#[test]
+fn connect_rejects_uncorrected_upstream_provider() {
+    // A config built on the raw rustls-rustcrypto provider
+    // carries u64::MAX AES-GCM confidentiality limits. The
+    // handshake itself succeeds, but the negotiated suite is
+    // verified before the stream is handed out.
+    let port = spawn_echo_server(RSA_LEAF_PEM, RSA_KEY_PEM, V13);
+    let (roots, _, _) = roots_from_pem_bundle(CA_PEM);
+    let mut config =
+        rustls::ClientConfig::builder_with_provider(Arc::new(rustls_rustcrypto::provider()))
+            .with_protocol_versions(V13)
+            .expect("versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    // Make every inspectable field policy-compliant so only the
+    // suite-limit check can refuse this connection.
+    config.require_ems = true;
+    let result = connect("localhost", port, Arc::new(config));
+    assert!(
+        result.is_err(),
+        "uncorrected AES-GCM limit must not be handed out"
+    );
+}
+
+#[test]
+fn provider_signature_schemes_are_modern_only() {
+    // Pin the offered signature schemes: no SHA-1, no RSA
+    // PKCS#1 with weak hashes sneaking in via an upstream bump.
+    let schemes: Vec<String> = provider()
+        .signature_verification_algorithms
+        .mapping
+        .iter()
+        .map(|(scheme, _)| format!("{scheme:?}"))
+        .collect();
+    assert_eq!(
+        schemes,
+        [
+            "ECDSA_NISTP384_SHA384",
+            "ECDSA_NISTP256_SHA256",
+            "ED25519",
+            "RSA_PKCS1_SHA256",
+            "RSA_PKCS1_SHA384",
+            "RSA_PKCS1_SHA512",
+            "RSA_PSS_SHA256",
+            "RSA_PSS_SHA384",
+            "RSA_PSS_SHA512",
+        ]
+    );
 }

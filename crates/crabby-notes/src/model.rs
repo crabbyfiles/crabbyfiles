@@ -8,6 +8,7 @@
 //! across notebooks, notes and attachments (never reused).
 
 use crate::markdown;
+use crate::persist::MAX_SHORT_FIELD_BYTES;
 
 pub type Id = u64;
 
@@ -87,10 +88,12 @@ pub fn human_size(bytes: u64) -> String {
 /// (setting a new one replaces it); done reminders stay on the
 /// note so the history of "I dealt with this" is visible and
 /// undoable, but they leave the Reminders view and never count
-/// as overdue. Reminders are in-app only: the app has no
-/// background daemon, so nothing fires while it is closed —
-/// overdue reminders surface in the Reminders view, the sidebar
-/// badge and the note card on next launch.
+/// as overdue. While the window is closed, the headless
+/// reminder daemon (`reminder_daemon`, `--reminders-daemon` /
+/// `--reminders-once`) delivers due occurrences into the
+/// shared Crabby Notifications store; without it running,
+/// overdue reminders surface in the Reminders view, the
+/// sidebar badge and the note card on next launch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reminder {
     pub at: i64,
@@ -771,6 +774,22 @@ pub struct LibraryStats {
     pub reminders_done: usize,
 }
 
+/// `title` + `suffix`, truncated (char-boundary safe) to the
+/// store's short-field cap with the suffix always kept: a
+/// max-length title duplicated/restored verbatim-plus-suffix
+/// would exceed the cap and every later save would refuse.
+fn title_with_suffix(title: &str, suffix: &str) -> String {
+    let budget = MAX_SHORT_FIELD_BYTES.saturating_sub(suffix.len());
+    if title.len() <= budget {
+        return format!("{title}{suffix}");
+    }
+    let mut end = budget;
+    while end > 0 && !title.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{suffix}", title[..end].trim_end())
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Store {
     pub notebooks: Vec<Notebook>,
@@ -789,9 +808,12 @@ impl Store {
         }
     }
 
-    fn alloc_id(&mut self) -> Id {
+    pub(crate) fn alloc_id(&mut self) -> Id {
         let id = self.next_id.max(1);
-        self.next_id = id + 1;
+        // Saturating: a hostile in-memory next_id at u64::MAX
+        // must not panic (debug) or wrap to a reused low id
+        // (release). Persist validation refuses such stores.
+        self.next_id = id.saturating_add(1);
         id
     }
 
@@ -1114,13 +1136,44 @@ impl Store {
         let notebook_id = revision
             .notebook_id
             .filter(|nb| self.notebook(*nb).is_some());
+        // Attachment ids that are still this note's own keep
+        // their identity; any id now owned elsewhere (another
+        // note, a notebook/revision record, or a duplicate
+        // inside the revision itself) is re-allocated, so a
+        // restore can never plant a duplicate id that makes
+        // every later save refuse.
+        let mut taken: std::collections::HashSet<Id> = std::collections::HashSet::new();
+        taken.extend(self.notebooks.iter().map(|n| n.id));
+        taken.extend(self.notes.iter().map(|n| n.id));
+        taken.extend(self.revisions.iter().map(|r| r.id));
+        for other in &self.notes {
+            if other.id != note_id {
+                taken.extend(other.attachments.iter().map(|a| a.id));
+            }
+        }
+        let mut attachments = revision.attachments.clone();
+        let mut used: std::collections::HashSet<Id> = std::collections::HashSet::new();
+        for att in &mut attachments {
+            if taken.contains(&att.id) || !used.insert(att.id) {
+                let mut fresh = self.alloc_id();
+                while taken.contains(&fresh) || used.contains(&fresh) {
+                    let next = self.alloc_id();
+                    if next == fresh {
+                        break; // allocator saturated; persist refuses
+                    }
+                    fresh = next;
+                }
+                att.id = fresh;
+                used.insert(fresh);
+            }
+        }
         let Some(note) = self.note_mut(note_id) else {
             return false;
         };
         note.title = revision.title;
         note.body = revision.body;
         note.tags = revision.tags;
-        note.attachments = revision.attachments;
+        note.attachments = attachments;
         note.notebook_id = notebook_id;
         note.updated_at = now;
         true
@@ -1194,7 +1247,7 @@ impl Store {
         if revision.note_id != note_id {
             return None;
         }
-        let title = format!("{} (restored)", revision.title);
+        let title = title_with_suffix(&revision.title, " (restored)");
         let new_id = self.create_note(&title, &revision.body, revision.notebook_id, now);
         if let Some(note) = self.note_mut(new_id) {
             note.tags = revision.tags.clone();
@@ -1357,7 +1410,7 @@ impl Store {
     pub fn duplicate_note(&mut self, id: Id, now: i64) -> Option<Id> {
         let mut copy = self.note(id)?.clone();
         copy.id = self.alloc_id();
-        copy.title = format!("{} copy", copy.display_title());
+        copy.title = title_with_suffix(copy.display_title(), " copy");
         copy.pinned = false;
         copy.trashed = false;
         // A duplicate must not double-fire the same reminder.
@@ -2432,5 +2485,57 @@ mod tests {
         s.snapshot_revisions_batch(&[a], 999_100);
         assert_eq!(s.revisions_for(a).len(), MAX_REVISIONS_PER_NOTE);
         assert_eq!(s.revisions_for(a)[0].body, "final");
+    }
+
+    #[test]
+    fn restore_reallocates_colliding_attachment_ids() {
+        let mut s = Store::new();
+        let a = s.create_note("A", "v1", None, 10);
+        let att = s
+            .add_attachment(a, "x.png", 3, None, "attachments/x.png", 10)
+            .unwrap();
+        let rev = s.snapshot_revision(a, 11).unwrap();
+        s.set_body(a, "v2", 12);
+        // Hostile in-memory state: revision attachment id now
+        // equals the other note's id.
+        let b = s.create_note("B", "other", None, 13);
+        for r in &mut s.revisions {
+            if r.id == rev {
+                r.attachments[0].id = b;
+            }
+        }
+        assert!(s.restore_revision(a, rev, 14));
+        let restored = s.note(a).unwrap().attachments[0].id;
+        assert_ne!(restored, b);
+        assert_ne!(restored, att);
+        // Own still-current attachment id is kept as-is.
+        let rev2 = s.snapshot_revision(a, 15).unwrap();
+        s.set_body(a, "v3", 16);
+        assert!(s.restore_revision(a, rev2, 17));
+        assert_eq!(s.note(a).unwrap().attachments[0].id, restored);
+    }
+
+    #[test]
+    fn duplicate_and_restored_titles_fit_short_field_cap() {
+        let mut s = Store::new();
+        let long = "\u{00e9}".repeat(MAX_SHORT_FIELD_BYTES / 2);
+        let a = s.create_note(&long, "body", None, 10);
+        let dup = s.duplicate_note(a, 11).unwrap();
+        let title = &s.note(dup).unwrap().title;
+        assert!(title.len() <= MAX_SHORT_FIELD_BYTES, "{}", title.len());
+        assert!(title.ends_with(" copy"));
+        let rev = s.snapshot_revision(a, 12).unwrap();
+        let restored = s.restore_revision_as_new_note(a, rev, 13).unwrap();
+        let title = &s.note(restored).unwrap().title;
+        assert!(title.len() <= MAX_SHORT_FIELD_BYTES, "{}", title.len());
+        assert!(title.ends_with(" (restored)"));
+    }
+
+    #[test]
+    fn alloc_id_saturates_instead_of_panicking() {
+        let mut s = Store::new();
+        s.next_id = u64::MAX;
+        let _ = s.create_note("A", "body", None, 10);
+        assert_eq!(s.next_id, u64::MAX);
     }
 }

@@ -195,52 +195,83 @@ impl SwitcherPrefs {
             self.scope.id(),
             self.grouping.id(),
             self.include_minimized,
-            self.quick_switch_ms,
+            // Canonical export (proof25): forged values
+            // clamp to the parser's ranges.
+            self.quick_switch_ms.min(2_000),
             self.order.id(),
             self.wrap_around,
             self.show_thumbnails,
-            self.thumbnail_width_px
+            self.thumbnail_width_px.clamp(96, 480)
         )
     }
     pub fn from_text(text: &str) -> Self {
+        // First valid value per key wins (proof25): an
+        // appended duplicate must not flip a preference, a
+        // malformed first line must not block a valid one,
+        // and numbers are canonical decimal only.
+        fn canonical(v: &str) -> bool {
+            !v.is_empty()
+                && v.bytes().all(|b| b.is_ascii_digit())
+                && (v.len() == 1 || !v.starts_with('0'))
+        }
         let mut p = SwitcherPrefs::default();
+        let mut seen: Vec<&str> = Vec::new();
         for line in text.lines().take(64) {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
-            match (k.trim(), v.trim()) {
-                ("scope", v) => {
-                    if let Some(s) = SwitcherScope::from_id(v) {
-                        p.scope = s;
-                    }
+            let (k, v) = (k.trim(), v.trim());
+            if seen.contains(&k) {
+                continue;
+            }
+            let applied = match (k, v) {
+                ("scope", v) => SwitcherScope::from_id(v).map(|s| p.scope = s).is_some(),
+                ("grouping", v) => SwitcherGrouping::from_id(v)
+                    .map(|g| p.grouping = g)
+                    .is_some(),
+                ("include_minimized", "true") => {
+                    p.include_minimized = true;
+                    true
                 }
-                ("grouping", v) => {
-                    if let Some(g) = SwitcherGrouping::from_id(v) {
-                        p.grouping = g;
-                    }
+                ("include_minimized", "false") => {
+                    p.include_minimized = false;
+                    true
                 }
-                ("include_minimized", "true") => p.include_minimized = true,
-                ("include_minimized", "false") => p.include_minimized = false,
-                ("quick_switch_ms", v) => {
-                    if let Ok(ms) = v.parse::<u64>() {
+                ("quick_switch_ms", v) if canonical(v) => match v.parse::<u64>() {
+                    Ok(ms) => {
                         p.quick_switch_ms = ms.min(2_000);
+                        true
                     }
+                    Err(_) => false,
+                },
+                ("order", v) => SwitcherOrder::from_id(v).map(|o| p.order = o).is_some(),
+                ("wrap_around", "true") => {
+                    p.wrap_around = true;
+                    true
                 }
-                ("order", v) => {
-                    if let Some(o) = SwitcherOrder::from_id(v) {
-                        p.order = o;
-                    }
+                ("wrap_around", "false") => {
+                    p.wrap_around = false;
+                    true
                 }
-                ("wrap_around", "true") => p.wrap_around = true,
-                ("wrap_around", "false") => p.wrap_around = false,
-                ("show_thumbnails", "true") => p.show_thumbnails = true,
-                ("show_thumbnails", "false") => p.show_thumbnails = false,
-                ("thumbnail_width_px", v) => {
-                    if let Ok(px) = v.parse::<u32>() {
+                ("show_thumbnails", "true") => {
+                    p.show_thumbnails = true;
+                    true
+                }
+                ("show_thumbnails", "false") => {
+                    p.show_thumbnails = false;
+                    true
+                }
+                ("thumbnail_width_px", v) if canonical(v) => match v.parse::<u32>() {
+                    Ok(px) => {
                         p.thumbnail_width_px = px.clamp(96, 480);
+                        true
                     }
-                }
-                _ => {}
+                    Err(_) => false,
+                },
+                _ => false,
+            };
+            if applied {
+                seen.push(k);
             }
         }
         p
@@ -254,19 +285,12 @@ pub fn prefs_path(data_dir: &std::path::Path) -> std::path::PathBuf {
 
 impl SwitcherPrefs {
     pub fn load_from(path: &std::path::Path) -> Self {
-        std::fs::read_to_string(path)
-            .map(|t| SwitcherPrefs::from_text(&t))
-            .unwrap_or_default()
+        SwitcherPrefs::from_text(&crate::core::read_text_bounded(path, 256 * 1024))
     }
     /// Atomic-ish save (temp + rename) so a crash mid-write
     /// keeps the previous prefs.
     pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension("txt.tmp");
-        std::fs::write(&tmp, self.to_text())?;
-        std::fs::rename(&tmp, path)
+        crate::atomic_write_private(path, self.to_text().as_bytes())
     }
 }
 
@@ -588,10 +612,13 @@ impl AltTabPrefs {
         let stepper = |name: &str, default: u32| -> u32 {
             get(&key(name))
                 .and_then(|v| {
-                    v.trim()
-                        .split_whitespace()
-                        .next()
-                        .and_then(|n| n.parse::<u32>().ok())
+                    v.trim().split_whitespace().next().and_then(|n| {
+                        // Canonical decimal only (proof25).
+                        let ok = !n.is_empty()
+                            && n.bytes().all(|b| b.is_ascii_digit())
+                            && (n.len() == 1 || !n.starts_with('0'));
+                        ok.then(|| n.parse::<u32>().ok()).flatten()
+                    })
                 })
                 .unwrap_or(default)
         };
@@ -616,10 +643,12 @@ impl AltTabPrefs {
         prefs.order = self.order;
         prefs.wrap_around = self.wrap_around;
         prefs.show_thumbnails = self.show_thumbnails;
-        prefs.thumbnail_width_px = self.thumbnail_width_px;
+        // Clamp forged overlay values as the parsers do
+        // (proof25).
+        prefs.thumbnail_width_px = self.thumbnail_width_px.clamp(96, 480);
         prefs.include_minimized = self.include_minimized;
         if self.delay_ms > 0 {
-            prefs.quick_switch_ms = u64::from(self.delay_ms);
+            prefs.quick_switch_ms = u64::from(self.delay_ms.min(1_000));
         }
     }
 }
@@ -634,6 +663,11 @@ pub struct SwitcherTile {
     pub title: String,
     pub app: String,
     pub workspace: Option<usize>,
+    /// True only for genuinely sticky windows. `workspace:
+    /// None` with `sticky: false` is an orphan (unknown
+    /// workspace id in the snapshot), shown nowhere -- the
+    /// label must not claim it is on all workspaces.
+    pub sticky: bool,
     pub minimized: bool,
     pub urgent: bool,
     pub group_ids: Vec<u64>,
@@ -649,7 +683,7 @@ impl SwitcherTile {
             "{}, {}, {} of {}",
             self.title,
             self.app,
-            position + 1,
+            position.saturating_add(1),
             total
         );
         if self.group_count() > 1 {
@@ -663,7 +697,8 @@ impl SwitcherTile {
         }
         match self.workspace {
             Some(ws) => s.push_str(&format!(", workspace {}", ws + 1)),
-            None => s.push_str(", on all workspaces"),
+            None if self.sticky => s.push_str(", on all workspaces"),
+            None => s.push_str(", workspace unknown"),
         }
         s
     }
@@ -765,8 +800,25 @@ impl SwitcherSession {
         reverse: bool,
         now_ms: u64,
     ) -> Option<Self> {
-        let mut windows = windows;
-        windows.truncate(MAX_WINDOWS);
+        // Hostile snapshot: duplicate window ids are one
+        // window (first report wins) in every order/grouping,
+        // and duplicate/closed MRU ids collapse. Without
+        // this, Creation/Alphabetical order and ByApp groups
+        // carried the same window twice and quick-switch
+        // could commit the focused window itself.
+        let mut seen: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+        let mut windows: Vec<WindowEntry> = windows
+            .into_iter()
+            .filter(|w| seen.insert(w.id))
+            .take(MAX_WINDOWS)
+            .collect();
+        windows.shrink_to_fit();
+        let live: std::collections::BTreeSet<u64> = windows.iter().map(|w| w.id).collect();
+        let mut mru_seen: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+        let mru: Vec<u64> = mru
+            .into_iter()
+            .filter(|id| live.contains(id) && mru_seen.insert(*id))
+            .collect();
         let scope_app = focused
             .and_then(|id| windows.iter().find(|w| w.id == id))
             .map(|w| w.app.clone());
@@ -800,7 +852,7 @@ impl SwitcherSession {
         } else {
             s.tiles
                 .iter()
-                .position(|t| Some(t.window_id) != s.focused)
+                .position(|t| !s.focused.is_some_and(|f| t.group_ids.contains(&f)))
                 .unwrap_or(0)
         };
         Some(s)
@@ -813,7 +865,7 @@ impl SwitcherSession {
         match self.scope {
             SwitcherScope::All => true,
             SwitcherScope::CurrentWorkspace => {
-                w.workspace.is_none() || w.workspace == Some(self.current_workspace)
+                w.sticky || w.workspace == Some(self.current_workspace)
             }
             SwitcherScope::App => self.scope_app.as_deref() == Some(w.app.as_str()),
         }
@@ -875,16 +927,30 @@ impl SwitcherSession {
                     title: w.title.clone(),
                     app: w.app.clone(),
                     workspace: w.workspace,
+                    sticky: w.sticky,
                     minimized: w.minimized,
                     urgent: w.urgent,
                     group_ids: vec![w.id],
                 })
                 .collect(),
             SwitcherGrouping::ByApp => {
+                // Group key is the trimmed app id, so padded
+                // reports of one app stay one tile. Windows
+                // with no app id are orphans: each gets its
+                // own tile instead of merging unrelated
+                // windows into one phantom app group.
                 let mut tiles: Vec<SwitcherTile> = Vec::new();
                 for w in visible {
-                    if let Some(t) = tiles.iter_mut().find(|t| t.app == w.app) {
-                        t.group_ids.push(w.id);
+                    let key = w.app.trim();
+                    let existing = if key.is_empty() {
+                        None
+                    } else {
+                        tiles.iter_mut().find(|t| t.app.trim() == key)
+                    };
+                    if let Some(t) = existing {
+                        if !t.group_ids.contains(&w.id) {
+                            t.group_ids.push(w.id);
+                        }
                         t.urgent |= w.urgent;
                     } else {
                         tiles.push(SwitcherTile {
@@ -892,6 +958,7 @@ impl SwitcherSession {
                             title: w.title.clone(),
                             app: w.app.clone(),
                             workspace: w.workspace,
+                            sticky: w.sticky,
                             minimized: w.minimized,
                             urgent: w.urgent,
                             group_ids: vec![w.id],
@@ -1542,6 +1609,7 @@ mod tests {
             title: title.into(),
             app: app.into(),
             workspace: ws,
+            sticky: ws.is_none(),
             minimized: false,
             urgent: false,
         }
@@ -2165,5 +2233,95 @@ mod tests {
         assert_eq!(s.selected_tile().unwrap().window_id, 2);
         s.mark_minimized(2);
         assert!(s.selected_tile().unwrap().minimized);
+    }
+
+    #[test]
+    fn lane5_hostile_snapshot_duplicates_orphans_grouping() {
+        // Duplicate ids, duplicate/closed MRU, orphan workspace,
+        // padded + empty app ids, in Creation order + ByApp
+        // (the orders that previously duplicated tiles).
+        let mut orphan = win(6, "Orphan", "", None);
+        orphan.sticky = false;
+        let windows = vec![
+            win(1, "Files A", " files ", Some(0)),
+            win(1, "Files A copy", "files", Some(0)),
+            win(2, "Files B", "files", Some(0)),
+            win(3, "NoApp A", "", Some(0)),
+            orphan,
+        ];
+        let prefs = SwitcherPrefs {
+            grouping: SwitcherGrouping::ByApp,
+            order: SwitcherOrder::Creation,
+            ..SwitcherPrefs::default()
+        };
+        let s = SwitcherSession::begin(windows, vec![2, 2, 999, 1], 0, Some(2), prefs, false, 0)
+            .unwrap();
+        // files group (1,2) + two separate no-app tiles.
+        assert_eq!(s.tiles().len(), 3);
+        assert_eq!(s.tiles()[0].group_ids, vec![1, 2]);
+        assert_eq!(s.tiles()[1].group_ids, vec![3]);
+        assert_eq!(s.tiles()[2].group_ids, vec![6]);
+        // Focused 2 is inside the files group, so the first
+        // selection is the next tile, not its own group.
+        assert_eq!(s.selected_tile().unwrap().window_id, 3);
+        // Orphan label is honest; sticky label unchanged.
+        assert!(s.tiles()[2].a11y_label(2, 3).contains("workspace unknown"));
+        let sticky = session(SwitcherPrefs::default());
+        let mail = sticky.tiles().iter().find(|t| t.window_id == 5).unwrap();
+        assert!(mail.a11y_label(0, 1).contains("on all workspaces"));
+    }
+}
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    #[test]
+    fn proof25_prefs_first_valid_canonical_and_forged_overlay() {
+        let p = SwitcherPrefs::from_text("scope=workspace\nscope=app\n");
+        assert_eq!(p.scope, SwitcherScope::CurrentWorkspace);
+        let p = SwitcherPrefs::from_text(
+            "scope=bogus\nscope=app\nquick_switch_ms=0250\nthumbnail_width_px=+300\n",
+        );
+        assert_eq!(p.scope, SwitcherScope::App);
+        assert_eq!(p.quick_switch_ms, QUICK_SWITCH_MS);
+        assert_eq!(p.thumbnail_width_px, 220);
+        // Forged prefs export canonicalised.
+        let mut forged = SwitcherPrefs::default();
+        forged.quick_switch_ms = 99_999;
+        forged.thumbnail_width_px = 0;
+        let text = forged.to_text();
+        assert!(text.contains("quick_switch_ms=2000"), "{text}");
+        assert!(text.contains("thumbnail_width_px=96"), "{text}");
+        // Forged overlay clamps like the parser does.
+        let alt = AltTabPrefs {
+            thumbnail_width_px: 0,
+            delay_ms: 99_999,
+            ..Default::default()
+        };
+        let mut prefs = SwitcherPrefs::default();
+        alt.apply_to(&mut prefs);
+        assert_eq!(prefs.thumbnail_width_px, 96);
+        assert_eq!(prefs.quick_switch_ms, 1000);
+        // Non-canonical stepper text falls back, never parses loose.
+        let alt = AltTabPrefs::from_overrides(|k| {
+            if k.ends_with("thumbnail_width_px") {
+                Some("+300 px")
+            } else {
+                None
+            }
+        });
+        assert_eq!(alt.thumbnail_width_px, 220);
+        // a11y label at forged extremes does not overflow.
+        let tile = SwitcherTile {
+            window_id: 1,
+            title: "T".into(),
+            app: "A".into(),
+            workspace: None,
+            sticky: false,
+            minimized: false,
+            urgent: false,
+            group_ids: vec![],
+        };
+        assert!(tile.a11y_label(usize::MAX, usize::MAX).contains("of"));
     }
 }

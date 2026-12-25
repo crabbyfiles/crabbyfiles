@@ -12,13 +12,22 @@
 
 use crabby_tls_rustls::{client_config, connect, roots_from_pem_bundle, system_roots};
 use std::io::{Read, Write};
+use std::time::Duration;
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    if args.len() < 3 {
-        eprintln!("usage: probe <host> <port> [ca-bundle.pem]");
-        std::process::exit(2);
-    }
+    // args_os + explicit UTF-8 refusal: env::args() panics on
+    // non-UTF-8 argv, and extra arguments are ambiguity, not
+    // something to silently ignore.
+    let args: Vec<String> = match std::env::args_os()
+        .map(|a| a.into_string())
+        .collect::<std::result::Result<Vec<String>, _>>()
+    {
+        Ok(args) if args.len() == 3 || args.len() == 4 => args,
+        _ => {
+            eprintln!("usage: probe <host> <port> [ca-bundle.pem]");
+            std::process::exit(2);
+        }
+    };
     let host = &args[1];
     // Host goes into an HTTP header: reject anything that could
     // inject headers or is not a plain DNS name.
@@ -39,7 +48,21 @@ fn main() {
         }
     };
     let roots = if let Some(path) = args.get(3) {
-        let pem = match std::fs::read(path) {
+        // Regular files only: opening a FIFO for reading blocks
+        // until a writer appears. (The metadata check races the
+        // open; this is a manual probe taking an operator-named
+        // path, so the residual is acceptable and noted.)
+        if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+            eprintln!("CA bundle is not a regular file: {path:?}");
+            std::process::exit(2);
+        }
+        // Bounded read: checking the length after fs::read would
+        // already have loaded an arbitrarily large file.
+        let pem = match std::fs::File::open(path).and_then(|f| {
+            let mut buf = Vec::new();
+            f.take(4 * 1024 * 1024 + 1).read_to_end(&mut buf)?;
+            Ok(buf)
+        }) {
             Ok(pem) if pem.len() <= 4 * 1024 * 1024 => pem,
             Ok(_) => {
                 eprintln!("CA bundle oversized");
@@ -51,7 +74,9 @@ fn main() {
             }
         };
         let (roots, added, skipped) = roots_from_pem_bundle(&pem);
-        eprintln!("roots from {path}: {added} added, {skipped} skipped");
+        // Debug-format the path: argv text must not inject
+        // terminal escapes into the operator's console.
+        eprintln!("roots from {path:?}: {added} added, {skipped} skipped");
         roots
     } else {
         match system_roots() {
@@ -76,13 +101,30 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // The handshake deadline does not cover the data phase; a
+    // trickling server must not hold the probe forever. One
+    // overall deadline, re-applied as the socket timeout before
+    // every I/O step (a per-read timeout alone resets on every
+    // trickled byte). Failing to set a timeout is fatal here:
+    // silently continuing would drop the bound entirely.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let apply_timeout = |stream: &crabby_tls_rustls::PrototypeTlsStream| -> bool {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        !remaining.is_zero()
+            && stream.set_read_timeout(Some(remaining)).is_ok()
+            && stream.set_write_timeout(Some(remaining)).is_ok()
+    };
+    if !apply_timeout(&stream) {
+        eprintln!("could not set data-phase timeout");
+        std::process::exit(1);
+    }
     println!(
         "connected: version={:?} suite={:?} alpn={:?}",
         stream.protocol_version(),
         stream.cipher_suite(),
         stream
             .alpn_protocol()
-            .map(|p| String::from_utf8_lossy(&p).into_owned())
+            .map(|p| sanitize(&String::from_utf8_lossy(&p)))
     );
     let request = format!(
         "GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nUser-Agent: crabbyfiles-rustls-prototype-probe\r\n\r\n"
@@ -94,6 +136,10 @@ fn main() {
     let mut response = Vec::new();
     let mut buf = [0u8; 4096];
     loop {
+        if !apply_timeout(&stream) {
+            eprintln!("read ended: data-phase deadline exceeded");
+            break;
+        }
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
@@ -109,5 +155,36 @@ fn main() {
         }
     }
     println!("--- first {} response bytes ---", response.len());
-    println!("{}", String::from_utf8_lossy(&response));
+    println!("{}", sanitize(&String::from_utf8_lossy(&response)));
+}
+
+/// Server bytes are untrusted terminal input: escape control
+/// characters (ESC/OSC sequences could clear the screen or
+/// write the clipboard) and bidi/format characters (which can
+/// visually reorder or hide text) instead of printing raw.
+fn sanitize(text: &str) -> String {
+    text.chars()
+        .flat_map(|c| {
+            let format = matches!(c,
+                '\u{00ad}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{061c}'
+                | '\u{06dd}'
+                | '\u{070f}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08e2}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206f}'
+                | '\u{feff}'
+                | '\u{fff0}'..='\u{ffff}');
+            if c == '\n' || c == '\r' || c == '\t' || (!c.is_control() && !format) {
+                vec![c]
+            } else {
+                c.escape_debug().collect()
+            }
+        })
+        .collect()
 }

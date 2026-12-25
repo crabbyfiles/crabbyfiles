@@ -10,6 +10,10 @@ use std::path::{Path, PathBuf};
 /// Directories Crabby apps may log to, in priority order. Pure
 /// function of (home, xdg_state) so it is fixture-testable.
 pub fn crabby_log_dirs(home: Option<&Path>, xdg_state: Option<&Path>) -> Vec<PathBuf> {
+    // Absolute only: empty/relative HOME or XDG_STATE_HOME would
+    // resolve against the CWD and discover planted logs there.
+    let home = home.filter(|h| h.is_absolute());
+    let xdg_state = xdg_state.filter(|x| x.is_absolute());
     let mut out = Vec::new();
     if let Some(x) = xdg_state {
         out.push(x.join("crabby"));
@@ -22,51 +26,137 @@ pub fn crabby_log_dirs(home: Option<&Path>, xdg_state: Option<&Path>) -> Vec<Pat
         out.push(h.join(".config/crabby/logs"));
     }
     out.push(PathBuf::from("/var/log/crabby"));
-    out.dedup();
+    // Order-preserving full dedup (dedup() only removed
+    // consecutive duplicates).
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|d| seen.insert(d.clone()));
     out
 }
 
-/// Discover Crabby log files under `dirs` (`.log`/`.txt`, readable).
-/// Returns one source per file; empty when none exist — the caller
-/// adds the honest unavailable placeholder (see `crabby_sources`).
+/// Single-line sanitized display text for labels/details/notes:
+/// a hostile filename (ESC/newline/bidi) cannot forge UI lines
+/// or drive a terminal. The exact path stays in `Source::id`.
+fn clean_display(text: &str, max_chars: usize) -> String {
+    crate::sanitize_log_text(text, max_chars)
+        .chars()
+        .map(|c| {
+            if matches!(c, '\n' | '\t' | '\r') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// Is `path` a readable regular file right now? Metadata first
+/// (a FIFO/device/directory named `*.log` is never opened, so
+/// discovery cannot hang), then an actual open — permission
+/// bits alone do not prove this user can read it. On Unix the
+/// open is non-blocking as a belt against a path swapped for a
+/// FIFO between the metadata check and the open, and the opened
+/// handle is re-checked to be a regular file.
+fn readable_regular_file(path: &Path) -> bool {
+    match std::fs::metadata(path) {
+        Ok(md) if md.is_file() => {}
+        _ => return false,
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0o4000); // O_NONBLOCK
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0004); // O_NONBLOCK
+    }
+    match opts.open(path) {
+        Ok(f) => f.metadata().map(|md| md.is_file()).unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+/// Discover Crabby log files under `dirs` (`.log`/`.txt`).
+/// Returns one source per file; `available` is true only for a
+/// readable regular file. Caps (8,192 entries scanned per
+/// directory, 20 files returned) are disclosed in each returned
+/// source's note when they bite, never silent. Empty when none
+/// exist — the caller adds the honest unavailable placeholder
+/// (see `crabby_sources`).
 pub fn discover_crabby_logs_in(dirs: &[PathBuf]) -> Vec<Source> {
+    const MAX_ENTRIES_PER_DIR: usize = 8192;
+    const MAX_FILES: usize = 20;
     let mut files: Vec<PathBuf> = Vec::new();
+    let mut scan_capped = false;
     for dir in dirs {
         if let Ok(rd) = std::fs::read_dir(dir) {
-            for e in rd.flatten() {
+            let mut examined = 0usize;
+            for entry in rd {
+                if examined >= MAX_ENTRIES_PER_DIR {
+                    scan_capped = true;
+                    break;
+                }
+                examined += 1;
+                let Ok(e) = entry else { continue };
                 let path = e.path();
                 let name = e.file_name().to_string_lossy().to_lowercase();
-                if (name.ends_with(".log") || name.ends_with(".txt"))
-                    && e.file_type().map(|t| t.is_file()).unwrap_or(false)
-                {
-                    files.push(path);
+                if !(name.ends_with(".log") || name.ends_with(".txt")) {
+                    continue;
+                }
+                // Regular files only (symlinks to regular files
+                // count; FIFOs/devices/dirs named *.log do not).
+                // A path whose metadata fails (broken symlink,
+                // race) is listed unavailable rather than hidden.
+                match std::fs::metadata(&path) {
+                    Ok(md) if md.is_file() => files.push(path),
+                    Ok(_) => {}
+                    Err(_) => files.push(path),
                 }
             }
         }
     }
     files.sort();
     files.dedup();
+    let total_found = files.len();
+    let mut notes: Vec<String> = Vec::new();
+    if total_found > MAX_FILES {
+        notes.push(format!(
+            "showing first {MAX_FILES} of {total_found} discovered log files (cap)"
+        ));
+    }
+    if scan_capped {
+        notes.push(format!(
+            "directory scan capped at {MAX_ENTRIES_PER_DIR} entries per directory; some logs may be omitted"
+        ));
+    }
+    let cap_note = notes.join("; ");
     files
         .into_iter()
-        .take(20)
+        .take(MAX_FILES)
         .map(|path| {
             let name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let mut s = Source {
-                id: format!("crabby:{}", path.display()),
-                label: format!("Crabby · {name}"),
-                kind: SourceKind::CrabbyLog,
-                detail: path.display().to_string(),
-                available: true,
-                note: String::new(),
-            };
-            if std::fs::File::open(&path).is_err() {
-                s.available = false;
-                s.note = "not readable by this user".into();
+            let available = readable_regular_file(&path);
+            let mut note = cap_note.clone();
+            if !available {
+                if !note.is_empty() {
+                    note.push_str("; ");
+                }
+                note.push_str("not a readable regular file");
             }
-            s
+            Source {
+                id: format!("crabby:{}", path.display()),
+                label: format!("Crabby · {}", clean_display(&name, 256)),
+                kind: SourceKind::CrabbyLog,
+                detail: clean_display(&path.display().to_string(), 1024),
+                available,
+                note,
+            }
         })
         .collect()
 }
@@ -88,11 +178,11 @@ pub fn crabby_sources() -> Vec<Source> {
         kind: SourceKind::CrabbyLog,
         detail: "none found".into(),
         available: false,
+        // Every directory looked in, not a truncated sample.
         note: format!(
             "looked in {}",
             dirs.iter()
-                .take(3)
-                .map(|d| d.display().to_string())
+                .map(|d| clean_display(&d.display().to_string(), 1024))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
@@ -141,22 +231,36 @@ pub fn provider_rollup(events: &[Event]) -> Vec<ProviderStat> {
 /// Histogram of events over time: `buckets` equal slices between the
 /// oldest and newest sort_key. All-zero when there is nothing (or a
 /// single instant) to plot — the UI labels that honestly.
+///
+/// `buckets` is clamped to `1..=4096` before any allocation, so a
+/// hostile/huge request (e.g. `usize::MAX`) cannot force a giant
+/// allocation; the returned vec is at most 4096 long. Span/offset
+/// math is exact i128, so `i64::MIN`/`i64::MAX` sort_keys cannot
+/// overflow or lose precision.
 pub fn time_histogram(events: &[Event], buckets: usize) -> Vec<usize> {
-    let buckets = buckets.max(1);
-    let mut out = vec![0usize; buckets];
+    const MAX_BUCKETS: usize = 4096;
+    let buckets = buckets.clamp(1, MAX_BUCKETS);
+    // Empty check before allocating the (capped) bucket vec.
     if events.is_empty() {
-        return out;
+        return vec![0usize; buckets];
     }
+    let mut out = vec![0usize; buckets];
     let lo = events.iter().map(|e| e.sort_key).min().unwrap_or(0);
     let hi = events.iter().map(|e| e.sort_key).max().unwrap_or(0);
     if hi <= lo {
         out[buckets - 1] = events.len();
         return out;
     }
-    let span = (hi - lo) as f64;
+    // i128 offsets: exact across the whole i64 range, where f64
+    // span/offset math loses the low bits (adjacent keys near
+    // 2^62 collapsed into one bucket) and saturating_sub lied
+    // about the span at the extremes.
+    let span = hi as i128 - lo as i128;
     for e in events {
-        let i = (((e.sort_key - lo) as f64 / span) * buckets as f64) as usize;
-        out[i.min(buckets - 1)] += 1;
+        let offset = e.sort_key as i128 - lo as i128;
+        let i = (offset * buckets as i128 / span) as usize;
+        let cell = &mut out[i.min(buckets - 1)];
+        *cell = cell.saturating_add(1);
     }
     out
 }
@@ -178,11 +282,13 @@ impl EventSort {
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "newest" | "newest first" => Some(Self::Newest),
-            "oldest" | "oldest first" => Some(Self::Oldest),
-            "severity" => Some(Self::Severity),
-            "provider" => Some(Self::Provider),
+        // Exact writer label only (proof168): saved-views files
+        // carry label(); aliases/casing are not that shape.
+        match s {
+            "Newest first" => Some(Self::Newest),
+            "Oldest first" => Some(Self::Oldest),
+            "Severity" => Some(Self::Severity),
+            "Provider" => Some(Self::Provider),
             _ => None,
         }
     }
@@ -196,6 +302,12 @@ impl EventSort {
     }
 }
 pub fn sort_events(events: &mut [&Event], key: EventSort) {
+    if key == EventSort::Provider {
+        // Cached key: the lowercased provider is computed once
+        // per event, not once per comparison.
+        events.sort_by_cached_key(|e| (e.provider.to_lowercase(), std::cmp::Reverse(e.sort_key)));
+        return;
+    }
     events.sort_by(|a, b| match key {
         EventSort::Newest => b.sort_key.cmp(&a.sort_key).then_with(|| b.id.cmp(&a.id)),
         EventSort::Oldest => a.sort_key.cmp(&b.sort_key).then_with(|| a.id.cmp(&b.id)),
@@ -204,11 +316,7 @@ pub fn sort_events(events: &mut [&Event], key: EventSort) {
             .cmp(&a.level)
             .then_with(|| b.sort_key.cmp(&a.sort_key))
             .then_with(|| b.id.cmp(&a.id)),
-        EventSort::Provider => a
-            .provider
-            .to_lowercase()
-            .cmp(&b.provider.to_lowercase())
-            .then_with(|| b.sort_key.cmp(&a.sort_key)),
+        EventSort::Provider => unreachable!("handled by cached-key sort above"),
     });
 }
 
@@ -245,7 +353,13 @@ pub fn summary_line(events: &[Event]) -> String {
     let top = provider_rollup(events)
         .into_iter()
         .next()
-        .map(|p| format!(" · top provider {} ({})", p.provider, p.total))
+        .map(|p| {
+            format!(
+                " · top provider {} ({})",
+                clean_display(&p.provider, 256),
+                p.total
+            )
+        })
         .unwrap_or_default();
     format!(
         "{} events · {} critical · {} errors · {} warnings{}",
@@ -325,6 +439,28 @@ mod tests {
         assert_eq!(time_histogram(&evs[..1], 4), [0, 0, 0, 1]);
     }
     #[test]
+    fn histogram_caps_buckets_and_saturates_extreme_keys() {
+        let evs = vec![
+            ev(1, i64::MIN, Level::Info, "p", "m"),
+            ev(2, i64::MAX, Level::Info, "p", "m"),
+        ];
+        // usize::MAX buckets: capped, no giant allocation/panic,
+        // and MIN/MAX span/offset math does not overflow.
+        let h = time_histogram(&evs, usize::MAX);
+        assert_eq!(h.len(), 4096);
+        assert_eq!(h.iter().sum::<usize>(), 2);
+        assert_eq!(h[0], 1, "i64::MIN lands in the first bucket");
+        assert_eq!(h[h.len() - 1], 1, "i64::MAX lands in the last bucket");
+        // Empty input with a huge request is likewise capped.
+        let empty = time_histogram(&[], usize::MAX);
+        assert_eq!(empty.len(), 4096);
+        assert!(empty.iter().all(|n| *n == 0));
+        // Zero buckets clamps to one; extremes in one bucket.
+        assert_eq!(time_histogram(&evs, 0), [2]);
+        // Single extreme instant: last bucket, no overflow.
+        assert_eq!(time_histogram(&evs[..1], 4), [0, 0, 0, 1]);
+    }
+    #[test]
     fn sort_orders() {
         let evs = vec![
             ev(1, 10, Level::Info, "zeta", "a"),
@@ -358,5 +494,118 @@ mod tests {
         assert_eq!(summary_line(&[]), "no events loaded");
         let s = summary_line(&[ev(1, 1, Level::Error, "sshd", "x")]);
         assert!(s.contains("1 events") && s.contains("sshd"), "{s}");
+    }
+}
+
+#[cfg(test)]
+mod audit_fix_tests {
+    use super::*;
+
+    fn ev(id: u64, key: i64, level: Level, provider: &str, msg: &str) -> Event {
+        Event {
+            id,
+            time: String::new(),
+            sort_key: key,
+            level,
+            source: "t".into(),
+            provider: provider.into(),
+            pid: None,
+            message: msg.into(),
+            raw: msg.into(),
+        }
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-ev-audit-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn discovery_available_is_readable_regular_file() {
+        let dir = temp_dir("readable");
+        std::fs::write(dir.join("ok.log"), "hello\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            // Symlink to a regular file counts and is readable.
+            symlink(dir.join("ok.log"), dir.join("link.log")).unwrap();
+            // Symlink to a device is not a regular file: excluded.
+            symlink("/dev/null", dir.join("device.log")).unwrap();
+            // Unreadable regular file is listed but unavailable.
+            let secret = dir.join("secret.log");
+            std::fs::write(&secret, "nope\n").unwrap();
+            std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let found = discover_crabby_logs_in(&[dir.clone()]);
+            let by_label = |needle: &str| {
+                found
+                    .iter()
+                    .find(|s| s.label.contains(needle))
+                    .unwrap_or_else(|| panic!("{needle} in {found:?}"))
+            };
+            assert!(by_label("ok.log").available);
+            assert!(by_label("link.log").available);
+            assert!(!found.iter().any(|s| s.label.contains("device.log")));
+            // Root can read regardless of mode bits; only assert
+            // unavailability when this user truly cannot open it.
+            if std::fs::File::open(&secret).is_err() {
+                assert!(!by_label("secret.log").available);
+                assert!(by_label("secret.log").note.contains("not a readable"));
+            }
+            std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovery_sanitizes_filename_and_discloses_cap() {
+        let dir = temp_dir("cap");
+        for i in 0..25 {
+            std::fs::write(dir.join(format!("app{i:02}.log")), "x\n").unwrap();
+        }
+        let found = discover_crabby_logs_in(&[dir.clone()]);
+        assert_eq!(found.len(), 20);
+        assert!(
+            found[0].note.contains("first 20 of 25"),
+            "{}",
+            found[0].note
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir = temp_dir("evilname");
+        std::fs::write(dir.join("evil\u{1b}[31m\nname.log"), "x\n").unwrap();
+        let found = discover_crabby_logs_in(&[dir.clone()]);
+        assert_eq!(found.len(), 1);
+        assert!(!found[0].label.contains('\u{1b}') && !found[0].label.contains('\n'));
+        assert!(!found[0].detail.contains('\u{1b}') && !found[0].detail.contains('\n'));
+        // Exact path remains available in the id for opening.
+        assert!(found[0].id.contains("evil\u{1b}"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn histogram_i128_offsets_exact_at_large_keys() {
+        let base: i64 = 1 << 62;
+        let evs = vec![
+            ev(1, base, Level::Info, "p", "m"),
+            ev(2, base + 1, Level::Info, "p", "m"),
+            ev(3, base + 2, Level::Info, "p", "m"),
+        ];
+        // f64 span/offset math collapsed these adjacent keys.
+        assert_eq!(time_histogram(&evs, 3), [1, 1, 1]);
+    }
+
+    #[test]
+    fn provider_sort_case_insensitive_newest_tiebreak() {
+        let evs = vec![
+            ev(1, 10, Level::Info, "Beta", "a"),
+            ev(2, 30, Level::Info, "alpha", "b"),
+            ev(3, 20, Level::Info, "ALPHA", "c"),
+        ];
+        let mut refs: Vec<&Event> = evs.iter().collect();
+        sort_events(&mut refs, EventSort::Provider);
+        assert_eq!(refs.iter().map(|e| e.id).collect::<Vec<_>>(), [2, 3, 1]);
     }
 }
