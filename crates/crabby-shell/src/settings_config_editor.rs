@@ -1513,6 +1513,100 @@ mod tests {
     }
 
     #[test]
+    fn chief0041_space_before_kind_colon_round_trip() {
+        // Import already tolerates every neighbouring
+        // hand-edit framing: whitespace around `=`, space
+        // after the kind colon for scalars, kind/bool case
+        // variants, and the full kind names. The one gap
+        // left is whitespace before the kind colon itself
+        // (`num : 5`, `str :dark`): the kind token glued to
+        // that space counted corrupt and the setting was
+        // lost — on the wrapper line, silently flipping the
+        // pref back to its default. Space before the colon
+        // is the same unambiguous framing: the kind token is
+        // never data, its internal space in `string list`
+        // is preserved, and the str:/list: payload after the
+        // colon stays byte-exact below.
+        let (tree, skipped) = ConfigTree::import(
+            "appearance.size=num : 5\n\
+             appearance.theme=str :dark\n\
+             appearance.label=str : dark\n\
+             ui.flags=bool\t:false\n\
+             ui.recent=string list :a|b",
+        )
+        .unwrap();
+        assert_eq!(skipped, 0, "space-before-colon lines counted corrupt");
+        assert_eq!(
+            tree.get("appearance.size"),
+            Some(&ConfigValue::Number(5))
+        );
+        assert_eq!(
+            tree.get("appearance.theme"),
+            Some(&ConfigValue::Str("dark".into()))
+        );
+        assert_eq!(
+            tree.get("appearance.label"),
+            Some(&ConfigValue::Str(" dark".into())),
+            "str payload space eaten as framing"
+        );
+        assert_eq!(tree.get("ui.flags"), Some(&ConfigValue::Bool(false)));
+        assert_eq!(
+            tree.get("ui.recent"),
+            Some(&ConfigValue::List(vec!["a".into(), "b".into()]))
+        );
+        // The wrapper kind-prefixed form takes the space
+        // too, abbreviated and full name alike, and a
+        // duplicate wrapper line still counts (first wins).
+        let (settings, skipped) = ConfigEditorSettings::from_text_counted(
+            "config_editor.show_protected=bool :false\n\
+             ui.theme=str:dark",
+        )
+        .unwrap();
+        assert_eq!(skipped, 0, "spaced wrapper line counted corrupt");
+        assert!(!settings.show_protected, "wrapper pref lost to spacing");
+        assert_eq!(
+            settings.tree.get("ui.theme"),
+            Some(&ConfigValue::Str("dark".into()))
+        );
+        let (settings, skipped) = ConfigEditorSettings::from_text_counted(
+            "config_editor.show_protected=boolean : false\n\
+             config_editor.show_protected=bool : true",
+        )
+        .unwrap();
+        assert!(!settings.show_protected, "duplicate wrapper flipped pref");
+        assert_eq!(skipped, 1);
+        // Spacing must not become a bypass: a spaced
+        // duplicate still counts (first wins),
+        // protected/reserved lines with a spaced kind still
+        // refuse, and junk kinds stay corrupt.
+        let (tree, skipped) = ConfigTree::import(
+            "ui.size=num :5\n\
+             ui.size=num :9\n\
+             system.version=num :1\n\
+             config_editor.show_protected.x=bool :true\n\
+             ui.a=n um:5\n\
+             ui.b=numx :5",
+        )
+        .unwrap();
+        assert_eq!(
+            tree.get("ui.size"),
+            Some(&ConfigValue::Number(5)),
+            "spaced duplicate overrode the first value"
+        );
+        assert_eq!(tree.get("system.version"), None);
+        assert_eq!(tree.entries.len(), 1);
+        assert_eq!(skipped, 5);
+        // A junk wrapper kind still counts and leaves the
+        // pref at its default.
+        let (settings, skipped) = ConfigEditorSettings::from_text_counted(
+            "config_editor.show_protected=boolx :false",
+        )
+        .unwrap();
+        assert!(settings.show_protected, "junk wrapper kind applied");
+        assert_eq!(skipped, 1);
+    }
+
+    #[test]
     fn proof8_remove_protected_subtree_empty_still_refused() {
         let mut tree = ConfigTree::default();
         assert!(matches!(
