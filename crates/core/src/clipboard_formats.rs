@@ -583,7 +583,12 @@ pub fn encode_mac_filenames_plist(paths: &[PathBuf]) -> String {
 /// conditional section spelled in the prolog or in content
 /// (where conditional sections cannot legally appear at all)
 /// is stepped over whole, so markup inside one is never the
-/// root, the top array, or an entry. Raw
+/// root, the top array, or an entry. A DOCTYPE spelled in
+/// content — at array level, inside a nested element, or
+/// inside a `<string>` entry — is likewise stepped over
+/// whole, internal subset included, so markup spelled in
+/// its subset is never an entry and never pops the real
+/// nesting or ends a real entry. Raw
 /// CR/CRLF line endings are normalized to LF before the scan
 /// (XML 2.11, applying to character data, CDATA, and entity
 /// values alike); a CR spelled
@@ -779,6 +784,22 @@ pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
             }
             continue;
         }
+        // A DOCTYPE at array level or inside a nested element
+        // is likewise not an element (a DOCTYPE belongs only
+        // in the prolog, and the top-array search already steps
+        // one spelled inside the root over whole): step over it
+        // whole, internal subset included, so a `<string>`
+        // spelled in its subset is not harvested as an entry
+        // and a close tag spelled there does not pop the real
+        // nesting and promote nested strings to entries.
+        match plist_doctype_tail(rest) {
+            None => break, // unterminated DOCTYPE: truncated
+            Some(Some(tail)) => {
+                rest = tail;
+                continue;
+            }
+            Some(None) => {}
+        }
         if open.len() == 1 {
             // `<string>` entries may carry attributes or
             // whitespace (`<string xml:space="preserve">`,
@@ -857,14 +878,32 @@ fn plist_non_element_tail(rest: &str) -> Option<Option<&str>> {
     Some(None)
 }
 
+/// If `rest` opens a DOCTYPE declaration, the markup after
+/// its close, internal subset included: a DOCTYPE belongs
+/// only in the prolog, so one spelled in content declares and
+/// contains nothing a conforming reader acts on, wherever in
+/// the content it appears. `Some(None)` when `rest` opens no
+/// DOCTYPE; `None` on an unterminated declaration (truncated
+/// damage — nothing after it can be trusted to be outside
+/// its subset).
+fn plist_doctype_tail(rest: &str) -> Option<Option<&str>> {
+    match rest.strip_prefix("<!DOCTYPE") {
+        Some(after_name) if after_name.starts_with([' ', '\t', '\r', '\n']) => {}
+        _ => return Some(None),
+    }
+    let end = plist_doctype_end(rest)?;
+    Some(Some(&rest[end + 1..]))
+}
+
 /// Character content of a plist `<string>` element, up to its
 /// `</string>` close, plus the markup after the close. CDATA
 /// sections contribute their content literally (no entity
 /// decoding, and a `</string>` spelled inside one does not end
 /// the entry — some plist writers emit CDATA for filenames
 /// containing `&` or `<`); comments, processing
-/// instructions, and conditional sections spelled inside the
-/// entry (where conditional sections cannot legally appear)
+/// instructions, conditional sections, and DOCTYPE
+/// declarations spelled inside the entry (where neither a
+/// conditional section nor a DOCTYPE can legally appear)
 /// contribute nothing, so a `</string>` inside one does not
 /// end the entry either; other text is
 /// entity-unescaped, expanding the DOCTYPE internal entities
@@ -872,7 +911,7 @@ fn plist_non_element_tail(rest: &str) -> Option<Option<&str>> {
 /// entry whose expansion exceeds its budget comes back empty
 /// (counted skipped by the caller) rather than truncated into
 /// a bogus path. `None` on truncated damage (no close,
-/// unterminated CDATA/comment/PI).
+/// unterminated CDATA/comment/PI/DOCTYPE).
 fn plist_string_content<'a>(
     after: &'a str,
     entities: &PlistEntities,
@@ -915,6 +954,20 @@ fn plist_string_content<'a>(
             let len = plist_bracket_section_len(rest)?;
             rest = &rest[len..];
             continue;
+        }
+        // A DOCTYPE inside the entry is likewise not character
+        // data (a DOCTYPE belongs only in the prolog): step
+        // over it whole, internal subset included, contributing
+        // nothing like a comment, so a `</string>` spelled in
+        // its subset does not end the entry and the fake entry
+        // after it is not harvested.
+        match plist_doctype_tail(rest) {
+            None => return None, // unterminated DOCTYPE
+            Some(Some(tail)) => {
+                rest = tail;
+                continue;
+            }
+            Some(None) => {}
         }
         match plist_non_element_tail(rest) {
             None => return None, // unterminated comment/PI
