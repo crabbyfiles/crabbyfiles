@@ -150,7 +150,7 @@ impl GateDecision {
 
 /// One parsed gate file: the verdict for `child` at `date`/`hour`
 /// (local civil time at the writer).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct FamilyGate {
     pub child: String,
     /// `YYYY-MM-DD`.
@@ -172,6 +172,20 @@ pub struct FamilyGate {
     pub writer_pid: Option<u32>,
     /// Publish time, epoch seconds (v2 only).
     pub updated_epoch_secs: Option<u64>,
+}
+
+impl std::fmt::Debug for FamilyGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Child/category/app/pid are family data; a logged
+        // gate must not disclose them (the pid also targets
+        // the writer).
+        f.debug_struct("FamilyGate")
+            .field("child", &"<redacted>")
+            .field("date", &self.date)
+            .field("hour", &self.hour)
+            .field("decision", &self.decision)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Freshness of a stamped verdict at a reader instant.
@@ -324,6 +338,9 @@ impl GateVerdict {
 /// system): that mismatch must fail closed, not read as
 /// "a different child, no limits apply".
 fn near_match_name(a: &str, b: &str) -> bool {
+    if a.len() > MAX_GATE_NAME_BYTES || b.len() > MAX_GATE_NAME_BYTES {
+        return false;
+    }
     fn fold(s: &str) -> String {
         // Strip combining marks and fold common precomposed
         // Latin letters to their base, so NFC "Renée" and
@@ -333,8 +350,80 @@ fn near_match_name(a: &str, b: &str) -> bool {
         // near-match net.
         let mut out = String::new();
         for c in s.chars().flat_map(|c| c.to_lowercase()) {
+            // Hangul syllable -> jamo, so NFC and jamo-NFD
+            // spellings fold alike.
+            if ('\u{ac00}'..='\u{d7a3}').contains(&c) {
+                let n = c as u32 - 0xac00;
+                out.push(char::from_u32(0x1100 + n / 588).unwrap_or(c));
+                out.push(char::from_u32(0x1161 + (n % 588) / 28).unwrap_or(c));
+                if n % 28 != 0 {
+                    out.push(char::from_u32(0x11a7 + n % 28).unwrap_or(c));
+                }
+                continue;
+            }
             match c {
-                '\u{0300}'..='\u{036f}' => {}
+                '\u{0300}'..='\u{036f}'
+                | '\u{0483}'..='\u{0489}'
+                | '\u{0591}'..='\u{05bd}'
+                | '\u{064b}'..='\u{065f}'
+                | '\u{0670}'
+                | '\u{06d6}'..='\u{06dc}'
+                | '\u{1ab0}'..='\u{1aff}'
+                | '\u{1dc0}'..='\u{1dff}'
+                | '\u{20d0}'..='\u{20ff}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{fe20}'..='\u{fe2f}' => {}
+                // Latin Extended precomposed (macron/breve/
+                // ogonek/ring/cedilla/caron families).
+                'ā' | 'ă' | 'ą' | 'ǎ' | 'ȁ' | 'ȃ' | 'ạ' | 'ả' | 'ấ' | 'ầ' | 'ẩ' | 'ẫ' | 'ậ'
+                | 'ắ' | 'ằ' | 'ẳ' | 'ẵ' | 'ặ' => out.push('a'),
+                'ć' | 'ĉ' | 'ċ' | 'č' => out.push('c'),
+                'ď' => out.push('d'),
+                'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' | 'ȅ' | 'ȇ' | 'ẹ' | 'ẻ' | 'ẽ' | 'ế' | 'ề' | 'ể'
+                | 'ễ' | 'ệ' => out.push('e'),
+                'ĝ' | 'ğ' | 'ġ' | 'ģ' => out.push('g'),
+                'ĥ' | 'ȟ' => out.push('h'),
+                'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' | 'ǐ' | 'ȉ' | 'ȋ' | 'ị' | 'ỉ' => {
+                    out.push('i')
+                }
+                'ĵ' => out.push('j'),
+                'ķ' => out.push('k'),
+                'ĺ' | 'ļ' | 'ľ' => out.push('l'),
+                'ń' | 'ņ' | 'ň' => out.push('n'),
+                'ō' | 'ŏ' | 'ő' | 'ǒ' | 'ȍ' | 'ȏ' | 'ọ' | 'ỏ' | 'ố' | 'ồ' | 'ổ' | 'ỗ' | 'ộ'
+                | 'ớ' | 'ờ' | 'ở' | 'ỡ' | 'ợ' => out.push('o'),
+                'ŕ' | 'ŗ' | 'ř' | 'ȑ' | 'ȓ' => out.push('r'),
+                'ś' | 'ŝ' | 'ş' | 'š' | 'ș' => out.push('s'),
+                'ţ' | 'ť' | 'ț' => out.push('t'),
+                'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' | 'ǔ' | 'ȕ' | 'ȗ' | 'ụ' | 'ủ' | 'ứ' | 'ừ'
+                | 'ử' | 'ữ' | 'ự' => out.push('u'),
+                'ŵ' => out.push('w'),
+                'ŷ' | 'ỵ' | 'ỷ' | 'ỹ' => out.push('y'),
+                'ź' | 'ż' | 'ž' => out.push('z'),
+                // Greek tonos/dialytika precomposed.
+                'ά' => out.push('α'),
+                'έ' => out.push('ε'),
+                'ή' => out.push('η'),
+                'ί' | 'ϊ' | 'ΐ' => out.push('ι'),
+                'ό' => out.push('ο'),
+                'ύ' | 'ϋ' | 'ΰ' => out.push('υ'),
+                'ώ' => out.push('ω'),
+                // Cyrillic precomposed.
+                'й' => out.push('и'),
+                'ё' => out.push('е'),
+                'ў' => out.push('у'),
+                'ї' => out.push('і'),
+                'є' => out.push('е'),
+                'ґ' => out.push('г'),
+                '’' | '‘' | 'ʼ' => out.push('\''),
+                'ﬀ' => out.push_str("ff"),
+                'ﬁ' => out.push_str("fi"),
+                'ﬂ' => out.push_str("fl"),
+                'ﬃ' => out.push_str("ffi"),
+                'ﬄ' => out.push_str("ffl"),
+                // Fullwidth ASCII folds to ASCII.
+                '\u{ff01}'..='\u{ff5e}' => out.push(char::from_u32(c as u32 - 0xfee0).unwrap_or(c)),
+                '\u{3000}' => out.push(' '),
                 'à'..='å' => out.push('a'),
                 'è'..='ë' => out.push('e'),
                 'ì'..='ï' => out.push('i'),
@@ -354,7 +443,13 @@ fn near_match_name(a: &str, b: &str) -> bool {
         }
         out
     }
-    a != b && fold(a) == fold(b)
+    fn squeeze(s: &str) -> String {
+        // Double-space / hyphen-vs-space spellings of one
+        // name are the same child for the fail-closed net.
+        let folded = fold(s).replace('-', " ");
+        folded.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+    a != b && squeeze(a) == squeeze(b)
 }
 
 impl FamilyGate {
@@ -391,7 +486,7 @@ impl FamilyGate {
         // broken reader, not "a different child" or "stale but
         // harmless": fail closed instead of passing as
         // NoProfile / stale-allowed.
-        if !valid_name(child) {
+        if !valid_name(child) || self.child.len() > MAX_GATE_NAME_BYTES {
             return GateVerdict::Stale { was_blocking: true };
         }
         if child != self.child {
@@ -407,16 +502,11 @@ impl FamilyGate {
             return GateVerdict::Stale { was_blocking: true };
         }
         if date != self.date || hour != self.hour {
-            // A no-profile verdict for another date/hour says
-            // nothing about now (a profile may have been created
-            // since): stale no-profile fails closed, like the
-            // unrefreshed-stamp rule in `evaluate_at`.
-            if self.decision == GateDecision::NoProfile {
-                return GateVerdict::Stale { was_blocking: true };
-            }
-            return GateVerdict::Stale {
-                was_blocking: self.decision.is_blocking(),
-            };
+            // Any verdict for another date/hour is unrefreshed:
+            // an `allowed` stamped before the bedtime hour (or
+            // a no-profile before a profile was created) says
+            // nothing about now and must not lift limits.
+            return GateVerdict::Stale { was_blocking: true };
         }
         match self.decision {
             GateDecision::Allowed => GateVerdict::Allowed {
@@ -444,7 +534,12 @@ impl FamilyGate {
     /// (bedtime, screen time, category, corrupt state) refuse
     /// every app; another child's verdict never refuses.
     pub fn evaluate_launch(&self, child: &str, date: &str, hour: u8, app: &str) -> GateVerdict {
-        if !valid_name(child) {
+        // Invalid launch identity is unknown whoever the
+        // gate is for: NoProfile must not wave it through.
+        if !valid_app(app) || app == "none" {
+            return GateVerdict::UnknownApp;
+        }
+        if !valid_name(child) || self.child.len() > MAX_GATE_NAME_BYTES {
             return GateVerdict::Stale { was_blocking: true };
         }
         if child != self.child {
@@ -466,17 +561,11 @@ impl FamilyGate {
             // and a launch block may have been in effect. A
             // stale exact-app `allowed` does not block (the
             // date/hour rule `evaluate` already applies).
-            let was_blocking = match self.decision {
-                // Stale no-profile: a profile may exist now.
-                GateDecision::NoProfile => true,
-                // An unchecked app (different, none, or legacy)
-                // was UnknownApp when fresh; going stale must
-                // not turn that refusal into a pass. Only a
-                // stale exact-app allowed does not block.
-                GateDecision::Allowed => !checked_this_app,
-                GateDecision::AppNotAllowed => true,
-                decision => decision.is_launch_blocking(),
-            };
+            // Every stale verdict blocks launch, exact-app
+            // allowed included: limits may have tightened at
+            // the hour boundary the snapshot predates.
+            let was_blocking = true;
+            let _ = checked_this_app;
             return GateVerdict::Stale { was_blocking };
         }
         match self.decision {
@@ -570,12 +659,24 @@ impl FamilyGate {
         }
         // `None` must not disable the staleness guard on the
         // enforcement path: it means the default cap.
-        if self
-            .freshness_at(
-                now_epoch_secs,
-                Some(max_age_secs.unwrap_or(MAX_FAMILY_GATE_AGE_SECS)),
-            )
-            .unrefreshed()
+        let freshness = self.freshness_at(
+            now_epoch_secs,
+            Some(
+                max_age_secs
+                    .unwrap_or(MAX_FAMILY_GATE_AGE_SECS)
+                    .min(MAX_FAMILY_GATE_AGE_SECS),
+            ),
+        );
+        // Legacy (unstamped) and writer-gone snapshots cannot
+        // lift limits: a downgraded v1 `allowed` or a killed
+        // writer must not freeze permission. Blocking
+        // verdicts keep their verdict either way.
+        if freshness.unrefreshed()
+            || (matches!(freshness, GateFreshness::Legacy)
+                && matches!(
+                    verdict,
+                    GateVerdict::Allowed { .. } | GateVerdict::NoProfile
+                ))
         {
             return GateVerdict::Stale { was_blocking: true };
         }
@@ -598,12 +699,24 @@ impl FamilyGate {
         if child != self.child {
             return verdict;
         }
-        if self
-            .freshness_at(
-                now_epoch_secs,
-                Some(max_age_secs.unwrap_or(MAX_FAMILY_GATE_AGE_SECS)),
-            )
-            .unrefreshed()
+        let freshness = self.freshness_at(
+            now_epoch_secs,
+            Some(
+                max_age_secs
+                    .unwrap_or(MAX_FAMILY_GATE_AGE_SECS)
+                    .min(MAX_FAMILY_GATE_AGE_SECS),
+            ),
+        );
+        // Legacy (unstamped) and writer-gone snapshots cannot
+        // lift limits: a downgraded v1 `allowed` or a killed
+        // writer must not freeze permission. Blocking
+        // verdicts keep their verdict either way.
+        if freshness.unrefreshed()
+            || (matches!(freshness, GateFreshness::Legacy)
+                && matches!(
+                    verdict,
+                    GateVerdict::Allowed { .. } | GateVerdict::NoProfile
+                ))
         {
             return GateVerdict::Stale { was_blocking: true };
         }
@@ -627,8 +740,44 @@ impl FamilyGate {
         category: Option<&str>,
     ) -> GateVerdict {
         let verdict = self.evaluate_launch(child, date, hour, app);
-        if matches!(verdict, GateVerdict::Allowed { .. })
-            && self.category.is_some()
+        // An unchecked category passes nothing: gate `none`
+        // vs a categorized launch is as unknown as a
+        // different checked category, on stale passes too.
+        if matches!(
+            verdict,
+            GateVerdict::Allowed { .. }
+                | GateVerdict::Stale {
+                    was_blocking: false
+                }
+        ) && category != self.category.as_deref()
+        {
+            return GateVerdict::UnknownCategory;
+        }
+        verdict
+    }
+
+    /// [`Self::evaluate_launch_category`] plus stamp
+    /// freshness, so category-aware callers get the same
+    /// fail-closed unrefreshed rule as `evaluate_launch_at`.
+    pub fn evaluate_launch_category_at(
+        &self,
+        child: &str,
+        date: &str,
+        hour: u8,
+        app: &str,
+        category: Option<&str>,
+        now_epoch_secs: i64,
+        max_age_secs: Option<u64>,
+    ) -> GateVerdict {
+        let verdict = self.evaluate_launch_at(child, date, hour, app, now_epoch_secs, max_age_secs);
+        if child == self.child
+            && matches!(
+                verdict,
+                GateVerdict::Allowed { .. }
+                    | GateVerdict::Stale {
+                        was_blocking: false
+                    }
+            )
             && category != self.category.as_deref()
         {
             return GateVerdict::UnknownCategory;
@@ -712,9 +861,9 @@ impl std::fmt::Display for FamilyGateError {
 impl std::error::Error for FamilyGateError {}
 
 fn valid_name(name: &str) -> bool {
-    !name.is_empty()
+    name.len() <= MAX_GATE_NAME_BYTES
+        && !name.is_empty()
         && name.trim() == name
-        && name.len() <= MAX_GATE_NAME_BYTES
         && !name
             .chars()
             .any(|c| c.is_control() || crate::is_format_spoof(c))
@@ -725,9 +874,9 @@ fn valid_name(name: &str) -> bool {
 /// (tab/newline included, keeping the line format safe). The
 /// reserved `none` is handled by the caller, not here.
 fn valid_app(app: &str) -> bool {
-    !app.is_empty()
+    app.len() <= MAX_GATE_APP_BYTES
+        && !app.is_empty()
         && app.trim() == app
-        && app.len() <= MAX_GATE_APP_BYTES
         && !app
             .chars()
             .any(|c| c.is_control() || crate::is_format_spoof(c))
@@ -956,33 +1105,56 @@ pub fn load_family_gate(path: &Path) -> std::io::Result<FamilyGate> {
     // check cannot see. Owner is not pinned: the greeter
     // reads a child-owned gate as a different uid.
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
+    let parent_uid = {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let parent_ok = std::fs::symlink_metadata(parent)
-            .is_ok_and(|pmd| pmd.is_dir() && pmd.permissions().mode() & 0o022 == 0);
-        if !parent_ok {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "family gate parent directory is a symlink or writable by others",
-            ));
+        // Every ancestor, not just the parent: a symlinked or
+        // writable grandparent redirects/replaces the whole
+        // subtree the parent check inspected. Sticky
+        // other-writable ancestors (/tmp) are the one
+        // exception: entries there cannot be replaced by
+        // non-owners.
+        let mut prefix = std::path::PathBuf::new();
+        let mut parent_uid = None;
+        for component in parent.components() {
+            prefix.push(component.as_os_str());
+            let md = std::fs::symlink_metadata(&prefix).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "family gate ancestor is unreadable",
+                )
+            })?;
+            let mode = md.permissions().mode();
+            let writable = mode & 0o022 != 0 && mode & 0o1000 == 0;
+            if !md.is_dir() || writable {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "family gate ancestor is a symlink or writable by others",
+                ));
+            }
+            parent_uid = Some(md.uid());
         }
-    }
+        parent_uid
+    };
     let file = options.open(path)?;
     let metadata = file.metadata()?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        // The writer publishes 0600. A group/world-writable
-        // gate file is forgeable by others (a child could
-        // write their own `allowed`), so refuse it whole.
-        if metadata.permissions().mode() & 0o022 != 0 {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // The writer publishes 0600: any group/world access
+        // leaks the child/schedule/pid, and write access is
+        // forgeable. The file must also belong to the parent
+        // directory's owner, or a planted file in a trusted
+        // directory reads as the writer's verdict.
+        if metadata.permissions().mode() & 0o077 != 0
+            || parent_uid.is_some_and(|uid| uid != metadata.uid())
+        {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "family gate file is group/world-writable",
+                "family gate file is not owner-only or not parent-owned",
             ));
         }
     }
@@ -1307,17 +1479,12 @@ mod tests {
             allowed.evaluate("family", "2026-12-18", 21),
             GateVerdict::NoProfile
         );
-        // Stale allowed does not block.
+        // Stale allowed blocks: it predates the current hour.
         for (date, hour) in [("2026-12-17", 21), ("2026-12-18", 20), ("2026-12-19", 0)] {
             let v = allowed.evaluate("roshan", date, hour);
-            assert_eq!(
-                v,
-                GateVerdict::Stale {
-                    was_blocking: false
-                }
-            );
-            assert!(!v.blocks_login());
-            assert_eq!(v.reason(), None);
+            assert_eq!(v, GateVerdict::Stale { was_blocking: true });
+            assert!(v.blocks_login());
+            assert!(v.reason().is_some());
         }
 
         for (token, category, decision) in [
@@ -1492,7 +1659,7 @@ mod tests {
             g.evaluate_at("family", "2026-12-18", 21, 2_000_000, Some(600)),
             GateVerdict::NoProfile
         );
-        // Legacy v1 keeps date/hour semantics at any epoch.
+        // Legacy v1 cannot lift limits at any epoch.
         let legacy = parse_family_gate(&valid("allowed", "45", "none")).unwrap();
         assert_eq!(
             legacy.freshness_at(2_000_000, Some(600)),
@@ -1500,9 +1667,7 @@ mod tests {
         );
         assert_eq!(
             legacy.evaluate_at("roshan", "2026-12-18", 21, 2_000_000, Some(600)),
-            GateVerdict::Allowed {
-                remaining_mins: Some(45)
-            }
+            GateVerdict::Stale { was_blocking: true }
         );
     }
 
@@ -1655,15 +1820,10 @@ mod tests {
         let stale = refused.evaluate_launch("roshan", "2026-12-18", 22, "Paint");
         assert_eq!(stale, GateVerdict::Stale { was_blocking: true });
         assert!(stale.blocks_launch());
-        // Stale exact-app allowed still does not block launch.
+        // Stale exact-app allowed blocks launch too.
         let allowed = parse_family_gate(&v3_text("allowed", "45", "none", "Paint")).unwrap();
         let stale = allowed.evaluate_launch("roshan", "2026-12-18", 22, "Paint");
-        assert_eq!(
-            stale,
-            GateVerdict::Stale {
-                was_blocking: false
-            }
-        );
+        assert_eq!(stale, GateVerdict::Stale { was_blocking: true });
 
         // Same-child no-profile with an unrefreshed stamp fails
         // closed (a profile may have been created since); a
@@ -1780,7 +1940,7 @@ mod tests {
                 "writable gate refused"
             );
             std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o640)).unwrap();
-            assert!(load_family_gate(&writable).is_ok(), "0600/0640 gate loads");
+            assert!(load_family_gate(&writable).is_err(), "0640 gate refused");
         }
 
         let fifo = dir.join("gate-fifo");
@@ -2030,5 +2190,41 @@ mod auth4_tests {
             g.evaluate_launch_category("Renée", "2026-12-18", 21, "Paint", Some("games")),
             GateVerdict::Allowed { .. }
         ));
+    }
+}
+
+#[cfg(test)]
+mod auth5_tests {
+    use super::*;
+    #[test]
+    fn auth5_legacy_stale_category_and_near_match_fail_closed() {
+        let legacy = parse_family_gate(
+            "crabby-family-gate 1\nchild\tMāori\ndate\t2026-12-18\nhour\t21\ndecision\tallowed\nremaining-mins\t45\ncategory\tnone\n",
+        )
+        .unwrap();
+        // Legacy allowed cannot lift limits on enforcement path.
+        assert!(legacy
+            .evaluate_at("Māori", "2026-12-18", 21, 2_000_000, Some(u64::MAX))
+            .blocks_login());
+        // NFD spelling is a near match, not a different child.
+        assert!(legacy
+            .evaluate("Ma\u{304}ori", "2026-12-18", 21)
+            .blocks_login());
+        // Stale allowed blocks at the next hour.
+        assert!(legacy.evaluate("Māori", "2026-12-18", 22).blocks_login());
+        // Unchecked category / invalid app do not pass.
+        let stamped = parse_family_gate(
+            "crabby-family-gate 3\nchild\troshan\ndate\t2026-12-18\nhour\t21\ndecision\tallowed\nremaining-mins\t45\ncategory\tnone\napp\tPaint\nwriter-pid\t1\nupdated-epoch-secs\t1000000\n",
+        )
+        .unwrap();
+        assert_eq!(
+            stamped.evaluate_launch_category("roshan", "2026-12-18", 21, "Paint", Some("games")),
+            GateVerdict::UnknownCategory
+        );
+        assert_eq!(
+            stamped.evaluate_launch("family", "2026-12-18", 21, ""),
+            GateVerdict::UnknownApp
+        );
+        assert!(!format!("{stamped:?}").contains("roshan"));
     }
 }

@@ -89,26 +89,17 @@ pub fn base64url_decode(text: &str) -> Result<Vec<u8>, PasskeyError> {
     if text.len() > MAX_BASE64URL_LEN {
         return Err(PasskeyError::Malformed("base64url input too long".into()));
     }
-    // Padding, when present, must be exactly the canonical count:
-    // accepting arbitrary trailing '=' lets two different strings
-    // decode to the same credential id / challenge.
-    let padding = text.len() - text.trim_end_matches('=').len();
-    let cleaned = text.trim_end_matches('=');
-    let canonical_padding = match cleaned.len() % 4 {
-        0 => 0,
-        2 => 2,
-        3 => 1,
-        _ => return Err(PasskeyError::Malformed("base64url length mod 4 = 1".into())),
-    };
-    if padding != 0 && padding != canonical_padding {
+    // WebAuthn JSON is unpadded base64url: accepting both
+    // `Zg` and `Zg==` gives one byte string two accepted
+    // encodings, which string-keyed stores see as two ids.
+    if text.contains('=') {
         return Err(PasskeyError::Malformed(
-            "base64url padding is not canonical".into(),
+            "base64url padding is not accepted".into(),
         ));
     }
-    if cleaned.contains('=') {
-        return Err(PasskeyError::Malformed(
-            "base64url padding in middle of input".into(),
-        ));
+    let cleaned = text;
+    if cleaned.len() % 4 == 1 {
+        return Err(PasskeyError::Malformed("base64url length mod 4 = 1".into()));
     }
     let mut values = Vec::with_capacity(cleaned.len());
     for c in cleaned.bytes() {
@@ -423,11 +414,53 @@ impl RelyingParty {
             "cloudfront.net",
             "firebaseapp.com",
             "web.app",
+            "blogspot.com",
+            "run.app",
+            "githubusercontent.com",
+            "gitlab-pages.io",
+            "bitbucket.io",
+            "sourceforge.io",
+            "herokuapp.com",
+            "azureedge.net",
+            "cloudapp.net",
+            "trafficmanager.net",
+            "firebaseio.com",
+            "supabase.co",
+            "fly.dev",
+            "railway.app",
+            "render.com",
+            "deta.app",
+            "glitch.me",
+            "repl.co",
+            "replit.app",
+            "ngrok.io",
+            "trycloudflare.com",
         ];
         if PUBLIC_SUFFIXES.contains(&id.as_str()) {
             return Err(PasskeyError::Validation(
                 "RP id must be a registrable domain, not a public suffix".into(),
             ));
+        }
+        // Reserved TLDs (RFC 2606/6761) are not registrable
+        // RP ids; foo.localhost/example.test scope-match
+        // tenants that do not exist as one principal.
+        if id != "localhost"
+            && matches!(
+                labels.last().copied(),
+                Some(
+                    "local"
+                        | "test"
+                        | "invalid"
+                        | "onion"
+                        | "localhost"
+                        | "internal"
+                        | "home"
+                        | "corp"
+                        | "lan"
+                )
+            )
+        {
+            return Err(PasskeyError::Validation("RP id uses a reserved TLD".into()));
         }
         if id != "localhost" && (labels.len() < 2 || !tld_ok) {
             return Err(PasskeyError::Validation(
@@ -540,6 +573,30 @@ fn validate_challenge(challenge: &[u8]) -> PasskeyResult<()> {
             "challenge is constant; it must come from a CSPRNG".into(),
         ));
     }
+    // Sequential / arithmetic / short-period challenges are
+    // predictable however long they are: a CSPRNG output
+    // does not look like 0,1,2,... or ABABAB...
+    let diff = challenge[1].wrapping_sub(challenge[0]);
+    if challenge
+        .windows(2)
+        .all(|w| w[1].wrapping_sub(w[0]) == diff)
+    {
+        return Err(PasskeyError::Validation(
+            "challenge is sequential; it must come from a CSPRNG".into(),
+        ));
+    }
+    for period in 1..=8usize {
+        if challenge.len() >= period * 4
+            && challenge
+                .iter()
+                .enumerate()
+                .all(|(i, b)| *b == challenge[i % period])
+        {
+            return Err(PasskeyError::Validation(
+                "challenge is periodic; it must come from a CSPRNG".into(),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -556,6 +613,7 @@ fn validate_display_name(name: &str, what: &str) -> PasskeyResult<()> {
     if name.trim() != name
         || name.contains("  ")
         || name.trim().is_empty()
+        || !name.chars().any(|c| c.is_alphanumeric())
         || name
             .chars()
             .any(|c| c.is_control() || crate::is_format_spoof(c))
@@ -563,6 +621,26 @@ fn validate_display_name(name: &str, what: &str) -> PasskeyResult<()> {
         return Err(PasskeyError::Validation(format!(
             "{what} must be 1..={MAX_NAME_LEN} bytes without control/format characters"
         )));
+    }
+    Ok(())
+}
+
+fn validate_user_id(user_id: &[u8]) -> PasskeyResult<()> {
+    // Opaque handle, not an email/PII and not control text:
+    // discoverable credentials store it on the authenticator.
+    if user_id.is_empty()
+        || user_id.len() > 64
+        || std::str::from_utf8(user_id).is_ok_and(|s| {
+            // Email-shaped PII, not binary opaque handles
+            // (which may legitimately contain low bytes).
+            s.split_once('@')
+                .is_some_and(|(local, domain)| !local.is_empty() && domain.contains('.'))
+                || s.chars().any(crate::is_format_spoof)
+        })
+    {
+        return Err(PasskeyError::Validation(
+            "user id must be 1..=64 opaque bytes (not an email)".into(),
+        ));
     }
     Ok(())
 }
@@ -612,7 +690,7 @@ fn validate_timeout(timeout_ms: u64) -> PasskeyResult<()> {
 }
 
 /// Registration ceremony options (WebAuthn §5.4), validated.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CreationOptions {
     pub rp: RelyingParty,
     pub user_id: Vec<u8>,
@@ -630,6 +708,16 @@ pub struct CreationOptions {
     pub exclude_credentials: Vec<CredentialDescriptor>,
 }
 
+impl std::fmt::Debug for CreationOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreationOptions")
+            .field("rp_id", &self.rp.id)
+            .field("user_id", &"<redacted>")
+            .field("challenge", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
 impl CreationOptions {
     pub fn new(
         rp: RelyingParty,
@@ -637,6 +725,9 @@ impl CreationOptions {
         user_name: &str,
         challenge: Vec<u8>,
     ) -> PasskeyResult<Self> {
+        if user_name.len() > MAX_NAME_LEN {
+            return Err(PasskeyError::Validation("user name too long".into()));
+        }
         let opts = Self {
             rp,
             user_id,
@@ -658,11 +749,7 @@ impl CreationOptions {
         self.rp.validate()?;
         validate_challenge(&self.challenge)?;
         validate_timeout(self.timeout_ms)?;
-        if self.user_id.is_empty() || self.user_id.len() > 64 {
-            return Err(PasskeyError::Validation(
-                "user id must be 1..=64 bytes (opaque, not an email)".into(),
-            ));
-        }
+        validate_user_id(&self.user_id)?;
         validate_display_name(&self.user_name, "user name")?;
         validate_display_name(&self.user_display_name, "user display name")?;
         if self.algorithms.is_empty() || self.algorithms.len() > 8 {
@@ -686,7 +773,7 @@ impl CreationOptions {
 /// Authentication ceremony options (WebAuthn §5.5), validated.
 /// An empty `allow_credentials` means discoverable-credential
 /// (usernameless) flow.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RequestOptions {
     pub rp_id: String,
     pub challenge: Vec<u8>,
@@ -695,8 +782,20 @@ pub struct RequestOptions {
     pub allow_credentials: Vec<CredentialDescriptor>,
 }
 
+impl std::fmt::Debug for RequestOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestOptions")
+            .field("rp_id", &self.rp_id)
+            .field("challenge", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
 impl RequestOptions {
     pub fn new(rp_id: &str, challenge: Vec<u8>) -> PasskeyResult<Self> {
+        if rp_id.len() > 253 {
+            return Err(PasskeyError::Validation("RP id length".into()));
+        }
         let opts = Self {
             rp_id: rp_id.to_string(),
             challenge,
@@ -1022,9 +1121,57 @@ pub fn parse_cose_public_key(bytes: &[u8]) -> PasskeyResult<(CosePublicKey, usiz
                     "COSE OKP curve is not Ed25519".into(),
                 ));
             }
-            CosePublicKey::Okp {
-                x: fixed32(neg2, "OKP x")?,
+            let x = fixed32(neg2, "OKP x")?;
+            // Reject small-order and non-canonical (y >= p)
+            // encodings at registration: assertions under a
+            // small-order key are forgeable with a lax
+            // verifier, and non-canonical forms are not
+            // authenticator output.
+            const SMALL_ORDER: [[u8; 32]; 7] = [
+                [0; 32],
+                [
+                    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0,
+                ],
+                [
+                    0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                    0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+                ],
+                [
+                    0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                    0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+                ],
+                [
+                    0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                    0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+                ],
+                [
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
+                ],
+                [
+                    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
+                ],
+            ];
+            let mut y = x;
+            y[31] &= 0x7f;
+            // p = 2^255 - 19, little-endian.
+            let mut p = [0xffu8; 32];
+            p[0] = 0xed;
+            p[31] = 0x7f;
+            let non_canonical = y.iter().rev().cmp(p.iter().rev()) != std::cmp::Ordering::Less;
+            if SMALL_ORDER.contains(&x) || non_canonical {
+                return Err(PasskeyError::Malformed(
+                    "COSE OKP key is small-order or non-canonical".into(),
+                ));
             }
+            CosePublicKey::Okp { x }
         }
         Some(3) => {
             if neg3.is_some() {
@@ -1034,8 +1181,21 @@ pub fn parse_cose_public_key(bytes: &[u8]) -> PasskeyResult<(CosePublicKey, usiz
             }
             let n = neg1.ok_or_else(|| PasskeyError::Malformed("COSE RSA n missing".into()))?;
             let e = neg2.ok_or_else(|| PasskeyError::Malformed("COSE RSA e missing".into()))?;
-            // 2048..=4096-bit modulus, odd, small odd exponent >= 3.
-            if !(256..=512).contains(&n.len()) || n[0] == 0 || n[n.len() - 1] & 1 == 0 {
+            // 2048..=4096-bit modulus (top bit set, so the
+            // length is the bit length), odd, small odd
+            // exponent >= 3, and no small factor: a modulus
+            // with a factor <= 1000 is factorable from the
+            // public key alone.
+            let small_factor = (3..=1000u32).step_by(2).any(|prime| {
+                n.iter()
+                    .fold(0u32, |acc, b| (acc * 256 + u32::from(*b)) % prime)
+                    == 0
+            });
+            if !(256..=512).contains(&n.len())
+                || n[0] & 0x80 == 0
+                || n[n.len() - 1] & 1 == 0
+                || small_factor
+            {
                 return Err(PasskeyError::Malformed(
                     "COSE RSA modulus implausible".into(),
                 ));
@@ -1778,12 +1938,15 @@ impl RegisteredPasskey {
     }
     /// Short human-checkable form for settings UI.
     pub fn short_id(&self) -> String {
-        let full = self.credential_id_base64url();
-        if full.len() <= 12 {
-            full
-        } else {
-            format!("{}…{}", &full[..8], &full[full.len() - 4..])
+        // Encode only the shown slices: a hostile restored
+        // credential id must not allocate its whole base64
+        // form for a settings/log line (Debug calls this).
+        if self.credential_id.len() <= 9 {
+            return self.credential_id_base64url();
         }
+        let head = base64url_encode(&self.credential_id[..6]);
+        let tail = base64url_encode(&self.credential_id[self.credential_id.len() - 6..]);
+        format!("{head}…{tail}")
     }
 }
 
@@ -1798,7 +1961,33 @@ pub enum SignCountVerdict {
     PossibleClone { previous: u32, presented: u32 },
 }
 
-#[derive(Clone, Debug, Default)]
+fn fold_user_name(name: &str) -> String {
+    // Case/combining-insensitive identity comparison:
+    // composed vs decomposed or Alice vs alice must not be
+    // two accounts that render as one on the same RP.
+    let mut out = String::new();
+    for c in name.chars().flat_map(|c| c.to_lowercase()) {
+        match c {
+            '\u{0300}'..='\u{036f}'
+            | '\u{1ab0}'..='\u{1aff}'
+            | '\u{1dc0}'..='\u{1dff}'
+            | '\u{fe20}'..='\u{fe2f}' => {}
+            'à'..='å' | 'ā' | 'ă' | 'ą' => out.push('a'),
+            'è'..='ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => out.push('e'),
+            'ì'..='ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => out.push('i'),
+            'ò'..='ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => out.push('o'),
+            'ù'..='ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => out.push('u'),
+            'ý' | 'ÿ' | 'ŷ' => out.push('y'),
+            'ñ' | 'ń' | 'ņ' | 'ň' => out.push('n'),
+            'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => out.push('c'),
+            'ß' => out.push_str("ss"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+#[derive(Debug, Default)]
 pub struct PasskeyRegistry {
     credentials: Vec<RegisteredPasskey>,
 }
@@ -1843,11 +2032,7 @@ impl PasskeyRegistry {
                 "initial sign counter is exhausted".into(),
             ));
         }
-        if credential.user_id.is_empty() || credential.user_id.len() > 64 {
-            return Err(PasskeyError::Validation(
-                "credential user id must be 1..=64 bytes".into(),
-            ));
-        }
+        validate_user_id(&credential.user_id)?;
         // The stored key must parse exactly and match the
         // claimed algorithm, or assertions could be verified
         // against different key material than was registered.
@@ -1913,14 +2098,15 @@ impl PasskeyRegistry {
             if existing.rp_id == credential.rp_id
                 && ((existing.user_id == credential.user_id
                     && existing.user_name != credential.user_name)
-                    || (existing.user_name == credential.user_name
+                    || (fold_user_name(&existing.user_name)
+                        == fold_user_name(&credential.user_name)
                         && existing.user_id != credential.user_id))
             {
                 return Err(PasskeyError::Validation(
                     "user id/name mapping conflicts with a registered credential".into(),
                 ));
             }
-            if existing.short_id() == credential.short_id() {
+            if existing.rp_id == credential.rp_id && existing.short_id() == credential.short_id() {
                 return Err(PasskeyError::Validation(
                     "credential short id collides with a registered credential".into(),
                 ));
@@ -2140,6 +2326,10 @@ impl Drop for Ceremony {
             id.clear();
         }
         self.user_id.clear();
+        // SAFETY: uniquely borrowed bytes.
+        for b in unsafe { self.user_name.as_bytes_mut() } {
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
         self.user_name.clear();
     }
 }
@@ -2183,9 +2373,9 @@ impl Ceremony {
                 "attestation statement verification",
             ));
         }
-        if now_unix < 0 {
+        if !(0..=253_402_300_799).contains(&now_unix) {
             return Err(PasskeyError::Validation(
-                "ceremony issue time is negative".into(),
+                "ceremony issue time is out of range".into(),
             ));
         }
         Ok(Self {
@@ -2225,17 +2415,13 @@ impl Ceremony {
             name: "x".into(),
         };
         let expected_origins = validate_expected_origins(&rp, expected_origins)?;
-        if now_unix < 0 {
+        if !(0..=253_402_300_799).contains(&now_unix) {
             return Err(PasskeyError::Validation(
-                "ceremony issue time is negative".into(),
+                "ceremony issue time is out of range".into(),
             ));
         }
         if let Some(user_id) = expected_user_id {
-            if user_id.is_empty() || user_id.len() > 64 {
-                return Err(PasskeyError::Validation(
-                    "expected user id must be 1..=64 bytes".into(),
-                ));
-            }
+            validate_user_id(user_id)?;
         }
         Ok(Self {
             kind: CeremonyType::Get,
@@ -2269,6 +2455,18 @@ impl Ceremony {
     pub fn state(&self) -> CeremonyState {
         self.state
     }
+    /// State at `now_unix`, expiring (and wiping) a live
+    /// ceremony whose timeout has passed instead of
+    /// reporting it awaiting forever.
+    pub fn state_at(&mut self, now_unix: i64) -> CeremonyState {
+        if matches!(
+            self.state,
+            CeremonyState::ChallengeIssued | CeremonyState::AwaitingAuthenticator
+        ) {
+            let _ = self.check_live(now_unix);
+        }
+        self.state
+    }
     pub fn challenge(&self) -> &[u8] {
         &self.challenge
     }
@@ -2283,7 +2481,7 @@ impl Ceremony {
         let elapsed_ms = now_unix
             .saturating_sub(self.issued_unix)
             .saturating_mul(1000);
-        if elapsed_ms > self.timeout_ms as i64 {
+        if elapsed_ms >= self.timeout_ms as i64 {
             self.state = CeremonyState::Expired;
             self.wipe_challenge();
             return Err(PasskeyError::Expired);
@@ -2549,16 +2747,14 @@ impl Ceremony {
         // discoverable request answered with a non-discoverable
         // credential, or an attachment request the reported
         // transports contradict, is refused whole.
-        if self.discoverable && !response.discoverable {
+        if self.discoverable != response.discoverable {
             return Err(PasskeyError::Validation(
-                "discoverable credential was requested but not created".into(),
+                "discoverable credential policy was not honoured".into(),
             ));
         }
         match self.attachment {
             Some(AuthenticatorAttachment::Platform)
-                if !response
-                    .transports
-                    .contains(&AuthenticatorTransport::Internal) =>
+                if response.transports != [AuthenticatorTransport::Internal] =>
             {
                 return Err(PasskeyError::Validation(
                     "platform authenticator was requested but not reported".into(),
@@ -2787,7 +2983,7 @@ mod tests {
         }
         assert_eq!(base64url_encode(&[0xfb, 0xff]), "-_8");
         assert_eq!(base64url_decode("-_8").unwrap(), vec![0xfb, 0xff]);
-        assert_eq!(base64url_decode("Zm9vYg==").unwrap(), b"foob");
+        assert!(base64url_decode("Zm9vYg==").is_err(), "padded form refused");
         assert!(base64url_decode("Zm9v!").is_err());
         assert!(base64url_decode("Z").is_err());
     }
@@ -2823,19 +3019,52 @@ mod tests {
 
     #[test]
     fn creation_and_request_options_validate() {
-        let opts =
-            CreationOptions::new(rp(), vec![1, 2, 3, 4], "roshan", (0..32u8).collect()).unwrap();
+        let opts = CreationOptions::new(
+            rp(),
+            vec![1, 2, 3, 4],
+            "roshan",
+            vec![
+                0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+                0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
+                0x71, 0x0d, 0xc9, 0x68,
+            ],
+        )
+        .unwrap();
         assert_eq!(opts.algorithms[0], CoseAlgorithm::Es256);
         assert!(opts.discoverable);
         // Short challenge, empty user id, no algorithms: refused.
         assert!(CreationOptions::new(rp(), vec![1], "roshan", vec![7u8; 8]).is_err());
-        assert!(CreationOptions::new(rp(), vec![], "roshan", (0..32u8).collect()).is_err());
+        assert!(CreationOptions::new(
+            rp(),
+            vec![],
+            "roshan",
+            vec![
+                0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+                0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
+                0x71, 0x0d, 0xc9, 0x68
+            ]
+        )
+        .is_err());
         let mut no_algs = opts.clone();
         no_algs.algorithms.clear();
         assert!(no_algs.validate().is_err());
-        let request = RequestOptions::new("example.com", (0..16u8).collect()).unwrap();
+        let request = RequestOptions::new(
+            "example.com",
+            vec![
+                0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+                0xa9, 0x13,
+            ],
+        )
+        .unwrap();
         assert!(request.is_discoverable_flow());
-        assert!(RequestOptions::new("https://example.com", (0..16u8).collect()).is_err());
+        assert!(RequestOptions::new(
+            "https://example.com",
+            vec![
+                0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+                0xa9, 0x13
+            ]
+        )
+        .is_err());
         assert_eq!(CoseAlgorithm::from_cose_id(-7), Some(CoseAlgorithm::Es256));
         assert_eq!(CoseAlgorithm::from_cose_id(-999), None);
         // Verification is real for every modeled algorithm.
@@ -2920,7 +3149,11 @@ mod tests {
 
     #[test]
     fn client_data_build_parse_and_checks() {
-        let challenge: Vec<u8> = (0..32u8).collect();
+        let challenge: Vec<u8> = vec![
+            0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+            0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
+            0x71, 0x0d, 0xc9, 0x68,
+        ];
         let json = build_client_data_json(
             CeremonyType::Get,
             &challenge,
@@ -3032,7 +3265,11 @@ mod tests {
     fn hostile_client_data_and_origins_rejected() {
         let good = build_client_data_json(
             CeremonyType::Get,
-            &(0..32u8).collect::<Vec<_>>(),
+            &&vec![
+                0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+                0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
+                0x71, 0x0d, 0xc9, 0x68,
+            ],
             "https://example.com",
             false,
         );
@@ -3061,7 +3298,11 @@ mod tests {
         assert!(check_client_data(
             &parsed,
             CeremonyType::Get,
-            &(0..32u8).collect::<Vec<_>>(),
+            &&vec![
+                0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+                0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
+                0x71, 0x0d, 0xc9, 0x68
+            ],
             &rp(),
             &["https://example.com"]
         )
@@ -3118,7 +3359,7 @@ mod tests {
         assert!(base64url_decode("Zg=").is_err(), "wrong padding count");
         assert!(base64url_decode("Zg===").is_err());
         assert!(base64url_decode("Z=g=").is_err());
-        assert_eq!(base64url_decode("Zg==").unwrap(), b"f");
+        assert!(base64url_decode("Zg==").is_err(), "padded form refused");
         assert!(base64url_decode(&"A".repeat(MAX_BASE64URL_LEN + 1)).is_err());
         // Reserved flags, BS without BE, ED with no bytes.
         for flags in [0x03u8, 0x21, 0x11, 0x81] {
@@ -3137,7 +3378,15 @@ mod tests {
 
     #[test]
     fn ceremony_clock_rollback_and_single_use() {
-        let request = RequestOptions::new("example.com", (0..32u8).collect()).unwrap();
+        let request = RequestOptions::new(
+            "example.com",
+            vec![
+                0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+                0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
+                0x71, 0x0d, 0xc9, 0x68,
+            ],
+        )
+        .unwrap();
         let mut c =
             Ceremony::issue_for_request(&request, None, &["https://example.com"], 1_000).unwrap();
         assert_eq!(c.kind(), CeremonyType::Get);
@@ -3168,7 +3417,11 @@ mod tests {
         assert!(!tld.origin_in_scope("https://com"));
         // Cross-origin ceremonies are refused by the policy
         // check, not left for callers to notice.
-        let challenge: Vec<u8> = (0..32u8).collect();
+        let challenge: Vec<u8> = vec![
+            0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+            0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
+            0x71, 0x0d, 0xc9, 0x68,
+        ];
         let json = build_client_data_json(
             CeremonyType::Get,
             &challenge,
@@ -3192,7 +3445,17 @@ mod tests {
         // There is no unbound "complete": finishing requires a
         // verified assertion/registration (auth2 tests below).
         // Expiry: 61 seconds later with a 60s timeout.
-        let creation = CreationOptions::new(rp(), vec![1], "roshan", (0..32u8).collect()).unwrap();
+        let creation = CreationOptions::new(
+            rp(),
+            vec![1],
+            "roshan",
+            vec![
+                0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+                0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
+                0x71, 0x0d, 0xc9, 0x68,
+            ],
+        )
+        .unwrap();
         let mut stale =
             Ceremony::issue_for_creation(&creation, &["https://example.com"], 1_000).unwrap();
         assert_eq!(stale.begin_authenticator(1_061), Err(PasskeyError::Expired));
@@ -3201,12 +3464,30 @@ mod tests {
         let mut backend = UnavailablePasskeyBackend;
         assert!(!backend.is_available());
         assert!(backend.backend_label().contains("not available"));
-        let creation = CreationOptions::new(rp(), vec![1], "roshan", (0..32u8).collect()).unwrap();
+        let creation = CreationOptions::new(
+            rp(),
+            vec![1],
+            "roshan",
+            vec![
+                0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+                0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
+                0x71, 0x0d, 0xc9, 0x68,
+            ],
+        )
+        .unwrap();
         assert_eq!(
             backend.create_credential(&creation).unwrap_err(),
             PasskeyError::BackendUnavailable
         );
-        let request = RequestOptions::new("example.com", (0..32u8).collect()).unwrap();
+        let request = RequestOptions::new(
+            "example.com",
+            vec![
+                0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+                0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
+                0x71, 0x0d, 0xc9, 0x68,
+            ],
+        )
+        .unwrap();
         assert_eq!(
             backend.get_assertion(&request).unwrap_err(),
             PasskeyError::BackendUnavailable
@@ -3385,7 +3666,11 @@ mod tests {
         )
         .is_err());
         // crossOrigin is a required CollectedClientData field.
-        let challenge: Vec<u8> = (0..32u8).collect();
+        let challenge: Vec<u8> = vec![
+            0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+            0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
+            0x71, 0x0d, 0xc9, 0x68,
+        ];
         let json = format!(
             "{{\"type\":\"webauthn.get\",\"challenge\":\"{}\",\"origin\":\"https://example.com\"}}",
             base64url_encode(&challenge)
@@ -3419,7 +3704,15 @@ mod tests {
         rsa.extend_from_slice(&[0xffu8; 8]);
         assert!(parse_cose_public_key(&rsa).is_err(), "huge RSA exponent");
         // Transports are a 5-value enum; a huge list is quadratic work.
-        let mut request = RequestOptions::new("example.com", (0..32u8).collect()).unwrap();
+        let mut request = RequestOptions::new(
+            "example.com",
+            vec![
+                0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+                0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
+                0x71, 0x0d, 0xc9, 0x68,
+            ],
+        )
+        .unwrap();
         request.allow_credentials.push(CredentialDescriptor {
             id: vec![1],
             transports: vec![AuthenticatorTransport::Usb; 10_000],
@@ -3543,9 +3836,9 @@ mod auth2_binding_tests {
     }
     // OpenSSL Ed25519 vector: authData rpIdHash=SHA256(example.com),
     // flags UP|UV|BE|BS, signCount 41; clientDataJSON is the
-    // webauthn.get echo of challenge 0..32 at https://example.com.
+    // webauthn.get echo of the fixture challenge at https://example.com.
     fn cose_okp() -> Vec<u8> {
-        hex("a401010327200621582052388b5da7a9e8c79e7924edfdc09adf3ee707cf2390fb8a89487caee6baf0fb")
+        hex("a401010327200621582060b9e7406189aff35b017111a9e75e0153d93c85674d3ebc710de204ed446f00")
     }
     fn assertion() -> Assertion {
         Assertion {
@@ -3555,12 +3848,12 @@ mod auth2_binding_tests {
             ),
             client_data_json: build_client_data_json(
                 CeremonyType::Get,
-                &(0..32u8).collect::<Vec<_>>(),
+                &vec![0x9e,0x37,0x11,0xc4,0x5a,0x02,0xf1,0x88,0x3d,0x6b,0xd0,0x27,0x94,0x4e,0xa9,0x13,0x7c,0xe5,0x60,0x1f,0xb8,0x42,0xdd,0x09,0x86,0x53,0xfa,0x2c,0x71,0x0d,0xc9,0x68],
                 "https://example.com",
                 false,
             ),
             signature: hex(
-                "faa4ef42af1b9b66e8381b9ab33b788467bd27afa138f6a6b9eef21edd2675960343396ebfd06c9cd98b5d759ab8a7a627ff5b55bc40dc40750d1a6d0a56b80a",
+                "04a961f69a4e2723cddc89fc4d7de167e472470630ec2a7c63fee5354c49b4481b7b6d69140650e2ceaafa15f87634447b41800f2b272f9e0e2ed7b65b3b8d05",
             ),
             user_handle: Some(vec![9, 9]),
         }
@@ -3569,11 +3862,11 @@ mod auth2_binding_tests {
         RegistrationResponse {
             // UP|UV|BE|BS|AT, signCount 0, AAGUID 0, cred id, COSE OKP.
             authenticator_data: hex(
-                "a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19475d0000000000000000000000000000000000000000000f637265642d31323334353637383930a401010327200621582052388b5da7a9e8c79e7924edfdc09adf3ee707cf2390fb8a89487caee6baf0fb",
+                "a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19475d0000000000000000000000000000000000000000000f637265642d31323334353637383930a401010327200621582060b9e7406189aff35b017111a9e75e0153d93c85674d3ebc710de204ed446f00",
             ),
             client_data_json: build_client_data_json(
                 CeremonyType::Create,
-                &(0..32u8).collect::<Vec<_>>(),
+                &&vec![0x9e,0x37,0x11,0xc4,0x5a,0x02,0xf1,0x88,0x3d,0x6b,0xd0,0x27,0x94,0x4e,0xa9,0x13,0x7c,0xe5,0x60,0x1f,0xb8,0x42,0xdd,0x09,0x86,0x53,0xfa,0x2c,0x71,0x0d,0xc9,0x68],
                 "https://example.com",
                 false,
             ),
@@ -3590,7 +3883,11 @@ mod auth2_binding_tests {
             },
             vec![9, 9],
             "roshan",
-            (0..32u8).collect(),
+            vec![
+                0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+                0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
+                0x71, 0x0d, 0xc9, 0x68,
+            ],
         )
         .unwrap()
     }
@@ -3610,7 +3907,15 @@ mod auth2_binding_tests {
         registry
     }
     fn get_ceremony(allow: bool, expected: Option<&[u8]>) -> Ceremony {
-        let mut request = RequestOptions::new("example.com", (0..32u8).collect()).unwrap();
+        let mut request = RequestOptions::new(
+            "example.com",
+            vec![
+                0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+                0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
+                0x71, 0x0d, 0xc9, 0x68,
+            ],
+        )
+        .unwrap();
         if allow {
             request.allow_credentials.push(CredentialDescriptor {
                 id: b"cred-1234567890".to_vec(),
@@ -3676,7 +3981,15 @@ mod auth2_binding_tests {
             .complete_assertion(&mut registry, &assertion(), 2_002)
             .is_err());
         // Credential not on the allow list.
-        let mut request = RequestOptions::new("example.com", (0..32u8).collect()).unwrap();
+        let mut request = RequestOptions::new(
+            "example.com",
+            vec![
+                0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+                0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
+                0x71, 0x0d, 0xc9, 0x68,
+            ],
+        )
+        .unwrap();
         request.allow_credentials.push(CredentialDescriptor {
             id: b"other-credential".to_vec(),
             transports: vec![],
@@ -3709,7 +4022,15 @@ mod auth2_binding_tests {
         assert!(ceremony
             .complete_assertion(&mut registry, &assertion(), 2_001)
             .is_err());
-        let request = RequestOptions::new("example.com", (0..32u8).collect()).unwrap();
+        let request = RequestOptions::new(
+            "example.com",
+            vec![
+                0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+                0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
+                0x71, 0x0d, 0xc9, 0x68,
+            ],
+        )
+        .unwrap();
         let mut ceremony =
             Ceremony::issue_for_request(&request, None, &["https://example.com"], 2_000).unwrap();
         assert!(
@@ -3808,7 +4129,7 @@ mod auth3_tests {
             .collect()
     }
     fn cose_okp() -> Vec<u8> {
-        hex("a401010327200621582052388b5da7a9e8c79e7924edfdc09adf3ee707cf2390fb8a89487caee6baf0fb")
+        hex("a401010327200621582060b9e7406189aff35b017111a9e75e0153d93c85674d3ebc710de204ed446f00")
     }
     fn registered(id: &[u8], user_id: &[u8], name: &str) -> RegisteredPasskey {
         RegisteredPasskey {
@@ -3898,7 +4219,11 @@ mod auth3_tests {
             },
             vec![9, 9],
             "roshan",
-            (0..32u8).collect(),
+            vec![
+                0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+                0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
+                0x71, 0x0d, 0xc9, 0x68,
+            ],
         )
         .unwrap();
         opts.attestation = AttestationPreference::Direct;
@@ -3917,7 +4242,11 @@ mod auth4_tests {
     #[test]
     fn auth4_origin_binding_public_suffix_and_cose_cap() {
         // Subdomain in scope is not an expected origin.
-        let challenge: Vec<u8> = (0..32u8).collect();
+        let challenge: Vec<u8> = vec![
+            0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+            0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
+            0x71, 0x0d, 0xc9, 0x68,
+        ];
         let data = parse_client_data_json(&build_client_data_json(
             CeremonyType::Get,
             &challenge,
@@ -3956,5 +4285,41 @@ mod auth4_tests {
         assert!(
             !format!("{data:?}").contains("evil") || format!("{data:?}").contains("<redacted>")
         );
+    }
+}
+
+#[cfg(test)]
+mod auth5_tests {
+    use super::*;
+    #[test]
+    fn auth5_predictable_challenge_and_weak_keys_refused() {
+        assert!(RequestOptions::new("example.com", (0..32u8).collect()).is_err());
+        assert!(RequestOptions::new("example.com", vec![0xab, 0xcd].repeat(16)).is_err());
+        assert!(base64url_decode("Zg==").is_err());
+        // Identity Ed25519 point in COSE OKP.
+        let mut cose = vec![0xa4, 0x01, 0x01, 0x03, 0x27, 0x20, 0x06, 0x21, 0x58, 0x20];
+        cose.extend_from_slice(&[0u8; 32]);
+        assert!(parse_cose_public_key(&cose).is_err());
+        // Reserved RP TLD.
+        assert!(RelyingParty {
+            id: "example.test".into(),
+            name: "X".into()
+        }
+        .validate()
+        .is_err());
+        let opts = CreationOptions::new(
+            RelyingParty {
+                id: "example.com".into(),
+                name: "Example".into(),
+            },
+            b"alice@example.com".to_vec(),
+            "alice",
+            vec![
+                0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+                0xa9, 0x13, 0x7c, 0xe5, 0x60, 0x1f, 0xb8, 0x42, 0xdd, 0x09, 0x86, 0x53, 0xfa, 0x2c,
+                0x71, 0x0d, 0xc9, 0x68,
+            ],
+        );
+        assert!(opts.is_err(), "email user id refused");
     }
 }

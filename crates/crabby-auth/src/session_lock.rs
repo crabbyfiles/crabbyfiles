@@ -118,6 +118,11 @@ pub struct SessionLockMachine {
     /// (`begin_verify_at`): (issued_unix, deadline_unix).
     /// `None` on the legacy untimed path.
     verify_window: Option<(i64, i64)>,
+    /// Consecutive rejected verifications this lock, and
+    /// the earliest timed retry. The machine itself throttles
+    /// guessing; callers need not remember to.
+    verify_failures: u32,
+    verify_not_before: Option<i64>,
     /// Deadline for sending the unlock after a timed verify.
     unlock_deadline: Option<i64>,
 }
@@ -140,6 +145,8 @@ impl SessionLockMachine {
             lock_epoch: 0,
             verify_window: None,
             unlock_deadline: None,
+            verify_failures: 0,
+            verify_not_before: None,
         }
     }
 
@@ -151,7 +158,11 @@ impl SessionLockMachine {
     }
     /// True only once the compositor has confirmed the lock.
     pub fn is_locked_claimable(&self) -> bool {
+        // Confirmed but uncovered is not claimable as locked:
+        // an output the surface does not cover may be showing
+        // the session.
         self.compositor_confirmed
+            && self.all_outputs_covered()
             && matches!(
                 self.state,
                 LockState::Locked
@@ -172,10 +183,16 @@ impl SessionLockMachine {
     /// must not unlock hours later. Untimed-path unlocks have
     /// no deadline recorded and report `may_unlock()`.
     pub fn may_unlock_at(&self, now_unix: i64) -> bool {
+        // Only a timed verification authorizes a timed
+        // unlock; an untimed success has no deadline to
+        // check and must not pass as fresh forever.
         self.may_unlock()
             && self
                 .unlock_deadline
-                .is_none_or(|deadline| now_unix <= deadline)
+                .is_some_and(|deadline| now_unix <= deadline)
+    }
+    pub fn verify_failures(&self) -> u32 {
+        self.verify_failures
     }
     /// Current lock epoch, for binding compositor events to
     /// this lock (capture it after `request_lock`).
@@ -223,6 +240,8 @@ impl SessionLockMachine {
         self.compositor_confirmed = false;
         self.verify_window = None;
         self.unlock_deadline = None;
+        self.verify_failures = 0;
+        self.verify_not_before = None;
         self.lock_epoch = self.lock_epoch.wrapping_add(1);
         self.generation = self.generation.wrapping_add(1);
         self.state = LockState::Locking;
@@ -364,6 +383,12 @@ impl SessionLockMachine {
             }
             return;
         }
+        if self.outputs.contains(&output) {
+            // Duplicate add of a tracked output is not a new
+            // uncovered output; stripping its coverage would
+            // unclaim a covered lock on a repeated event.
+            return;
+        }
         self.outputs.insert(output);
         self.covered.remove(&output);
         if self.state == LockState::Verifying {
@@ -436,6 +461,15 @@ impl SessionLockMachine {
     /// Start credential verification. Only from confirmed
     /// `Locked` with every output covered.
     pub fn begin_verify(&mut self) -> Option<VerifyToken> {
+        // After three rejections the untimed path closes:
+        // further attempts must use begin_verify_at so the
+        // backoff below is enforceable.
+        if self.verify_failures >= 3 {
+            return None;
+        }
+        self.begin_verify_inner()
+    }
+    fn begin_verify_inner(&mut self) -> Option<VerifyToken> {
         if self.state != LockState::Locked || !self.all_outputs_covered() {
             return None;
         }
@@ -456,7 +490,13 @@ impl SessionLockMachine {
     /// greeter cannot turn an old success into a fresh
     /// unlock. Prefer this over the untimed path.
     pub fn begin_verify_at(&mut self, now_unix: i64, ttl_secs: i64) -> Option<VerifyToken> {
-        let token = self.begin_verify()?;
+        if self
+            .verify_not_before
+            .is_some_and(|not_before| now_unix < not_before)
+        {
+            return None;
+        }
+        let token = self.begin_verify_inner()?;
         let deadline = now_unix.saturating_add(ttl_secs.clamp(1, 300));
         self.verify_window = Some((now_unix, deadline));
         Some(token)
@@ -487,15 +527,41 @@ impl SessionLockMachine {
                 return false;
             }
         }
-        let ok = self.on_verify_result(token, outcome);
+        // Only the current token reaching a terminal outcome
+        // consumes the window: a misrouted/stale result must
+        // not strip the deadline from the genuine attempt.
+        let current = self.state == LockState::Verifying
+            && token.0 == self.instance
+            && token.1 == self.generation;
+        if !current {
+            return false;
+        }
+        let window = self.verify_window;
+        let ok = self.on_verify_result_inner(token, outcome);
         if ok {
-            self.unlock_deadline = self.verify_window.map(|(_, deadline)| deadline);
+            self.unlock_deadline = window.map(|(_, deadline)| deadline);
+        } else if outcome == super::AuthOutcome::Rejected {
+            // Exponential backoff from the third rejection:
+            // 5s, 10s, 20s ... capped at 300s.
+            let shift = self.verify_failures.saturating_sub(3).min(6);
+            let delay = (5i64 << shift).min(300);
+            if self.verify_failures >= 3 {
+                self.verify_not_before = Some(now_unix.saturating_add(delay));
+            }
         }
         self.verify_window = None;
         ok
     }
 
     pub fn on_verify_result(&mut self, token: VerifyToken, outcome: super::AuthOutcome) -> bool {
+        // A timed attempt answered through the untimed path
+        // would shed its deadline; refuse, window intact.
+        if self.verify_window.is_some() {
+            return false;
+        }
+        self.on_verify_result_inner(token, outcome)
+    }
+    fn on_verify_result_inner(&mut self, token: VerifyToken, outcome: super::AuthOutcome) -> bool {
         if self.state != LockState::Verifying
             || token.0 != self.instance
             || token.1 != self.generation
@@ -504,6 +570,8 @@ impl SessionLockMachine {
         }
         match outcome {
             super::AuthOutcome::Accepted if self.all_outputs_covered() => {
+                self.verify_failures = 0;
+                self.verify_not_before = None;
                 self.state = LockState::Unlocking;
                 true
             }
@@ -511,7 +579,10 @@ impl SessionLockMachine {
             // uncovered: remain locked (fail closed). The
             // unavailable case is not a wrong credential; the
             // caller must not apply lockout penalty for it.
-            _ => {
+            outcome => {
+                if outcome == super::AuthOutcome::Rejected {
+                    self.verify_failures = self.verify_failures.saturating_add(1);
+                }
                 self.state = LockState::Locked;
                 false
             }
@@ -544,9 +615,10 @@ mod tests {
         assert!(m.request_lock([1, 2]));
         assert!(!m.is_locked_claimable(), "request is not a lock");
         assert!(m.on_compositor_locked());
-        assert!(m.is_locked_claimable());
+        assert!(!m.is_locked_claimable(), "confirmed but uncovered");
         assert!(m.mark_output_covered(1));
         assert!(m.mark_output_covered(2));
+        assert!(m.is_locked_claimable());
         m
     }
 
@@ -682,7 +754,10 @@ mod tests {
         let mut m = locked_machine();
         m.on_surface_failure();
         assert_eq!(m.state(), LockState::FailedLocked);
-        assert!(m.is_locked_claimable());
+        assert!(
+            !m.is_locked_claimable(),
+            "failed/uncovered is not claimable"
+        );
         assert!(m.begin_verify().is_none());
         // Failure invalidates the covered set: re-marking one
         // output does not recover; re-covering all does.
@@ -882,5 +957,39 @@ mod auth4_tests {
         assert!(!m.may_unlock_at(2_061), "stale unlock authorization");
         assert!(!m.on_compositor_finished_for(epoch + 9));
         assert!(m.on_compositor_finished_for(epoch));
+    }
+}
+
+#[cfg(test)]
+mod auth5_tests {
+    use super::*;
+    use crate::AuthOutcome;
+    #[test]
+    fn auth5_timed_window_and_backoff() {
+        let mut m = SessionLockMachine::new(LockBackend::ExtSessionLock);
+        assert!(m.request_lock([1]));
+        assert!(m.on_compositor_locked());
+        assert!(!m.is_locked_claimable(), "uncovered");
+        assert!(m.mark_output_covered(1));
+        let token = m.begin_verify_at(100, 60).unwrap();
+        // Untimed answer cannot shed the deadline.
+        assert!(!m.on_verify_result(token, AuthOutcome::Accepted));
+        assert_eq!(m.state(), LockState::Verifying);
+        assert!(m.on_verify_result_at(token, AuthOutcome::Accepted, 110));
+        assert!(m.may_unlock_at(160));
+        assert!(!m.may_unlock_at(161));
+        // Rejection backoff after three failures.
+        let mut m = SessionLockMachine::new(LockBackend::ExtSessionLock);
+        assert!(m.request_lock([1]));
+        assert!(m.on_compositor_locked());
+        assert!(m.mark_output_covered(1));
+        for i in 0..3 {
+            let t = m.begin_verify_at(100 + i * 100, 60).unwrap();
+            assert!(!m.on_verify_result_at(t, AuthOutcome::Rejected, 101 + i * 100));
+        }
+        assert_eq!(m.verify_failures(), 3);
+        assert!(m.begin_verify().is_none(), "untimed path closes");
+        assert!(m.begin_verify_at(302, 60).is_none(), "backoff");
+        assert!(m.begin_verify_at(400, 60).is_some());
     }
 }

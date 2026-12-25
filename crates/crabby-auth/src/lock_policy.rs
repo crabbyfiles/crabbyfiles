@@ -155,9 +155,22 @@ fn clean_readout(s: &str, cap: usize) -> String {
             continue;
         }
         let combining = matches!(c,
-            '\u{0300}'..='\u{036f}' | '\u{1ab0}'..='\u{1aff}'
+            '\u{0300}'..='\u{036f}' | '\u{0483}'..='\u{0489}'
+            | '\u{0591}'..='\u{05bd}' | '\u{05bf}' | '\u{05c1}'..='\u{05c2}'
+            | '\u{05c4}'..='\u{05c7}' | '\u{0610}'..='\u{061a}'
+            | '\u{064b}'..='\u{065f}' | '\u{0670}' | '\u{06d6}'..='\u{06dc}'
+            | '\u{06df}'..='\u{06e4}' | '\u{06e7}'..='\u{06e8}'
+            | '\u{06ea}'..='\u{06ed}' | '\u{0711}' | '\u{0730}'..='\u{074a}'
+            | '\u{07a6}'..='\u{07b0}' | '\u{07eb}'..='\u{07f3}'
+            | '\u{0816}'..='\u{0819}' | '\u{081b}'..='\u{0823}'
+            | '\u{0825}'..='\u{0827}' | '\u{0829}'..='\u{082d}'
+            | '\u{0859}'..='\u{085b}' | '\u{08e3}'..='\u{0902}'
+            | '\u{093a}' | '\u{093c}' | '\u{0941}'..='\u{0948}'
+            | '\u{094d}' | '\u{0951}'..='\u{0957}'
+            | '\u{0962}'..='\u{0963}' | '\u{0981}'
+            | '\u{1ab0}'..='\u{1aff}'
             | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}'
-            | '\u{fe20}'..='\u{fe2f}');
+            | '\u{fe00}'..='\u{fe0f}' | '\u{fe20}'..='\u{fe2f}');
         if combining {
             combining_run += 1;
             if combining_run > 2 {
@@ -379,17 +392,31 @@ impl EnforcedLockPolicy {
         // see. (Owner is not pinned: the greeter reads a
         // user-owned policy as a different uid.)
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
+        let parent_uid = {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
             let parent = path
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| std::path::Path::new("."));
-            match std::fs::symlink_metadata(parent) {
-                Ok(pmd) if pmd.is_dir() && pmd.permissions().mode() & 0o022 == 0 => {}
-                _ => return EnforcedLockPolicy::default(),
+            // Every ancestor: a symlinked/writable grandparent
+            // replaces the subtree the parent check inspected.
+            // Sticky other-writable (/tmp) excepted.
+            let mut prefix = std::path::PathBuf::new();
+            let mut parent_uid = None;
+            for component in parent.components() {
+                prefix.push(component.as_os_str());
+                let Ok(md) = std::fs::symlink_metadata(&prefix) else {
+                    return EnforcedLockPolicy::default();
+                };
+                let mode = md.permissions().mode();
+                let writable = mode & 0o022 != 0 && mode & 0o1000 == 0;
+                if !md.is_dir() || writable {
+                    return EnforcedLockPolicy::default();
+                }
+                parent_uid = Some(md.uid());
             }
-        }
+            parent_uid
+        };
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
@@ -412,8 +439,10 @@ impl EnforcedLockPolicy {
         }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            if meta.permissions().mode() & 0o022 != 0 {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            if meta.permissions().mode() & 0o022 != 0
+                || parent_uid.is_some_and(|uid| uid != meta.uid())
+            {
                 return EnforcedLockPolicy::default();
             }
         }
@@ -526,9 +555,9 @@ impl EnforcedLockPolicy {
     /// One-line honest summary for status lines.
     pub fn summary(&self) -> String {
         format!(
-            "lock policy {}: idle {}, lock on sleep {}, previews {}, media {}, widgets {}",
+            "lock policy {}: idle {}, lock on sleep {} (require sign-in {}), dynamic {}, methods {}, attempts {}, previews {}, media {}, widgets {}",
             if self.from_file {
-                "from Settings"
+                "from policy file"
             } else {
                 "defaults (no valid policy file)"
             },
@@ -538,6 +567,33 @@ impl EnforcedLockPolicy {
                 format!("{}s", self.effective_idle_timeout())
             },
             if self.lock_on_sleep { "on" } else { "off" },
+            match self.require_sign_in_after_sleep {
+                RequireSignIn::Always => "always",
+                RequireSignIn::IfAway => "if away",
+                RequireSignIn::Never => "never",
+            },
+            if self.dynamic_lock { "on" } else { "off" },
+            {
+                let mut methods: Vec<&str> = self
+                    .configured_methods
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|m| {
+                        matches!(
+                            *m,
+                            "password" | "pin" | "biometric" | "security-key"
+                                | "picture-password"
+                        )
+                    })
+                    .collect();
+                methods.sort_unstable();
+                if methods.is_empty() {
+                    "none".to_string()
+                } else {
+                    methods.join(",")
+                }
+            },
+            self.max_attempts.clamp(1, 20),
             match self.preview_mode {
                 PreviewMode::HideAll => "hidden",
                 PreviewMode::ShowSenderOnly => "sender only",
@@ -626,6 +682,13 @@ pub fn lock_policy_path_from(
         } else {
             PathBuf::from("/nonexistent/lock-policy.txt")
         };
+    }
+    // Present-but-invalid XDG is explicit config too: it
+    // must not fall through to the HOME-derived policy.
+    if let Some(xdg) = xdg_data {
+        if !clean_abs(xdg) {
+            return PathBuf::from("/nonexistent/lock-policy.txt");
+        }
     }
     let data = xdg_data
         .filter(|s| clean_abs(s))
