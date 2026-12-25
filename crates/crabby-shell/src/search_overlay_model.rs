@@ -1715,3 +1715,201 @@ mod proof12_tests {
         assert!(overlay.move_selection(&c, 0, isize::MAX).is_some());
     }
 }
+
+#[cfg(test)]
+mod proof34_tests {
+    use super::*;
+    fn corpus() -> SearchCorpus {
+        let mut c = SearchCorpus::default();
+        c.include_suite_apps = false;
+        c.include_actions = false;
+        c
+    }
+    #[test]
+    fn proof34_search_token_cap_and_duplicates_not_silent() {
+        let mut c = corpus();
+        c.installed_apps = vec![InstalledApp {
+            id: "firefox".into(),
+            name: "Firefox".into(),
+            keywords: "a b c d e f g h i j k l m n o".into(),
+        }];
+        // 17th distinct token must not be dropped into a
+        // broader AND match.
+        let q = "firefox a b c d e f g h i j k l m n o zzz";
+        assert!(
+            search(&c, q, SearchFilter::All, 0).is_empty(),
+            "17-token query silently truncated"
+        );
+        // Duplicate tokens must not inflate the score.
+        let single = search(&c, "firefox", SearchFilter::All, 0);
+        let triple = search(&c, "firefox firefox firefox", SearchFilter::All, 0);
+        assert_eq!(
+            single[0].results[0].score, triple[0].results[0].score,
+            "duplicate tokens inflated score"
+        );
+        // Over-long query refuses instead of truncating.
+        let long = "f".repeat(MAX_QUERY_CHARS + 1);
+        assert!(search(&c, &long, SearchFilter::All, 0).is_empty());
+    }
+    #[test]
+    fn proof34_search_spoof_text_cleaned_or_dropped() {
+        let mut c = corpus();
+        c.installed_apps = vec![
+            InstalledApp {
+                id: "spoof".into(),
+                name: "\u{202e}\u{200b}".into(),
+                keywords: "spoof".into(),
+            },
+            InstalledApp {
+                id: "firefox".into(),
+                name: "Fire\u{202e}fox".into(),
+                keywords: String::new(),
+            },
+            InstalledApp {
+                id: "settings://display/brightness".into(),
+                name: "Hijack".into(),
+                keywords: String::new(),
+            },
+        ];
+        c.recents = vec![RecentItem {
+            id: "doc:1".into(),
+            title: "Report\u{202e}evil".into(),
+            subtitle: "Docs".into(),
+            opens: 1,
+            last_opened_unix: 0,
+        }];
+        let groups = search(&c, "spoof", SearchFilter::All, 0);
+        assert!(groups.is_empty(), "spoof-only app shown: {groups:?}");
+        let groups = search(&c, "firefox", SearchFilter::All, 0);
+        assert_eq!(groups[0].results[0].title, "Firefox");
+        let groups = search(&c, "hijack", SearchFilter::All, 0);
+        assert!(groups.is_empty(), "scheme-id app shown: {groups:?}");
+        let groups = search(&c, "report", SearchFilter::All, 0);
+        assert!(
+            !groups[0].results[0].title.contains('\u{202e}'),
+            "spoof recent title: {groups:?}"
+        );
+        let mut h = SearchHistory::new();
+        assert!(!h.record("\u{202e}\u{200b}"), "spoof-only history recorded");
+        assert!(h.record("cafe\u{202e}"));
+        assert_eq!(h.entries(), ["cafe"]);
+    }
+    #[test]
+    fn proof34_search_hostile_settings_row_id_dropped() {
+        let (cat, proto) = builtin_settings_rows().into_iter().next().unwrap();
+        let mut c = corpus();
+        let mut evil = proto.clone();
+        evil.id = "../../etc/passwd".into();
+        evil.label = "Brightness".into();
+        evil.desc = String::new();
+        let mut good = proto;
+        good.id = "display.brightness".into();
+        good.label = "Brightness".into();
+        good.desc = String::new();
+        c.settings_rows = vec![(cat, evil), (cat, good)];
+        let groups = search(&c, "brightness", SearchFilter::Only(ResultKind::Setting), 0);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].total, 1, "hostile row id linked: {groups:?}");
+        assert_eq!(groups[0].results[0].id, "settings://display/display.brightness");
+    }
+    #[test]
+    fn proof34_home_filtered_tabs_show_filtered_cap() {
+        let mut c = corpus();
+        c.recents = (0..20)
+            .map(|i| RecentItem {
+                id: format!("doc:{i}"),
+                title: format!("Doc {i}"),
+                subtitle: "Docs".into(),
+                opens: 1,
+                last_opened_unix: i,
+            })
+            .collect();
+        let mut history = SearchHistory::new();
+        for i in 0..20 {
+            history.record(&format!("query {i}"));
+        }
+        let mut overlay = SearchOverlay::new(history);
+        overlay.open();
+        overlay.set_filter(SearchFilter::Only(ResultKind::Action));
+        let home = overlay.home(&c, 100);
+        assert_eq!(home[0].results.len(), 20, "filtered history capped at All cap");
+        overlay.set_filter(SearchFilter::Only(ResultKind::Recent));
+        let home = overlay.home(&c, 100);
+        assert_eq!(home[0].results.len(), 20, "filtered recents capped at All cap");
+        overlay.set_filter(SearchFilter::All);
+        let home = overlay.home(&c, 100);
+        assert_eq!(home[0].results.len(), GROUP_CAP_ALL);
+    }
+    #[test]
+    fn proof34_history_parse_junk_prefix_and_bad_escapes() {
+        let mut text = String::from("# crabby search history v1\n%zzquery\n");
+        for i in 0..600 {
+            text.push_str(&format!("# junk {i}\n"));
+        }
+        text.push_str("brightness\nwifi\n");
+        let parsed = SearchHistory::parse(&text);
+        assert_eq!(
+            parsed.entries(),
+            ["brightness", "wifi"],
+            "junk prefix crowded out history or bad escape kept"
+        );
+    }
+    #[test]
+    fn proof34_activate_history_row_moves_it_to_front() {
+        let c = corpus();
+        let mut history = SearchHistory::new();
+        history.record("brightness");
+        history.record("wifi");
+        let mut overlay = SearchOverlay::new(history);
+        overlay.open();
+        assert_eq!(overlay.select(&c, 0, 1), Some(1));
+        let intent = overlay.activate(&c, 0).expect("intent");
+        assert_eq!(
+            intent,
+            Intent::RunQuery {
+                query: "brightness".into()
+            }
+        );
+        assert_eq!(
+            overlay.history.entries(),
+            ["brightness", "wifi"],
+            "re-run search did not refresh recency"
+        );
+    }
+    #[test]
+    fn proof34_tab_counts_and_best_match_forged_groups() {
+        let mk = |kind: ResultKind, id: &str, score: u32| SearchResult {
+            kind,
+            id: id.into(),
+            title: id.into(),
+            subtitle: String::new(),
+            score,
+            highlights: Vec::new(),
+            intent: Intent::RunQuery { query: id.into() },
+        };
+        let groups = vec![
+            ResultGroup {
+                kind: ResultKind::App,
+                results: vec![mk(ResultKind::App, "low", 10), mk(ResultKind::App, "high", 99)],
+                total: 1,
+            },
+            ResultGroup {
+                kind: ResultKind::App,
+                results: vec![mk(ResultKind::App, "more", 50)],
+                total: 5,
+            },
+        ];
+        assert_eq!(
+            best_match(&groups).map(|r| r.id.as_str()),
+            Some("high"),
+            "best_match only looked at group heads"
+        );
+        let counts = tab_counts(&groups);
+        let apps = counts
+            .iter()
+            .find(|(t, _)| *t == SearchFilter::Only(ResultKind::App))
+            .map(|(_, n)| *n);
+        assert_eq!(apps, Some(7), "tab count inconsistent: {counts:?}");
+        assert_eq!(counts[0].1, 7);
+    }
+}

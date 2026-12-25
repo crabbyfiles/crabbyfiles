@@ -976,3 +976,112 @@ mod proof25_tests {
         assert_eq!(q2.queued_len(), 2);
     }
 }
+
+#[cfg(test)]
+mod proof34_tests {
+    use super::*;
+    fn n(id: u64, app: &str, title: &str, read: bool) -> Notification {
+        let mut v = Notification::new(id, app, title, "body", Urgency::Normal, 100);
+        v.read = read;
+        v
+    }
+    #[test]
+    fn proof34_age_label_never_sixty_minutes_or_twentyfour_hours() {
+        assert_eq!(age_label(0, 3599), "1h");
+        assert_eq!(age_label(0, 86_399), "1d");
+        assert_eq!(age_label(0, 44), "now");
+        assert_eq!(age_label(0, 45), "1m");
+        // Forged group counts cannot claim more unread than items.
+        let items = [n(1, "Mail", "Hi", false)];
+        let forged = NotificationGroup {
+            app: "Mail",
+            items: vec![&items[0]],
+            unread: 5,
+            has_critical: false,
+            newest_unix: 0,
+        };
+        assert_eq!(forged.summary(), "1 unread notification");
+    }
+    #[test]
+    fn proof34_duplicate_ids_and_app_spellings_count_once() {
+        let items = vec![
+            n(1, "Mail", "first", false),
+            n(1, "Mail", "replay", false),
+            n(2, " mail ", "second", false),
+            n(3, "MAIL", "third", true),
+        ];
+        let groups = group_by_app(&items);
+        assert_eq!(groups.len(), 1, "app spellings split: {groups:?}");
+        assert_eq!(groups[0].items.len(), 3, "duplicate id counted twice");
+        assert_eq!(groups[0].unread, 2);
+        assert_eq!(groups[0].summary(), "3 notifications, 2 unread");
+        let unread = unread_by_app(&items);
+        assert_eq!(unread.len(), 1, "{unread:?}");
+        assert_eq!(unread[0].1, 2, "badge double-counted a replay");
+        let hits = search_history(&items, "mail", HistoryFilter::default());
+        assert_eq!(hits.len(), 3, "search returned a duplicate id");
+    }
+    #[test]
+    fn proof34_history_search_overlong_query_and_unicode_case() {
+        // A query past the cap must not silently truncate into
+        // a broader match against its own prefix.
+        let prefix = "a".repeat(MAX_HISTORY_QUERY_CHARS);
+        let query = format!("{prefix}zzz");
+        let mut item = n(1, "Mail", "Hi", false);
+        item.body = prefix;
+        assert!(
+            search_history(&[item], &query, HistoryFilter::default()).is_empty(),
+            "truncated query matched its prefix"
+        );
+        let items = [n(2, "Mail", "Caf\u{e9} menu", false)];
+        assert_eq!(
+            search_history(&items, "CAF\u{c9}", HistoryFilter::default()).len(),
+            1,
+            "unicode case not folded"
+        );
+        // Inverted window matches nothing (already true) and a
+        // spoof-only query matches nothing either.
+        assert!(search_history(
+            &items,
+            "\u{202e}",
+            HistoryFilter::default()
+        )
+        .is_empty());
+    }
+    #[test]
+    fn proof34_snooze_oversized_tail_does_not_lose_valid_rows() {
+        let mut text = String::from("# Crabby notification snooze v1\n7\t100\n");
+        text.push_str(&"junk\n".repeat(300_000));
+        assert_eq!(
+            SnoozeStore::deserialize(&text).wake_at(7),
+            Some(100),
+            "oversized tail discarded the whole store"
+        );
+    }
+    #[test]
+    fn proof34_toast_coalesced_ids_and_padded_app() {
+        let mut q = ToastQueue::new();
+        assert_eq!(q.offer(&n(1, "Mail", " one ", false), 100), ToastDecision::Show);
+        assert_eq!(q.visible()[0].title, "one", "padded title shown verbatim");
+        // Padded/case-variant same app coalesces, and every
+        // folded id stays addressable: replaying the first id
+        // is a duplicate, dismissing it removes the banner.
+        assert_eq!(
+            q.offer(&n(2, " mail ", "two", false), 110),
+            ToastDecision::Coalesced
+        );
+        assert_eq!(q.offer(&n(1, "Mail", "replay", false), 120), ToastDecision::Dropped);
+        assert_eq!(q.visible().len(), 1);
+        q.dismiss(1, 130);
+        assert!(q.visible().is_empty(), "dismissing folded id left banner");
+    }
+    #[test]
+    fn proof34_toast_negative_ttl_expires_nothing() {
+        let mut q = ToastQueue::new();
+        q.offer(&n(1, "Mail", "one", false), 100);
+        assert_eq!(q.expire(10_000, -5), 0, "negative ttl expired toasts");
+        assert_eq!(q.visible().len(), 1);
+        assert_eq!(q.expire(10_000, 0), 0, "zero ttl expired toasts");
+        assert_eq!(q.visible().len(), 1);
+    }
+}

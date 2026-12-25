@@ -1524,3 +1524,164 @@ mod proof32_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof34_tests {
+    use super::*;
+    const NOW: i64 = 1_700_000_000;
+    fn clock() -> DigestClock {
+        DigestClock {
+            now_unix: NOW,
+            weekday: Weekday::Monday,
+            minute_of_day: 8 * 60,
+        }
+    }
+    fn policy() -> DigestPolicy {
+        DigestPolicy {
+            schedules: vec![DigestSchedule::new("morning", 8, 0, 0b0001_1111)],
+            ..DigestPolicy::default()
+        }
+    }
+    fn item(id: u64, app: &str, title: &str, urgency: Urgency) -> Notification {
+        Notification::new(id, app, title, "body", urgency, NOW - 10)
+    }
+    #[test]
+    fn proof34_digest_spoof_text_and_blank_title_not_presented() {
+        let items = vec![
+            item(1, "Mail\u{202e}evil", "Hi\u{200b} there", Urgency::Normal),
+            item(2, "Chat", "\u{202e}\u{200b}", Urgency::Normal),
+            item(3, "\u{202e}", "Hello", Urgency::Normal),
+        ];
+        let plan = plan_notification_digest(&items, &policy(), &clock());
+        assert_eq!(plan.digest_item_count(), 1, "{plan:?}");
+        let section = &plan.sections[0];
+        assert!(
+            !section.app.contains('\u{202e}') && !section.items[0].title.contains('\u{200b}'),
+            "spoof chars in digest: {section:?}"
+        );
+        assert_eq!(
+            plan.excluded_count(ExcludeReason::InvalidItem),
+            2,
+            "blank/spoof rows not counted invalid: {plan:?}"
+        );
+    }
+    #[test]
+    fn proof34_digest_over_cap_repeats_counted_honestly() {
+        let mut p = policy();
+        p.max_items = 1;
+        p.max_per_app = 1;
+        let mut items = Vec::new();
+        for id in 1..=3 {
+            items.push(item(id, "Mail", "Invoice", Urgency::Normal));
+        }
+        for id in 4..=6 {
+            let mut v = item(id, "Chat", "Ping", Urgency::Normal);
+            v.created_unix = NOW - 100;
+            items.push(v);
+        }
+        let plan = plan_notification_digest(&items, &p, &clock());
+        assert_eq!(plan.digest_item_count(), 1);
+        assert_eq!(
+            plan.excluded_count(ExcludeReason::OverCap),
+            3,
+            "collapsed repeats vanished from over-cap count: {plan:?}"
+        );
+        let chat = plan.sections.iter().find(|s| s.app == "Chat").unwrap();
+        assert_eq!(chat.summary(), "Chat: 3 notifications");
+    }
+    #[test]
+    fn proof34_digest_from_text_canonical_numbers_and_identities() {
+        // Non-canonical numbers refuse the policy line whole.
+        let p = DigestPolicy::from_text(
+            "crabby-notification-digest\t1\npolicy\t1\t1\t0\t+50\t010\t30\n",
+        );
+        assert!(!p.enabled, "non-canonical caps accepted: {p:?}");
+        // Padded duplicate identities do not both survive into
+        // a policy validate() then rejects; control-char
+        // schedule ids are refused, while an escaped-tab app
+        // rule (round-trip contract) stays valid.
+        let p = DigestPolicy::from_text(
+            "crabby-notification-digest\t1\npolicy\t1\t1\t0\t50\t10\t30\nschedule\tmorning\t480\t31\t1\nschedule\t morning \t600\t31\t1\nschedule\tbad%09id\t700\t31\t1\nrule\tMail\timmediate\nrule\t mail \tdigest\nrule\tMail%09App\timmediate\n",
+        );
+        assert_eq!(p.schedules.len(), 1, "{:?}", p.schedules);
+        assert_eq!(p.app_rules.len(), 2, "{:?}", p.app_rules);
+        assert!(
+            validate_digest_policy(&p, &clock()).is_empty(),
+            "loaded policy invalid: {:?}",
+            validate_digest_policy(&p, &clock())
+        );
+    }
+    #[test]
+    fn proof34_digest_invalid_schedules_do_not_resurrect_defaults() {
+        let p = DigestPolicy::from_text(
+            "crabby-notification-digest\t1\npolicy\t1\t1\t0\t50\t10\t30\nschedule\tbroken\t480\t0\t1\n",
+        );
+        assert!(
+            p.schedules.is_empty(),
+            "default releases resurrected: {:?}",
+            p.schedules
+        );
+        // Relevant-looking junk must not crowd out the real
+        // policy/schedule later in the file.
+        let mut text = String::from("crabby-notification-digest\t1\n");
+        for i in 0..400 {
+            text.push_str(&format!("rule\tjunk{i}\tbogus-mode\n"));
+        }
+        text.push_str("policy\t1\t1\t0\t50\t10\t30\nschedule\tcustom\t600\t127\t1\n");
+        let p = DigestPolicy::from_text(&text);
+        assert!(p.enabled, "policy crowded out by junk rules");
+        assert_eq!(p.schedules.len(), 1);
+        assert_eq!(p.schedules[0].id, "custom");
+    }
+    #[test]
+    fn proof34_digest_label_and_validate_spoof_identity() {
+        let forged = DigestSchedule {
+            id: "x".into(),
+            minute_of_day: 1500,
+            weekday_mask: 31,
+            enabled: true,
+        };
+        assert_eq!(forged.label(), "invalid", "forged minute labelled as a time");
+        let mut p = policy();
+        p.schedules[0].id = "morn\u{202e}ing".into();
+        p.app_rules.push(AppDigestRule {
+            app: "Ma\u{200b}il".into(),
+            mode: AppDigestMode::Immediate,
+        });
+        let errors = validate_digest_policy(&p, &clock());
+        assert!(errors.len() >= 2, "spoof identities valid: {errors:?}");
+    }
+    #[test]
+    fn proof34_digest_read_first_duplicate_does_not_block_critical() {
+        let mut read = item(7, "Mail", "old", Urgency::Normal);
+        read.read = true;
+        let critical = item(7, "Bank", "alert", Urgency::Critical);
+        let plan = plan_notification_digest(&[read, critical], &policy(), &clock());
+        assert_eq!(plan.deliver_now, vec![7], "read replay blocked critical: {plan:?}");
+        // include_read must not re-deliver a read critical now.
+        let mut p = policy();
+        p.include_read = true;
+        let mut read_critical = item(8, "Bank", "alert", Urgency::Critical);
+        read_critical.read = true;
+        let plan = plan_notification_digest(&[read_critical], &p, &clock());
+        assert!(
+            plan.deliver_now.is_empty(),
+            "read critical re-delivered: {plan:?}"
+        );
+    }
+    #[test]
+    fn proof34_digest_next_release_tie_breaks_by_id() {
+        // Both fire Monday 09:00 (different masks, so no
+        // duplicate-slot error); list order must not decide.
+        let mut p = policy();
+        p.schedules = vec![
+            DigestSchedule::new("zeta", 9, 0, 0b0000_0011),
+            DigestSchedule::new("alpha", 9, 0, 0b0000_0001),
+        ];
+        assert_eq!(
+            next_release(&p, &clock()),
+            Some((3600, "alpha".to_string())),
+            "tie broke by list order, not id"
+        );
+    }
+}

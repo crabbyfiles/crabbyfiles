@@ -21296,3 +21296,151 @@ mod proof33_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod proof34_tests {
+    use super::*;
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-proof34-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+    #[test]
+    fn proof34_digest_state_load_header_canonical_first_wins() {
+        let dir = temp_dir("state");
+        // Foreign/headerless state is not ours.
+        std::fs::write(
+            digest_state_path(&dir),
+            "held\t7\nreleased\tforged@1\n",
+        )
+        .unwrap();
+        let s = NotificationSurface::load(&dir);
+        assert!(s.digest_held.is_empty(), "headerless held accepted");
+        assert!(s.digest_last_release.is_empty());
+        // Canonical ids only, first released wins, junk prefix
+        // does not crowd out held rows.
+        let mut text = String::from("crabby-notification-digest-state\t1\n");
+        text.push_str("held\t+7\nheld\t007\nreleased\tfirst@1\nreleased\tsecond@2\n");
+        for i in 0..2000 {
+            text.push_str(&format!("junk{i}\n"));
+        }
+        text.push_str("held\t9\n");
+        std::fs::write(digest_state_path(&dir), text).unwrap();
+        let s = NotificationSurface::load(&dir);
+        assert_eq!(s.digest_held, vec![9], "held state: {:?}", s.digest_held);
+        assert_eq!(s.digest_last_release, "first@1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn proof34_digest_apply_case_variant_rule_and_schedule() {
+        let mut s = NotificationSurface::in_memory();
+        s.digest.app_rules.push(crate::notification_digest::AppDigestRule {
+            app: "Mail".into(),
+            mode: AppDigestMode::Immediate,
+        });
+        // Clearing by case-variant spelling must clear, not
+        // report success while the rule survives.
+        let out = s.apply_digest(
+            DigestAction::SetAppRule {
+                app: " mail ".into(),
+                mode: None,
+            },
+            1_700_000_000,
+            0,
+        );
+        assert!(out.is_applied(), "{}", out.message);
+        assert!(s.digest.app_rules.is_empty(), "rule survived clear: {:?}", s.digest.app_rules);
+        // Updating an existing schedule by case variant edits
+        // it instead of adding a duplicate-id refusal.
+        let before = s.digest.schedules.len();
+        let out = s.apply_digest(
+            DigestAction::SetSchedule {
+                id: "MORNING".into(),
+                minute_of_day: 540,
+                weekday_mask: 31,
+                enabled: true,
+            },
+            1_700_000_000,
+            0,
+        );
+        assert!(out.is_applied(), "{}", out.message);
+        assert_eq!(s.digest.schedules.len(), before);
+        assert_eq!(s.digest.schedules[0].minute_of_day, 540);
+    }
+    #[test]
+    fn proof34_notification_persist_failure_rolls_back() {
+        // data_dir is a regular file: every persist fails.
+        let dir = temp_dir("rollback");
+        let file = dir.join("not-a-dir");
+        std::fs::write(&file, "x").unwrap();
+        let mut s = NotificationSurface::load(&file);
+        s.digest_held = vec![42];
+        let out = s.apply_digest(DigestAction::SetEnabled { on: true }, 1_700_000_000, 0);
+        assert!(!out.is_applied(), "{}", out.message);
+        assert!(!s.digest.enabled, "digest enabled despite persist failure");
+        let out = s.apply_digest(DigestAction::ReleaseNow, 1_700_000_000, 0);
+        assert!(!out.is_applied(), "{}", out.message);
+        assert_eq!(s.digest_held, vec![42], "held released despite persist failure");
+        assert!(s.digest_last_release.is_empty());
+        let out = s.apply(
+            NotificationAction2::Snooze {
+                id: 7,
+                preset: SnoozePreset::OneHour,
+                now_unix: 100,
+                tz_offset_secs: 0,
+            },
+            &[7],
+        );
+        assert!(!out.is_applied(), "{}", out.message);
+        assert!(!s.snooze.is_snoozed(7, 100), "snooze kept despite persist failure");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn proof34_toast_verdict_read_item_and_empty_dnd_reason() {
+        let mut s = NotificationSurface::in_memory();
+        s.digest.enabled = true;
+        let mut read = Notification::new(1, "Mail", "Hi", "b", Urgency::Normal, 900);
+        read.read = true;
+        assert_eq!(
+            s.toast_verdict_tz(&read, 1000, None, 0),
+            ToastVerdict::CenterOnly,
+            "read notification toasted"
+        );
+        let fresh = Notification::new(2, "Mail", "Hi", "b", Urgency::Normal, 900);
+        // Digest holds fresh; with digest off, an empty DND
+        // reason must not suppress with a blank explanation.
+        s.digest.enabled = false;
+        assert_eq!(
+            s.toast_verdict_tz(&fresh, 1000, Some(String::new()), 0),
+            ToastVerdict::Show,
+            "empty DND reason suppressed toast"
+        );
+    }
+    #[test]
+    fn proof34_weekday_minute_extreme_clock_no_overflow() {
+        let (weekday, minute) = weekday_minute(i64::MAX, i64::MAX);
+        assert!(weekday < 7 && minute < 1440);
+        let (weekday, minute) = weekday_minute(i64::MIN, i64::MIN);
+        assert!(weekday < 7 && minute < 1440);
+        // A hostile tz offset is clamped to a day, not trusted.
+        assert_eq!(weekday_minute(0, 10 * 86_400), weekday_minute(0, 86_400));
+    }
+    #[test]
+    fn proof34_surface_groups_duplicate_id_not_duplicated() {
+        let s = NotificationSurface::in_memory();
+        let mut first = Notification::new(1, "Mail", "first", "b", Urgency::Normal, 200);
+        first.read = false;
+        let mut replay = Notification::new(1, "Mail", "replay", "b", Urgency::Normal, 100);
+        replay.read = false;
+        let items = vec![first, replay];
+        let groups = s.groups(&items, 300);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].items.len(), 1, "group duplicated an id");
+        assert_eq!(groups[0].items[0].title, "first");
+        assert_eq!(groups[0].unread, 1);
+    }
+}
