@@ -4,6 +4,9 @@ version = "0.2.0"
 edition = "2021"
 description = "QUARANTINED rustls TLS prototype for CrabbyFiles (ADR 0002 step 2). Not used by the shipped app; default build is an empty stub."
 license = "MIT"
+# Quarantined prototype: never publishable to crates.io, even
+# by accident (`cargo publish` in this directory must refuse).
+publish = false
 
 # ADR 0002 migration step 2 prototype. This crate is deliberately
 # quarantined:
