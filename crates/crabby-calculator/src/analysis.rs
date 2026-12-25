@@ -827,12 +827,45 @@ pub fn loan(principal: f64, annual_rate_percent: f64, months: u32) -> Option<Loa
         return None;
     }
     let r = annual_rate_percent / 100.0 / 12.0;
-    let payment = if r == 0.0 {
-        principal / months as f64
-    } else {
-        let denom = -(-(months as f64) * r.ln_1p()).exp_m1();
-        principal * r / denom
-    };
+    if r == 0.0 {
+        let payment = principal / months as f64;
+        if !payment.is_finite() {
+            return None;
+        }
+        return Some(Loan {
+            monthly_payment: payment,
+            total_paid: principal,
+            total_interest: 0.0,
+        });
+    }
+    // Double-double payment and interest: total_interest
+    // = total_paid - principal in f64 cancels ~8 digits
+    // at a 1e-7% rate (2.2e-9 relative off, proof29).
+    // Overflow falls back to the f64 form.
+    use crate::numeric::Dd;
+    let r_dd = Dd::from(annual_rate_percent).div_f64(1200.0);
+    let denom = Dd::from(months as f64)
+        .mul(Dd::from(1.0).add(r_dd).ln())
+        .neg()
+        .expm1_dd()
+        .neg();
+    let payment_dd = Dd::from(principal).mul(r_dd).div(denom);
+    let total_dd = payment_dd.mul_f64(months as f64);
+    let interest_dd = total_dd.sub(Dd::from(principal));
+    if payment_dd.is_finite() && total_dd.is_finite() && interest_dd.is_finite() {
+        let (payment, total) = (payment_dd.value(), total_dd.value());
+        if payment.is_finite() && total.is_finite() {
+            return Some(Loan {
+                monthly_payment: payment,
+                total_paid: total,
+                // Mathematically >= 0; clamp rounding dust
+                // at tiny rates.
+                total_interest: interest_dd.value().max(0.0),
+            });
+        }
+    }
+    let denom = -(-(months as f64) * r.ln_1p()).exp_m1();
+    let payment = principal * r / denom;
     let total = payment * months as f64;
     if !payment.is_finite() || !total.is_finite() {
         return None;
@@ -840,7 +873,6 @@ pub fn loan(principal: f64, annual_rate_percent: f64, months: u32) -> Option<Loa
     Some(Loan {
         monthly_payment: payment,
         total_paid: total,
-        // Mathematically >= 0; clamp rounding dust at tiny rates.
         total_interest: (total - principal).max(0.0),
     })
 }
@@ -1308,32 +1340,64 @@ pub const MAX_BINOMIAL_N: u32 = 100_000;
 /// bracket left the PMFs below 8.5e-8 relative off at
 /// the 32-count cell threshold (proof26); stopping at
 /// the quintic term still left 1.7e-14 (proof27).
-fn ln_choose_stirling_corr(nf: f64, kf: f64) -> f64 {
+fn ln_choose_stirling_corr_dd(nf: f64, kf: f64) -> crate::numeric::Dd {
+    use crate::numeric::Dd;
     let mf = nf - kf;
-    let term = |power: i32| 1.0 / nf.powi(power) - 1.0 / kf.powi(power) - 1.0 / mf.powi(power);
-    term(1) / 12.0 - term(3) / 360.0 + term(5) / 1260.0 - term(7) / 1680.0 + term(9) / 1188.0
+    let term = |power: i32| {
+        Dd::from(1.0)
+            .div(Dd::from(nf).mul(Dd::from(nf.powi(power - 1))))
+            .sub(Dd::from(1.0).div(Dd::from(kf).mul(Dd::from(kf.powi(power - 1)))))
+            .sub(Dd::from(1.0).div(Dd::from(mf).mul(Dd::from(mf.powi(power - 1)))))
+    };
+    // 1/n^p formed as 1/(n * n^(p-1)): n^p itself is exact
+    // enough in f64 for the correction's magnitude, but the
+    // differences cancel at q ~ 1/2.
+    term(1)
+        .div_f64(12.0)
+        .sub(term(3).div_f64(360.0))
+        .add(term(5).div_f64(1260.0))
+        .sub(term(7).div_f64(1680.0))
+        .add(term(9).div_f64(1188.0))
 }
 
-fn ln_binomial_pmf(n: u32, k: u32, p: f64) -> Option<f64> {
+/// ln binomial PMF in double-double. The f64 KL/Stirling
+/// form cancels ~n-magnitude terms at the mode and capped
+/// binomial_cdf(1e5, 49900, 1/2) at 7e-15 relative
+/// (proof29); the small-cell form likewise.
+fn ln_binomial_pmf_dd(n: u32, k: u32, p: f64) -> Option<crate::numeric::Dd> {
+    use crate::numeric::Dd;
     let (nf, kf) = (n as f64, k as f64);
+    let p_dd = Dd::from(p);
+    let q_dd = Dd::from(1.0).sub(p_dd);
     if k == 0 {
-        return Some(nf * (-p).ln_1p());
+        return Some(q_dd.ln().mul_f64(nf));
     }
     if k == n {
-        return Some(nf * p.ln());
+        return Some(p_dd.ln().mul_f64(nf));
     }
     if k.min(n - k) < 32 {
         return Some(
-            -crate::applied::ln_beta(kf + 1.0, nf - kf + 1.0)? - (nf + 1.0).ln()
-                + kf * p.ln()
-                + (nf - kf) * (-p).ln_1p(),
+            crate::applied::ln_choose_dd(nf, kf)
+                .add(p_dd.ln().mul_f64(kf))
+                .add(q_dd.ln().mul_f64(nf - kf)),
         );
     }
-    let q = kf / nf;
-    // KL(q || p) with ln1p ratios so q ~ p stays accurate.
-    let kl = q * ((q - p) / p).ln_1p() + (1.0 - q) * ((p - q) / (1.0 - p)).ln_1p();
-    let corr = ln_choose_stirling_corr(nf, kf);
-    Some(-nf * kl - 0.5 * (2.0 * std::f64::consts::PI * nf * q * (1.0 - q)).ln() + corr)
+    let q = Dd::from(kf).div(Dd::from(nf));
+    let one = Dd::from(1.0);
+    // KL(q || p) with DD log ratios so q ~ p stays accurate.
+    let kl = q
+        .mul(q.div(p_dd).ln())
+        .add(one.sub(q).mul(one.sub(q).div(q_dd).ln()));
+    let corr = ln_choose_stirling_corr_dd(nf, kf);
+    let two_pi = Dd {
+        hi: std::f64::consts::TAU,
+        lo: 2.449_293_598_294_706_4e-16,
+    };
+    Some(
+        kl.mul_f64(-nf)
+            .sub(two_pi.mul_f64(nf).mul(q).mul(one.sub(q)).ln().div_f64(2.0))
+            .add(corr),
+    )
 }
 
 /// Binomial probability of exactly `k` successes in `n` trials
@@ -1360,7 +1424,7 @@ pub fn binomial_pmf(n: u32, k: u32, p: f64) -> Option<f64> {
         // cancels ~n-magnitude terms at the mode and was
         // 1.5e-9 relative off at n = 100000 (proof26), so
         // it now serves only small cells.
-        return Some(ln_binomial_pmf(n, k, p)?.exp().clamp(0.0, 1.0));
+        return Some(ln_binomial_pmf_dd(n, k, p)?.exp().clamp(0.0, 1.0));
     }
     if p == 0.0 {
         return Some(if k == 0 { 1.0 } else { 0.0 });
@@ -1402,24 +1466,34 @@ pub fn binomial_cdf(n: u32, k: u32, p: f64) -> Option<f64> {
         return Some(0.0);
     }
     let mode = ((n as f64 + 1.0) * p).floor() as u32;
+    // Double-double recurrence and sum: the f64 walk
+    // accumulated ~1e-14 relative error over 5e4 terms at
+    // n = 1e5 (proof29).
+    use crate::numeric::Dd;
     if k < mode {
-        let mut term = binomial_pmf(n, k, p)?;
+        let mut term = ln_binomial_pmf_dd(n, k, p)?.exp_dd();
         let mut total = term;
-        let ratio = (1.0 - p) / p;
+        let ratio = Dd::from(1.0).sub(Dd::from(p)).div(Dd::from(p));
         for i in (1..=k).rev() {
-            term *= i as f64 / (n - i + 1) as f64 * ratio;
-            total += term;
+            term = term
+                .mul_f64(i as f64)
+                .div_f64((n - i + 1) as f64)
+                .mul(ratio);
+            total = total.add(term);
         }
-        Some(total.clamp(0.0, 1.0))
+        Some(total.value().clamp(0.0, 1.0))
     } else {
-        let mut term = binomial_pmf(n, k + 1, p)?;
+        let mut term = ln_binomial_pmf_dd(n, k + 1, p)?.exp_dd();
         let mut tail = term;
-        let ratio = p / (1.0 - p);
+        let ratio = Dd::from(p).div(Dd::from(1.0).sub(Dd::from(p)));
         for i in (k + 1)..n {
-            term *= (n - i) as f64 / (i + 1) as f64 * ratio;
-            tail += term;
+            term = term
+                .mul_f64((n - i) as f64)
+                .div_f64((i + 1) as f64)
+                .mul(ratio);
+            tail = tail.add(term);
         }
-        Some((1.0 - tail).clamp(0.0, 1.0))
+        Some(Dd::from(1.0).sub(tail).value().clamp(0.0, 1.0))
     }
 }
 
@@ -1577,9 +1651,15 @@ pub fn geometric_mean(values: &[f64]) -> Option<f64> {
     }
     // Log-space mean: the product itself would overflow long
     // before the mean does. Result lies within [min, max].
-    let mean_ln =
-        compensated_sum(&values.iter().map(|v| v.ln()).collect::<Vec<_>>()) / values.len() as f64;
-    Some(mean_ln.exp())
+    // Double-double logs: f64 ln(1e300) ~ 690.8 has spacing
+    // 1.1e-13, so [1e300, 1e300, 1e-300] was 1.8e-14
+    // relative off (proof29).
+    use crate::numeric::Dd;
+    let mut sum = Dd::from(0.0);
+    for v in values {
+        sum = sum.add(Dd::from(*v).ln());
+    }
+    Some(sum.div_f64(values.len() as f64).exp())
 }
 
 /// Harmonic mean; `None` unless every value is positive.
@@ -1679,6 +1759,27 @@ pub fn npv(rate: f64, cash_flows: &[f64]) -> Option<f64> {
     // [1e308, 1e308, -1e308, -1e308] at rate 0 is exactly
     // 0, not a refusal. A result that truly overflows
     // still converts to `None`.
+    // Double-double Horner first: the ScaledFloat (f64
+    // mantissa) walk accumulated 4.1e-14 relative error
+    // over 10,000 level flows (proof29). Overflow of the
+    // DD accumulator (suffix sums past f64 range that
+    // later flows cancel) falls back to the scaled walk.
+    {
+        use crate::numeric::Dd;
+        let denom = Dd::from(1.0).add(Dd::from(rate));
+        let mut acc = Dd::from(0.0);
+        let mut overflow = false;
+        for cf in cash_flows.iter().rev() {
+            acc = acc.div(denom).add(Dd::from(*cf));
+            if !acc.is_finite() {
+                overflow = true;
+                break;
+            }
+        }
+        if !overflow {
+            return Some(acc.value());
+        }
+    }
     let mut acc = ScaledFloat::zero();
     for cf in cash_flows.iter().rev() {
         acc = acc.div_f64(1.0 + rate).add(ScaledFloat::from_f64(*cf));
@@ -1713,7 +1814,11 @@ pub fn irr(cash_flows: &[f64]) -> Option<f64> {
     for _ in 0..200 {
         let mid = (lo + hi) / 2.0;
         let fmid = npv(mid, cash_flows)?;
-        if fmid == 0.0 || (hi - lo) < 1e-12 {
+        // Relative bracket: the old absolute 1e-12 stop
+        // returned a true 1e-9 rate 1.3e-4 relative off
+        // (proof29). Bisection to f64 resolution is ~60
+        // iterations from the initial bracket.
+        if fmid == 0.0 || mid == lo || mid == hi || (hi - lo) <= 1e-15 * mid.abs() {
             return Some(mid);
         }
         if (fmid > 0.0) == (flo > 0.0) {
@@ -1843,6 +1948,46 @@ pub fn normal_inverse_cdf(p: f64) -> Option<f64> {
 /// `None` for invalid inputs.
 pub const MAX_POISSON_LAMBDA: f64 = 100_000.0;
 
+/// ln Poisson PMF in double-double. The f64 Stirling form
+/// cancels ~|lambda-k|-magnitude terms (kf ln(lambda/kf)
+/// against lambda-kf) and capped poisson_cdf(1e4, 9900)
+/// at 1.2e-14 relative (proof29).
+fn ln_poisson_pmf_dd(lambda: f64, k: u32) -> crate::numeric::Dd {
+    use crate::numeric::Dd;
+    let kf = k as f64;
+    if k >= 32 {
+        // KL/Stirling form (see poisson_pmf history):
+        // ln pmf = -(lambda-k) + k ln(lambda/k)
+        // - (1/2) ln(2 pi k) - 1/(12k) + 1/(360 k^3)
+        // - 1/(1260 k^5) + 1/(1680 k^7) - 1/(1188 k^9).
+        let ln_ratio = Dd::from(lambda).div_f64(kf).ln();
+        let inv = Dd::from(1.0).div_f64(kf);
+        let inv2 = inv.mul(inv);
+        let corr =
+            inv.mul(
+                Dd::from(-1.0 / 12.0).add(inv2.mul(Dd::from(1.0 / 360.0).add(inv2.mul(
+                    Dd::from(-1.0 / 1260.0).add(
+                        inv2.mul(Dd::from(1.0 / 1680.0).add(inv2.mul(Dd::from(-1.0 / 1188.0)))),
+                    ),
+                )))),
+            );
+        let two_pi = Dd {
+            hi: std::f64::consts::TAU,
+            lo: 2.449_293_598_294_706_4e-16,
+        };
+        Dd::from(kf)
+            .sub(Dd::from(lambda))
+            .add(ln_ratio.mul_f64(kf))
+            .sub(two_pi.mul_f64(kf).ln().div_f64(2.0))
+            .add(corr)
+    } else {
+        Dd::from(kf)
+            .mul(Dd::from(lambda).ln())
+            .sub(Dd::from(lambda))
+            .sub(crate::applied::ln_gamma_dd(Dd::from(kf + 1.0)))
+    }
+}
+
 pub fn poisson_pmf(lambda: f64, k: u32) -> Option<f64> {
     if !lambda.is_finite() || lambda < 0.0 {
         return None;
@@ -1850,44 +1995,10 @@ pub fn poisson_pmf(lambda: f64, k: u32) -> Option<f64> {
     if lambda == 0.0 {
         return Some(if k == 0 { 1.0 } else { 0.0 });
     }
-    if k >= 32 {
-        // KL/Stirling form: -lambda + k ln lambda -
-        // lgamma(k+1) cancels ~k ln k terms at the mode
-        // for large k (2.2e-10 relative off at
-        // lambda = k = 100000, proof26), so use it
-        // whenever k >= 32, not only past the caps.
-        // ln pmf = -(lambda-k) + k ln(lambda/k)
-        // - (1/2) ln(2 pi k) - 1/(12k) + 1/(360 k^3)
-        // - 1/(1260 k^5) + 1/(1680 k^7) - 1/(1188 k^9)
-        // (stopping at the quintic term left 1.7e-14
-        // relative at k = 32, proof27).
-        let kf = k as f64;
-        // kf * ln(lambda/kf) through ln1p near lambda = kf:
-        // the difference of logs rounds at ~4e-16 absolute
-        // and kf amplifies it (7e-14 relative in
-        // poisson_cdf(200,180) through pmf(180), proof27).
-        let ln_ratio = if (0.5..=2.0).contains(&(lambda / kf)) {
-            ((lambda - kf) / kf).ln_1p()
-        } else {
-            lambda.ln() - kf.ln()
-        };
-        let ln_pmf = -(lambda - kf) + kf * ln_ratio
-            - 0.5 * (2.0 * std::f64::consts::PI * kf).ln()
-            - 1.0 / (12.0 * kf)
-            + 1.0 / (360.0 * kf.powi(3))
-            - 1.0 / (1260.0 * kf.powi(5))
-            + 1.0 / (1680.0 * kf.powi(7))
-            - 1.0 / (1188.0 * kf.powi(9));
-        return Some(ln_pmf.exp().clamp(0.0, 1.0));
-    }
-    let ln_fact = ln_gamma(k as f64 + 1.0)?;
-    Some(
-        (-lambda + k as f64 * lambda.ln() - ln_fact)
-            .exp()
-            .clamp(0.0, 1.0),
-    )
+    Some(ln_poisson_pmf_dd(lambda, k).exp().clamp(0.0, 1.0))
 }
 
+/// Poisson CDF: probability of at most `k` events.
 pub fn poisson_cdf(lambda: f64, k: u32) -> Option<f64> {
     if !lambda.is_finite() || lambda < 0.0 {
         return None;
@@ -1899,26 +2010,24 @@ pub fn poisson_cdf(lambda: f64, k: u32) -> Option<f64> {
         // P(X <= k) = Q(k+1, lambda), O(1) in k.
         return crate::applied::regularized_gamma_q(k as f64 + 1.0, lambda);
     }
+    // Double-double recurrence and sum (proof29).
+    use crate::numeric::Dd;
     if (k as f64) < lambda {
-        let mut term = poisson_pmf(lambda, k)?;
+        let mut term = ln_poisson_pmf_dd(lambda, k).exp_dd();
         let mut total = term;
-        let mut compensation = 0.0;
         for i in (1..=k).rev() {
-            term *= i as f64 / lambda;
-            let next = total + term;
-            if total.abs() >= term.abs() {
-                compensation += (total - next) + term;
-            } else {
-                compensation += (term - next) + total;
-            }
-            total = next;
+            term = term.mul_f64(i as f64).div_f64(lambda);
+            total = total.add(term);
         }
-        Some((total + compensation).clamp(0.0, 1.0))
+        Some(total.value().clamp(0.0, 1.0))
     } else {
         // pmf(k + 1) by recurrence from pmf(k): k may sit at
         // the PMF cap, where evaluating pmf(k + 1) directly
         // would refuse the whole CDF.
-        let mut term = poisson_pmf(lambda, k)? * lambda / (k as f64 + 1.0);
+        let mut term = ln_poisson_pmf_dd(lambda, k)
+            .exp_dd()
+            .mul_f64(lambda)
+            .div_f64(k as f64 + 1.0);
         let mut tail = term;
         let mut i = k + 1;
         // Tail terms shrink once i > lambda. Bound the walk
@@ -1926,24 +2035,15 @@ pub fn poisson_cdf(lambda: f64, k: u32) -> Option<f64> {
         // half the mass lies past the cap index, and stopping
         // there reported cdf(99999, 99999) ~= 0.999.
         let mut steps = 0u32;
-        while term > 1e-18 && steps < 300_000 {
+        while term.hi > 1e-18 && steps < 300_000 {
             i += 1;
             steps += 1;
-            term *= lambda / i as f64;
-            tail += term;
+            term = term.mul_f64(lambda).div_f64(i as f64);
+            tail = tail.add(term);
         }
-        Some((1.0 - tail).clamp(0.0, 1.0))
+        Some(Dd::from(1.0).sub(tail).value().clamp(0.0, 1.0))
     }
 }
-
-// ---------- statistical inference ----------
-//
-// Student-t and chi-square distributions via the regularised
-// incomplete beta / gamma functions (continued fractions,
-// Numerical Recipes style), on top of the engine's Lanczos
-// lgamma. Two-sided p-values throughout; degenerate samples
-// (zero variance) are refused rather than reported as
-// infinite statistics.
 
 fn ln_gamma(x: f64) -> Option<f64> {
     crate::engine::lgamma(x).ok()
@@ -2356,7 +2456,7 @@ pub fn negative_binomial_pmf(k: u32, r: u32, p: f64) -> Option<f64> {
             let q = kf / nf;
             let prob = 1.0 - p;
             let kl = q * ((q - prob) / prob).ln_1p() + (1.0 - q) * ((prob - q) / p).ln_1p();
-            let corr = ln_choose_stirling_corr(nf, kf);
+            let corr = ln_choose_stirling_corr_dd(nf, kf).value();
             -nf * kl - 0.5 * (2.0 * std::f64::consts::PI * nf * q * (1.0 - q)).ln() + corr + p.ln()
         }
     };
@@ -2419,7 +2519,7 @@ pub fn hypergeometric_pmf(k: u32, population: u32, successes: u32, draws: u32) -
             // Stirling prefactors of the three ln_choose.
             let pref = |n: f64, kk: f64| {
                 -0.5 * (2.0 * std::f64::consts::PI * kk * (n - kk) / n).ln()
-                    + ln_choose_stirling_corr(n, kk)
+                    + ln_choose_stirling_corr_dd(n, kk).value()
             };
             let ln = -kl + pref(sf, kf) + pref(nf - sf, df - kf) - pref(nf, df);
             return Some(ln.exp().clamp(0.0, 1.0));

@@ -2119,14 +2119,24 @@ pub fn spherical_bessel_j(n: usize, x: f64) -> Option<f64> {
         // stable in this regime and avoids the Miller
         // recurrence's ~x-step rounding accumulation
         // (j_2(100 pi) was 7e-8 off after 346 steps).
-        let mut j_prev = x.sin() / x;
-        let mut j_cur = x.sin() / (x * x) - x.cos() / x;
+        // Double-double: the f64 recurrence still
+        // accumulated 2.0e-15 relative error by n = 10,
+        // x = 100 (proof29).
+        use crate::numeric::Dd;
+        let x_dd = Dd::from(x);
+        let (sin_dd, cos_dd) = if x <= 1e6 {
+            Dd::sin_cos_reduced(x)
+        } else {
+            (Dd::from(x.sin()), Dd::from(x.cos()))
+        };
+        let mut j_prev = sin_dd.div(x_dd);
+        let mut j_cur = sin_dd.div(x_dd.mul(x_dd)).sub(cos_dd.div(x_dd));
         for k in 1..n {
-            let j_next = (2 * k + 1) as f64 / x * j_cur - j_prev;
+            let j_next = j_cur.mul_f64((2 * k + 1) as f64).div(x_dd).sub(j_prev);
             j_prev = j_cur;
             j_cur = j_next;
         }
-        let result = sign * j_cur;
+        let result = sign * j_cur.value();
         return if result.is_finite() {
             Some(result)
         } else {
@@ -2202,26 +2212,35 @@ pub fn spherical_bessel_y(n: usize, x: f64) -> Option<f64> {
         1.0
     };
     let x = x.abs();
-    let mut y_prev = -x.cos() / x; // y_0
+    // Double-double seeds/recurrence, as in
+    // spherical_bessel_j (proof29).
+    use crate::numeric::Dd;
+    let x_dd = Dd::from(x);
+    let (sin_dd, cos_dd) = if x <= 1e6 {
+        Dd::sin_cos_reduced(x)
+    } else {
+        (Dd::from(x.sin()), Dd::from(x.cos()))
+    };
+    let mut y_prev = cos_dd.div(x_dd).neg(); // y_0
     if n == 0 {
         // y_0(5e-324) overflows: None, not Some(-inf).
-        let r = sign * y_prev;
+        let r = sign * y_prev.value();
         return if r.is_finite() { Some(r) } else { None };
     }
-    let mut y_cur = -x.cos() / (x * x) - x.sin() / x; // y_1
+    let mut y_cur = cos_dd.div(x_dd.mul(x_dd)).neg().sub(sin_dd.div(x_dd)); // y_1
     if n == 1 {
-        let r = sign * y_cur;
+        let r = sign * y_cur.value();
         return if r.is_finite() { Some(r) } else { None };
     }
     for k in 1..n {
-        let y_next = (2 * k + 1) as f64 / x * y_cur - y_prev;
+        let y_next = y_cur.mul_f64((2 * k + 1) as f64).div(x_dd).sub(y_prev);
         y_prev = y_cur;
         y_cur = y_next;
         if !y_cur.is_finite() {
             return None;
         }
     }
-    let result = sign * y_cur;
+    let result = sign * y_cur.value();
     if result.is_finite() {
         Some(result)
     } else {

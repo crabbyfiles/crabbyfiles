@@ -379,7 +379,71 @@ pub fn beta_function(a: f64, b: f64) -> Option<f64> {
     fin(ln_beta(a, b)?.exp())
 }
 
+/// The beta continued fraction in double-double. In f64
+/// its accumulated rounding capped the CDF at ~4e-15
+/// relative (negative_binomial_cdf(1e4, 1e4, 1/2) and
+/// student_t_cdf(3, 1e5), proof29) even though the front
+/// factor already ran in BigFloat. Huge shapes keep the
+/// f64 ratio form below, whose overflow-avoidance the DD
+/// coefficients do not need at moderate shapes.
+fn beta_continued_fraction_dd(a: f64, b: f64, x: f64) -> Option<f64> {
+    use crate::numeric::Dd;
+    const MAX_ITER: usize = 20_000;
+    let (a, b, x) = (Dd::from(a), Dd::from(b), Dd::from(x));
+    let qab = a.add(b);
+    let qap = a.add(Dd::from(1.0));
+    let qam = a.sub(Dd::from(1.0));
+    let one = Dd::from(1.0);
+    let tiny = Dd::from(1e-300);
+    let mut c = one;
+    let mut d = one.sub(qab.mul(x).div(qap));
+    if d.hi.abs() < 1e-300 {
+        d = tiny;
+    }
+    d = one.div(d);
+    let mut h = d;
+    for m in 1..=MAX_ITER {
+        let m = Dd::from(m as f64);
+        let m2 = m.mul_f64(2.0);
+        // Even step.
+        let mut aa = m.div(qam.add(m2)).mul(b.sub(m).div(a.add(m2))).mul(x);
+        d = one.add(aa.mul(d));
+        if d.hi.abs() < 1e-300 {
+            d = tiny;
+        }
+        c = one.add(aa.div(c));
+        if c.hi.abs() < 1e-300 {
+            c = tiny;
+        }
+        d = one.div(d);
+        h = h.mul(d.mul(c));
+        // Odd step.
+        aa = x
+            .mul(a.add(m).div(a.add(m2)))
+            .mul(qab.add(m).div(qap.add(m2)))
+            .neg();
+        d = one.add(aa.mul(d));
+        if d.hi.abs() < 1e-300 {
+            d = tiny;
+        }
+        c = one.add(aa.div(c));
+        if c.hi.abs() < 1e-300 {
+            c = tiny;
+        }
+        d = one.div(d);
+        let delta = d.mul(c);
+        h = h.mul(delta);
+        if delta.sub(one).value().abs() < 1e-30 {
+            return fin(h.value());
+        }
+    }
+    None
+}
+
 fn beta_continued_fraction(a: f64, b: f64, x: f64) -> Option<f64> {
+    if a <= 1e12 && b <= 1e12 {
+        return beta_continued_fraction_dd(a, b, x);
+    }
     // Near the mean with large shapes the fraction needs
     // O(sqrt(a)) terms (a = b = 1e8 takes ~2,300); the old
     // 500 cap returned the unconverged value as if exact.
@@ -637,6 +701,74 @@ pub(crate) fn regularized_incomplete_beta_xy(x: f64, y: f64, a: f64, b: f64) -> 
             .sub(&bigfloat_ln(&bf(shape)?)?)
     };
     let big_front = a.max(b) >= 32.0 && a <= 1e6 && b <= 1e6;
+    // Hypergeometric series route for a small shape on
+    // the small-x side: I_x(a,b) = exp(ln_front(a)) *
+    // 2F1(a+b, 1; a+1; x), terms positive. The continued
+    // fraction is ill-conditioned there (its Lentz
+    // d = 1 + aa*d cancellation amplifies rounding by
+    // ~1e19 at a = 1/2, b = 5e4, x = 9e-5, so even the
+    // DD fraction capped student_t_cdf(3, 1e5) at
+    // 7e-16 absolute, proof29). Gated so the term ratio
+    // (a+b+n)x/(a+1+n) starts bounded and decays.
+    let beta_series = |shape: f64, other: f64, t: f64| -> Option<f64> {
+        use crate::numeric::Dd;
+        let mut term = Dd::from(1.0);
+        let mut sum = term;
+        for n in 0..100_000u32 {
+            let ratio = Dd::from(shape + other + n as f64)
+                .div(Dd::from(shape + 1.0 + n as f64))
+                .mul_f64(t);
+            term = term.mul(ratio);
+            sum = sum.add(term);
+            if term.hi.abs() < sum.hi.abs() * 1e-33 {
+                return Some(sum.value());
+            }
+            if !sum.is_finite() {
+                return None;
+            }
+        }
+        None
+    };
+    if a <= 32.0 && x <= 0.5 && x * (a + b) <= 20.0 {
+        if let Some(series) = beta_series(a, b, x) {
+            let value = if big_front {
+                use crate::leap14::{bigfloat_exp, bigfloat_ln, BigFloat};
+                let ln_value =
+                    ln_front_big(a)?.add(&bigfloat_ln(&BigFloat::from_f64(series, BIG_PREC)?)?)?;
+                if ln_value.to_f64().map_or(false, |v| v < -745.0) {
+                    0.0
+                } else {
+                    bigfloat_exp(&ln_value)?.to_f64()?
+                }
+            } else {
+                (ln_front_minus(a)? + series.ln()).exp()
+            };
+            return fin(value.clamp(0.0, 1.0));
+        }
+    }
+    if b <= 32.0 && y <= 0.5 && y * (a + b) <= 20.0 {
+        if let Some(series) = beta_series(b, a, y) {
+            // Complement I_y(b, a) by series; recover the
+            // value through -expm1(ln complement) when the
+            // complement is near 1.
+            let ln_complement = if big_front {
+                use crate::leap14::{bigfloat_ln, BigFloat};
+                ln_front_big(b)?
+                    .add(&bigfloat_ln(&BigFloat::from_f64(series, BIG_PREC)?)?)?
+                    .to_f64()?
+            } else {
+                ln_front_minus(b)? + series.ln()
+            };
+            let value = if ln_complement > -1.0 {
+                -ln_complement.exp_m1()
+            } else if ln_complement < -745.0 {
+                1.0
+            } else {
+                1.0 - ln_complement.exp()
+            };
+            return fin(value.clamp(0.0, 1.0));
+        }
+    }
     // Use the continued fraction on whichever side converges fast.
     let value = if x < (a + 1.0) / (a + b + 2.0) {
         let cf = beta_continued_fraction(a, b, x)?;
@@ -752,6 +884,22 @@ fn ln_gamma_front(a: f64, x: f64, plus_one: bool) -> Option<f64> {
 /// moderate band the f64 Stirling-combined form (whose
 /// terms are already combined) serves.
 fn gamma_front_times(a: f64, x: f64, plus_one: bool, factor: f64) -> Option<f64> {
+    if a < 32.0 && factor > 0.0 && x > 0.0 {
+        // Double-double log front factor: the f64 form
+        // cancels ~x-magnitude terms (Q(1/2, 50) was
+        // 3.7e-15 relative off, proof29).
+        use crate::numeric::Dd;
+        let shape = if plus_one { a + 1.0 } else { a };
+        let ln_value = Dd::from(a)
+            .mul(Dd::from(x).ln())
+            .sub(Dd::from(x))
+            .sub(ln_gamma_dd(Dd::from(shape)))
+            .add(Dd::from(factor).ln());
+        if ln_value.hi < -745.0 {
+            return Some(0.0);
+        }
+        return fin(ln_value.exp());
+    }
     if (32.0..=1e6).contains(&a) && factor > 0.0 {
         use crate::leap14::{bigfloat_exp, bigfloat_ln, BigFloat};
         let bf = |v: f64| BigFloat::from_f64(v, BIG_PREC);
@@ -834,32 +982,37 @@ pub fn regularized_gamma_p(a: f64, x: f64) -> Option<f64> {
 }
 
 fn regularized_gamma_q_cf(a: f64, x: f64) -> Option<f64> {
-    const TINY: f64 = 1e-300;
-    let mut b = x + 1.0 - a;
-    let mut c = 1.0 / TINY;
-    let mut d = if b.abs() < TINY { TINY } else { b };
-    d = 1.0 / d;
+    // Continued fraction in double-double: the f64 form
+    // accumulated 1.2e-15 relative error at Q(1000, 1100)
+    // even with the BigFloat front factor (proof29).
+    use crate::numeric::Dd;
+    let one = Dd::from(1.0);
+    let tiny = Dd::from(1e-300);
+    let mut b = Dd::from(x).add(one).sub(Dd::from(a));
+    let mut c = Dd::from(1e300);
+    let mut d = if b.hi.abs() < 1e-300 { tiny } else { b };
+    d = one.div(d);
     let mut h = d;
     // Same O(sqrt(a)) iteration growth as the series route;
     // refuse unconverged rather than return a partial CF.
     let cap = 10_000 + (24.0 * a.sqrt()) as usize;
     let mut converged = false;
     for i in 1..=cap {
-        let i = i as f64;
-        let an = -i * (i - a);
-        b += 2.0;
-        d = an * d + b;
-        if d.abs() < TINY {
-            d = TINY;
+        let i_dd = Dd::from(i as f64);
+        let an = i_dd.mul(i_dd.sub(Dd::from(a))).neg();
+        b = b.add(Dd::from(2.0));
+        d = an.mul(d).add(b);
+        if d.hi.abs() < 1e-300 {
+            d = tiny;
         }
-        c = b + an / c;
-        if c.abs() < TINY {
-            c = TINY;
+        c = b.add(an.div(c));
+        if c.hi.abs() < 1e-300 {
+            c = tiny;
         }
-        d = 1.0 / d;
-        let delta = d * c;
-        h *= delta;
-        if (delta - 1.0).abs() < 1e-16 {
+        d = one.div(d);
+        let delta = d.mul(c);
+        h = h.mul(delta);
+        if delta.sub(one).value().abs() < 1e-30 {
             converged = true;
             break;
         }
@@ -867,7 +1020,7 @@ fn regularized_gamma_q_cf(a: f64, x: f64) -> Option<f64> {
     if !converged {
         return None;
     }
-    let value = gamma_front_times(a, x, false, h)?;
+    let value = gamma_front_times(a, x, false, h.value())?;
     fin(value.clamp(0.0, 1.0))
 }
 
@@ -909,6 +1062,57 @@ pub fn lambert_w_branch(x: f64, branch: i32) -> Option<f64> {
         return None;
     }
     let branch_point = -1.0 / std::f64::consts::E;
+    if (branch == 0 || branch == -1) && x <= -0.3 && x >= branch_point {
+        // Near the branch point the f64 Halley iteration
+        // cannot resolve w: f = w e^w - x cancels to
+        // ~1e-16 absolute while dw/dx ~ 1/sqrt(2(ex+1))
+        // amplifies it (both branches were 3.5e-11
+        // relative off at x = -1/e + 1e-12, proof29).
+        // Series start in signed q = +-sqrt(2(ex+1)) and
+        // Halley polish, all in double-double.
+        use crate::numeric::Dd;
+        let e_dd = Dd {
+            hi: std::f64::consts::E,
+            lo: 1.445_646_891_729_250_2e-16,
+        };
+        let x_dd = Dd::from(x);
+        // The represented branch point -1/E (f64) sits a
+        // hair below the true -1/e, so ex + 1 can be a
+        // tiny negative DD; clamp it to the branch point.
+        let ex1 = e_dd.mul(x_dd).add(Dd::from(1.0));
+        let p = if ex1.hi < 0.0 {
+            Dd::from(0.0)
+        } else {
+            ex1.mul_f64(2.0).sqrt()
+        };
+        let q = if branch == 0 { p } else { p.neg() };
+        // W = -1 + q - q^2/3 + 11 q^3/72 - 43 q^4/540
+        // + 769 q^5/17280 - ... (DLMF 4.13.10).
+        let mut w = Dd::from(-1.0).add(q);
+        let mut q_pow = q.mul(q);
+        for coeff in [-1.0 / 3.0, 11.0 / 72.0, -43.0 / 540.0, 769.0 / 17_280.0] {
+            w = w.add(q_pow.mul_f64(coeff));
+            q_pow = q_pow.mul(q);
+        }
+        for _ in 0..50 {
+            let ew = w.exp_dd();
+            let f = w.mul(ew).sub(x_dd);
+            let denom = ew.mul(w.add(Dd::from(1.0))).sub(
+                w.add(Dd::from(2.0))
+                    .mul(f)
+                    .div(w.mul_f64(2.0).add(Dd::from(2.0))),
+            );
+            if denom.hi == 0.0 || !denom.is_finite() {
+                break;
+            }
+            let step = f.div(denom);
+            w = w.sub(step);
+            if step.hi.abs() < 1e-30 {
+                break;
+            }
+        }
+        return fin(w.value());
+    }
     let mut w = match branch {
         0 => {
             if x < branch_point {
@@ -1141,20 +1345,25 @@ pub fn bessel_j1(x: f64) -> Option<f64> {
 }
 
 fn bessel_i_series(nu: u32, x: f64) -> Option<f64> {
-    let half = x / 2.0;
-    let mut term = if nu == 0 { 1.0 } else { half };
+    // Double-double recurrence/sum: at x = 700 the f64
+    // series accumulated 2.1e-15 relative error over its
+    // ~350 significant terms (proof29).
+    use crate::numeric::Dd;
+    let half = Dd::from(x / 2.0);
+    let half_sq = half.mul(half);
+    let mut term = if nu == 0 { Dd::from(1.0) } else { half };
     let mut sum = term;
     for k in 1..=1000u32 {
-        term *= half * half / (k as f64 * (k + nu) as f64);
-        sum += term;
+        term = term.mul(half_sq).div_f64(k as f64 * (k + nu) as f64);
+        sum = sum.add(term);
         if !sum.is_finite() {
             return None;
         }
-        if term.abs() < sum.abs() * 1e-17 {
+        if term.hi.abs() < sum.hi.abs() * 1e-33 {
             break;
         }
     }
-    fin(sum)
+    fin(sum.value())
 }
 
 /// Modified Bessel function I0(x); overflow past ~710 is `None`.
@@ -1680,6 +1889,60 @@ pub fn chi_square_quantile(p: f64, df: f64) -> Option<f64> {
 pub fn student_t_pdf(t: f64, df: f64) -> Option<f64> {
     if !(positive(df) && t.is_finite()) {
         return None;
+    }
+    if df <= 1e7 && (t * t / df).is_finite() {
+        // Log density in double-double: the f64 form's
+        // ln1p(t^2/df) rounding is amplified by df/2
+        // (1.8e-15 relative off at df = 1e5, t = 3,
+        // proof29), and lgamma differences cancel below
+        // df = 32. Huge df / t keep the scaled forms
+        // below.
+        use crate::numeric::Dd;
+        let half_ln_two_pi = Dd {
+            hi: 0.918_938_533_204_672_8,
+            lo: -3.878_294_158_067_241_4e-17,
+        };
+        let df_dd = Dd::from(df);
+        let ln_ratio = if t == 0.0 {
+            Dd::from(0.0)
+        } else {
+            Dd::from(1.0)
+                .add(Dd::from(t).mul(Dd::from(t)).div(df_dd))
+                .ln()
+        };
+        let ln = if df >= 32.0 {
+            // Stirling ratio as below, in DD:
+            // -1/(8z) + 1/(192 z^3) - ... - (z + 1/2)
+            // ln(1 + t^2/df) - (1/2) ln(2 pi), z = df/2.
+            let z = df_dd.div_f64(2.0);
+            let inv = Dd::from(1.0).div(z);
+            let inv2 = inv.mul(inv);
+            let corr = inv.mul(Dd::from(-1.0 / 8.0).add(inv2.mul(Dd::from(1.0 / 192.0).add(
+                inv2.mul(
+                    Dd::from(-1.0 / 640.0).add(inv2.mul(Dd::from(17.0 / 14_336.0).add(inv2.mul(
+                        Dd::from(-31.0 / 18_432.0).add(inv2.mul(Dd::from(691.0 / 180_224.0))),
+                    )))),
+                ),
+            ))));
+            half_ln_two_pi
+                .neg()
+                .add(corr)
+                .sub(z.add(Dd::from(0.5)).mul(ln_ratio))
+        } else {
+            ln_gamma_dd(df_dd.add(Dd::from(1.0)).div_f64(2.0))
+                .sub(ln_gamma_dd(df_dd.div_f64(2.0)))
+                .sub(
+                    df_dd
+                        .ln()
+                        .add(Dd {
+                            hi: 1.144_729_885_849_400_2,
+                            lo: 1.026_595_116_270_782_6e-17,
+                        })
+                        .div_f64(2.0),
+                )
+                .sub(df_dd.add(Dd::from(1.0)).div_f64(2.0).mul(ln_ratio))
+        };
+        return fin(ln.exp());
     }
     if df >= 32.0 {
         // Stirling ratio: lgamma(df/2) overflowed at df =
@@ -2764,6 +3027,48 @@ pub fn bond_analytics(
     if y <= -1.0 {
         return None;
     }
+    if coupon_rate <= 1e6 {
+        // Double-double sums: the ScaledFloat (f64
+        // mantissa) accumulation over 360 periods put
+        // price/duration/convexity 4-9e-15 relative off
+        // near par (proof29). Overflow (deeply negative
+        // yield compounding the discount factor) falls
+        // through to the scaled sums below.
+        use crate::numeric::Dd;
+        let coupon = Dd::from(coupon_rate).mul_f64(100.0).div_f64(m);
+        let disc_step = Dd::from(1.0).div(Dd::from(1.0).add(Dd::from(yield_rate).div_f64(m)));
+        let (mut price, mut weighted, mut convex) = (Dd::from(0.0), Dd::from(0.0), Dd::from(0.0));
+        let mut disc = Dd::from(1.0);
+        let mut overflow = false;
+        for t in 1..=periods {
+            disc = disc.mul(disc_step);
+            let cash = if t == periods {
+                coupon.add(Dd::from(100.0))
+            } else {
+                coupon
+            };
+            let pv = cash.mul(disc);
+            price = price.add(pv);
+            weighted = weighted.add(pv.mul_f64(t as f64 / m));
+            convex = convex.add(pv.mul_f64(t as f64 * (t as f64 + 1.0)));
+            if !price.is_finite() || !weighted.is_finite() || !convex.is_finite() {
+                overflow = true;
+                break;
+            }
+        }
+        if !overflow && price.hi > 0.0 {
+            let one_plus_y = Dd::from(1.0).add(Dd::from(yield_rate).div_f64(m));
+            let macaulay = weighted.div(price);
+            return Some(BondAnalytics {
+                price: fin(price.value())?,
+                macaulay_duration: fin(macaulay.value())?,
+                modified_duration: fin(macaulay.div(one_plus_y).value())?,
+                convexity: fin(convex
+                    .div(price.mul(one_plus_y).mul(one_plus_y).mul_f64(m * m))
+                    .value())?,
+            });
+        }
+    }
     // Scaled sums: coupon = 100 * coupon_rate overflowed at
     // coupon_rate = 1e308 although price/durations are
     // ordinary, and (1+y)^-t over/underflowed likewise.
@@ -2965,19 +3270,26 @@ pub fn cagr(begin: f64, end: f64, years: f64) -> Option<f64> {
         return Some(-1.0);
     }
     // expm1/log form: (1 + 1e-12)^(1e-12) - 1 rounded to 0.
-    // Near-unity ratios: ln_1p((end-begin)/begin), with
-    // end-begin exact by Sterbenz in [begin/2, 2*begin] --
-    // a difference of logs at ln ~345 has ulp 5.7e-14 and
-    // swamped a 1e-12 log-ratio at extreme scale. Far from
-    // unity the difference of logs is used (the ratio
-    // itself over/underflows at opposite extremes, and
-    // cancellation is not relative there).
+    // Union of both fixes, in double-double throughout:
+    // near unity, ln_1p((end-begin)/begin) with end-begin
+    // exact by Sterbenz in [begin/2, 2*begin] (a plain f64
+    // difference of logs at ln ~345 has ulp 5.7e-14 and
+    // swamped a 1e-12 log-ratio at extreme scale); far from
+    // unity, ln(end) - ln(begin) in DD (the ratio itself
+    // over/underflows at opposite extremes, and the f64
+    // log difference cancels when end/begin is near 1 --
+    // 7.5e-7 relative off at 1e-9 total growth, proof29).
+    // DD division by years and expm1 keep the tiny-growth
+    // result from rounding away.
+    use crate::numeric::Dd;
     let ln_ratio = if end >= 0.5 * begin && end <= 2.0 * begin {
-        ((end - begin) / begin).ln_1p()
+        Dd::from(1.0)
+            .add(Dd::from(end - begin).div(Dd::from(begin)))
+            .ln()
     } else {
-        end.ln() - begin.ln()
+        Dd::from(end).ln().sub(Dd::from(begin).ln())
     };
-    fin((ln_ratio / years).exp_m1())
+    fin(ln_ratio.div(Dd::from(years)).expm1_dd().value())
 }
 
 /// Payback period in periods (fractional, linear interpolation
@@ -3938,7 +4250,10 @@ pub fn circle_segment_area(radius: f64, theta: f64) -> Option<f64> {
             .mul(t)
             .mul(t)
             .mul(t)
-            .mul_f64((1.0 - theta * theta / 20.0) / 12.0)
+            .mul_f64(
+                (1.0 - theta * theta / 20.0 + theta.powi(4) / 840.0 - theta.powi(6) / 45_360.0)
+                    / 12.0,
+            )
             .to_f64();
     }
     ScaledFloat::from_f64(radius)
