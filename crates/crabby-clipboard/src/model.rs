@@ -3283,6 +3283,14 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
         "credit-card",
         "credit_card",
         "health insurance",
+        // Round-33 shapes with no credential noun
+        // (`enter X if it asks/prompts you`) and the
+        // glued date-of-birth label, which carries
+        // no space-separated marker substring.
+        "if it asks",
+        "if it prompts",
+        "date-of-birth",
+        "date_of_birth",
     ];
     let gated = match ctx {
         Some(ctx) => ctx.contains_any(GATE),
@@ -4028,6 +4036,98 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
             {
                 return true;
             }
+            // Round-33 verb forms: `unlock (it) by
+            // tapping in (the pin) X`, `log/sign in by
+            // tapping in (the passcode) X`, `password to
+            // type/enter in is X`, `type/enter the
+            // pin/code/passcode X to unlock/log in/sign
+            // in`, `unlock (it) using the pin X`, and
+            // `enter/type/use X if it asks/prompts you
+            // (for it)`. Same value guard, so `log in by
+            // tapping in your email`, `unlock by tapping
+            // in carefully` and status values stay
+            // visible.
+            if word(i) == "unlock"
+                && ((word(i + 1) == "by"
+                    && word(i + 2) == "tapping"
+                    && word(i + 3) == "in"
+                    && ((value_ok(i + 4) && i + 5 == tokens.len())
+                        || (word(i + 4) == "the"
+                            && matches!(word(i + 5), "pin" | "passcode" | "code")
+                            && value_ok(i + 6)
+                            && i + 7 == tokens.len())))
+                    || (word(i + 1) == "it"
+                        && word(i + 2) == "by"
+                        && word(i + 3) == "tapping"
+                        && word(i + 4) == "in"
+                        && ((value_ok(i + 5) && i + 6 == tokens.len())
+                            || (word(i + 5) == "the"
+                                && matches!(word(i + 6), "pin" | "passcode" | "code")
+                                && value_ok(i + 7)
+                                && i + 8 == tokens.len()))))
+            {
+                return true;
+            }
+            if matches!(word(i), "log" | "sign")
+                && word(i + 1) == "in"
+                && word(i + 2) == "by"
+                && word(i + 3) == "tapping"
+                && word(i + 4) == "in"
+                && ((value_ok(i + 5) && i + 6 == tokens.len())
+                    || (word(i + 5) == "the"
+                        && matches!(word(i + 6), "pin" | "passcode" | "code")
+                        && value_ok(i + 7)
+                        && i + 8 == tokens.len()))
+            {
+                return true;
+            }
+            if matches!(word(i), "password" | "passphrase" | "pin")
+                && word(i + 1) == "to"
+                && matches!(word(i + 2), "type" | "enter")
+                && word(i + 3) == "in"
+                && word(i + 4) == "is"
+                && value_ok(i + 5)
+            {
+                return true;
+            }
+            if matches!(word(i), "type" | "enter" | "use")
+                && word(i + 1) == "the"
+                && matches!(word(i + 2), "pin" | "passcode" | "code")
+                && value_ok(i + 3)
+                && word(i + 4) == "to"
+                && ((word(i + 5) == "unlock" && i + 6 == tokens.len())
+                    || (matches!(word(i + 5), "log" | "sign")
+                        && word(i + 6) == "in"
+                        && i + 7 == tokens.len()))
+            {
+                return true;
+            }
+            if word(i) == "unlock"
+                && ((word(i + 1) == "using"
+                    && word(i + 2) == "the"
+                    && matches!(word(i + 3), "pin" | "passcode" | "code")
+                    && value_ok(i + 4)
+                    && i + 5 == tokens.len())
+                    || (word(i + 1) == "it"
+                        && word(i + 2) == "using"
+                        && word(i + 3) == "the"
+                        && matches!(word(i + 4), "pin" | "passcode" | "code")
+                        && value_ok(i + 5)
+                        && i + 6 == tokens.len()))
+            {
+                return true;
+            }
+            if matches!(word(i), "enter" | "type" | "use")
+                && value_ok(i + 1)
+                && word(i + 2) == "if"
+                && word(i + 3) == "it"
+                && matches!(word(i + 4), "asks" | "prompts")
+                && word(i + 5) == "you"
+                && (i + 6 == tokens.len()
+                    || (word(i + 6) == "for" && word(i + 7) == "it" && i + 8 == tokens.len()))
+            {
+                return true;
+            }
             // Round-24 verb forms: `password was/has been
             // changed|set to X`, `password set/updated to
             // X`, `changed/set/update (the|your) password
@@ -4629,6 +4729,17 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                         | "puk"
                         | "birthplace"
                         | "cipher"
+                        // Round-33 glued labels, same
+                        // value kind as their
+                        // space-separated forms.
+                        | "gift-card-code"
+                        | "gift_card_code"
+                        | "security-question-answer"
+                        | "security_question_answer"
+                        | "date-of-birth"
+                        | "date_of_birth"
+                        | "two-factor-secret"
+                        | "two_factor_secret"
                 ) =>
                 {
                     Some((1, 0))
@@ -4752,6 +4863,9 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                         | "insurance_policy_number"
                         | "loyalty-card-number"
                         | "loyalty_card_number"
+                        // Round-33 glued label.
+                        | "court-case-number"
+                        | "court_case_number"
                 ) =>
                 {
                     Some((1, 3))
@@ -9104,6 +9218,13 @@ fn decoded_looks_sensitive(bytes: &[u8]) -> bool {
                         // it asks/prompts`).
                         "when it asks",
                         "when it prompts",
+                        // Round-33 verb forms (`unlock by
+                        // tapping in X`, `enter X if it
+                        // asks/prompts you`): encoded
+                        // carriers are not benign prose.
+                        "unlock by",
+                        "if it asks",
+                        "if it prompts",
                     ],
                 ) && has_secret_phrase_or_cli(&normalize_for_detection(text), None))
         }
