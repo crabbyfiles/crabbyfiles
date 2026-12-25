@@ -63852,4 +63852,1219 @@ mod proof223b_tests {
         ];
         proof344_run(pins, hostile, "planar YCbCr strip no-length sequence");
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn proof345_tile_case(
+        width: Option<u32>,
+        length: Option<u32>,
+        bps: &[u16],
+        compression: Option<u16>,
+        photometric: Option<u16>,
+        spp: Option<u16>,
+        planar: Option<u16>,
+        sub: Option<(u16, u16)>,
+        counts: &[u32],
+    ) -> Vec<u8> {
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let k = 5
+            + width.is_some() as usize
+            + length.is_some() as usize
+            + compression.is_some() as usize
+            + photometric.is_some() as usize
+            + spp.is_some() as usize
+            + planar.is_some() as usize
+            + sub.is_some() as usize;
+        let ifd_end = 8 + 2 + 12 * k + 4;
+        let bps_ext = if bps.len() > 2 { 2 * bps.len() } else { 0 };
+        let arr_ext = if counts.len() > 1 {
+            8 * counts.len()
+        } else {
+            0
+        };
+        let mut offsets = Vec::new();
+        let mut at = ifd_end + bps_ext + arr_ext;
+        for count in counts {
+            offsets.push(at as u32);
+            at += *count as usize;
+            if at % 2 != 0 {
+                at += 1;
+            }
+        }
+        let sh = |v: u16| {
+            let mut f = [0u8; 4];
+            f[..2].copy_from_slice(&v.to_le_bytes());
+            f
+        };
+        let mut entries = Vec::new();
+        if let Some(v) = width {
+            entries.push(entry(0x0100, 4, 1, v.to_le_bytes()));
+        }
+        if let Some(v) = length {
+            entries.push(entry(0x0101, 4, 1, v.to_le_bytes()));
+        }
+        if bps.len() > 2 {
+            entries.push(entry(
+                0x0102,
+                3,
+                bps.len() as u32,
+                (ifd_end as u32).to_le_bytes(),
+            ));
+        } else {
+            let mut f = [0u8; 4];
+            for (i, v) in bps.iter().enumerate() {
+                f[2 * i..2 * i + 2].copy_from_slice(&v.to_le_bytes());
+            }
+            entries.push(entry(0x0102, 3, bps.len() as u32, f));
+        }
+        if let Some(v) = compression {
+            entries.push(entry(0x0103, 3, 1, sh(v)));
+        }
+        if let Some(v) = photometric {
+            entries.push(entry(0x0106, 3, 1, sh(v)));
+        }
+        if let Some(v) = spp {
+            entries.push(entry(0x0115, 3, 1, sh(v)));
+        }
+        if let Some(v) = planar {
+            entries.push(entry(0x011C, 3, 1, sh(v)));
+        }
+        entries.push(entry(0x0142, 4, 1, 16u32.to_le_bytes()));
+        entries.push(entry(0x0143, 4, 1, 16u32.to_le_bytes()));
+        entries.push(if counts.len() == 1 {
+            entry(0x0144, 4, 1, offsets[0].to_le_bytes())
+        } else {
+            entry(
+                0x0144,
+                4,
+                counts.len() as u32,
+                ((ifd_end + bps_ext) as u32).to_le_bytes(),
+            )
+        });
+        entries.push(if counts.len() == 1 {
+            entry(0x0145, 4, 1, counts[0].to_le_bytes())
+        } else {
+            entry(
+                0x0145,
+                4,
+                counts.len() as u32,
+                ((ifd_end + bps_ext + 4 * counts.len()) as u32).to_le_bytes(),
+            )
+        });
+        if let Some((h, v)) = sub {
+            let mut f = [0u8; 4];
+            f[..2].copy_from_slice(&h.to_le_bytes());
+            f[2..].copy_from_slice(&v.to_le_bytes());
+            entries.push(entry(0x0212, 3, 2, f));
+        }
+        let mut d = b"II*\0".to_vec();
+        d.extend_from_slice(&8u32.to_le_bytes());
+        d.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for e in &entries {
+            d.extend_from_slice(e);
+        }
+        d.extend_from_slice(&0u32.to_le_bytes());
+        if bps.len() > 2 {
+            for v in bps {
+                d.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        if counts.len() > 1 {
+            for v in &offsets {
+                d.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in counts {
+                d.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        for count in counts {
+            d.extend_from_slice(&vec![7u8; *count as usize]);
+            if d.len() % 2 != 0 {
+                d.push(0);
+            }
+        }
+        p234_png(&[
+            (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+            (b"eXIf", d),
+            (b"IDAT", zlib(&[0, 1, 2, 3])),
+            (b"IEND", Vec::new()),
+        ])
+    }
+
+    type Proof345Case<'a> = (
+        Option<u32>,
+        Option<u32>,
+        &'a [u16],
+        Option<u16>,
+        Option<u16>,
+        Option<u16>,
+        Option<u16>,
+        Option<(u16, u16)>,
+        &'a [u32],
+        &'static str,
+    );
+
+    fn proof345_run(pins: &[Proof345Case], hostile: &[Proof345Case], what: &str) {
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut bad: Vec<&str> = Vec::new();
+        for (cases, want) in [(pins, true), (hostile, false)] {
+            for (w, l, bps, comp, photo, spp, planar, sub, counts, label) in cases {
+                let value =
+                    proof345_tile_case(*w, *l, bps, *comp, *photo, *spp, *planar, *sub, counts);
+                let got = cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, &value)), ok),
+                )
+                .is_some();
+                if got != want {
+                    bad.push(label);
+                }
+            }
+        }
+        assert!(bad.is_empty(), "PNG eXIf {what} cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof345_png_exif_planar_tile_byte_count_no_image_size_sequence_agreement() {
+        // Planar tiles state one sample plane each
+        // in turn (proof343 pinned the sequence
+        // beside one stated dimension and each tile
+        // stating some stated plane's block beside
+        // no stated image size, and proof344 the
+        // planar strip sequence beside no stated
+        // length): beside no stated image size, a
+        // stated tile count divisible by the stated
+        // SamplesPerPixel still states the tiles a
+        // plane, so each plane's consecutive block
+        // states that plane's whole block at its
+        // stated depth. A count stating no whole
+        // tiles a plane and any side alone state
+        // as before.
+        // 16x16 tiles: an 8-bit plane states 256
+        // bytes, a 16-bit plane 512, a packed
+        // 4-bit plane 128.
+        let pins: &[Proof345Case] = &[
+            (
+                None,
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                None,
+                &[256, 256, 512, 512, 256, 256],
+                "pin: planar tile sequence, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                None,
+                &[256, 512, 256],
+                "pin: planar tile a plane, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                None,
+                &[256, 256, 256, 512, 512, 512, 256, 256, 256],
+                "pin: planar tiles three a plane, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                None,
+                &[256, 256, 256, 256, 512, 512, 512, 512, 256, 256, 256, 256],
+                "pin: planar tiles four a plane, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 8, 8, 16],
+                Some(1),
+                Some(2),
+                Some(4),
+                Some(2),
+                None,
+                &[256, 256, 256, 256, 256, 256, 512, 512],
+                "pin: planar extra plane tiles, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 16],
+                Some(1),
+                Some(1),
+                Some(2),
+                Some(2),
+                None,
+                &[256, 256, 256, 512, 512, 512],
+                "pin: planar gray extra plane tiles, no image size",
+            ),
+            (
+                None,
+                None,
+                &[4, 8, 4],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                None,
+                &[128, 128, 256, 256, 128, 128],
+                "pin: planar packed depth tiles, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                None,
+                &[256, 256, 256, 256, 256, 256],
+                "pin: planar equal depth tiles, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                None,
+                &[512, 256],
+                "pin: planar tile plane sizes, count not whole planes, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8],
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(2),
+                None,
+                &[256, 256],
+                "pin: planar single plane tiles, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 16, 8],
+                None,
+                Some(2),
+                Some(3),
+                Some(2),
+                None,
+                &[512, 512, 256, 256, 256, 256],
+                "pin: planar tile sequence, no compression stated",
+            ),
+            (
+                None,
+                None,
+                &[8, 16, 8],
+                Some(1),
+                None,
+                Some(3),
+                Some(2),
+                None,
+                &[512, 512, 256, 256, 256, 256],
+                "pin: planar tile sequence, no photometric stated",
+            ),
+            (
+                None,
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                None,
+                Some(2),
+                None,
+                &[512, 512, 256, 256, 256, 256],
+                "pin: planar tile sequence, no sample count stated",
+            ),
+            (
+                None,
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                None,
+                None,
+                &[1024, 1024],
+                "pin: chunky tiles exact, no planar stated",
+            ),
+            (
+                None,
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(1),
+                None,
+                &[1024, 1024],
+                "pin: chunky tiles exact, no image size",
+            ),
+            (
+                Some(32),
+                Some(16),
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                None,
+                &[256, 256, 512, 512, 256, 256],
+                "pin: planar tile sequence beside stated image size",
+            ),
+            (
+                Some(32),
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                None,
+                &[256, 256, 512, 512, 256, 256],
+                "pin: planar tile sequence, width only",
+            ),
+            (
+                None,
+                None,
+                &[16, 8, 8, 8],
+                Some(1),
+                Some(2),
+                Some(4),
+                Some(2),
+                None,
+                &[512, 512, 256, 256, 256, 256, 256, 256],
+                "pin: planar deep first plane tiles, no image size",
+            ),
+            (
+                None,
+                None,
+                &[16, 8, 16],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                None,
+                &[512, 512, 256, 256, 512, 512],
+                "pin: planar differing depths tiles, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(3),
+                Some(3),
+                Some(2),
+                None,
+                &[256, 256, 512, 512, 256, 256],
+                "pin: planar palette tiles, no image size",
+            ),
+            (
+                None,
+                None,
+                &[16, 8],
+                Some(1),
+                Some(0),
+                Some(2),
+                Some(2),
+                None,
+                &[512, 512, 256, 256],
+                "pin: planar black-is-zero tiles, no image size",
+            ),
+        ];
+        let hostile: &[Proof345Case] = &[
+            (
+                None,
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                None,
+                &[512, 512, 256, 256, 256, 256],
+                "planar tile planes rotated, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                None,
+                &[256, 512, 512, 256, 256, 256],
+                "planar first tile block mixed, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                None,
+                &[256, 256, 256, 256, 512, 512],
+                "planar last tile block wrong plane, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                None,
+                &[256, 256, 512, 512, 512, 512],
+                "planar tile planes repeated, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                None,
+                &[512, 512, 512, 256, 256, 256, 256, 256, 256],
+                "planar tile planes rotated, three a plane, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                None,
+                &[512, 256, 256],
+                "planar tile a plane rotated, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                None,
+                &[256, 256, 512],
+                "planar tile a plane swapped, no image size",
+            ),
+            (
+                None,
+                None,
+                &[16, 8, 16],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                None,
+                &[256, 256, 512, 512, 512, 512],
+                "planar differing depths rotated, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 8, 8, 16],
+                Some(1),
+                Some(2),
+                Some(4),
+                Some(2),
+                None,
+                &[512, 512, 256, 256, 256, 256, 256, 256],
+                "planar extra plane tiles first, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 8, 8, 16],
+                Some(1),
+                Some(2),
+                Some(4),
+                Some(2),
+                None,
+                &[256, 256, 256, 256, 512, 512, 256, 256],
+                "planar extra plane tiles early, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 16],
+                Some(1),
+                Some(1),
+                Some(2),
+                Some(2),
+                None,
+                &[512, 512, 512, 256, 256, 256],
+                "planar gray extra plane tiles swapped, no image size",
+            ),
+            (
+                None,
+                None,
+                &[4, 8, 4],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                None,
+                &[256, 256, 128, 128, 128, 128],
+                "planar packed depths rotated, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                None,
+                &[256, 512, 256, 512, 256, 256],
+                "planar tile planes alternating, no image size",
+            ),
+            (
+                None,
+                None,
+                &[16, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                None,
+                &[256, 256, 512, 512, 512, 512],
+                "planar deep planes rotated, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                None,
+                &[512, 512, 512, 512, 256, 256, 256, 256, 256, 256, 256, 256],
+                "planar tile planes rotated, four a plane, no image size",
+            ),
+            (
+                None,
+                None,
+                &[16, 8, 8, 8],
+                Some(1),
+                Some(2),
+                Some(4),
+                Some(2),
+                None,
+                &[256, 256, 256, 256, 256, 256, 512, 512],
+                "planar deep first plane tiles last, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 16],
+                Some(1),
+                Some(0),
+                Some(2),
+                Some(2),
+                None,
+                &[512, 512, 256, 256],
+                "planar black-is-zero tiles swapped, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(3),
+                Some(3),
+                Some(2),
+                None,
+                &[512, 512, 256, 256, 256, 256],
+                "planar palette tile planes rotated, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                None,
+                &[256, 256, 512, 512, 256, 512],
+                "planar last tile wrong plane, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                None,
+                &[512, 256, 512, 512, 256, 256],
+                "planar first tile wrong plane, no image size",
+            ),
+        ];
+        proof345_run(pins, hostile, "planar tile no-image-size sequence");
+    }
+    #[test]
+    fn proof345_png_exif_planar_ycbcr_tile_byte_count_no_image_size_sequence_agreement() {
+        // Planar YCbCr tiles likewise state one
+        // plane each in turn, the luma and extra
+        // planes whole and each chroma plane
+        // subsampled (proof343 pinned the sequence
+        // beside one stated dimension, and proof344
+        // the planar YCbCr strip sequence beside no
+        // stated length): beside no stated image
+        // size, a stated tile count divisible by
+        // the stated SamplesPerPixel still states
+        // the tiles a plane, so each plane's
+        // consecutive block states that plane's
+        // block. A count stating no whole tiles a
+        // plane and any side alone state as before.
+        // 16x16 tiles at 2x2 subsampling: an
+        // 8-bit luma or extra plane states 256
+        // bytes, an 8-bit chroma plane 64, a
+        // 16-bit extra plane 512; 2x1 chroma
+        // planes state 128, 4x2 states 32, and
+        // 1x1 deep chroma planes state 512.
+        let pins: &[Proof345Case] = &[
+            (
+                None,
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some((2, 2)),
+                &[256, 256, 64, 64, 64, 64],
+                "pin: planar YCbCr tile sequence, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some((2, 2)),
+                &[256, 64, 64],
+                "pin: planar YCbCr tile a plane, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some((2, 2)),
+                &[256, 256, 256, 64, 64, 64, 64, 64, 64],
+                "pin: planar YCbCr tiles three a plane, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some((2, 2)),
+                &[256, 256, 256, 256, 64, 64, 64, 64, 64, 64, 64, 64],
+                "pin: planar YCbCr tiles four a plane, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some((2, 1)),
+                &[256, 256, 128, 128, 128, 128],
+                "pin: planar YCbCr 2x1 tile sequence, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some((4, 1)),
+                &[256, 256, 64, 64, 64, 64],
+                "pin: planar YCbCr 4x1 tile sequence, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 16, 16],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some((1, 1)),
+                &[256, 256, 512, 512, 512, 512],
+                "pin: planar YCbCr 1x1 tile sequence, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some((4, 2)),
+                &[256, 256, 32, 32, 32, 32],
+                "pin: planar YCbCr 4x2 tile sequence, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 8, 8, 16],
+                Some(1),
+                Some(6),
+                Some(4),
+                Some(2),
+                Some((2, 2)),
+                &[256, 256, 64, 64, 64, 64, 512, 512],
+                "pin: planar YCbCr extra plane tiles, no image size",
+            ),
+            (
+                None,
+                None,
+                &[16, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some((2, 2)),
+                &[512, 512, 64, 64, 64, 64],
+                "pin: planar YCbCr deep luma tiles, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 16, 16],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some((2, 2)),
+                &[256, 256, 256, 128, 128, 128, 128, 128, 128],
+                "pin: planar YCbCr deep chroma tiles, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some((2, 2)),
+                &[64, 256],
+                "pin: planar YCbCr tile plane sizes, count not whole planes, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                None,
+                &[64, 64, 256, 256, 64, 64],
+                "pin: planar YCbCr tile sequence, no subsampling stated",
+            ),
+            (
+                None,
+                None,
+                &[8, 8, 8],
+                None,
+                Some(6),
+                Some(3),
+                Some(2),
+                Some((2, 2)),
+                &[64, 64, 256, 256, 64, 64],
+                "pin: planar YCbCr tile sequence, no compression stated",
+            ),
+            (
+                None,
+                None,
+                &[8, 8, 8],
+                Some(1),
+                None,
+                Some(3),
+                Some(2),
+                Some((2, 2)),
+                &[64, 64, 256, 256, 64, 64],
+                "pin: planar YCbCr tile sequence, no photometric stated",
+            ),
+            (
+                None,
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                None,
+                Some(2),
+                Some((2, 2)),
+                &[64, 64, 256, 256, 64, 64],
+                "pin: planar YCbCr tile sequence, no sample count stated",
+            ),
+            (
+                None,
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(1),
+                Some((2, 2)),
+                &[384, 384],
+                "pin: chunky YCbCr tiles exact, no image size",
+            ),
+            (
+                Some(32),
+                Some(16),
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some((2, 2)),
+                &[256, 256, 64, 64, 64, 64],
+                "pin: planar YCbCr tile sequence beside stated image size",
+            ),
+            (
+                Some(32),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some((2, 2)),
+                &[256, 256, 64, 64, 64, 64],
+                "pin: planar YCbCr tile sequence, width only",
+            ),
+            (
+                None,
+                None,
+                &[8, 8, 8, 16],
+                Some(1),
+                Some(6),
+                Some(4),
+                Some(2),
+                Some((2, 2)),
+                &[256, 64, 64, 512],
+                "pin: planar YCbCr extra tile a plane, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(4),
+                Some(2),
+                Some((2, 2)),
+                &[256, 256, 64, 64, 64, 64, 256, 256],
+                "pin: planar YCbCr extra plane tiles whole, no image size",
+            ),
+        ];
+        let hostile: &[Proof345Case] = &[
+            (
+                None,
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some((2, 2)),
+                &[64, 64, 256, 256, 64, 64],
+                "planar YCbCr tile planes rotated, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some((2, 2)),
+                &[256, 64, 64, 64, 64, 64],
+                "planar YCbCr first tile block mixed, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some((2, 2)),
+                &[256, 256, 256, 256, 64, 64],
+                "planar YCbCr luma block repeated, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some((2, 2)),
+                &[64, 64, 64, 256, 256, 256, 64, 64, 64],
+                "planar YCbCr tile planes rotated, three a plane, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some((2, 2)),
+                &[64, 256, 64],
+                "planar YCbCr tile a plane rotated, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some((2, 2)),
+                &[256, 256, 256],
+                "planar YCbCr tile a plane swapped, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some((2, 1)),
+                &[128, 128, 256, 256, 128, 128],
+                "planar YCbCr 2x1 tile planes rotated, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some((4, 2)),
+                &[32, 32, 256, 256, 32, 32],
+                "planar YCbCr 4x2 tile planes rotated, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 16, 16],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some((1, 1)),
+                &[512, 512, 256, 256, 512, 512],
+                "planar YCbCr 1x1 tile planes rotated, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 8, 8, 16],
+                Some(1),
+                Some(6),
+                Some(4),
+                Some(2),
+                Some((2, 2)),
+                &[512, 512, 64, 64, 64, 64, 256, 256],
+                "planar YCbCr extra plane tiles first, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 8, 8, 16],
+                Some(1),
+                Some(6),
+                Some(4),
+                Some(2),
+                Some((2, 2)),
+                &[256, 256, 512, 512, 64, 64, 64, 64],
+                "planar YCbCr extra plane tiles early, no image size",
+            ),
+            (
+                None,
+                None,
+                &[16, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some((2, 2)),
+                &[64, 64, 512, 512, 64, 64],
+                "planar YCbCr deep luma rotated, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 16, 16],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some((2, 2)),
+                &[128, 128, 128, 256, 256, 256, 128, 128, 128],
+                "planar YCbCr deep chroma rotated, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some((2, 2)),
+                &[64, 64, 64, 64, 256, 256, 256, 256, 64, 64, 64, 64],
+                "planar YCbCr tile blocks swapped, four a plane, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some((2, 2)),
+                &[256, 64, 256, 64, 64, 64],
+                "planar YCbCr tile planes alternating, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some((4, 1)),
+                &[64, 64, 64, 64, 256, 256],
+                "planar YCbCr 4x1 tile planes rotated, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 8, 8, 16],
+                Some(1),
+                Some(6),
+                Some(4),
+                Some(2),
+                Some((2, 2)),
+                &[
+                    64, 64, 64, 64, 64, 64, 64, 64, 256, 256, 256, 256, 512, 512, 512, 512,
+                ],
+                "planar YCbCr extra plane rotated, four a plane, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 16, 16],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some((2, 2)),
+                &[128, 128, 256, 256, 128, 128],
+                "planar YCbCr deep chroma rotated, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some((2, 1)),
+                &[128, 128, 128, 128, 128, 128, 256, 256, 256],
+                "planar YCbCr 2x1 tile planes rotated, three a plane, no image size",
+            ),
+            (
+                None,
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some((2, 2)),
+                &[256, 256, 64, 64, 64, 256],
+                "planar YCbCr last tile wrong plane, no image size",
+            ),
+        ];
+        proof345_run(pins, hostile, "planar YCbCr tile no-image-size sequence");
+    }
 }
