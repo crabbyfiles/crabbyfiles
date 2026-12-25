@@ -1432,7 +1432,11 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// planar configuration, each instead states
 /// whole data units (H * V luma samples, then
 /// one Cb and one Cr, the width and a short
-/// last strip padded to whole units).
+/// last strip padded to whole units); beside
+/// planar configuration 2 instead, each states
+/// one plane in turn, the luma plane whole
+/// and each chroma plane subsampled by H
+/// across and V down.
 /// GPS references pair with their values (latitude,
 /// longitude, altitude, speed, track, image
 /// direction, and destination latitude, longitude,
@@ -5184,9 +5188,10 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 // short last strip padded to whole
                 // units. A RowsPerStrip stating
                 // neither whole unit rows nor a
-                // single strip, planar YCbCr, a
-                // fourth sample, and any side alone
-                // state as before.
+                // single strip, a fourth sample, and
+                // any side alone state as before;
+                // planar YCbCr states per plane
+                // below.
                 if compression == Some(1)
                     && photometric == Some(6)
                     && planar == Some(1)
@@ -5217,6 +5222,63 @@ fn png_exif_exact(data: &[u8]) -> bool {
                             });
                             if !packed {
                                 return false;
+                            }
+                        }
+                    }
+                }
+                // Planar YCbCr strips state one plane
+                // each in turn instead: beside the
+                // same stated geometry with stated
+                // planar configuration, the luma
+                // strips hold their stated rows of
+                // packed ImageWidth samples and each
+                // chroma strip ceil(ImageWidth / H)
+                // packed samples by ceil(strip rows
+                // / V) rows, the last strip only the
+                // rows that remain. A RowsPerStrip
+                // stating neither whole chroma rows
+                // nor a single strip, a fourth
+                // sample, and any side alone state
+                // as before.
+                if compression == Some(1)
+                    && photometric == Some(6)
+                    && planar == Some(2)
+                    && spp_value == Some(3)
+                {
+                    if let (Some(width), Some(length), Some(rows), Some(bps), Some((h, v))) = (
+                        image_width,
+                        image_length,
+                        rows_per_strip,
+                        &bps_values,
+                        ycbcr_subsampling,
+                    ) {
+                        if bps.len() == 3
+                            && width > 0
+                            && length > 0
+                            && rows > 0
+                            && (rows % u64::from(v) == 0 || rows >= length)
+                        {
+                            let per_plane = length.div_ceil(rows);
+                            if counts.len() as u128 == u128::from(per_plane) * 3 {
+                                let packed = counts.iter().enumerate().all(|(i, count)| {
+                                    let i = i as u64;
+                                    let plane = (i / per_plane) as usize;
+                                    let strip_rows = rows.min(length - (i % per_plane) * rows);
+                                    let (samples, plane_rows) = if plane == 0 {
+                                        (width, strip_rows)
+                                    } else {
+                                        (
+                                            width.div_ceil(u64::from(h)),
+                                            strip_rows.div_ceil(u64::from(v)),
+                                        )
+                                    };
+                                    let row_bytes =
+                                        (u128::from(samples) * u128::from(bps[plane])).div_ceil(8);
+                                    u128::from(*count) == row_bytes * u128::from(plane_rows)
+                                });
+                                if !packed {
+                                    return false;
+                                }
                             }
                         }
                     }
@@ -5342,9 +5404,10 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 // units beside the same stated
                 // geometry: TileWidth / H units
                 // across by TileLength / V unit
-                // rows, edge tiles included. Planar
-                // YCbCr, a fourth sample, and any
-                // side alone state as before.
+                // rows, edge tiles included. A
+                // fourth sample and any side alone
+                // state as before; planar YCbCr
+                // states per plane below.
                 if compression == Some(1)
                     && photometric == Some(6)
                     && planar == Some(1)
@@ -5365,6 +5428,60 @@ fn png_exif_exact(data: &[u8]) -> bool {
                             let expected = unit_row_bytes * u128::from(tile_l / u64::from(v));
                             if counts.iter().any(|count| u128::from(*count) != expected) {
                                 return false;
+                            }
+                        }
+                    }
+                }
+                // Planar YCbCr tiles likewise state
+                // one plane each in turn beside the
+                // same stated geometry and image
+                // size: a whole padded TileWidth by
+                // TileLength luma block and
+                // ceil(TileWidth / H) by
+                // ceil(TileLength / V) chroma blocks,
+                // edge tiles included. A fourth
+                // sample and any side alone state
+                // as before.
+                if compression == Some(1)
+                    && photometric == Some(6)
+                    && planar == Some(2)
+                    && spp_value == Some(3)
+                {
+                    if let (
+                        Some(width),
+                        Some(length),
+                        Some(tile_w),
+                        Some(tile_l),
+                        Some(bps),
+                        Some((h, v)),
+                    ) = (
+                        image_width,
+                        image_length,
+                        tile_width,
+                        tile_length,
+                        &bps_values,
+                        ycbcr_subsampling,
+                    ) {
+                        if bps.len() == 3 && width > 0 && length > 0 {
+                            let per_plane = width.div_ceil(tile_w) * length.div_ceil(tile_l);
+                            if per_plane > 0 && counts.len() as u128 == u128::from(per_plane) * 3 {
+                                let packed = counts.iter().enumerate().all(|(i, count)| {
+                                    let plane = i / per_plane as usize;
+                                    let (samples, plane_rows) = if plane == 0 {
+                                        (tile_w, tile_l)
+                                    } else {
+                                        (
+                                            tile_w.div_ceil(u64::from(h)),
+                                            tile_l.div_ceil(u64::from(v)),
+                                        )
+                                    };
+                                    let row_bytes =
+                                        (u128::from(samples) * u128::from(bps[plane])).div_ceil(8);
+                                    u128::from(*count) == row_bytes * u128::from(plane_rows)
+                                });
+                                if !packed {
+                                    return false;
+                                }
                             }
                         }
                     }
@@ -53641,8 +53758,9 @@ mod proof223b_tests {
         // remain (padded to whole units). Either
         // side alone (no stated compression,
         // subsampling, or planar configuration),
-        // planar YCbCr, a fourth sample, and the
-        // exact counts state as before.
+        // a fourth sample, and the exact counts
+        // state as before; planar YCbCr states
+        // per plane (proof336).
         let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
         let mut cases: Vec<(bool, bool, &str)> = Vec::new();
         let mut add = |value: &[u8], want: bool, label: &'static str| {
@@ -53969,8 +54087,8 @@ mod proof223b_tests {
                 Some(2),
                 2,
                 Some((2, 2)),
-                &[3, 3, 3],
-                "pin: planar YCbCr strips unpinned",
+                &[8, 2, 2],
+                "pin: planar YCbCr strips exact",
             ),
             (
                 4,
@@ -54175,9 +54293,10 @@ mod proof223b_tests {
         // data units beside the same stated
         // geometry: TileWidth / H units across by
         // TileLength / V unit rows, edge tiles
-        // included. Either side alone, planar
-        // YCbCr, a fourth sample, and the exact
-        // counts state as before.
+        // included. Either side alone, a fourth
+        // sample, and the exact counts state as
+        // before; planar YCbCr states per plane
+        // (proof336).
         let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
         let mut cases: Vec<(bool, bool, &str)> = Vec::new();
         let mut add = |value: &[u8], want: bool, label: &'static str| {
@@ -54454,8 +54573,8 @@ mod proof223b_tests {
                 3,
                 Some(2),
                 Some((2, 2)),
-                &[255, 255, 255],
-                "pin: planar YCbCr tiles unpinned",
+                &[256, 64, 64],
+                "pin: planar YCbCr tiles exact",
             ),
             (
                 16,
