@@ -27,7 +27,7 @@
 //!
 //! Hostile-input rules: stacks are capped, frames must be
 //! consistent and identically sized, exposure times finite
-//! and positive, weights sanitised, no panics.
+//! and positive, weights refused, no panics.
 
 use crate::canvas::Canvas;
 use crate::imaging::is_consistent_canvas;
@@ -85,29 +85,47 @@ pub struct HdrImage {
 }
 
 impl HdrImage {
+    /// Producer invariants: geometry backs the radiance
+    /// buffer and every component is finite, non-negative.
+    fn honest(&self) -> bool {
+        self.width > 0
+            && self.height > 0
+            && self.width <= crate::canvas::MAX_CANVAS_DIM
+            && self.height <= crate::canvas::MAX_CANVAS_DIM
+            && (self.width as u64 * self.height as u64)
+                .checked_mul(3)
+                .is_some_and(|n| n == self.radiance.len() as u64)
+            && self.radiance.iter().all(|v| v.is_finite() && *v >= 0.0)
+    }
+
     /// Log-average luminance (the Reinhard key statistic).
+    /// A forged image reads NaN, not a subset average
+    /// (proof20).
     pub fn log_average_luminance(&self) -> f32 {
-        let n = self.radiance.len() / 3;
-        if n == 0 {
-            return 0.0;
+        if !self.honest() {
+            return f32::NAN;
         }
+        let n = self.radiance.len() / 3;
         let mut sum = 0.0f64;
         for i in 0..n {
-            let lum = 0.2126 * self.radiance[3 * i]
-                + 0.7152 * self.radiance[3 * i + 1]
-                + 0.0722 * self.radiance[3 * i + 2];
-            sum += (lum.max(0.0) as f64 + 1e-6).ln();
+            // f64 luminance; the epsilon only stands in for
+            // a truly black pixel. Adding it unconditionally
+            // swamped radiance far below 1e-6 and rendered
+            // tiny HDR black (proof25).
+            let lum = 0.2126 * self.radiance[3 * i] as f64
+                + 0.7152 * self.radiance[3 * i + 1] as f64
+                + 0.0722 * self.radiance[3 * i + 2] as f64;
+            sum += if lum > 0.0 { lum.ln() } else { (1e-6f64).ln() };
         }
         (sum / n as f64).exp() as f32
     }
 
-    /// Largest radiance component.
+    /// Largest radiance component; NaN for a forged image.
     pub fn max_radiance(&self) -> f32 {
-        self.radiance
-            .iter()
-            .copied()
-            .filter(|x| x.is_finite())
-            .fold(0.0f32, f32::max)
+        if !self.honest() {
+            return f32::NAN;
+        }
+        self.radiance.iter().copied().fold(0.0f32, f32::max)
     }
 }
 
@@ -149,27 +167,53 @@ fn validate_stack(frames: &[Canvas]) -> Option<(usize, usize)> {
 }
 
 fn rgb_fields(canvas: &Canvas) -> [Vec<f32>; 3] {
+    // Premultiplied (proof28): alpha-1 white must not
+    // enter any stack/HDR/weight computation as white.
     let n = canvas.pixels.len();
     let mut rgb = [vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n]];
     for (i, &px) in canvas.pixels.iter().enumerate() {
-        rgb[0][i] = ((px >> 16) & 0xff) as f32 / 255.0;
-        rgb[1][i] = ((px >> 8) & 0xff) as f32 / 255.0;
-        rgb[2][i] = (px & 0xff) as f32 / 255.0;
+        let a = (px >> 24) as f32 / 255.0;
+        rgb[0][i] = ((px >> 16) & 0xff) as f32 / 255.0 * a;
+        rgb[1][i] = ((px >> 8) & 0xff) as f32 / 255.0 * a;
+        rgb[2][i] = (px & 0xff) as f32 / 255.0 * a;
     }
     rgb
 }
 
-fn assemble(template: &Canvas, rgb: &[Vec<f32>; 3]) -> Canvas {
+fn alpha_field(canvas: &Canvas) -> Vec<f32> {
+    canvas
+        .pixels
+        .iter()
+        .map(|&px| (px >> 24) as f32 / 255.0)
+        .collect()
+}
+
+/// Assemble premultiplied `rgb` with the stacked `alpha`
+/// field (proof28): the result alpha is the stack's own
+/// (mean/median/weighted), never silently the first
+/// frame's, and straight RGB is recovered by
+/// unpremultiplying. Alpha rounding to 0 canonicalises.
+fn assemble(template: &Canvas, rgb: &[Vec<f32>; 3], alpha: &[f32]) -> Canvas {
     let mut out = template.clone();
     for (i, px) in out.pixels.iter_mut().enumerate() {
+        let a = if alpha[i].is_finite() {
+            (alpha[i].clamp(0.0, 1.0) * 255.0).round() as u32
+        } else {
+            0
+        };
+        if a == 0 {
+            *px = 0;
+            continue;
+        }
+        let inv = 1.0 / alpha[i].clamp(1.0 / 255.0, 1.0);
         let c = |x: f32| -> u32 {
             if x.is_finite() {
-                (x * 255.0).round().clamp(0.0, 255.0) as u32
+                (x * inv * 255.0).round().clamp(0.0, 255.0) as u32
             } else {
                 0
             }
         };
-        *px = (*px & 0xff00_0000) | (c(rgb[0][i]) << 16) | (c(rgb[1][i]) << 8) | c(rgb[2][i]);
+        *px = (a << 24) | (c(rgb[0][i]) << 16) | (c(rgb[1][i]) << 8) | c(rgb[2][i]);
     }
     out
 }
@@ -184,21 +228,17 @@ fn luma_of(rgb: &[Vec<f32>; 3]) -> Vec<f32> {
 /// contrast^wc * saturation^ws * exposedness^we, with a
 /// small epsilon so no pixel is weightless everywhere.
 pub fn exposure_weight_map(canvas: &Canvas, weights: FusionWeights) -> Option<Vec<f32>> {
-    if !is_consistent_canvas(canvas) || canvas.pixels.len() > MAX_FUSION_PIXELS {
+    // Exponents outside 0..=8 are refused, not clamped or
+    // zeroed into a different weighting (proof20).
+    if !is_consistent_canvas(canvas)
+        || canvas.pixels.len() > MAX_FUSION_PIXELS
+        || !(0.0..=8.0).contains(&weights.contrast)
+        || !(0.0..=8.0).contains(&weights.saturation)
+        || !(0.0..=8.0).contains(&weights.exposedness)
+    {
         return None;
     }
-    let sanitize = |x: f32| {
-        if x.is_finite() {
-            x.clamp(0.0, 8.0)
-        } else {
-            0.0
-        }
-    };
-    let (wc, ws, we) = (
-        sanitize(weights.contrast),
-        sanitize(weights.saturation),
-        sanitize(weights.exposedness),
-    );
+    let (wc, ws, we) = (weights.contrast, weights.saturation, weights.exposedness);
     let (w, h) = (canvas.width as usize, canvas.height as usize);
     let rgb = rgb_fields(canvas);
     let luma = luma_of(&rgb);
@@ -292,9 +332,21 @@ fn upsample(field: &[f32], w: usize, h: usize, tw: usize, th: usize) -> Vec<f32>
 /// single frame returns a copy). Weights are normalised
 /// across frames per pixel and blended multi-scale.
 pub fn fuse_exposures(frames: &[Canvas], weights: FusionWeights) -> Option<Canvas> {
+    if !(0.0..=8.0).contains(&weights.contrast)
+        || !(0.0..=8.0).contains(&weights.saturation)
+        || !(0.0..=8.0).contains(&weights.exposedness)
+    {
+        return None;
+    }
     let (w, h) = validate_stack(frames)?;
     if frames.len() == 1 {
-        return Some(frames[0].clone());
+        let mut out = frames[0].clone();
+        for px in &mut out.pixels {
+            if *px >> 24 == 0 {
+                *px = 0;
+            }
+        }
+        return Some(out);
     }
     let n = w * h;
     let mut weight_maps: Vec<Vec<f32>> = Vec::with_capacity(frames.len());
@@ -309,6 +361,14 @@ pub fn fuse_exposures(frames: &[Canvas], weights: FusionWeights) -> Option<Canva
         }
     }
     let images: Vec<[Vec<f32>; 3]> = frames.iter().map(rgb_fields).collect();
+    // Stacked alpha: same normalised weights as colour.
+    let mut alpha = vec![0.0f32; n];
+    for (fi, frame) in frames.iter().enumerate() {
+        let af = alpha_field(frame);
+        for i in 0..n {
+            alpha[i] += weight_maps[fi][i] * af[i];
+        }
+    }
     // Levels: halve until the smaller side is < 8.
     let mut levels = 1usize;
     let (mut lw, mut lh) = (w, h);
@@ -394,7 +454,7 @@ pub fn fuse_exposures(frames: &[Canvas], weights: FusionWeights) -> Option<Canva
                 .collect();
         }
     }
-    Some(assemble(&frames[0], &result))
+    Some(assemble(&frames[0], &result, &alpha))
 }
 
 /// Focus measure map for one frame, box-smoothed over
@@ -404,7 +464,10 @@ pub fn focus_measure(
     measure: FocusMeasure,
     smooth_radius: u32,
 ) -> Option<Vec<f32>> {
-    if !is_consistent_canvas(canvas) || canvas.pixels.len() > MAX_FUSION_PIXELS {
+    if !is_consistent_canvas(canvas)
+        || canvas.pixels.len() > MAX_FUSION_PIXELS
+        || smooth_radius > 16
+    {
         return None;
     }
     let (w, h) = (canvas.width as usize, canvas.height as usize);
@@ -439,7 +502,7 @@ pub fn focus_measure(
             };
         }
     }
-    let r = smooth_radius.min(16) as i32;
+    let r = smooth_radius as i32;
     if r > 0 {
         // Box-smooth via an integral image: O(pixels) at any
         // radius. The naive window sum is
@@ -513,7 +576,9 @@ pub fn focus_stack(frames: &[Canvas], measure: FocusMeasure) -> Option<(Canvas, 
     }
     // Feathered blend: blur one-hot weights (radius 2).
     let images: Vec<[Vec<f32>; 3]> = frames.iter().map(rgb_fields).collect();
+    let alphas: Vec<Vec<f32>> = frames.iter().map(alpha_field).collect();
     let mut result = [vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n]];
+    let mut alpha = vec![0.0f32; n];
     let r = 2i32;
     for y in 0..h as i32 {
         for x in 0..w as i32 {
@@ -531,13 +596,14 @@ pub fn focus_stack(frames: &[Canvas], measure: FocusMeasure) -> Option<(Canvas, 
                     continue;
                 }
                 let a = weight / count;
+                alpha[i] += a * alphas[fi][i];
                 for ch in 0..3 {
                     result[ch][i] += a * images[fi][ch][i];
                 }
             }
         }
     }
-    Some((assemble(&frames[0], &result), depth))
+    Some((assemble(&frames[0], &result, &alpha), depth))
 }
 
 /// Debevec HDR merge with a known gamma response:
@@ -547,7 +613,7 @@ pub fn focus_stack(frames: &[Canvas], measure: FocusMeasure) -> Option<(Canvas, 
 /// as in the paper. `gamma` typical 2.2.
 pub fn merge_hdr(frames: &[Canvas], exposure_times: &[f32], gamma: f32) -> Option<HdrImage> {
     let (w, h) = validate_stack(frames)?;
-    if exposure_times.len() != frames.len() || !gamma.is_finite() || gamma <= 0.0 {
+    if exposure_times.len() != frames.len() || !gamma.is_finite() || !(0.5..=4.0).contains(&gamma) {
         return None;
     }
     if exposure_times
@@ -556,7 +622,6 @@ pub fn merge_hdr(frames: &[Canvas], exposure_times: &[f32], gamma: f32) -> Optio
     {
         return None;
     }
-    let gamma = gamma.clamp(0.5, 4.0);
     let images: Vec<[Vec<f32>; 3]> = frames.iter().map(rgb_fields).collect();
     let hat = |z: f32| -> f32 {
         // Debevec hat: rises to mid, falls to both ends.
@@ -583,6 +648,12 @@ pub fn merge_hdr(frames: &[Canvas], exposure_times: &[f32], gamma: f32) -> Optio
             radiance[3 * i + ch] = (acc / wsum.max(1e-12)).exp() as f32;
         }
     }
+    // A producer must not emit radiance its own renderer
+    // refuses as non-finite (proof16: tiny exposure times
+    // overflowed exp to inf).
+    if radiance.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
     Some(HdrImage {
         width: frames[0].width,
         height: frames[0].height,
@@ -594,15 +665,33 @@ pub fn merge_hdr(frames: &[Canvas], exposure_times: &[f32], gamma: f32) -> Optio
 /// operator keyed by the log-average luminance, `key`
 /// typical 0.18, then gamma 1/2.2 for display.
 pub fn render_hdr(hdr: &HdrImage, key: f32) -> Option<Canvas> {
-    if !key.is_finite() || key <= 0.0 {
+    if !(0.01..=4.0).contains(&key) {
         return None;
     }
     let n = (hdr.width as u64).checked_mul(hdr.height as u64)?;
-    if hdr.width == 0 || n > MAX_FUSION_PIXELS as u64 || hdr.radiance.len() != (n as usize) * 3 {
+    // Per-axis cap too: Canvas::new clamps each axis to
+    // 8192, so a 100000x40 header indexed past the
+    // clamped buffer and panicked (proof round 7).
+    if hdr.width == 0
+        || hdr.height == 0
+        || hdr.width > crate::canvas::MAX_CANVAS_DIM
+        || hdr.height > crate::canvas::MAX_CANVAS_DIM
+        || n > MAX_FUSION_PIXELS as u64
+        || hdr.radiance.len() != (n as usize) * 3
+    {
         return None;
     }
-    let avg = hdr.log_average_luminance().max(1e-6);
-    let scale = key.clamp(0.01, 4.0) / avg;
+    if hdr.radiance.iter().any(|v| !v.is_finite() || *v < 0.0) {
+        return None; // refused, not rendered as black
+    }
+    // No 1e-6 floor: it blacked out radiance far below it
+    // (proof25). A black image's average is the epsilon
+    // itself, so the scale stays finite there.
+    let avg = hdr.log_average_luminance();
+    if !(avg > 0.0) || !avg.is_finite() {
+        return None;
+    }
+    let scale = key / avg;
     let mut out = Canvas::new(hdr.width, hdr.height, 0xff00_0000);
     for i in 0..n as usize {
         let mut ch = [0u32; 3];
@@ -623,8 +712,10 @@ pub fn render_hdr(hdr: &HdrImage, key: f32) -> Option<Canvas> {
 pub fn median_stack(frames: &[Canvas]) -> Option<Canvas> {
     let (w, h) = validate_stack(frames)?;
     let images: Vec<[Vec<f32>; 3]> = frames.iter().map(rgb_fields).collect();
+    let alphas: Vec<Vec<f32>> = frames.iter().map(alpha_field).collect();
     let n = w * h;
     let mut result = [vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n]];
+    let mut alpha = vec![0.0f32; n];
     let mut column: Vec<f32> = Vec::with_capacity(frames.len());
     for i in 0..n {
         for ch in 0..3 {
@@ -633,8 +724,12 @@ pub fn median_stack(frames: &[Canvas]) -> Option<Canvas> {
             column.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
             result[ch][i] = column[column.len() / 2];
         }
+        column.clear();
+        column.extend(alphas.iter().map(|af| af[i]));
+        column.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        alpha[i] = column[column.len() / 2];
     }
-    Some(assemble(&frames[0], &result))
+    Some(assemble(&frames[0], &result, &alpha))
 }
 
 /// Plain per-pixel mean (long-exposure / noise averaging).
@@ -642,15 +737,20 @@ pub fn mean_stack(frames: &[Canvas]) -> Option<Canvas> {
     let (w, h) = validate_stack(frames)?;
     let n = w * h;
     let mut result = [vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n]];
+    let mut alpha = vec![0.0f32; n];
     for frame in frames {
         let rgb = rgb_fields(frame);
+        let af = alpha_field(frame);
+        for i in 0..n {
+            alpha[i] += af[i] / frames.len() as f32;
+        }
         for ch in 0..3 {
             for i in 0..n {
                 result[ch][i] += rgb[ch][i] / frames.len() as f32;
             }
         }
     }
-    Some(assemble(&frames[0], &result))
+    Some(assemble(&frames[0], &result, &alpha))
 }
 
 /// Sigma-clipped mean: per pixel/channel, reject samples
@@ -659,19 +759,26 @@ pub fn mean_stack(frames: &[Canvas]) -> Option<Canvas> {
 /// stacker: keeps the noise benefit of the mean without
 /// satellite trails.
 pub fn sigma_clipped_stack(frames: &[Canvas], k: f32) -> Option<Canvas> {
-    if !k.is_finite() || k <= 0.0 {
+    if !(0.5..=10.0).contains(&k) {
         return None;
     }
     let (w, h) = validate_stack(frames)?;
-    let k = k.clamp(0.5, 10.0) as f64;
+    let k = k as f64;
     let images: Vec<[Vec<f32>; 3]> = frames.iter().map(rgb_fields).collect();
+    let alphas: Vec<Vec<f32>> = frames.iter().map(alpha_field).collect();
     let n = w * h;
     let mut result = [vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n]];
+    let mut alpha = vec![0.0f32; n];
     let mut column: Vec<f64> = Vec::with_capacity(frames.len());
     for i in 0..n {
-        for ch in 0..3 {
+        // Channel 3 is the stacked alpha, clipped the same way.
+        for ch in 0..4 {
             column.clear();
-            column.extend(images.iter().map(|im| im[ch][i] as f64));
+            if ch < 3 {
+                column.extend(images.iter().map(|im| im[ch][i] as f64));
+            } else {
+                column.extend(alphas.iter().map(|af| af[i] as f64));
+            }
             let mut kept: Vec<f64> = column.clone();
             for _ in 0..2 {
                 let mean = kept.iter().sum::<f64>() / kept.len() as f64;
@@ -690,10 +797,15 @@ pub fn sigma_clipped_stack(frames: &[Canvas], k: f32) -> Option<Canvas> {
                 }
                 kept = next;
             }
-            result[ch][i] = (kept.iter().sum::<f64>() / kept.len() as f64) as f32;
+            let value = (kept.iter().sum::<f64>() / kept.len() as f64) as f32;
+            if ch < 3 {
+                result[ch][i] = value;
+            } else {
+                alpha[i] = value;
+            }
         }
     }
-    Some(assemble(&frames[0], &result))
+    Some(assemble(&frames[0], &result, &alpha))
 }
 
 /// Spread statistics across a stack (see [`StackReport`]).
@@ -895,14 +1007,13 @@ mod tests {
         let mut broken = a.clone();
         broken.pixels.truncate(1);
         assert!(stack_report(&[broken]).is_none());
-        // NaN weights sanitise to disabled terms, not NaN out.
+        // NaN weights are refused (proof20).
         let w = FusionWeights {
             contrast: f32::NAN,
             saturation: 1.0,
             exposedness: 1.0,
         };
-        let fused = fuse_exposures(&[a.clone(), a], w).unwrap();
-        assert!(fused.pixels.iter().all(|&p| p == 0xff80_8080));
+        assert!(fuse_exposures(&[a.clone(), a], w).is_none());
     }
 
     #[test]

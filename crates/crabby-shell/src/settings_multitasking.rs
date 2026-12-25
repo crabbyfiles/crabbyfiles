@@ -40,15 +40,20 @@ impl Rect {
         }
     }
     pub fn right(self) -> i32 {
-        self.x + self.w
+        self.x.saturating_add(self.w)
     }
     pub fn bottom(self) -> i32 {
-        self.y + self.h
+        self.y.saturating_add(self.h)
     }
     /// Shrink by `px` on every side (never below zero size).
     pub fn inset(self, px: i32) -> Rect {
         let px = px.max(0);
-        Rect::new(self.x + px, self.y + px, self.w - 2 * px, self.h - 2 * px)
+        Rect::new(
+            self.x.saturating_add(px),
+            self.y.saturating_add(px),
+            self.w.saturating_sub(px.saturating_mul(2)),
+            self.h.saturating_sub(px.saturating_mul(2)),
+        )
     }
     pub fn overlaps(self, other: Rect) -> bool {
         self.x < other.right()
@@ -158,13 +163,24 @@ pub fn layout_is_valid(layout: &SnapLayout) -> bool {
             return false;
         }
         for o in &layout.zones[i + 1..] {
-            let overlap = z.x < o.x + o.w && o.x < z.x + z.w && z.y < o.y + o.h && o.y < z.y + z.h;
+            let overlap = u32::from(z.x) < u32::from(o.x) + u32::from(o.w)
+                && u32::from(o.x) < u32::from(z.x) + u32::from(z.w)
+                && u32::from(z.y) < u32::from(o.y) + u32::from(o.h)
+                && u32::from(o.y) < u32::from(z.y) + u32::from(z.h);
             if overlap {
                 return false;
             }
         }
     }
     true
+}
+
+/// `origin + size * num / den` in i64, clamped to i32: a forged
+/// work area (x near i32::MAX, w = i32::MAX) must saturate, never
+/// panic on multiply/add overflow.
+fn scaled_edge(origin: i32, size: i32, num: i64, den: i64) -> i32 {
+    let v = i64::from(origin) + i64::from(size.max(0)) * num / den;
+    v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
 /// Pixel rects for a layout inside `work_area`, with `gap_px` between
@@ -178,11 +194,21 @@ pub fn snap_rects(layout_id: &str, work_area: Rect, gap_px: i32) -> Vec<Rect> {
         .zones
         .iter()
         .map(|z| {
-            let x = work_area.x + work_area.w * z.x as i32 / 1000;
-            let y = work_area.y + work_area.h * z.y as i32 / 1000;
-            let r = work_area.x + work_area.w * (z.x + z.w) as i32 / 1000;
-            let b = work_area.y + work_area.h * (z.y + z.h) as i32 / 1000;
-            Rect::new(x, y, r - x, b - y).inset(half)
+            let x = scaled_edge(work_area.x, work_area.w, i64::from(z.x), 1000);
+            let y = scaled_edge(work_area.y, work_area.h, i64::from(z.y), 1000);
+            let r = scaled_edge(
+                work_area.x,
+                work_area.w,
+                i64::from(z.x) + i64::from(z.w),
+                1000,
+            );
+            let b = scaled_edge(
+                work_area.y,
+                work_area.h,
+                i64::from(z.y) + i64::from(z.h),
+                1000,
+            );
+            Rect::new(x, y, r.saturating_sub(x), b.saturating_sub(y)).inset(half)
         })
         .collect()
 }
@@ -658,9 +684,9 @@ impl Default for TilingSettings {
 fn split_columns(area: Rect, n: usize) -> Vec<Rect> {
     (0..n)
         .map(|i| {
-            let x = area.x + area.w * i as i32 / n as i32;
-            let r = area.x + area.w * (i + 1) as i32 / n as i32;
-            Rect::new(x, area.y, r - x, area.h)
+            let x = scaled_edge(area.x, area.w, i as i64, n as i64);
+            let r = scaled_edge(area.x, area.w, (i + 1) as i64, n as i64);
+            Rect::new(x, area.y, r.saturating_sub(x), area.h)
         })
         .collect()
 }
@@ -668,9 +694,9 @@ fn split_columns(area: Rect, n: usize) -> Vec<Rect> {
 fn split_rows(area: Rect, n: usize) -> Vec<Rect> {
     (0..n)
         .map(|i| {
-            let y = area.y + area.h * i as i32 / n as i32;
-            let b = area.y + area.h * (i + 1) as i32 / n as i32;
-            Rect::new(area.x, y, area.w, b - y)
+            let y = scaled_edge(area.y, area.h, i as i64, n as i64);
+            let b = scaled_edge(area.y, area.h, (i + 1) as i64, n as i64);
+            Rect::new(area.x, y, area.w, b.saturating_sub(y))
         })
         .collect()
 }
@@ -691,7 +717,7 @@ fn bsp(area: Rect, n: usize, depth: usize, out: &mut Vec<Rect>) {
         let w = area.w / 2;
         bsp(Rect::new(area.x, area.y, w, area.h), first, depth + 1, out);
         bsp(
-            Rect::new(area.x + w, area.y, area.w - w, area.h),
+            Rect::new(area.x.saturating_add(w), area.y, area.w - w, area.h),
             n - first,
             depth + 1,
             out,
@@ -700,7 +726,7 @@ fn bsp(area: Rect, n: usize, depth: usize, out: &mut Vec<Rect>) {
         let h = area.h / 2;
         bsp(Rect::new(area.x, area.y, area.w, h), first, depth + 1, out);
         bsp(
-            Rect::new(area.x, area.y + h, area.w, area.h - h),
+            Rect::new(area.x, area.y.saturating_add(h), area.w, area.h - h),
             n - first,
             depth + 1,
             out,
@@ -744,10 +770,11 @@ pub fn tiling_rects(s: &TilingSettings, work_area: Rect, n: usize) -> Vec<Rect> 
             if masters == n {
                 split_columns(area, n)
             } else {
-                let mw = area.w * s.master_ratio_pct.clamp(20, 80) as i32 / 100;
+                let mw = (i64::from(area.w.max(0)) * i64::from(s.master_ratio_pct.clamp(20, 80))
+                    / 100) as i32;
                 let mut v = split_rows(Rect::new(area.x, area.y, mw, area.h), masters);
                 v.extend(split_rows(
-                    Rect::new(area.x + mw, area.y, area.w - mw, area.h),
+                    Rect::new(area.x.saturating_add(mw), area.y, area.w - mw, area.h),
                     n - masters,
                 ));
                 v
@@ -1234,17 +1261,20 @@ impl Default for AgentSettings {
 
 impl AgentSettings {
     pub fn permission_for(&self, action: AgentAction) -> Permission {
+        // Forged duplicate entries resolve most-restrictive
+        // (proof26): a later twin must never upgrade a Deny.
         self.per_action
             .iter()
-            .find(|(a, _)| *a == action)
+            .filter(|(a, _)| *a == action)
             .map(|(_, p)| *p)
+            .min()
             .unwrap_or(self.default_permission)
     }
     pub fn set_permission(&mut self, action: AgentAction, permission: Permission) {
-        match self.per_action.iter_mut().find(|(a, _)| *a == action) {
-            Some(e) => e.1 = permission,
-            None => self.per_action.push((action, permission)),
-        }
+        // Replace every twin, not just the first, so sanitized()
+        // cannot resurrect a stale duplicate afterwards.
+        self.per_action.retain(|(a, _)| *a != action);
+        self.per_action.push((action, permission));
         self.per_action.sort_by_key(|(a, _)| *a);
     }
     pub fn any_allow(&self) -> bool {
@@ -1344,11 +1374,29 @@ pub struct AuditEntry {
 }
 
 /// Replace path-like tokens (`/home/...`, `~/...`) with `[path]`.
+/// Prefixed forms count too (proof29): `path=/home/...`,
+/// `file:///home/...`, `~user/...`, and drive paths like
+/// `C:\Users\...` must not survive verbatim.
 pub fn redact_paths(text: &str) -> String {
+    fn is_path_token(core: &str) -> bool {
+        let bytes = core.as_bytes();
+        let drive = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'/' | b'\\');
+        (core.starts_with('/') && core.len() > 1)
+            || core.starts_with('~') && core.contains('/')
+            || drive
+            || core.contains("=/")
+            || core.contains("=~")
+            || core.contains("file://")
+            || core.contains(":~/")
+            || (core.contains(":/") && !core.contains("://"))
+    }
     text.split_whitespace()
         .map(|tok| {
             let core = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | ','));
-            if (core.starts_with('/') && core.len() > 1) || core.starts_with("~/") {
+            if is_path_token(core) {
                 "[path]"
             } else {
                 tok
@@ -1801,7 +1849,9 @@ impl MultitaskingSettings {
                 perm = perm.capped(Permission::Ask);
             }
             match per_action.iter_mut().find(|(a, _)| *a == action) {
-                Some(e) => e.1 = perm,
+                // Most-restrictive wins: sanitizing must never
+                // upgrade a duplicated Deny to Allow (proof26).
+                Some(e) => e.1 = e.1.min(perm),
                 None => per_action.push((action, perm)),
             }
         }
@@ -1994,7 +2044,9 @@ impl MultitaskingSettings {
     }
 
     /// Parse the text form over the defaults, then sanitize. Unknown
-    /// keys and unparseable values are ignored.
+    /// keys and unparseable values are ignored. Duplicate keys:
+    /// first value wins (proof29, as proof28 update config), so an
+    /// appended duplicate cannot flip agent/audit guards.
     pub fn parse(text: &str) -> Self {
         let mut s = MultitaskingSettings::default();
         let bool_of = |v: &str| match v {
@@ -2002,6 +2054,7 @@ impl MultitaskingSettings {
             "false" => Some(false),
             _ => None,
         };
+        let mut seen_keys: Vec<&str> = Vec::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -2011,6 +2064,10 @@ impl MultitaskingSettings {
                 continue;
             };
             let (k, v) = (k.trim(), v.trim());
+            if seen_keys.contains(&k) {
+                continue;
+            }
+            seen_keys.push(k);
             match k {
                 "snap.enabled" => {
                     if let Some(b) = bool_of(v) {
@@ -4269,5 +4326,140 @@ mod executor_tests {
 
         let out = apply_multitasking_with(&MockRunner::new(), OsKind::Other, &s);
         assert_eq!(out.status, HostStatus::Refused);
+    }
+}
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_snap_rects_forged_work_area_does_not_overflow() {
+        let rects = snap_rects("halves", Rect::new(i32::MAX - 10, 0, i32::MAX, 100), 0);
+        assert_eq!(rects.len(), 2);
+        assert!(rects.iter().all(|r| r.w >= 0 && r.h >= 0));
+    }
+}
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_duplicate_per_action_never_upgrades_deny() {
+        let s = MultitaskingSettings::parse(
+            "agent.enabled=true\nagent.per_action=launch-app:deny,launch-app:allow\n",
+        );
+        assert_eq!(
+            s.agent.permission_for(AgentAction::LaunchApp),
+            Permission::Deny,
+            "sanitized() upgraded a duplicated Deny to Allow"
+        );
+        assert_eq!(
+            s.agent
+                .decide(AgentAction::LaunchApp, AgentScope::OwnWindows),
+            Decision::Deny
+        );
+        // Forged in-memory twins resolve most-restrictive too.
+        let mut agent = AgentSettings::default();
+        agent.enabled = true;
+        agent.per_action = vec![
+            (AgentAction::LaunchApp, Permission::Allow),
+            (AgentAction::LaunchApp, Permission::Deny),
+        ];
+        assert_eq!(
+            agent.permission_for(AgentAction::LaunchApp),
+            Permission::Deny
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof29_tests {
+    use super::*;
+
+    #[test]
+    fn proof29_duplicate_agent_keys_cannot_loosen() {
+        // An appended duplicate must not flip a restrictive first
+        // value (proof28 update-config rule, applied here).
+        let s = MultitaskingSettings::parse(
+            "agent.enabled=false\nagent.enabled=true\n\
+             agent.scope=own-windows\nagent.scope=all-desktops\n\
+             agent.default_permission=deny\nagent.default_permission=allow\n\
+             agent.confirm_close=true\nagent.confirm_close=false\n\
+             agent.allow_in_background=false\nagent.allow_in_background=true\n\
+             agent.session_grant_minutes=0\nagent.session_grant_minutes=480\n",
+        );
+        assert!(!s.agent.enabled, "duplicate enabled the agent");
+        assert_eq!(s.agent.scope, AgentScope::OwnWindows);
+        assert_eq!(s.agent.default_permission, Permission::Deny);
+        assert!(s.agent.confirm_close, "duplicate dropped confirm_close");
+        assert!(!s.agent.allow_in_background);
+        assert_eq!(s.agent.session_grant_minutes, 0);
+        assert_eq!(
+            s.agent
+                .decide(AgentAction::LaunchApp, AgentScope::OwnWindows),
+            Decision::Deny
+        );
+    }
+
+    #[test]
+    fn proof29_duplicate_audit_keys_cannot_weaken() {
+        let s = MultitaskingSettings::parse(
+            "audit.enabled=true\naudit.enabled=false\n\
+             audit.redact_paths=true\naudit.redact_paths=false\n\
+             audit.log_allowed=true\naudit.log_allowed=false\n\
+             audit.log_denied=true\naudit.log_denied=false\n\
+             audit.include_window_titles=false\naudit.include_window_titles=true\n\
+             audit.retention_days=30\naudit.retention_days=365\n\
+             audit.max_entries=1000\naudit.max_entries=100000\n",
+        );
+        assert!(s.audit.enabled, "duplicate disabled audit");
+        assert!(s.audit.redact_paths, "duplicate disabled redaction");
+        assert!(s.audit.log_allowed && s.audit.log_denied);
+        assert!(!s.audit.include_window_titles);
+        assert_eq!(s.audit.retention_days, 30);
+        assert_eq!(s.audit.max_entries, 1000);
+    }
+
+    #[test]
+    fn proof29_duplicate_list_keys_first_line_wins() {
+        let s = MultitaskingSettings::parse(
+            "agent.enabled=true\n\
+             agent.per_action=launch-app:deny\n\
+             agent.per_action=launch-app:allow,focus-window:allow\n\
+             snap.enabled=false\nsnap.enabled=true\n\
+             snap.layouts=halves\nsnap.layouts=six-grid\n\
+             backgrounds.per_desktop=0|wall-a.png|fill\n\
+             backgrounds.per_desktop=0|wall-b.png|fill\n",
+        );
+        assert_eq!(
+            s.agent.permission_for(AgentAction::LaunchApp),
+            Permission::Deny,
+            "second per_action line upgraded deny to allow"
+        );
+        assert_ne!(
+            s.agent.permission_for(AgentAction::FocusWindow),
+            Permission::Allow,
+            "second per_action line granted focus-window"
+        );
+        assert!(!s.snap.enabled, "duplicate enabled snap");
+        assert_eq!(s.snap.layouts, vec!["halves".to_string()]);
+        assert_eq!(s.backgrounds.per_desktop.len(), 1);
+        assert_eq!(s.backgrounds.per_desktop[0].wallpaper, "wall-a.png");
+    }
+
+    #[test]
+    fn proof29_redact_paths_covers_prefixed_paths() {
+        // Paths glued to a prefix are still paths: key=value,
+        // file:// URLs, ~user, and Windows drive paths must not
+        // survive audit redaction verbatim.
+        let out = redact_paths(
+            "opened path=/home/u/secret.txt via file:///home/u/other.txt \
+             and ~other/notes.txt plus C:\\Users\\u\\doc.txt done",
+        );
+        assert!(!out.contains("/home/u"), "path leaked: {out}");
+        assert!(!out.contains("~other"), "path leaked: {out}");
+        assert!(!out.contains("C:\\Users"), "path leaked: {out}");
+        assert!(out.contains("done"), "plain words kept: {out}");
     }
 }
