@@ -1518,11 +1518,17 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// when it was stored as digital data, and IFD0
 /// DateTime when the file was last changed, so
 /// neither digitizing nor a file change precedes
-/// generation. The stated times are local, so
+/// generation, and no file change precedes
+/// digitizing. The stated times are local, so
 /// their order is stated only beside both
 /// stated UTC offsets (OffsetTimeOriginal with
-/// OffsetTimeDigitized or OffsetTime); a zeroed
-/// date states an unknown date. MakerNote is
+/// OffsetTimeDigitized or OffsetTime, and
+/// OffsetTime with OffsetTimeDigitized); a
+/// zeroed date states an unknown date.
+/// SubSecTimeOriginal, SubSecTimeDigitized, and
+/// SubSecTime state the fraction of a second of
+/// those times, so beside both fractions an
+/// equal UTC second orders by them. MakerNote is
 /// manufacturer-opaque
 /// UNDEFINED;
 /// no vendor internal form is stated here.
@@ -1599,6 +1605,13 @@ fn png_exif_exact(data: &[u8]) -> bool {
     let (mut main_datetime, mut original_datetime, mut digitized_datetime) =
         (None::<i64>, None::<i64>, None::<i64>);
     let mut datetime_offsets: [Option<i64>; 3] = [None, None, None];
+    // SubSec fractions (digits) and leap-second
+    // flags in the same order (file change,
+    // original, digitized); a leap second folds
+    // into the next minute above, so its fraction
+    // orders nothing here.
+    let mut datetime_subsecs: [Option<Vec<u8>>; 3] = [None, None, None];
+    let mut datetime_leap: [bool; 3] = [false, false, false];
     while let Some((at, kind)) = work.pop() {
         if at < 8 || at % 2 != 0 || at + 2 > data.len() || visited.contains(&at) {
             return false;
@@ -2256,10 +2269,20 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     // Stated for the ordering check
                     // after every IFD.
                     if ty == 2 {
+                        let leap = value.len() == 20 && &value[17..19] == b"60";
                         match tag {
-                            0x0132 if kind == Ifd::Main0 => main_datetime = datetime_instant(value),
-                            0x9003 => original_datetime = datetime_instant(value),
-                            0x9004 => digitized_datetime = datetime_instant(value),
+                            0x0132 if kind == Ifd::Main0 => {
+                                main_datetime = datetime_instant(value);
+                                datetime_leap[0] = leap;
+                            }
+                            0x9003 => {
+                                original_datetime = datetime_instant(value);
+                                datetime_leap[1] = leap;
+                            }
+                            0x9004 => {
+                                digitized_datetime = datetime_instant(value);
+                                datetime_leap[2] = leap;
+                            }
                             _ => {}
                         }
                     }
@@ -3124,6 +3147,17 @@ fn png_exif_exact(data: &[u8]) -> bool {
                         }
                 }
                 0x9290 | 0x9291 | 0x9292 => {
+                    // Stated for the ordering check
+                    // after every IFD, in file-change,
+                    // original, digitized order.
+                    if ty == 2
+                        && n >= 2
+                        && value.last() == Some(&0)
+                        && value[..value.len() - 1].iter().all(|b| b.is_ascii_digit())
+                    {
+                        datetime_subsecs[(tag - 0x9290) as usize] =
+                            Some(value[..value.len() - 1].to_vec());
+                    }
                     ty == 2 && n >= 2 && value[..value.len() - 1].iter().all(|b| b.is_ascii_digit())
                 }
                 0xA001 => {
@@ -4674,24 +4708,48 @@ fn png_exif_exact(data: &[u8]) -> bool {
     // when it was stored as digital data, and IFD0
     // DateTime when the file was last changed, so
     // neither digitizing nor a file change
-    // precedes generation. The stated times are
+    // precedes generation, and no file change
+    // precedes digitizing. The stated times are
     // local; only beside both stated UTC offsets
     // (OffsetTimeOriginal with OffsetTimeDigitized
-    // or OffsetTime) do they state UTC instants
-    // that can be ordered. Either alone, both
-    // without (or with only one) offset, a zeroed
-    // (unknown) date, equal UTC instants under
-    // differing offsets, and a later digitizing
-    // or file change state as before.
-    if let (Some(original), Some(offset)) = (original_datetime, datetime_offsets[1]) {
-        let original_utc = original - offset * 60;
-        for (stated, offset) in [
-            (digitized_datetime, datetime_offsets[2]),
-            (main_datetime, datetime_offsets[0]),
-        ] {
-            if let (Some(stated), Some(offset)) = (stated, offset) {
-                if stated - offset * 60 < original_utc {
-                    return false;
+    // or OffsetTime, and OffsetTime with
+    // OffsetTimeDigitized) do they state UTC
+    // instants that can be ordered, and beside
+    // both SubSec fractions an equal UTC second
+    // orders by those decimal fractions (a leap
+    // second folds into the next minute, so its
+    // fraction orders nothing). Either alone,
+    // both without (or with only one) offset or
+    // fraction, a zeroed (unknown) date, equal
+    // UTC instants under differing offsets, and a
+    // later digitizing or file change state as
+    // before.
+    let datetimes = [main_datetime, original_datetime, digitized_datetime];
+    for (later, earlier) in [(2usize, 1usize), (0, 1), (0, 2)] {
+        if let (Some(later_at), Some(later_offset), Some(earlier_at), Some(earlier_offset)) = (
+            datetimes[later],
+            datetime_offsets[later],
+            datetimes[earlier],
+            datetime_offsets[earlier],
+        ) {
+            let later_utc = later_at - later_offset * 60;
+            let earlier_utc = earlier_at - earlier_offset * 60;
+            if later_utc < earlier_utc {
+                return false;
+            }
+            if later_utc == earlier_utc && !datetime_leap[later] && !datetime_leap[earlier] {
+                if let (Some(later_frac), Some(earlier_frac)) =
+                    (&datetime_subsecs[later], &datetime_subsecs[earlier])
+                {
+                    let width = later_frac.len().max(earlier_frac.len());
+                    let digit = |frac: &[u8], at: usize| frac.get(at).copied().unwrap_or(b'0');
+                    if (0..width)
+                        .map(|at| digit(later_frac, at))
+                        .cmp((0..width).map(|at| digit(earlier_frac, at)))
+                        .is_lt()
+                    {
+                        return false;
+                    }
                 }
             }
         }
