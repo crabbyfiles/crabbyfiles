@@ -1455,6 +1455,23 @@ pub(crate) fn compatibility_fold_char(c: char, out: &mut String) -> bool {
         '\u{337d}' => Some("\u{5927}\u{6b63}"),
         '\u{337e}' => Some("\u{660e}\u{6cbb}"),
         '\u{32ff}' => Some("\u{4ee4}\u{548c}"),
+        // Enclosed ideographs render as the plain
+        // katakana/kanji spelling they enclose.
+        '\u{1f201}' => Some("\u{30b3}\u{30b3}"),
+        '\u{1f202}' => Some("\u{30b5}"),
+        '\u{1f21a}' => Some("\u{7121}"),
+        '\u{1f22f}' => Some("\u{6307}"),
+        '\u{1f232}' => Some("\u{7981}"),
+        '\u{1f233}' => Some("\u{7a7a}"),
+        '\u{1f234}' => Some("\u{5408}"),
+        '\u{1f235}' => Some("\u{6e80}"),
+        '\u{1f236}' => Some("\u{6709}"),
+        '\u{1f237}' => Some("\u{6708}"),
+        '\u{1f238}' => Some("\u{7533}"),
+        '\u{1f239}' => Some("\u{5272}"),
+        '\u{1f23a}' => Some("\u{55b6}"),
+        '\u{1f250}' => Some("\u{5f97}"),
+        '\u{1f251}' => Some("\u{53ef}"),
         '\u{2155}' => Some("1/5"),
         '\u{2156}' => Some("2/5"),
         '\u{2157}' => Some("3/5"),
@@ -2454,6 +2471,24 @@ pub fn looks_like_nested_archive(name: &str) -> bool {
         ".afphoto",
         ".afpub",
         ".clip",
+        ".mhtml",
+        ".mht",
+        ".msg",
+        ".one",
+        ".onepkg",
+        ".pub",
+        ".accdb",
+        ".mdb",
+        ".oxt",
+        ".thmx",
+        ".deskthemepack",
+        ".themepack",
+        ".gadget",
+        ".nbm",
+        ".glb",
+        ".upk",
+        ".xlam",
+        ".ppam",
     ];
     if EXTS.iter().any(|e| lower.ends_with(e)) {
         return true;
@@ -3060,6 +3095,16 @@ pub(crate) fn windows_hostile_name(name: &str) -> bool {
                         | "gdipfontcachev1.dat"
                         | "bootsect.bak"
                         | "$winre_backup_partition.marker"
+                    | "thumbcache.db"
+                    | "amcache.hve"
+                    | "srudb.dat"
+                    | "webcachev01.dat"
+                    | "activitiescache.db"
+                    | "bootmgfw.efi"
+                    | "bootx64.efi"
+                    | "shimx64.efi"
+                    | "wpsettings.dat"
+                    | "bootstat.dat"
                         | "win.ini"
                         | "system.ini"
                         | "folder.htt"
@@ -3078,6 +3123,9 @@ pub(crate) fn windows_hostile_name(name: &str) -> bool {
                             })
                         })
                     })
+                // AppleDouble sidecar files (`._name`) are
+                // metadata planting, not plain payload.
+                || comp.starts_with("._")
                 || (comp
                     .trim_end_matches(['.', ' '])
                     .to_ascii_lowercase()
@@ -3119,6 +3167,7 @@ pub(crate) fn windows_hostile_name(name: &str) -> bool {
                     | "temporary internet files"
                     | "webcache"
                     | ".trash-1000"
+                    | ".trash"
                 )
                 // NTFS metadata files and Windows setup
                 // planting directories at the root.
