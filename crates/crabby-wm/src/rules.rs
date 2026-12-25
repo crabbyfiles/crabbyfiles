@@ -64,7 +64,10 @@ fn has_hostile_text(s: &str) -> bool {
 /// control/format stripped, length capped, even when the rule
 /// was hand-built bypassing [`WindowRule::new`].
 fn display_rule_name(name: &str) -> String {
+    // Bound raw chars scanned: a forged name of millions of
+    // format chars was rescanned whole per trace field.
     name.chars()
+        .take(1024)
         .filter(|c| !c.is_control() && !is_format_char(*c))
         .take(128)
         .collect()
@@ -541,44 +544,71 @@ fn resolution_seal(set_id: u64, rules: &[WindowRule], resolved: &ResolvedPlaceme
         // or reordering `rules` (pub) between resolve and
         // mark_fired must not transfer once-consumption to a
         // rule that never matched. Debug covers every field.
+        // Hash every field incrementally: the previous
+        // bounded branch (overlong name/pattern) omitted
+        // once/priority/enabled/actions/kind/case and field
+        // tails, so flipping `once` after resolve still
+        // verified; Debug-formatting allocated huge forged
+        // strings whole. Byte-wise mixing allocates nothing.
         match rules.get(*index) {
-            // Bounded seal: Debug-formatting a forged rule with
-            // a huge name/pattern allocated it whole. Overlong
-            // fields bind by length + bounded prefix instead.
-            Some(rule)
-                if rule.name.len() > 4096
-                    || rule.app.as_ref().is_some_and(|p| p.text.len() > 4096)
-                    || rule.title.as_ref().is_some_and(|p| p.text.len() > 4096) =>
-            {
-                mix(rule.name.len().to_le_bytes().as_slice());
-                mix(rule
-                    .name
-                    .as_bytes()
-                    .get(..512)
-                    .unwrap_or(rule.name.as_bytes()));
+            Some(rule) => {
+                mix(&rule.name.len().to_le_bytes());
+                mix(rule.name.as_bytes());
+                mix(&rule.priority.to_le_bytes());
+                mix(&[u8::from(rule.enabled), u8::from(rule.once)]);
                 for pat in [&rule.app, &rule.title] {
                     match pat {
                         Some(pat) => {
-                            mix(pat.text.len().to_le_bytes().as_slice());
-                            mix(pat
-                                .text
-                                .as_bytes()
-                                .get(..512)
-                                .unwrap_or(pat.text.as_bytes()));
+                            mix(format!("{:?}", pat.kind).as_bytes());
+                            mix(&pat.text.len().to_le_bytes());
+                            mix(pat.text.as_bytes());
+                            mix(&[u8::from(pat.case_sensitive), u8::from(pat.truncated)]);
                         }
                         None => mix(&[0xfb]),
                     }
                 }
+                let a = &rule.actions;
+                match &a.workspace {
+                    Some(WorkspaceTarget::Name(n)) => {
+                        mix(&[1]);
+                        mix(&n.len().to_le_bytes());
+                        mix(n.as_bytes());
+                    }
+                    other => mix(format!("{other:?}").as_bytes()),
+                }
+                mix(format!(
+                    "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+                    a.monitor,
+                    a.floating,
+                    a.sticky,
+                    a.always_on_top,
+                    a.snap,
+                    a.initial_state,
+                    a.min_w,
+                    a.min_h,
+                    a.opacity_milli,
+                    a.layer,
+                    a.focus_on_open,
+                    a.follow_on_open,
+                    a.rect
+                )
+                .as_bytes());
             }
-            Some(rule) => mix(format!("{rule:?}").as_bytes()),
             None => mix(&[0xfd]),
         }
         mix(&[0xfc]);
     }
     // Debug form covers every action field deterministically.
+    match &resolved.workspace {
+        Some(WorkspaceTarget::Name(n)) => {
+            mix(&[1]);
+            mix(&n.len().to_le_bytes());
+            mix(n.as_bytes());
+        }
+        other => mix(format!("{other:?}").as_bytes()),
+    }
     let actions = format!(
-        "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
-        resolved.workspace,
+        "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
         resolved.monitor,
         resolved.floating,
         resolved.sticky,
@@ -1794,6 +1824,27 @@ mod proof170_tests {
             resolve_workspace(&wm, &WorkspaceTarget::Name(name), mon),
             None,
             "duplicate names are ambiguous"
+        );
+    }
+}
+
+#[cfg(test)]
+mod wm2_tests {
+    use super::*;
+    #[test]
+    fn seal_binds_once_for_overlong_rule() {
+        let mut rule = WindowRule::new("x").app(Pattern::exact("firefox"));
+        rule.name = "n".repeat(5000);
+        let mut rs = RuleSet::new(vec![rule]);
+        let resolved = rs.resolve("firefox", "");
+        assert_eq!(resolved.matched_rules.len(), 1);
+        // Flip once after resolve: seal must break.
+        rs.rules[0].once = true;
+        rs.mark_fired(&resolved);
+        assert_eq!(
+            rs.resolve("firefox", "").matched_rules.len(),
+            1,
+            "tampered overlong rule was consumed as fired"
         );
     }
 }

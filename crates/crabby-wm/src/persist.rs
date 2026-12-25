@@ -905,6 +905,32 @@ pub fn save_wm(wm: &Wm, path: &Path) -> std::io::Result<()> {
     use std::io::Write;
     // Never report success for a session load_wm would refuse
     // whole as oversized: check before touching the old file.
+    // Preflight everything restore would truncate/drop, so
+    // save never reports success for a session that loads
+    // back smaller; also bound field lengths before
+    // serializing (huge forged titles allocated whole) and
+    // refuse raw control/format text the esc format would
+    // persist verbatim.
+    let bad_text = |t: &str| {
+        t.len() > 8192
+            || t.chars()
+                .any(|c| (c.is_control() && c != '\t') || crate::rules::is_format_char(c))
+    };
+    if wm.workspaces.len() > MAX_WORKSPACES
+        || wm.mru.len() > MAX_RESTORED_WINDOWS
+        || wm.z_order.len() > MAX_RESTORED_WINDOWS
+        || wm.workspaces.iter().any(|w| bad_text(&w.name))
+        || wm.monitors.iter().any(|m| bad_text(&m.name))
+        || wm
+            .windows
+            .iter()
+            .any(|w| bad_text(&w.title) || bad_text(&w.app))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "session exceeds restore caps or carries unpersistable text; refusing to save",
+        ));
+    }
     if wm.windows.len() > MAX_RESTORED_WINDOWS || wm.monitors.len() > MAX_RESTORED_MONITORS {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -1745,5 +1771,27 @@ mod resume1_tests {
     fn empty_session_is_not_clean() {
         let (_, report) = deserialize_wm("");
         assert!(!report.is_clean());
+    }
+}
+
+#[cfg(test)]
+mod wm2_tests {
+    use super::*;
+    #[test]
+    fn save_refuses_what_restore_would_truncate_or_strip() {
+        let dir = std::env::temp_dir().join(format!("crabby-wm2-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("session.txt");
+        let mut wm = crate::model::demo_wm();
+        while wm.workspaces.len() <= MAX_WORKSPACES {
+            let mut ws = wm.workspaces[0].clone();
+            ws.id = 9000 + wm.workspaces.len() as u64;
+            wm.workspaces.push(ws);
+        }
+        assert!(save_wm(&wm, &path).is_err());
+        let mut wm = crate::model::demo_wm();
+        wm.windows[0].title = "evil\u{1b}[2J".into();
+        assert!(save_wm(&wm, &path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

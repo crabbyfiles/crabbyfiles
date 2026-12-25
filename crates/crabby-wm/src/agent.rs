@@ -115,8 +115,13 @@ pub struct MonitorView {
 }
 
 pub struct AgentApi {
-    pub wm: Wm,
-    pub permissions: AgentPermissions,
+    // Private: pub fields let any holder self-grant
+    // can_close or mutate/close via `api.wm` directly,
+    // bypassing permission, confirmation and audit.
+    // Grants are fixed at construction; host sync goes
+    // through the explicit verbs below.
+    wm: Wm,
+    permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
     audit_dropped: usize,
 }
@@ -129,6 +134,28 @@ impl AgentApi {
             audit: Vec::new(),
             audit_dropped: 0,
         }
+    }
+
+    pub fn permissions(&self) -> AgentPermissions {
+        self.permissions
+    }
+
+    /// Host-sync snapshot (the shell surface owns the live
+    /// model and commits agent mutations back). Read-only
+    /// clone; mutating it changes nothing here.
+    pub fn wm_snapshot(&self) -> Wm {
+        self.wm.clone()
+    }
+
+    /// Host-sync replace: install the surface's current
+    /// model before agent verbs run. Permissions and audit
+    /// are untouched, so this cannot grant capabilities.
+    pub fn replace_wm(&mut self, wm: Wm) {
+        self.wm = wm;
+    }
+
+    pub fn focused(&self) -> Option<u64> {
+        self.wm.focused
     }
 
     pub fn audit(&self) -> &[AuditEntry] {
@@ -195,6 +222,7 @@ impl AgentApi {
             .wm
             .windows
             .iter()
+            .take(1024)
             .map(|w| WindowView {
                 id: w.id,
                 // Defence in depth: model fields are pub, so a
@@ -224,6 +252,7 @@ impl AgentApi {
             .wm
             .workspaces
             .iter()
+            .take(64)
             .map(|ws| WorkspaceView {
                 id: ws.id,
                 name: sanitize_display_text(&ws.name, MAX_WORKSPACE_NAME_CHARS),
@@ -245,6 +274,7 @@ impl AgentApi {
             .wm
             .monitors
             .iter()
+            .take(64)
             .map(|m| MonitorView {
                 id: m.id,
                 name: sanitize_display_text(&m.name, MAX_MONITOR_NAME_CHARS),
@@ -305,6 +335,17 @@ impl AgentApi {
             mk(
                 "accessibility_tree",
                 "Read the workspace/window accessibility and focus-order tree",
+                read,
+                false,
+                if read {
+                    "allowed"
+                } else {
+                    "denied by default: needs can_read"
+                },
+            ),
+            mk(
+                "task_switcher_tree",
+                "Read the Alt-Tab task-switcher tree",
                 read,
                 false,
                 if read {
@@ -652,7 +693,7 @@ impl AgentApi {
         let clean = sanitize_display_text(action, 64);
         let detail = match action {
             "list_windows" | "list_workspaces" | "list_monitors" | "accessibility_tree"
-            | "diagnostics" => {
+            | "task_switcher_tree" | "diagnostics" => {
                 format!("refused: {clean} is a read verb; use its dedicated method")
             }
             "focus" | "switch_workspace" | "move_to_workspace" | "move_to_monitor" | "tile"
@@ -892,5 +933,18 @@ mod proof23_tests {
         let _ = api.focus(id, 1);
         assert!(api.audit().is_empty(), "audit readable without can_read");
         assert_eq!(api.audit_dropped(), 0);
+    }
+}
+
+#[cfg(test)]
+mod wm2_tests {
+    use super::*;
+    #[test]
+    fn replace_wm_cannot_grant_permissions() {
+        let mut api = AgentApi::new(crate::model::demo_wm(), AgentPermissions::default());
+        api.replace_wm(crate::model::demo_wm());
+        assert_eq!(api.permissions(), AgentPermissions::default());
+        assert!(api.list_windows().is_err());
+        assert!(api.actions().iter().any(|a| a.name == "task_switcher_tree"));
     }
 }

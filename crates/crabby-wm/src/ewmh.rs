@@ -30,6 +30,14 @@
 
 use crate::model::{Geo, Wm};
 
+/// Cap on windows read from one EWMH snapshot; each entry
+/// costs ~9 property reads, so the client list itself must
+/// be bounded, not just each property.
+pub const MAX_EWMH_WINDOWS: usize = 1024;
+/// Cap on `_NET_WM_STATE` atoms resolved per window (each
+/// is an XGetAtomName round-trip).
+pub const MAX_STATE_ATOMS: usize = 64;
+
 /// One real window as published by the X11 window manager.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EwmhWindow {
@@ -107,6 +115,11 @@ pub fn parse_client_list(values: &[u32]) -> Vec<u64> {
     let mut seen = std::collections::HashSet::new();
     let mut out: Vec<u64> = Vec::new();
     for v in values {
+        // Aggregate cap: per-window reads follow this list,
+        // so an uncapped list is an amplification vector.
+        if out.len() >= MAX_EWMH_WINDOWS {
+            break;
+        }
         let id = u64::from(*v);
         if id != 0 && seen.insert(id) {
             out.push(id);
@@ -228,6 +241,15 @@ pub fn parse_workareas(values: &[u32]) -> Vec<Geo> {
 /// Decode a format-32 property payload as cardinals. Xlib
 /// returns format-32 data as `c_ulong` array regardless of
 /// the wire size, so callers pass already-widened values.
+/// Fallible cardinal decode: `None` when any value exceeds
+/// u32 (corrupt property), so callers can distinguish a
+/// corrupt list from a legitimately empty one. Treating
+/// corrupt as empty made a bad stacking list override a
+/// valid client list and sync-delete every window.
+pub fn cardinals_checked(values: &[u64]) -> Option<Vec<u32>> {
+    values.iter().map(|v| u32::try_from(*v).ok()).collect()
+}
+
 pub fn cardinals(values: &[u64]) -> Vec<u32> {
     // Never truncate, and never compact: a value above u32
     // would alias another id, and dropping it shifts every
@@ -633,7 +655,13 @@ mod linux {
                     32 => n * 4,
                     _ => 0,
                 };
-                if bytes_after == 0 || got == 0 || bytes.len() + values.len() * 8 > MAX_PROP_BYTES {
+                if bytes.len() + values.len() * 8 > MAX_PROP_BYTES {
+                    // Truncated property is not authoritative:
+                    // a partial client list sync-deleted the
+                    // windows it failed to mention. Refuse.
+                    return None;
+                }
+                if bytes_after == 0 || got == 0 {
                     break;
                 }
                 offset += (got / 4).max(1) as c_long;
@@ -645,7 +673,10 @@ mod linux {
             // Format must be exactly 32: a format-8/16 reply
             // decoded as cardinals invents ids/desktops.
             let (format, _, values) = self.prop(win, self.atom(name))?;
-            (format == 32).then(|| cardinals(&values))
+            if format != 32 {
+                return None;
+            }
+            cardinals_checked(&values)
         }
 
         fn text_prop(&self, win: Xid, name: &str) -> Option<String> {
@@ -653,9 +684,10 @@ mod linux {
             if format != 8 {
                 return None;
             }
-            let s = String::from_utf8_lossy(&bytes)
-                .trim_end_matches('\0')
-                .to_string();
+            // Titles/WM name are client-controlled: strip
+            // control/format chars and cap before storage,
+            // like WM_CLASS/desktop names already were.
+            let s = clean_prop_text(&bytes, 256);
             (!s.is_empty()).then_some(s)
         }
 
@@ -772,11 +804,8 @@ mod linux {
             let title = conn
                 .text_prop(win, "_NET_WM_NAME")
                 .or_else(|| {
-                    conn.prop(win, XA_WM_NAME).map(|(_, bytes, _)| {
-                        String::from_utf8_lossy(&bytes)
-                            .trim_end_matches('\0')
-                            .to_string()
-                    })
+                    conn.prop(win, XA_WM_NAME)
+                        .map(|(_, bytes, _)| clean_prop_text(&bytes, 256))
                 })
                 .unwrap_or_default();
             let app = conn
@@ -810,9 +839,13 @@ mod linux {
                 .prop(win, wm_state_atom)
                 .and_then(|(_, _, v)| v.first().copied())
                 .is_some_and(|s| s == 3);
+            let mut seen_atoms = std::collections::HashSet::new();
             let state_atoms = state_values
                 .iter()
+                .filter(|a| seen_atoms.insert(**a))
+                .take(MAX_STATE_ATOMS)
                 .filter_map(|a| conn.atom_name(*a as Atom))
+                .map(|n| clean_prop_text(n.as_bytes(), 64))
                 .collect();
             windows.push(EwmhWindow {
                 id,
@@ -1379,5 +1412,20 @@ mod proof149_tests {
         // Sticky stays sticky even with no count.
         assert_eq!(desktop_of(0xFFFF_FFFF, 0), Some(None));
         assert_eq!(desktop_or_current(Some(0xFFFF_FFFF), 0, None), None);
+    }
+}
+
+#[cfg(test)]
+mod wm2_tests {
+    use super::*;
+    #[test]
+    fn corrupt_cardinals_distinguished_from_empty() {
+        assert_eq!(cardinals_checked(&[]), Some(vec![]));
+        assert_eq!(cardinals_checked(&[1, u64::from(u32::MAX) + 1]), None);
+    }
+    #[test]
+    fn client_list_capped() {
+        let v: Vec<u32> = (1..=5000).collect();
+        assert_eq!(parse_client_list(&v).len(), MAX_EWMH_WINDOWS);
     }
 }
