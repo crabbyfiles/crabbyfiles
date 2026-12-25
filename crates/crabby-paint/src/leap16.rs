@@ -144,13 +144,13 @@ fn dims(canvas: &Canvas) -> (usize, usize) {
 /// Rec.601 luma in `0.0..=1.0`; fully transparent pixels
 /// are canonical transparent black via `rgb` (proof 5).
 fn luma(px: u32) -> f32 {
-    if px >> 24 == 0 {
-        return 0.0;
-    }
+    // Premultiplied (proof28): alpha-1 white is near
+    // black, not a full-strength edge/texture signal.
+    let a = (px >> 24) as f32 / 255.0;
     let r = ((px >> 16) & 0xff) as f32;
     let g = ((px >> 8) & 0xff) as f32;
     let b = (px & 0xff) as f32;
-    (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+    (0.299 * r + 0.587 * g + 0.114 * b) / 255.0 * a
 }
 
 fn luma_field(canvas: &Canvas) -> Vec<f32> {
@@ -1495,7 +1495,17 @@ pub fn mean_shift_segment(canvas: &Canvas, spec: MeanShiftSpec) -> Option<MeanSh
         return None;
     }
     let (w, h) = dims(canvas);
-    let colors: Vec<[f32; 3]> = canvas.pixels.iter().map(|&px| rgb(px)).collect();
+    // Premultiplied colours (proof28): alpha-1 white
+    // segments with black, not as a white region.
+    let colors: Vec<[f32; 3]> = canvas
+        .pixels
+        .iter()
+        .map(|&px| {
+            let a = (px >> 24) as f32 / 255.0;
+            let c = rgb(px);
+            [c[0] * a, c[1] * a, c[2] * a]
+        })
+        .collect();
     let radius = spec.spatial.ceil() as i32;
     // Work guard: pixels × window area × iterations.
     let window = (2 * radius as u64 + 1).pow(2);

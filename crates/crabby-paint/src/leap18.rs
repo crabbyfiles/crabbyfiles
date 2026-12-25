@@ -138,11 +138,22 @@ fn argb(a: u8, r: f64, g: f64, b: f64) -> u32 {
 }
 
 fn luma(color: u32) -> f32 {
+    // Premultiplied (proof28): forensic noise/blockiness
+    // must not read alpha-1 colour at full strength.
+    let (a, r, g, b) = channels(color);
+    (0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32) * a as f32 / 255.0
+}
+
+/// Straight colour for alpha-preserving transforms:
+/// alpha-0 is canonical black, otherwise the stored RGB
+/// at full alpha (the transform reattaches the real
+/// alpha, so premultiplying here would double-darken).
+fn straight(color: u32) -> u32 {
     if color >> 24 == 0 {
-        return 0.0;
+        0
+    } else {
+        color | 0xff00_0000
     }
-    let (_, r, g, b) = channels(color);
-    0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32
 }
 
 // ---------------------------------------------------------------------
@@ -255,7 +266,12 @@ fn valid_lab(c: Lab) -> bool {
 }
 
 /// sRGB electro-optical transfer: 0..=1 gamma-encoded to linear.
+/// Finite out-of-range values clamp; non-finite input is
+/// a NaN sentinel, not black (proof28).
 pub fn srgb_to_linear(c: f32) -> f32 {
+    if !c.is_finite() {
+        return f32::NAN;
+    }
     let c = sane(c, 0.0, 1.0, 0.0) as f64;
     (if c <= 0.04045 {
         c / 12.92
@@ -264,9 +280,13 @@ pub fn srgb_to_linear(c: f32) -> f32 {
     }) as f32
 }
 
-/// Inverse of [`srgb_to_linear`]; out-of-range linear values are
-/// clamped, non-finite becomes 0.
+/// Inverse of [`srgb_to_linear`]; finite out-of-range
+/// linear values are clamped, non-finite is a NaN
+/// sentinel (proof28).
 pub fn linear_to_srgb(c: f32) -> f32 {
+    if !c.is_finite() {
+        return f32::NAN;
+    }
     let c = sane(c, 0.0, 1.0, 0.0) as f64;
     (if c <= 0.003_130_8 {
         12.92 * c
@@ -276,22 +296,23 @@ pub fn linear_to_srgb(c: f32) -> f32 {
 }
 
 fn linear_rgb(color: u32) -> (f64, f64, f64) {
-    // Fully transparent is canonical transparent black:
-    // stored RGB is invisible (proof round 5). This also
-    // covers argb_to_xyz and, through it, CAM16.
-    if color >> 24 == 0 {
-        return (0.0, 0.0, 0.0);
-    }
-    let (_, r, g, b) = channels(color);
+    // Premultiplied over black (proof28, extending proof
+    // round 5's alpha-0 = black, cf. proof27 imaging
+    // Lab): semi-transparent colour converts at its
+    // composited strength. Alpha-preserving consumers
+    // (white balance, gradients, tracks, CAM16 adapt)
+    // pass `straight(color)` so they do not double-darken.
+    let (a, r, g, b) = channels(color);
+    let a = a as f32 / 255.0;
     (
-        srgb_to_linear(r as f32 / 255.0) as f64,
-        srgb_to_linear(g as f32 / 255.0) as f64,
-        srgb_to_linear(b as f32 / 255.0) as f64,
+        srgb_to_linear(r as f32 / 255.0 * a) as f64,
+        srgb_to_linear(g as f32 / 255.0 * a) as f64,
+        srgb_to_linear(b as f32 / 255.0 * a) as f64,
     )
 }
 
-/// ARGB to OKLab (alpha ignored except that fully
-/// transparent is canonical transparent black).
+/// ARGB to OKLab, premultiplied by alpha over black
+/// (proof28): alpha-1 white is near-black, not white.
 pub fn argb_to_oklab(color: u32) -> Oklab {
     let (r, g, b) = linear_rgb(color);
     let l = (0.412_221_470_8 * r + 0.536_332_536_3 * g + 0.051_445_992_9 * b).cbrt();
@@ -366,7 +387,7 @@ pub fn oklch_to_oklab(color: Oklch) -> Option<Oklab> {
     })
 }
 
-/// ARGB to OKLCh (alpha ignored).
+/// ARGB to OKLCh, premultiplied by alpha over black.
 pub fn argb_to_oklch(color: u32) -> Oklch {
     oklab_to_oklch(argb_to_oklab(color)).unwrap_or(Oklch {
         l: 0.0,
@@ -432,15 +453,15 @@ pub fn gamut_map_oklch(color: Oklch) -> Option<Oklch> {
     Some(out)
 }
 
-/// Interpolate two OKLCh colours at `t` (clamped 0..=1) along
+/// Interpolate two OKLCh colours at `t` in `0..=1`
+/// (outside refuses, never clamps: proof28) along
 /// the shortest hue arc. When one end is achromatic its hue is
 /// borrowed from the other end, so grey-to-red does not sweep
 /// the rainbow. The result is gamut-mapped.
 pub fn interpolate_oklch(a: Oklch, b: Oklch, t: f32) -> Option<Oklch> {
-    if !valid_oklch(a) || !valid_oklch(b) || !t.is_finite() {
+    if !valid_oklch(a) || !valid_oklch(b) || !(0.0..=1.0).contains(&t) {
         return None;
     }
-    let t = t.clamp(0.0, 1.0);
     let (mut ha, mut hb) = (a.h.rem_euclid(360.0), b.h.rem_euclid(360.0));
     if a.c < 1.0e-4 {
         ha = hb;
@@ -468,7 +489,10 @@ pub fn perceptual_gradient(from: u32, to: u32, steps: usize) -> Option<Vec<u32>>
     if !(2..=MAX_GRADIENT_STEPS).contains(&steps) {
         return None;
     }
-    let (a, b) = (argb_to_oklch(from), argb_to_oklch(to));
+    // Straight colours (alpha interpolated separately);
+    // alpha-0 endpoints are canonical black, so stored
+    // RGB cannot resurrect at a pin or tint the ramp.
+    let (a, b) = (argb_to_oklch(straight(from)), argb_to_oklch(straight(to)));
     let (aa, ba) = (channels(from).0 as f32, channels(to).0 as f32);
     let mut out = Vec::with_capacity(steps);
     for i in 0..steps {
@@ -477,9 +501,10 @@ pub fn perceptual_gradient(from: u32, to: u32, steps: usize) -> Option<Vec<u32>>
         let alpha = (aa + (ba - aa) * t).round().clamp(0.0, 255.0) as u8;
         out.push(oklch_to_argb(mixed, alpha)?);
     }
-    // Pin the endpoints exactly; the round trip can drift by 1.
-    out[0] = from;
-    out[steps - 1] = to;
+    // Pin the endpoints exactly; the round trip can drift
+    // by 1. Alpha-0 pins canonicalise to 0.
+    out[0] = if from >> 24 == 0 { 0 } else { from };
+    out[steps - 1] = if to >> 24 == 0 { 0 } else { to };
     Some(out)
 }
 
@@ -608,7 +633,7 @@ pub fn white_balance(canvas: &Canvas, from: WhitePoint, to: WhitePoint) -> Optio
     let (w, h) = valid_canvas(canvas)?;
     let mut pixels = Vec::with_capacity(w * h);
     for &px in &canvas.pixels {
-        let adapted = bradford_adapt(argb_to_xyz(px), from, to)?;
+        let adapted = bradford_adapt(argb_to_xyz(straight(px)), from, to)?;
         pixels.push(xyz_to_argb(adapted, channels(px).0)?);
     }
     Canvas::from_pixels(canvas.width, canvas.height, pixels)
@@ -1769,8 +1794,11 @@ impl ColourTrack {
         if !self.validate() || !time.is_finite() {
             return None;
         }
+        // Alpha-0 keys are canonical transparent: stored
+        // RGB must not resurrect at a key (proof28).
+        let canon = |c: u32| if c >> 24 == 0 { 0 } else { c };
         if self.keys.len() == 1 {
-            return Some(self.keys[0].color);
+            return Some(canon(self.keys[0].color));
         }
         let (start, end) = (self.keys[0].time, self.keys[self.keys.len() - 1].time);
         let t = map_time(time, start, end, mode);
@@ -1778,21 +1806,25 @@ impl ColourTrack {
             .keys
             .binary_search_by(|k| k.time.partial_cmp(&t).unwrap_or(std::cmp::Ordering::Equal))
         {
-            Ok(i) => return Some(self.keys[i].color),
+            Ok(i) => return Some(canon(self.keys[i].color)),
             Err(i) => i,
         };
         if idx == 0 {
-            return Some(self.keys[0].color);
+            return Some(canon(self.keys[0].color));
         }
         if idx >= self.keys.len() {
-            return Some(self.keys[self.keys.len() - 1].color);
+            return Some(canon(self.keys[self.keys.len() - 1].color));
         }
         let (a, b) = (self.keys[idx - 1], self.keys[idx]);
         let progress = a.easing.apply((t - a.time) / (b.time - a.time));
         // Easing overshoot (back/elastic) is clamped for colour:
         // extrapolating hue/chroma past the keys is never wanted.
         let progress = progress.clamp(0.0, 1.0);
-        let mixed = interpolate_oklch(argb_to_oklch(a.color), argb_to_oklch(b.color), progress)?;
+        let mixed = interpolate_oklch(
+            argb_to_oklch(straight(a.color)),
+            argb_to_oklch(straight(b.color)),
+            progress,
+        )?;
         let alpha = (channels(a.color).0 as f32
             + (channels(b.color).0 as f32 - channels(a.color).0 as f32) * progress)
             .round()

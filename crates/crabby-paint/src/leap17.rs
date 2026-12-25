@@ -166,13 +166,15 @@ fn field_ok(field: &[f32], width: usize, height: usize, lo: f32, hi: f32) -> boo
 /// Rec.601 luma in `0.0..=1.0`. Fully transparent pixels
 /// are canonical transparent black (proof round 5).
 fn luma(px: u32) -> f32 {
-    if px >> 24 == 0 {
-        return 0.0;
-    }
+    // Premultiplied (proof28): moments/integral/HOG/
+    // saliency/keypoints must not read alpha-1 colour
+    // at full strength (local_contrast_normalize already
+    // documented premultiplied stats).
+    let a = (px >> 24) as f32 / 255.0;
     let r = ((px >> 16) & 0xff) as f32;
     let g = ((px >> 8) & 0xff) as f32;
     let b = (px & 0xff) as f32;
-    (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+    (0.299 * r + 0.587 * g + 0.114 * b) / 255.0 * a
 }
 
 fn luma_field(canvas: &Canvas) -> Vec<f32> {

@@ -167,34 +167,53 @@ fn validate_stack(frames: &[Canvas]) -> Option<(usize, usize)> {
 }
 
 fn rgb_fields(canvas: &Canvas) -> [Vec<f32>; 3] {
+    // Premultiplied (proof28): alpha-1 white must not
+    // enter any stack/HDR/weight computation as white.
     let n = canvas.pixels.len();
     let mut rgb = [vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n]];
     for (i, &px) in canvas.pixels.iter().enumerate() {
-        // Alpha-0 stored RGB is invisible and must not enter
-        // any stack/HDR/weight computation.
-        let px = if px >> 24 == 0 { 0 } else { px };
-        rgb[0][i] = ((px >> 16) & 0xff) as f32 / 255.0;
-        rgb[1][i] = ((px >> 8) & 0xff) as f32 / 255.0;
-        rgb[2][i] = (px & 0xff) as f32 / 255.0;
+        let a = (px >> 24) as f32 / 255.0;
+        rgb[0][i] = ((px >> 16) & 0xff) as f32 / 255.0 * a;
+        rgb[1][i] = ((px >> 8) & 0xff) as f32 / 255.0 * a;
+        rgb[2][i] = (px & 0xff) as f32 / 255.0 * a;
     }
     rgb
 }
 
-fn assemble(template: &Canvas, rgb: &[Vec<f32>; 3]) -> Canvas {
+fn alpha_field(canvas: &Canvas) -> Vec<f32> {
+    canvas
+        .pixels
+        .iter()
+        .map(|&px| (px >> 24) as f32 / 255.0)
+        .collect()
+}
+
+/// Assemble premultiplied `rgb` with the stacked `alpha`
+/// field (proof28): the result alpha is the stack's own
+/// (mean/median/weighted), never silently the first
+/// frame's, and straight RGB is recovered by
+/// unpremultiplying. Alpha rounding to 0 canonicalises.
+fn assemble(template: &Canvas, rgb: &[Vec<f32>; 3], alpha: &[f32]) -> Canvas {
     let mut out = template.clone();
     for (i, px) in out.pixels.iter_mut().enumerate() {
+        let a = if alpha[i].is_finite() {
+            (alpha[i].clamp(0.0, 1.0) * 255.0).round() as u32
+        } else {
+            0
+        };
+        if a == 0 {
+            *px = 0;
+            continue;
+        }
+        let inv = 1.0 / alpha[i].clamp(1.0 / 255.0, 1.0);
         let c = |x: f32| -> u32 {
             if x.is_finite() {
-                (x * 255.0).round().clamp(0.0, 255.0) as u32
+                (x * inv * 255.0).round().clamp(0.0, 255.0) as u32
             } else {
                 0
             }
         };
-        *px = if *px >> 24 == 0 {
-            0 // canonical transparent, no stored-RGB residue
-        } else {
-            (*px & 0xff00_0000) | (c(rgb[0][i]) << 16) | (c(rgb[1][i]) << 8) | c(rgb[2][i])
-        };
+        *px = (a << 24) | (c(rgb[0][i]) << 16) | (c(rgb[1][i]) << 8) | c(rgb[2][i]);
     }
     out
 }
@@ -342,6 +361,14 @@ pub fn fuse_exposures(frames: &[Canvas], weights: FusionWeights) -> Option<Canva
         }
     }
     let images: Vec<[Vec<f32>; 3]> = frames.iter().map(rgb_fields).collect();
+    // Stacked alpha: same normalised weights as colour.
+    let mut alpha = vec![0.0f32; n];
+    for (fi, frame) in frames.iter().enumerate() {
+        let af = alpha_field(frame);
+        for i in 0..n {
+            alpha[i] += weight_maps[fi][i] * af[i];
+        }
+    }
     // Levels: halve until the smaller side is < 8.
     let mut levels = 1usize;
     let (mut lw, mut lh) = (w, h);
@@ -427,7 +454,7 @@ pub fn fuse_exposures(frames: &[Canvas], weights: FusionWeights) -> Option<Canva
                 .collect();
         }
     }
-    Some(assemble(&frames[0], &result))
+    Some(assemble(&frames[0], &result, &alpha))
 }
 
 /// Focus measure map for one frame, box-smoothed over
@@ -549,7 +576,9 @@ pub fn focus_stack(frames: &[Canvas], measure: FocusMeasure) -> Option<(Canvas, 
     }
     // Feathered blend: blur one-hot weights (radius 2).
     let images: Vec<[Vec<f32>; 3]> = frames.iter().map(rgb_fields).collect();
+    let alphas: Vec<Vec<f32>> = frames.iter().map(alpha_field).collect();
     let mut result = [vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n]];
+    let mut alpha = vec![0.0f32; n];
     let r = 2i32;
     for y in 0..h as i32 {
         for x in 0..w as i32 {
@@ -567,13 +596,14 @@ pub fn focus_stack(frames: &[Canvas], measure: FocusMeasure) -> Option<(Canvas, 
                     continue;
                 }
                 let a = weight / count;
+                alpha[i] += a * alphas[fi][i];
                 for ch in 0..3 {
                     result[ch][i] += a * images[fi][ch][i];
                 }
             }
         }
     }
-    Some((assemble(&frames[0], &result), depth))
+    Some((assemble(&frames[0], &result, &alpha), depth))
 }
 
 /// Debevec HDR merge with a known gamma response:
@@ -682,8 +712,10 @@ pub fn render_hdr(hdr: &HdrImage, key: f32) -> Option<Canvas> {
 pub fn median_stack(frames: &[Canvas]) -> Option<Canvas> {
     let (w, h) = validate_stack(frames)?;
     let images: Vec<[Vec<f32>; 3]> = frames.iter().map(rgb_fields).collect();
+    let alphas: Vec<Vec<f32>> = frames.iter().map(alpha_field).collect();
     let n = w * h;
     let mut result = [vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n]];
+    let mut alpha = vec![0.0f32; n];
     let mut column: Vec<f32> = Vec::with_capacity(frames.len());
     for i in 0..n {
         for ch in 0..3 {
@@ -692,8 +724,12 @@ pub fn median_stack(frames: &[Canvas]) -> Option<Canvas> {
             column.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
             result[ch][i] = column[column.len() / 2];
         }
+        column.clear();
+        column.extend(alphas.iter().map(|af| af[i]));
+        column.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        alpha[i] = column[column.len() / 2];
     }
-    Some(assemble(&frames[0], &result))
+    Some(assemble(&frames[0], &result, &alpha))
 }
 
 /// Plain per-pixel mean (long-exposure / noise averaging).
@@ -701,15 +737,20 @@ pub fn mean_stack(frames: &[Canvas]) -> Option<Canvas> {
     let (w, h) = validate_stack(frames)?;
     let n = w * h;
     let mut result = [vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n]];
+    let mut alpha = vec![0.0f32; n];
     for frame in frames {
         let rgb = rgb_fields(frame);
+        let af = alpha_field(frame);
+        for i in 0..n {
+            alpha[i] += af[i] / frames.len() as f32;
+        }
         for ch in 0..3 {
             for i in 0..n {
                 result[ch][i] += rgb[ch][i] / frames.len() as f32;
             }
         }
     }
-    Some(assemble(&frames[0], &result))
+    Some(assemble(&frames[0], &result, &alpha))
 }
 
 /// Sigma-clipped mean: per pixel/channel, reject samples
@@ -724,13 +765,20 @@ pub fn sigma_clipped_stack(frames: &[Canvas], k: f32) -> Option<Canvas> {
     let (w, h) = validate_stack(frames)?;
     let k = k as f64;
     let images: Vec<[Vec<f32>; 3]> = frames.iter().map(rgb_fields).collect();
+    let alphas: Vec<Vec<f32>> = frames.iter().map(alpha_field).collect();
     let n = w * h;
     let mut result = [vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n]];
+    let mut alpha = vec![0.0f32; n];
     let mut column: Vec<f64> = Vec::with_capacity(frames.len());
     for i in 0..n {
-        for ch in 0..3 {
+        // Channel 3 is the stacked alpha, clipped the same way.
+        for ch in 0..4 {
             column.clear();
-            column.extend(images.iter().map(|im| im[ch][i] as f64));
+            if ch < 3 {
+                column.extend(images.iter().map(|im| im[ch][i] as f64));
+            } else {
+                column.extend(alphas.iter().map(|af| af[i] as f64));
+            }
             let mut kept: Vec<f64> = column.clone();
             for _ in 0..2 {
                 let mean = kept.iter().sum::<f64>() / kept.len() as f64;
@@ -749,10 +797,15 @@ pub fn sigma_clipped_stack(frames: &[Canvas], k: f32) -> Option<Canvas> {
                 }
                 kept = next;
             }
-            result[ch][i] = (kept.iter().sum::<f64>() / kept.len() as f64) as f32;
+            let value = (kept.iter().sum::<f64>() / kept.len() as f64) as f32;
+            if ch < 3 {
+                result[ch][i] = value;
+            } else {
+                alpha[i] = value;
+            }
         }
     }
-    Some(assemble(&frames[0], &result))
+    Some(assemble(&frames[0], &result, &alpha))
 }
 
 /// Spread statistics across a stack (see [`StackReport`]).
