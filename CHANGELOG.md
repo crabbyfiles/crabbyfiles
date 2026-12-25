@@ -6,6 +6,30 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief cycle 2026-12-25 09:41 EST: correctness fixes
+
+- Core: `.trashinfo` keys outside the `[Trash Info]` group no
+  longer bind, so a crafted file cannot hide its restore target
+  under a foreign group; a second `[Trash Info]` group is
+  refused as ambiguous instead of merged.
+- Browser: empty URL path segments are preserved per WHATWG
+  (`//a//b` stays `//a//b`), dot-segment popping and the
+  `file:` drive-letter protection follow the spec algorithm,
+  and display/re-parse round-trips are identity.
+- Mail: unquoted `@` or `\` in a display-name atom word is
+  refused on every phrase surface, so
+  `ceo@example.com <attacker@evil.com>` no longer parses with
+  the CEO's address as the display name; quoted and
+  encoded-word names stay literal data (#912, stays open).
+- Office: CEILING/FLOOR, CEILING.MATH/FLOOR.MATH, and MROUND
+  snap exact decimal multiples (and MROUND ties) instead of
+  rounding a whole significance step away on float noise
+  (`FLOOR(0.3,0.1)` is 0.3, `MROUND(0.35,0.1)` is 0.4).
+- Shell: the Bluetooth toggle is refused under airplane mode
+  on every surface (Settings row, radio alias, agent API), not
+  just the Quick Settings tile; the row and confirmation
+  follow the effective state.
+
 ### Chief cycle 2026-12-25 09:37 EST: correctness fixes
 
 - Core: desktop-entry string values in handler parsing are
