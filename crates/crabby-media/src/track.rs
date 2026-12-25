@@ -45431,4 +45431,299 @@ mod proof223b_tests {
             "PNG eXIf subject distance range agreement cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof317_png_exif_subject_location_area_centre_agreement() {
+        // SubjectLocation states the main subject's
+        // centre as a column and row, and SubjectArea
+        // states that same centre in its first two
+        // values (alone, or before a circle diameter
+        // or a rectangle width and height), so the
+        // two stated centres are one centre stated
+        // twice and never differ. Either alone, the
+        // agreeing centre in every SubjectArea form,
+        // and an agreeing centre at zero state as
+        // before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        // IFD0 states only the Exif pointer (at 26);
+        // the Exif entries state in tag order
+        // (SubjectArea, then SubjectLocation), a
+        // SubjectArea past two SHORTs external
+        // after the Exif IFD.
+        let exif = |area: Option<&[u16]>, location: Option<(u16, u16)>| {
+            let count = usize::from(area.is_some()) + usize::from(location.is_some());
+            let external_at = 26 + 2 + 12 * count + 4;
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&1u16.to_le_bytes());
+            d.extend_from_slice(&entry(0x8769, 4, 1, 26u32.to_le_bytes()));
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&(count as u16).to_le_bytes());
+            let mut external = Vec::new();
+            if let Some(area) = area {
+                let mut bytes = Vec::new();
+                for value in area {
+                    bytes.extend_from_slice(&value.to_le_bytes());
+                }
+                let field = if bytes.len() <= 4 {
+                    let mut field = [0u8; 4];
+                    field[..bytes.len()].copy_from_slice(&bytes);
+                    field
+                } else {
+                    external = bytes;
+                    (external_at as u32).to_le_bytes()
+                };
+                d.extend_from_slice(&entry(0x9214, 3, area.len() as u32, field));
+            }
+            if let Some((x, y)) = location {
+                let mut field = x.to_le_bytes().to_vec();
+                field.extend_from_slice(&y.to_le_bytes());
+                d.extend_from_slice(&entry(0xA214, 3, 2, field.try_into().unwrap()));
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&external);
+            rgb(d)
+        };
+        for (png, label) in [
+            (exif(None, Some((320, 240))), "pin: location alone"),
+            (exif(Some(&[320, 240]), None), "pin: area centre alone"),
+            (
+                exif(Some(&[320, 240]), Some((320, 240))),
+                "pin: agreeing centres",
+            ),
+            (
+                exif(Some(&[320, 240, 80]), Some((320, 240))),
+                "pin: agreeing centre beside circle diameter",
+            ),
+            (
+                exif(Some(&[320, 240, 100, 60]), Some((320, 240))),
+                "pin: agreeing centre beside rectangle extent",
+            ),
+            (
+                exif(Some(&[0, 0]), Some((0, 0))),
+                "pin: agreeing centre at zero",
+            ),
+            (
+                exif(Some(&[65535, 65535, 1, 1]), Some((65535, 65535))),
+                "pin: agreeing centre at the SHORT bound",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (
+                exif(Some(&[321, 240]), Some((320, 240))),
+                "area centre one column past location",
+            ),
+            (
+                exif(Some(&[320, 239]), Some((320, 240))),
+                "area centre one row before location",
+            ),
+            (
+                exif(Some(&[100, 100]), Some((320, 240))),
+                "area centre elsewhere than location",
+            ),
+            (
+                exif(Some(&[320, 240, 80]), Some((240, 320))),
+                "circle centre transposed against location",
+            ),
+            (
+                exif(Some(&[0, 0, 100, 60]), Some((320, 240))),
+                "rectangle centre at zero against location",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf subject location area centre agreement cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof317_png_exif_fnumber_aperture_value_agreement() {
+        // FNumber and ApertureValue state the one
+        // aperture the image was shot at, FNumber as
+        // the F-number and ApertureValue in APEX
+        // units, Av = 2 * log2(F-number), so a stated
+        // pair more than a full stop apart (a whole
+        // APEX unit) states two apertures for one
+        // shot. Either alone, the exact pairs, a
+        // nominal F-number beside its rounded APEX
+        // value, a pair within that stop, and a zero
+        // (unknown) ApertureValue state as before;
+        // the rounding a camera states inside the
+        // stop is not pinned here.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        // IFD0 states only the Exif pointer (at 26);
+        // the Exif entries state in tag order
+        // (FNumber, then ApertureValue), their
+        // rationals external after the Exif IFD.
+        let exif = |fnumber: Option<(u32, u32)>, aperture: Option<(u32, u32)>| {
+            let count = usize::from(fnumber.is_some()) + usize::from(aperture.is_some());
+            let external = 26 + 2 + 12 * count + 4;
+            let mut built = Vec::new();
+            let mut rationals = Vec::new();
+            for (tag, value) in [(0x829D, fnumber), (0x9202, aperture)] {
+                if let Some((num, den)) = value {
+                    built.push(entry(
+                        tag,
+                        5,
+                        1,
+                        ((external + rationals.len()) as u32).to_le_bytes(),
+                    ));
+                    rationals.extend_from_slice(&num.to_le_bytes());
+                    rationals.extend_from_slice(&den.to_le_bytes());
+                }
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&1u16.to_le_bytes());
+            d.extend_from_slice(&entry(0x8769, 4, 1, 26u32.to_le_bytes()));
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&(built.len() as u16).to_le_bytes());
+            for e in &built {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&rationals);
+            rgb(d)
+        };
+        for (png, label) in [
+            (exif(Some((28, 10)), None), "pin: FNumber alone"),
+            (exif(None, Some((3, 1))), "pin: ApertureValue alone"),
+            (
+                exif(Some((2, 1)), Some((2, 1))),
+                "pin: f/2 beside its exact APEX value",
+            ),
+            (
+                exif(Some((4, 1)), Some((4, 1))),
+                "pin: f/4 beside its exact APEX value",
+            ),
+            (
+                exif(Some((28, 10)), Some((297, 100))),
+                "pin: f/2.8 beside its APEX value",
+            ),
+            (
+                exif(Some((28, 10)), Some((3, 1))),
+                "pin: f/2.8 beside its rounded APEX value",
+            ),
+            (
+                exif(Some((2, 1)), Some((3, 1))),
+                "pin: a full stop apart, not past it",
+            ),
+            (
+                exif(Some((4, 1)), Some((3, 1))),
+                "pin: a full stop the other way",
+            ),
+            (
+                exif(Some((28, 10)), Some((7, 2))),
+                "pin: within a stop above",
+            ),
+            (
+                exif(Some((28, 10)), Some((0, 1))),
+                "pin: zero ApertureValue unknown",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (
+                exif(Some((2, 1)), Some((6, 1))),
+                "f/2 beside the APEX value of f/8",
+            ),
+            (
+                exif(Some((8, 1)), Some((2, 1))),
+                "f/8 beside the APEX value of f/2",
+            ),
+            (
+                exif(Some((28, 10)), Some((5, 1))),
+                "f/2.8 beside the APEX value of f/5.6",
+            ),
+            (
+                exif(Some((16, 1)), Some((4, 1))),
+                "f/16 beside the APEX value of f/4",
+            ),
+            (
+                exif(Some((2, 1)), Some((31, 10))),
+                "just past a stop above f/2",
+            ),
+            (
+                exif(Some((4, 1)), Some((29, 10))),
+                "just past a stop below f/4",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf FNumber ApertureValue agreement cases wrong: {bad:?}"
+        );
+    }
 }
