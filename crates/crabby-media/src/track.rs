@@ -1378,10 +1378,14 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// sample an even depth, a complex-floating-point
 /// sample 32 bits), Min/MaxSampleValue
 /// SHORT and SMin/SMaxSampleValue DOUBLE bounds per
-/// sample (minimum not above maximum, the SHORT
+/// sample (minimum not above maximum in either
+/// form, the SHORT
 /// and DOUBLE forms of a bound naming the same
 /// value per sample, a SHORT bound fitting the
-/// sample depth, a DOUBLE bound not NaN), those
+/// sample depth, a DOUBLE bound not NaN and,
+/// beside a stated integer SampleFormat, a finite
+/// integer inside that format's stated depth
+/// range), those
 /// per-sample counts agreeing with each
 /// other, SamplesPerPixel, and the BitsPerSample
 /// count when they state, and ColorMap three SHORT
@@ -4353,6 +4357,68 @@ fn png_exif_exact(data: &[u8]) -> bool {
         }
         if let (Some(max), Some(smax)) = (&max_values, &smax_values) {
             if max.iter().zip(smax).any(|(hi, shi)| f64::from(*hi) != *shi) {
+                return false;
+            }
+        }
+        // The minimum likewise never lies above the
+        // maximum across forms: a SHORT minimum
+        // above a DOUBLE maximum, or a DOUBLE
+        // minimum above a SHORT maximum, states a
+        // minimum above the maximum for the sample,
+        // as the same-form pairs above do. Either
+        // bound alone, equal cross-form bounds, and
+        // a minimum below the other form's maximum
+        // state as before.
+        if let (Some(min), Some(smax)) = (&min_values, &smax_values) {
+            if min.iter().zip(smax).any(|(lo, shi)| f64::from(*lo) > *shi) {
+                return false;
+            }
+        }
+        if let (Some(smin), Some(max)) = (&smin_values, &max_values) {
+            if smin.iter().zip(max).any(|(slo, hi)| *slo > f64::from(*hi)) {
+                return false;
+            }
+        }
+        // A DOUBLE bound beside a stated integer
+        // SampleFormat (1 unsigned, 2 signed) is a
+        // value such a sample holds: a finite
+        // integer, never negative for an unsigned
+        // sample, and inside the stated
+        // BitsPerSample range when a depth states
+        // (unsigned 0..2^depth, signed
+        // -2^(depth-1)..2^(depth-1)). Either side
+        // alone, bounds at the range ends, and
+        // fractional or out-of-range bounds beside
+        // a floating-point, undefined, or complex
+        // format state as before. (Counts already
+        // agree above, so each bound's sample is
+        // the format/depth at its index.)
+        if let Some(formats) = &sample_format_values {
+            let integer_bound = |bound: &Option<Vec<f64>>| {
+                bound.as_ref().is_none_or(|values| {
+                    values.iter().enumerate().all(|(i, value)| {
+                        let format = formats.get(i).copied().unwrap_or(0);
+                        if !matches!(format, 1 | 2) {
+                            return true;
+                        }
+                        if !value.is_finite() || value.trunc() != *value {
+                            return false;
+                        }
+                        if format == 1 && *value < 0.0 {
+                            return false;
+                        }
+                        match bps_values.as_ref().and_then(|bps| bps.get(i)) {
+                            Some(depth) if format == 1 => *value < (1u64 << depth) as f64,
+                            Some(depth) => {
+                                let half = (1u64 << (depth - 1)) as f64;
+                                (-half..half).contains(value)
+                            }
+                            None => true,
+                        }
+                    })
+                })
+            };
+            if !integer_bound(&smin_values) || !integer_bound(&smax_values) {
                 return false;
             }
         }
