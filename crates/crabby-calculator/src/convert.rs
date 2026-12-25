@@ -179,7 +179,7 @@ pub const CATEGORIES: &[Category] = &[
             u("Kilopascal", "kPa", 1000.0),
             u("Bar", "bar", 100_000.0),
             u("Atmosphere", "atm", 101_325.0),
-            u("Pounds / sq inch", "psi", 6894.757_293_168),
+            u("Pounds / sq inch", "psi", 6894.757_293_168_362),
             u("Millimetre of mercury", "mmHg", 133.322_387_415),
             u("Torr", "Torr", 133.322_368_421_052_63),
             u("Inch of mercury", "inHg", 3386.389),
@@ -257,7 +257,7 @@ pub const CATEGORIES: &[Category] = &[
             u("Pound-foot", "lbf·ft", 1.355_817_948_331_400_4),
             u("Kilogram-force metre", "kgf·m", 9.806_65),
             u("Dyne centimetre", "dyn·cm", 0.000_000_1),
-            u("Ounce-force inch", "ozf·in", 0.007_061_551_814_226_043),
+            u("Ounce-force inch", "ozf·in", 0.007_061_551_814_226_043_5),
         ],
     },
     Category {
@@ -276,7 +276,7 @@ pub const CATEGORIES: &[Category] = &[
             u("Kilogram / cubic metre", "kg/m³", 1.0),
             u("Gram / cubic centimetre", "g/cm³", 1000.0),
             u("Gram / millilitre", "g/ml", 1000.0),
-            u("Pound / cubic foot", "lb/ft³", 16.018_463_373_960_14),
+            u("Pound / cubic foot", "lb/ft³", 16.018_463_373_960_138),
             u("Pound / US gallon", "lb/gal", 119.826_427_316_896_63),
         ],
     },
@@ -398,7 +398,7 @@ pub const CATEGORIES: &[Category] = &[
             u("Millicoulomb", "mC", 0.001),
             u("Microcoulomb", "µC", 0.000_001),
             // 1 statcoulomb = 1/(10c) coulombs exactly through c.
-            u("Statcoulomb", "statC", 3.335_640_951_981_520_4e-10),
+            u("Statcoulomb", "statC", 3.335_640_951_981_520_7e-10),
         ],
     },
     Category {
@@ -496,12 +496,59 @@ fn to_celsius(value: f64, symbol: &str) -> f64 {
     }
 }
 
-fn from_celsius(value: f64, symbol: &str) -> f64 {
+/// Exact-arithmetic conversion routes (proof32): routing
+/// through f64 intermediates double-rounded — `(v-32)/9*5`
+/// for temperature, a pre-rounded factor ratio for linear
+/// units, and the l/100km intermediate for fuel economy
+/// were each 1 ulp off the correctly rounded result in a
+/// large fraction of cases. BigFloat at 256 bits with a
+/// single final rounding gives the correctly rounded
+/// value at the represented inputs/constants; overflow
+/// past f64 is `None`, as before.
+const EXACT_PREC: usize = 256;
+
+fn bf(value: f64) -> Option<crate::leap14::BigFloat> {
+    crate::leap14::BigFloat::from_f64(value, EXACT_PREC)
+}
+
+fn bf_decimal(text: &str) -> Option<crate::leap14::BigFloat> {
+    crate::leap14::BigFloat::parse(text, EXACT_PREC, crate::leap14::FloatRounding::NearestEven)
+}
+
+fn bf_int(value: i64) -> Option<crate::leap14::BigFloat> {
+    crate::leap14::BigFloat::from_i64(value, EXACT_PREC)
+}
+
+/// Exact Celsius value of `value` in `symbol`. The 273.15
+/// offset is the represented f64 constant (as in the
+/// catalogue factors), which keeps -273.15 °C = 0 K and
+/// 0 K = -273.15 °C exact; the 5/9 and 9/5 scales and
+/// the 32 offset are exact integers.
+fn to_celsius_exact(value: f64, symbol: &str) -> Option<crate::leap14::BigFloat> {
+    let v = bf(value)?;
     match symbol {
-        "°F" => value / 5.0 * 9.0 + 32.0,
-        "K" => value + 273.15,
-        "°R" => (value + 273.15) / 5.0 * 9.0,
-        _ => value,
+        "°F" => v.sub(&bf_int(32)?)?.mul(&bf_int(5)?)?.div(&bf_int(9)?),
+        "K" => v.sub(&bf(273.15)?),
+        "°R" => v.mul(&bf_int(5)?)?.div(&bf_int(9)?)?.sub(&bf(273.15)?),
+        _ => Some(v),
+    }
+}
+
+fn from_celsius_exact(
+    celsius: &crate::leap14::BigFloat,
+    symbol: &str,
+) -> Option<crate::leap14::BigFloat> {
+    match symbol {
+        "°F" => celsius
+            .mul(&bf_int(9)?)?
+            .div(&bf_int(5)?)?
+            .add(&bf_int(32)?),
+        "K" => celsius.add(&bf(273.15)?),
+        "°R" => celsius
+            .add(&bf(273.15)?)?
+            .mul(&bf_int(9)?)?
+            .div(&bf_int(5)?),
+        _ => Some(celsius.clone()),
     }
 }
 
@@ -532,11 +579,21 @@ pub fn convert_temperature_difference(value: f64, from: &str, to: &str) -> Optio
     let (from_scale, to_scale) = (scale(from)?, scale(to)?);
     // Equal scales are the identity, exactly: routing
     // f64::MAX through *5/9 / (5/9) landed an ulp short.
-    if from_scale == to_scale {
+    if from_scale == to_scale || value == 0.0 {
         return Some(value);
     }
-    let result = value * from_scale / to_scale;
-    result.is_finite().then_some(result)
+    // Exact 5/9 or 9/5 scaling, single rounding (proof32):
+    // value * (5.0/9.0) pre-rounded the scale itself.
+    let (num, den) = if from_scale < to_scale {
+        (5, 9)
+    } else {
+        (9, 5)
+    };
+    bf(value)?
+        .mul(&bf_int(num)?)?
+        .div(&bf_int(den)?)?
+        .to_f64()
+        .filter(|v| v.is_finite())
 }
 
 /// Convert within a category by unit indices. Returns `None`
@@ -594,20 +651,33 @@ pub fn convert(cat: &Category, value: f64, from: usize, to: usize) -> Option<f64
         if !temperature_ok(celsius) {
             return None;
         }
-        // Clamp the tolerance hair so 0 K never prints as -0 K
-        // or a tiny negative Rankine.
-        from_celsius(celsius.max(ABSOLUTE_ZERO_C), t.symbol)
+        // Exact affine route, single rounding (proof32).
+        // Clamp the tolerance hair so 0 K never prints as
+        // -0 K or a tiny negative Rankine.
+        let exact = to_celsius_exact(value, f.symbol)?;
+        let floor = bf(ABSOLUTE_ZERO_C)?;
+        let exact = if exact.sub(&floor)?.signum() < 0 {
+            floor
+        } else {
+            exact
+        };
+        from_celsius_exact(&exact, t.symbol)?.to_f64()?
     } else if cat.name.eq_ignore_ascii_case("Fuel economy") {
         fuel_convert(value, f.symbol, t.symbol)?
+    } else if value == 0.0 {
+        // Preserve the sign of zero; the exact route's
+        // BigFloat zero is unsigned.
+        value
     } else {
-        // Divide before multiplying when the target unit is the
-        // larger one, so e.g. 1e308 mm -> km stays finite
-        // instead of overflowing through the base unit.
-        if t.to_base > f.to_base {
-            value / (t.to_base / f.to_base)
-        } else {
-            value * (f.to_base / t.to_base)
-        }
+        // value * f / t at the represented factors, single
+        // rounding (proof32): the pre-rounded f64 factor
+        // ratio was 1 ulp off in a large fraction of cases,
+        // and no intermediate overflows through the base
+        // unit (1e308 mm -> km stays finite).
+        bf(value)?
+            .mul(&bf(f.to_base)?)?
+            .div(&bf(t.to_base)?)?
+            .to_f64()?
     };
     result.is_finite().then_some(result)
 }
@@ -884,29 +954,34 @@ fn fuel_convert(value: f64, from: &str, to: &str) -> Option<f64> {
         // mpg value "overflowed" converting to itself.
         return Some(value);
     }
-    // Exact from 1 mi = 1.609344 km and the gallon definitions:
-    // 1 US mpg = 235.21458333… l/100km, imperial = 282.48093633…
-    const US_MPG_L100: f64 = 235.214_583_333_333_34;
-    const IMP_MPG_L100: f64 = 282.480_936_331_822_2;
-    // ScaledFloat route: the l/100km intermediate
-    // overflowed for subnormal mpg although the km/l
-    // result is a representable subnormal (and mirror).
-    use crate::numeric::ScaledFloat;
-    let sf = ScaledFloat::from_f64;
-    let l_per_100 = match from {
-        "l/100km" => sf(value),
-        "mpg" => sf(US_MPG_L100).div(sf(value)),
-        "mpg imp" => sf(IMP_MPG_L100).div(sf(value)),
-        "km/l" => sf(100.0).div(sf(value)),
+    // Exact definitions: 1 mi = 1.609344 km, 1 US gallon
+    // = 3.785411784 l, 1 imperial gallon = 4.54609 l.
+    // Route through km/l in exact arithmetic with a
+    // single final rounding (proof32): the pre-rounded
+    // f64 constants (imperial was 1 ulp high) and the
+    // f64 l/100km intermediate each cost 1 ulp, and the
+    // exact route also keeps subnormal mpg -> km/l
+    // representable instead of overflowing an
+    // intermediate (and mirror).
+    let mile_km = bf_decimal("1.609344")?;
+    let us_gallon_l = bf_decimal("3.785411784")?;
+    let imp_gallon_l = bf_decimal("4.54609")?;
+    let v = bf(value)?;
+    let km_per_l = match from {
+        "l/100km" => bf_int(100)?.div(&v)?,
+        "mpg" => v.mul(&mile_km)?.div(&us_gallon_l)?,
+        "mpg imp" => v.mul(&mile_km)?.div(&imp_gallon_l)?,
+        "km/l" => v,
         _ => return None,
     };
-    match to {
-        "l/100km" => l_per_100.to_f64(),
-        "mpg" => sf(US_MPG_L100).div(l_per_100).to_f64(),
-        "mpg imp" => sf(IMP_MPG_L100).div(l_per_100).to_f64(),
-        "km/l" => sf(100.0).div(l_per_100).to_f64(),
-        _ => None,
-    }
+    let result = match to {
+        "l/100km" => bf_int(100)?.div(&km_per_l)?,
+        "mpg" => km_per_l.mul(&us_gallon_l)?.div(&mile_km)?,
+        "mpg imp" => km_per_l.mul(&imp_gallon_l)?.div(&mile_km)?,
+        "km/l" => km_per_l,
+        _ => return None,
+    };
+    result.to_f64().filter(|v| v.is_finite())
 }
 
 /// Every unit in a category converted from one value, in
