@@ -54594,4 +54594,928 @@ mod proof223b_tests {
             "PNG eXIf YCbCr tile byte count cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof336_png_exif_planar_ycbcr_strip_byte_count_geometry_agreement() {
+        // Planar YCbCr strips state one plane
+        // each in turn, not data units: beside a
+        // stated uncompressed Compression (1), a
+        // stated YCbCr photometric (6) with a
+        // stated YCbCrSubSampling [H, V], three
+        // stated samples and depths, and stated
+        // planar PlanarConfiguration (2), the
+        // luma strips hold their stated rows of
+        // ImageWidth packed samples and each
+        // chroma strip ceil(ImageWidth / H)
+        // packed samples by ceil(strip rows / V)
+        // rows, the last strip only the rows
+        // that remain. Either side alone (no
+        // stated compression or subsampling), a
+        // RowsPerStrip stating neither whole
+        // chroma rows nor a single strip, and
+        // the exact counts state as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        #[allow(clippy::too_many_arguments)]
+        let strip_case = |width: u32,
+                          length: u32,
+                          bps: &[u16],
+                          compression: Option<u16>,
+                          spp: u16,
+                          planar: Option<u16>,
+                          rows: u32,
+                          sub: Option<(u16, u16)>,
+                          counts: &[u32]| {
+            let k = 8
+                + compression.is_some() as usize
+                + planar.is_some() as usize
+                + sub.is_some() as usize;
+            let ifd_end = 8 + 2 + 12 * k + 4;
+            let bps_ext = if bps.len() > 2 { 2 * bps.len() } else { 0 };
+            let arr_ext = if counts.len() > 1 {
+                8 * counts.len()
+            } else {
+                0
+            };
+            let data_at = ifd_end + bps_ext + arr_ext;
+            let mut offsets = Vec::new();
+            let mut at = data_at;
+            for count in counts {
+                offsets.push(at as u32);
+                at += *count as usize;
+                if at % 2 != 0 {
+                    at += 1;
+                }
+            }
+            let sh = |v: u16| {
+                let mut f = [0u8; 4];
+                f[..2].copy_from_slice(&v.to_le_bytes());
+                f
+            };
+            let mut entries = vec![
+                entry(0x0100, 4, 1, width.to_le_bytes()),
+                entry(0x0101, 4, 1, length.to_le_bytes()),
+            ];
+            if bps.len() > 2 {
+                entries.push(entry(
+                    0x0102,
+                    3,
+                    bps.len() as u32,
+                    (ifd_end as u32).to_le_bytes(),
+                ));
+            } else {
+                let mut f = [0u8; 4];
+                for (i, v) in bps.iter().enumerate() {
+                    f[2 * i..2 * i + 2].copy_from_slice(&v.to_le_bytes());
+                }
+                entries.push(entry(0x0102, 3, bps.len() as u32, f));
+            }
+            if let Some(v) = compression {
+                entries.push(entry(0x0103, 3, 1, sh(v)));
+            }
+            entries.push(entry(0x0106, 3, 1, sh(6)));
+            entries.push(if counts.len() == 1 {
+                entry(0x0111, 4, 1, offsets[0].to_le_bytes())
+            } else {
+                entry(
+                    0x0111,
+                    4,
+                    counts.len() as u32,
+                    ((ifd_end + bps_ext) as u32).to_le_bytes(),
+                )
+            });
+            entries.push(entry(0x0115, 3, 1, sh(spp)));
+            entries.push(entry(0x0116, 4, 1, rows.to_le_bytes()));
+            entries.push(if counts.len() == 1 {
+                entry(0x0117, 4, 1, counts[0].to_le_bytes())
+            } else {
+                entry(
+                    0x0117,
+                    4,
+                    counts.len() as u32,
+                    ((ifd_end + bps_ext + 4 * counts.len()) as u32).to_le_bytes(),
+                )
+            });
+            if let Some(v) = planar {
+                entries.push(entry(0x011C, 3, 1, sh(v)));
+            }
+            if let Some((h, v)) = sub {
+                let mut f = [0u8; 4];
+                f[..2].copy_from_slice(&h.to_le_bytes());
+                f[2..].copy_from_slice(&v.to_le_bytes());
+                entries.push(entry(0x0212, 3, 2, f));
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for e in &entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            if bps.len() > 2 {
+                for v in bps {
+                    d.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            if counts.len() > 1 {
+                for v in &offsets {
+                    d.extend_from_slice(&v.to_le_bytes());
+                }
+                for v in counts {
+                    d.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            for count in counts {
+                d.extend_from_slice(&vec![7u8; *count as usize]);
+                if d.len() % 2 != 0 {
+                    d.push(0);
+                }
+            }
+            rgb(d)
+        };
+        // (width, length, bps, compression, spp,
+        // planar, rows, subsampling, counts)
+        type StripCase<'a> = (
+            u32,
+            u32,
+            &'a [u16],
+            Option<u16>,
+            u16,
+            Option<u16>,
+            u32,
+            Option<(u16, u16)>,
+            &'a [u32],
+            &'static str,
+        );
+        let pins: &[StripCase] = &[
+            (
+                4,
+                4,
+                &[8, 8, 8],
+                Some(1),
+                3,
+                Some(2),
+                2,
+                Some((2, 2)),
+                &[8, 8, 2, 2, 2, 2],
+                "pin: planar 2x2 strips exact",
+            ),
+            (
+                4,
+                2,
+                &[8, 8, 8],
+                Some(1),
+                3,
+                Some(2),
+                1,
+                Some((2, 1)),
+                &[4, 4, 2, 2, 2, 2],
+                "pin: planar 2x1 strips exact",
+            ),
+            (
+                8,
+                2,
+                &[8, 8, 8],
+                Some(1),
+                3,
+                Some(2),
+                2,
+                Some((4, 2)),
+                &[16, 2, 2],
+                "pin: planar 4x2 strips exact",
+            ),
+            (
+                2,
+                1,
+                &[8, 8, 8],
+                Some(1),
+                3,
+                Some(2),
+                1,
+                Some((1, 1)),
+                &[2, 2, 2],
+                "pin: planar 1x1 strips exact",
+            ),
+            (
+                5,
+                2,
+                &[8, 8, 8],
+                Some(1),
+                3,
+                Some(2),
+                2,
+                Some((2, 2)),
+                &[10, 3, 3],
+                "pin: planar odd width chroma padded",
+            ),
+            (
+                4,
+                3,
+                &[8, 8, 8],
+                Some(1),
+                3,
+                Some(2),
+                2,
+                Some((2, 2)),
+                &[8, 4, 2, 2, 2, 2],
+                "pin: planar short last strip exact",
+            ),
+            (
+                4,
+                3,
+                &[8, 8, 8],
+                Some(1),
+                3,
+                Some(2),
+                4,
+                Some((2, 2)),
+                &[12, 4, 4],
+                "pin: planar single strip past length",
+            ),
+            (
+                4,
+                2,
+                &[16, 16, 16],
+                Some(1),
+                3,
+                Some(2),
+                2,
+                Some((2, 2)),
+                &[16, 4, 4],
+                "pin: planar 16-bit strips exact",
+            ),
+            (
+                4,
+                2,
+                &[8, 16, 8],
+                Some(1),
+                3,
+                Some(2),
+                2,
+                Some((2, 2)),
+                &[8, 4, 2],
+                "pin: planar differing depths exact",
+            ),
+            (
+                4,
+                2,
+                &[4, 4, 4],
+                Some(1),
+                3,
+                Some(2),
+                2,
+                Some((2, 2)),
+                &[4, 1, 1],
+                "pin: planar packed 4-bit strips exact",
+            ),
+            (
+                4,
+                2,
+                &[8, 8, 8],
+                Some(1),
+                3,
+                Some(2),
+                2,
+                None,
+                &[3, 3, 3],
+                "pin: planar short strips, no subsampling stated",
+            ),
+            (
+                4,
+                2,
+                &[8, 8, 8],
+                None,
+                3,
+                Some(2),
+                2,
+                Some((2, 2)),
+                &[3, 3, 3],
+                "pin: planar short strips, no compression stated",
+            ),
+            (
+                4,
+                4,
+                &[8, 8, 8],
+                Some(1),
+                3,
+                Some(2),
+                3,
+                Some((2, 2)),
+                &[3, 3, 3, 3, 3, 3],
+                "pin: planar rows not whole chroma rows unpinned",
+            ),
+        ];
+        for (w, l, bps, comp, spp, planar, rows, sub, counts, label) in pins {
+            add(
+                &strip_case(*w, *l, bps, *comp, *spp, *planar, *rows, *sub, counts),
+                true,
+                label,
+            );
+        }
+        let hostile: &[StripCase] = &[
+            (
+                4,
+                4,
+                &[8, 8, 8],
+                Some(1),
+                3,
+                Some(2),
+                2,
+                Some((2, 2)),
+                &[7, 8, 2, 2, 2, 2],
+                "planar 2x2 luma strip short",
+            ),
+            (
+                4,
+                4,
+                &[8, 8, 8],
+                Some(1),
+                3,
+                Some(2),
+                2,
+                Some((2, 2)),
+                &[8, 9, 2, 2, 2, 2],
+                "planar 2x2 last luma strip long",
+            ),
+            (
+                4,
+                4,
+                &[8, 8, 8],
+                Some(1),
+                3,
+                Some(2),
+                2,
+                Some((2, 2)),
+                &[8, 8, 1, 2, 2, 2],
+                "planar 2x2 Cb strip short",
+            ),
+            (
+                4,
+                4,
+                &[8, 8, 8],
+                Some(1),
+                3,
+                Some(2),
+                2,
+                Some((2, 2)),
+                &[8, 8, 2, 2, 2, 3],
+                "planar 2x2 Cr strip long",
+            ),
+            (
+                4,
+                4,
+                &[8, 8, 8],
+                Some(1),
+                3,
+                Some(2),
+                2,
+                Some((2, 2)),
+                &[8, 8, 8, 8, 8, 8],
+                "planar chroma strips at full size",
+            ),
+            (
+                4,
+                2,
+                &[8, 8, 8],
+                Some(1),
+                3,
+                Some(2),
+                1,
+                Some((2, 1)),
+                &[4, 4, 1, 2, 2, 2],
+                "planar 2x1 Cb strip short",
+            ),
+            (
+                8,
+                2,
+                &[8, 8, 8],
+                Some(1),
+                3,
+                Some(2),
+                2,
+                Some((4, 2)),
+                &[16, 1, 2],
+                "planar 4x2 Cb strip short",
+            ),
+            (
+                5,
+                2,
+                &[8, 8, 8],
+                Some(1),
+                3,
+                Some(2),
+                2,
+                Some((2, 2)),
+                &[10, 2, 3],
+                "planar odd width Cb strip unpadded",
+            ),
+            (
+                4,
+                3,
+                &[8, 8, 8],
+                Some(1),
+                3,
+                Some(2),
+                2,
+                Some((2, 2)),
+                &[8, 4, 2, 1, 2, 2],
+                "planar short last Cb strip short",
+            ),
+            (
+                4,
+                3,
+                &[8, 8, 8],
+                Some(1),
+                3,
+                Some(2),
+                4,
+                Some((2, 2)),
+                &[12, 2, 4],
+                "planar single Cb strip half its rows",
+            ),
+            (
+                4,
+                2,
+                &[8, 16, 8],
+                Some(1),
+                3,
+                Some(2),
+                2,
+                Some((2, 2)),
+                &[8, 2, 2],
+                "planar differing depths Cb strip short",
+            ),
+        ];
+        for (w, l, bps, comp, spp, planar, rows, sub, counts, label) in hostile {
+            add(
+                &strip_case(*w, *l, bps, *comp, *spp, *planar, *rows, *sub, counts),
+                false,
+                label,
+            );
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf planar YCbCr strip byte count cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof336_png_exif_planar_ycbcr_tile_byte_count_geometry_agreement() {
+        // Planar YCbCr tiles likewise state one
+        // plane each in turn beside the same
+        // stated geometry: a whole padded
+        // TileWidth by TileLength luma block and
+        // ceil(TileWidth / H) by
+        // ceil(TileLength / V) chroma blocks,
+        // edge tiles included. Either side
+        // alone, a fourth sample, and the exact
+        // counts state as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        #[allow(clippy::too_many_arguments)]
+        let tile_case = |width: u32,
+                         length: u32,
+                         bps: &[u16],
+                         compression: Option<u16>,
+                         spp: u16,
+                         planar: Option<u16>,
+                         sub: Option<(u16, u16)>,
+                         counts: &[u32]| {
+            let k = 9
+                + compression.is_some() as usize
+                + planar.is_some() as usize
+                + sub.is_some() as usize;
+            let ifd_end = 8 + 2 + 12 * k + 4;
+            let bps_ext = if bps.len() > 2 { 2 * bps.len() } else { 0 };
+            let arr_ext = if counts.len() > 1 {
+                8 * counts.len()
+            } else {
+                0
+            };
+            let data_at = ifd_end + bps_ext + arr_ext;
+            let mut offsets = Vec::new();
+            let mut at = data_at;
+            for count in counts {
+                offsets.push(at as u32);
+                at += *count as usize;
+                if at % 2 != 0 {
+                    at += 1;
+                }
+            }
+            let sh = |v: u16| {
+                let mut f = [0u8; 4];
+                f[..2].copy_from_slice(&v.to_le_bytes());
+                f
+            };
+            let mut entries = vec![
+                entry(0x0100, 4, 1, width.to_le_bytes()),
+                entry(0x0101, 4, 1, length.to_le_bytes()),
+            ];
+            if bps.len() > 2 {
+                entries.push(entry(
+                    0x0102,
+                    3,
+                    bps.len() as u32,
+                    (ifd_end as u32).to_le_bytes(),
+                ));
+            } else {
+                let mut f = [0u8; 4];
+                for (i, v) in bps.iter().enumerate() {
+                    f[2 * i..2 * i + 2].copy_from_slice(&v.to_le_bytes());
+                }
+                entries.push(entry(0x0102, 3, bps.len() as u32, f));
+            }
+            if let Some(v) = compression {
+                entries.push(entry(0x0103, 3, 1, sh(v)));
+            }
+            entries.push(entry(0x0106, 3, 1, sh(6)));
+            entries.push(entry(0x0115, 3, 1, sh(spp)));
+            if let Some(v) = planar {
+                entries.push(entry(0x011C, 3, 1, sh(v)));
+            }
+            entries.push(entry(0x0142, 4, 1, 16u32.to_le_bytes()));
+            entries.push(entry(0x0143, 4, 1, 16u32.to_le_bytes()));
+            entries.push(if counts.len() == 1 {
+                entry(0x0144, 4, 1, offsets[0].to_le_bytes())
+            } else {
+                entry(
+                    0x0144,
+                    4,
+                    counts.len() as u32,
+                    ((ifd_end + bps_ext) as u32).to_le_bytes(),
+                )
+            });
+            entries.push(if counts.len() == 1 {
+                entry(0x0145, 4, 1, counts[0].to_le_bytes())
+            } else {
+                entry(
+                    0x0145,
+                    4,
+                    counts.len() as u32,
+                    ((ifd_end + bps_ext + 4 * counts.len()) as u32).to_le_bytes(),
+                )
+            });
+            if let Some((h, v)) = sub {
+                let mut f = [0u8; 4];
+                f[..2].copy_from_slice(&h.to_le_bytes());
+                f[2..].copy_from_slice(&v.to_le_bytes());
+                entries.push(entry(0x0212, 3, 2, f));
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for e in &entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            if bps.len() > 2 {
+                for v in bps {
+                    d.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            if counts.len() > 1 {
+                for v in &offsets {
+                    d.extend_from_slice(&v.to_le_bytes());
+                }
+                for v in counts {
+                    d.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            for count in counts {
+                d.extend_from_slice(&vec![7u8; *count as usize]);
+                if d.len() % 2 != 0 {
+                    d.push(0);
+                }
+            }
+            rgb(d)
+        };
+        type TileCase<'a> = (
+            u32,
+            u32,
+            &'a [u16],
+            Option<u16>,
+            u16,
+            Option<u16>,
+            Option<(u16, u16)>,
+            &'a [u32],
+            &'static str,
+        );
+        let pins: &[TileCase] = &[
+            (
+                16,
+                16,
+                &[8, 8, 8],
+                Some(1),
+                3,
+                Some(2),
+                Some((2, 2)),
+                &[256, 64, 64],
+                "pin: planar 2x2 tiles exact",
+            ),
+            (
+                16,
+                16,
+                &[8, 8, 8],
+                Some(1),
+                3,
+                Some(2),
+                Some((2, 1)),
+                &[256, 128, 128],
+                "pin: planar 2x1 tiles exact",
+            ),
+            (
+                16,
+                16,
+                &[8, 8, 8],
+                Some(1),
+                3,
+                Some(2),
+                Some((4, 2)),
+                &[256, 32, 32],
+                "pin: planar 4x2 tiles exact",
+            ),
+            (
+                16,
+                16,
+                &[8, 8, 8],
+                Some(1),
+                3,
+                Some(2),
+                Some((1, 1)),
+                &[256, 256, 256],
+                "pin: planar 1x1 tiles exact",
+            ),
+            (
+                20,
+                20,
+                &[8, 8, 8],
+                Some(1),
+                3,
+                Some(2),
+                Some((2, 2)),
+                &[256, 256, 256, 256, 64, 64, 64, 64, 64, 64, 64, 64],
+                "pin: planar edge tiles padded whole",
+            ),
+            (
+                16,
+                16,
+                &[16, 16, 16],
+                Some(1),
+                3,
+                Some(2),
+                Some((2, 2)),
+                &[512, 128, 128],
+                "pin: planar 16-bit tiles exact",
+            ),
+            (
+                16,
+                16,
+                &[8, 16, 8],
+                Some(1),
+                3,
+                Some(2),
+                Some((2, 2)),
+                &[256, 128, 64],
+                "pin: planar differing depths tiles exact",
+            ),
+            (
+                16,
+                16,
+                &[4, 4, 4],
+                Some(1),
+                3,
+                Some(2),
+                Some((2, 2)),
+                &[128, 32, 32],
+                "pin: planar packed 4-bit tiles exact",
+            ),
+            (
+                16,
+                16,
+                &[8, 8, 8],
+                Some(1),
+                3,
+                Some(2),
+                None,
+                &[255, 255, 255],
+                "pin: planar short tiles, no subsampling stated",
+            ),
+            (
+                16,
+                16,
+                &[8, 8, 8],
+                Some(1),
+                3,
+                None,
+                Some((2, 2)),
+                &[383],
+                "pin: short tile, no planar stated",
+            ),
+            (
+                16,
+                16,
+                &[8, 8, 8, 8],
+                Some(1),
+                4,
+                Some(2),
+                Some((2, 2)),
+                &[255, 255, 255, 255],
+                "pin: planar fourth sample tiles unpinned",
+            ),
+            (
+                16,
+                16,
+                &[8, 8, 8],
+                Some(1),
+                3,
+                Some(1),
+                Some((2, 2)),
+                &[384],
+                "pin: chunky tile exact, not planar",
+            ),
+        ];
+        for (w, l, bps, comp, spp, planar, sub, counts, label) in pins {
+            add(
+                &tile_case(*w, *l, bps, *comp, *spp, *planar, *sub, counts),
+                true,
+                label,
+            );
+        }
+        let hostile: &[TileCase] = &[
+            (
+                16,
+                16,
+                &[8, 8, 8],
+                Some(1),
+                3,
+                Some(2),
+                Some((2, 2)),
+                &[255, 64, 64],
+                "planar 2x2 luma tile short",
+            ),
+            (
+                16,
+                16,
+                &[8, 8, 8],
+                Some(1),
+                3,
+                Some(2),
+                Some((2, 2)),
+                &[256, 63, 64],
+                "planar 2x2 Cb tile short",
+            ),
+            (
+                16,
+                16,
+                &[8, 8, 8],
+                Some(1),
+                3,
+                Some(2),
+                Some((2, 2)),
+                &[256, 64, 65],
+                "planar 2x2 Cr tile long",
+            ),
+            (
+                16,
+                16,
+                &[8, 8, 8],
+                Some(1),
+                3,
+                Some(2),
+                Some((2, 2)),
+                &[256, 256, 256],
+                "planar chroma tiles at full size",
+            ),
+            (
+                16,
+                16,
+                &[8, 8, 8],
+                Some(1),
+                3,
+                Some(2),
+                Some((2, 1)),
+                &[256, 127, 128],
+                "planar 2x1 Cb tile short",
+            ),
+            (
+                16,
+                16,
+                &[8, 8, 8],
+                Some(1),
+                3,
+                Some(2),
+                Some((4, 2)),
+                &[256, 31, 32],
+                "planar 4x2 Cb tile short",
+            ),
+            (
+                20,
+                20,
+                &[8, 8, 8],
+                Some(1),
+                3,
+                Some(2),
+                Some((2, 2)),
+                &[256, 256, 256, 256, 64, 64, 64, 64, 64, 64, 64, 16],
+                "planar edge Cr tile unpadded",
+            ),
+            (
+                16,
+                16,
+                &[16, 16, 16],
+                Some(1),
+                3,
+                Some(2),
+                Some((2, 2)),
+                &[256, 64, 64],
+                "planar 16-bit tiles at 8-bit size",
+            ),
+            (
+                16,
+                16,
+                &[8, 16, 8],
+                Some(1),
+                3,
+                Some(2),
+                Some((2, 2)),
+                &[256, 64, 64],
+                "planar differing depths Cb tile short",
+            ),
+        ];
+        for (w, l, bps, comp, spp, planar, sub, counts, label) in hostile {
+            add(
+                &tile_case(*w, *l, bps, *comp, *spp, *planar, *sub, counts),
+                false,
+                label,
+            );
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf planar YCbCr tile byte count cases wrong: {bad:?}"
+        );
+    }
 }
