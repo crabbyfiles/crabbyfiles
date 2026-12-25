@@ -41,24 +41,49 @@ use platform::windows_com::{self, Guid, HResult, ThumbnailPixels};
 /// `cx` must not bless an unbounded thumbnail buffer.
 const MAX_THUMBNAIL_CX: u32 = 4096;
 const MAX_THUMBNAIL_PIXELS: usize = 16_777_216;
+/// Decoded-source ceiling: a small compressed file can expand
+/// to a huge raster (render caps at 100M px = 400 MiB of ARGB).
+/// Explorer only wants a <=4096px thumbnail, so refuse sources
+/// past 64M px instead of cloning/scaling them in-proc.
+const MAX_SOURCE_PIXELS: usize = 64_000_000;
+
+/// Run `f`, converting a panic into `fallback`. This DLL is
+/// loaded in-proc by Explorer: unwinding across an
+/// `extern "system"` COM entry point (or back into the
+/// platform's `GetThumbnail`) aborts the host process, so a
+/// decoder/platform panic on hostile input must surface as an
+/// honest failure HRESULT / `None`, never as a crash.
+fn guarded<T>(fallback: T, f: impl FnOnce() -> T) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(fallback)
+}
+
+fn source_geometry_ok(width: u32, height: u32, pixels: usize) -> bool {
+    width != 0
+        && height != 0
+        && pixels <= MAX_SOURCE_PIXELS
+        && (width as usize)
+            .checked_mul(height as usize)
+            .is_some_and(|n| n == pixels)
+}
 
 fn decode_thumbnail(data: &[u8], cx: u32) -> Option<ThumbnailPixels> {
     // Mirror the platform stream cap in the decoder itself:
     // a future caller handing over unbounded bytes must not
     // reach the image codecs with them.
-    if cx == 0 || cx > MAX_THUMBNAIL_CX || data.len() > windows_com::MAX_THUMBNAIL_STREAM_BYTES {
-        return None;
-    }
-    let image = render::image::decode_image(data).ok()?;
-    if image.width == 0
-        || image.height == 0
-        || (image.width as usize)
-            .checked_mul(image.height as usize)
-            .is_none_or(|n| n != image.pixels.len())
+    if cx == 0
+        || cx > MAX_THUMBNAIL_CX
+        || data.is_empty()
+        || data.len() > windows_com::MAX_THUMBNAIL_STREAM_BYTES
     {
         return None;
     }
-    thumbnail_pixels(image.thumbnail(cx, cx), cx)
+    guarded(None, || {
+        let image = render::image::decode_image(data).ok()?;
+        if !source_geometry_ok(image.width, image.height, image.pixels.len()) {
+            return None;
+        }
+        thumbnail_pixels(image.thumbnail(cx, cx), cx)
+    })
 }
 
 fn thumbnail_pixels(thumb: render::image::Image, cx: u32) -> Option<ThumbnailPixels> {
@@ -101,15 +126,20 @@ pub unsafe extern "system" fn DllGetClassObject(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> HResult {
-    ensure_decoder_registered();
-    windows_com::dll_get_class_object(clsid, iid, out)
+    guarded(windows_com::E_FAIL, || {
+        ensure_decoder_registered();
+        // SAFETY: forwarded under this fn's COM contract.
+        unsafe { windows_com::dll_get_class_object(clsid, iid, out) }
+    })
 }
 
 /// Standard COM entry point: `S_OK` when no provider/factory
 /// objects or server locks remain and the DLL may unload.
 #[no_mangle]
 pub extern "system" fn DllCanUnloadNow() -> HResult {
-    windows_com::dll_can_unload_now()
+    // On panic, S_FALSE (keep loaded) is the only safe answer:
+    // unloading under live objects would dangle their vtables.
+    guarded(windows_com::S_FALSE, windows_com::dll_can_unload_now)
 }
 
 /// Standard COM entry point (`regsvr32 crabby_shell.dll`):
@@ -117,8 +147,10 @@ pub extern "system" fn DllCanUnloadNow() -> HResult {
 /// DLL. See `platform::windows_com::dll_register_server`.
 #[no_mangle]
 pub extern "system" fn DllRegisterServer() -> HResult {
-    ensure_decoder_registered();
-    windows_com::dll_register_server()
+    guarded(windows_com::E_FAIL, || {
+        ensure_decoder_registered();
+        windows_com::dll_register_server()
+    })
 }
 
 /// Standard COM entry point (`regsvr32 /u crabby_shell.dll`):
@@ -126,7 +158,7 @@ pub extern "system" fn DllRegisterServer() -> HResult {
 /// `platform::windows_com::dll_unregister_server`.
 #[no_mangle]
 pub extern "system" fn DllUnregisterServer() -> HResult {
-    windows_com::dll_unregister_server()
+    guarded(windows_com::E_FAIL, windows_com::dll_unregister_server)
 }
 
 #[cfg(test)]
@@ -176,7 +208,7 @@ mod tests {
 
     #[test]
     fn entry_points_are_callable_off_windows() {
-        let _guard = COM_TEST_LOCK.lock().unwrap();
+        let _guard = COM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // On Windows these would touch the registry; the test
         // suite runs on Linux, where register/unregister are
         // E_NOTIMPL stubs and unload is S_OK (no live objects
@@ -207,7 +239,7 @@ mod tests {
     }
     #[test]
     fn preview_handler_creates_through_dll_entry_point() {
-        let _guard = COM_TEST_LOCK.lock().unwrap();
+        let _guard = COM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // The preview CLSID must produce a real handler (not
         // E_NOTIMPL) with the decoder wired in by
         // DllGetClassObject, on any OS.
@@ -271,6 +303,57 @@ mod tests {
         assert!(thumbnail_pixels(huge, u32::MAX).is_none());
         assert!(decode_thumbnail(&tiny_bmp(), u32::MAX).is_none());
     }
+    #[test]
+    fn panic_is_contained_at_ffi_boundary() {
+        // A panicking decoder/platform call must become an
+        // honest failure, not unwind into Explorer.
+        assert_eq!(
+            guarded(windows_com::E_FAIL, || panic!("boom")),
+            windows_com::E_FAIL
+        );
+        assert_eq!(
+            guarded(windows_com::S_FALSE, || panic!("boom")),
+            windows_com::S_FALSE
+        );
+        assert!(guarded(None::<u32>, || panic!("boom")).is_none());
+        assert_eq!(guarded(7, || 42), 42);
+    }
+
+    #[test]
+    fn source_pixel_cap_and_geometry() {
+        assert!(source_geometry_ok(2, 1, 2));
+        assert!(!source_geometry_ok(0, 1, 0));
+        assert!(!source_geometry_ok(2, 2, 3));
+        // Over-cap source refused even if geometry is exact.
+        assert!(!source_geometry_ok(8001, 8000, 8001 * 8000));
+        assert!(source_geometry_ok(8000, 8000, 64_000_000));
+    }
+
+    #[test]
+    fn decoder_mutation_truncation_sweep_never_panics() {
+        let bmp = tiny_bmp();
+        for cut in 0..=bmp.len() {
+            if let Some(p) = decode_thumbnail(&bmp[..cut], 256) {
+                assert_eq!(p.argb.len(), (p.width * p.height) as usize);
+                assert!(p.width <= 256 && p.height <= 256);
+            }
+        }
+        for i in 0..bmp.len() {
+            for v in [0u8, 0xff, 0x80] {
+                let mut m = bmp.clone();
+                m[i] = v;
+                if let Some(p) = decode_thumbnail(&m, 16) {
+                    assert_eq!(p.argb.len(), (p.width * p.height) as usize);
+                    assert!(p.width <= 16 && p.height <= 16 && p.width > 0 && p.height > 0);
+                }
+            }
+        }
+        // Hostile cx values never panic or upscale.
+        for cx in [1, 2, 4096, 4097, u32::MAX] {
+            let _ = decode_thumbnail(&bmp, cx);
+        }
+    }
+
     #[test]
     fn proof85_thumbnail_cx_bound_enforced_in_helper() {
         let img = render::image::Image {
