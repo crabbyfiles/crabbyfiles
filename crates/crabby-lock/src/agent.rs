@@ -13,8 +13,8 @@
 //! Library facade only, not a network service; see README.
 
 use crate::model::{
-    AccessibilitySettings, AutoLockPolicy, BatteryState, BatteryStatus, LockController, LockPhase,
-    MediaSession, NetworkKind, NetworkStatus, PlaybackState,
+    AccessibilitySettings, AutoLockPolicy, BatteryState, BatteryStatus, ConfiguredMethods,
+    LockController, LockPhase, MediaSession, NetworkKind, NetworkStatus, PlaybackState,
 };
 use crate::shell::{self, AccessNode, Diagnostic};
 
@@ -68,6 +68,10 @@ pub struct LockSnapshot {
     pub failed_attempts: u32,
     pub auto_lock_idle_minutes: Option<u32>,
     pub lock_on_suspend: bool,
+    /// Enforced configured sign-in methods, when installed
+    /// (already visible on the lock surface; never a
+    /// credential). `None` = unrestricted preview/demo.
+    pub configured_methods: Option<ConfiguredMethods>,
 }
 
 pub struct AgentApi {
@@ -162,6 +166,7 @@ impl AgentApi {
             // report the same clamped range persist enforces.
             auto_lock_idle_minutes: policy.idle_minutes.map(|m| m.clamp(1, 480)),
             lock_on_suspend: policy.lock_on_suspend,
+            configured_methods: controller.configured_methods(),
         })
     }
 

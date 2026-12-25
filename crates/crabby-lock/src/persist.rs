@@ -16,6 +16,7 @@
 //! and every inhibitor carries an expiry so a stuck holder
 //! cannot disable auto-lock forever.
 
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -73,76 +74,410 @@ pub fn default_path_from(
     Some(dir.join("lock-prefs.txt"))
 }
 
-fn read_bounded(path: &Path) -> Option<String> {
-    // No-follow, non-blocking open: a symlinked prefs file is
-    // not read through (save replaces it by rename, so load
-    // must not trust a target save would never write), and a
-    // fifo at the prefs path refuses instead of blocking on
-    // open. Defaults cover every refusal.
+/// Outcome of reading the prefs file, distinguishing a
+/// genuinely absent file (first run, ordinary defaults)
+/// from an existing-but-refused one (secure fallback).
+/// Deciding this from a separate existence check raced:
+/// a file created between the check and the open could be
+/// refused by the open yet still load permissive defaults.
+enum PrefsRead {
+    Text(String),
+    Missing,
+    Refused,
+}
+
+fn split_parent_file(path: &Path) -> Option<(PathBuf, std::ffi::OsString)> {
+    let file = path.file_name()?.to_os_string();
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    Some((parent, file))
+}
+
+fn is_macos_canonical_link(path: &Path) -> bool {
+    let Ok(target) = std::fs::read_link(path) else {
+        return false;
+    };
+    matches!(
+        (path.to_str(), target.to_str()),
+        (Some("/tmp"), Some("private/tmp"))
+            | (Some("/var"), Some("private/var"))
+            | (Some("/etc"), Some("private/etc"))
+    )
+}
+
+/// macOS spells its temp/state dirs through /tmp, /var and
+/// /etc links to /private/*. Rewrite exactly those canonical
+/// prefixes to their target spelling so the no-follow walk
+/// below does not refuse every prefs file under a runner
+/// temp dir; any other symlinked component still refuses.
+fn canonical_macos_parent(parent: &Path) -> PathBuf {
+    for link in ["/tmp", "/var", "/etc"] {
+        let link_path = Path::new(link);
+        if is_macos_canonical_link(link_path) {
+            if let Ok(rest) = parent.strip_prefix(link_path) {
+                return Path::new("/private").join(&link[1..]).join(rest);
+            }
+        }
+    }
+    parent.to_path_buf()
+}
+
+// Fd-relative prefs IO (Linux/Android/macOS): every parent
+// component is opened relative to a pinned parent fd with
+// O_NOFOLLOW|O_DIRECTORY, the temp file is created and
+// renamed with openat/renameat inside that pinned directory,
+// and the prefs file itself is opened with openat. There is
+// no check-then-use by path, so a component swapped for a
+// symlink between validation and use cannot redirect the
+// read or the rename into the link target. openat/mkdirat/
+// renameat/unlinkat are libc (OS API) declarations, the same
+// pattern core's contained extraction uses; no new dep.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+mod fdio {
+    use super::{canonical_macos_parent, PrefsRead, MAX_PREFS_BYTES};
+    use std::ffi::{CString, OsStr};
+    use std::fs::File;
+    use std::io::{self, Read, Write};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    use std::path::{Component, Path};
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    mod flags {
+        pub const O_RDONLY: i32 = 0;
+        pub const O_WRONLY: i32 = 1;
+        pub const O_CREAT: i32 = 0o100;
+        pub const O_EXCL: i32 = 0o200;
+        pub const O_NONBLOCK: i32 = 0o4000;
+        pub const O_DIRECTORY: i32 = 0o200_000;
+        pub const O_NOFOLLOW: i32 = 0o400_000;
+        pub const O_CLOEXEC: i32 = 0o2_000_000;
+    }
+    #[cfg(target_os = "macos")]
+    mod flags {
+        pub const O_RDONLY: i32 = 0;
+        pub const O_WRONLY: i32 = 1;
+        pub const O_CREAT: i32 = 0x200;
+        pub const O_EXCL: i32 = 0x800;
+        pub const O_NONBLOCK: i32 = 0x4;
+        pub const O_DIRECTORY: i32 = 0x10_0000;
+        pub const O_NOFOLLOW: i32 = 0x100;
+        pub const O_CLOEXEC: i32 = 0x100_0000;
+    }
+    use flags::*;
+
+    extern "C" {
+        fn openat(dirfd: i32, pathname: *const std::ffi::c_char, flags: i32, ...) -> i32;
+        fn mkdirat(dirfd: i32, pathname: *const std::ffi::c_char, mode: u32) -> i32;
+        fn renameat(
+            olddirfd: i32,
+            oldpath: *const std::ffi::c_char,
+            newdirfd: i32,
+            newpath: *const std::ffi::c_char,
+        ) -> i32;
+        fn unlinkat(dirfd: i32, pathname: *const std::ffi::c_char, flags: i32) -> i32;
+        fn getuid() -> u32;
+    }
+
+    fn c_name(name: &OsStr) -> io::Result<CString> {
+        CString::new(name.as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "prefs path contains NUL"))
+    }
+
+    fn open_at(dir: &File, name: &OsStr, flags: i32, mode: u32) -> io::Result<File> {
+        let cname = c_name(name)?;
+        // SAFETY: cname is a valid NUL-terminated string for
+        // the call; dir is a live directory fd. The mode
+        // argument is consumed only with O_CREAT.
+        let fd = unsafe { openat(dir.as_raw_fd(), cname.as_ptr(), flags, mode) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fd was just returned by openat and is owned
+        // by nobody else.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    /// Pin `parent` by walking each component from `/` (or
+    /// `.` for a relative parent) with O_NOFOLLOW, creating
+    /// missing components 0700 first when `create` is set.
+    /// A symlinked or non-directory component fails the walk
+    /// at the moment of use, not at an earlier check.
+    fn open_parent(parent: &Path, create: bool) -> io::Result<File> {
+        let parent = canonical_macos_parent(parent);
+        let mut cur = if parent.is_absolute() {
+            File::open("/")?
+        } else {
+            File::open(".")?
+        };
+        for comp in parent.components() {
+            let name = match comp {
+                Component::RootDir | Component::CurDir => continue,
+                Component::ParentDir => OsStr::new(".."),
+                Component::Normal(name) => name,
+                Component::Prefix(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "prefs path has a platform prefix",
+                    ))
+                }
+            };
+            if create && name != ".." {
+                let cname = c_name(name)?;
+                // SAFETY: as open_at. EEXIST is fine: the
+                // no-follow open below verifies what is there
+                // is a real directory, not a planted link.
+                let rc = unsafe { mkdirat(cur.as_raw_fd(), cname.as_ptr(), 0o700) };
+                if rc != 0 {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() != Some(17) {
+                        return Err(err);
+                    }
+                }
+            }
+            cur = open_at(
+                &cur,
+                name,
+                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+                0,
+            )?;
+        }
+        Ok(cur)
+    }
+
+    pub fn read_prefs(path: &Path) -> PrefsRead {
+        let Some((parent, file)) = super::split_parent_file(path) else {
+            return PrefsRead::Refused;
+        };
+        let dir = match open_parent(&parent, false) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return PrefsRead::Missing,
+            Err(_) => return PrefsRead::Refused,
+        };
+        // No-follow, non-blocking: a symlinked prefs file is
+        // not read through (save replaces it by rename, so
+        // load must not trust a target save would never
+        // write), and a fifo refuses instead of blocking.
+        let file_handle = match open_at(
+            &dir,
+            &file,
+            O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+            0,
+        ) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return PrefsRead::Missing,
+            Err(_) => return PrefsRead::Refused,
+        };
+        let Ok(meta) = file_handle.metadata() else {
+            return PrefsRead::Refused;
+        };
+        // A group/world-writable, foreign-owned or hardlinked
+        // prefs file can preselect the user/session or weaken
+        // lock policy; save writes 0600 owner-only with one
+        // link, so anything else was not written by us.
+        // SAFETY: getuid takes no arguments and cannot fail.
+        let euid = unsafe { getuid() };
+        if !meta.is_file() || meta.mode() & 0o022 != 0 || meta.uid() != euid || meta.nlink() != 1 {
+            return PrefsRead::Refused;
+        }
+        // Read cap+1 bytes so oversize is proven, not
+        // truncated into a parseable prefix.
+        let mut buf = Vec::new();
+        if (&file_handle)
+            .take(MAX_PREFS_BYTES + 1)
+            .read_to_end(&mut buf)
+            .is_err()
+            || buf.len() as u64 > MAX_PREFS_BYTES
+        {
+            return PrefsRead::Refused;
+        }
+        // The file must not have changed under the read
+        // (in-place rewrite racing the metadata check could
+        // otherwise pair an owner-only verdict with weakened
+        // contents, or vice versa).
+        let Ok(after) = file_handle.metadata() else {
+            return PrefsRead::Refused;
+        };
+        if after.dev() != meta.dev()
+            || after.ino() != meta.ino()
+            || after.mode() != meta.mode()
+            || after.uid() != meta.uid()
+            || after.nlink() != meta.nlink()
+            || after.len() != meta.len()
+            || after.mtime() != meta.mtime()
+            || after.mtime_nsec() != meta.mtime_nsec()
+            || buf.len() as u64 != meta.len()
+        {
+            return PrefsRead::Refused;
+        }
+        match String::from_utf8(buf) {
+            Ok(text) => PrefsRead::Text(text),
+            Err(_) => PrefsRead::Refused,
+        }
+    }
+
+    /// Write via a fresh, exclusively-created temp file with
+    /// an unpredictable name inside the pinned parent
+    /// directory, then renameat over the prefs name and
+    /// fsync the directory. A pre-planted symlink at any
+    /// predictable temp path is never followed, truncated,
+    /// or removed; the temp is 0600. Renaming over a
+    /// symlinked prefs name replaces the link itself.
+    pub fn save_atomic(path: &Path, text: &str) -> io::Result<()> {
+        let (parent, file) = super::split_parent_file(path).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "prefs path has no file name")
+        })?;
+        let dir = open_parent(&parent, true)?;
+        let file_name = file.to_string_lossy().into_owned();
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut last_err = None;
+        for attempt in 0..16u32 {
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let tmp_name = format!(
+                ".{file_name}.tmp-{}-{nonce}-{seq}-{attempt}",
+                std::process::id()
+            );
+            let tmp = OsStr::new(&tmp_name);
+            match open_at(
+                &dir,
+                tmp,
+                O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                0o600,
+            ) {
+                Ok(mut handle) => {
+                    let result = handle
+                        .write_all(text.as_bytes())
+                        .and_then(|()| handle.sync_all());
+                    drop(handle);
+                    let result = result.and_then(|()| {
+                        let c_tmp = c_name(tmp)?;
+                        let c_file = c_name(&file)?;
+                        // SAFETY: both names are valid
+                        // NUL-terminated strings; dir is the
+                        // pinned parent fd for both.
+                        let rc = unsafe {
+                            renameat(
+                                dir.as_raw_fd(),
+                                c_tmp.as_ptr(),
+                                dir.as_raw_fd(),
+                                c_file.as_ptr(),
+                            )
+                        };
+                        if rc != 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        dir.sync_all()
+                    });
+                    if let Err(e) = result {
+                        if let Ok(c_tmp) = c_name(tmp) {
+                            // SAFETY: c_tmp valid; unlinkat in
+                            // the pinned directory only ever
+                            // names our own temp entry.
+                            unsafe { unlinkat(dir.as_raw_fd(), c_tmp.as_ptr(), 0) };
+                        }
+                        return Err(e);
+                    }
+                    return Ok(());
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    last_err = Some(e);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            io::Error::new(io::ErrorKind::AlreadyExists, "temp prefs file exists")
+        }))
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn read_prefs(path: &Path) -> PrefsRead {
+    fdio::read_prefs(path)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    fdio::save_atomic(path, text)
+}
+
+// Path-based fallback for platforms without the fd-relative
+// walk above (Windows and other Unix). The existence race is
+// still closed by deciding Missing vs Refused from the open
+// itself; component-swap TOCTOU on these platforms remains
+// an honest limit (no dirfd-relative rename in std).
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+fn read_prefs(path: &Path) -> PrefsRead {
+    let Some((parent, _)) = split_parent_file(path) else {
+        return PrefsRead::Refused;
+    };
+    if check_parent_components(&parent).is_err() {
+        return PrefsRead::Refused;
+    }
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // O_NOFOLLOW | O_NONBLOCK raw values (no libc dep):
-        // Linux/Android vs macOS/BSD, as in crabby-calendar.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        let flags = 0o400000 | 0o4000;
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let flags = 0x0100 | 0x0004;
-        options.custom_flags(flags);
+        options.custom_flags(0x0100 | 0x0004);
     }
-    let file = options.open(path).ok()?;
-    let meta = file.metadata().ok()?;
+    let file = match options.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return PrefsRead::Missing,
+        Err(_) => return PrefsRead::Refused,
+    };
+    let Ok(meta) = file.metadata() else {
+        return PrefsRead::Refused;
+    };
     if !meta.is_file() {
-        return None;
+        return PrefsRead::Refused;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        // A group/world-writable or foreign-owned prefs file
-        // can preselect the user/session or weaken lock policy
-        // (idle never + privacy show-all); treat it as absent
-        // and load safe defaults. Save writes 0600 owner-only,
-        // so anything looser was not written by us.
         extern "C" {
             fn getuid() -> u32;
         }
         // SAFETY: getuid takes no arguments and cannot fail.
         let euid = unsafe { getuid() };
-        if meta.mode() & 0o022 != 0 || meta.uid() != euid {
-            return None;
+        if meta.mode() & 0o022 != 0 || meta.uid() != euid || meta.nlink() != 1 {
+            return PrefsRead::Refused;
         }
     }
-    // Read cap+1 bytes so oversize is proven, not truncated
-    // into a parseable prefix: anything larger than the cap
-    // is corrupt or forged and loads as defaults whole.
     let mut buf = Vec::new();
-    file.take(MAX_PREFS_BYTES + 1).read_to_end(&mut buf).ok()?;
-    if buf.len() as u64 > MAX_PREFS_BYTES {
-        return None;
+    if file
+        .take(MAX_PREFS_BYTES + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+        || buf.len() as u64 > MAX_PREFS_BYTES
+    {
+        return PrefsRead::Refused;
     }
-    String::from_utf8(buf).ok()
+    match String::from_utf8(buf) {
+        Ok(text) => PrefsRead::Text(text),
+        Err(_) => PrefsRead::Refused,
+    }
 }
 
-/// Every existing component of `parent` must be a plain
-/// directory: `create_dir_all` plus temp+rename below a
-/// symlinked component would land the prefs inside the link
-/// target, not where the spelled path says. macOS's own
-/// /tmp, /var and /etc links to their canonical /private
-/// targets are exempt so state under a runner temp dir keeps
-/// working.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
 fn check_parent_components(parent: &Path) -> std::io::Result<()> {
+    let parent = canonical_macos_parent(parent);
     let mut cur = std::path::PathBuf::new();
     for comp in parent.components() {
         cur.push(comp.as_os_str());
         let Ok(md) = std::fs::symlink_metadata(&cur) else {
-            continue; // not created yet; create_dir_all makes it
+            continue;
         };
         if md.file_type().is_symlink() {
-            if is_macos_canonical_link(&cur) {
-                continue;
-            }
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!("prefs directory component is a symlink: {}", cur.display()),
@@ -161,37 +496,18 @@ fn check_parent_components(parent: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn is_macos_canonical_link(path: &Path) -> bool {
-    let Ok(target) = std::fs::read_link(path) else {
-        return false;
-    };
-    matches!(
-        (path.to_str(), target.to_str()),
-        (Some("/tmp"), Some("private/tmp"))
-            | (Some("/var"), Some("private/var"))
-            | (Some("/etc"), Some("private/etc"))
-    )
-}
-
-/// Write via a fresh, exclusively-created temp file with an
-/// unpredictable name in the same directory, then rename and
-/// fsync the directory. A pre-planted symlink at any
-/// predictable temp path is never followed, truncated, or
-/// removed; the temp is 0600 on Unix.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
 fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-    if let Some(parent) = parent {
-        check_parent_components(parent)?;
-        std::fs::create_dir_all(parent)?;
-        // Re-check after creation: a component swapped for a
-        // symlink between the preflight and mkdir must not
-        // redirect the temp+rename either.
-        check_parent_components(parent)?;
-    }
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "prefs".into());
+    let (parent, file) = split_parent_file(path).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "prefs path has no file name",
+        )
+    })?;
+    check_parent_components(&parent)?;
+    std::fs::create_dir_all(&parent)?;
+    check_parent_components(&parent)?;
+    let file_name = file.to_string_lossy().into_owned();
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
@@ -205,9 +521,7 @@ fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
             ".{file_name}.tmp-{}-{nonce}-{seq}-{attempt}",
             std::process::id()
         );
-        let tmp = parent
-            .map(|p| p.join(&tmp_name))
-            .unwrap_or_else(|| PathBuf::from(&tmp_name));
+        let tmp = parent.join(&tmp_name);
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -216,12 +530,12 @@ fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
             options.mode(0o600);
         }
         match options.open(&tmp) {
-            Ok(mut file) => {
-                let write_result = file
+            Ok(mut handle) => {
+                let result = handle
                     .write_all(text.as_bytes())
-                    .and_then(|()| file.sync_all());
-                drop(file);
-                if let Err(e) = write_result {
+                    .and_then(|()| handle.sync_all());
+                drop(handle);
+                if let Err(e) = result {
                     let _ = std::fs::remove_file(&tmp);
                     return Err(e);
                 }
@@ -230,10 +544,8 @@ fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
                     return Err(e);
                 }
                 #[cfg(unix)]
-                if let Some(dir) = parent {
-                    if let Ok(d) = std::fs::File::open(dir) {
-                        let _ = d.sync_all();
-                    }
+                if let Ok(d) = std::fs::File::open(&parent) {
+                    let _ = d.sync_all();
                 }
                 return Ok(());
             }
@@ -435,26 +747,19 @@ impl LockPrefs {
     }
 
     pub fn load_from(path: &Path) -> LockPrefs {
-        // Same parent discipline as save: a symlinked parent
-        // component means the file read is not where the
-        // spelled path says, so defaults win.
         // Missing file = first run, ordinary defaults. An
         // existing but refused/corrupt file gets the stricter
-        // secure fallback, never permissive defaults.
-        let exists = std::fs::symlink_metadata(path).is_ok();
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            if check_parent_components(parent).is_err() {
-                return if exists {
-                    LockPrefs::secure_fallback()
-                } else {
-                    LockPrefs::default()
-                };
+        // secure fallback, never permissive defaults. Which
+        // of the two applies is decided by the open itself
+        // (see PrefsRead), not a racy existence pre-check,
+        // and the read is fd-relative so a parent component
+        // swapped for a symlink cannot redirect it.
+        match read_prefs(path) {
+            PrefsRead::Text(text) => {
+                LockPrefs::deserialize_strict(&text).unwrap_or_else(LockPrefs::secure_fallback)
             }
-        }
-        match read_bounded(path).and_then(|t| LockPrefs::deserialize_strict(&t)) {
-            Some(prefs) => prefs,
-            None if exists => LockPrefs::secure_fallback(),
-            None => LockPrefs::default(),
+            PrefsRead::Missing => LockPrefs::default(),
+            PrefsRead::Refused => LockPrefs::secure_fallback(),
         }
     }
 }
@@ -1350,5 +1655,56 @@ mod resume1_tests {
         assert!(!loaded.policy.allow_user_switching);
         assert!(!loaded.policy.show_media_controls);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prefs_fd_io_missing_refused_hardlink_and_final_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("crabby-lock-resume2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        // Missing parent chain = first run, ordinary defaults
+        // (decided by the open, not an existence pre-check).
+        let nested = base.join("a").join("b").join("prefs.txt");
+        assert_eq!(LockPrefs::load_from(&nested), LockPrefs::default());
+        // Save creates the chain owner-only and round-trips.
+        let mut prefs = LockPrefs::default();
+        prefs.policy.idle_minutes = Some(9);
+        prefs.save_to(&nested).unwrap();
+        assert_eq!(LockPrefs::load_from(&nested), prefs);
+        let mode = std::fs::metadata(nested.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700, "created prefs dir is owner-only");
+        let mode = std::fs::metadata(&nested).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        // A hardlinked prefs file (second name in another
+        // directory) is refused: save never creates one.
+        let alias = base.join("alias.txt");
+        std::fs::hard_link(&nested, &alias).unwrap();
+        assert_eq!(LockPrefs::load_from(&nested), LockPrefs::secure_fallback());
+        std::fs::remove_file(&alias).unwrap();
+        assert_eq!(LockPrefs::load_from(&nested), prefs);
+        // Save over a symlinked prefs name replaces the link
+        // itself, never writes through to its target.
+        let victim = base.join("victim.txt");
+        std::fs::write(&victim, "untouched").unwrap();
+        let link = base.join("link-prefs.txt");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert_eq!(LockPrefs::load_from(&link), LockPrefs::secure_fallback());
+        prefs.save_to(&link).unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+        assert!(!link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(LockPrefs::load_from(&link), prefs);
+        // A parent component that is a regular file refuses
+        // both ways instead of falling back to defaults.
+        let under_file = victim.join("prefs.txt");
+        assert_eq!(
+            LockPrefs::load_from(&under_file),
+            LockPrefs::secure_fallback()
+        );
+        assert!(prefs.save_to(&under_file).is_err());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
