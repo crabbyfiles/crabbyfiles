@@ -101,7 +101,10 @@ impl ConfigValue {
         // before the colon is folded, so a str:/list:
         // payload after it stays byte-exact. Paths are not
         // folded — they stay lowercase-only, so no
-        // protected/reserved key gains an alias.
+        // protected/reserved key gains an alias. The full
+        // kind names the editor UI labels these with
+        // (`string:`/`number:`/`boolean:`, kind_label) are
+        // the same framing token spelled out.
         match kind.to_ascii_lowercase().as_str() {
             // str:/list: are exact to end of line; num:/bool:
             // have no whitespace-bearing form, so hand-edited
@@ -109,9 +112,9 @@ impl ConfigValue {
             // `bool:\ttrue`) is framing and stays tolerated
             // there. Whitespace inside the payload still
             // fails the parse/match below.
-            "str" => Some(ConfigValue::Str(unesc(rest))),
-            "num" => rest.trim().parse().ok().map(ConfigValue::Number),
-            "bool" => match rest.trim().to_ascii_lowercase().as_str() {
+            "str" | "string" => Some(ConfigValue::Str(unesc(rest))),
+            "num" | "number" => rest.trim().parse().ok().map(ConfigValue::Number),
+            "bool" | "boolean" => match rest.trim().to_ascii_lowercase().as_str() {
                 "true" => Some(ConfigValue::Bool(true)),
                 "false" => Some(ConfigValue::Bool(false)),
                 _ => None,
@@ -553,12 +556,24 @@ impl ConfigEditorSettings {
             match line.trim().split_once('=').map(|(k, v)| (k.trim_end(), v)) {
                 // Bool case folds here exactly as in
                 // ConfigValue::from_text, or `=False` would
-                // flip the pref back to its default.
+                // flip the pref back to its default. The
+                // kind prefix every tree line carries is
+                // tolerated here too (`=bool:false`): this
+                // line is the odd one out in our own export,
+                // and copying that format onto it must not
+                // flip the pref either.
                 Some(("config_editor.show_protected", v)) => {
-                    match v.trim().to_ascii_lowercase().as_str() {
+                    let v = v.trim();
+                    let lower = v.to_ascii_lowercase();
+                    let bool_text = ["bool:", "boolean:"]
+                        .iter()
+                        .find(|p| lower.starts_with(**p))
+                        .map(|p| v[p.len()..].trim())
+                        .unwrap_or(v);
+                    match bool_text.to_ascii_lowercase().as_str() {
                         "true" | "false" if !seen_wrapper => {
                             seen_wrapper = true;
-                            s.show_protected = v.trim().eq_ignore_ascii_case("true");
+                            s.show_protected = bool_text.eq_ignore_ascii_case("true");
                         }
                         _ => skipped += 1,
                     }
@@ -1137,6 +1152,86 @@ mod tests {
         assert_eq!(tree.get("system.version"), None);
         assert_eq!(tree.entries.len(), 1);
         assert_eq!(skipped, 5);
+    }
+
+    #[test]
+    fn chief2011_full_kind_name_round_trip() {
+        // Case tolerance (#1143) folded the kind prefix, but
+        // only the abbreviated spellings export emits
+        // (`str:`/`num:`/`bool:`) are accepted. The editor UI
+        // labels these kinds String / Number / Boolean
+        // (kind_label), so a hand editor writing the full
+        // name (`string:dark`, `boolean:true`) counted
+        // corrupt and the setting was lost. The wrapper line
+        // is the odd one out in our own export — every tree
+        // line carries a kind prefix, it carries none — so
+        // copying that format onto it (`=bool:false`)
+        // counted corrupt and silently flipped the pref back
+        // to its default. Full kind names are unambiguous
+        // framing: the token before the colon is never data,
+        // the str:/list: payload after it stays byte-exact,
+        // and paths stay lowercase-only below.
+        let (settings, skipped) = ConfigEditorSettings::from_text_counted(
+            "config_editor.show_protected=bool:false\n\
+             ui.theme=string:Dark \n\
+             ui.recent=list:A|b\n\
+             ui.glass=boolean:True\n\
+             ui.size=number:5\n\
+             ui.offset=Number: -3",
+        )
+        .unwrap();
+        assert_eq!(skipped, 0, "full-kind-name lines counted corrupt");
+        assert!(!settings.show_protected, "wrapper pref lost to kind prefix");
+        assert_eq!(
+            settings.tree.get("ui.theme"),
+            Some(&ConfigValue::Str("Dark ".into())),
+            "string: payload must stay exact"
+        );
+        assert_eq!(
+            settings.tree.get("ui.recent"),
+            Some(&ConfigValue::List(vec!["A".into(), "b".into()]))
+        );
+        assert_eq!(
+            settings.tree.get("ui.glass"),
+            Some(&ConfigValue::Bool(true))
+        );
+        assert_eq!(settings.tree.get("ui.size"), Some(&ConfigValue::Number(5)));
+        assert_eq!(
+            settings.tree.get("ui.offset"),
+            Some(&ConfigValue::Number(-3))
+        );
+        // The wrapper accepts the full kind name too, and a
+        // duplicate wrapper line still counts (first wins).
+        let (settings, skipped) = ConfigEditorSettings::from_text_counted(
+            "config_editor.show_protected=boolean:false\n\
+             config_editor.show_protected=bool:true",
+        )
+        .unwrap();
+        assert!(!settings.show_protected, "duplicate wrapper flipped pref");
+        assert_eq!(skipped, 1);
+        // Full-name tolerance must not become a bypass: a
+        // full-name duplicate still counts (first wins),
+        // full-name protected/reserved lines still refuse,
+        // near-miss kinds stay corrupt, and a space before
+        // the kind colon stays corrupt as pinned before.
+        let (tree, skipped) = ConfigTree::import(
+            "ui.theme=string:dark\n\
+             ui.theme=str:light\n\
+             system.version=number:1\n\
+             config_editor.show_protected.x=boolean:true\n\
+             ui.a=strings:dark\n\
+             ui.b=boolish:true\n\
+             ui.c=string :dark",
+        )
+        .unwrap();
+        assert_eq!(
+            tree.get("ui.theme"),
+            Some(&ConfigValue::Str("dark".into())),
+            "full-name duplicate overrode the first value"
+        );
+        assert_eq!(tree.get("system.version"), None);
+        assert_eq!(tree.entries.len(), 1);
+        assert_eq!(skipped, 6);
     }
 
     #[test]
