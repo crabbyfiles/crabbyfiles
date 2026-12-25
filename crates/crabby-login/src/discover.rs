@@ -126,7 +126,9 @@ fn read_bounded_inner(path: &Path, max_bytes: u64, trust: FdTrust<'_>) -> std::i
     // into a parseable prefix: a truncated passwd/session
     // readout would silently present a partial user/session
     // list as the whole truth.
-    let mut buf = Vec::new();
+    // Preallocated to the cap: read_to_end growth would
+    // leave unwiped reallocation copies of passwd content.
+    let mut buf = Vec::with_capacity((max_bytes as usize).saturating_add(1).min(1 << 20));
     let read_result = file.take(max_bytes.saturating_add(1)).read_to_end(&mut buf);
     if let Err(e) = read_result {
         wipe(&mut buf);
@@ -351,6 +353,10 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
 }
 
 fn parse_passwd_inner(content: &str) -> (Vec<LoginUser>, PasswdParseStatus) {
+    parse_passwd_capped(content, MAX_PASSWD_USERS)
+}
+
+fn parse_passwd_capped(content: &str, cap: usize) -> (Vec<LoginUser>, PasswdParseStatus) {
     // Bound the input even for direct callers: scanning a
     // hostile multi-megabyte string line by line is exactly
     // the work the bounded reader exists to refuse.
@@ -397,7 +403,9 @@ fn parse_passwd_inner(content: &str) -> (Vec<LoginUser>, PasswdParseStatus) {
         // padding or CRLF-terminating the row must not bypass
         // the first-row claim; the row itself is never listed.
         let overlong = line.chars().count() > MAX_LINE_CHARS;
-        let f: Vec<&str> = line.split(':').collect();
+        // Bounded field split: a colon-flood line must not
+        // allocate a fragment per colon.
+        let f: Vec<&str> = line.splitn(9, ':').collect();
         if f.len() < 3 {
             continue;
         }
@@ -446,7 +454,9 @@ fn parse_passwd_inner(content: &str) -> (Vec<LoginUser>, PasswdParseStatus) {
         let canonical = canonical_id(f[2]);
         let gid = f.get(3).and_then(|g| canonical_id(g));
         let name_shadowed = seen_names.contains(username) && !sig_by_name.contains_key(username);
-        seen_names.insert(username.to_string());
+        if username.len() <= 64 {
+            seen_names.insert(username.to_string());
+        }
         let uid_shadowed = match canonical {
             Some(uid) => seen_uids.contains(&uid) && !sig_by_uid.contains_key(&uid),
             None => false,
@@ -461,7 +471,15 @@ fn parse_passwd_inner(content: &str) -> (Vec<LoginUser>, PasswdParseStatus) {
         // claim with no accepted signature) is refused; a
         // duplicate of an accepted row falls through to the
         // poisoning check below instead.
-        if overlong || line.contains('\r') || f.len() != 7 || name_shadowed || uid_shadowed {
+        // Any control character (NUL in GECOS above all)
+        // makes this a different row to C-based NSS readers,
+        // which truncate at the NUL: claim taken, row refused.
+        if overlong
+            || line.chars().any(|c| c.is_control())
+            || f.len() != 7
+            || name_shadowed
+            || uid_shadowed
+        {
             continue;
         }
         let Some(uid) = canonical else {
@@ -554,8 +572,8 @@ fn parse_passwd_inner(content: &str) -> (Vec<LoginUser>, PasswdParseStatus) {
     }
     users.retain(|u| !poisoned_names.contains(&u.username) && !poisoned_uids.contains(&u.uid));
     users.sort_by(|a, b| a.uid.cmp(&b.uid).then(a.username.cmp(&b.username)));
-    let truncated = users.len() > MAX_PASSWD_USERS;
-    users.truncate(MAX_PASSWD_USERS);
+    let truncated = users.len() > cap;
+    users.truncate(cap);
     (
         users,
         PasswdParseStatus {
@@ -594,7 +612,10 @@ pub fn discover_users_with_status() -> (Vec<LoginUser>, String, UsersDiscoverySt
     {
         match read_passwd_bounded(Path::new("/etc/passwd")) {
             Ok(mut content) => {
-                let (mut users, parse) = parse_passwd_with_status(&content);
+                // Parse past the display cap, filter shells,
+                // then cap: 512 missing-shell rows must not
+                // crowd out a valid higher-uid user.
+                let (mut users, mut parse) = parse_passwd_capped(&content, MAX_PASSWD_USERS * 8);
                 // SAFETY: wiping bytes in place keeps the
                 // String valid UTF-8 (all NUL) and length.
                 wipe(unsafe { content.as_mut_vec() });
@@ -608,6 +629,10 @@ pub fn discover_users_with_status() -> (Vec<LoginUser>, String, UsersDiscoverySt
                 let before = users.len();
                 users.retain(|u| login_shell_trusted(&u.shell));
                 let shells_rejected = before - users.len();
+                if users.len() > MAX_PASSWD_USERS {
+                    parse.truncated = true;
+                    users.truncate(MAX_PASSWD_USERS);
+                }
                 let mut label =
                     format!("/etc/passwd: {} login user(s) after filtering", users.len());
                 if parse.truncated {
@@ -672,8 +697,41 @@ fn executable_trusted(path: &Path, deny_canonical: fn(&str) -> bool) -> bool {
             return false;
         };
         let mode = meta.mode();
-        if !meta.is_file() || mode & 0o111 == 0 || mode & 0o022 != 0 || mode & 0o6000 != 0 {
+        // Other-execute required: the signing-in user is not
+        // the owner, so an owner-only exec bit (0100) is not
+        // a startable program/shell for them.
+        if !meta.is_file() || mode & 0o001 == 0 || mode & 0o022 != 0 || mode & 0o6000 != 0 {
             return false;
+        }
+        // Ancestors of both spellings: a group/world-writable
+        // (non-sticky) or foreign-owned ancestor lets someone
+        // else swap the program before it runs. Sticky
+        // world-writable (/tmp) cannot delete others' files.
+        for base in [path, canonical.as_path()] {
+            let mut ancestor = base.parent();
+            while let Some(dir) = ancestor {
+                if dir.as_os_str().is_empty() {
+                    break;
+                }
+                let Ok(md) = std::fs::symlink_metadata(dir) else {
+                    return false;
+                };
+                if md.file_type().is_symlink() {
+                    if md.uid() != 0 && md.uid() != euid() {
+                        return false;
+                    }
+                } else if !md.is_dir()
+                    || (md.uid() != 0 && md.uid() != euid())
+                    || (md.mode() & 0o022 != 0 && md.mode() & 0o1000 == 0)
+                    || md.mode() & 0o001 == 0
+                {
+                    return false;
+                }
+                if dir == Path::new("/") {
+                    break;
+                }
+                ancestor = dir.parent();
+            }
         }
         if is_system_path(path) || is_system_path(&canonical) {
             meta.uid() == 0
@@ -813,6 +871,7 @@ pub fn parse_desktop_session(
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut in_entry = false;
     let mut seen_entry_group = false;
+    let mut seen_any_group = false;
     let (mut name, mut exec) = (None::<String>, String::new());
     let mut seen_exec = false;
     let mut seen_type = false;
@@ -837,6 +896,12 @@ pub fn parse_desktop_session(
         // a group/key/value into a trusted identity.
         let line = raw.trim_matches(|c| c == ' ' || c == '\t');
         if line.starts_with('[') {
+            // Malformed bracket header (`[Desktop Entry] junk`)
+            // is not a group other parsers agree on: refuse.
+            if !line.ends_with(']') || line[1..line.len() - 1].contains(['[', ']']) {
+                return None;
+            }
+            seen_any_group = true;
             in_entry = line == "[Desktop Entry]";
             if in_entry {
                 // A second [Desktop Entry] group must not splice
@@ -849,7 +914,17 @@ pub fn parse_desktop_session(
             }
             continue;
         }
-        if !in_entry || line.is_empty() || line.starts_with('#') {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if !seen_any_group {
+            // Content before any group (`Hidden=true`
+            // above `[Desktop Entry]`) is a parser
+            // differential: stricter readers reject or honour
+            // it. Refuse rather than show the session.
+            return None;
+        }
+        if !in_entry {
             continue;
         }
         // A non-empty, non-comment line without '=' is not a
@@ -1071,8 +1146,11 @@ fn session_file_trusted(dir: &Path, mode: u32, uid: u32) -> bool {
 /// anyone plant the command run after someone else logs in,
 /// whatever the file modes say. Non-system dirs (tests,
 /// per-user) are accepted as spelled/canonicalised.
-fn session_dir_trusted(canonical_dir: &Path) -> bool {
-    if !is_system_path(canonical_dir) {
+fn session_dir_trusted(spelled_dir: &Path, canonical_dir: &Path) -> bool {
+    // Spelled OR canonical system scope: a system session
+    // dir symlinked outside /usr keeps system rules, or the
+    // link target's looser ownership chooses the command.
+    if !is_system_path(spelled_dir) && !is_system_path(canonical_dir) {
         return true;
     }
     #[cfg(unix)]
@@ -1109,6 +1187,12 @@ pub struct SessionDiscoveryStatus {
     pub dirs_scanned: usize,
     pub dirs_missing: usize,
     pub dirs_untrusted: usize,
+    /// Dirs that exist but are not directories / unreadable.
+    pub dirs_not_directory: usize,
+    pub dirs_unreadable: usize,
+    /// Session files refused for trust, size, or read errors.
+    pub files_untrusted: usize,
+    pub files_unreadable: usize,
     /// Directory entries examined, across all dirs.
     pub entries_scanned: usize,
     /// `.desktop` candidates found (non-desktop entries do
@@ -1159,7 +1243,20 @@ fn discover_sessions_capped(
     // planted dirs multiply the work (and the stall) by N.
     let mut scanned_budget = max_scanned;
     let mut attempt_budget = max_paths;
+    // Aggregate byte budget: 4096 attempts x 64 KiB is
+    // 256 MiB of parsing; cap total session-file bytes and
+    // directory count too, honestly truncated.
+    let mut byte_budget: u64 = 4 * 1024 * 1024;
+    let mut dir_budget = 64usize;
+    // Program-trust cache: repeated TryExec/Exec names must
+    // not each re-probe the filesystem.
+    let mut exec_cache: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     for (dir, kind) in dirs {
+        if dir_budget == 0 {
+            status.truncated = true;
+            break;
+        }
+        dir_budget -= 1;
         if sessions.len() >= MAX_SESSIONS {
             status.truncated = true;
             break;
@@ -1172,15 +1269,15 @@ fn discover_sessions_capped(
             continue;
         };
         if !canonical_dir.is_dir() {
-            status.dirs_missing += 1;
+            status.dirs_not_directory += 1;
             continue;
         }
-        if !session_dir_trusted(&canonical_dir) {
+        if !session_dir_trusted(dir, &canonical_dir) {
             status.dirs_untrusted += 1;
             continue;
         }
         let Ok(entries) = std::fs::read_dir(&canonical_dir) else {
-            status.dirs_missing += 1;
+            status.dirs_unreadable += 1;
             continue;
         };
         status.dirs_scanned += 1;
@@ -1232,14 +1329,19 @@ fn discover_sessions_capped(
             // lower-priority session it masks.
             seen_ids.insert(id.to_string());
             if !meta.is_file() {
+                status.files_untrusted += 1;
                 continue;
             }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                if meta.nlink() != 1
-                    || !session_file_trusted(&canonical_dir, meta.mode(), meta.uid())
-                {
+                let trust_dir: &Path = if is_system_path(dir) {
+                    Path::new("/usr")
+                } else {
+                    &canonical_dir
+                };
+                if meta.nlink() != 1 || !session_file_trusted(trust_dir, meta.mode(), meta.uid()) {
+                    status.files_untrusted += 1;
                     continue;
                 }
             }
@@ -1248,9 +1350,21 @@ fn discover_sessions_capped(
             // past the cap must not resurrect the
             // lower-priority duplicate it masks.
             if meta.len() > MAX_DESKTOP_BYTES {
+                status.files_unreadable += 1;
                 continue;
             }
-            let Ok(content) = read_session_bounded(&path, &canonical_dir) else {
+            if meta.len() > byte_budget {
+                status.truncated = true;
+                break;
+            }
+            byte_budget -= meta.len();
+            let trust_dir: &Path = if is_system_path(dir) {
+                Path::new("/usr")
+            } else {
+                &canonical_dir
+            };
+            let Ok(content) = read_session_bounded(&path, trust_dir) else {
+                status.files_unreadable += 1;
                 continue;
             };
             if let Some(session) =
@@ -1260,7 +1374,10 @@ fn discover_sessions_capped(
                 // program, as greetd launch would require;
                 // a missing/writable/setuid program is a
                 // false-ready sign-in target.
-                if exec_program_trusted(&session.exec) {
+                let trusted = *exec_cache
+                    .entry(session.exec.clone())
+                    .or_insert_with(|| exec_program_trusted(&session.exec));
+                if trusted {
                     sessions.push(session);
                 } else {
                     status.exec_rejected += 1;
@@ -1290,8 +1407,17 @@ pub fn discover_sessions_with_status() -> (Vec<DesktopSession>, String, SessionD
         .filter(|(d, _)| Path::new(d).is_dir())
         .map(|(d, _)| d.display().to_string())
         .collect();
-    let mut label = if existing.is_empty() {
+    let mut label = if existing.is_empty()
+        && status.dirs_unreadable == 0
+        && status.dirs_not_directory == 0
+        && status.dirs_untrusted == 0
+    {
         "no wayland-sessions/xsessions directories found".to_string()
+    } else if existing.is_empty() {
+        format!(
+            "session directories present but unusable: {} session(s)",
+            sessions.len()
+        )
     } else {
         format!("{}: {} session(s)", existing.join(", "), sessions.len())
     };
@@ -1302,6 +1428,12 @@ pub fn discover_sessions_with_status() -> (Vec<DesktopSession>, String, SessionD
         label.push_str(&format!(
             " ({} untrusted session dir(s) skipped)",
             status.dirs_untrusted
+        ));
+    }
+    if status.files_untrusted > 0 || status.files_unreadable > 0 {
+        label.push_str(&format!(
+            " ({} session file(s) untrusted/unreadable)",
+            status.files_untrusted + status.files_unreadable
         ));
     }
     if status.exec_rejected > 0 {
@@ -2534,6 +2666,7 @@ alice:x:1002:1002:Alice:/home/alice:/bin/bash
         let base = std::env::temp_dir().join(format!("crabby-login3-exec-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
         let dangling = base.join("dangling");
         std::os::unix::fs::symlink(base.join("gone"), &dangling).unwrap();
         assert!(!program_present_trusted(&dangling.display().to_string()));
@@ -2586,6 +2719,7 @@ alice:x:1002:1002:Alice:/home/alice:/bin/bash
         let base = std::env::temp_dir().join(format!("crabby-login3-shell-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
         // Symlink named like a shell pointing at nologin.
         let fake = base.join("bash");
         std::os::unix::fs::symlink("/usr/sbin/nologin", &fake).unwrap();

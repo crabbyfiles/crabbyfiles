@@ -62,6 +62,7 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
     for _ in 0..MAX_SANITIZE_SCAN_CHARS {
         let Some(c) = iter.next() else { break };
         let hostile = c.is_control()
+            || crabby_auth::is_format_spoof(c)
             || matches!(
                 c,
                 // Bidi embedding/override/isolate controls and
@@ -263,6 +264,7 @@ pub fn accessibility_tree(
     now_unix: i64,
 ) -> Vec<AccessNode> {
     let feedback = controller.feedback(now_unix);
+    let blocked = controller.signin_blocked_reason(now_unix);
     let locked_out = matches!(feedback, EntryFeedback::LockedOut { .. });
     let signed_in = controller.phase == GreeterPhase::SignedInDemo;
     let secure = controller.secure_entry_enabled();
@@ -289,11 +291,29 @@ pub fn accessibility_tree(
         bg,
         false,
     )];
+    // Duplicate/empty sanitised labels get an index suffix
+    // so radio nodes stay distinguishable (index, never
+    // username, to keep agent privacy).
+    let mut user_label_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for user in controller.users.iter().take(MAX_TREE_USERS) {
+        *user_label_counts
+            .entry(sanitize_display_text(&user.display_name, MAX_LABEL_CHARS))
+            .or_default() += 1;
+    }
     let user_node = |i: usize, user: &crate::model::LoginUser| {
+        let clean = sanitize_display_text(&user.display_name, MAX_LABEL_CHARS);
+        let label = if clean.is_empty() {
+            format!("User {}", i + 1)
+        } else if user_label_counts.get(&clean).copied().unwrap_or(0) > 1 {
+            format!("{clean} ({})", i + 1)
+        } else {
+            clean
+        };
         node(
             format!("user:{i}"),
             AccessRole::Radio,
-            &user.display_name,
+            &label,
             if i == controller.selected_user {
                 "selected"
             } else {
@@ -335,11 +355,26 @@ pub fn accessibility_tree(
             false,
         ));
     }
+    let mut session_label_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for session in controller.sessions.iter().take(MAX_TREE_SESSIONS) {
+        *session_label_counts
+            .entry(sanitize_display_text(&session.name, MAX_LABEL_CHARS))
+            .or_default() += 1;
+    }
     let session_node = |i: usize, session: &crate::model::DesktopSession| {
+        let clean = sanitize_display_text(&session.name, MAX_LABEL_CHARS);
+        let label = if clean.is_empty() {
+            format!("Session {}", i + 1)
+        } else if session_label_counts.get(&clean).copied().unwrap_or(0) > 1 {
+            format!("{clean} ({})", i + 1)
+        } else {
+            clean
+        };
         node(
             format!("session:{i}"),
             AccessRole::Radio,
-            &session.name,
+            &label,
             if i == controller.selected_session {
                 "selected"
             } else {
@@ -406,14 +441,14 @@ pub fn accessibility_tree(
     nodes.push(node(
         "credential".into(),
         AccessRole::TextField,
-        &format!("{} entry", controller.entry.kind.label()),
+        &format!("{} entry", controller.entry.kind().label()),
         if controller.entry.is_empty() {
             "empty"
         } else {
             "entered"
         },
         &credential_detail,
-        bg && !locked_out && !signed_in && controller.current_user().is_some(),
+        bg && blocked.is_none(),
         bg,
     ));
     nodes.push(node(
@@ -422,8 +457,8 @@ pub fn accessibility_tree(
         "Sign in",
         if signed_in {
             "already signed in (demo)"
-        } else if locked_out {
-            "locked out"
+        } else if let Some(reason) = blocked {
+            reason
         } else if controller.entry.is_submittable() {
             "ready"
         } else {
@@ -434,7 +469,7 @@ pub fn accessibility_tree(
         } else {
             "Preview only: does not log you in"
         },
-        bg && !locked_out && !signed_in && controller.entry.is_submittable(),
+        bg && blocked.is_none() && controller.entry.is_submittable(),
         bg,
     ));
     nodes.push(node(
@@ -561,12 +596,27 @@ pub fn accessibility_tree(
 /// credential field, else the first focusable node.
 pub fn initial_focus(nodes: &[AccessNode]) -> Option<String> {
     let nodes = &nodes[..nodes.len().min(MAX_FOCUS_NODES)];
+    // A live power confirmation whose cancel node fell past
+    // the scan cap must never default focus to confirm (or
+    // anywhere): refuse rather than guess.
+    let has_confirm = nodes.iter().any(|n| n.id == "power:confirm" && n.focusable);
+    let has_cancel = nodes.iter().any(|n| n.id == "power:cancel" && n.focusable);
+    if has_confirm && !has_cancel {
+        return None;
+    }
     for wanted in ["power:cancel", "credential"] {
         if nodes.iter().any(|n| n.id == wanted && n.focusable) {
             return Some(wanted.to_string());
         }
     }
-    nodes.iter().find(|n| n.focusable).map(|n| n.id.clone())
+    // Empty/duplicate ids are never a focus target, matching
+    // next_focus.
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    nodes
+        .iter()
+        .filter(|n| n.focusable && !n.id.is_empty())
+        .find(|n| seen.insert(n.id.as_str()))
+        .map(|n| n.id.clone())
 }
 
 /// Next focusable node id after `current`, wrapping at both
@@ -698,7 +748,7 @@ pub fn diagnose(
     let mut seen_users: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut seen_uids: std::collections::HashSet<u32> = std::collections::HashSet::new();
     for user in users {
-        if !seen_users.insert(user.username.as_str()) {
+        if user.username.len() <= 256 && !seen_users.insert(user.username.as_str()) {
             out.push(diag(
                 DiagnosticSeverity::Warning,
                 "duplicate-username",
@@ -726,7 +776,7 @@ pub fn diagnose(
     }
     let mut seen_sessions: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for session in sessions {
-        if !seen_sessions.insert(session.id.as_str()) {
+        if session.id.len() <= 256 && !seen_sessions.insert(session.id.as_str()) {
             out.push(diag(
                 DiagnosticSeverity::Warning,
                 "duplicate-session-id",
@@ -854,6 +904,23 @@ pub fn diagnose(
             // never clamped onto an unrelated real locale.
             "Locale/keyboard index is out of range and falls back to the default".into(),
         ));
+    }
+    // The selected target itself would refuse sign-in:
+    // that is an error, not a warning, so is_healthy cannot
+    // be true for a greeter that refuses every sign-in.
+    // (Lockout/family are transient and reported below.)
+    if let Some(reason) = controller.signin_blocked_reason(now_unix) {
+        if !reason.starts_with("locked out")
+            && !reason.starts_with("family limits")
+            && controller.current_user().is_some()
+            && controller.current_session().is_some()
+        {
+            out.push(diag(
+                DiagnosticSeverity::Error,
+                "selected-target-blocked",
+                format!("Selected user/session cannot sign in: {reason}"),
+            ));
+        }
     }
     match controller.feedback(now_unix) {
         EntryFeedback::LockedOut { remaining_secs } => out.push(diag(
@@ -1521,5 +1588,14 @@ mod login3_tests {
             d.message
         );
         assert!(!d.message.contains("clamped"));
+    }
+
+    #[test]
+    fn login4_sanitiser_strips_format_spoof() {
+        for c in ['\u{fdd0}', '\u{fffe}', '\u{13441}'] {
+            let s = format!("a{c}b");
+            assert_eq!(sanitize_display_text(&s, 32), "ab");
+            assert!(!is_clean_label(&s, 32));
+        }
     }
 }

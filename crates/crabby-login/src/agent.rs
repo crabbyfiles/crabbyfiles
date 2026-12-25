@@ -100,7 +100,10 @@ impl AgentApi {
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool) {
         if self.audit.len() >= MAX_AUDIT_ENTRIES {
-            self.audit.remove(0);
+            // Evict the oldest refusal first: a refusal flood
+            // must not push successful reads out of the trail.
+            let pos = self.audit.iter().position(|e| !e.ok).unwrap_or(0);
+            self.audit.remove(pos);
             self.audit_dropped = self.audit_dropped.saturating_add(1);
         }
         self.audit.push(AuditEntry {
@@ -154,15 +157,22 @@ impl AgentApi {
         );
         let lockout = controller.current_lockout();
         Ok(LoginSnapshot {
-            awaiting_sign_in: controller.phase == GreeterPhase::Greeter,
+            // Not "awaiting" when sign-in would be refused
+            // (no user/session, family block, lockout, ...).
+            awaiting_sign_in: controller.phase == GreeterPhase::Greeter
+                && controller.signin_blocked_reason(now_unix).is_none(),
             user_count: controller.users.len(),
             session_count: controller.sessions.len(),
-            selected_user: controller
-                .current_user()
-                .map(|u| shell::sanitize_display_text(&u.display_name, shell::MAX_LABEL_CHARS)),
-            selected_session: controller
-                .current_session()
-                .map(|s| shell::sanitize_display_text(&s.name, shell::MAX_LABEL_CHARS)),
+            // Empty-after-sanitising is `None`, not `Some("")`:
+            // the latter reads as a selected identity.
+            selected_user: controller.current_user().and_then(|u| {
+                let label = shell::sanitize_display_text(&u.display_name, shell::MAX_LABEL_CHARS);
+                (!label.is_empty()).then_some(label)
+            }),
+            selected_session: controller.current_session().and_then(|s| {
+                let label = shell::sanitize_display_text(&s.name, shell::MAX_LABEL_CHARS);
+                (!label.is_empty()).then_some(label)
+            }),
             selected_session_kind: controller.current_session().map(|s| s.kind.label()),
             locale_code: locale.locale().code,
             keyboard_code: locale.keyboard().code,
@@ -170,7 +180,8 @@ impl AgentApi {
             failed_attempts: lockout.consecutive_failures,
             accessibility_active: a11y.active_count(),
             power_confirmation_pending: power.confirmation_pending(now_unix),
-            preview_only: !controller.secure_entry_enabled(),
+            preview_only: !controller.secure_entry_enabled()
+                || controller.phase == GreeterPhase::SignedInDemo,
         })
     }
 

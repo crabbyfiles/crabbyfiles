@@ -67,16 +67,14 @@ pub(crate) fn validated_helper_env(key: &str, value: &str) -> bool {
             && !v.chars().any(|c| c.is_whitespace())
     };
     match key {
-        // `:0`, `:0.0`, `host:10.0` shapes only.
+        // Local display only (`:0`, `:0.0`): a remote
+        // `host:10.0` would point helpers at another machine.
         "DISPLAY" => {
             let (host, rest) = match value.split_once(':') {
                 Some(pair) => pair,
                 None => return false,
             };
-            (host.is_empty()
-                || host
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+            host.is_empty()
                 && !rest.is_empty()
                 && rest.chars().all(|c| c.is_ascii_digit() || c == '.')
                 && rest.matches('.').count() <= 1
@@ -86,19 +84,36 @@ pub(crate) fn validated_helper_env(key: &str, value: &str) -> bool {
         // A Wayland display is a socket basename (or, rarely,
         // an absolute path under the runtime dir).
         "WAYLAND_DISPLAY" => {
-            !value.contains("..")
+            value != "."
+                && value != "/"
+                && !value.contains("..")
                 && value
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/'))
                 && (!value.contains('/') || clean_abs(value))
         }
-        "XDG_RUNTIME_DIR" | "HOME" | "XAUTHORITY" => clean_abs(value),
+        "XDG_RUNTIME_DIR" | "HOME" => {
+            clean_abs(value) && value != "/" && value != "/tmp" && value.matches('/').count() >= 2
+        }
+        "XAUTHORITY" => {
+            clean_abs(value)
+                && !matches!(value, "/" | "/dev/null" | "/dev/zero")
+                && value.matches('/').count() >= 2
+        }
         // Session bus: unix:path=<abs> or unix:abstract=<name>,
         // optionally with a guid. No tcp/other transports.
         "DBUS_SESSION_BUS_ADDRESS" => {
+            let params_ok = value.split(',').skip(1).all(|param| {
+                param.strip_prefix("guid=").is_some_and(|g| {
+                    !g.is_empty() && g.len() <= 64 && g.chars().all(|c| c.is_ascii_hexdigit())
+                })
+            });
+            if !params_ok {
+                return false;
+            }
             if let Some(path) = value.strip_prefix("unix:path=") {
                 let path = path.split(',').next().unwrap_or("");
-                clean_abs(path)
+                clean_abs(path) && path != "/" && path.matches('/').count() >= 2
             } else if let Some(name) = value.strip_prefix("unix:abstract=") {
                 let name = name.split(',').next().unwrap_or("");
                 !name.is_empty()
@@ -336,6 +351,10 @@ pub(crate) fn versioned_interpreter(base: &str) -> bool {
                 | "perl"
                 | "ruby"
                 | "bash"
+                | "java"
+                | "julia"
+                | "pwsh"
+                | "powershell"
                 | "zsh"
                 | "fish"
                 | "ksh"
@@ -414,8 +433,30 @@ pub(crate) fn is_wrapper_program(program: &str) -> bool {
             | "pypy3"
             | "awk"
             | "dbus-run-session"
+            | "dbus-launch"
             | "login"
             | "xinit"
+            | "pwsh"
+            | "powershell"
+            | "java"
+            | "julia"
+            | "Rscript"
+            | "nu"
+            | "setpriv"
+            | "npx"
+            | "uvx"
+            | "uv"
+            | "pipx"
+            | "conda"
+            | "nix-shell"
+            | "nix"
+            | "guix"
+            | "distrobox"
+            | "toolbox"
+            | "podman"
+            | "docker"
+            | "ssh"
+            | "mosh"
     ) || versioned_interpreter(base)
         || ["python3.", "python2.", "perl5", "ruby3"]
             .iter()
@@ -1207,8 +1248,13 @@ pub enum A11yTool {
 /// launch surface: no user input reaches a command line.
 pub fn a11y_command(tool: A11yTool, on: bool) -> (&'static str, &'static [&'static str]) {
     match (tool, on) {
-        (A11yTool::ScreenReader, _) => ("/usr/bin/orca", &["--replace"]),
-        (A11yTool::OnScreenKeyboard, _) => ("/usr/bin/onboard", &[]),
+        (A11yTool::ScreenReader, true) => ("/usr/bin/orca", &["--replace"]),
+        (A11yTool::OnScreenKeyboard, true) => ("/usr/bin/onboard", &[]),
+        // Off stops only the child Crabby launched; there is
+        // no launch argv for off, and returning one invited
+        // callers to kill a reader Crabby did not start
+        // (`orca --replace` for both on and off, login4).
+        (A11yTool::ScreenReader, false) | (A11yTool::OnScreenKeyboard, false) => ("", &[]),
         (A11yTool::Magnifier, true) => (
             "/usr/bin/gsettings",
             &[
@@ -1388,13 +1434,30 @@ impl A11yLauncher {
             A11yTool::Magnifier => {
                 let (program, args) = a11y_command(tool, on);
                 let (success, _out) = run_bounded(program, args)?;
-                if success {
+                if !success {
+                    return Err("gsettings refused the magnifier change".into());
+                }
+                // Read back: a zero exit from `set` is not
+                // proof the value stuck (login4).
+                let (get_ok, out) = run_bounded(
+                    program,
+                    &[
+                        "get",
+                        "org.gnome.desktop.a11y.applications",
+                        "screen-magnifier-enabled",
+                    ],
+                )
+                .map_err(|e| format!("magnifier set but read-back failed: {e}"))?;
+                let want = if on { "true" } else { "false" };
+                if get_ok && out.trim() == want {
                     Ok(format!(
-                        "Magnifier {} via gsettings (org.gnome.desktop.a11y.applications).",
+                        "Magnifier {} via gsettings (org.gnome.desktop.a11y.applications); read back {want}.",
                         if on { "enabled" } else { "disabled" }
                     ))
                 } else {
-                    Err("gsettings refused the magnifier change".into())
+                    Err(format!(
+                        "magnifier change unverified: gsettings read-back did not confirm {want}"
+                    ))
                 }
             }
         }
@@ -1532,18 +1595,22 @@ pub fn apply_keyboard(code: &str) -> Result<String, String> {
     if !success {
         return Err("setxkbmap refused the requested layout".into());
     }
+    // The layout may already be applied from here on: every
+    // failure below is APPLIED_UNVERIFIED, and callers must
+    // keep the new layout in the UI instead of rolling back
+    // to a layout that is no longer in effect (login4).
     let (query_success, stdout) = run_bounded("/usr/bin/setxkbmap", &["-query"])
-        .map_err(|e| format!("setxkbmap applied but read-back failed: {e}"))?;
-    // A failed query whose stdout happens to contain the
-    // layout is not proof it applied (proof18).
+        .map_err(|e| format!("APPLIED_UNVERIFIED: setxkbmap applied but read-back failed: {e}"))?;
     if !query_success {
-        return Err("setxkbmap read-back query failed".into());
+        return Err(
+            "APPLIED_UNVERIFIED: setxkbmap read-back query failed; layout may be applied".into(),
+        );
     }
     match verify_xkb_readback(code, &stdout) {
         Ok(layout) => Ok(format!(
             "Keyboard layout applied via setxkbmap; read back layout: {layout}."
         )),
-        Err(e) => Err(format!("setxkbmap ran but {e}")),
+        Err(e) => Err(format!("APPLIED_UNVERIFIED: setxkbmap ran but {e}")),
     }
 }
 
@@ -2638,5 +2705,39 @@ mod login3_tests {
         assert_eq!(parse_date_offset("+1500"), None);
         assert_eq!(parse_date_offset("+0560"), None);
         assert_eq!(parse_date_offset("garbage"), None);
+    }
+
+    #[test]
+    fn login4_helper_env_and_wrappers() {
+        assert!(validated_helper_env("DISPLAY", ":0"));
+        assert!(!validated_helper_env("DISPLAY", "evil.example:0"));
+        assert!(!validated_helper_env("HOME", "/tmp"));
+        assert!(!validated_helper_env("XDG_RUNTIME_DIR", "/"));
+        assert!(!validated_helper_env("XAUTHORITY", "/dev/null"));
+        assert!(!validated_helper_env("WAYLAND_DISPLAY", "."));
+        assert!(!validated_helper_env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/run/user/1000/bus,foo=bar"
+        ));
+        assert!(validated_helper_env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/run/user/1000/bus,guid=0123abcd"
+        ));
+        for w in [
+            "pwsh",
+            "java",
+            "julia",
+            "Rscript",
+            "nu",
+            "setpriv",
+            "dbus-launch",
+            "npx",
+            "uvx",
+            "java17",
+        ] {
+            assert!(is_session_interpreter(w), "{w}");
+        }
+        assert_eq!(a11y_command(A11yTool::ScreenReader, false).0, "");
+        assert_eq!(a11y_command(A11yTool::OnScreenKeyboard, false).0, "");
     }
 }
