@@ -124,7 +124,19 @@ const TENS: &[&str] = &[
 /// a wrong scale word is worse than slow digits).
 pub fn spell_number(n: i64) -> String {
     if n < 0 {
-        return format!("minus {}", spell_number(n.saturating_neg()));
+        // unsigned_abs: saturating_neg turned i64::MIN into
+        // i64::MAX and spelled the wrong final digit (proof13).
+        let mag = n.unsigned_abs();
+        if mag >= 1_000_000_000 {
+            let digits = mag
+                .to_string()
+                .chars()
+                .map(|c| ONES[(c as u8 - b'0') as usize])
+                .collect::<Vec<_>>()
+                .join(" ");
+            return format!("minus {digits}");
+        }
+        return format!("minus {}", spell_number(mag as i64));
     }
     if n >= 1_000_000_000 {
         return n
@@ -244,8 +256,17 @@ pub fn verbalize(text: &str, options: &AnnounceOptions) -> String {
     let mut out = String::new();
     let mut chars = text.chars().peekable();
     let mut pending_space = false;
+    // Percent/currency are content, not punctuation
+    // (proof33): "100%" and "$5" keep their unit at every
+    // verbosity.
+    let mut last_was_number = false;
+    let mut pending_dollar = false;
     let push_word = |out: &mut String, word: &str, pending: &mut bool| {
-        if *pending && !out.is_empty() {
+        // A spoken token is its own word even when glued to
+        // its neighbour in the source ("5kg" -> "five kg",
+        // proof32); pending_space alone lost the boundary
+        // after number/word/emoji tokens.
+        if !out.is_empty() && !out.ends_with(' ') {
             out.push(' ');
         }
         *pending = false;
@@ -282,6 +303,16 @@ pub fn verbalize(text: &str, options: &AnnounceOptions) -> String {
             }
             let spoken = speak_number_token(&number);
             push_word(&mut out, &spoken, &mut pending_space);
+            if pending_dollar {
+                let one = number.replace(',', "").parse::<f64>() == Ok(1.0);
+                push_word(
+                    &mut out,
+                    if one { "dollar" } else { "dollars" },
+                    &mut pending_space,
+                );
+                pending_dollar = false;
+            }
+            last_was_number = true;
             continue;
         }
         if ch.is_alphabetic() {
@@ -313,6 +344,47 @@ pub fn verbalize(text: &str, options: &AnnounceOptions) -> String {
                 word
             };
             push_word(&mut out, &spoken, &mut pending_space);
+            last_was_number = false;
+            continue;
+        }
+        if ch == '$' && chars.peek().is_some_and(|c| c.is_ascii_digit()) {
+            pending_dollar = true;
+            continue;
+        }
+        if ch == '%' && last_was_number {
+            push_word(&mut out, "percent", &mut pending_space);
+            last_was_number = false;
+            continue;
+        }
+        // Sign / leading-dot fraction at a word boundary:
+        // "-5" spoke as "five" and ".5" as "five" (proof26).
+        if (ch == '-' || ch == '.')
+            && chars.peek().is_some_and(|c| c.is_ascii_digit())
+            && (out.is_empty() || pending_space || out.ends_with([' ', ',']))
+        {
+            if ch == '-' {
+                push_word(&mut out, "minus", &mut pending_space);
+                pending_space = true;
+            } else {
+                let mut frac = String::new();
+                while let Some(&d) = chars.peek() {
+                    if d.is_ascii_digit() {
+                        frac.push(d);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                let spoken = format!(
+                    "zero point {}",
+                    speak_number_token(&format!("0.{frac}"))
+                        .split("point ")
+                        .nth(1)
+                        .unwrap_or("")
+                );
+                push_word(&mut out, spoken.trim(), &mut pending_space);
+                pending_space = true;
+            }
             continue;
         }
         if let Some(name) = emoji_name(ch) {
@@ -439,38 +511,54 @@ fn speak_inline(line: &str) -> String {
     let mut out = String::new();
     let bytes = line.as_bytes();
     let mut i = 0usize;
+    // Once a '[' finds no ']' (or a tail finds no closer),
+    // no later '[' can form a link either; retrying the
+    // search per bracket was quadratic on a bracket flood
+    // inside the scan cap.
+    let mut links_possible = true;
+    let mut paren_tail_possible = true;
     while i < bytes.len() {
         let rest = &line[i..];
-        if rest.starts_with("![") || rest.starts_with('[') {
+        if links_possible && (rest.starts_with("![") || rest.starts_with('[')) {
             let image = rest.starts_with("![");
             let open = if image { 2 } else { 1 };
-            if let Some(close) = rest[open..].find(']') {
-                let text = &rest[open..open + close];
-                let after = open + close + 1;
-                // Skip (target) or [label] tail.
-                let mut end = after;
-                if rest[after..].starts_with('(') {
-                    if let Some(paren) = rest[after..].find(')') {
-                        end = after + paren + 1;
+            match rest[open..].find(']') {
+                Some(close) => {
+                    let text = &rest[open..open + close];
+                    let after = open + close + 1;
+                    // Skip (target) or [label] tail.
+                    let mut end = after;
+                    if rest[after..].starts_with('(') && paren_tail_possible {
+                        match rest[after..].find(')') {
+                            Some(paren) => end = after + paren + 1,
+                            None => paren_tail_possible = false,
+                        }
+                    } else if rest[after..].starts_with('[') {
+                        match rest[after..].find(']') {
+                            Some(bracket) => end = after + bracket + 1,
+                            None => links_possible = false,
+                        }
                     }
-                } else if rest[after..].starts_with('[') {
-                    if let Some(bracket) = rest[after..].find(']') {
-                        end = after + bracket + 1;
-                    }
-                }
-                if image {
-                    if text.trim().is_empty() {
-                        out.push_str("image, no alt text");
+                    // Cap the spoken segment before copying:
+                    // blocks truncate to MAX_SPOKEN_BYTES, but
+                    // a megabyte of link text was formatted
+                    // whole first.
+                    let spoken = truncate_bytes(text.trim(), MAX_SPOKEN_BYTES);
+                    if image {
+                        if spoken.is_empty() {
+                            out.push_str("image, no alt text");
+                        } else {
+                            out.push_str(&format!("image, {spoken}"));
+                        }
+                    } else if spoken.is_empty() {
+                        out.push_str("link, no text");
                     } else {
-                        out.push_str(&format!("image, {}", text.trim()));
+                        out.push_str(&format!("link, {spoken}"));
                     }
-                } else if text.trim().is_empty() {
-                    out.push_str("link, no text");
-                } else {
-                    out.push_str(&format!("link, {}", text.trim()));
+                    i += end;
+                    continue;
                 }
-                i += end;
-                continue;
+                None => links_possible = false,
             }
         }
         let ch = rest.chars().next().unwrap();
@@ -484,6 +572,12 @@ fn speak_inline(line: &str) -> String {
 
 /// Build the reading order for a Markdown-ish document.
 pub fn reading_order(text: &str, options: &AnnounceOptions) -> Vec<ReadingBlock> {
+    reading_order_flagged(text, options).0
+}
+
+/// Reading order plus whether the block cap dropped blocks:
+/// the audit claimed a capped count as exact (proof13).
+fn reading_order_flagged(text: &str, options: &AnnounceOptions) -> (Vec<ReadingBlock>, bool) {
     let scan_len = text.len().min(MAX_A11Y_SCAN_BYTES);
     let mut scan_end = scan_len;
     while scan_end > 0 && !text.is_char_boundary(scan_end) {
@@ -496,6 +590,7 @@ pub fn reading_order(text: &str, options: &AnnounceOptions) -> Vec<ReadingBlock>
         .collect();
 
     let mut blocks: Vec<ReadingBlock> = Vec::new();
+    let dropped = std::cell::Cell::new(false);
     let push = |blocks: &mut Vec<ReadingBlock>, kind, start, end, spoken: String| {
         if blocks.len() < MAX_BLOCKS {
             blocks.push(ReadingBlock {
@@ -504,6 +599,8 @@ pub fn reading_order(text: &str, options: &AnnounceOptions) -> Vec<ReadingBlock>
                 line_end: end,
                 spoken: truncate_bytes(&spoken, MAX_SPOKEN_BYTES),
             });
+        } else {
+            dropped.set(true);
         }
     };
 
@@ -593,9 +690,16 @@ pub fn reading_order(text: &str, options: &AnnounceOptions) -> Vec<ReadingBlock>
 
         // List item (-, *, +, or 1. / 1)).
         let list_body = list_item_body(trimmed);
-        if let Some(body) = list_body {
+        if let Some((body, checked)) = list_body {
             flush_paragraph!();
-            let spoken = format!("list item: {}", verbalize(&speak_inline(body), options));
+            // Checkbox state is announced, not dropped
+            // (proof26: checked/unchecked spoke identically).
+            let label = match checked {
+                Some(true) => "checked list item",
+                Some(false) => "unchecked list item",
+                None => "list item",
+            };
+            let spoken = format!("{label}: {}", verbalize(&speak_inline(body), options));
             push(&mut blocks, BlockKind::ListItem, line_no, line_no, spoken);
             i += 1;
             continue;
@@ -639,23 +743,23 @@ pub fn reading_order(text: &str, options: &AnnounceOptions) -> Vec<ReadingBlock>
         i += 1;
     }
     flush_paragraph!();
-    blocks
+    (blocks, dropped.get())
 }
 
-fn list_item_body(trimmed: &str) -> Option<&str> {
+fn list_item_body(trimmed: &str) -> Option<(&str, Option<bool>)> {
     for marker in ["- ", "* ", "+ "] {
         if let Some(body) = trimmed.strip_prefix(marker) {
             // Task-list checkbox is state worth announcing.
             if let Some(rest) = body.strip_prefix("[ ] ") {
-                return Some(rest);
+                return Some((rest, Some(false)));
             }
             if let Some(rest) = body
                 .strip_prefix("[x] ")
                 .or_else(|| body.strip_prefix("[X] "))
             {
-                return Some(rest);
+                return Some((rest, Some(true)));
             }
-            return Some(body);
+            return Some((body, None));
         }
     }
     // Ordered: digits then '.' or ')' then space.
@@ -663,7 +767,7 @@ fn list_item_body(trimmed: &str) -> Option<&str> {
     if digits > 0 && digits <= 9 {
         let rest = &trimmed[digits..];
         if let Some(body) = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")) {
-            return Some(body);
+            return Some((body, None));
         }
     }
     None
@@ -729,7 +833,9 @@ impl A11yReport {
         self.issues.iter().filter(|i| i.kind == kind).count()
     }
     pub fn is_clean(&self) -> bool {
-        self.total_issues == 0
+        // A truncated audit never examined the tail, so it
+        // cannot claim the document is clean (proof14).
+        !self.truncated && self.total_issues == 0
     }
 }
 
@@ -765,6 +871,11 @@ pub fn audit_accessibility(text: &str) -> A11yReport {
 
     // Link/image issues via the shared extractor.
     let links = audit_links(text);
+    // Stored-link truncation means unexamined links may hold
+    // issues: the report must not claim clean (proof32).
+    if links.truncated {
+        report.truncated = true;
+    }
     report.links = links.stats.links;
     report.images = links.stats.images;
     for link in &links.links {
@@ -930,7 +1041,11 @@ pub fn audit_accessibility(text: &str) -> A11yReport {
         }
     }
 
-    report.blocks = reading_order(text, &AnnounceOptions::default()).len();
+    let (blocks, blocks_dropped) = reading_order_flagged(text, &AnnounceOptions::default());
+    report.blocks = blocks.len();
+    if blocks_dropped {
+        report.truncated = true;
+    }
     report
         .issues
         .sort_by(|a, b| (a.line, a.kind.label()).cmp(&(b.line, b.kind.label())));
@@ -1280,5 +1395,57 @@ mod tests {
         let _ = reading_order(&"# x\n".repeat(10_000), &AnnounceOptions::default());
         let _ = audit_accessibility(&"![](x) ".repeat(10_000));
         assert_eq!(reading_order("", &AnnounceOptions::default()).len(), 0);
+    }
+
+    #[test]
+    fn proof6_speak_inline_bracket_flood_linear() {
+        let text = "[".repeat(200_000);
+        let blocks = reading_order(&text, &AnnounceOptions::default());
+        assert_eq!(blocks.len(), 1);
+        let blocks = reading_order(
+            "see [the docs](https://example.invalid) and ![a crab](crab.png)",
+            &AnnounceOptions::default(),
+        );
+        assert!(
+            blocks[0].spoken.contains("link the docs"),
+            "{}",
+            blocks[0].spoken
+        );
+        assert!(
+            blocks[0].spoken.contains("image a crab"),
+            "{}",
+            blocks[0].spoken
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_spell_number_i64_min_exact() {
+        // saturating_neg turned MIN into MAX: "...eight zero seven".
+        let s = spell_number(i64::MIN);
+        assert!(s.ends_with("eight"), "{s}");
+        assert!(!s.ends_with("seven"), "{s}");
+    }
+    #[test]
+    fn proof13_audit_block_cap_sets_truncated() {
+        let report = audit_accessibility(&"# x\n".repeat(3_000));
+        assert_eq!(report.headings, 3_000);
+        assert!(report.truncated, "blocks={} capped silently", report.blocks);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_a11y_is_clean_respects_truncation() {
+        let report = A11yReport {
+            truncated: true,
+            ..Default::default()
+        };
+        assert!(!report.is_clean());
     }
 }

@@ -22,9 +22,18 @@
 //! (native watcher per platform - inotify/ReadDirectoryChangesW/FSEvents - polling fallback, + armed next-run timer, ticked by the
 //! overlay loop; `--index-maintain` one-shot), clipboard
 //! reads the real Crabby Clipboard store
-//! when one is supplied (`--clipboard-store`, loaded once
-//! read-only, sensitive entries excluded) and is honestly
-//! not wired otherwise, the global-hotkey chord/overlay model
+//! (canonical default location or `--clipboard-store` /
+//! `CRABBY_CLIPBOARD_STORE`, `--no-clipboard-store` opts
+//! out; read-only, refreshes when the store file changes,
+//! sensitive entries excluded), saved searches read/write
+//! the saved-searches store (canonical default location or
+//! `--saved-searches` / `CRABBY_SEARCH_SAVED_SEARCHES`,
+//! `--no-saved-searches` opts out; refreshes when the store
+//! file changes, foreign files never overwritten; demo
+//! fixture labelled; with no usable per-user data directory
+//! both stay honestly not wired; Enter applies the saved
+//! query and records the run, Ctrl+S saves, Delete removes
+//! with confirmation; see `store_paths`), the global-hotkey chord/overlay model
 //! exists (`overlay`) but OS registration is the shell's
 //! platform job, and the
 //! agent API is a library facade, not a network endpoint.
@@ -39,15 +48,21 @@ pub mod index_maintenance;
 pub mod installed_apps;
 pub mod model;
 pub mod overlay;
+pub mod overlay_chips;
 pub use crabby_suite_ui::png;
 pub mod providers;
+pub mod query_recovery;
+pub mod saved_searches;
+pub mod settings_catalog;
 pub mod smart_folder;
+pub mod store_paths;
 pub mod unit_convert;
 
 pub use agent::{
-    host_plan, ActionInfo, AgentApi, AgentPermissions, AuditEntry, Execution, FederationResultView,
-    FederationView, ForgetPlanView, HostPlan, IndexMaintenanceView, ResultView, RootPlanView,
-    SmartFolderMatchView, SmartFolderView,
+    host_plan, ActionInfo, AgentApi, AgentPermissions, AuditEntry, DiagnosticView, Execution,
+    ExplainView, FederationResultView, FederationView, ForgetPlanView, HostPlan,
+    IndexMaintenanceView, RelaxationView, ResultView, RootPlanView, SavedSearchView,
+    SavedSearchesView, SmartFolderMatchView, SmartFolderView, SuggestionView, MAX_EXPLAIN_RESULTS,
 };
 pub use explain::{
     explain_query, facet_counts, group_results, page_results, suggest_corrections,
@@ -79,19 +94,41 @@ pub use model::{
     MAX_ITEM_TITLE_CHARS, MAX_QUERY_TOKENS, MAX_SEARCH_QUERY_CHARS,
 };
 pub use overlay::{
-    empty_state_message, hotkey_conflict, sanitize_query_text, EscapeResult, HotkeyChord,
-    OverlayState, ProviderHealth, RecentQueries, MAX_PROVIDERS, MAX_PROVIDER_LABEL_CHARS,
+    empty_state_message, hotkey_conflict, sanitize_query_text, sanitize_terminal_text,
+    EscapeResult, HotkeyChord, OverlayState, ProviderHealth, RecentQueries, MAX_PROVIDERS,
+    MAX_PROVIDER_LABEL_CHARS,
+};
+pub use overlay_chips::{
+    build_overlay_chips, facet_chip_labels, ChipAction, ChipTone, OverlayChip, OverlayChips,
+    MAX_DIAGNOSTIC_CHIPS, MAX_EXPLANATION_CHIPS, MAX_RECOVERY_CHIPS,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use providers::{
-    conversion_item, conversion_item_from_id, demo_providers, live_providers,
-    live_providers_indexed, live_providers_indexed_with_clipboard, live_providers_with_clipboard,
-    ClipboardProvider, FilesProvider, UnitConversionProvider,
+    conversion_item, conversion_item_from_id, demo_providers, demo_providers_with_saved,
+    live_providers, live_providers_indexed, live_providers_indexed_with_clipboard,
+    live_providers_indexed_with_clipboard_and_saved, live_providers_with_clipboard,
+    live_providers_with_clipboard_and_saved, ClipboardProvider, FilesProvider,
+    UnitConversionProvider,
+};
+pub use query_recovery::{
+    diagnose_query, plan_relaxations, recovery_report, DiagnosticKind, QueryDiagnostic,
+    RecoveryReport, Relaxation, RelaxationKind, Severity, KNOWN_OPERATORS,
+};
+pub use saved_searches::{saved_item_id, AppliedSavedSearch, SavedSearches, SavedSearchesProvider};
+pub use settings_catalog::{
+    is_openable_settings_page, settings_page, SettingsBackend, SettingsPage, LEGACY_SETTINGS_SLUGS,
+    SETTINGS_PAGES,
 };
 pub use smart_folder::{
     evaluate_smart_folder, preset_smart_folders, smart_folder_from_text, smart_folder_to_text,
     validate_smart_folder, Criterion, FileEntry, FileKind, MatchMode, SmartFolder,
     SmartFolderResult, SmartMatch, SmartSort,
+};
+pub use store_paths::{
+    default_clipboard_store_path, default_clipboard_store_path_from, default_saved_searches_path,
+    default_saved_searches_path_from, resolve_clipboard_store_path,
+    resolve_clipboard_store_path_from, resolve_saved_searches_path,
+    resolve_saved_searches_path_from, CLIPBOARD_STORE_ENV, SAVED_SEARCHES_ENV,
 };
 
 /// Wall-clock Unix seconds.
@@ -110,7 +147,7 @@ pub fn demo_history(now: i64) -> History {
         ("apps:terminal", 14, 1_800),
         ("apps:files", 22, 7_200),
         ("files:~/Documents/Quarterly report.pdf", 6, 86_400),
-        ("settings:appearance", 4, 2 * 86_400),
+        ("settings:personalization.theme", 4, 2 * 86_400),
         ("apps:calculator", 9, 3 * 86_400),
         ("actions:theme-glass", 3, 4 * 86_400),
     ] {
@@ -119,4 +156,143 @@ pub fn demo_history(now: i64) -> History {
         }
     }
     h
+}
+
+#[cfg(test)]
+mod search5_tests {
+    use super::*;
+
+    const NOW: i64 = 1_797_372_330;
+
+    #[test]
+    fn versioned_interpreters_and_windows_executable_shapes_refused() {
+        for id in [
+            "python3.11",
+            "ruby3.2",
+            "perl5",
+            "php8.2",
+            "lua5.4",
+            "pythonw",
+            "wsl",
+            "busybox",
+        ] {
+            let meta = vec![("Program".to_string(), id.to_string())];
+            assert!(
+                host_plan(&ItemAction::LaunchApp(id.into()), &meta, "/home/u").is_none(),
+                "{id} must not launch"
+            );
+        }
+        for path in [
+            r"C:\Users\u\Downloads\evil.exe.",
+            r"C:\Users\u\Downloads\evil.exe ",
+            r"C:\Users\u\Downloads\evil.exe::$DATA",
+            r"C:\Users\u\Downloads\evil.hta",
+            "/home/u/Downloads/evil.vbe",
+        ] {
+            let meta = vec![("Kind".to_string(), "File".to_string())];
+            assert!(
+                host_plan(&ItemAction::OpenPath(path.into()), &meta, "/home/u").is_none(),
+                "{path} must not open"
+            );
+        }
+    }
+
+    #[test]
+    fn screenshot_sleep_lock_need_confirmation_and_refusals_keep_quota() {
+        let perms = AgentPermissions {
+            can_execute: true,
+            require_confirmation: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = AgentApi::new(Engine::new(demo_providers(NOW)), perms).with_quota(
+            crabby_agent_types::SessionQuota {
+                max_requests: 100,
+                max_mutations: 1,
+                expires_at_unix: None,
+            },
+        );
+        for id in ["actions:screenshot", "actions:sleep", "actions:lock-screen"] {
+            assert!(api.execute(id, false, NOW).is_err(), "{id} unconfirmed");
+        }
+        // Refusals did not burn the single mutation.
+        assert!(api.execute("actions:screenshot", true, NOW).is_ok());
+    }
+
+    #[test]
+    fn sensitive_shapes_extended_and_linear() {
+        for text in [
+            "sk_live_51H7exampleexample",
+            "ASIAIOSFODNN7EXAMPLE",
+            "AIzaSyExampleExampleExample123",
+            "glpat-exampleexample1234",
+            "xoxa-exampleexample",
+        ] {
+            assert!(providers::looks_sensitive(text), "{text}");
+        }
+        let hostile = format!("x{}", "sk-".repeat(80_000));
+        assert!(!providers::looks_sensitive(&hostile));
+    }
+
+    #[test]
+    fn exclusion_spellings_and_long_glob() {
+        assert!(pattern_matches("οδος", "ΟΔΟΣ/file"));
+        let long = format!("{}.ssh", "**/".repeat(3000));
+        let patterns = vec![long];
+        assert!(exclusion_for(&patterns, ".ssh/id_rsa").is_some());
+    }
+
+    #[test]
+    fn saved_store_truncation_refuses_save() {
+        let mut text = String::from("# crabby-search saved searches v1\n");
+        for i in 0..900 {
+            text.push_str(&format!("name{i}\tquery{i}\t1\t0\t0\n"));
+        }
+        let store = SavedSearchStore::deserialize(&text);
+        assert!(store.is_truncated());
+        let path = std::env::temp_dir().join(format!("crabby-search5-{}.txt", std::process::id()));
+        assert!(store.save(&path).is_err());
+    }
+
+    #[test]
+    fn notshowin_past_cap_and_env_attached_options() {
+        let fillers = (0..40)
+            .map(|i| format!("Desk{i}"))
+            .collect::<Vec<_>>()
+            .join(";");
+        let text = format!(
+            "[Desktop Entry]\nType=Application\nName=X\nExec=x-bin\nNotShowIn={fillers};GNOME;\n"
+        );
+        assert!(
+            parse_desktop_entry(&text, std::path::Path::new("/x.desktop"), Some("GNOME")).is_none()
+        );
+        assert_eq!(
+            exec_program_name("env -uFOO realprog").as_deref(),
+            Some("realprog")
+        );
+        assert_eq!(
+            exec_program_name("env -C/tmp realprog").as_deref(),
+            Some("realprog")
+        );
+    }
+
+    #[test]
+    fn query_recovery_or_diagnostic_and_phrase_injection() {
+        assert!(!diagnose_query("size:garbage|report").is_empty());
+        let relaxations = plan_relaxations("\"ext:pdf report\"");
+        assert!(
+            relaxations
+                .iter()
+                .all(|r| !r.query.split_whitespace().any(|w| w == "ext:pdf")),
+            "{relaxations:?}"
+        );
+    }
+
+    #[test]
+    fn calc_and_unit_edges() {
+        assert_eq!(calc::evaluate("sqrt(-1)^0"), None);
+        assert_eq!(calc::evaluate("1^sqrt(-1)"), None);
+        assert!(unit_convert::parse_conversion("1e308 km 1 m in mi").is_some());
+        let neg = unit_convert::parse_conversion("-0 ft 6 in in cm").unwrap();
+        assert!(neg.result < 0.0, "{}", neg.result);
+    }
 }

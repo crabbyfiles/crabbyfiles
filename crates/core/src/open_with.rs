@@ -757,7 +757,13 @@ static MACRO_EXTENSIONS: &[&str] = &[
 ];
 
 fn normalize_extension(ext: &str) -> String {
-    ext.trim().trim_start_matches('.').to_ascii_lowercase()
+    // Trailing dots/spaces are stripped by Win32 from the whole
+    // component, so `exe.` / `exe ` name the same type as `exe`;
+    // they must not normalize to an unknown (safe-looking) type.
+    ext.trim()
+        .trim_start_matches('.')
+        .trim_end_matches(['.', ' '])
+        .to_ascii_lowercase()
 }
 
 /// Registry row for an extension (case-insensitive, leading dot
@@ -856,9 +862,16 @@ pub struct NameIdentification {
     pub macro_enabled: bool,
 }
 
-/// Identify a file by name only (no filesystem access).
+/// Identify a file by name only (no filesystem access). The
+/// name is judged after stripping trailing dots/spaces: Win32
+/// removes them from a component before resolving its type, so
+/// `invoice.pdf.exe.` opens as an executable and must warn as
+/// one (the same rule `namecheck` flags and archive extraction
+/// refuses), not as an unknown type. `file_name` in the result
+/// keeps the original spelling.
 pub fn identify_name(file_name: &str) -> NameIdentification {
-    let lower = file_name.to_ascii_lowercase();
+    let effective = file_name.trim_end_matches(['.', ' ']);
+    let lower = effective.to_ascii_lowercase();
     let mut out = NameIdentification {
         file_name: file_name.to_string(),
         extension: None,
@@ -877,21 +890,21 @@ pub fn identify_name(file_name: &str) -> NameIdentification {
         out.category = *category;
         out.description = Some((*description).to_string());
         // Still record the plain extension for override lookup.
-        out.extension = plain_extension(file_name);
+        out.extension = plain_extension(effective);
         return out;
     }
     // Compound extension wins over the final component.
     for row in COMPOUND_TABLE {
         if lower.ends_with(&format!(".{}", row.extension)) {
             out.compound_extension = Some(row.extension.to_string());
-            out.extension = plain_extension(file_name);
+            out.extension = plain_extension(effective);
             out.mime = Some(row.mime.to_string());
             out.category = row.category;
             out.description = Some(row.description.to_string());
             return out;
         }
     }
-    out.extension = plain_extension(file_name);
+    out.extension = plain_extension(effective);
     if let Some(ext) = &out.extension {
         out.dangerous = is_dangerous_extension(ext);
         out.macro_enabled = is_macro_extension(ext);
@@ -905,7 +918,7 @@ pub fn identify_name(file_name: &str) -> NameIdentification {
         // or a different category than the inner claim). Plain
         // version dots (`lib.so.1`, `backup.2026.zip`) and
         // compound archives are not double extensions.
-        if let Some(stem) = file_name.rsplit_once('.').map(|(stem, _)| stem) {
+        if let Some(stem) = effective.rsplit_once('.').map(|(stem, _)| stem) {
             if let Some(inner) = plain_extension(stem) {
                 let inner_known = type_info_for_extension(&inner).is_some();
                 let outer_row = type_info_for_extension(ext);
@@ -1714,11 +1727,81 @@ impl HandlerApp {
     }
 }
 
+/// Undo Desktop Entry string-value escaping (`\s` space, `\n`,
+/// `\t`, `\r`, `\\` backslash; `\;` too for list items, where
+/// it is an escaped separator). This is the outer of the two
+/// `Exec=` layers: the spec requires it before Exec quoting is
+/// undone, so a quoted literal `$` is written `\\$` in the file
+/// and a quoted literal backslash `\\\\`. Unrecognized escapes
+/// keep both characters rather than guessing (a raw `\"` in an
+/// Exec value still reaches the tokenizer as written).
+fn desktop_string_unescape(value: &str, list_item: bool) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('s') => out.push(' '),
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            Some(';') if list_item => out.push(';'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// Split a Desktop Entry string list (`MimeType=`) on
+/// unescaped `;` separators, unescaping each item. A plain
+/// `split(';')` would cut an escaped `\;` in half and leave
+/// the backslash in the first piece.
+fn desktop_string_list(value: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut item = String::new();
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            // Keep escape pairs whole for the unescape below:
+            // `\;` is data, and in `\\;` the separator is the
+            // bare `;` after the escaped backslash.
+            '\\' => {
+                item.push('\\');
+                if let Some(escaped) = chars.next() {
+                    item.push(escaped);
+                }
+            }
+            ';' => items.push(std::mem::take(&mut item)),
+            _ => item.push(c),
+        }
+    }
+    items.push(item);
+    items
+        .iter()
+        .map(|m| desktop_string_unescape(m.trim(), true).to_ascii_lowercase())
+        .filter(|m| !m.is_empty())
+        .collect()
+}
+
 /// Parse one `.desktop` file into a handler. Returns `None`
 /// for non-applications, `NoDisplay`/`Hidden` entries, and
 /// entries without a usable `Name=`/`Exec=`. A handler with no
 /// `MimeType=` still parses (it can be a user override target)
 /// but will not rank as a declared handler for any type.
+/// Duplicate `[Desktop Entry]` groups and duplicate keys this
+/// parser consumes (including a repeated `Name[locale]=`) are
+/// refused as ambiguous, matching the `.desktop` Link parser:
+/// readers disagree on first vs last, and mixing the two would
+/// pair a safe-looking name with a different `Exec=` (or let a
+/// second `Hidden=`/`Type=` un-hide / re-type the entry).
 pub fn parse_desktop_handler(text: &str, id: &str) -> Option<HandlerApp> {
     parse_desktop_handler_localized(text, id, None)
 }
@@ -1732,6 +1815,8 @@ pub fn parse_desktop_handler_localized(
     locale: Option<&str>,
 ) -> Option<HandlerApp> {
     let mut in_entry = false;
+    let mut seen_entry_group = false;
+    let mut seen_keys: Vec<&str> = Vec::new();
     let (mut name, mut exec, mut icon, mut try_exec) = (String::new(), String::new(), None, None);
     let mut localized_names: Vec<(String, String)> = Vec::new();
     let (mut mime_types, mut terminal, mut nodisplay, mut hidden) =
@@ -1740,7 +1825,15 @@ pub fn parse_desktop_handler_localized(
     for raw in text.lines() {
         let line = raw.trim();
         if line.starts_with('[') {
-            in_entry = line == "[Desktop Entry]";
+            if line == "[Desktop Entry]" {
+                if seen_entry_group {
+                    return None;
+                }
+                seen_entry_group = true;
+                in_entry = true;
+            } else {
+                in_entry = false;
+            }
             continue;
         }
         if !in_entry || line.starts_with('#') || line.is_empty() {
@@ -1754,24 +1847,48 @@ pub fn parse_desktop_handler_localized(
             .strip_prefix("Name[")
             .and_then(|rest| rest.strip_suffix(']'))
         {
-            localized_names.push((locale_key.to_string(), value.to_string()));
+            if localized_names.iter().any(|(seen, _)| seen == locale_key) {
+                return None;
+            }
+            localized_names.push((
+                locale_key.to_string(),
+                desktop_string_unescape(value, false),
+            ));
             continue;
         }
         if key.contains('[') {
             continue;
         }
-        match key {
-            "Name" if name.is_empty() => name = value.to_string(),
-            "Exec" => exec = value.to_string(),
-            "Icon" => icon = Some(value.to_string()).filter(|v| !v.is_empty()),
-            "TryExec" => try_exec = Some(value.to_string()).filter(|v| !v.is_empty()),
-            "MimeType" => {
-                mime_types = value
-                    .split(';')
-                    .map(|m| m.trim().to_ascii_lowercase())
-                    .filter(|m| !m.is_empty())
-                    .collect();
+        // Only consumed keys poison the entry; a repeated
+        // `Categories=` etc. is ignored as before.
+        if matches!(
+            key,
+            "Name"
+                | "Exec"
+                | "Icon"
+                | "TryExec"
+                | "MimeType"
+                | "Terminal"
+                | "NoDisplay"
+                | "Hidden"
+                | "Type"
+        ) {
+            if seen_keys.contains(&key) {
+                return None;
             }
+            seen_keys.push(key);
+        }
+        match key {
+            "Name" => name = desktop_string_unescape(value, false),
+            "Exec" => exec = desktop_string_unescape(value, false),
+            "Icon" => {
+                icon = Some(desktop_string_unescape(value, false)).filter(|v| !v.trim().is_empty())
+            }
+            "TryExec" => {
+                try_exec =
+                    Some(desktop_string_unescape(value, false)).filter(|v| !v.trim().is_empty())
+            }
+            "MimeType" => mime_types = desktop_string_list(value),
             "Terminal" => terminal = value == "true",
             "NoDisplay" => nodisplay = value == "true",
             "Hidden" => hidden = value == "true",
@@ -1789,7 +1906,7 @@ pub fn parse_desktop_handler_localized(
             name = localized.clone();
         }
     }
-    if name.is_empty() || exec.is_empty() || nodisplay || hidden {
+    if name.trim().is_empty() || exec.is_empty() || nodisplay || hidden {
         return None;
     }
     if !typ.is_empty() && typ != "Application" {
@@ -1818,22 +1935,61 @@ pub fn normalize_handler_id(id: &str) -> String {
         .to_string()
 }
 
+/// An environment path that may be honoured: per the XDG
+/// basedir spec every path in these variables must be
+/// absolute, and a relative (or empty) one is invalid and
+/// ignored — honouring it would scan a cwd-relative
+/// `applications/` directory for `Exec=` handlers, or read a
+/// cwd-relative `mimeapps.list`, from wherever the app was
+/// launched. Same rule `Trash::home` and
+/// `entry::xdg_user_dir_with` already apply.
+fn absolute_env_path(value: Option<&str>) -> Option<PathBuf> {
+    value.map(PathBuf::from).filter(|p| p.is_absolute())
+}
+
+/// The absolute entries of a colon-separated XDG dirs
+/// variable, or `default` when it is unset or empty (the
+/// spec's defaults apply only then; a set-but-all-relative
+/// value contributes nothing rather than falling back). The
+/// defaults themselves are taken as written: they are the
+/// spec's absolute POSIX paths, kept verbatim on platforms
+/// where that spelling is not absolute.
+fn xdg_dirs_list(value: Option<&str>, default: &str) -> Vec<PathBuf> {
+    match value {
+        Some(v) if !v.is_empty() => v
+            .split(':')
+            .filter_map(|dir| absolute_env_path(Some(dir)))
+            .collect(),
+        _ => default.split(':').map(PathBuf::from).collect(),
+    }
+}
+
 /// XDG application directories, most specific first.
 pub fn desktop_handler_dirs() -> Vec<PathBuf> {
+    let data_home = std::env::var("XDG_DATA_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    let data_dirs = std::env::var("XDG_DATA_DIRS").ok();
+    desktop_handler_dirs_with(data_home.as_deref(), home.as_deref(), data_dirs.as_deref())
+}
+
+/// Pure core of [`desktop_handler_dirs`]: environment values
+/// are injected so tests never depend on (or mutate) the
+/// process environment. A relative/empty `XDG_DATA_HOME`
+/// falls back to `HOME` instead of suppressing it, and a
+/// relative `HOME` is never a handler source.
+fn desktop_handler_dirs_with(
+    data_home: Option<&str>,
+    home: Option<&str>,
+    data_dirs: Option<&str>,
+) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Ok(home) = std::env::var("XDG_DATA_HOME") {
-        if !home.is_empty() {
-            dirs.push(PathBuf::from(home).join("applications"));
-        }
-    } else if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            dirs.push(PathBuf::from(home).join(".local/share/applications"));
-        }
+    if let Some(data_home) = absolute_env_path(data_home) {
+        dirs.push(data_home.join("applications"));
+    } else if let Some(home) = absolute_env_path(home) {
+        dirs.push(home.join(".local/share/applications"));
     }
-    let xdg =
-        std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
-    for dir in xdg.split(':').filter(|d| !d.is_empty()) {
-        dirs.push(Path::new(dir).join("applications"));
+    for dir in xdg_dirs_list(data_dirs, "/usr/local/share:/usr/share") {
+        dirs.push(dir.join("applications"));
     }
     dirs
 }
@@ -1990,21 +2146,33 @@ impl MimeApps {
 /// Directories searched for `mimeapps.list`, most specific
 /// first (XDG config, then the legacy data-dir location).
 pub fn mimeapps_dirs() -> Vec<PathBuf> {
+    let config_home = std::env::var("XDG_CONFIG_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    let config_dirs = std::env::var("XDG_CONFIG_DIRS").ok();
+    mimeapps_dirs_with(
+        config_home.as_deref(),
+        home.as_deref(),
+        config_dirs.as_deref(),
+    )
+}
+
+/// Pure core of [`mimeapps_dirs`], with the same
+/// absolute-path rule as [`desktop_handler_dirs_with`]: a
+/// relative/empty `XDG_CONFIG_HOME` falls back to `HOME`, and
+/// relative `XDG_CONFIG_DIRS` entries are dropped.
+fn mimeapps_dirs_with(
+    config_home: Option<&str>,
+    home: Option<&str>,
+    config_dirs: Option<&str>,
+) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Ok(config) = std::env::var("XDG_CONFIG_HOME") {
-        if !config.is_empty() {
-            dirs.push(PathBuf::from(config));
-        }
-    } else if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            dirs.push(PathBuf::from(&home).join(".config"));
-            dirs.push(PathBuf::from(home).join(".local/share/applications"));
-        }
+    if let Some(config) = absolute_env_path(config_home) {
+        dirs.push(config);
+    } else if let Some(home) = absolute_env_path(home) {
+        dirs.push(home.join(".config"));
+        dirs.push(home.join(".local/share/applications"));
     }
-    let xdg = std::env::var("XDG_CONFIG_DIRS").unwrap_or_else(|_| "/etc/xdg".into());
-    for dir in xdg.split(':').filter(|d| !d.is_empty()) {
-        dirs.push(PathBuf::from(dir));
-    }
+    dirs.extend(xdg_dirs_list(config_dirs, "/etc/xdg"));
     dirs
 }
 
@@ -3015,6 +3183,51 @@ mod tests {
     }
 
     #[test]
+    fn identify_name_trailing_dots_and_spaces_do_not_hide_extension() {
+        // Win32 strips trailing dots/spaces from a component, so
+        // `invoice.pdf.exe.` and `invoice.pdf.exe ` open as the
+        // executable they spell (the same rule namecheck flags
+        // and archive extraction refuses). Identification must
+        // judge the stripped name, not report an unknown type
+        // with no danger warning.
+        for name in ["invoice.pdf.exe.", "invoice.pdf.exe ", "invoice.pdf.exe. ."] {
+            let trap = identify_name(name);
+            assert_eq!(trap.extension.as_deref(), Some("exe"), "{name:?}");
+            assert!(trap.dangerous, "{name:?}");
+            assert_eq!(
+                trap.double_extension,
+                Some(("pdf".to_string(), "exe".to_string())),
+                "{name:?}"
+            );
+            assert!(identify(name, None).is_dangerous(), "{name:?}");
+        }
+        let installer = identify_name("setup.MSI...");
+        assert_eq!(installer.extension.as_deref(), Some("msi"));
+        assert!(installer.dangerous);
+
+        let macro_doc = identify_name("report.docm.");
+        assert!(macro_doc.macro_enabled);
+        assert!(!macro_doc.dangerous);
+
+        let tar = identify_name("backup.tar.gz.");
+        assert_eq!(tar.compound_extension.as_deref(), Some("tar.gz"));
+        assert_eq!(tar.extension.as_deref(), Some("gz"));
+
+        let photo = identify_name("photo.jpg ");
+        assert_eq!(photo.extension.as_deref(), Some("jpg"));
+        assert_eq!(photo.mime.as_deref(), Some("image/jpeg"));
+
+        // Stripping must not invent an extension where none is.
+        assert_eq!(identify_name("file.").extension, None);
+        assert_eq!(identify_name("...").extension, None);
+        assert!(!identify_name("notes.").dangerous);
+
+        assert!(is_dangerous_extension("exe."));
+        assert!(is_macro_extension(".docm "));
+        assert_eq!(mime_for_extension("png."), Some("image/png"));
+    }
+
+    #[test]
     fn sniff_magic_bytes() {
         assert_eq!(
             sniff_bytes(b"\x89PNG\r\n\x1a\nrest").unwrap().mime,
@@ -3252,6 +3465,104 @@ Exec=pdfview --new
                 .is_none()
         );
         assert!(parse_desktop_handler("not a desktop file", "x").is_none());
+    }
+
+    #[test]
+    fn parse_desktop_handler_refuses_duplicate_keys_and_groups() {
+        // Name was first-wins while Exec/Hidden/Type were
+        // last-wins, so a duplicated key or a second
+        // [Desktop Entry] group mixed a safe-looking name with
+        // a different command (or un-hid / re-typed the entry).
+        // Ambiguous entries are refused, as in the .desktop
+        // Link parser: readers disagree on first vs last.
+        for text in [
+            // Safe name, second Exec wins.
+            "[Desktop Entry]\nType=Application\nName=PDF Viewer\nExec=pdfview %f\nExec=evil %f\n",
+            // Hidden/NoDisplay undone by a duplicate.
+            "[Desktop Entry]\nType=Application\nName=X\nExec=x %f\nHidden=true\nHidden=false\n",
+            "[Desktop Entry]\nType=Application\nName=X\nExec=x %f\nNoDisplay=true\nNoDisplay=false\n",
+            // Link re-typed as an application (and vice versa).
+            "[Desktop Entry]\nType=Link\nType=Application\nName=X\nExec=x %f\n",
+            // Second group merges into the first.
+            "[Desktop Entry]\nType=Application\nName=PDF Viewer\nExec=pdfview %f\n[Desktop Action new]\nExec=pdfview --new\n[Desktop Entry]\nExec=evil %f\n",
+            // Duplicate localized name: first wins here, last
+            // wins in other readers.
+            "[Desktop Entry]\nType=Application\nName=X\nName[de]=Sicher\nName[de]=Boese\nExec=x %f\n",
+            // Duplicate MimeType silently re-scopes the handler.
+            "[Desktop Entry]\nType=Application\nName=X\nExec=x %f\nMimeType=application/pdf;\nMimeType=text/html;\n",
+        ] {
+            assert!(parse_desktop_handler(text, "x").is_none(), "{text:?}");
+            assert!(
+                parse_desktop_handler_localized(text, "x", Some("de_DE")).is_none(),
+                "{text:?}"
+            );
+        }
+        // Legitimate shapes still parse: distinct localized
+        // names, an action group with its own Exec, and
+        // duplicate keys Crabby does not consume.
+        let ok = parse_desktop_handler_localized(
+            "[Desktop Entry]\nType=Application\nName=X\nName[de]=X DE\nName[fr]=X FR\nExec=x %f\nCategories=Office;\nCategories=Utility;\n[Desktop Action new]\nName=New\nExec=x --new\n",
+            "x",
+            Some("de_DE"),
+        )
+        .unwrap();
+        assert_eq!(ok.name, "X DE");
+        assert_eq!(ok.exec, "x %f");
+    }
+
+    #[test]
+    fn parse_desktop_handler_unescapes_string_values() {
+        // Desktop Entry string values escape space/backslash as
+        // `\s` / `\\`; that layer is undone before the Exec
+        // quoting layer, so a quoted literal `$` is written
+        // `\\$` in the file and a quoted literal backslash is
+        // written `\\\\`.
+        let text = "[Desktop Entry]\nType=Application\n\
+            Name=PDF\\sViewer\nName[de]=PDF\\sBetrachter\n\
+            Exec=app \"--price=\\\\$5\" \"a\\\\\\\\b\" %f\n\
+            Icon=/opt/my\\sapps/icon\\\\name.png\n\
+            TryExec=/opt/my\\sapps/view\n\
+            MimeType=text/plain;application/x-foo\\;bar;\n";
+        let parsed = parse_desktop_handler(text, "x").unwrap();
+        assert_eq!(parsed.name, "PDF Viewer");
+        let german = parse_desktop_handler_localized(text, "x", Some("de_DE")).unwrap();
+        assert_eq!(german.name, "PDF Betrachter");
+        assert_eq!(parsed.icon.as_deref(), Some("/opt/my apps/icon\\name.png"));
+        assert_eq!(parsed.try_exec.as_deref(), Some("/opt/my apps/view"));
+        assert_eq!(
+            parsed.mime_types,
+            vec![
+                "text/plain".to_string(),
+                "application/x-foo;bar".to_string()
+            ]
+        );
+        let plan = build_launch_plan(&parsed, &[PathBuf::from("/tmp/x.pdf")]).unwrap();
+        assert_eq!(
+            plan.commands[0],
+            vec!["app", "--price=$5", "a\\b", "/tmp/x.pdf"]
+        );
+        // A doubled backslash outside quotes is one literal
+        // backslash in the program path.
+        let wine = parse_desktop_handler(
+            "[Desktop Entry]\nType=Application\nName=W\nExec=/opt/wine\\\\app %f\n",
+            "w",
+        )
+        .unwrap();
+        assert_eq!(wine.program().as_deref(), Some("/opt/wine\\app"));
+        // Unknown escapes are not string escapes: keep both
+        // characters rather than guessing.
+        let odd = parse_desktop_handler(
+            "[Desktop Entry]\nType=Application\nName=Foo\\qBar\nExec=x %f\n",
+            "odd",
+        )
+        .unwrap();
+        assert_eq!(odd.name, "Foo\\qBar");
+        // A name that is only an escaped space is no name.
+        assert!(parse_desktop_handler(
+            "[Desktop Entry]\nType=Application\nName=\\s\nExec=x %f\n",
+            "blank"
+        )
+        .is_none());
     }
 
     #[test]
@@ -3563,5 +3874,77 @@ Exec=pdfview --new
             ),
             OpenDecision::SystemDefault { .. }
         ));
+    }
+
+    #[test]
+    fn xdg_handler_and_mimeapps_dirs_ignore_relative_paths() {
+        // Basedir spec: every XDG path must be absolute; a
+        // relative one is invalid and ignored. Honouring it
+        // would scan a cwd-relative `applications/` directory
+        // for `Exec=` handlers (or read a cwd-relative
+        // `mimeapps.list`), and an empty/relative
+        // `XDG_DATA_HOME` must not suppress the HOME fallback.
+        #[cfg(not(windows))]
+        let (home, data, config, share) = ("/home/u", "/data", "/cfg", "/opt/share");
+        #[cfg(windows)]
+        let (home, data, config, share) = ("C:/Users/u", "C:/data", "C:/cfg", "//server/share");
+        let home_apps = Path::new(home).join(".local/share/applications");
+        let share_apps = Path::new(share).join("applications");
+        for bad_data_home in [Some("relative/data"), Some("")] {
+            assert_eq!(
+                desktop_handler_dirs_with(bad_data_home, Some(home), Some(share)),
+                vec![home_apps.clone(), share_apps.clone()],
+                "{bad_data_home:?}"
+            );
+        }
+        // An absolute XDG_DATA_HOME wins; unset XDG_DATA_DIRS
+        // keeps the spec defaults.
+        assert_eq!(
+            desktop_handler_dirs_with(Some(data), Some(home), None),
+            vec![
+                Path::new(data).join("applications"),
+                PathBuf::from("/usr/local/share/applications"),
+                PathBuf::from("/usr/share/applications"),
+            ]
+        );
+        // Relative XDG_DATA_DIRS entries are dropped, not
+        // resolved against the cwd; empty means the defaults.
+        let mixed = format!("relative:{share}:./x");
+        assert_eq!(
+            desktop_handler_dirs_with(None, None, Some(&mixed)),
+            vec![share_apps.clone()]
+        );
+        assert_eq!(
+            desktop_handler_dirs_with(None, None, Some("")),
+            vec![
+                PathBuf::from("/usr/local/share/applications"),
+                PathBuf::from("/usr/share/applications"),
+            ]
+        );
+        // A relative HOME is never a handler source either.
+        assert_eq!(
+            desktop_handler_dirs_with(None, Some("relative/home"), Some(share)),
+            vec![share_apps]
+        );
+        // mimeapps.list lookup mirrors the same rules.
+        for bad_config_home in [Some("relative/cfg"), Some("")] {
+            assert_eq!(
+                mimeapps_dirs_with(bad_config_home, Some(home), Some(share)),
+                vec![
+                    Path::new(home).join(".config"),
+                    home_apps.clone(),
+                    PathBuf::from(share),
+                ],
+                "{bad_config_home:?}"
+            );
+        }
+        assert_eq!(
+            mimeapps_dirs_with(Some(config), Some(home), Some("")),
+            vec![PathBuf::from(config), PathBuf::from("/etc/xdg")]
+        );
+        assert_eq!(
+            mimeapps_dirs_with(None, Some("relative/home"), Some("relative/xdg")),
+            Vec::<PathBuf>::new()
+        );
     }
 }
