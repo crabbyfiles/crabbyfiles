@@ -37,6 +37,61 @@ pub const MAX_EWMH_WINDOWS: usize = 1024;
 /// Cap on `_NET_WM_STATE` atoms resolved per window (each
 /// is an XGetAtomName round-trip).
 pub const MAX_STATE_ATOMS: usize = 64;
+/// Cap on `_NET_WM_STATE` values scanned per window for
+/// the flag set / atom names. A real state list holds a
+/// handful of atoms; a longer list is corrupt/hostile and
+/// its tail establishes nothing.
+pub const MAX_STATE_VALUES: usize = 1024;
+/// Cap on one property read (accumulated across chunks);
+/// a hostile/buggy WM must not make us allocate unbounded
+/// memory, including by mutating the property between
+/// chunks so every chunk promises a fresh tail.
+pub const MAX_PROP_BYTES: usize = 1 << 20;
+/// Cap on chunks per property read. Each request asks for
+/// 64 KiB, so a stable property at the byte cap needs 16
+/// chunks; 64 leaves headroom for short reads while a
+/// property that keeps shifting under the offset (never
+/// converging) is refused instead of looped on.
+pub const MAX_PROP_CHUNKS: usize = 64;
+/// Aggregate property-payload budget for one snapshot
+/// (root + every window). Per-property caps alone allow
+/// ~1024 windows x ~9 properties x 1 MiB of reading; past
+/// this budget the snapshot refuses whole (`supported:
+/// false`, no windows) rather than serving a partial list
+/// that sync would treat as the WM's truth and delete the
+/// unmentioned windows.
+pub const MAX_SNAPSHOT_PROP_BYTES: usize = 16 << 20;
+/// Aggregate `XGetAtomName` budget for `_NET_WM_STATE`
+/// names in one snapshot (display only; flags come from
+/// the atom set and are unaffected when names run out).
+pub const MAX_SNAPSHOT_STATE_NAMES: usize = 4096;
+
+/// Whether one more property chunk may be accumulated:
+/// the chunk count, the accumulated wire bytes, and the
+/// promised tail (`bytes_after`) must all stay inside the
+/// caps. Checking only `chunk + bytes_after` per chunk
+/// (the old rule) let a mutating property accumulate
+/// without limit, each chunk re-promising a bounded tail.
+pub fn prop_chunk_ok(
+    chunks_so_far: usize,
+    accumulated_bytes: usize,
+    chunk_bytes: usize,
+    bytes_after: usize,
+) -> bool {
+    chunks_so_far < MAX_PROP_CHUNKS
+        && accumulated_bytes
+            .checked_add(chunk_bytes)
+            .and_then(|total| total.checked_add(bytes_after))
+            .is_some_and(|total| total <= MAX_PROP_BYTES)
+}
+
+/// The `_NET_WM_STATE` flag set: at most
+/// [`MAX_STATE_VALUES`] values, set-ified once so each
+/// flag check is O(1) instead of a linear scan of a
+/// client-controlled list per flag.
+pub fn state_flag_set(values: &[u64]) -> std::collections::HashSet<u64> {
+    values.iter().take(MAX_STATE_VALUES).copied().collect()
+}
 
 /// One real window as published by the X11 window manager.
 #[derive(Clone, Debug, PartialEq)]
@@ -65,6 +120,11 @@ pub struct EwmhWindow {
     pub urgent: bool,
     /// Raw `_NET_WM_STATE` atom names, for honest display.
     pub state_atoms: Vec<String>,
+    /// ICCCM `WM_STATE` first value when recorded and
+    /// plausible: 0 = WithdrawnState, 1 = NormalState,
+    /// 3 = IconicState. `None` = absent/corrupt, which
+    /// establishes nothing either way.
+    pub wm_state: Option<u32>,
 }
 
 /// A point-in-time EWMH readout of one X screen.
@@ -162,18 +222,33 @@ pub fn merge_client_lists(stacking: Option<&[u32]>, plain: Option<&[u32]>) -> Ve
     out
 }
 
-/// Whether an EWMH WM answered. `_NET_SUPPORTED` counts
-/// only as a format-32 atom list containing at least one
-/// plausible atom (nonzero, within the 32-bit atom
-/// space): a format-16 property or `[0]` alone is not a
-/// window manager. A present client list (either
-/// property, format-32) also counts.
+/// Whether an EWMH WM answered. Evidence, any one of:
+/// `_NET_SUPPORTED` as a format-32 atom list containing
+/// at least one plausible atom (nonzero, within the
+/// 32-bit atom space); a client list (either property)
+/// naming at least one nonzero window; or a nonzero
+/// `_NET_ACTIVE_WINDOW`. A present-but-empty client list
+/// (or `[0]`) is **not** proof of a WM: any client can
+/// plant an empty root property on a bare X server, and
+/// treating it as a WM made sync delete every model
+/// window against an empty "truth". A real WM with no
+/// windows still publishes `_NET_SUPPORTED`.
 pub fn ewmh_supported(
     supported: Option<(i32, &[u64])>,
-    plain_present: bool,
-    stacking_present: bool,
+    plain: Option<&[u32]>,
+    stacking: Option<&[u32]>,
+    active_window: Option<u64>,
 ) -> bool {
-    if plain_present || stacking_present {
+    if active_window.is_some_and(|id| id != 0) {
+        return true;
+    }
+    // Bounded scans: a plausible atom / nonzero id past
+    // the cap is not needed as evidence.
+    let list_evidence = [plain, stacking]
+        .into_iter()
+        .flatten()
+        .any(|list| list.iter().take(MAX_EWMH_WINDOWS).any(|id| *id != 0));
+    if list_evidence {
         return true;
     }
     match supported {
@@ -303,7 +378,9 @@ pub fn parse_workareas(values: &[u32]) -> Vec<Geo> {
     // A trailing partial quad is dropped (it shifts
     // nothing); an invalid complete quad refuses all.
     let mut out = Vec::new();
-    for q in values.chunks_exact(4) {
+    // At most 64 desktops exist in this model; quads past
+    // that are never scanned or stored.
+    for q in values.chunks_exact(4).take(64) {
         let (Ok(x), Ok(y), Ok(w), Ok(h)) = (
             i32::try_from(q[0]),
             i32::try_from(q[1]),
@@ -416,11 +493,21 @@ pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
                 break;
             }
         }
-        for (i, name) in snap.desktop_names.iter().enumerate().take(count) {
+        // Cap the forged-names scan at the model workspace
+        // cap (a forged count/names vec must not make sync
+        // walk it), and cap each name before the trim scan
+        // / rename clone.
+        for (i, name) in snap
+            .desktop_names
+            .iter()
+            .enumerate()
+            .take(count.min(crate::model::MAX_WORKSPACES))
+        {
             if let Some(ws) = wm.workspaces.get(i) {
                 let id = ws.id;
-                if !name.trim().is_empty() {
-                    let _ = wm.rename_workspace(id, name);
+                let capped: String = name.chars().take(256).collect();
+                if !capped.trim().is_empty() {
+                    let _ = wm.rename_workspace(id, &capped);
                 }
             }
         }
@@ -502,14 +589,18 @@ pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
             let _ = wm.close_window(win.id);
             continue;
         }
+        // Clone title/app capped + sanitised: a forged
+        // snapshot's megabyte strings must not be cloned
+        // into the model (upsert sanitises again, bounded).
+        let title = crate::shell::sanitize_display_text(&win.title, 256);
         wm.upsert_external_window(crate::model::ExternalWindow {
             id: win.id,
-            title: if win.title.is_empty() {
+            title: if title.is_empty() {
                 "(untitled)".to_string()
             } else {
-                win.title.clone()
+                title
             },
-            app: win.app.clone(),
+            app: crate::shell::sanitize_display_text(&win.app, 128),
             workspace: ws_id,
             monitor,
             rect: win.rect,
@@ -632,9 +723,6 @@ pub(crate) mod linux {
     const XA_WM_CLASS: Atom = 67;
     const ANY_PROPERTY_TYPE: Atom = 0;
     const SUCCESS: c_int = 0;
-    /// Cap one property read; a hostile/buggy WM must not make
-    /// us allocate unbounded memory.
-    const MAX_PROP_BYTES: usize = 1 << 20;
 
     #[repr(C)]
     pub(crate) struct XErrorEvent {
@@ -738,6 +826,9 @@ pub(crate) mod linux {
         dpy: *mut Display,
         root: Xid,
         previous_handler: ErrorHandler,
+        /// Total property payload bytes read on this
+        /// connection, for the snapshot aggregate budget.
+        prop_bytes: std::cell::Cell<usize>,
     }
 
     impl Drop for Conn {
@@ -788,6 +879,12 @@ pub(crate) mod linux {
             // instead of returning a partial value as if
             // complete.
             let mut pinned: Option<(u64, c_int)> = None;
+            // Accumulated across chunks: a property mutated
+            // between chunks must not re-promise a fresh
+            // bounded tail forever (non-termination /
+            // unbounded accumulation).
+            let mut accumulated_bytes: usize = 0;
+            let mut chunks: usize = 0;
             loop {
                 let mut actual_type: Atom = 0;
                 let mut actual_format: c_int = 0;
@@ -827,22 +924,35 @@ pub(crate) mod linux {
                     }
                 };
                 let n = nitems as usize;
-                // Refuse an oversized property up front
-                // rather than after allocating it.
                 let item_bytes = match actual_format {
                     8 => 1usize,
                     16 => 2,
                     _ => 4,
                 };
-                if n.checked_mul(item_bytes)
-                    .and_then(|b| b.checked_add(bytes_after as usize))
-                    .is_none_or(|total| total > MAX_PROP_BYTES)
+                let chunk_bytes = n.saturating_mul(item_bytes);
+                // Aggregate accounting counts even a refused
+                // chunk: the reading work already happened.
+                self.prop_bytes
+                    .set(self.prop_bytes.get().saturating_add(chunk_bytes));
+                // Refuse before accumulating past the caps:
+                // chunk count, accumulated bytes/values, and
+                // the promised tail all bounded together.
+                let values_ok = actual_format == 8
+                    || values
+                        .len()
+                        .checked_add(n)
+                        .is_some_and(|total| total <= MAX_PROP_BYTES);
+                if !values_ok
+                    || (n > 0 && prop.is_null())
+                    || !prop_chunk_ok(chunks, accumulated_bytes, chunk_bytes, bytes_after as usize)
                 {
                     if !prop.is_null() {
                         unsafe { XFree(prop.cast()) };
                     }
                     return None;
                 }
+                chunks += 1;
+                accumulated_bytes += chunk_bytes;
                 if !prop.is_null() && n > 0 {
                     unsafe {
                         match actual_format {
@@ -980,6 +1090,7 @@ pub(crate) mod linux {
             dpy,
             root,
             previous_handler,
+            prop_bytes: std::cell::Cell::new(0),
         };
         Ok((conn, display_name))
     }
@@ -991,12 +1102,18 @@ pub(crate) mod linux {
         let stacking = conn.cardinals_prop(root, "_NET_CLIENT_LIST_STACKING");
         let plain = conn.cardinals_prop(root, "_NET_CLIENT_LIST");
         let client_ids = merge_client_lists(stacking.as_deref(), plain.as_deref());
+        let active_window = conn
+            .cardinals_prop(root, "_NET_ACTIVE_WINDOW")
+            .and_then(|v| v.first().copied())
+            .map(u64::from)
+            .filter(|id| *id != 0);
         let supported = ewmh_supported(
             supported_prop
                 .as_ref()
                 .map(|(format, _, values)| (*format, values.as_slice())),
-            plain.is_some(),
-            stacking.is_some(),
+            plain.as_deref(),
+            stacking.as_deref(),
+            active_window,
         );
 
         let desktop_count = desktop_count_of(
@@ -1019,11 +1136,6 @@ pub(crate) mod linux {
             .cardinals_prop(root, "_NET_WORKAREA")
             .map(|v| parse_workareas(&v))
             .unwrap_or_default();
-        let active_window = conn
-            .cardinals_prop(root, "_NET_ACTIVE_WINDOW")
-            .and_then(|v| v.first().copied())
-            .map(u64::from)
-            .filter(|id| *id != 0);
         // Trust the WM name only when the check window's
         // own _NET_SUPPORTING_WM_CHECK points back at
         // itself; otherwise any client could plant a name.
@@ -1049,8 +1161,21 @@ pub(crate) mod linux {
         let demands = state_atom("_NET_WM_STATE_DEMANDS_ATTENTION");
         let wm_state_atom = state_atom("WM_STATE");
 
+        // Aggregate budget: checked before each window (and
+        // after the root reads, via the first check / the
+        // empty-list case below). Past it, refuse whole:
+        // `supported: false` + no windows, so sync/control/
+        // foreground treat it as no readout instead of a
+        // partial truth. Overshoot is at most one window's
+        // capped properties.
+        let mut budget_exceeded = conn.prop_bytes.get() > MAX_SNAPSHOT_PROP_BYTES;
+        let mut state_names_left = MAX_SNAPSHOT_STATE_NAMES;
         let mut windows = Vec::new();
         for id in client_ids {
+            if conn.prop_bytes.get() > MAX_SNAPSHOT_PROP_BYTES {
+                budget_exceeded = true;
+                break;
+            }
             let win = id as Xid;
             let title = conn
                 .text_prop(win, "_NET_WM_NAME")
@@ -1076,21 +1201,40 @@ pub(crate) mod linux {
                 Some((32, _, v)) => v,
                 _ => Vec::new(),
             };
-            let has = |a: Atom| a != 0 && state_values.contains(&(a as u64));
-            // ICCCM WM_STATE: 3 = IconicState (minimized).
-            let iconic = match conn.prop(win, wm_state_atom) {
-                Some((32, _, v)) => v.first().copied() == Some(3),
-                _ => false,
+            // Capped + set-ified once; flag checks are O(1),
+            // never linear scans of the raw list per flag.
+            let state_set = state_flag_set(&state_values);
+            let has = |a: Atom| a != 0 && state_set.contains(&(a as u64));
+            // ICCCM WM_STATE: 0 = Withdrawn, 1 = Normal,
+            // 3 = Iconic (minimized). Anything else (or a
+            // non-format-32 reply) is corrupt/absent: None.
+            let wm_state = match conn.prop(win, wm_state_atom) {
+                Some((32, _, v)) => v
+                    .first()
+                    .copied()
+                    .filter(|state| matches!(state, 0 | 1 | 3))
+                    .map(|state| state as u32),
+                _ => None,
             };
+            let iconic = wm_state == Some(3);
             let mut seen_atoms = std::collections::HashSet::new();
-            let state_atoms = state_values
+            // Charge attempts, not just successes: a list of
+            // unresolvable atoms must not buy unlimited
+            // XGetAtomName round-trips.
+            let mut name_attempts = 0usize;
+            let state_atoms: Vec<String> = state_values
                 .iter()
+                .take(MAX_STATE_VALUES)
                 .filter(|a| **a != 0 && **a <= u64::from(u32::MAX))
                 .filter(|a| seen_atoms.insert(**a))
-                .take(MAX_STATE_ATOMS)
-                .filter_map(|a| conn.atom_name(*a as Atom))
+                .take(MAX_STATE_ATOMS.min(state_names_left))
+                .filter_map(|a| {
+                    name_attempts += 1;
+                    conn.atom_name(*a as Atom)
+                })
                 .map(|n| clean_prop_text(n.as_bytes(), 64))
                 .collect();
+            state_names_left = state_names_left.saturating_sub(name_attempts);
             windows.push(EwmhWindow {
                 id,
                 title,
@@ -1105,9 +1249,24 @@ pub(crate) mod linux {
                 always_on_top: has(above),
                 urgent: has(demands),
                 state_atoms,
+                wm_state,
             });
         }
 
+        if budget_exceeded || conn.prop_bytes.get() > MAX_SNAPSHOT_PROP_BYTES {
+            // Honest refusal, not a partial window list.
+            return EwmhSnapshot {
+                display: display_name.to_string(),
+                supported: false,
+                wm_name: None,
+                active_window: None,
+                current_desktop: None,
+                desktop_count: None,
+                desktop_names: Vec::new(),
+                workareas: Vec::new(),
+                windows: Vec::new(),
+            };
+        }
         EwmhSnapshot {
             display: display_name.to_string(),
             supported,
@@ -1168,6 +1327,7 @@ mod tests {
                     always_on_top: false,
                     urgent: true,
                     state_atoms: vec!["_NET_WM_STATE_DEMANDS_ATTENTION".into()],
+                    wm_state: None,
                 },
                 EwmhWindow {
                     id: 0x200,
@@ -1183,6 +1343,7 @@ mod tests {
                     always_on_top: false,
                     urgent: false,
                     state_atoms: vec![],
+                    wm_state: None,
                 },
                 EwmhWindow {
                     id: 0x300,
@@ -1198,6 +1359,7 @@ mod tests {
                     always_on_top: true,
                     urgent: false,
                     state_atoms: vec![],
+                    wm_state: None,
                 },
             ],
         }
@@ -1409,6 +1571,7 @@ mod proof13_tests {
                 always_on_top: false,
                 urgent: false,
                 state_atoms: vec![],
+                wm_state: None,
             }],
         };
         sync_into(&mut wm, &snap);
@@ -1447,6 +1610,7 @@ mod proof16_tests {
             always_on_top: false,
             urgent: false,
             state_atoms: vec![],
+            wm_state: None,
         };
         let snap = EwmhSnapshot {
             display: ":99".into(),
@@ -1492,6 +1656,7 @@ mod proof18_tests {
             always_on_top: false,
             urgent: false,
             state_atoms: Vec::new(),
+            wm_state: None,
         }
     }
 
@@ -1564,6 +1729,7 @@ mod proof20_tests {
                 always_on_top: false,
                 urgent: false,
                 state_atoms: Vec::new(),
+                wm_state: None,
             }
         }
         fn snap(windows: Vec<EwmhWindow>) -> EwmhSnapshot {
@@ -1623,6 +1789,7 @@ mod proof22_tests {
                 always_on_top: false,
                 urgent: false,
                 state_atoms: vec![],
+                wm_state: None,
             }],
         };
         sync_into(&mut wm, &snap);
@@ -1711,6 +1878,7 @@ mod wm3_tests {
             always_on_top: false,
             urgent: false,
             state_atoms: Vec::new(),
+            wm_state: None,
         }
     }
 
@@ -1748,15 +1916,56 @@ mod wm3_tests {
     #[test]
     fn supported_needs_format32_plausible_atoms_or_client_list() {
         // Format-16 / [0] / empty alone: not supported.
-        assert!(!ewmh_supported(Some((16, &[5])), false, false));
-        assert!(!ewmh_supported(Some((32, &[0])), false, false));
-        assert!(!ewmh_supported(Some((32, &[])), false, false));
-        assert!(!ewmh_supported(None, false, false));
-        assert!(!ewmh_supported(Some((8, &[5])), false, false));
+        assert!(!ewmh_supported(Some((16, &[5])), None, None, None));
+        assert!(!ewmh_supported(Some((32, &[0])), None, None, None));
+        assert!(!ewmh_supported(Some((32, &[])), None, None, None));
+        assert!(!ewmh_supported(None, None, None, None));
+        assert!(!ewmh_supported(Some((8, &[5])), None, None, None));
         // Plausible format-32 atoms, or a client list.
-        assert!(ewmh_supported(Some((32, &[0, 5])), false, false));
-        assert!(ewmh_supported(None, true, false));
-        assert!(ewmh_supported(Some((16, &[5])), false, true));
+        assert!(ewmh_supported(Some((32, &[0, 5])), None, None, None));
+        assert!(ewmh_supported(None, Some(&[7]), None, None));
+        assert!(ewmh_supported(Some((16, &[5])), None, Some(&[7]), None));
+    }
+
+    #[test]
+    fn empty_client_list_is_not_proof_of_a_wm() {
+        // Present-but-empty (or all-zero) lists alone: a
+        // planted root property on a bare server.
+        assert!(!ewmh_supported(None, Some(&[]), None, None));
+        assert!(!ewmh_supported(None, None, Some(&[]), None));
+        assert!(!ewmh_supported(None, Some(&[0, 0]), Some(&[0]), None));
+        assert!(!ewmh_supported(None, Some(&[]), Some(&[]), Some(0)));
+        // Empty list + supported atoms / active window: a
+        // real WM with no windows.
+        assert!(ewmh_supported(Some((32, &[5])), Some(&[]), None, None));
+        assert!(ewmh_supported(None, Some(&[]), None, Some(0x200)));
+    }
+
+    #[test]
+    fn prop_chunks_cap_accumulation_and_iterations() {
+        // Stable property at the cap, in 64 KiB chunks.
+        assert!(prop_chunk_ok(0, 0, 65_536, MAX_PROP_BYTES - 65_536));
+        assert!(prop_chunk_ok(15, MAX_PROP_BYTES - 65_536, 65_536, 0));
+        // Mutating property: each chunk re-promises a tail
+        // that fit on its own, but accumulated + chunk +
+        // tail past the cap refuses.
+        assert!(!prop_chunk_ok(1, 65_536, 65_536, MAX_PROP_BYTES - 65_536));
+        assert!(!prop_chunk_ok(0, 0, MAX_PROP_BYTES + 1, 0));
+        assert!(!prop_chunk_ok(0, usize::MAX, 1, 0));
+        // Iteration cap: tiny chunks cannot loop forever
+        // under the byte cap.
+        assert!(prop_chunk_ok(MAX_PROP_CHUNKS - 1, 0, 4, 4));
+        assert!(!prop_chunk_ok(MAX_PROP_CHUNKS, 0, 4, 4));
+    }
+
+    #[test]
+    fn state_flag_set_caps_scan() {
+        let mut values = vec![7u64; MAX_STATE_VALUES];
+        values.push(9);
+        let set = state_flag_set(&values);
+        assert!(set.contains(&7));
+        assert!(!set.contains(&9), "tail past the cap establishes nothing");
+        assert_eq!(state_flag_set(&[1, 1, 2]).len(), 2);
     }
 
     #[test]
@@ -1814,5 +2023,29 @@ mod wm3_tests {
         assert!(area.w <= 65_536 && area.h <= 65_536);
         // Implausible workarea origins refuse the property.
         assert!(parse_workareas(&[70_000, 0, 1920, 1040]).is_empty());
+    }
+
+    #[test]
+    fn sync_caps_forged_names_and_title_app_clones() {
+        let mut w = win(101, Some(0), false);
+        w.title = "T".repeat(100_000);
+        w.app = "A".repeat(100_000);
+        let mut s = snap(vec![w]);
+        s.desktop_count = Some(usize::MAX);
+        s.desktop_names = (0..5000).map(|i| format!("Desk{i}")).collect();
+        let mut wm = Wm::new();
+        sync_into(&mut wm, &s);
+        assert!(wm.workspaces.len() <= crate::model::MAX_WORKSPACES);
+        let imported = wm.window(101).unwrap();
+        assert!(
+            imported.title.chars().count() <= 257,
+            "{}",
+            imported.title.len()
+        );
+        assert!(
+            imported.app.chars().count() <= 129,
+            "{}",
+            imported.app.len()
+        );
     }
 }

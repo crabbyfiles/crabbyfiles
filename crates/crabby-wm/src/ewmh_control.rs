@@ -29,7 +29,7 @@
 //! Timestamps are 0 (CurrentTime); some WMs use them for focus
 //! stealing prevention, and 0 is the honest "no user-time known".
 
-use crate::ewmh::EwmhSnapshot;
+use crate::ewmh::{EwmhSnapshot, MAX_EWMH_WINDOWS};
 use crate::model::Geo;
 
 /// Capabilities, all off by default. See module docs.
@@ -317,8 +317,23 @@ pub fn plan(
         if !snap.supported {
             return Err(format!(
                 "no EWMH window manager on {} (bare X server); refusing to send control messages",
-                snap.display
+                crate::shell::sanitize_display_text(&snap.display, 64)
             ));
+        }
+        // Forged-snapshot caps before any scan: an oversized
+        // window list is refused, and duplicate ids are
+        // ambiguous identity evidence (which twin would the
+        // message hit?) — refuse whole, like sync does.
+        if snap.windows.len() > MAX_EWMH_WINDOWS {
+            return Err("snapshot exceeds the EWMH window cap; refusing".into());
+        }
+        {
+            let mut seen = std::collections::HashSet::new();
+            if snap.windows.iter().any(|w| !seen.insert(w.id)) {
+                return Err(
+                    "snapshot contains duplicate window ids; refusing ambiguous target".into(),
+                );
+            }
         }
         if let Some(window) = req.window() {
             if !snap.windows.iter().any(|w| w.id == window) {
@@ -470,7 +485,12 @@ pub fn check_supported_atoms(
     let Some(names) = supported_names.filter(|n| !n.is_empty()) else {
         return Ok(());
     };
-    let has = |atom: &str| names.iter().any(|n| n == atom);
+    // Cap + set-ify before scanning: a forged list must
+    // not make each atom check a linear scan, and an atom
+    // past the cap is simply not advertised evidence.
+    let advertised: std::collections::HashSet<&str> =
+        names.iter().take(1024).map(String::as_str).collect();
+    let has = |atom: &str| advertised.contains(atom);
     if planned.message_type != "WM_CHANGE_STATE" && !has(planned.message_type) {
         return Err(format!(
             "window manager does not advertise {} in _NET_SUPPORTED; refusing",
@@ -493,6 +513,12 @@ pub fn check_supported_atoms(
 /// reading must still match it — an id recycled by a
 /// different app between snapshot and send must not
 /// receive the request (close above all).
+///
+/// Close is stricter: when the snapshot recorded
+/// *neither* class nor pid there is no identity evidence
+/// to revalidate against, so presence in the list alone
+/// never authorises closing a window that may have been
+/// recycled. Non-close requests keep presence-only.
 pub fn check_target_identity(
     window: u64,
     fresh_client_ids: &[u64],
@@ -500,7 +526,17 @@ pub fn check_target_identity(
     fresh_app: &str,
     snapshot_pid: Option<u32>,
     fresh_pid: Option<u32>,
+    close: bool,
 ) -> Result<(), String> {
+    if fresh_client_ids.len() > MAX_EWMH_WINDOWS {
+        return Err("fresh client list exceeds the EWMH window cap; refusing".into());
+    }
+    if close && snapshot_app.is_empty() && snapshot_pid.is_none() {
+        return Err(format!(
+            "window 0x{window:x} has no recorded WM_CLASS or _NET_WM_PID to \
+             revalidate a close against; refusing"
+        ));
+    }
     if !fresh_client_ids.contains(&window) {
         return Err(format!(
             "window 0x{window:x} is no longer in the EWMH client list; refusing"
@@ -787,6 +823,7 @@ mod linux {
                 &fresh_app,
                 snapshot_window.and_then(|w| w.pid),
                 fresh_pid,
+                matches!(req, ControlRequest::Close { .. }),
             )?;
         }
         // Intern message/state atoms (creating them is
@@ -900,6 +937,7 @@ mod tests {
                 always_on_top: false,
                 urgent: false,
                 state_atoms: vec![],
+                wm_state: None,
             }],
         }
     }
@@ -1346,6 +1384,7 @@ mod wm3_tests {
                 always_on_top: false,
                 urgent: false,
                 state_atoms: vec![],
+                wm_state: None,
             }],
         }
     }
@@ -1443,11 +1482,15 @@ mod wm3_tests {
             "CrabbyFiles",
             "CrabbyFiles",
             Some(42),
-            Some(42)
+            Some(42),
+            true
         )
         .is_ok());
         // Vanished from the client list.
-        assert!(check_target_identity(0x200, &[0x300], "CrabbyFiles", "", Some(42), None).is_err());
+        assert!(
+            check_target_identity(0x200, &[0x300], "CrabbyFiles", "", Some(42), None, false)
+                .is_err()
+        );
         // Id recycled by another app / pid.
         assert!(check_target_identity(
             0x200,
@@ -1455,7 +1498,8 @@ mod wm3_tests {
             "CrabbyFiles",
             "Firefox",
             Some(42),
-            Some(42)
+            Some(42),
+            true
         )
         .is_err());
         assert!(check_target_identity(
@@ -1464,10 +1508,65 @@ mod wm3_tests {
             "CrabbyFiles",
             "CrabbyFiles",
             Some(42),
-            Some(99)
+            Some(99),
+            true
         )
         .is_err());
-        // No snapshot identity recorded: presence is enough.
-        assert!(check_target_identity(0x200, &[0x200], "", "Anything", None, None).is_ok());
+        // No snapshot identity recorded: presence is enough
+        // for a non-close request, never for close.
+        assert!(check_target_identity(0x200, &[0x200], "", "Anything", None, None, false).is_ok());
+        assert!(check_target_identity(0x200, &[0x200], "", "Anything", None, None, true).is_err());
+        assert!(check_target_identity(0x200, &[0x200], "", "", None, Some(42), true).is_err());
+        // One recorded identity that still matches is enough
+        // to close: class-only, and pid-only.
+        assert!(check_target_identity(
+            0x200,
+            &[0x200],
+            "CrabbyFiles",
+            "CrabbyFiles",
+            None,
+            None,
+            true
+        )
+        .is_ok());
+        assert!(
+            check_target_identity(0x200, &[0x200], "", "Anything", Some(42), Some(42), true)
+                .is_ok()
+        );
+        // Oversized fresh list refuses before scanning.
+        let flood = vec![0x200u64; MAX_EWMH_WINDOWS + 1];
+        assert!(check_target_identity(
+            0x200,
+            &flood,
+            "CrabbyFiles",
+            "CrabbyFiles",
+            None,
+            None,
+            false
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn plan_refuses_duplicate_and_oversized_snapshot_windows() {
+        let gate = ControlGate::parse("all,close").unwrap();
+        let req = ControlRequest::Activate { window: 0x200 };
+        let mut dup = snap();
+        dup.windows.push(dup.windows[0].clone());
+        assert!(plan(&req, &gate, false, Some(&dup))
+            .unwrap_err()
+            .contains("duplicate"));
+        let mut flood = snap();
+        let template = flood.windows[0].clone();
+        flood.windows = (0..=MAX_EWMH_WINDOWS)
+            .map(|i| {
+                let mut w = template.clone();
+                w.id = 0x1000 + i as u64;
+                w
+            })
+            .collect();
+        assert!(plan(&req, &gate, false, Some(&flood))
+            .unwrap_err()
+            .contains("cap"));
     }
 }

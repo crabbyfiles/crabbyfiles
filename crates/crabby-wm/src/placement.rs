@@ -445,16 +445,31 @@ pub fn smart_place(area: Geo, w: i32, h: i32, existing: &[Geo]) -> Geo {
 }
 
 /// Collect the occupying rects for a placement request from
-/// the model: visible, non-minimized windows on `workspace`
-/// (sticky windows included), excluding `exclude` (the
-/// window being placed, when re-placing).
+/// the model: windows *visible on* `workspace` — the
+/// window's monitor shows `workspace`, the window belongs
+/// to it (or is sticky, so it shows there too), and it is
+/// not minimized — excluding `exclude` (the window being
+/// placed, when re-placing). A workspace no monitor shows
+/// has no visible occupants and yields nothing; a window
+/// assigned to `workspace` but sitting on a monitor showing
+/// something else does not occupy this workspace's area,
+/// and neither does a sticky window on another monitor.
+/// Duplicate window ids occupy once; rects are sanitised.
 pub fn occupying_rects(wm: &Wm, workspace: u64, exclude: Option<u64>) -> Vec<Geo> {
+    // First monitor record wins for a duplicated id, as in
+    // the model's own visibility checks.
+    let mut shown: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+    for m in &wm.monitors {
+        shown.entry(m.id).or_insert(m.workspace);
+    }
+    let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
     wm.windows
         .iter()
-        .filter(|w| Some(w.id) != exclude)
+        .filter(|w| Some(w.id) != exclude && seen.insert(w.id))
         .filter(|w| w.workspace == workspace || w.sticky)
         .filter(|w| w.state != WindowState::Minimized)
-        .map(|w| w.rect)
+        .filter(|w| shown.get(&w.monitor) == Some(&workspace))
+        .map(|w| w.rect.sanitized())
         .collect()
 }
 
@@ -732,7 +747,9 @@ pub fn focus_decision(
 /// goes away: most-recently-used visible, non-minimized
 /// window on the same workspace (sticky counts), else any
 /// visible window, else none. `mru` is front = most recent,
-/// matching `Wm::mru`.
+/// matching `Wm::mru`. With no MRU candidate the stacking
+/// order decides, topmost (`z_order` back) first, with the
+/// same same-workspace preference.
 pub fn focus_fallback(wm: &Wm, closing: u64) -> Option<u64> {
     // Index once: a window+monitor lookup per MRU entry
     // (twice) was quadratic.
@@ -774,11 +791,29 @@ pub fn focus_fallback(wm: &Wm, closing: u64) -> Option<u64> {
     if any.is_some() {
         return any;
     }
-    wm.z_order
-        .iter()
-        .filter_map(|id| by_id.get(id).copied())
-        .find(|w| usable(w))
-        .map(|w| w.id)
+    // No MRU candidate: fall back to stacking order,
+    // topmost first (`z_order` back = topmost, so walk it
+    // in reverse), still preferring the closing window's
+    // workspace over a merely visible window elsewhere.
+    // Duplicated z-order entries count once.
+    let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut any: Option<u64> = None;
+    for id in wm.z_order.iter().rev() {
+        if !seen.insert(*id) {
+            continue;
+        }
+        if let Some(w) = by_id.get(id) {
+            if usable(w) {
+                if Some(w.workspace) == closing_ws || w.sticky {
+                    return Some(w.id);
+                }
+                if any.is_none() {
+                    any = Some(w.id);
+                }
+            }
+        }
+    }
+    any
 }
 
 #[cfg(test)]
@@ -1171,5 +1206,89 @@ mod wm3_tests {
             .unwrap();
         wm.mru = vec![focused, focused, 999_999, other, other];
         assert_eq!(focus_fallback(&wm, focused), Some(other));
+    }
+}
+
+#[cfg(test)]
+mod wm4_tests {
+    use super::*;
+    use crate::model::demo_wm;
+
+    #[test]
+    fn wm4_focus_fallback_z_order_topmost_same_workspace_first() {
+        let mut wm = demo_wm();
+        // Visible windows: ws1 on primary, ws2 on second.
+        let ws1: Vec<u64> = wm
+            .windows
+            .iter()
+            .filter(|w| w.workspace == wm.workspaces[0].id && w.state != WindowState::Minimized)
+            .map(|w| w.id)
+            .collect();
+        let ws2: Vec<u64> = wm
+            .windows
+            .iter()
+            .filter(|w| w.workspace == wm.workspaces[1].id)
+            .map(|w| w.id)
+            .collect();
+        assert!(ws1.len() >= 3 && !ws2.is_empty());
+        let closing = ws1[0];
+        // No MRU candidates: z-order decides. A ws2 window
+        // sits topmost overall, but same-workspace wins;
+        // within ws1 the topmost (back of z_order) wins,
+        // not the bottom-most the old front scan picked.
+        wm.mru = vec![closing];
+        wm.z_order = vec![ws1[1], ws1[2], ws2[0]];
+        assert_eq!(focus_fallback(&wm, closing), Some(ws1[2]));
+        // No same-workspace candidate: topmost visible.
+        wm.z_order = vec![ws2[0], ws1[1]];
+        wm.window_mut(ws1[1]).unwrap().state = WindowState::Minimized;
+        assert_eq!(focus_fallback(&wm, closing), Some(ws2[0]));
+    }
+
+    #[test]
+    fn wm4_occupying_rects_visible_on_workspace_only() {
+        let mut wm = demo_wm();
+        let ws1 = wm.workspaces[0].id;
+        let ws2 = wm.workspaces[1].id;
+        let ws3 = wm.workspaces[2].id; // shown nowhere
+        let primary = wm.monitors[0].id;
+        let second = wm.monitors[1].id;
+        let base = occupying_rects(&wm, ws1, None).len();
+        assert!(base >= 3);
+        // A ws1 window sitting on the second monitor (which
+        // shows ws2) is not visible on ws1 and must not
+        // occupy ws1's area.
+        let moved = wm
+            .windows
+            .iter()
+            .find(|w| w.workspace == ws1 && w.state != WindowState::Minimized)
+            .map(|w| w.id)
+            .unwrap();
+        wm.window_mut(moved).unwrap().monitor = second;
+        assert_eq!(occupying_rects(&wm, ws1, None).len(), base - 1);
+        wm.window_mut(moved).unwrap().monitor = primary;
+        // Sticky on the other monitor occupies ws2, not ws1;
+        // sticky on primary occupies ws1.
+        let sticky = wm
+            .windows
+            .iter()
+            .find(|w| w.workspace == ws3)
+            .map(|w| w.id)
+            .unwrap();
+        let ws2_base = occupying_rects(&wm, ws2, None).len();
+        {
+            let w = wm.window_mut(sticky).unwrap();
+            w.sticky = true;
+            w.monitor = second;
+        }
+        assert_eq!(occupying_rects(&wm, ws1, None).len(), base);
+        assert_eq!(occupying_rects(&wm, ws2, None).len(), ws2_base + 1);
+        // A workspace no monitor shows has no visible
+        // occupants, however many windows belong to it.
+        assert!(occupying_rects(&wm, ws3, None).is_empty());
+        // Duplicate records occupy once.
+        let dup = wm.windows[0].clone();
+        wm.windows.push(dup);
+        assert_eq!(occupying_rects(&wm, ws1, None).len(), base);
     }
 }

@@ -1250,9 +1250,17 @@ pub struct ApplyReport {
     pub opacity_milli: Option<u32>,
     pub layer: Option<StackLayer>,
     /// The placement was refused whole before any
-    /// mutation: forged/tampered seal, or a snap/state
-    /// combination that cannot apply. Nothing changed.
+    /// mutation: forged/tampered seal, a missing window,
+    /// or a snap/state combination that cannot apply.
+    /// Nothing changed.
     pub refused: bool,
+    /// A snap was requested but the model refused it
+    /// (the rest of the placement may still have applied;
+    /// focus/follow wants are dropped in that case).
+    pub snap_failed: bool,
+    /// An initial state was requested but the model
+    /// refused the transition.
+    pub state_failed: bool,
 }
 
 /// Apply a resolved placement to a model window. Workspace /
@@ -1317,9 +1325,15 @@ pub fn apply_to_window(
         ..Default::default()
     };
     let Some(window) = wm.window(window_id) else {
-        // Nothing applied: no focus/follow wants either.
-        return ApplyReport::default();
+        // Missing window: refused whole, not a silent
+        // success-shaped no-op. No focus/follow wants.
+        return ApplyReport {
+            refused: true,
+            ..Default::default()
+        };
     };
+    let (win_state, win_prev_state, win_monitor) =
+        (window.state, window.prev_state, window.monitor);
     // Prevalidate the snap/state combination before any
     // mutation, so an infeasible combination refuses
     // whole instead of partially applying (monitor/
@@ -1328,18 +1342,18 @@ pub fn apply_to_window(
     // including restore-from-minimized returning to
     // prev_state.
     let effective_state = match resolved.initial_state {
-        Some(WindowState::Normal) if window.state == WindowState::Minimized => {
-            if window.prev_state == WindowState::Minimized {
+        Some(WindowState::Normal) if win_state == WindowState::Minimized => {
+            if win_prev_state == WindowState::Minimized {
                 WindowState::Normal
             } else {
-                window.prev_state
+                win_prev_state
             }
         }
         Some(state) => state,
-        None => window.state,
+        None => win_state,
     };
     let state_infeasible = matches!(
-        (window.state, resolved.initial_state),
+        (win_state, resolved.initial_state),
         (WindowState::Fullscreen, Some(WindowState::Minimized))
     );
     let snap_infeasible = resolved.snap.is_some()
@@ -1347,60 +1361,73 @@ pub fn apply_to_window(
             effective_state,
             WindowState::Minimized | WindowState::Fullscreen
         );
+    // Pre-resolve both move targets before mutating
+    // anything. The workspace target is read against the
+    // prospective monitor (so `Current` means the target
+    // monitor's workspace, as when the monitor move ran
+    // first), and a missing workspace target blocks the
+    // monitor move: moving monitors and only then
+    // discovering the workspace does not exist was a
+    // partial apply the report could not undo.
+    let ws_hint = resolved
+        .workspace
+        .as_ref()
+        .and_then(|t| resolve_workspace(wm, t, win_monitor));
+    let monitor_target: Option<Option<u64>> = resolved
+        .monitor
+        .map(|mt| resolve_monitor(wm, mt, pointer_monitor, ws_hint));
+    let monitor_feasible = match monitor_target {
+        Some(Some(mid)) => wm
+            .monitor(mid)
+            .is_some_and(|m| wm.workspace(m.workspace).is_some()),
+        _ => false,
+    };
+    let prospective_monitor = match monitor_target {
+        Some(Some(mid)) if monitor_feasible => mid,
+        _ => win_monitor,
+    };
+    let workspace_target: Option<Option<u64>> = resolved
+        .workspace
+        .as_ref()
+        .map(|t| resolve_workspace(wm, t, prospective_monitor));
+    let workspace_missing = matches!(workspace_target, Some(None));
+    let monitor_missing = resolved.monitor.is_some() && !monitor_feasible;
+    let monitor_will_move = monitor_feasible && !workspace_missing;
     // set_state/snap also need a monitor; if the window's
-    // monitor is missing and no monitor move will fix it,
+    // monitor is missing and no monitor move will fix it
+    // (including a move blocked by a missing workspace),
     // they would fail after earlier fields mutated.
     let needs_monitor = resolved.snap.is_some() || resolved.initial_state.is_some();
-    let monitor_ok = wm.monitor(window.monitor).is_some()
-        || resolved.monitor.is_some_and(|mt| {
-            let ws_hint = resolved
-                .workspace
-                .as_ref()
-                .and_then(|t| resolve_workspace(wm, t, window.monitor));
-            resolve_monitor(wm, mt, pointer_monitor, ws_hint).is_some_and(|mid| {
-                wm.monitor(mid)
-                    .is_some_and(|m| wm.workspace(m.workspace).is_some())
-            })
-        });
+    let monitor_ok = wm.monitor(win_monitor).is_some() || monitor_will_move;
     if state_infeasible || snap_infeasible || (needs_monitor && !monitor_ok) {
         return ApplyReport {
             refused: true,
+            workspace_missing,
+            monitor_missing,
             ..Default::default()
         };
     }
-    // Monitor first, so a workspace-current target reads the
-    // right monitor and rect clamping uses the right area.
-    let mut monitor_id = wm.window(window_id).map(|w| w.monitor);
-    if let Some(mt) = resolved.monitor {
-        let ws_hint = resolved
-            .workspace
-            .as_ref()
-            .and_then(|t| resolve_workspace(wm, t, monitor_id.unwrap_or(0)));
-        match resolve_monitor(wm, mt, pointer_monitor, ws_hint) {
-            Some(mid) => {
-                if wm.move_window_to_monitor(window_id, mid).is_ok() {
-                    report.monitor = Some(mid);
-                    monitor_id = Some(mid);
-                } else {
-                    // E.g. target monitor shows a missing
-                    // workspace: the monitor target is
-                    // effectively missing, say so.
-                    report.monitor_missing = true;
-                }
+    report.workspace_missing = workspace_missing;
+    report.monitor_missing = monitor_missing;
+    // Monitor first, so rect clamping uses the right area.
+    let mut monitor_id = Some(win_monitor);
+    if monitor_will_move {
+        if let Some(Some(mid)) = monitor_target {
+            if wm.move_window_to_monitor(window_id, mid).is_ok() {
+                report.monitor = Some(mid);
+                monitor_id = Some(mid);
+            } else {
+                // Prevalidated, so this should not happen;
+                // report it rather than claim the move.
+                report.monitor_missing = true;
             }
-            None => report.monitor_missing = true,
         }
     }
-    if let Some(wt) = &resolved.workspace {
-        match resolve_workspace(wm, wt, monitor_id.unwrap_or(0)) {
-            Some(wsid) => {
-                if wm.move_window_to_workspace(window_id, wsid).is_ok() {
-                    report.workspace = Some(wsid);
-                } else {
-                    report.workspace_missing = true;
-                }
-            }
-            None => report.workspace_missing = true,
+    if let Some(Some(wsid)) = workspace_target {
+        if wm.move_window_to_workspace(window_id, wsid).is_ok() {
+            report.workspace = Some(wsid);
+        } else {
+            report.workspace_missing = true;
         }
     }
     if let Some(w) = wm.window_mut(window_id) {
@@ -1436,6 +1463,7 @@ pub fn apply_to_window(
             report.want_follow = false;
         }
         if wm.set_state(window_id, state).is_err() {
+            report.state_failed = true;
             report.want_focus = false;
             report.want_follow = false;
         }
@@ -1443,7 +1471,10 @@ pub fn apply_to_window(
     if let Some(zone) = resolved.snap {
         if wm.snap(window_id, zone).is_err() {
             // Placement did not happen (e.g. minimized): do
-            // not claim focus/follow for it (proof22).
+            // not claim focus/follow for it (proof22), and
+            // say the snap failed instead of implying it
+            // landed.
+            report.snap_failed = true;
             report.want_focus = false;
             report.want_follow = false;
         }
@@ -2457,5 +2488,98 @@ mod wm3_tests {
         apply_to_window(&mut wm, id, &resolved, None);
         assert_eq!(wm.window(id).unwrap().min_w, 16384);
         assert_eq!(wm.window(id).unwrap().min_h, 16384);
+    }
+}
+
+#[cfg(test)]
+mod wm4_tests {
+    use super::*;
+    use crate::model::demo_wm;
+
+    #[test]
+    fn wm4_missing_window_is_refused() {
+        let mut wm = demo_wm();
+        let resolved = RuleSet::new(vec![WindowRule::new("r").actions(RuleActions {
+            sticky: Some(true),
+            focus_on_open: Some(true),
+            ..Default::default()
+        })])
+        .resolve("a", "b");
+        let report = apply_to_window(&mut wm, 999_999, &resolved, None);
+        assert!(report.refused);
+        assert!(!report.want_focus && !report.want_follow);
+        // Even an empty (unsealed no-op) placement refuses
+        // a missing window instead of looking applied.
+        let report = apply_to_window(&mut wm, 999_999, &ResolvedPlacement::default(), None);
+        assert!(report.refused);
+    }
+
+    #[test]
+    fn wm4_missing_workspace_blocks_monitor_move_no_partial() {
+        let mut wm = demo_wm();
+        let id = wm.windows[0].id;
+        let (mon_before, ws_before) = {
+            let w = wm.window(id).unwrap();
+            (w.monitor, w.workspace)
+        };
+        assert_ne!(mon_before, wm.monitors[1].id);
+        let resolved = RuleSet::new(vec![WindowRule::new("r").actions(RuleActions {
+            monitor: Some(MonitorTarget::Index(1)),
+            workspace: Some(WorkspaceTarget::Name("no such place".into())),
+            ..Default::default()
+        })])
+        .resolve("a", "b");
+        let report = apply_to_window(&mut wm, id, &resolved, None);
+        assert!(report.workspace_missing);
+        assert_eq!(report.monitor, None);
+        let w = wm.window(id).unwrap();
+        assert_eq!(
+            w.monitor, mon_before,
+            "monitor moved before workspace check"
+        );
+        assert_eq!(w.workspace, ws_before);
+        // Current still reads the prospective monitor: a
+        // monitor move plus Current lands on that monitor's
+        // workspace.
+        let target_ws = wm.monitors[1].workspace;
+        let resolved = RuleSet::new(vec![WindowRule::new("r").actions(RuleActions {
+            monitor: Some(MonitorTarget::Index(1)),
+            workspace: Some(WorkspaceTarget::Current),
+            ..Default::default()
+        })])
+        .resolve("a", "b");
+        let report = apply_to_window(&mut wm, id, &resolved, None);
+        assert!(!report.workspace_missing && !report.monitor_missing);
+        assert_eq!(report.workspace, Some(target_ws));
+        assert_eq!(wm.window(id).unwrap().workspace, target_ws);
+        assert_eq!(wm.window(id).unwrap().monitor, wm.monitors[1].id);
+    }
+
+    #[test]
+    fn wm4_snap_and_state_failures_are_reported() {
+        // Defaults are clean; a successful snap/state does
+        // not set the failure flags.
+        let mut wm = demo_wm();
+        let id = wm.windows[0].id;
+        let resolved = RuleSet::new(vec![WindowRule::new("r").actions(RuleActions {
+            snap: Some(crate::model::SnapZone::LeftHalf),
+            initial_state: Some(WindowState::Normal),
+            ..Default::default()
+        })])
+        .resolve("a", "b");
+        let report = apply_to_window(&mut wm, id, &resolved, None);
+        assert!(!report.refused && !report.snap_failed && !report.state_failed);
+        // A snap that cannot apply refuses whole (with the
+        // missing-target flags preserved), it does not
+        // half-apply and claim success.
+        wm.set_state(id, WindowState::Minimized).unwrap();
+        let resolved = RuleSet::new(vec![WindowRule::new("r").actions(RuleActions {
+            snap: Some(crate::model::SnapZone::LeftHalf),
+            workspace: Some(WorkspaceTarget::Name("no such place".into())),
+            ..Default::default()
+        })])
+        .resolve("a", "b");
+        let report = apply_to_window(&mut wm, id, &resolved, None);
+        assert!(report.refused && report.workspace_missing);
     }
 }

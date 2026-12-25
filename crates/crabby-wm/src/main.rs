@@ -5,7 +5,9 @@
 //!
 //!   crabby-wm [--theme light|dark|glass]
 //!             [--view tiling|overview|alttab|snap|dialog]
-//!   crabby-wm --render out.png   (headless screenshot)
+//!   crabby-wm --render out.png   (headless screenshot of
+//!             the demo desktop only: no host probe, no
+//!             real windows, ever)
 //!   crabby-wm --list-windows     (real X11/EWMH readout)
 //!   crabby-wm --wayland-list-windows
 //!             (real Wayland toplevel readout, zwlr)
@@ -65,6 +67,52 @@ fn arg_shape(value: &str) -> String {
 /// Rows printed by the terminal list modes before the
 /// truncation marker.
 const MAX_LIST_ROWS: usize = 256;
+
+/// Items joined into one list-mode row before the
+/// `…(+N more)` marker: a toplevel on thousands of outputs
+/// (or a workspace with thousands of coordinates) must not
+/// produce an unbounded row.
+const MAX_LIST_JOIN: usize = 16;
+
+/// Write one line of terminal output, ignoring errors —
+/// a closed pipe (`--list-windows | head -1`) is a clean
+/// exit, not a panic. `println!` panics on EPIPE.
+fn emit_line(w: &mut dyn std::io::Write, text: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(w, "{text}");
+}
+
+macro_rules! outln {
+    ($($t:tt)*) => {{
+        let mut lock = std::io::stdout().lock();
+        emit_line(&mut lock, &format!($($t)*));
+    }};
+}
+macro_rules! errln {
+    ($($t:tt)*) => {{
+        let mut lock = std::io::stderr().lock();
+        emit_line(&mut lock, &format!($($t)*));
+    }};
+}
+
+/// `[a, b, …(+N more)]` for a list-mode row, capped at
+/// [`MAX_LIST_JOIN`] items however long the input is.
+fn capped_list<T: std::fmt::Display>(items: &[T]) -> String {
+    let shown: Vec<String> = items
+        .iter()
+        .take(MAX_LIST_JOIN)
+        .map(|i| i.to_string())
+        .collect();
+    if items.len() > MAX_LIST_JOIN {
+        format!(
+            "[{},\u{2026}(+{} more)]",
+            shown.join(", "),
+            items.len() - MAX_LIST_JOIN
+        )
+    } else {
+        format!("[{}]", shown.join(", "))
+    }
+}
 
 /// Close-confirmation state: identity snapshot + expiry.
 /// The dialog only ever closes the exact window (id +
@@ -145,6 +193,10 @@ struct App {
     /// Honest window-source label: real Wayland toplevels
     /// when the compositor offered them, else model.
     source_label: String,
+    /// True only when `probe` was read from this host.
+    /// The `--render` demo app never probes, and its
+    /// sidebar must not claim a real host readout.
+    probe_real: bool,
 }
 
 impl App {
@@ -192,6 +244,46 @@ impl App {
                 }
             }
         }
+        Self::finish(kind, view, dialog, wm, probe, status, source_label, true)
+    }
+
+    /// The `--render` app: demo model only. It must never
+    /// embed real desktop state in a screenshot file, so
+    /// it does not probe the host and does not sync real
+    /// Wayland toplevels/workspaces — unlike the GUI path
+    /// above, which is unchanged. There is deliberately
+    /// no opt-in flag to render real state.
+    fn new_demo(kind: ThemeKind, view: View, dialog: bool) -> Self {
+        Self::finish(
+            kind,
+            view,
+            dialog,
+            demo_wm(),
+            SessionProbe {
+                kind: crabby_wm::SessionKind::None,
+                display: None,
+                wayland_display: None,
+                desktop: None,
+                compositor: None,
+                drm_outputs: Vec::new(),
+            },
+            "Demo desktop render: model windows only, no host state.".to_string(),
+            "demo windows only (render; no host state)".to_string(),
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish(
+        kind: ThemeKind,
+        view: View,
+        dialog: bool,
+        wm: Wm,
+        probe: SessionProbe,
+        status: String,
+        source_label: String,
+        probe_real: bool,
+    ) -> Self {
         let mut app = Self {
             kind,
             hover: Point::new(-10.0, -10.0),
@@ -204,6 +296,7 @@ impl App {
             confirm_close: None,
             snap_layout: None,
             source_label,
+            probe_real,
         };
         if view == View::AltTab {
             app.begin_alt_tab();
@@ -245,7 +338,8 @@ impl App {
         if !valid {
             self.confirm_close = None;
             self.status =
-                "Close confirmation expired or the window changed. Nothing was closed.".into();
+                "Close confirmation expired or the model window changed. Nothing was closed."
+                    .into();
         }
         valid
     }
@@ -292,7 +386,7 @@ impl App {
                     .window(id)
                     .map(|w| clean_label(&w.title))
                     .unwrap_or_default();
-                self.status = format!("Switched to {title}");
+                self.status = format!("Switched to model window {title} (model only).");
             }
         }
         self.view = View::Tiling;
@@ -305,18 +399,14 @@ impl App {
     }
 
     fn activate(&mut self, id: &str) {
-        if let Some(name) = id.strip_prefix("theme:") {
-            if let Some(k) = chrome::theme_from_str(name) {
-                self.kind = k;
-                self.status = format!("{} theme", chrome::theme_name(k));
-            }
-            return;
-        }
+        // The confirm modal blocks everything else,
+        // theme clicks included: nothing behind the
+        // dialog may change while it is armed.
         if self.confirm_close.is_some() {
             match id {
                 "dialog:cancel" => {
                     self.confirm_close = None;
-                    self.status = "Close cancelled. Nothing was closed.".into();
+                    self.status = "Close cancelled. No model window was closed.".into();
                 }
                 "dialog:confirm" => {
                     if self.confirm_still_valid() {
@@ -324,7 +414,7 @@ impl App {
                             match self.wm.close_window(confirm.id) {
                                 Ok(gone) => {
                                     self.status = format!(
-                                        "Closed {} after confirmation.",
+                                        "Closed model window {} after confirmation (model only).",
                                         clean_label(&gone.title)
                                     )
                                 }
@@ -337,6 +427,13 @@ impl App {
             }
             return;
         }
+        if let Some(name) = id.strip_prefix("theme:") {
+            if let Some(k) = chrome::theme_from_str(name) {
+                self.kind = k;
+                self.status = format!("{} theme", chrome::theme_name(k));
+            }
+            return;
+        }
         if let Some(n) = id.strip_prefix("ws:") {
             if let Some(ws) = canonical_hit_id(n) {
                 let primary = self.primary_id();
@@ -346,7 +443,9 @@ impl App {
                         .workspace(ws)
                         .map(|w| clean_label(&w.name))
                         .unwrap_or_default();
-                    self.status = format!("Workspace {name} on the primary display.");
+                    self.status = format!(
+                        "Model workspace {name} shown on the primary display (model only)."
+                    );
                     self.view = View::Tiling;
                 }
             }
@@ -356,7 +455,7 @@ impl App {
             if let Some(layout) = LayoutKind::from_label(n) {
                 let ws = self.active_workspace();
                 if self.wm.set_layout(ws, layout).is_ok() {
-                    self.status = format!("Layout: {} (tiled windows reflowed).", layout.label());
+                    self.status = format!("Layout: {} (model windows reflowed).", layout.label());
                 }
             }
             return;
@@ -370,7 +469,9 @@ impl App {
                 "overview" => {
                     self.view = View::Overview;
                     self.alt_tab = None;
-                    self.status = "Workspace overview: click a workspace to switch.".into();
+                    self.status =
+                        "Workspace overview: click a model workspace to switch (model only)."
+                            .into();
                 }
                 "alttab" => self.begin_alt_tab(),
                 "snap" => self.enter_snap(),
@@ -393,7 +494,7 @@ impl App {
                         .window(wid)
                         .map(|w| clean_label(&w.title))
                         .unwrap_or_default();
-                    self.status = format!("Focused {title}");
+                    self.status = format!("Focused model window {title} (model only).");
                 }
             }
             return;
@@ -420,18 +521,18 @@ impl App {
         match id {
             "snap:left" => self.with_focused(
                 |wm, wid| wm.snap(wid, SnapZone::LeftHalf),
-                "Snapped left half.",
+                "Snapped model window to the left half (model only).",
             ),
             "snap:right" => self.with_focused(
                 |wm, wid| wm.snap(wid, SnapZone::RightHalf),
-                "Snapped right half.",
+                "Snapped model window to the right half (model only).",
             ),
             "snap:quad" => {
                 let ws = self.active_workspace();
                 match self.wm.apply_snap_layout(ws, SnapLayout::Quad) {
                     Ok(n) => {
                         self.snap_layout = Some(SnapLayout::Quad);
-                        self.status = format!("Quad snap layout applied to {n} window(s).");
+                        self.status = format!("Quad snap layout applied to {n} model window(s).");
                     }
                     Err(e) => self.status = clean_label(&e),
                 }
@@ -444,17 +545,20 @@ impl App {
                         .is_some_and(|w| w.placement == Placement::Floating);
                     let _ = self.wm.set_floating(wid, !floating);
                     self.status = if floating {
-                        "Window returned to the tiling layout.".into()
+                        "Model window returned to the tiling layout.".into()
                     } else {
-                        "Window is floating now; tiles reflowed around it.".into()
+                        "Model window is floating now; model tiles reflowed around it.".into()
                     };
                 }
             }
             "act:min" => self.with_focused(
                 |wm, wid| wm.set_state(wid, WindowState::Minimized),
-                "Minimized. Focus moved to the previous window.",
+                "Minimized model window (model only). Focus moved to the previous model window.",
             ),
-            "act:max" => self.with_focused(|wm, wid| wm.toggle_maximize(wid), "Maximize toggled."),
+            "act:max" => self.with_focused(
+                |wm, wid| wm.toggle_maximize(wid),
+                "Model window maximize toggled (model only).",
+            ),
             "act:full" => {
                 if let Some(wid) = focused {
                     let full = self
@@ -466,7 +570,10 @@ impl App {
                     } else {
                         WindowState::Fullscreen
                     };
-                    self.with_focused(|wm, w| wm.set_state(w, target), "Fullscreen toggled.");
+                    self.with_focused(
+                        |wm, w| wm.set_state(w, target),
+                        "Model window fullscreen toggled (model only).",
+                    );
                 }
             }
             "act:close" => {
@@ -489,7 +596,7 @@ impl App {
                 Ok(ws) => {
                     let primary = self.primary_id();
                     let _ = self.wm.switch_workspace(primary, ws);
-                    self.status = "New workspace created and shown.".into();
+                    self.status = "New model workspace created and shown (model only).".into();
                 }
                 Err(e) => self.status = clean_label(&e),
             },
@@ -503,7 +610,7 @@ impl App {
                 Ok(()) => self.status = ok_msg.to_string(),
                 Err(e) => self.status = clean_label(&e),
             },
-            None => self.status = "No focused window.".into(),
+            None => self.status = "No focused model window.".into(),
         }
     }
 
@@ -519,7 +626,10 @@ impl App {
             return;
         }
         match key {
-            PKey::Tab => {
+            // Alt-Tab is Alt+Tab: plain Tab, Ctrl+Tab and
+            // Meta+Tab are different chords and must not
+            // start or cycle the switcher. Shift reverses.
+            PKey::Tab if alt && !ctrl && !meta => {
                 if self.alt_tab.is_none() {
                     self.begin_alt_tab();
                     if shift {
@@ -532,7 +642,7 @@ impl App {
                     s.cycle(!shift);
                 }
             }
-            PKey::Enter if self.alt_tab.is_some() => self.commit_alt_tab(),
+            PKey::Enter if self.alt_tab.is_some() && !ctrl && !meta => self.commit_alt_tab(),
             PKey::Escape => {
                 if self.alt_tab.take().is_some() {
                     self.view = View::Tiling;
@@ -543,7 +653,10 @@ impl App {
             PKey::Right => self.focus_dir(Direction::Right),
             PKey::Up => self.focus_dir(Direction::Up),
             PKey::Down => self.focus_dir(Direction::Down),
-            PKey::Char(c) if !alt => match c {
+            // Char actions are unmodified keys only:
+            // Ctrl/Meta/Alt chords belong to the host
+            // session, not to this model surface.
+            PKey::Char(c) if !alt && !ctrl && !meta => match c {
                 '1'..='9' => {
                     let idx = c as usize - '1' as usize;
                     if let Some(ws) = self.wm.workspaces.get(idx).map(|w| w.id) {
@@ -567,9 +680,9 @@ impl App {
                     .window(id)
                     .map(|w| clean_label(&w.title))
                     .unwrap_or_default();
-                self.status = format!("Focused {title}");
+                self.status = format!("Focused model window {title} (model only).");
             }
-            None => self.status = format!("No window to the {dir:?}."),
+            None => self.status = format!("No model window to the {dir:?}."),
         }
     }
 }
@@ -1053,13 +1166,34 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32, pal: &Pal, 
     let card = Rect::new(x, y, w, card_h);
     p.rounded_rect(card, 10.0, Color::WHITE.with_alpha(14));
     p.border(card, 10.0, 1.0, Color::WHITE.with_alpha(34));
-    text.draw_bold(p, "HOST PROBE (REAL)", x + 12.0, y + 20.0, 11.5, muted);
+    text.draw_bold(
+        p,
+        if app.probe_real {
+            "HOST PROBE (REAL)"
+        } else {
+            "HOST PROBE (DEMO RENDER)"
+        },
+        x + 12.0,
+        y + 20.0,
+        11.5,
+        muted,
+    );
     let mut ly = y + 40.0;
-    for line in text.wrap(&clean_label(&app.probe.summary()), 11.5, w - 24.0, 3) {
+    let probe_summary = if app.probe_real {
+        clean_label(&app.probe.summary())
+    } else {
+        "Demo render: host not probed, no real state.".to_string()
+    };
+    for line in text.wrap(&probe_summary, 11.5, w - 24.0, 3) {
         text.draw(p, &line, x + 12.0, ly, 11.5, on);
         ly += 16.0;
     }
-    for line in text.wrap(&clean_label(app.probe.control_path()), 11.0, w - 24.0, 4) {
+    let control_path = if app.probe_real {
+        clean_label(app.probe.control_path())
+    } else {
+        "Model only in this render; nothing was read from or sent to the host.".to_string()
+    };
+    for line in text.wrap(&control_path, 11.0, w - 24.0, 4) {
         if ly > y + card_h - 10.0 {
             break;
         }
@@ -1106,9 +1240,9 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32, pal: &Pal, 
         }
         ly += 6.0;
         for hint in [
-            "Super+1..9  workspace",
-            "Super+H/J/K/L  focus",
-            "Super+Q  close (asks)",
+            "1..9  model workspace",
+            "Alt+Tab  switch model window",
+            "Q  close model window (asks)",
         ] {
             if ly > y + card_h - 12.0 {
                 break;
@@ -1510,10 +1644,17 @@ fn draw_confirm(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal
     p.rounded_rect(dialog, 14.0, pal.paper);
     p.border(dialog, 14.0, 1.0, pal.border);
     p.fill_rect(Rect::new(dx + 16.0, dy, dw - 32.0, 4.0), CRAB);
-    text.draw_bold(p, "Close this window?", dx + 24.0, dy + 42.0, 17.0, pal.ink);
+    text.draw_bold(
+        p,
+        "Close this model window?",
+        dx + 24.0,
+        dy + 42.0,
+        17.0,
+        pal.ink,
+    );
     let mut ly = dy + 70.0;
     for line in text.wrap(
-        &format!("{title} ({app_name}) will be closed. Crabby never closes or kills a window without your confirmation."),
+        &format!("{title} ({app_name}) is a model window; removing it does not close any real window. Crabby never closes or kills a window without your confirmation."),
         13.0,
         dw - 48.0,
         3,
@@ -1542,7 +1683,7 @@ fn draw_confirm(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal
         text,
         p,
         confirm,
-        "Close window",
+        "Close model",
         Btn::Accent,
         pal,
         confirm.contains(app.hover),
@@ -1599,7 +1740,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             if minimized.is_empty() {
                 text.draw(
                     &mut p,
-                    "No minimized windows. Super+1..9 workspaces · Super+H/J/K/L focus · Super+Q close (asks first)",
+                    "No minimized model windows. 1..9 model workspaces · Alt+Tab switch · Q close model window (asks first)",
                     main_x,
                     strip_y + 18.0,
                     12.0,
@@ -1700,6 +1841,19 @@ struct Args {
     publish_foreground_app: Option<String>,
     watch_secs: Option<u64>,
     help: bool,
+}
+
+impl Args {
+    /// Modes that are not the GUI/--render surface.
+    fn non_gui_mode(&self) -> bool {
+        self.list_windows
+            || self.control.is_some()
+            || self.wayland_list_windows
+            || self.wayland_control.is_some()
+            || self.wayland_list_workspaces
+            || self.wayland_activate_workspace.is_some()
+            || self.publish_foreground_app.is_some()
+    }
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -2020,8 +2174,11 @@ Usage: crabby-wm [--theme light|dark|glass]
                    env CRABBY_WM_THEME works too)
   --view <name>    Start view (env CRABBY_WM_VIEW too);
                    'dialog' shows the close confirmation
-  --render <path>  Render one frame headlessly to a PNG
-                   (env CRABBY_WM_RENDER too)
+  --render <path>  Render one frame of the demo desktop
+                   headlessly to a PNG (env
+                   CRABBY_WM_RENDER too). Demo model
+                   only: the host is not probed and no
+                   real windows are read or embedded
   --list-windows   List real windows read-only from the
                    X11/EWMH window manager and exit
   --display <name> X display for --list-windows/--control/
@@ -2107,10 +2264,12 @@ Usage: crabby-wm [--theme light|dark|glass]
   --help           This text
 
 On a Wayland session offering zwlr-foreign-toplevel, the
-canvas windows are the real toplevels enumerated from the
-compositor (labelled in the status bar; workspaces from
-ext-workspace-v1 when offered); otherwise the canvas is a
-model desktop. The host probe in the sidebar reads the real
+GUI canvas windows are the real toplevels enumerated from
+the compositor (labelled in the status bar; workspaces
+from ext-workspace-v1 when offered); otherwise the canvas
+is a model desktop. --render always renders the demo
+desktop only. GUI window actions act on model windows
+only; real control is the gated CLI modes above. The host probe in the sidebar reads the real
 session/DRM/compositor state on Linux, --list-windows reads
 the real EWMH window list, --control and --wayland-control
 (gated, dry-run by default) can ask the host WM/compositor
@@ -2128,20 +2287,27 @@ fn run_wayland_list_windows() -> i32 {
     let conn = match crabby_wm::WaylandWm::connect_env(crabby_wm::WAYLAND_TIMEOUT) {
         Ok(conn) => conn,
         Err(e) => {
-            eprintln!("crabby-wm: {}", clean_label(&e.to_string()));
+            errln!("crabby-wm: {}", clean_label(&e.to_string()));
             return 1;
         }
     };
     match conn.toplevels() {
         Ok(snap) => {
-            println!("{}", clean_label(&snap.summary()));
+            outln!("{}", clean_label(&snap.summary()));
             for (i, out) in snap.outputs.iter().take(MAX_LIST_ROWS).enumerate() {
-                println!(
+                outln!(
                     "output {i}: id={} {}",
                     out.id,
                     clean_label(out.name.as_deref().unwrap_or("(unnamed)"))
                 );
             }
+            let output_index: std::collections::HashMap<u32, usize> = snap
+                .outputs
+                .iter()
+                .take(MAX_LIST_ROWS)
+                .enumerate()
+                .map(|(i, o)| (o.id, i))
+                .collect();
             for (i, top) in snap.toplevels.iter().take(MAX_LIST_ROWS).enumerate() {
                 let mut flags = Vec::new();
                 if top.activated {
@@ -2156,20 +2322,34 @@ fn run_wayland_list_windows() -> i32 {
                 if top.fullscreen {
                     flags.push("fullscreen");
                 }
-                let outputs = top
-                    .outputs
-                    .iter()
-                    .map(|id| {
-                        snap.outputs
-                            .iter()
-                            .position(|o| o.id == *id)
-                            .map(|i| i.to_string())
-                            .unwrap_or_else(|| "?".into())
-                    })
-                    .collect::<Vec<_>>()
-                    .join(",");
-                println!(
-                    "{i} handle={} [{}] {} outputs=[{}]{}",
+                // Bounded: index only the printed output
+                // rows once, and join at most MAX_LIST_JOIN
+                // entries (a toplevel claiming thousands of
+                // outputs must not make an unbounded row or
+                // a quadratic position scan).
+                let outputs = capped_list(
+                    &top.outputs
+                        .iter()
+                        .take(MAX_LIST_JOIN)
+                        .map(|id| {
+                            output_index
+                                .get(id)
+                                .map(|i| i.to_string())
+                                .unwrap_or_else(|| "?".into())
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                let outputs = if top.outputs.len() > MAX_LIST_JOIN {
+                    format!(
+                        "{},\u{2026}(+{} more)]",
+                        outputs.trim_end_matches(']'),
+                        top.outputs.len() - MAX_LIST_JOIN
+                    )
+                } else {
+                    outputs
+                };
+                outln!(
+                    "{i} handle={} [{}] {} outputs={}{}",
                     top.handle,
                     if top.app_id.is_empty() {
                         "(no app_id)".to_string()
@@ -2186,7 +2366,7 @@ fn run_wayland_list_windows() -> i32 {
                 );
             }
             if snap.outputs.len() > MAX_LIST_ROWS || snap.toplevels.len() > MAX_LIST_ROWS {
-                println!(
+                outln!(
                     "... truncated: showing {} of {} output(s), {} of {} toplevel(s)",
                     snap.outputs.len().min(MAX_LIST_ROWS),
                     snap.outputs.len(),
@@ -2197,7 +2377,7 @@ fn run_wayland_list_windows() -> i32 {
             0
         }
         Err(e) => {
-            eprintln!("crabby-wm: {}", clean_label(&e.to_string()));
+            errln!("crabby-wm: {}", clean_label(&e.to_string()));
             1
         }
     }
@@ -2211,26 +2391,26 @@ fn run_wayland_control(spec: &str, yes: bool, confirm: bool) -> i32 {
     let req = match crabby_wm::wayland_parse_cli_spec(spec) {
         Ok(req) => req,
         Err(e) => {
-            eprintln!("crabby-wm: {}", clean_label(&e.to_string()));
+            errln!("crabby-wm: {}", clean_label(&e.to_string()));
             return 2;
         }
     };
     let gate = match crabby_wm::WaylandGate::from_env() {
         Ok(gate) => gate,
         Err(e) => {
-            eprintln!("crabby-wm: {}", clean_label(&e.to_string()));
+            errln!("crabby-wm: {}", clean_label(&e.to_string()));
             return 2;
         }
     };
     // Gate/confirmation refusals happen before connecting.
     if let Err(e) = crabby_wm::wayland_check_control_gate(&req, &gate, confirm) {
-        eprintln!("crabby-wm: {}", clean_label(&e.to_string()));
+        errln!("crabby-wm: {}", clean_label(&e.to_string()));
         return 1;
     }
     let mut conn = match crabby_wm::WaylandWm::connect_env(crabby_wm::WAYLAND_TIMEOUT) {
         Ok(conn) => conn,
         Err(e) => {
-            eprintln!("crabby-wm: {}", clean_label(&e.to_string()));
+            errln!("crabby-wm: {}", clean_label(&e.to_string()));
             return 1;
         }
     };
@@ -2238,30 +2418,30 @@ fn run_wayland_control(spec: &str, yes: bool, confirm: bool) -> i32 {
         let snap = match conn.toplevels() {
             Ok(snap) => snap,
             Err(e) => {
-                eprintln!("crabby-wm: {}", clean_label(&e.to_string()));
+                errln!("crabby-wm: {}", clean_label(&e.to_string()));
                 return 1;
             }
         };
         match crabby_wm::wayland_plan_control(&req, &gate, confirm, &snap) {
             Ok(planned) => {
-                println!(
+                outln!(
                     "DRY RUN (nothing sent): {} [handle {} opcode {}]",
                     clean_label(&planned.description),
                     planned.handle,
                     planned.opcode
                 );
-                println!("re-run with --yes to send (capability must stay opted in)");
+                outln!("re-run with --yes to send (capability must stay opted in)");
                 0
             }
             Err(e) => {
-                eprintln!("crabby-wm: {}", clean_label(&e.to_string()));
+                errln!("crabby-wm: {}", clean_label(&e.to_string()));
                 1
             }
         }
     } else {
         match conn.control(&req, &gate, confirm) {
             Ok(description) => {
-                println!(
+                outln!(
                     "sent: {} (the compositor may still ignore it; \
                      verify with --wayland-list-windows)",
                     clean_label(&description)
@@ -2269,7 +2449,7 @@ fn run_wayland_control(spec: &str, yes: bool, confirm: bool) -> i32 {
                 0
             }
             Err(e) => {
-                eprintln!("crabby-wm: {}", clean_label(&e.to_string()));
+                errln!("crabby-wm: {}", clean_label(&e.to_string()));
                 1
             }
         }
@@ -2281,17 +2461,19 @@ fn run_wayland_list_workspaces() -> i32 {
     let conn = match crabby_wm::WaylandWm::connect_env(crabby_wm::WAYLAND_TIMEOUT) {
         Ok(conn) => conn,
         Err(e) => {
-            eprintln!("crabby-wm: {}", clean_label(&e.to_string()));
+            errln!("crabby-wm: {}", clean_label(&e.to_string()));
             return 1;
         }
     };
     match conn.workspaces() {
         Ok(snap) => {
-            println!("{}", clean_label(&snap.summary()));
+            outln!("{}", clean_label(&snap.summary()));
             for (i, group) in snap.groups.iter().take(MAX_LIST_ROWS).enumerate() {
-                println!(
-                    "group {i}: handle={} outputs={:?} workspaces={:?}",
-                    group.handle, group.outputs, group.workspaces
+                outln!(
+                    "group {i}: handle={} outputs={} workspaces={}",
+                    group.handle,
+                    capped_list(&group.outputs),
+                    capped_list(&group.workspaces)
                 );
             }
             for (i, ws) in snap.workspaces.iter().take(MAX_LIST_ROWS).enumerate() {
@@ -2305,12 +2487,12 @@ fn run_wayland_list_workspaces() -> i32 {
                 if ws.hidden {
                     flags.push("hidden");
                 }
-                println!(
-                    "{i} handle={} id={} name={} coordinates={:?}{}",
+                outln!(
+                    "{i} handle={} id={} name={} coordinates={}{}",
                     ws.handle,
                     clean_label(ws.id.as_deref().unwrap_or("-")),
                     clean_label(&ws.name),
-                    ws.coordinates,
+                    capped_list(&ws.coordinates),
                     if flags.is_empty() {
                         String::new()
                     } else {
@@ -2319,7 +2501,7 @@ fn run_wayland_list_workspaces() -> i32 {
                 );
             }
             if snap.groups.len() > MAX_LIST_ROWS || snap.workspaces.len() > MAX_LIST_ROWS {
-                println!(
+                outln!(
                     "... truncated: showing {} of {} group(s), {} of {} workspace(s)",
                     snap.groups.len().min(MAX_LIST_ROWS),
                     snap.groups.len(),
@@ -2330,7 +2512,7 @@ fn run_wayland_list_workspaces() -> i32 {
             0
         }
         Err(e) => {
-            eprintln!("crabby-wm: {}", clean_label(&e.to_string()));
+            errln!("crabby-wm: {}", clean_label(&e.to_string()));
             1
         }
     }
@@ -2342,25 +2524,25 @@ fn run_wayland_activate_workspace(selector: &str, yes: bool) -> i32 {
     let selector = match crabby_wm::WorkspaceSelector::parse(selector) {
         Ok(selector) => selector,
         Err(e) => {
-            eprintln!("crabby-wm: {}", clean_label(&e.to_string()));
+            errln!("crabby-wm: {}", clean_label(&e.to_string()));
             return 2;
         }
     };
     let gate = match crabby_wm::WaylandGate::from_env() {
         Ok(gate) => gate,
         Err(e) => {
-            eprintln!("crabby-wm: {}", clean_label(&e.to_string()));
+            errln!("crabby-wm: {}", clean_label(&e.to_string()));
             return 2;
         }
     };
     if let Err(e) = gate.require("workspace") {
-        eprintln!("crabby-wm: {}", clean_label(&e.to_string()));
+        errln!("crabby-wm: {}", clean_label(&e.to_string()));
         return 1;
     }
     let mut conn = match crabby_wm::WaylandWm::connect_env(crabby_wm::WAYLAND_TIMEOUT) {
         Ok(conn) => conn,
         Err(e) => {
-            eprintln!("crabby-wm: {}", clean_label(&e.to_string()));
+            errln!("crabby-wm: {}", clean_label(&e.to_string()));
             return 1;
         }
     };
@@ -2369,35 +2551,35 @@ fn run_wayland_activate_workspace(selector: &str, yes: bool) -> i32 {
         let snap = match conn.workspaces() {
             Ok(snap) => snap,
             Err(e) => {
-                eprintln!("crabby-wm: {}", clean_label(&e.to_string()));
+                errln!("crabby-wm: {}", clean_label(&e.to_string()));
                 return 1;
             }
         };
         match crabby_wm::wayland_plan_workspace(&req, &gate, false, &snap) {
             Ok(planned) => {
-                println!(
+                outln!(
                     "DRY RUN (nothing sent): {}",
                     clean_label(&planned.description)
                 );
-                println!("re-run with --yes to send (capability must stay opted in)");
+                outln!("re-run with --yes to send (capability must stay opted in)");
                 0
             }
             Err(e) => {
-                eprintln!("crabby-wm: {}", clean_label(&e.to_string()));
+                errln!("crabby-wm: {}", clean_label(&e.to_string()));
                 1
             }
         }
     } else {
         match conn.workspace_control(&req, &gate, false) {
             Ok(description) => {
-                println!(
+                outln!(
                     "sent: {} (verify with --wayland-list-workspaces)",
                     clean_label(&description)
                 );
                 0
             }
             Err(e) => {
-                eprintln!("crabby-wm: {}", clean_label(&e.to_string()));
+                errln!("crabby-wm: {}", clean_label(&e.to_string()));
                 1
             }
         }
@@ -2411,14 +2593,14 @@ fn run_control(spec: &str, yes: bool, display: Option<&str>) -> i32 {
     let req = match crabby_wm::ewmh_parse_cli_spec(spec) {
         Ok(req) => req,
         Err(e) => {
-            eprintln!("crabby-wm: {}", clean_label(&e.to_string()));
+            errln!("crabby-wm: {}", clean_label(&e.to_string()));
             return 2;
         }
     };
     let gate = match crabby_wm::ControlGate::from_env() {
         Ok(gate) => gate,
         Err(e) => {
-            eprintln!("crabby-wm: {}", clean_label(&e.to_string()));
+            errln!("crabby-wm: {}", clean_label(&e.to_string()));
             return 2;
         }
     };
@@ -2431,37 +2613,37 @@ fn run_control(spec: &str, yes: bool, display: Option<&str>) -> i32 {
         let snap = match crabby_wm::ewmh_list_windows(display) {
             Ok(snap) => snap,
             Err(e) => {
-                eprintln!("crabby-wm: cannot validate dry run: {}", clean_label(&e));
+                errln!("crabby-wm: cannot validate dry run: {}", clean_label(&e));
                 return 1;
             }
         };
         match crabby_wm::ewmh_plan(&req, &gate, false, Some(&snap)) {
             Ok(planned) => {
-                println!(
+                outln!(
                     "DRY RUN (nothing sent): {} [{} data={:?}]",
                     clean_label(&planned.description),
                     planned.message_type,
                     planned.data
                 );
-                println!("re-run with --yes to send (capability must stay opted in)");
+                outln!("re-run with --yes to send (capability must stay opted in)");
                 0
             }
             Err(e) => {
-                eprintln!("crabby-wm: {}", clean_label(&e.to_string()));
+                errln!("crabby-wm: {}", clean_label(&e.to_string()));
                 1
             }
         }
     } else {
         match crabby_wm::ewmh_execute(display, &req, &gate, true) {
             Ok(description) => {
-                println!(
+                outln!(
                     "sent: {} (the WM may still adjust or ignore it; verify with --list-windows)",
                     clean_label(&description)
                 );
                 0
             }
             Err(e) => {
-                eprintln!("crabby-wm: {}", clean_label(&e.to_string()));
+                errln!("crabby-wm: {}", clean_label(&e.to_string()));
                 1
             }
         }
@@ -2507,13 +2689,13 @@ fn publish_foreground_reading(
         Ok(_) => {
             let name = identity.as_deref().unwrap_or("none (explicit)");
             match readout_error {
-                None => println!(
+                None => outln!(
                     "published foreground app {} to {}",
                     clean_label(name),
                     clean_label(&path.display().to_string())
                 ),
                 Some(e) => {
-                    eprintln!(
+                    errln!(
                         "crabby-wm: {}; published foreground app {} to {}",
                         clean_label(e),
                         clean_label(name),
@@ -2529,12 +2711,12 @@ fn publish_foreground_reading(
         }
         Err(e) => {
             match readout_error {
-                None => eprintln!(
+                None => errln!(
                     "crabby-wm: could not publish foreground app: {}",
                     clean_label(&e)
                 ),
                 Some(read_e) => {
-                    eprintln!(
+                    errln!(
                         "crabby-wm: {}; and could not publish foreground app none: {}",
                         clean_label(read_e),
                         clean_label(&e)
@@ -2678,16 +2860,43 @@ fn run_publish_foreground_app(path: &str, display: Option<&str>, watch_secs: Opt
 }
 
 /// Resolve theme/view/render from CLI args plus the
-/// `CRABBY_WM_THEME` / `_VIEW` / `_RENDER` env equivalents.
-/// An env value that is present but invalid (empty, control
-/// characters, unknown token, non-UTF-8) is a usage error,
-/// never a silent fallback to defaults; a valid env render
-/// path still works. Env values overridden by a CLI flag
-/// are not consulted. Returns (theme, view, dialog, render).
+/// `CRABBY_WM_THEME` / `_VIEW` / `_RENDER` env equivalents,
+/// validating every `CRABBY_WM_*` env value (including the
+/// control gates) before any mode dispatch: an invalid
+/// value is a usage error in the list/control/publish
+/// modes too, never silently ignored because that mode
+/// would not have consulted it, and an env render path
+/// conflicts with a non-GUI mode exactly like `--render`
+/// does. Env values overridden by a CLI flag are not
+/// consulted. Returns (theme, view, dialog, render).
 fn resolve_env(
     args: &Args,
     get: impl Fn(&str) -> Option<Result<String, ()>>,
 ) -> Result<(ThemeKind, View, bool, Option<String>), String> {
+    // Control-gate env: parse (never echo the raw value)
+    // even in modes that will not send anything, so a
+    // typo'd capability is a usage error everywhere
+    // instead of a silent deny/widen later. Non-UTF-8 is
+    // invalid too (the gates' from_env silently defaulted).
+    for name in ["CRABBY_WM_EWMH_CONTROL", "CRABBY_WM_WAYLAND_CONTROL"] {
+        match get(name) {
+            None => {}
+            Some(Ok(v)) => {
+                let parsed = if name == "CRABBY_WM_EWMH_CONTROL" {
+                    crabby_wm::ControlGate::parse(&v).map(|_| ())
+                } else {
+                    crabby_wm::WaylandGate::parse(&v).map(|_| ())
+                };
+                if parsed.is_err() {
+                    return Err(format!(
+                        "invalid {name} {} (unknown or duplicate capability)",
+                        arg_shape(&v)
+                    ));
+                }
+            }
+            Some(Err(())) => return Err(format!("invalid {name} (not valid UTF-8)")),
+        }
+    }
     let kind = match args.theme {
         Some(k) => k,
         None => match get("CRABBY_WM_THEME") {
@@ -2738,6 +2947,12 @@ fn resolve_env(
             }
         },
     };
+    if render.is_some() && args.render.is_none() && args.non_gui_mode() {
+        return Err(
+            "CRABBY_WM_RENDER conflicts with the list/control/publish modes              (like --render, it is mutually exclusive with them)"
+                .into(),
+        );
+    }
     Ok((kind, view, dialog, render))
 }
 
@@ -2765,9 +2980,13 @@ fn refuse_symlinked_ancestors(path: &std::path::Path) -> std::io::Result<()> {
 /// Write the render PNG without destroying the prior file
 /// on failure: validate first, refuse symlinked ancestors
 /// and a symlinked/hardlinked/non-regular destination,
-/// fchmod an existing destination to 0600 through its
-/// handle, then write a short unpredictable temp file in
+/// then write a short unpredictable temp file (0600) in
 /// the same directory and rename over the destination.
+/// The existing destination is never chmodded or opened
+/// for writing before the rename succeeds — that both
+/// mutated the prior file on a later failure and made a
+/// read-only destination in a writable directory fail
+/// where rename would have replaced it cleanly.
 fn write_render_png(path: &std::path::Path, png: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     if png.is_empty() {
@@ -2797,40 +3016,16 @@ fn write_render_png(path: &std::path::Path, png: &[u8]) -> std::io::Result<()> {
                 "render destination is not a regular file",
             ));
         }
-        // Open the existing file (no-follow on Unix) to check
-        // hardlinks and tighten its mode through the handle
-        // before anything replaces it.
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            #[cfg(target_os = "macos")]
-            const FLAGS: i32 = 0x0100 | 0x0004; // O_NOFOLLOW|O_NONBLOCK
-            #[cfg(not(target_os = "macos"))]
-            const FLAGS: i32 = 0o400000 | 0o4000;
-            opts.custom_flags(FLAGS);
-        }
-        let existing = opts.open(path)?;
-        let md = existing.metadata()?;
-        if !md.is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "render destination is not a regular file",
-            ));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            use std::os::unix::fs::MetadataExt;
             if md.nlink() != 1 {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "render destination is hardlinked; refusing",
                 ));
             }
-            existing.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
-        drop(existing);
     }
     let dir = parent
         .map(|p| p.to_path_buf())
@@ -2890,20 +3085,33 @@ fn main() {
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("crabby-wm: {}", clean_label(&e.to_string()));
+            errln!("crabby-wm: {}", clean_label(&e.to_string()));
             std::process::exit(2);
         }
     };
     if args.help {
-        print!("{HELP}");
+        // Broken pipe (`--help | head`) exits clean.
+        use std::io::Write as _;
+        let _ = write!(std::io::stdout().lock(), "{HELP}");
         return;
     }
+    // Validate all CRABBY_WM_* env before dispatching any
+    // mode, so invalid values error in list/control/
+    // publish modes too and an env render path cannot
+    // silently coexist with them.
+    let (kind, view, dialog, render) = match resolve_env(&args, env_get) {
+        Ok(resolved) => resolved,
+        Err(e) => {
+            errln!("crabby-wm: {}", clean_label(&e.to_string()));
+            std::process::exit(2);
+        }
+    };
     if args.list_windows {
         match crabby_wm::ewmh_list_windows(args.display.as_deref()) {
             Ok(snap) => {
-                println!("{}", clean_label(&snap.summary()));
+                outln!("{}", clean_label(&snap.summary()));
                 if let Some(active) = snap.active_window {
-                    println!("active: 0x{active:x}");
+                    outln!("active: 0x{active:x}");
                 }
                 for win in snap.windows.iter().take(MAX_LIST_ROWS) {
                     let desktop = win.desktop.map(|d| (d + 1).to_string()).unwrap_or_else(|| {
@@ -2933,7 +3141,7 @@ fn main() {
                     if win.urgent {
                         flags.push("urgent");
                     }
-                    println!(
+                    outln!(
                         "0x{:x} desktop={} {} [{}] {} ({}){}",
                         win.id,
                         desktop,
@@ -2951,7 +3159,7 @@ fn main() {
                     );
                 }
                 if snap.windows.len() > MAX_LIST_ROWS {
-                    println!(
+                    outln!(
                         "... truncated: showing {} of {} window(s)",
                         MAX_LIST_ROWS,
                         snap.windows.len()
@@ -2962,7 +3170,7 @@ fn main() {
                 }
             }
             Err(e) => {
-                eprintln!("crabby-wm: {}", clean_label(&e.to_string()));
+                errln!("crabby-wm: {}", clean_label(&e.to_string()));
                 std::process::exit(1);
             }
         }
@@ -2988,14 +3196,14 @@ fn main() {
         let code = run_publish_foreground_app(path, args.display.as_deref(), args.watch_secs);
         std::process::exit(code);
     }
-    let (kind, view, dialog, render) = match resolve_env(&args, env_get) {
-        Ok(resolved) => resolved,
-        Err(e) => {
-            eprintln!("crabby-wm: {}", clean_label(&e.to_string()));
-            std::process::exit(2);
-        }
+    // --render is demo-only (no host probe, no real
+    // toplevel sync); the interactive GUI keeps the real
+    // probe/sync path.
+    let mut app = if render.is_some() {
+        App::new_demo(kind, view, dialog)
+    } else {
+        App::new(kind, view, dialog)
     };
-    let mut app = App::new(kind, view, dialog);
     let text = Text::load();
 
     if let Some(path) = render {
@@ -3007,10 +3215,10 @@ fn main() {
         // truncated through symlinks, blocked on FIFOs and
         // expect() panicked on unwritable paths.
         if let Err(e) = write_render_png(std::path::Path::new(&path), &png) {
-            eprintln!("crabby-wm: cannot write render {}: {e}", clean_label(&path));
+            errln!("crabby-wm: cannot write render {}: {e}", clean_label(&path));
             std::process::exit(1);
         }
-        println!("rendered {} ({w}x{h})", clean_label(&path));
+        outln!("rendered {} ({w}x{h})", clean_label(&path));
         return;
     }
 
@@ -3022,7 +3230,7 @@ fn main() {
     let mut window = match create_window(&config) {
         Ok(w) => w,
         Err(e) => {
-            eprintln!("crabby-wm: {}", clean_label(&e.to_string()));
+            errln!("crabby-wm: {}", clean_label(&e.to_string()));
             std::process::exit(1);
         }
     };
@@ -3465,6 +3673,211 @@ mod wm3_tests {
             .file_name()
             .to_string_lossy()
             .ends_with(".tmp")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod wm4_tests {
+    use super::*;
+    fn env_getter(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<Result<String, ()>> {
+        let owned: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |name: &str| {
+            owned
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| Ok(v.clone()))
+        }
+    }
+    #[test]
+    fn wm4_render_app_is_demo_only_no_host_state() {
+        let app = App::new_demo(ThemeKind::Light, View::Tiling, false);
+        assert!(!app.probe_real);
+        assert!(app.probe.display.is_none() && app.probe.wayland_display.is_none());
+        assert!(app.probe.desktop.is_none() && app.probe.compositor.is_none());
+        assert!(app.probe.drm_outputs.is_empty());
+        assert!(app.source_label.contains("demo"), "{}", app.source_label);
+        // Exactly the demo model, nothing synced from a host.
+        let demo = demo_wm();
+        assert_eq!(app.wm.windows.len(), demo.windows.len());
+        assert_eq!(
+            app.wm.windows.iter().map(|w| w.id).collect::<Vec<_>>(),
+            demo.windows.iter().map(|w| w.id).collect::<Vec<_>>()
+        );
+    }
+    #[test]
+    fn wm4_env_validated_before_non_gui_modes_and_render_conflicts() {
+        for argv in [
+            vec!["--list-windows"],
+            vec!["--control", "activate:1"],
+            vec!["--wayland-list-windows"],
+            vec!["--wayland-list-workspaces"],
+            vec!["--publish-foreground-app", "fg.txt"],
+        ] {
+            let args = parse_args_from(argv.iter().map(|s| s.to_string())).unwrap();
+            for (name, value) in [
+                ("CRABBY_WM_THEME", "bogus"),
+                ("CRABBY_WM_VIEW", "bogus"),
+                ("CRABBY_WM_RENDER", ""),
+                ("CRABBY_WM_EWMH_CONTROL", "bogus"),
+                ("CRABBY_WM_WAYLAND_CONTROL", "focus,focus"),
+                // Valid env render still conflicts with a
+                // non-GUI mode, like --render does.
+                ("CRABBY_WM_RENDER", "out.png"),
+            ] {
+                assert!(
+                    resolve_env(&args, env_getter(&[(name, value)])).is_err(),
+                    "{argv:?} with {name}={value:?} accepted"
+                );
+            }
+            // Valid env values do not block the mode.
+            assert!(resolve_env(
+                &args,
+                env_getter(&[
+                    ("CRABBY_WM_THEME", "dark"),
+                    ("CRABBY_WM_EWMH_CONTROL", "focus,close"),
+                    ("CRABBY_WM_WAYLAND_CONTROL", "all"),
+                ])
+            )
+            .is_ok());
+        }
+        // Env render remains valid for the GUI/render path.
+        let args = parse_args_from(Vec::<String>::new()).unwrap();
+        let (_k, _v, _d, render) =
+            resolve_env(&args, env_getter(&[("CRABBY_WM_RENDER", "out.png")])).unwrap();
+        assert_eq!(render.as_deref(), Some("out.png"));
+    }
+    #[test]
+    fn wm4_modifier_guards_and_theme_blocked_by_confirm_modal() {
+        let mut app = App::new_demo(ThemeKind::Light, View::Tiling, false);
+        // Plain / Ctrl / Meta Tab never start Alt-Tab.
+        app.key(PKey::Tab, false, false, false, false);
+        assert!(app.alt_tab.is_none());
+        app.key(PKey::Tab, false, true, true, false);
+        assert!(app.alt_tab.is_none());
+        app.key(PKey::Tab, false, true, false, true);
+        assert!(app.alt_tab.is_none());
+        // Alt+Tab does; Alt+Shift+Tab cycles.
+        app.key(PKey::Tab, false, true, false, false);
+        assert!(app.alt_tab.is_some());
+        app.key(PKey::Escape, false, false, false, false);
+        assert!(app.alt_tab.is_none());
+        // Char actions need no Ctrl/Meta/Alt.
+        for (alt, ctrl, meta) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            app.key(PKey::Char('q'), false, alt, ctrl, meta);
+            assert!(app.confirm_close.is_none(), "modified q armed close");
+        }
+        let start_ws = app.active_workspace();
+        app.key(PKey::Char('2'), false, false, false, true);
+        assert_eq!(app.active_workspace(), start_ws);
+        app.key(PKey::Char('2'), false, false, false, false);
+        assert_ne!(app.active_workspace(), start_ws);
+        assert!(
+            app.status.to_lowercase().contains("model workspace"),
+            "{}",
+            app.status
+        );
+        // Theme click is blocked while confirm is armed.
+        let id = app.wm.windows[0].id;
+        app.arm_close(id);
+        let status = app.status.clone();
+        app.activate("theme:dark");
+        assert_eq!(chrome::theme_name(app.kind), "Light");
+        assert_eq!(app.status, status);
+        assert!(app.confirm_close.is_some());
+        app.activate("dialog:cancel");
+        app.activate("theme:dark");
+        assert_eq!(chrome::theme_name(app.kind), "Dark");
+    }
+    #[test]
+    fn wm4_model_only_status_wording() {
+        let mut app = App::new_demo(ThemeKind::Light, View::Tiling, false);
+        let focused = app.wm.focused.unwrap();
+        let other = app
+            .wm
+            .windows
+            .iter()
+            .map(|w| w.id)
+            .find(|id| *id != focused)
+            .unwrap();
+        app.activate(&format!("win:{other}"));
+        assert!(app.status.contains("model window"), "{}", app.status);
+        app.activate("act:min");
+        assert!(app.status.contains("model window"), "{}", app.status);
+        // Close flow says model window at confirm and after.
+        let id = app.wm.focused.expect("focus after minimize");
+        app.arm_close(id);
+        app.activate("dialog:confirm");
+        assert!(app.status.contains("model window"), "{}", app.status);
+        assert!(app.wm.window(id).is_none());
+    }
+    #[test]
+    fn wm4_capped_list_and_broken_pipe_emit() {
+        let items: Vec<u32> = (0..100).collect();
+        let text = capped_list(&items);
+        assert!(text.contains("+84 more"), "{text}");
+        assert!(text.len() < 120, "{text}");
+        assert_eq!(capped_list(&[1u32, 2, 3]), "[1, 2, 3]");
+        assert_eq!(capped_list::<u32>(&[]), "[]");
+        struct BrokenPipe;
+        impl std::io::Write for BrokenPipe {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "closed",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "closed",
+                ))
+            }
+        }
+        // Must not panic: list/help output to a closed pipe
+        // is a clean exit.
+        emit_line(&mut BrokenPipe, "row");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn wm4_render_readonly_dest_replaced_and_prior_not_chmodded() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-wm4-render-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("out.png");
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        // A failed render must not chmod (or otherwise
+        // mutate) the prior destination.
+        assert!(write_render_png(&path, b"").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        // Read-only destination in a writable directory
+        // succeeds via rename, landing at 0600.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        write_render_png(&path, b"new-png").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new-png");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

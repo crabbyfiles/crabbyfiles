@@ -386,6 +386,11 @@ impl MoveDrag {
     /// work areas (the one under the pointer drives snap
     /// preview); `neighbours` are other windows' rects.
     pub fn update(&mut self, px: i32, py: i32, work_areas: &[Geo], neighbours: &[Geo]) -> DragStep {
+        // `config` is pub and may have been mutated past
+        // `begin`'s sanitisation; re-clamp threshold/snap/
+        // resistance/titlebar on every step so a forged
+        // config cannot wedge or over-snap the drag.
+        self.config = self.config.sanitized();
         let work_areas = capped_work_areas(work_areas);
         if !self.active {
             let dx = (px as i64 - self.press.0 as i64).abs();
@@ -567,6 +572,11 @@ impl ResizeDrag {
     }
 
     pub fn update(&mut self, px: i32, py: i32, work_areas: &[Geo]) -> DragStep {
+        // As in MoveDrag: pub config/constraints mutated
+        // after `begin` are re-sanitised before use (and
+        // written back, so the stored values are sane too).
+        self.config = self.config.sanitized();
+        self.constraints = self.constraints.sanitized();
         let work_areas = capped_work_areas(work_areas);
         if !self.handle.is_resize() {
             return DragStep {
@@ -1280,5 +1290,69 @@ mod wm3_tests {
             w >= 1 && w <= MAX_SIZE_PX && h >= 1 && h <= MAX_SIZE_PX,
             "{w}x{h}"
         );
+    }
+}
+
+#[cfg(test)]
+mod wm4_tests {
+    use super::*;
+
+    #[test]
+    fn wm4_move_drag_resanitises_forged_config_on_update() {
+        let mut drag = MoveDrag::begin(
+            Geo::new(100, 100, 800, 600),
+            200,
+            120,
+            DragConfig::default(),
+        );
+        // Forged after begin: an i32::MAX threshold would
+        // wedge the drag inactive forever, a huge snap
+        // distance would capture from across the screen.
+        drag.config.threshold_px = i32::MAX;
+        drag.config.snap_distance = i32::MAX;
+        drag.config.resistance_px = i32::MAX;
+        drag.config.titlebar_h = i32::MAX;
+        let step = drag.update(400, 300, &[Geo::new(0, 0, 1920, 1080)], &[]);
+        assert!(step.active, "forged threshold wedged the drag");
+        assert_eq!(drag.config.threshold_px, 64);
+        assert_eq!(drag.config.snap_distance, 128);
+        assert_eq!(drag.config.resistance_px, 256);
+        assert_eq!(drag.config.titlebar_h, 128);
+        // Negative values clamp to the floor, not wrap.
+        drag.config.threshold_px = -50;
+        drag.config.snap_distance = -50;
+        drag.config.resistance_px = -50;
+        let _ = drag.update(401, 300, &[Geo::new(0, 0, 1920, 1080)], &[]);
+        assert_eq!(drag.config.threshold_px, 0);
+        assert_eq!(drag.config.snap_distance, 0);
+        assert_eq!(drag.config.resistance_px, 0);
+    }
+
+    #[test]
+    fn wm4_resize_drag_resanitises_forged_config_and_constraints() {
+        let mut drag = ResizeDrag::begin(
+            Geo::new(100, 100, 800, 600),
+            ResizeHandle::SouthEast,
+            900,
+            700,
+            SizeConstraints::default(),
+            DragConfig::default(),
+        );
+        drag.config.threshold_px = i32::MAX;
+        drag.config.snap_distance = i32::MAX;
+        drag.constraints.min_w = i32::MAX;
+        drag.constraints.min_h = i32::MAX;
+        drag.constraints.inc_w = i32::MAX;
+        drag.constraints.aspect_milli = u32::MAX;
+        let step = drag.update(1000, 800, &[Geo::new(0, 0, 1920, 1080)]);
+        assert!(step.active);
+        assert_eq!(drag.config.threshold_px, 64);
+        assert_eq!(drag.config.snap_distance, 128);
+        assert_eq!(drag.constraints.min_w, 16384);
+        assert_eq!(drag.constraints.min_h, 16384);
+        assert_eq!(drag.constraints.inc_w, 512);
+        assert_eq!(drag.constraints.aspect_milli, 10000);
+        assert!(step.rect.w >= 1 && step.rect.w <= MAX_SIZE_PX);
+        assert!(step.rect.h >= 1 && step.rect.h <= MAX_SIZE_PX);
     }
 }

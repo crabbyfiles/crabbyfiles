@@ -125,16 +125,22 @@ impl Chord {
 /// A forged struct literal can carry ESC/control/format
 /// characters (or a `+` that forges a modifier) in `key`;
 /// `format()` is display/terminal-bound, so it never echoes
-/// them raw. Valid keys pass through unchanged.
+/// them raw. A valid key is canonicalised (`tab`/`return`/
+/// `f12`/`a` format as `Tab`/`Enter`/`F12`/`A`), so the
+/// output stays inside the exact grammar `parse` accepts.
+/// An invalid key is sanitised and capped, `+`/whitespace
+/// stripped, and a result that is empty or modifier-like
+/// (`Ctrl`, `alt`, `+Alt` after stripping) becomes
+/// `<invalid>` rather than forging a modifier segment.
 fn clean_key_for_format(key: &str) -> String {
-    if valid_key_name(key) {
-        return key.to_string();
+    if valid_key_name(key) && !is_modifier_name(key) {
+        return canonical_key(key);
     }
     let clean: String = crate::shell::sanitize_display_text(key, 16)
         .chars()
-        .filter(|c| *c != '+')
+        .filter(|c| *c != '+' && !c.is_whitespace())
         .collect();
-    if clean.is_empty() {
+    if clean.is_empty() || is_modifier_name(&clean) {
         "<invalid>".into()
     } else {
         clean
@@ -773,5 +779,59 @@ mod wm3_tests {
         assert!(!err.contains("secretkey"), "{err:?}");
         // Valid chords still format exactly.
         assert_eq!(Chord::alt("Tab").format(), "Alt+Tab");
+    }
+}
+
+#[cfg(test)]
+mod wm4_tests {
+    use super::*;
+
+    fn forged(ctrl: bool, alt: bool, key: &str) -> Chord {
+        Chord {
+            ctrl,
+            alt,
+            shift: false,
+            sup: false,
+            key: key.into(),
+        }
+    }
+
+    #[test]
+    fn wm4_format_canonicalises_valid_forged_keys_parseably() {
+        // Non-canonical spellings format inside the exact
+        // grammar parse accepts, and round-trip.
+        for (key, want) in [
+            ("tab", "Alt+Tab"),
+            ("return", "Alt+Enter"),
+            ("esc", "Alt+Escape"),
+            ("f12", "Alt+F12"),
+            ("a", "Alt+A"),
+            ("pageup", "Alt+PageUp"),
+        ] {
+            let shown = forged(false, true, key).format();
+            assert_eq!(shown, want, "{key}");
+            assert_eq!(Chord::parse(&shown).unwrap().format(), shown);
+        }
+    }
+
+    #[test]
+    fn wm4_format_modifier_like_and_hostile_keys_are_safe() {
+        // A modifier name as the key never forges a second
+        // modifier segment, in any spelling.
+        for key in ["Ctrl", "alt", "Shift", "Super", "+Alt", "Al+t", ""] {
+            let shown = forged(true, false, key).format();
+            assert_eq!(shown, "Ctrl+<invalid>", "{key:?}");
+        }
+        assert_eq!(forged(false, false, "Ctrl").format(), "<invalid>");
+        // Control/format/whitespace/`+` never echo raw, and
+        // the key segment is capped.
+        let shown = forged(true, false, "a b\u{202e}\u{1b}+Alt").format();
+        assert!(!shown.contains('\u{202e}') && !shown.contains('\u{1b}'));
+        assert!(!shown.contains(' ') && !shown.contains("+Alt"), "{shown:?}");
+        let shown = forged(false, true, &"x".repeat(500)).format();
+        assert!(shown.chars().count() <= "Alt+".len() + 16, "{shown:?}");
+        // Ordinary chords are unchanged.
+        assert_eq!(Chord::alt("Tab").format(), "Alt+Tab");
+        assert_eq!(Chord::sup_shift("1").format(), "Super+Shift+1");
     }
 }

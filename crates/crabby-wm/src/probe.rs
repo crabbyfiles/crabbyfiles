@@ -306,6 +306,21 @@ fn canonical_proc_pid(name: &str) -> bool {
 /// pathological `/proc`/`/sys` entry must not allocate
 /// without limit.
 fn read_bounded(path: &Path, cap: usize) -> Option<(Vec<u8>, bool)> {
+    // O_NONBLOCK: a FIFO (or other blocking special file)
+    // planted where a small host file is expected must not
+    // hang the probe on open/read. Regular /proc and /sys
+    // files are unaffected; a would-block read fails
+    // closed as `None` below.
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NONBLOCK)
+            .open(path)
+            .ok()?
+    };
+    #[cfg(not(unix))]
     let file = std::fs::File::open(path).ok()?;
     let mut bytes = Vec::new();
     file.take(cap as u64 + 1).read_to_end(&mut bytes).ok()?;
@@ -334,7 +349,17 @@ const MAX_MODES_BYTES: usize = 16 * 1024;
 /// the probe scan or allocate without limit.
 const MAX_DRM_ENTRIES: usize = 4096;
 const MAX_DRM_OUTPUTS: usize = 256;
-const MAX_PROC_ENTRIES: usize = 1_000_000;
+/// Desktop-session probe, not a process census: 64k
+/// entries bounds the stat/read work on a flooded /proc
+/// while covering any plausible desktop host. Past it the
+/// compositor is honestly not found, never guessed.
+const MAX_PROC_ENTRIES: usize = 65_536;
+
+/// `O_NONBLOCK` value per platform (no libc dependency).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const O_NONBLOCK: i32 = 0o4000;
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+const O_NONBLOCK: i32 = 0x0004;
 
 fn read_drm(root: &Path) -> Vec<DrmOutput> {
     let mut out = Vec::new();
@@ -392,45 +417,56 @@ fn owner_uid(_path: &Path) -> Option<u32> {
 }
 
 fn scan_compositor(proc_root: &Path) -> Option<String> {
-    // Our own uid from /proc/self ownership; a compositor
-    // owned by this user is the session's compositor,
-    // while another user's same-named process (a second
-    // seat/session on a shared host) must not be reported
-    // as ours when an own-uid match exists.
+    // Our own uid from /proc/self ownership. Only a
+    // compositor owned by this user is reported as the
+    // session's: another user's same-named process (a
+    // second seat/session on a shared host) is never
+    // reported as ours, not even as a fallback when no
+    // own-uid match exists.
     scan_compositor_for_uid(proc_root, owner_uid(Path::new("/proc/self")))
 }
 
 fn scan_compositor_for_uid(proc_root: &Path, own_uid: Option<u32>) -> Option<String> {
     let entries = std::fs::read_dir(proc_root).ok()?;
-    let mut other_uid_match: Option<String> = None;
     for entry in entries.flatten().take(MAX_PROC_ENTRIES) {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if !canonical_proc_pid(&name) {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !canonical_proc_pid(name) {
             continue;
         }
-        let Some(comm) = read_bounded_string(&entry.path().join("comm"), MAX_COMM_BYTES) else {
+        let dir = entry.path();
+        // A pid entry must be a plain directory, not a
+        // symlink to somewhere with a planted `comm`.
+        match std::fs::symlink_metadata(&dir) {
+            Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {}
+            _ => continue,
+        }
+        // Stat owner before reading `comm`: another user's
+        // process is skipped without opening its files,
+        // and an unstat'able entry establishes nothing.
+        if let Some(uid) = own_uid {
+            if owner_uid(&dir) != Some(uid) {
+                continue;
+            }
+        }
+        let Some(comm) = read_bounded_string(&dir.join("comm"), MAX_COMM_BYTES) else {
             continue;
         };
-        let Some(c) = known_compositor(&comm) else {
-            continue;
-        };
-        match own_uid {
-            // No uid evidence available: first match wins,
-            // as before.
-            None => return Some(c.to_string()),
-            Some(uid) if owner_uid(&entry.path()) == Some(uid) => {
-                return Some(c.to_string());
+        // Re-stat after the read: a pid recycled between
+        // the owner check and the comm read must not lend
+        // its name to the previous owner's uid.
+        if let Some(uid) = own_uid {
+            if owner_uid(&dir) != Some(uid) {
+                continue;
             }
-            // Another user's (or unstat'able) compositor:
-            // remember it, but keep scanning for our own.
-            Some(_) => {
-                if other_uid_match.is_none() {
-                    other_uid_match = Some(c.to_string());
-                }
-            }
+        }
+        if let Some(c) = known_compositor(&comm) {
+            return Some(c.to_string());
         }
     }
-    other_uid_match
+    None
 }
 
 /// Probe the real host. Read-only; safe anywhere.
@@ -762,12 +798,49 @@ mod wm3_tests {
         }
         let own = owner_uid(&root).expect("temp dir has an owner");
         // Both entries are own-uid here, so the scan returns
-        // one of them; with a foreign own-uid both are
-        // other-uid and the first remembered match is kept.
+        // one of them. With a foreign own-uid both are
+        // other-uid: another user's compositor is never
+        // reported as this session's, not even as fallback.
         let found = scan_compositor_for_uid(&root, Some(own)).unwrap();
         assert!(found == "sway" || found == "labwc", "{found}");
-        let foreign = scan_compositor_for_uid(&root, Some(own.wrapping_add(1))).unwrap();
-        assert!(foreign == "sway" || foreign == "labwc", "{foreign}");
+        assert_eq!(
+            scan_compositor_for_uid(&root, Some(own.wrapping_add(1))),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod wm4_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_comm_does_not_block_the_scan() {
+        let root = std::env::temp_dir().join(format!(
+            "crabby-wm-probe-fifo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let pid = root.join("100");
+        std::fs::create_dir_all(&pid).unwrap();
+        // A FIFO where comm is expected: opening/reading it
+        // without O_NONBLOCK would hang the probe forever.
+        let made = std::process::Command::new("mkfifo")
+            .arg(pid.join("comm"))
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if made {
+            assert_eq!(scan_compositor_for_uid(&root, None), None);
+            assert!(read_bounded(&pid.join("comm"), MAX_COMM_BYTES)
+                .map(|(bytes, _)| bytes.is_empty())
+                .unwrap_or(true));
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

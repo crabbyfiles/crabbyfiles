@@ -104,13 +104,28 @@ pub fn identity_from_snapshot(snap: &EwmhSnapshot) -> Option<String> {
     let active = snap.active_window.filter(|id| *id != 0)?;
     // Duplicate client-list entries for the active id are
     // ambiguous evidence: first-wins would let a planted twin
-    // claim the foreground identity (proof13).
-    let mut matches = snap.windows.iter().filter(|w| w.id == active);
+    // claim the foreground identity (proof13). The scan is
+    // capped at the reader's window cap: an active id past
+    // it establishes nothing.
+    let mut matches = snap
+        .windows
+        .iter()
+        .take(crate::ewmh::MAX_EWMH_WINDOWS)
+        .filter(|w| w.id == active);
     let window = matches.next()?;
     if matches.next().is_some() {
         return None;
     }
     if window.minimized {
+        return None;
+    }
+    // A recorded WM_STATE other than NormalState (1)
+    // disqualifies: WithdrawnState (0) is not a mapped
+    // foreground window however the active pointer and
+    // _NET_WM_STATE flags read, IconicState (3) is
+    // minimized, and any other recorded value is corrupt.
+    // Absent (None) establishes nothing either way.
+    if window.wm_state.is_some_and(|state| state != 1) {
         return None;
     }
     // An active window on another desktop is not the
@@ -197,7 +212,14 @@ pub fn should_publish(
 /// `..` component (the shell reader refuses those too, so
 /// publishing through one would write an unreadable seam),
 /// a non-directory parent component, and a non-regular
-/// existing target. The temp file is `create_new` 0600 in
+/// existing target. On Unix the immediate parent must
+/// also be owned by the effective uid and must not be
+/// world-writable — unless it is sticky, where
+/// other users still cannot rename/delete our files
+/// (the seam belongs in a session-owned directory, not
+/// a shared writable one; publishing directly into e.g.
+/// `/tmp` is refused by the ownership rule). The temp
+/// file is `create_new` 0600 in
 /// the same directory, fsynced, then renamed over the
 /// target (rename replaces a swapped-in symlink itself,
 /// never its victim), and the directory is fsynced after.
@@ -272,7 +294,44 @@ fn refuse_unsafe_parent(dir: &Path) -> Result<(), String> {
             Err(e) => return Err(format!("could not stat {}: {e}", cur.display())),
         }
     }
+    // Immediate parent only: ancestors like `/` and `/tmp`
+    // are legitimately root-owned, but the directory the
+    // seam actually lives in must be ours and not shared-
+    // writable (sticky excepted; see `publish`).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let md = std::fs::symlink_metadata(dir)
+            .map_err(|e| format!("could not stat {}: {e}", dir.display()))?;
+        if !parent_owner_mode_ok(md.uid(), md.mode(), effective_uid()) {
+            return Err(format!(
+                "parent directory {} is not owned by the effective uid or is \
+                 world-writable without the sticky bit; refusing",
+                dir.display()
+            ));
+        }
+    }
     Ok(())
+}
+
+/// Unix parent rule, pure part: owned by the effective
+/// uid, and not world-writable unless sticky
+/// (sticky bars other users from renaming/deleting our
+/// seam/temp even in a writable directory).
+#[cfg(unix)]
+fn parent_owner_mode_ok(owner: u32, mode: u32, euid: u32) -> bool {
+    owner == euid && (mode & 0o002 == 0 || mode & 0o1000 != 0)
+}
+
+#[cfg(unix)]
+fn effective_uid() -> u32 {
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    unsafe { geteuid() }
+}
+
+#[cfg(unix)]
+extern "C" {
+    fn geteuid() -> u32;
 }
 
 fn write_atomic_0600(dir: &Path, path: &Path, text: &str) -> Result<(), String> {
@@ -329,12 +388,23 @@ fn write_atomic_0600(dir: &Path, path: &Path, text: &str) -> Result<(), String> 
         return match std::fs::rename(&tmp, path) {
             Ok(()) => {
                 // Fsync the parent so the rename itself is
-                // durable, not just the file contents.
+                // durable, not just the file contents. A
+                // failure is reported, not swallowed: the
+                // seam was renamed into place but its
+                // durability is unconfirmed, and claiming
+                // success would overstate the publish.
                 #[cfg(unix)]
                 {
-                    if let Ok(d) = std::fs::File::open(dir) {
-                        let _ = d.sync_all();
-                    }
+                    let d = std::fs::File::open(dir).map_err(|e| {
+                        format!(
+                            "published {} but could not open parent {} to fsync: {e}",
+                            path.display(),
+                            dir.display()
+                        )
+                    })?;
+                    d.sync_all().map_err(|e| {
+                        format!("published {} but parent fsync failed: {e}", path.display())
+                    })?;
                 }
                 Ok(())
             }
@@ -405,6 +475,7 @@ mod tests {
             always_on_top: false,
             urgent: false,
             state_atoms: vec![],
+            wm_state: None,
         }
     }
 
@@ -676,6 +747,7 @@ mod proof13_tests {
             always_on_top: false,
             urgent: false,
             state_atoms: vec![],
+            wm_state: None,
         };
         let snap = EwmhSnapshot {
             display: ":99".into(),
@@ -725,6 +797,7 @@ mod proof22_tests {
                 always_on_top: false,
                 urgent: false,
                 state_atoms: vec![],
+                wm_state: None,
             }],
         };
         assert_eq!(identity_from_snapshot(&snap), None);
@@ -798,6 +871,7 @@ mod wm2_tests {
                 always_on_top: false,
                 urgent: false,
                 state_atoms: vec![],
+                wm_state: None,
             }],
         };
         assert_eq!(identity_from_snapshot(&snap), None);
@@ -819,5 +893,107 @@ mod wm2_tests {
         no_count.desktop_count = None;
         no_count.current_desktop = Some(3);
         assert_eq!(identity_from_snapshot(&no_count), None);
+    }
+}
+
+#[cfg(test)]
+mod wm4_tests {
+    use super::*;
+    use crate::ewmh::EwmhWindow;
+
+    fn snap_with_wm_state(wm_state: Option<u32>) -> EwmhSnapshot {
+        EwmhSnapshot {
+            display: ":0".into(),
+            supported: true,
+            wm_name: None,
+            active_window: Some(7),
+            current_desktop: Some(0),
+            desktop_count: Some(1),
+            desktop_names: vec![],
+            workareas: vec![],
+            windows: vec![EwmhWindow {
+                id: 7,
+                title: "t".into(),
+                app: "Firefox".into(),
+                desktop: Some(0),
+                sticky: false,
+                pid: None,
+                rect: None,
+                minimized: false,
+                maximized: false,
+                fullscreen: false,
+                always_on_top: false,
+                urgent: false,
+                state_atoms: vec![],
+                wm_state,
+            }],
+        }
+    }
+
+    #[test]
+    fn withdrawn_or_iconic_wm_state_disqualifies_identity() {
+        // Absent / NormalState publish; Withdrawn (0),
+        // Iconic (3) and corrupt values never do, even
+        // with a valid class and active pointer.
+        assert_eq!(
+            identity_from_snapshot(&snap_with_wm_state(None)).as_deref(),
+            Some("Firefox")
+        );
+        assert_eq!(
+            identity_from_snapshot(&snap_with_wm_state(Some(1))).as_deref(),
+            Some("Firefox")
+        );
+        for state in [0, 2, 3, 99] {
+            assert_eq!(
+                identity_from_snapshot(&snap_with_wm_state(Some(state))),
+                None,
+                "wm_state {state}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parent_owner_mode_rule() {
+        assert!(parent_owner_mode_ok(1000, 0o40755, 1000));
+        assert!(parent_owner_mode_ok(1000, 0o40700, 1000));
+        // Sticky shared-writable is allowed (others cannot
+        // rename/delete our files there).
+        assert!(parent_owner_mode_ok(1000, 0o41777, 1000));
+        // Non-sticky world-writable, and any foreign
+        // owner, refuse.
+        assert!(!parent_owner_mode_ok(1000, 0o40777, 1000));
+        assert!(parent_owner_mode_ok(1000, 0o40775, 1000)); // group-writable tolerated
+        assert!(!parent_owner_mode_ok(1000, 0o40757, 1000));
+        assert!(!parent_owner_mode_ok(0, 0o41777, 1000));
+        assert!(!parent_owner_mode_ok(1001, 0o40755, 1000));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_refuses_shared_writable_parent_allows_sticky() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!(
+            "crabby-wm-foreground-parent-mode-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let seam = base.join("foreground-app.txt");
+        // Group/world-writable, non-sticky: refused, no file.
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let err = publish(&seam, Some("Firefox"), 7, 1).unwrap_err();
+        assert!(err.contains("world-writable"), "{err}");
+        assert!(!seam.exists());
+        // Sticky + writable, owned by us: allowed.
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        publish(&seam, Some("Firefox"), 7, 1).unwrap();
+        assert!(seam.exists());
+        // Restore a removable mode before cleanup.
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
