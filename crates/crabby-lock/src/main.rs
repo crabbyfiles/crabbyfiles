@@ -584,7 +584,7 @@ impl App {
                 }
                 self.controller.submit(&mut auth, now);
                 self.caps_lock = true;
-                self.shake_started = Some(Instant::now() - Duration::from_millis(30));
+                self.shake_started = Instant::now().checked_sub(Duration::from_millis(30));
                 self.status = "Incorrect PIN (demo). Nothing was verified; try again.".into();
             }
             SeedState::Unlocked => {
@@ -648,6 +648,15 @@ impl App {
             self.policy.lock_on_suspend = enforced.lock_on_sleep;
             self.policy.privacy = enforced.preview_mode.notification_privacy();
             self.policy.show_media_controls = enforced.media_controls_on_lock;
+        } else {
+            // Enforced file gone/corrupt (lock5): its fields
+            // must not stay in force indefinitely — revert
+            // them to the authorized prefs values.
+            let auth = self.prefs_authorized.policy;
+            self.policy.idle_minutes = auth.idle_minutes;
+            self.policy.lock_on_suspend = auth.lock_on_suspend;
+            self.policy.privacy = auth.privacy;
+            self.policy.show_media_controls = auth.show_media_controls;
         }
         let (family_gate, family_gate_error) = family_gate_from_env_quiet();
         let gate_changed = match &family_gate_error {
@@ -842,8 +851,30 @@ impl App {
                 format!("Entry too long (max {max} characters); entry cleared, nothing submitted.");
             return;
         }
+        let now = self.time.now_unix();
         for c in text.chars().take(256) {
-            self.controller.entry_push(c);
+            if !self.controller.entry_push_at(c, now) {
+                // A refused character must not silently
+                // transform the credential (lock5): paste
+                // "12-34" becoming PIN 1234, or a password
+                // losing a refused character, submits a
+                // different secret and burns an attempt.
+                // Clear and say so; single keystrokes that
+                // are refused (lockout, unconfigured kind)
+                // just report.
+                if count > 1 {
+                    self.controller.entry_clear();
+                    self.status =
+                        "Entry contained a character that cannot be entered; entry cleared, nothing submitted."
+                            .into();
+                } else if matches!(
+                    self.controller.feedback(now),
+                    EntryFeedback::LockedOut { .. }
+                ) {
+                    self.status = "Entry refused while locked out.".into();
+                }
+                return;
+            }
         }
     }
 
@@ -954,7 +985,34 @@ impl App {
             // nothing and sets no pending snapshot, so
             // Close has nothing unauthenticated to flush.
             if self.policy != before.0 {
-                self.prefs_authorized.policy = self.policy;
+                // Field by field, like accessibility (lock5):
+                // self.policy may carry enforced Settings
+                // values diverging from prefs; copying it
+                // whole ratified them into prefs, where they
+                // survived removal of the enforced file.
+                let (was, now) = (before.0, self.policy);
+                let auth = &mut self.prefs_authorized.policy;
+                if now.idle_minutes != was.idle_minutes {
+                    auth.idle_minutes = now.idle_minutes;
+                }
+                if now.lock_on_suspend != was.lock_on_suspend {
+                    auth.lock_on_suspend = now.lock_on_suspend;
+                }
+                if now.lock_on_lid_close != was.lock_on_lid_close {
+                    auth.lock_on_lid_close = now.lock_on_lid_close;
+                }
+                if now.grace_secs != was.grace_secs {
+                    auth.grace_secs = now.grace_secs;
+                }
+                if now.privacy != was.privacy {
+                    auth.privacy = now.privacy;
+                }
+                if now.show_media_controls != was.show_media_controls {
+                    auth.show_media_controls = now.show_media_controls;
+                }
+                if now.allow_user_switching != was.allow_user_switching {
+                    auth.allow_user_switching = now.allow_user_switching;
+                }
             }
             let (was, now) = (before.1, self.a11y);
             let auth = &mut self.prefs_authorized.accessibility;
@@ -1023,7 +1081,15 @@ impl App {
                 "clear" => self.controller.entry_clear(),
                 _ => {
                     if let Some(c) = d.chars().next() {
-                        self.controller.entry_push(c);
+                        let now = self.time.now_unix();
+                        if !self.controller.entry_push_at(c, now)
+                            && matches!(
+                                self.controller.feedback(now),
+                                EntryFeedback::LockedOut { .. }
+                            )
+                        {
+                            self.status = "Entry refused while locked out.".into();
+                        }
                     }
                 }
             }
@@ -1870,9 +1936,17 @@ fn draw_side_cards(
     let card = Rect::new(x, media_y, w, media_h);
     chrome::card(p, card, pal, glass);
     chrome::heading(text, p, "Media", x + 20.0, media_y + 28.0, pal);
+    // The player identity is media data too (lock5): when
+    // policy hides media controls it must not leak which
+    // app is playing.
+    let media_source_label = if app.policy.show_media_controls {
+        app.media_source.as_str()
+    } else {
+        "hidden by policy"
+    };
     text.draw_right(
         p,
-        &text.fit(&app.media_source, 11.5, w - 160.0),
+        &text.fit(media_source_label, 11.5, w - 160.0),
         x + w - 20.0,
         media_y + 28.0,
         11.5,
@@ -2731,8 +2805,14 @@ fn write_render_png(dest: &std::path::Path, png: &[u8]) -> Result<(), String> {
         options.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o644);
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            // Preserve an existing destination's mode
+            // (lock5): replacing a 0600 placeholder must
+            // not widen it to umask-default 0644.
+            let mode = std::fs::metadata(dest)
+                .map(|m| m.mode() & 0o777)
+                .unwrap_or(0o644);
+            options.mode(mode);
         }
         match options.open(&tmp) {
             Ok(mut file) => {
@@ -2799,7 +2879,10 @@ fn prefs_path_from_env(
 /// evaluation against the real backend, like `--now` /
 /// `--offset-min`. The value is never echoed.
 fn auth_offset_env_refused(auth_chkpwd: bool, v: Option<&std::ffi::OsStr>) -> bool {
-    auth_chkpwd && v.is_some_and(|v| !v.is_empty())
+    // Any presence, even empty (lock5): a present-but-empty
+    // value is invalid explicit config to offset discovery
+    // and yields UTC instead of the system offset.
+    auth_chkpwd && v.is_some()
 }
 
 /// Physical framebuffer geometry for a logical window size
@@ -3408,7 +3491,7 @@ mod audit_fix_tests {
             true,
             Some(OsStr::new("3600"))
         ));
-        assert!(!super::auth_offset_env_refused(true, Some(OsStr::new(""))));
+        assert!(super::auth_offset_env_refused(true, Some(OsStr::new(""))));
         assert!(!super::auth_offset_env_refused(true, None));
         assert!(!super::auth_offset_env_refused(
             false,

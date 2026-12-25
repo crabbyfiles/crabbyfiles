@@ -63,15 +63,38 @@ const DBUS_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Bounded regular-file read: a fifo/device planted at a feed
 /// path must refuse, never block the lock screen on open.
 fn read_bounded(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    read_bounded_follow(path, max_bytes, true)
+}
+
+/// `follow=false` refuses a symlinked final component
+/// (lock5): battery attribute files inside a real device
+/// directory must not redirect the read outside the root.
+fn read_bounded_follow(path: &Path, max_bytes: u64, follow: bool) -> std::io::Result<String> {
+    if !follow && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "symlinked feed file refused",
+        ));
+    }
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        let flags = 0o4000; // O_NONBLOCK
+        let mut flags = 0o4000; // O_NONBLOCK
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let flags = 0x0004;
+        let mut flags = 0x0004;
+        if !follow {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                flags |= 0o400000; // O_NOFOLLOW
+            }
+            #[cfg(target_os = "macos")]
+            {
+                flags |= 0x0100; // O_NOFOLLOW
+            }
+        }
         options.custom_flags(flags);
     }
     let file = options.open(path)?;
@@ -514,6 +537,18 @@ pub fn username_for_uid(content: &str, uid: u32) -> Option<String> {
         }
     }
     let found = found?;
+    // Name-based PAM/unix_chkpwd lookup resolves the FIRST
+    // row with this name, whatever its uid (lock5): if any
+    // other row claims the same name under a different (or
+    // unparseable) uid, verifying by name could check a
+    // different account's password — e.g. `root` uid 1000
+    // listed before `root` uid 0 unlocking a root session.
+    for line in content.split('\n') {
+        let f: Vec<&str> = line.split(':').collect();
+        if f.len() >= 3 && f[0] == found && parse_canonical_id(f[2]) != Some(uid) {
+            return None;
+        }
+    }
     if login_range {
         // Must agree with the signed-in row the user list shows.
         return parse_passwd_users(content, Some(uid))
@@ -645,7 +680,7 @@ fn read_sys_i64(dir: &Path, name: &str) -> Option<i64> {
     // Canonical sysfs decimal only: `+64`/`064`/` 64` are not
     // spellings the kernel emits, so they mint no percent or
     // counter instead of being trim/parse-laundered.
-    let raw = read_bounded(&dir.join(name), 4096).ok()?;
+    let raw = read_bounded_follow(&dir.join(name), 4096, false).ok()?;
     let v = sysfs_exact(&raw)?;
     if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) || (v.len() > 1 && v.starts_with('0'))
     {
@@ -696,7 +731,7 @@ pub fn read_battery_from(root: &Path) -> (BatteryStatus, String) {
                 continue;
             }
         }
-        let kind = read_bounded(&dir.join("type"), 4096).unwrap_or_default();
+        let kind = read_bounded_follow(&dir.join("type"), 4096, false).unwrap_or_default();
         if sysfs_exact(&kind) != Some("Battery") {
             continue;
         }
@@ -710,7 +745,7 @@ pub fn read_battery_from(root: &Path) -> (BatteryStatus, String) {
         // kernels, proof24): a present-but-unreadable file
         // (oversize, non-UTF8, fifo) is garbage evidence, not
         // absence, and must not claim a system battery.
-        let scope = match read_bounded(&dir.join("scope"), 4096) {
+        let scope = match read_bounded_follow(&dir.join("scope"), 4096, false) {
             Ok(raw) => match sysfs_exact(&raw) {
                 Some(v @ ("System" | "Device" | "Unknown")) => v.to_string(),
                 _ => continue,
@@ -726,7 +761,7 @@ pub fn read_battery_from(root: &Path) -> (BatteryStatus, String) {
         // first full peripheral-looking battery shadow the real
         // discharging system battery.
         let explicit_system = scope == "System";
-        match read_bounded(&dir.join("present"), 4096) {
+        match read_bounded_follow(&dir.join("present"), 4096, false) {
             Ok(raw) => match sysfs_exact(&raw) {
                 Some("1") => {}
                 Some("0") => continue,
@@ -735,7 +770,7 @@ pub fn read_battery_from(root: &Path) -> (BatteryStatus, String) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => continue,
         }
-        match read_bounded(&dir.join("status"), 4096) {
+        match read_bounded_follow(&dir.join("status"), 4096, false) {
             Ok(raw) => {
                 if !matches!(
                     sysfs_exact(&raw),
@@ -749,7 +784,7 @@ pub fn read_battery_from(root: &Path) -> (BatteryStatus, String) {
         }
         // A readable present file must say exactly "1"
         // (proof23): garbage/2/01 is not a present battery.
-        match read_bounded(&dir.join("present"), 4096) {
+        match read_bounded_follow(&dir.join("present"), 4096, false) {
             Ok(present) if present.trim() != "1" => continue,
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -759,8 +794,9 @@ pub fn read_battery_from(root: &Path) -> (BatteryStatus, String) {
             .file_name()
             .map(|n| sanitize_display_text(&n.to_string_lossy(), 32))
             .unwrap_or_else(|| "battery".into());
-        let state =
-            parse_battery_state(&read_bounded(&dir.join("status"), 4096).unwrap_or_default());
+        let state = parse_battery_state(
+            &read_bounded_follow(&dir.join("status"), 4096, false).unwrap_or_default(),
+        );
         let capacity = read_sys_i64(&dir, "capacity").filter(|c| (0..=100).contains(c));
         let minutes = battery_minutes(
             state,
@@ -949,7 +985,10 @@ pub fn parse_default_route(content: &str) -> Option<String> {
 }
 
 fn is_valid_iface(name: &str) -> bool {
+    // "." / ".." are path traversal when joined under
+    // /sys/class/net (lock5), not interface names.
     !name.is_empty()
+        && !name.bytes().all(|b| b == b'.')
         && name.len() <= 32
         && name
             .chars()
@@ -1120,7 +1159,7 @@ pub fn network_status(
         .filter(|(name, _)| name == &iface)
         .map(|(_, state)| state.as_str());
     match states.next() {
-        Some(state @ ("up" | "unknown")) if states.all(|s| s == state) => {}
+        Some(state @ "up") if states.all(|s| s == state) => {}
         _ => return offline,
     }
     if let Some((_, link)) = wifi.iter().find(|(n, _)| *n == iface) {
@@ -1520,8 +1559,27 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
         }
     }
     out.retain(|n| !read_ids.contains(&n.id) && !conflicted_ids.contains(&n.id));
+    // A sensitive body is never rendered at any privacy
+    // level, so do not retain it (lock5): classification
+    // is done, and later logging/UI mistakes cannot leak
+    // what was dropped here.
+    for n in &mut out {
+        if n.sensitive {
+            wipe_bytes(unsafe { n.body.as_bytes_mut() });
+            n.body.clear();
+            n.body.shrink_to_fit();
+        }
+    }
+    // Select the newest MAX before sorting (lock5): a
+    // hostile history must not force a full sort of every
+    // parsed row on each refresh.
+    if out.len() > MAX_NOTIFICATIONS {
+        out.select_nth_unstable_by(MAX_NOTIFICATIONS, |a, b| {
+            b.at_unix.cmp(&a.at_unix).then(b.id.cmp(&a.id))
+        });
+        out.truncate(MAX_NOTIFICATIONS);
+    }
     out.sort_by(|a, b| b.at_unix.cmp(&a.at_unix).then(b.id.cmp(&a.id)));
-    out.truncate(MAX_NOTIFICATIONS);
     out
 }
 
@@ -4594,5 +4652,25 @@ mod audit_fix_tests {
             dbus_timeout_until(now, now + Duration::from_millis(1)),
             None
         );
+    }
+
+    #[test]
+    fn lock5_duplicate_passwd_name_other_uid_refused() {
+        let content = "root:x:1000:1000::/home/root:/bin/bash\nroot:x:0:0::/root:/bin/bash\n";
+        assert_eq!(username_for_uid(content, 0), None);
+        let content = "alice:x:1000:1000::/home/alice:/bin/bash\nalice:x:0:0::/root:/bin/bash\n";
+        assert_eq!(username_for_uid(content, 0), None);
+        assert!(!is_valid_iface(".."));
+        assert!(!is_valid_iface("."));
+        assert!(is_valid_iface("eth0.100"));
+    }
+
+    #[test]
+    fn lock5_sensitive_notification_body_not_retained() {
+        let content = "crabby-shell-notifications 1\n1\t1700000000\t1\t0\t0\tApp\tYour code! 1234\tsecret body\t\tmsg\t\n";
+        let items = parse_notifications_at(content, 1_700_000_100);
+        assert_eq!(items.len(), 1);
+        assert!(items[0].sensitive);
+        assert!(items[0].body.is_empty(), "sensitive body retained");
     }
 }

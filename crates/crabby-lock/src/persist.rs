@@ -239,7 +239,7 @@ mod fdio {
             return Ok(());
         }
         let refused = if is_final {
-            !meta.is_dir() || meta.uid() != effective_uid() || mode & 0o022 != 0
+            !meta.is_dir() || meta.uid() != effective_uid() || mode & 0o7022 != 0
         } else {
             !meta.is_dir() || (mode & 0o002 != 0 && mode & 0o1000 == 0)
         };
@@ -514,7 +514,7 @@ mod fdio {
         // exactly that, so anything else (even a merely
         // group/world-readable 0644) was not written by us.
         if !meta.is_file()
-            || meta.mode() & 0o777 != 0o600
+            || meta.mode() & 0o7777 != 0o600
             || meta.uid() != effective_uid()
             || meta.nlink() != 1
         {
@@ -739,7 +739,7 @@ fn read_prefs(path: &Path) -> PrefsRead {
         use std::os::unix::fs::MetadataExt;
         // Exactly 0600, effective-user-owned, single link:
         // anything else was not written by save.
-        if meta.mode() & 0o777 != 0o600 || meta.uid() != effective_uid() || meta.nlink() != 1 {
+        if meta.mode() & 0o7777 != 0o600 || meta.uid() != effective_uid() || meta.nlink() != 1 {
             return PrefsRead::Refused;
         }
     }
@@ -807,7 +807,7 @@ fn check_parent_components(parent: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::MetadataExt;
         match std::fs::symlink_metadata(&parent) {
             Ok(md) => {
-                if md.uid() != effective_uid() || md.mode() & 0o022 != 0 {
+                if md.uid() != effective_uid() || md.mode() & 0o7022 != 0 {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
                         "prefs directory is not owned by the effective user or is group/world-writable",
