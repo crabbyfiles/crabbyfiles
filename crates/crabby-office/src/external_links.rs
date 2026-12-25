@@ -93,6 +93,24 @@ impl LinkState {
     }
 }
 
+fn is_format_char(c: char) -> bool {
+    // Canonical invisible/format set (incl. noncharacters):
+    // a recorded label must not visually impersonate another
+    // or hide credential material from review.
+    (c as u32 & 0xffff) >= 0xfffe
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}'
+            | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}' | '\u{13430}'..='\u{1343f}'
+            | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
+            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
+            | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+
 fn valid_label(text: &str, what: &str) -> Result<(), String> {
     if text.trim().is_empty() || text.trim() != text {
         return Err(format!("external link {what} is empty or padded"));
@@ -102,42 +120,115 @@ fn valid_label(text: &str, what: &str) -> Result<(), String> {
             "external link {what} over {MAX_LABEL_CHARS} chars; refusing"
         ));
     }
-    if text.chars().any(|c| c.is_control()) {
-        return Err(format!("external link {what} holds control characters"));
+    if text
+        .chars()
+        .any(|c| c.is_control() || is_format_char(c) || (c.is_whitespace() && c != ' '))
+    {
+        return Err(format!(
+            "external link {what} holds control or format characters"
+        ));
+    }
+    // Credential scan on a normalized copy: fullwidth ASCII
+    // folded, percent-escapes decoded once, lowercased,
+    // whitespace/control removed, backslashes folded to
+    // slashes, so spaced, fullwidth, encoded, or
+    // backslash-spelled secrets cannot slip into a recorded
+    // label/target past the plain patterns.
+    let folded: Vec<char> = text
+        .chars()
+        .map(|c| {
+            let u = c as u32;
+            if (0xff01..=0xff5e).contains(&u) {
+                char::from_u32(u - 0xfee0).unwrap_or(c)
+            } else {
+                c
+            }
+        })
+        .collect();
+    let mut lower = String::new();
+    let mut i = 0;
+    while i < folded.len() {
+        let decoded = if folded[i] == '%' && i + 2 < folded.len() {
+            let hex: String = folded[i + 1..i + 3].iter().collect();
+            u8::from_str_radix(&hex, 16)
+                .ok()
+                .filter(|b| *b < 0x80)
+                .map(|b| b as char)
+        } else {
+            None
+        };
+        match decoded {
+            Some(c) => {
+                lower.push(c);
+                i += 3;
+            }
+            None => {
+                lower.push(folded[i]);
+                i += 1;
+            }
+        }
+    }
+    let lower: String = lower
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .map(|c| if c == '\\' { '/' } else { c })
+        .collect();
+    for marker in [
+        "password=",
+        "password:",
+        "passwd=",
+        "passwd:",
+        "pwd=",
+        "pwd:",
+        "token=",
+        "token:",
+        "secret=",
+        "secret:",
+        "api_key=",
+        "api_key:",
+        "apikey=",
+        "apikey:",
+        "api-key=",
+        "api-key:",
+        "access_key=",
+        "access_key:",
+        "access_token",
+        "refresh_token",
+        "client_secret",
+        "authorization:",
+        "cookie:",
+        "privatekey",
+        "private_key",
+        "-----begin",
+        "bearer",
+    ] {
+        if lower.contains(marker) {
+            return Err(format!(
+                "external link {what} carries credential-shaped material; refusing to store secrets"
+            ));
+        }
+    }
+    // URL credentials in any authority, with or without a
+    // scheme (protocol-relative and nested redirect targets
+    // included): an authority carrying '@' before the path,
+    // query, or fragment. '@' in a path stays legitimate.
+    for (pos, _) in lower.match_indices("//") {
+        let authority = lower[pos + 2..].split(['/', '?', '#']).next().unwrap_or("");
+        if authority.contains('@') {
+            return Err(format!(
+                "external link {what} carries URL credentials; refusing to store secrets"
+            ));
+        }
     }
     Ok(())
 }
 
 fn valid_target(text: &str) -> Result<(), String> {
-    valid_label(text, "target")?;
-    let lower = text.to_ascii_lowercase();
     // Credentials in a URL authority, or token-like query
-    // parameters, must never be recorded or logged.
-    if lower.contains("://") {
-        if let Some(authority) = lower.split("://").nth(1).and_then(|r| r.split('/').next()) {
-            if authority.contains('@') {
-                return Err(
-                    "external link target carries credentials in its authority; refusing to store it"
-                        .into(),
-                );
-            }
-        }
-    }
-    for marker in [
-        "token=",
-        "password=",
-        "secret=",
-        "api_key=",
-        "apikey=",
-        "access_key=",
-    ] {
-        if lower.contains(marker) {
-            return Err(format!(
-                "external link target carries a {marker} parameter; refusing to store secrets"
-            ));
-        }
-    }
-    Ok(())
+    // parameters, must never be recorded or logged; the
+    // label scan above covers both, in every spelling.
+    valid_label(text, "target")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -708,5 +799,88 @@ mod tests {
         assert!(save_external_links(&dir, &links).is_err());
         assert!(!external_links_path(&dir).exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seed_credential_and_format_spellings_refuse_record_update_and_save() {
+        // Spaced / fullwidth / percent-encoded credential
+        // spellings, protocol-relative URL credentials, and
+        // invisible format chars must refuse whole-book
+        // validation, not slip past the plain "token=" /
+        // "://" patterns into a recorded/saved book (the
+        // hardening the other manager books already carry).
+        let bad_targets = [
+            "//user:pass@example.invalid/x",
+            "https://user%40example.invalid/x",
+            "https://example.invalid/x?token = abc",
+            "https://example.invalid/x?api-key=abc",
+            "https://example.invalid/x?token%3Dabc",
+            "https://example.invalid/x?\u{ff54}\u{ff4f}\u{ff4b}\u{ff45}\u{ff4e}\u{ff1d}abc",
+            "https://example.invalid/x?authorization: Bearer abc",
+        ];
+        for bad in bad_targets {
+            let mut links = ExternalLinks::demo();
+            let snapshot = links.clone();
+            assert!(
+                links
+                    .record(ExternalLink {
+                        name: "Fresh".into(),
+                        kind: LinkKind::Data,
+                        target: bad.into(),
+                        state: LinkState::Linked,
+                    })
+                    .is_err(),
+                "record {bad:?} must refuse"
+            );
+            assert_eq!(links, snapshot, "refused record must not stick");
+            assert!(
+                links.apply_update("Budget workbook", bad).is_err(),
+                "update to {bad:?} must refuse"
+            );
+            assert_eq!(links, snapshot, "refused update must not stick");
+            // Directly built / persisted shapes refuse too.
+            links.links[0].target = bad.into();
+            assert!(links.validate().is_err(), "validate {bad:?} must refuse");
+            assert!(
+                ExternalLinks::decode(&links.encode()).is_err(),
+                "decode {bad:?} must refuse"
+            );
+            let dir = std::env::temp_dir()
+                .join(format!("crabby-office-links-cred-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            assert!(save_external_links(&dir, &links).is_err());
+            assert!(!external_links_path(&dir).exists());
+            let _ = fs::remove_dir_all(&dir);
+        }
+        // Credential / format-spoof document and link names.
+        for bad in [
+            "password = hunter2",
+            "Report\u{202e}2026",
+            "Budget\u{200b} workbook",
+        ] {
+            let mut links = ExternalLinks::demo();
+            links.document = bad.into();
+            assert!(links.validate().is_err(), "document {bad:?} must refuse");
+            let mut links = ExternalLinks::demo();
+            links.links[0].name = bad.into();
+            assert!(links.validate().is_err(), "name {bad:?} must refuse");
+        }
+        // Legitimate targets stay recordable: '@' in a path,
+        // a plain query, a mailto, a relative path.
+        let mut links = ExternalLinks::demo();
+        for (name, target) in [
+            ("Profile", "https://example.invalid/@team/policy?version=2"),
+            ("Mail", "mailto:team@example.invalid"),
+            ("Local", "shared/@budget-2026.xlsx"),
+        ] {
+            links
+                .record(ExternalLink {
+                    name: name.into(),
+                    kind: LinkKind::Hyperlink,
+                    target: target.into(),
+                    state: LinkState::Linked,
+                })
+                .unwrap_or_else(|e| panic!("{target:?} must record: {e}"));
+        }
     }
 }
