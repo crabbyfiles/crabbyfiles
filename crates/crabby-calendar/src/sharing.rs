@@ -617,7 +617,11 @@ impl ShareList {
         expires_at_unix: Option<i64>,
     ) -> bool {
         let grantee = normalize_address(grantee);
-        if calendar_id.trim().is_empty()
+        // Owner is never a local grant (ownership transfer is
+        // a server/account operation); refuse here so every
+        // caller inherits the rule, not just grant_share.
+        if permission == SharePermission::Owner
+            || calendar_id.trim().is_empty()
             || !grantee.contains('@')
             || expires_at_unix.is_some_and(|e| e <= now_unix)
         {

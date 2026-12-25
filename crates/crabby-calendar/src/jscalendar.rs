@@ -748,14 +748,23 @@ pub fn parse_recurrence_rule(j: &JVal, losses: &mut Vec<String>) -> JsCalResult<
                 Some(v) => match v.as_i64() {
                     Some(n) if (-53..=53).contains(&n) && n != 0 => Some(n as i8),
                     _ => {
+                        // Dropping just the ordinal would read
+                        // "99th Friday" as every Friday; drop
+                        // the whole byDay entry instead.
                         losses.push(
-                            "out-of-range or non-integer nthOfPeriod dropped on import".into(),
+                            "out-of-range or non-integer nthOfPeriod; byDay entry dropped on import"
+                                .into(),
                         );
-                        None
+                        continue;
                     }
                 },
                 None => None,
             };
+            if ordinal.is_some() && !matches!(freq, Frequency::Monthly | Frequency::Yearly) {
+                return Err(JsCalError::Malformed(
+                    "nthOfPeriod is only valid with monthly/yearly frequency".into(),
+                ));
+            }
             rule.by_weekday.push(WeekdayRule {
                 weekday: wd,
                 ordinal,
@@ -1408,6 +1417,11 @@ pub fn event_from_jscalendar(j: &JVal, calendar_id: &str) -> JsCalResult<(Event,
         match parse_local_datetime(&recurrence_id) {
             Ok(dt) => {
                 ev.recurrence_id = Some(dt);
+                // Distinct internal id (same scheme as ICS
+                // import); uid stays the shared series UID,
+                // or adding master+override to a store would
+                // replace one with the other by id.
+                ev.id = format!("{}#{}", ev.uid, dt.epoch_seconds_as_utc());
                 ev.recurrence_id_timezone = match opt_s(j, "recurrenceIdTimeZone") {
                     Some(tz) if !tz.trim().is_empty() => TimeZone::named(tz),
                     _ => ev.timezone.clone(),
@@ -2076,7 +2090,10 @@ mod tests {
             .unwrap();
         let mut losses = Vec::new();
         let rule = parse_recurrence_rule(&j, &mut losses).unwrap();
-        assert_eq!(rule.by_weekday[0].ordinal, None);
+        assert!(
+            rule.by_weekday.is_empty(),
+            "bad nthOfPeriod must not become every Friday"
+        );
         assert!(!losses.is_empty());
     }
 

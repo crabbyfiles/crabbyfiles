@@ -1864,6 +1864,13 @@ impl App {
         // collection and sync state; keeping them would sync
         // against the wrong calendar.
         let same_account = previous.server_url == server_url && previous.username == username;
+        // The sync session tombstones are bound to the local
+        // calendar they synced: re-pointing the same account
+        // at a different local calendar with the old session
+        // would plan DELETEs for every event that only exists
+        // in the previous calendar. Discovery may be kept;
+        // session/component state may not.
+        let same_binding = same_account && previous.local_calendar_id == local_calendar_id;
         self.meta.caldav = Some(CalDavMeta {
             server_url,
             username,
@@ -1878,13 +1885,13 @@ impl App {
                 String::new()
             },
             local_calendar_id,
-            last_sync_unix: if same_account {
+            last_sync_unix: if same_binding {
                 previous.last_sync_unix
             } else {
                 None
             },
             last_error: String::new(),
-            sync_session: if same_account {
+            sync_session: if same_binding {
                 previous.sync_session
             } else {
                 String::new()
@@ -1929,13 +1936,13 @@ impl App {
             } else {
                 String::new()
             },
-            component_sync_state: if same_account {
+            component_sync_state: if same_binding {
                 previous.component_sync_state
             } else {
                 String::new()
             },
         });
-        if !same_account {
+        if !same_binding {
             self.caldav_session = SyncSession::new();
         }
         self.status = self.locale.caldav_saved_status.into();
@@ -1948,7 +1955,7 @@ impl App {
     /// CalDAV. Shared by the sync round and GUI writes.
     fn is_graph_account(&self) -> bool {
         self.meta.caldav.as_ref().is_some_and(|c| {
-            DavAuthMode::parse(&c.auth_mode).secret_is_token()
+            DavAuthMode::try_parse(&c.auth_mode).is_some_and(|m| m.secret_is_token())
                 && (c.server_url.contains("graph.microsoft.com")
                     || calendar_oauth_provider_for_account(&c.username, &c.server_url)
                         .is_some_and(|p| p.surface() == CalendarSurface::MicrosoftGraph))
@@ -2108,7 +2115,7 @@ impl App {
             .meta
             .caldav
             .as_ref()
-            .map(|c| DavAuthMode::parse(&c.auth_mode).secret_is_token())
+            .map(|c| DavAuthMode::try_parse(&c.auth_mode).is_some_and(|m| m.secret_is_token()))
             .unwrap_or(false);
         if bearer && self.caldav_password.is_empty() && self.caldav_oauth_vault.is_none() {
             let (username, server_url) = self
@@ -10931,6 +10938,13 @@ fn graph_sync_with_transport(
         notes.push(reason.clone());
     }
     let new_delta_link = round.fetch.delta_link.clone();
+    let fetch_complete = round.fetch.complete;
+    if !fetch_complete {
+        notes.push(
+            "Microsoft fetch was incomplete; delta cursor not advanced, next sync re-reads the window"
+                .into(),
+        );
+    }
     let report = if round.full_resync {
         // Prune against the window the initial delta query
         // actually read.
@@ -10944,22 +10958,30 @@ fn graph_sync_with_transport(
         caldav.graph_local_calendar_id = local_calendar_id.clone();
         caldav.calendar_name = calendar.name.clone();
         caldav.last_sync_unix = Some(now_unix);
-        caldav.last_error = String::new();
+        caldav.last_error = if fetch_complete {
+            String::new()
+        } else {
+            "incomplete Microsoft fetch; delta cursor not advanced".into()
+        };
         match new_delta_link {
-            Some(link) => {
+            Some(link) if fetch_complete => {
                 caldav.graph_delta_link = link;
                 if round.full_resync {
                     caldav.graph_window_start_unix = now_unix - 30 * 86_400;
                     caldav.graph_window_end_unix = now_unix + 90 * 86_400;
                 }
             }
-            None => {
-                // No cursor returned: next round is an
-                // honest full read, not a stale-token spend.
+            _ => {
+                // No cursor returned (or the fetch was
+                // incomplete, so its cursor would skip the
+                // unread changes): next round is an honest
+                // full read, not a stale-token spend.
                 caldav.graph_delta_link = String::new();
-                notes.push(
-                    "Microsoft returned no delta token; next sync re-reads the window".into(),
-                );
+                if fetch_complete {
+                    notes.push(
+                        "Microsoft returned no delta token; next sync re-reads the window".into(),
+                    );
+                }
             }
         }
     }
@@ -11112,6 +11134,9 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<Args, String> {
             None => (arg.clone(), None),
         };
         match flag.as_str() {
+            "--help" | "-h" | "--version" | "-V" | "--once" | "--demo" if inline.is_some() => {
+                return Err(format!("{flag} takes no value (see --help)"));
+            }
             "--help" | "-h" => out.help = true,
             "--version" | "-V" => out.version = true,
             "--locale" => {
@@ -11162,6 +11187,20 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<Args, String> {
     Ok(out)
 }
 
+/// The env render path, normalized once: empty/whitespace
+/// means unset everywhere. (Treating it as unset for the
+/// demo guard but as a path in main screenshotted the real
+/// store to a file named " ".)
+fn env_render_path() -> Option<String> {
+    normalize_env_render_path(std::env::var("CRABBY_CAL_RENDER").ok())
+}
+
+fn normalize_env_render_path(value: Option<String>) -> Option<String> {
+    value
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
 fn build_app(args: &Args) -> Result<App, String> {
     let locale = args.locale.unwrap_or_else(LocaleNames::from_env);
     let today = args.date.unwrap_or_else(today_utc);
@@ -11170,7 +11209,7 @@ fn build_app(args: &Args) -> Result<App, String> {
     // show the user's real events.
     // Env render is render: CRABBY_CAL_RENDER without
     // --render must not screenshot the real store.
-    let env_render = std::env::var("CRABBY_CAL_RENDER").is_ok_and(|v| !v.trim().is_empty());
+    let env_render = env_render_path().is_some();
     let render_demo = (args.render.is_some() || env_render)
         && args.store.is_none()
         && args.ics.is_none()
@@ -12235,11 +12274,7 @@ fn main() {
         return;
     }
     let text = Text::load();
-    if let Some(path) = args
-        .render
-        .clone()
-        .or_else(|| std::env::var("CRABBY_CAL_RENDER").ok())
-    {
+    if let Some(path) = args.render.clone().or_else(env_render_path) {
         render_png(&mut app, &text, &path);
         return;
     }
@@ -13788,6 +13823,63 @@ mod a11y_tests {
         let requests = transport.requests.lock().unwrap();
         assert_eq!(requests[1].0, "POST");
         assert!(requests[2].1.contains("/calendarView/delta?"));
+    }
+
+    #[test]
+    fn graph_incomplete_fetch_does_not_advance_cursor() {
+        let now = 1_800_000_000i64;
+        let mut app = graph_demo_app();
+        let ok = |body: &str| GraphResponse {
+            status: 200,
+            body: body.into(),
+            retry_after_secs: None,
+        };
+        let transport = ScriptedGraph {
+            responses: std::sync::Mutex::new(vec![
+                ok(
+                    r#"{"value":[{"id":"c1","name":"Calendar","isDefaultCalendar":true,"canEdit":true}]}"#,
+                ),
+                // One unmappable event plus a delta link: the
+                // cursor must not skip past the skipped change.
+                ok(
+                    r#"{"value":[{"id":"bad"}],"@odata.deltaLink":"https://graph.microsoft.com/v1.0/me/calendars/c1/calendarView/delta?$deltatoken=t9"}"#,
+                ),
+            ]),
+            requests: std::sync::Mutex::new(Vec::new()),
+        };
+        let summary =
+            graph_sync_with_transport(&transport, &mut app.store, &mut app.meta, "tok", now)
+                .unwrap();
+        assert!(summary.contains("incomplete"), "{summary}");
+        let caldav = app.meta.caldav.as_ref().unwrap();
+        assert!(caldav.graph_delta_link.is_empty(), "cursor not advanced");
+        assert!(
+            caldav.last_error.contains("incomplete"),
+            "{}",
+            caldav.last_error
+        );
+    }
+
+    #[test]
+    fn cli_bool_flags_and_env_render_normalization() {
+        for arg in ["--demo=false", "--once=false", "--help=x"] {
+            assert!(
+                parse_args(vec![arg.to_string()].into_iter()).is_err(),
+                "{arg}"
+            );
+        }
+        assert!(
+            parse_args(vec!["--demo".to_string()].into_iter())
+                .unwrap()
+                .demo
+        );
+        assert_eq!(normalize_env_render_path(None), None);
+        assert_eq!(normalize_env_render_path(Some(String::new())), None);
+        assert_eq!(normalize_env_render_path(Some("  ".into())), None);
+        assert_eq!(
+            normalize_env_render_path(Some(" out.png ".into())).as_deref(),
+            Some("out.png")
+        );
     }
 
     #[test]

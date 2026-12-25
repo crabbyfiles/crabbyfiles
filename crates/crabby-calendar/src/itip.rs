@@ -1836,6 +1836,29 @@ pub fn plan_itip(
                 }
                 match local {
                     None => {
+                        // A new exception to a known series is
+                        // still the series organizer's to make:
+                        // sender == incoming organizer is
+                        // attacker-satisfiable, so compare
+                        // against the stored master.
+                        if incoming.recurrence_id.is_some() {
+                            if let Some(master) = store
+                                .events
+                                .iter()
+                                .find(|e| e.uid() == uid && e.recurrence_id.is_none())
+                            {
+                                if organizer_mismatch(master, incoming) {
+                                    proposals.push(base(
+                                        ProposalKind::NeedsReview,
+                                        vec![
+                                            "exception organizer does not match the series organizer; verify before adding"
+                                                .into(),
+                                        ],
+                                    ));
+                                    continue;
+                                }
+                            }
+                        }
                         let mut summary = vec![format!(
                             "new {} from {}",
                             if method == ItipMethod::Request {
@@ -2147,6 +2170,16 @@ pub fn apply_proposal(
                 .incoming
                 .clone()
                 .ok_or("create proposal without an event")?;
+            if store
+                .events
+                .iter()
+                .any(|e| e.uid() == event.uid() && e.recurrence_id == event.recurrence_id)
+            {
+                return Err(
+                    "an event with this UID and RECURRENCE-ID already exists; not adding a duplicate"
+                        .into(),
+                );
+            }
             if store.events.iter().any(|e| e.id == event.id) {
                 event.id = format!("{}-{}", event.id, event.sequence);
             }

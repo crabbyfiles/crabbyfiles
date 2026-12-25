@@ -2566,7 +2566,14 @@ impl CalendarStore {
         let occ_from = from.add_seconds(min_occ_offset.saturating_sub(86_400));
         let suppression = self.override_suppression();
         let mut out = Vec::new();
-        for event in &self.events {
+        // Aggregate work budget: per-event occurrence caps
+        // multiply across events (thousands of secondly
+        // series), so collection itself is bounded, not
+        // just the truncated result. Compaction keeps the
+        // earliest firings seen so far.
+        let mut examined: usize = 0;
+        const MAX_EXAMINED_PER_QUERY: usize = 2_000_000;
+        'events: for event in &self.events {
             if event.reminders.is_empty() || event.status == EventStatus::Cancelled {
                 continue;
             }
@@ -2587,6 +2594,9 @@ impl CalendarStore {
                     continue; // unrelatable frame; validate() reports it
                 };
                 for (k, trigger) in firing_window(initial, r, from, to) {
+                    if out.len() >= MAX_REMINDER_FIRINGS_PER_QUERY * 2 {
+                        break;
+                    }
                     let occurrence_start = associated_occurrence_start(event, trigger);
                     out.push(ReminderDue {
                         event_id: event.id.clone(),
@@ -2613,12 +2623,19 @@ impl CalendarStore {
                         || !Self::occurrence_suppressed(&suppression, &event.id, occ.start)
                 })
             {
+                examined += 1;
+                if examined > MAX_EXAMINED_PER_QUERY {
+                    break 'events;
+                }
                 for r in &event.reminders {
                     let Some(minutes_before) = r.minutes_before() else {
                         continue;
                     };
                     let initial = occ.start.add_minutes(-minutes_before);
                     for (k, trigger) in firing_window(initial, r, from, to) {
+                        if out.len() >= MAX_REMINDER_FIRINGS_PER_QUERY * 2 {
+                            break;
+                        }
                         out.push(ReminderDue {
                             event_id: event.id.clone(),
                             title: event.title.clone(),
@@ -2662,8 +2679,19 @@ impl CalendarStore {
             .filter(|o| !o.all_day)
             .collect();
         let mut pairs = Vec::new();
-        for i in 0..occs.len() {
+        // Examined-pair budget: one secondly series with a
+        // long duration overlaps itself 50k times over, and
+        // same-event pairs never reach the pair cap, so the
+        // scan itself must be bounded (result is then the
+        // same kind of partial answer the pair cap gives).
+        let mut examined: usize = 0;
+        const MAX_EXAMINED_PAIRS: usize = 4_000_000;
+        'outer: for i in 0..occs.len() {
             for j in (i + 1)..occs.len() {
+                examined += 1;
+                if examined > MAX_EXAMINED_PAIRS {
+                    break 'outer;
+                }
                 if occs[j].start >= occs[i].end {
                     break; // sorted by start
                 }

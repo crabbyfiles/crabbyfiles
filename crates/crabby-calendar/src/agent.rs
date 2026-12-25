@@ -3055,7 +3055,7 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<String, String> {
-        self.gate("resource_book_apply", confirmed, now)?;
+        self.gate_inner("resource_book_apply", confirmed, now, true)?;
         let title = self
             .store
             .event(event_id)
@@ -3172,7 +3172,7 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<String, String> {
-        self.gate("sharing_apply", confirmed, now)?;
+        self.gate_inner("sharing_apply", confirmed, now, true)?;
         let new_role = if role.trim().is_empty() || role == "revoke" {
             None
         } else {
@@ -3181,6 +3181,19 @@ impl AgentApi {
                     .ok_or_else(|| format!("unknown role {role:?}"))?,
             )
         };
+        if new_role == Some(crate::sharing::SharePermission::Owner) {
+            self.log(
+                now,
+                "sharing_apply",
+                "refused: owner cannot be granted locally".into(),
+                false,
+                "no state changed",
+            );
+            return Err(
+                "owner cannot be granted locally; ownership transfer is a server/account operation"
+                    .into(),
+            );
+        }
         // Split borrow: sharing_book + shares are distinct fields.
         let mut shares = std::mem::take(&mut self.shares);
         let result = self.sharing_book.apply_change(
@@ -3283,7 +3296,7 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<String, String> {
-        self.gate("invitee_create", confirmed, now)?;
+        self.gate_inner("invitee_create", confirmed, now, true)?;
         let cal = if calendar_id.trim().is_empty() {
             self.store
                 .calendars
@@ -3355,7 +3368,7 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<String, String> {
-        self.gate("event_attachment_add", confirmed, now)?;
+        self.gate_inner("event_attachment_add", confirmed, now, true)?;
         if self.store.event(event_id).is_none() {
             return Err(format!("no event {event_id}"));
         }
@@ -3465,7 +3478,7 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<String, String> {
-        self.gate("planner_move_apply", confirmed, now)?;
+        self.gate_inner("planner_move_apply", confirmed, now, true)?;
         let plan = crate::leap33::plan_planner_move(
             &self.store,
             event_id,
@@ -3575,7 +3588,7 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<String, String> {
-        self.gate("reminder_escalation_apply", confirmed, now)?;
+        self.gate_inner("reminder_escalation_apply", confirmed, now, true)?;
         let at = DateTime::from_epoch_seconds_utc(now);
         let out = match action {
             "dismiss" => self
@@ -3679,7 +3692,7 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<String, String> {
-        self.gate("focus_block_apply", confirmed, now)?;
+        self.gate_inner("focus_block_apply", confirmed, now, true)?;
         let id = crate::leap34::book_focus_block(
             &mut self.store,
             calendar_id,

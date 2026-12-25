@@ -935,6 +935,11 @@ struct Listing {
     token: Option<String>,
     incremental: bool,
     warnings: Vec<String>,
+    /// Component kinds whose full-listing query was refused.
+    /// Absence from `resources` proves nothing for these:
+    /// component sync must skip them (and hold the token),
+    /// never read the refusal as "all deleted on server".
+    refused_component_kinds: Vec<&'static str>,
 }
 
 fn resolve_resources(
@@ -1004,6 +1009,7 @@ fn full_listing(
     )?;
     let parsed = parse_multistatus(&listing.body).map_err(|e| e.to_string())?;
     let mut resources = resolve_resources(base, calendar_url, parsed.resources);
+    let mut refused_component_kinds = Vec::new();
     if components {
         // The VEVENT query cannot see tasks/journal; ask for
         // each component type explicitly and merge by href.
@@ -1021,9 +1027,12 @@ fn full_listing(
                         }
                     }
                 }
-                Err(e) => warnings.push(format!(
-                    "{kind} listing refused ({e}); {kind} sync skipped this round"
-                )),
+                Err(e) => {
+                    refused_component_kinds.push(kind);
+                    warnings.push(format!(
+                        "{kind} listing refused ({e}); {kind} sync skipped this round"
+                    ));
+                }
             }
         }
     }
@@ -1036,6 +1045,7 @@ fn full_listing(
         token,
         incremental: false,
         warnings,
+        refused_component_kinds,
     })
 }
 
@@ -1128,6 +1138,7 @@ fn fetch_listing(
                     token: parsed.sync_token,
                     incremental,
                     warnings,
+                    refused_component_kinds: Vec::new(),
                 });
             }
             // DAV error markers win over the generic status class:
@@ -1216,11 +1227,14 @@ pub fn sync_once_with_components(
     password: &str,
     now_unix: i64,
 ) -> Result<SyncReport, String> {
-    let credential = DavCredential::new(
-        AuthMode::parse(&meta.auth_mode),
-        meta.username.trim(),
-        password,
-    );
+    // Fail closed like sync_once: an unknown persisted mode
+    // must not downgrade to preemptive Basic on this (the
+    // production GUI) path either.
+    let mode = AuthMode::try_parse(&meta.auth_mode).ok_or_else(|| {
+        "unknown CalDAV auth mode in saved settings; refusing to guess (would downgrade to Basic)"
+            .to_string()
+    })?;
+    let credential = DavCredential::new(mode, meta.username.trim(), password);
     sync_with_credential_inner(
         transport,
         store,
@@ -1274,6 +1288,7 @@ fn sync_components(
     state: &mut ComponentSyncState,
     remote: &[RemoteResource],
     incremental: bool,
+    refused_kinds: &[&str],
     calendar_id: &str,
     stamp: DateTime,
     report: &mut SyncReport,
@@ -1303,11 +1318,16 @@ fn sync_components(
     }
     let remote_by_href: BTreeMap<&str, &RemoteResource> =
         remote.iter().map(|r| (r.href.as_str(), r)).collect();
-    let mut complete = true;
+    // A refused component listing holds the token: the round
+    // is incomplete even though that kind is skipped whole.
+    let mut complete = refused_kinds.is_empty();
 
     // Local items (upload / download-update / delete-local /
     // conflict / unchanged).
     for local in &locals {
+        if refused_kinds.contains(&local.kind) {
+            continue;
+        }
         let entry = state.entry(local.kind, &local.uid).cloned();
         let Some(entry) = entry else {
             // New local component: upload unless gated.
@@ -1527,6 +1547,9 @@ fn sync_components(
     // conflict when the server copy moved meanwhile.
     let local_keys: Vec<(&str, &str)> = locals.iter().map(|l| (l.kind, l.uid.as_str())).collect();
     for entry in state.entries.clone() {
+        if refused_kinds.contains(&entry.kind.as_str()) {
+            continue;
+        }
         if local_keys.contains(&(entry.kind.as_str(), entry.uid.as_str())) {
             continue;
         }
@@ -2152,6 +2175,7 @@ fn sync_round(
             comp_state,
             &listing.resources,
             listing.incremental,
+            &listing.refused_component_kinds,
             &local_calendar.id,
             stamp,
             &mut report,
@@ -3091,6 +3115,92 @@ mod tests {
             "exclusion is terminal, not a token-blocking failure"
         );
         assert_eq!(transport.requests.borrow().len(), 2, "no PUT attempted");
+    }
+
+    #[test]
+    fn unknown_auth_mode_refused_on_component_path() {
+        let mut store = empty_store();
+        let mut meta = meta();
+        meta.auth_mode = "bearer-typo".into();
+        let mut session = SyncSession::new();
+        let mut lists = ComponentLists::default();
+        let mut state = ComponentSyncState::default();
+        let transport = MockTransport::new(vec![]);
+        let err = sync_once_with_components(
+            &transport,
+            &mut store,
+            &mut meta,
+            &mut session,
+            &mut lists,
+            &mut state,
+            "token",
+            NOW,
+        )
+        .unwrap_err();
+        assert!(err.contains("unknown CalDAV auth mode"), "{err}");
+        assert!(
+            transport.requests.borrow().is_empty(),
+            "no request may carry a downgraded credential"
+        );
+    }
+
+    #[test]
+    fn refused_vtodo_listing_skips_component_sync() {
+        let mut store = empty_store();
+        let mut meta = meta();
+        let mut session = SyncSession::new();
+        session.sync_unsupported = true;
+        session.sync_token = Some("tok-old".into());
+        let task = Task::new("task-1", "personal", "Buy milk");
+        let mut lists = ComponentLists {
+            tasks: vec![task.clone()],
+            journal: Vec::new(),
+        };
+        let mut state = ComponentSyncState::default();
+        state.record(ComponentEntry {
+            kind: "VTODO".into(),
+            uid: "task-1".into(),
+            href: "https://dav.example.com/cal/personal/task-1.ics".into(),
+            etag: Some("\"t1\"".into()),
+            hash: task_sync_hash(&task),
+        });
+        let transport = MockTransport::new(vec![
+            props_with_components(&["VEVENT", "VTODO", "VJOURNAL"]),
+            multistatus(""), // VEVENT full listing
+            CalDavResponse {
+                status: 403,
+                headers: Vec::new(),
+                body: "forbidden".into(),
+            }, // VTODO query refused
+            multistatus(""), // VJOURNAL full listing
+        ]);
+        let report = sync_once_with_components(
+            &transport,
+            &mut store,
+            &mut meta,
+            &mut session,
+            &mut lists,
+            &mut state,
+            "pw",
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(report.tasks_deleted, 0, "warnings: {:?}", report.warnings);
+        assert_eq!(
+            lists.tasks.len(),
+            1,
+            "clean local task survives a refused listing"
+        );
+        assert_eq!(state.entries.len(), 1);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("VTODO listing refused")),
+            "warnings: {:?}",
+            report.warnings
+        );
+        assert_eq!(session.sync_token.as_deref(), Some("tok-old"), "token held");
     }
 
     #[test]

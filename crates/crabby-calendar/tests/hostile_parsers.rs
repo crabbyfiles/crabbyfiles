@@ -308,7 +308,10 @@ fn uncovered_parsers_never_panic() {
     let rule = parse_recurrence_rule(&v, &mut losses).expect("rule parses");
     assert_eq!(rule.by_hour, vec![9]);
     assert_eq!(rule.by_month_day, vec![-31]);
-    assert_eq!(rule.by_weekday[0].ordinal, None);
+    assert!(
+        rule.by_weekday.is_empty(),
+        "bogus nthOfPeriod drops the entry, not just the ordinal"
+    );
     assert_eq!(losses.len(), 3, "{losses:?}");
 }
 

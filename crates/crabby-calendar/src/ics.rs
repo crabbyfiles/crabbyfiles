@@ -759,13 +759,15 @@ pub fn parse_rrule(value: &str, line: usize) -> Result<RecurrenceRule, IcsError>
         return Err(err(line, "BYDAY must not carry an ordinal with BYWEEKNO"));
     }
     // RFC 5545 section 3.3.10: an ordinal BYDAY is only
-    // meaningful for MONTHLY/YEARLY rules; under a sub-daily
-    // FREQ (SECONDLY/MINUTELY/HOURLY, Leap-5) reject rather
-    // than guessing what 2TU limits to.
-    if r.freq.is_sub_daily() && r.by_weekday.iter().any(|w| w.ordinal.is_some()) {
+    // meaningful for MONTHLY/YEARLY rules. Under any other
+    // FREQ expansion would silently read 2TU as every
+    // Tuesday, so reject rather than guessing.
+    if !matches!(r.freq, Frequency::Monthly | Frequency::Yearly)
+        && r.by_weekday.iter().any(|w| w.ordinal.is_some())
+    {
         return Err(err(
             line,
-            "BYDAY must not carry an ordinal with a sub-daily FREQ",
+            "BYDAY must not carry an ordinal unless FREQ is MONTHLY or YEARLY",
         ));
     }
     // RFC 5545 §3.3.10: BYSETPOS MUST NOT be specified unless
@@ -1734,22 +1736,33 @@ pub fn parse_ics(
             })
         })
         .collect();
+    // Index masters by UID once: a per-override linear scan
+    // is quadratic in a document full of overrides (100k
+    // same-UID overrides with no master fit the import caps).
+    // EXDATE additions are collected per master and merged
+    // once, instead of contains+sort per override.
+    let master_index: HashMap<String, usize> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.recurrence_id.is_none())
+        .fold(HashMap::new(), |mut map, (idx, e)| {
+            map.entry(e.uid().to_string()).or_insert(idx);
+            map
+        });
+    let mut exdate_additions: HashMap<usize, Vec<DateTime>> = HashMap::new();
     for (uid, rid, rid_zone, title, range_future) in overrides {
-        match events
-            .iter_mut()
-            .find(|e| e.uid() == uid && e.recurrence_id.is_none())
-        {
-            Some(master) => {
-                match absolute_trigger_wall(rid, &rid_zone, &master.timezone) {
+        match master_index.get(&uid) {
+            Some(&idx) => {
+                let master_zone = events[idx].timezone.clone();
+                match absolute_trigger_wall(rid, &rid_zone, &master_zone) {
                     Some(wall) => {
                         // A THISANDFUTURE tail suppresses the
                         // master from `wall` onward at store
                         // level; a synthetic single EXDATE would
                         // misstate it (and would survive as a
                         // lone exclusion if the tail is removed).
-                        if !range_future && !master.exdates.contains(&wall) {
-                            master.exdates.push(wall);
-                            master.exdates.sort();
+                        if !range_future {
+                            exdate_additions.entry(idx).or_default().push(wall);
                         }
                     }
                     None => push_warning(&mut warnings, format!(
@@ -1764,6 +1777,12 @@ pub fn parse_ics(
                 ),
             ),
         }
+    }
+    for (idx, mut additions) in exdate_additions {
+        let master = &mut events[idx];
+        master.exdates.append(&mut additions);
+        master.exdates.sort();
+        master.exdates.dedup();
     }
     if warnings.len() >= MAX_ICS_WARNINGS {
         warnings.push(format!(
@@ -4880,7 +4899,7 @@ END:VCALENDAR\r\n";
             imp_bad
                 .warnings
                 .iter()
-                .any(|w| w.contains("ordinal with a sub-daily")),
+                .any(|w| w.contains("ordinal unless FREQ is MONTHLY or YEARLY")),
             "{:?}",
             imp_bad.warnings
         );
