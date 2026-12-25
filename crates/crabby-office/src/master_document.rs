@@ -268,6 +268,16 @@ impl MasterDocumentBook {
     }
     /// Record one entry, or a step: `state:<name>:<state>` or `order:<name>:<n>`.
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
+        // Transactional: run on a candidate clone and swap
+        // in only on success, so a record or step refused by
+        // book-level validation leaves the book unchanged
+        // instead of sticking the pushed/updated entry.
+        let mut candidate = self.clone();
+        let lines = candidate.apply_record_candidate(spec)?;
+        *self = candidate;
+        Ok(lines)
+    }
+    fn apply_record_candidate(&mut self, spec: &str) -> Result<Vec<String>, String> {
         let spec = spec.trim();
         for (prefix, what) in [("state:", "state"), ("order:", "order")] {
             if let Some(rest) = spec.strip_prefix(prefix) {
@@ -593,6 +603,63 @@ mod tests {
         assert!(MasterDocumentBook::parse_spec("M", "0", "A|a.crabdoc|0|1|10|included").is_err());
         assert!(MasterDocumentBook::parse_spec("M", "0", "A|a.crabdoc|1|0|10|included").is_err());
         assert!(MasterDocumentBook::parse_spec("M", "0", "A|a.crabdoc|1|1|10|merged").is_err());
+    }
+
+    #[test]
+    fn refused_master_document_record_on_padded_title_leaves_book_unchanged() {
+        let mut book = MasterDocumentBook::demo();
+        book.title = " Harbor Handbook ".into();
+        let before = book.clone();
+        assert!(book
+            .apply_record("Epilogue|epilogue.crabdoc|5|2|100|included")
+            .is_err());
+        assert_eq!(book, before, "refused record must not stick");
+    }
+    #[test]
+    fn refused_master_document_record_on_excess_target_pages_leaves_book_unchanged() {
+        let mut book = MasterDocumentBook::demo();
+        book.target_pages = MAX_PAGES + 1;
+        let before = book.clone();
+        assert!(book
+            .apply_record("Epilogue|epilogue.crabdoc|5|2|100|included")
+            .is_err());
+        assert_eq!(book, before, "refused record must not stick");
+    }
+    #[test]
+    fn refused_master_document_record_on_secret_title_leaves_book_unchanged() {
+        let mut book = MasterDocumentBook::demo();
+        book.title = "password=<redacted>".into();
+        let before = book.clone();
+        assert!(book
+            .apply_record("Epilogue|epilogue.crabdoc|5|2|100|included")
+            .is_err());
+        assert_eq!(book, before, "refused record must not stick");
+    }
+    #[test]
+    fn refused_master_document_record_on_invalid_existing_entry_leaves_book_unchanged() {
+        let mut book = MasterDocumentBook::demo();
+        book.entries[0].name = " Intro ".into();
+        let before = book.clone();
+        assert!(book
+            .apply_record("Epilogue|epilogue.crabdoc|5|2|100|included")
+            .is_err());
+        assert_eq!(book, before, "refused record must not stick");
+    }
+    #[test]
+    fn refused_master_document_state_step_on_padded_title_leaves_book_unchanged() {
+        let mut book = MasterDocumentBook::demo();
+        book.title = " Harbor Handbook ".into();
+        let before = book.clone();
+        assert!(book.apply_record("state:Intro:excluded").is_err());
+        assert_eq!(book, before, "refused state step must not stick");
+    }
+    #[test]
+    fn refused_master_document_order_step_on_excess_target_pages_leaves_book_unchanged() {
+        let mut book = MasterDocumentBook::demo();
+        book.target_pages = MAX_PAGES + 1;
+        let before = book.clone();
+        assert!(book.apply_record("order:Intro:9").is_err());
+        assert_eq!(book, before, "refused order step must not stick");
     }
 
     #[test]
