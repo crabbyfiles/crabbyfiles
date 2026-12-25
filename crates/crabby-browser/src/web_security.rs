@@ -222,23 +222,34 @@ fn parse_source(token: &str) -> Source {
     if authority.is_empty() {
         return Source::Other;
     }
+    // A port-part that is present but unusable (empty,
+    // non-numeric tail, or above 65535) makes the whole
+    // source never match: CSP compares the port numerically,
+    // so `cdn.example:99999` matches no URL at all. Degrading
+    // it to "unspecified" would widen the policy to the
+    // host's default-port origin.
     let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
         match stripped.split_once(']') {
-            Some((h, tail)) => {
-                let port = match tail.strip_prefix(':') {
-                    Some("*") => Some(None),
-                    Some(p) => p.parse::<u16>().ok().map(Some),
-                    None => None,
-                };
-                (h.to_ascii_lowercase(), port)
-            }
+            Some((h, "")) => (h.to_ascii_lowercase(), None),
+            Some((h, ":*")) => (h.to_ascii_lowercase(), Some(None)),
+            Some((h, tail)) => match tail
+                .strip_prefix(':')
+                .filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|p| p.parse::<u16>().ok())
+            {
+                Some(p) => (h.to_ascii_lowercase(), Some(Some(p))),
+                None => return Source::Other,
+            },
             None => return Source::Other,
         }
     } else {
         match authority.rsplit_once(':') {
             Some((h, "*")) => (h.to_ascii_lowercase(), Some(None)),
             Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
-                (h.to_ascii_lowercase(), p.parse::<u16>().ok().map(Some))
+                match p.parse::<u16>() {
+                    Ok(p) => (h.to_ascii_lowercase(), Some(Some(p))),
+                    Err(_) => return Source::Other,
+                }
             }
             _ => (authority.to_ascii_lowercase(), None),
         }
@@ -1183,6 +1194,79 @@ mod tests {
             ResourceKind::ScriptElem,
             doc,
             "http://a.example.com/x.js",
+            None
+        ));
+    }
+
+    #[test]
+    fn host_source_oversized_port_never_matches() {
+        // CSP host-source port-part is `:` (1*DIGIT / "*") and
+        // matching compares it numerically to the URL port, so
+        // a port above 65535 can never match any URL. It must
+        // not degrade to "unspecified" (default port only),
+        // which would silently widen the policy to the host's
+        // default-port origin.
+        let doc = "https://example.com/";
+        for policy in [
+            "script-src cdn.example:99999",
+            "script-src https://cdn.example:65536/lib/",
+            "script-src cdn.example:99999999999999999999",
+        ] {
+            let s = set(policy);
+            assert!(
+                !s.allows_url(
+                    ResourceKind::ScriptElem,
+                    doc,
+                    "https://cdn.example/lib/x.js",
+                    None
+                ),
+                "{policy} must not match the default port"
+            );
+            assert!(!s.allows_url(
+                ResourceKind::ScriptElem,
+                doc,
+                "https://cdn.example:8443/lib/x.js",
+                None
+            ));
+        }
+        // Same for a bracketed IPv6 host source, including an
+        // empty or non-numeric port tail after the bracket.
+        for policy in [
+            "script-src https://[::1]:99999",
+            "script-src https://[::1]:",
+            "script-src https://[::1]:abc",
+            "script-src https://[::1]xyz",
+        ] {
+            let s = set(policy);
+            assert!(
+                !s.allows_url(ResourceKind::ScriptElem, doc, "https://[::1]/x.js", None),
+                "{policy} must not match the default port"
+            );
+        }
+        // In-range, wildcard, and unspecified ports keep working.
+        let s = set("script-src cdn.example:8443 other.example:* plain.example");
+        assert!(s.allows_url(
+            ResourceKind::ScriptElem,
+            doc,
+            "https://cdn.example:8443/x.js",
+            None
+        ));
+        assert!(s.allows_url(
+            ResourceKind::ScriptElem,
+            doc,
+            "https://other.example:9000/x.js",
+            None
+        ));
+        assert!(s.allows_url(
+            ResourceKind::ScriptElem,
+            doc,
+            "https://plain.example/x.js",
+            None
+        ));
+        assert!(!s.allows_url(
+            ResourceKind::ScriptElem,
+            doc,
+            "https://plain.example:8443/x.js",
             None
         ));
     }
