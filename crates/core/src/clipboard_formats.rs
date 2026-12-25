@@ -1579,7 +1579,8 @@ fn plist_element_subtree_tail(rest: &str) -> Option<&str> {
 
 /// Collect general internal entity declarations from a DOCTYPE
 /// declaration's internal subset into `entities`. The first
-/// declaration of a name wins, including an external one:
+/// complete declaration of a name wins, including an external
+/// one — a malformed spelling binds nothing:
 /// external entities (`SYSTEM`/`PUBLIC`) are marked seen and
 /// never stored or fetched, parameter entities (`<!ENTITY %`)
 /// are a separate namespace and ignored, and a declaration
@@ -1752,9 +1753,74 @@ fn parse_plist_entities(
     }
 }
 
+/// A quoted literal at the start of `s`: its content and the
+/// text after the closing quote. `None` when `s` opens no
+/// quote or the quote never closes.
+fn plist_quoted_literal(s: &str) -> Option<(&str, &str)> {
+    let quote = s.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let after = &s[quote.len_utf8()..];
+    let end = after.find(quote)?;
+    Some((&after[..end], &after[end + quote.len_utf8()..]))
+}
+
+/// Whether `def` is a complete external entity definition
+/// (`SYSTEM`/`PUBLIC` identifier, optionally with `NDATA`),
+/// ending at the declaration's `>`: an incomplete or
+/// junk-tailed spelling is no declaration at all and must not
+/// bind the name against a valid declaration after it.
+fn plist_is_external_entity_def(def: &str) -> bool {
+    let mut rest = def;
+    let literals = if let Some(tail) = rest.strip_prefix("SYSTEM") {
+        rest = tail;
+        1
+    } else if let Some(tail) = rest.strip_prefix("PUBLIC") {
+        rest = tail;
+        2
+    } else {
+        return false;
+    };
+    for _ in 0..literals {
+        if !rest.starts_with([' ', '\t', '\r', '\n']) {
+            return false;
+        }
+        let Some((_, tail)) =
+            plist_quoted_literal(rest.trim_start_matches([' ', '\t', '\r', '\n']))
+        else {
+            return false;
+        };
+        rest = tail;
+    }
+    let spaced = rest.starts_with([' ', '\t', '\r', '\n']);
+    let tail = rest.trim_start_matches([' ', '\t', '\r', '\n']);
+    if tail.starts_with('>') {
+        return true;
+    }
+    // An unparsed entity: `NDATA` plus a notation name, then
+    // the declaration's close.
+    if !spaced {
+        return false;
+    }
+    let Some(after_ndata) = tail.strip_prefix("NDATA") else {
+        return false;
+    };
+    if !after_ndata.starts_with([' ', '\t', '\r', '\n']) {
+        return false;
+    }
+    let notation = after_ndata.trim_start_matches([' ', '\t', '\r', '\n']);
+    let notation_len = xml_entity_name_len(notation);
+    notation_len > 0
+        && notation[notation_len..]
+            .trim_start_matches([' ', '\t', '\r', '\n'])
+            .starts_with('>')
+}
+
 /// One `<!ENTITY ...>` declaration body (`after` is the text
 /// past `<!ENTITY`, starting with whitespace); stores it in
 /// `entities` when it is a usable general internal entity.
+/// Only a complete declaration binds its name — a malformed
+/// spelling (junk after a quoted value, an incomplete
+/// external definition) declares nothing, so the first valid
+/// declaration of the name after it still counts.
 fn parse_plist_entity_declaration(
     after: &str,
     entities: &mut PlistEntities,
@@ -1772,24 +1838,26 @@ fn parse_plist_entity_declaration(
         return;
     }
     let name = &s[..name_len];
-    if !seen.insert(name.to_string()) {
-        return; // first declaration wins
-    }
     let def = s[name_len..].trim_start_matches([' ', '\t', '\r', '\n']);
     // Only a quoted entity value is an internal entity. An
     // external definition (`SYSTEM`/`PUBLIC`, optionally with
-    // `NDATA`) stays seen-but-unstored: never fetched.
-    let Some(quote) = def.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+    // `NDATA`) stays seen-but-unstored: never fetched. Either
+    // way the definition is validated whole before the name
+    // is marked seen.
+    let Some((value, tail)) = plist_quoted_literal(def) else {
+        if plist_is_external_entity_def(def) {
+            seen.insert(name.to_string());
+        }
         return;
     };
-    let Some(value_end) = def[quote.len_utf8()..].find(quote) else {
-        return;
-    };
-    let value = &def[quote.len_utf8()..quote.len_utf8() + value_end];
-    let tail = def[quote.len_utf8() + value_end + quote.len_utf8()..]
-        .trim_start_matches([' ', '\t', '\r', '\n']);
-    if !tail.starts_with('>') {
-        return;
+    if !tail
+        .trim_start_matches([' ', '\t', '\r', '\n'])
+        .starts_with('>')
+    {
+        return; // junk after the value: no declaration
+    }
+    if !seen.insert(name.to_string()) {
+        return; // first declaration wins
     }
     // The markup check is on the raw value, before char-ref
     // expansion: a raw `<` is markup when the entity is
@@ -3395,6 +3463,57 @@ mod tests {
                 "/tmp/c.txt",
                 "/tmp/d.txt",
                 "/real.txt"
+            ]),
+            "got {:?}",
+            parsed.paths
+        );
+    }
+
+    #[test]
+    fn seeded_mac_plist_malformed_entity_decl_does_not_bind_name() {
+        // A malformed entity declaration — no definition, junk
+        // after a quoted value, an incomplete external
+        // definition, junk after an external identifier — is
+        // not a declaration a conforming reader acts on, so it
+        // must not bind the name: the first *valid* declaration
+        // after it is the one that counts. Marking the name
+        // seen before validating the definition instead lets a
+        // bogus spelling block the real declaration and leaves
+        // the reference literal in the pasted path. A valid
+        // external declaration still binds its name (first
+        // declaration wins, never fetched), so a later internal
+        // spelling of that name expands nothing.
+        let text = "<!DOCTYPE plist [\
+                    <!ENTITY a>\
+                    <!ENTITY a \"/tmp\">\
+                    <!ENTITY b \"/evil\" junk>\
+                    <!ENTITY b \"/var\">\
+                    <!ENTITY c SYSTEM>\
+                    <!ENTITY c \"/opt\">\
+                    <!ENTITY d SYSTEM \"file:///etc/passwd\" junk>\
+                    <!ENTITY d \"/srv\">\
+                    <!ENTITY e SYSTEM \"file:///etc/passwd\">\
+                    <!ENTITY e \"/evil\">\
+                    <!ENTITY f PUBLIC \"-//X//EN\" \"file:///etc/passwd\" NDATA gif>\
+                    <!ENTITY f \"/evil2\">]>\
+                    <plist version=\"1.0\"><array>\
+                    <string>&a;/1.txt</string>\
+                    <string>&b;/2.txt</string>\
+                    <string>&c;/3.txt</string>\
+                    <string>&d;/4.txt</string>\
+                    <string>&e;/5.txt</string>\
+                    <string>&f;/6.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&[
+                "/tmp/1.txt",
+                "/var/2.txt",
+                "/opt/3.txt",
+                "/srv/4.txt",
+                "&e;/5.txt",
+                "&f;/6.txt",
             ]),
             "got {:?}",
             parsed.paths
