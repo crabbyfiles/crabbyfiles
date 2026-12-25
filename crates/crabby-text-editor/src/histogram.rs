@@ -121,18 +121,37 @@ impl HistogramDiff {
     }
 }
 
+#[cfg(test)]
 fn split_lines(text: &str) -> Vec<&str> {
+    split_lines_capped(text, usize::MAX).0
+}
+
+/// Split at most `cap` lines, returning the exact total
+/// line count (byte scan) alongside. Collecting every line
+/// before checking MAX_LINES allocated a reference per
+/// 2-byte line on multi-million-line inputs.
+fn split_lines_capped(text: &str, cap: usize) -> (Vec<&str>, usize) {
     if text.is_empty() {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
-    let mut lines: Vec<&str> = text.split('\n').collect();
-    if text.ends_with('\n') {
-        lines.pop();
-    }
-    lines
-        .into_iter()
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
-        .collect()
+    let newlines = text.bytes().filter(|&b| b == b'\n').count();
+    let total = newlines + usize::from(!text.ends_with('\n'));
+    // Only a CR immediately before an LF is line ending; a
+    // final unterminated CR is content (proof26: "a\r" and
+    // "a" diffed as identical).
+    let lines: Vec<&str> = text
+        .split('\n')
+        .take(total.min(cap))
+        .enumerate()
+        .map(|(i, l)| {
+            if i < newlines {
+                l.strip_suffix('\r').unwrap_or(l)
+            } else {
+                l
+            }
+        })
+        .collect();
+    (lines, total)
 }
 
 /// Recursive histogram core over slices with base offsets.
@@ -285,23 +304,72 @@ fn histogram_rec(
 
 /// Histogram-diff two texts (line granularity).
 pub fn histogram_diff(old_text: &str, new_text: &str) -> HistogramDiff {
-    let old = split_lines(old_text);
-    let new = split_lines(new_text);
+    let (old, old_total) = split_lines_capped(old_text, MAX_LINES + 1);
+    let (new, new_total) = split_lines_capped(new_text, MAX_LINES + 1);
     let mut ops = Vec::new();
     let mut stats = HistogramStats::default();
-    if old.len() > MAX_LINES || new.len() > MAX_LINES {
-        // Over cap: honest coarse diff over the capped prefix is
-        // not valid, so report delete-all/insert-all counts via
-        // stats only and no ops. Callers check `ops.is_empty()`
-        // against line counts. (Editor files this size go
-        // through largefile policy first.)
-        stats.deleted = old.len();
-        stats.inserted = new.len();
+    if old_total > MAX_LINES || new_total > MAX_LINES {
+        // Over cap: no ops, but the common prefix/suffix is
+        // still exact and cheap to credit. Reporting
+        // delete-all/insert-all made near-identical texts
+        // score similarity 0.0 (proof11). Streaming line
+        // iterators keep this allocation-free.
+        fn line<'a>(l: &'a str, terminated: bool) -> &'a str {
+            if terminated {
+                l.strip_suffix('\r').unwrap_or(l)
+            } else {
+                l
+            }
+        }
+        let old_nl = old_text.bytes().filter(|&b| b == b'\n').count();
+        let new_nl = new_text.bytes().filter(|&b| b == b'\n').count();
+        let mut prefix = 0usize;
+        for (a, b) in old_text.split('\n').zip(new_text.split('\n')) {
+            if line(a, prefix < old_nl) != line(b, prefix < new_nl)
+                || prefix >= old_total.min(new_total)
+            {
+                break;
+            }
+            prefix += 1;
+        }
+        let mut suffix = 0usize;
+        let max_suffix = old_total.min(new_total).saturating_sub(prefix);
+        // Strip one trailing newline so rsplit does not yield
+        // the phantom final "" as a line.
+        let old_tail = old_text.strip_suffix('\n').unwrap_or(old_text);
+        let new_tail = new_text.strip_suffix('\n').unwrap_or(new_text);
+        for (a, b) in old_tail.rsplit('\n').zip(new_tail.rsplit('\n')) {
+            // Suffix segments are all LF-terminated except
+            // the final segment of a text with no trailing
+            // newline, whose CR is content (proof29: any
+            // earlier newline made it look terminated).
+            let a_term = suffix > 0 || old_text.ends_with('\n');
+            let b_term = suffix > 0 || new_text.ends_with('\n');
+            if suffix >= max_suffix || line(a, a_term) != line(b, b_term) {
+                break;
+            }
+            suffix += 1;
+        }
+        stats.equal = prefix + suffix;
+        stats.deleted = old_total - stats.equal;
+        stats.inserted = new_total - stats.equal;
         stats.coarse_regions = 1;
+        // Trailing-newline difference is a real difference
+        // the line model cannot see (proof26).
+        let (mut old_lines, mut new_lines) = (old_total, new_total);
+        if old_text.ends_with('\n') != new_text.ends_with('\n') {
+            if new_text.ends_with('\n') {
+                stats.inserted += 1;
+                new_lines += 1;
+            } else {
+                stats.deleted += 1;
+                old_lines += 1;
+            }
+        }
         return HistogramDiff {
             ops,
-            old_lines: old.len(),
-            new_lines: new.len(),
+            old_lines,
+            new_lines,
             stats,
         };
     }
@@ -314,10 +382,24 @@ pub fn histogram_diff(old_text: &str, new_text: &str) -> HistogramDiff {
         }
     }
     stats.moves = detect_moves(&old, &new, &ops).len();
+    // Trailing-newline difference is a real difference the
+    // line model cannot see (proof26: "a" vs "a\n" scored
+    // similarity 1.0). Count it as one inserted/deleted
+    // phantom line in stats and totals.
+    let (mut old_lines, mut new_lines) = (old.len(), new.len());
+    if old_text.ends_with('\n') != new_text.ends_with('\n') {
+        if new_text.ends_with('\n') {
+            stats.inserted += 1;
+            new_lines += 1;
+        } else {
+            stats.deleted += 1;
+            old_lines += 1;
+        }
+    }
     HistogramDiff {
         ops,
-        old_lines: old.len(),
-        new_lines: new.len(),
+        old_lines,
+        new_lines,
         stats,
     }
 }
@@ -437,6 +519,11 @@ pub fn detect_moves(old: &[&str], new: &[&str], ops: &[HOp]) -> Vec<MovedBlock> 
 /// diff (Dice over equal lines): 1.0 identical, 0.0 disjoint.
 /// For rename/copy detection thresholds.
 pub fn similarity(old_text: &str, new_text: &str) -> f64 {
+    // Identical texts are 1.0 even over the line cap, where
+    // the coarse diff reports zero equal lines.
+    if old_text == new_text {
+        return 1.0;
+    }
     let d = histogram_diff(old_text, new_text);
     let total = d.old_lines + d.new_lines;
     if total == 0 {
@@ -536,10 +623,30 @@ pub fn refine_pair(old_line: &str, new_line: &str, kind: TokenKind) -> Vec<Refin
         }];
     }
     let (n, m) = (ot.len(), nt.len());
+    // Intern tokens first: comparing whole token slices per
+    // DP cell rescanned long shared-prefix tokens up to
+    // n*m times (the cell cap bounds cells, not compare
+    // cost). Hashing each token once makes cells O(1).
+    fn intern_all<'a>(
+        intern: &mut std::collections::HashMap<&'a str, u32>,
+        line: &'a str,
+        toks: &[(usize, usize)],
+    ) -> Vec<u32> {
+        toks.iter()
+            .map(|&(s, e)| {
+                let tok = &line[s..e];
+                let next = intern.len() as u32;
+                *intern.entry(tok).or_insert(next)
+            })
+            .collect()
+    }
+    let mut intern: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
+    let old_ids = intern_all(&mut intern, old_line, &ot);
+    let new_ids = intern_all(&mut intern, new_line, &nt);
     let mut dp = vec![vec![0u32; m + 1]; n + 1];
     for i in (0..n).rev() {
         for j in (0..m).rev() {
-            dp[i][j] = if old_line[ot[i].0..ot[i].1] == new_line[nt[j].0..nt[j].1] {
+            dp[i][j] = if old_ids[i] == new_ids[j] {
                 dp[i + 1][j + 1] + 1
             } else {
                 dp[i + 1][j].max(dp[i][j + 1])
@@ -563,7 +670,7 @@ pub fn refine_pair(old_line: &str, new_line: &str, kind: TokenKind) -> Vec<Refin
         spans.push(span);
     };
     while i < n && j < m {
-        if old_line[ot[i].0..ot[i].1] == new_line[nt[j].0..nt[j].1] {
+        if old_ids[i] == new_ids[j] {
             push(
                 &mut spans,
                 RefinedSpan {
@@ -795,5 +902,50 @@ mod tests {
         let old_text = old_lines.join("\n");
         let new_text = new_lines.join("\n");
         check(&old_text, &new_text);
+    }
+
+    #[test]
+    fn proof6_histogram_over_cap_counts_and_similarity() {
+        let text = "x\n".repeat(MAX_LINES + 1);
+        assert_eq!(similarity(&text, &text), 1.0);
+        let d = histogram_diff(&text, "y\n");
+        assert_eq!(d.old_lines, MAX_LINES + 1);
+        assert_eq!(d.stats.deleted, MAX_LINES + 1);
+        assert!(d.ops.is_empty());
+        // Millions of short lines: counted, not collected.
+        let huge = "a\n".repeat(2_000_000);
+        let d = histogram_diff(&huge, &huge);
+        assert_eq!(d.old_lines, 2_000_000);
+    }
+    #[test]
+    fn proof8_refine_pair_long_tokens_not_recompared_per_cell() {
+        // DP cell count was capped, but each cell compared
+        // whole long tokens: 250k compares x ~1000 bytes.
+        let old = format!("{}x ", "a".repeat(9_999)).repeat(500);
+        let new = format!("{}y ", "a".repeat(9_999)).repeat(500);
+        let spans = refine_pair(&old, &new, TokenKind::Word);
+        assert!(!spans.is_empty());
+        assert_eq!(spans.last().unwrap().old_end, old.len());
+        assert_eq!(spans.last().unwrap().new_end, new.len());
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_over_cap_similarity_not_zero_for_near_identical() {
+        let old = "x\n".repeat(MAX_LINES + 1);
+        let mut new = "x\n".repeat(MAX_LINES);
+        new.push_str("y\n");
+        let sim = similarity(&old, &new);
+        assert!(sim > 0.99, "near-identical over-cap similarity {sim}");
+        let d = histogram_diff(&old, &new);
+        assert_eq!(d.stats.equal, MAX_LINES, "common prefix not credited");
+        assert_eq!(d.stats.deleted, 1);
+        assert_eq!(d.stats.inserted, 1);
+        // Genuinely disjoint over-cap texts stay near zero.
+        let other = "z\n".repeat(MAX_LINES + 1);
+        assert!(similarity(&old, &other) < 0.01);
     }
 }
