@@ -694,10 +694,21 @@ fn strip_address_comments(raw: &str) -> Option<String> {
 /// escapes inside a quoted-string or comment), so
 /// `ceo@example.com <attacker@evil.com>` is not a mailbox
 /// whose name is the CEO's address and a label carrying a
-/// real address is data, never a group. A group label is
-/// stricter still, as before: no control characters, and
-/// brackets must balance (a stray `]` or an unclosed tag
-/// is not a label). A quoted word must be a whole word:
+/// real address is data, never a group. A raw control
+/// character other than tab is likewise refused in a
+/// display name, atom word, quoted-string, and bracket
+/// tag alike: neither atext nor qtext carries one (a
+/// quoted-pair escapes VCHAR/WSP only), the header layer
+/// splits a field on bare CR/LF and rejoins only a
+/// folding line starting with space/tab, and sanitizing
+/// the control to a space would read
+/// `"Maya\r\nBcc: evil@example.com" <maya@example.com>`
+/// as one named mailbox where other readers see a
+/// header boundary. Tab stays phrase whitespace. A
+/// group label is stricter still, as before: no control
+/// characters at all, and brackets must balance (a stray
+/// `]` or an unclosed tag is not a label). A quoted word
+/// must be a whole word:
 /// material glued to its closing quote is not a phrase
 /// another reader would agree on.
 ///
@@ -710,7 +721,14 @@ fn strip_address_comments(raw: &str) -> Option<String> {
 /// quoted-string, so the caller decodes atom words only
 /// and a quoted `"=?UTF-8?Q?Maya?="` stays literal.
 fn parse_display_phrase(raw: &str, group_label: bool) -> Option<Vec<(String, bool)>> {
-    if group_label && raw.chars().any(|c| c.is_control()) {
+    // Raw controls are not phrase syntax (see above): a
+    // display name refuses every control but tab, which
+    // is phrase whitespace; a group label keeps its
+    // stricter refusal of tab as well.
+    if raw
+        .chars()
+        .any(|c| c.is_control() && (group_label || c != '\t'))
+    {
         return None;
     }
     let chars: Vec<char> = raw.chars().collect();
@@ -14869,5 +14887,149 @@ mod address_list_corpus_912_tests {
             assert_eq!(parsed.name.as_deref(), Some(name), "input {raw:?}");
             assert_eq!(parsed.email, "maya@example.com", "input {raw:?}");
         }
+    }
+
+    /// Issue #912 follow-up: a raw control character in a
+    /// display-name phrase is not phrase syntax. RFC 5322
+    /// atom text and quoted-string qtext are printable
+    /// ASCII (plus FWS space/tab and the crate's existing
+    /// non-ASCII name leniency); CR, LF, NUL, DEL, VT, FF,
+    /// and ESC appear in neither. The header layer already
+    /// splits a field on bare CR/LF and only rejoins a
+    /// folding line that starts with space/tab, a group
+    /// label already refuses controls, and a mailbox
+    /// refuses them anywhere -- but the display phrase
+    /// accepted them and let sanitizing collapse them to
+    /// a space, so `"Maya\r\nBcc: evil@example.com"
+    /// <maya@example.com>` and `Maya\r\nChen
+    /// <maya@example.com>` read here as one named mailbox
+    /// where every other reader sees a header boundary
+    /// or invalid text. That is the header-injection
+    /// shape the corpus already refuses after a bare
+    /// mailbox (`a@x.com\r\nBcc: evil@x.com`), one
+    /// spelling over. The entry is refused, neighbours
+    /// survive, and the legitimate spellings stay: tab
+    /// as phrase whitespace (atom separator and inside a
+    /// quoted-string, where it is FWS), a quoted comma, a
+    /// non-ASCII name, and an encoded-word whose decoded
+    /// CRLF is name data sanitized after decoding (its
+    /// wire spelling carries no raw control).
+    #[test]
+    fn issue912_control_in_display_name_phrase_refused() {
+        let cases: &[(&str, &[&str])] = &[
+            // Raw CRLF / CR / LF in an atom phrase, a
+            // quoted phrase, a bracket tag, and a group
+            // member: refused, neighbour survives.
+            (
+                "Maya\r\nChen <maya@example.com>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "Maya\nChen <maya@example.com>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "Maya\rChen <maya@example.com>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "\"Maya\r\nBcc: evil@example.com\" <maya@example.com>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "[EXTERNAL\r\n] Maya <maya@example.com>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "Team: Maya\r\nChen <maya@example.com>, sam@example.com;",
+                &["sam@example.com"],
+            ),
+            // Other controls are not atom/qtext either:
+            // NUL, DEL, VT, FF, ESC, including a
+            // quoted-pair escaping one (a quoted-pair is
+            // backslash plus VCHAR/WSP, never a control).
+            (
+                "Maya\u{0}Chen <maya@example.com>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "Maya\u{7f}Chen <maya@example.com>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "Maya\u{b}Chen <maya@example.com>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "Maya\u{c}Chen <maya@example.com>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "\"Maya\\\u{1b}[31mChen\" <maya@example.com>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "\"Maya\\\r\nChen\" <maya@example.com>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // Pins: tab is phrase whitespace, a quoted
+            // comma and a non-ASCII name still parse, and
+            // a control in a group label keeps its
+            // existing refusal.
+            (
+                "Maya\tChen <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "\"Maya\tChen\" <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "\"Chen, Maya\" <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "José Müller <jose@example.com>, sam@example.com",
+                &["jose@example.com", "sam@example.com"],
+            ),
+            (
+                "Te\r\nam: maya@example.com, sam@example.com;",
+                &["sam@example.com"],
+            ),
+        ];
+        let failures: Vec<(&str, Vec<String>, &[&str])> = cases
+            .iter()
+            .filter_map(|(raw, expected)| {
+                let got = emails(raw);
+                (got != *expected).then_some((*raw, got, *expected))
+            })
+            .collect();
+        assert!(
+            failures.is_empty(),
+            "{} of {} seed cases failed: {failures:?}",
+            failures.len(),
+            cases.len()
+        );
+        // Single-address path agrees.
+        assert!(Address::parse("Maya\r\nChen <maya@example.com>").is_none());
+        assert!(Address::parse("\"Maya\r\nBcc: evil@example.com\" <maya@example.com>").is_none());
+        assert!(Address::parse("Maya\u{0}Chen <maya@example.com>").is_none());
+        // Tab-separated and tab-in-quotes names keep
+        // their reading, sanitized to one space.
+        for raw in [
+            "Maya\tChen <maya@example.com>",
+            "\"Maya\tChen\" <maya@example.com>",
+        ] {
+            let parsed = Address::parse(raw).expect(raw);
+            assert_eq!(parsed.name.as_deref(), Some("Maya Chen"), "input {raw:?}");
+            assert_eq!(parsed.email, "maya@example.com", "input {raw:?}");
+        }
+        // Decoded controls are name data, not raw
+        // controls: the encoded-word spelling parses and
+        // sanitizing keeps the CRLF out of the name.
+        let decoded = Address::parse("=?UTF-8?Q?Maya=0D=0AChen?= <maya@example.com>")
+            .expect("encoded-word name decodes after address parse");
+        assert_eq!(decoded.name.as_deref(), Some("Maya Chen"));
+        assert_eq!(decoded.email, "maya@example.com");
     }
 }
