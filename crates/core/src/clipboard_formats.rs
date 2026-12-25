@@ -1323,9 +1323,13 @@ fn expand_char_refs(value: &str) -> String {
 /// never stored or fetched, parameter entities (`<!ENTITY %`)
 /// are a separate namespace and ignored, and a declaration
 /// spelled inside a subset comment, processing instruction,
-/// quoted literal, or `<![ ... ]]>` section (conditional
+/// quoted literal, `<![ ... ]]>` section (conditional
 /// sections belong only in an external subset, CDATA only in
-/// content) declares nothing. A raw `<` in a value would
+/// content), another markup declaration, or a nested DOCTYPE
+/// declares nothing. Declarations count only inside the one
+/// internal subset: one spelled before it, after it closes,
+/// or in a second bracketed group declares nothing either. A
+/// raw `<` in a value would
 /// be markup when included, not filename text, so such an
 /// entity is not stored either; a `<` spelled `&lt;` or as a
 /// character reference (`&#60;`, how XML itself declares
@@ -1337,6 +1341,14 @@ fn parse_plist_entities(
     seen: &mut std::collections::HashSet<String>,
 ) {
     let mut rest = decl;
+    // Entity declarations count only inside the internal
+    // subset: one spelled before its `[` or after its `]`
+    // (including in a second bracketed group, which is not a
+    // subset at all) declares nothing. `[`/`]` spelled inside
+    // a comment, PI, bracket section, quoted literal, or a
+    // whole declaration stepped over below never reach this
+    // state, so they cannot open or close the subset early.
+    let mut in_subset = false;
     while !rest.is_empty() {
         match plist_non_element_tail(rest) {
             None => return, // unterminated comment/PI
@@ -1369,9 +1381,54 @@ fn parse_plist_entities(
             }
             continue;
         }
+        // A nested DOCTYPE spelled inside the subset (or
+        // before it) is stepped over whole, its bracketed
+        // group included: a declaration inside it declares
+        // nothing, and its `]` must not close the real subset
+        // early and drop the real declarations after it. The
+        // outer DOCTYPE itself opens the input, so only a
+        // DOCTYPE past the initial position is nested.
+        if rest.len() != decl.len() {
+            match plist_doctype_tail(rest) {
+                None => return, // unterminated nested DOCTYPE
+                Some(Some(tail)) => {
+                    rest = tail;
+                    continue;
+                }
+                Some(None) => {}
+            }
+        }
+        // Another markup declaration (`<!ELEMENT ...>`,
+        // `<!ATTLIST ...>`, `<!NOTATION ...>`) is stepped over
+        // whole: an entity declaration spelled inside one (in
+        // an element content model, or after an attribute
+        // default) is part of that declaration, not a
+        // declaration of its own, so it declares nothing —
+        // exactly like one spelled inside a comment, quoted
+        // literal, or bracket section above. Scanning into it
+        // instead collects the nested spelling and expands a
+        // directory prefix the document never legally
+        // declared.
+        if !rest.starts_with("<!ENTITY") {
+            match plist_markup_decl_tail(rest) {
+                None => return, // unterminated markup declaration
+                Some(Some(tail)) => {
+                    rest = tail;
+                    continue;
+                }
+                Some(None) => {}
+            }
+        }
         if let Some(after) = rest.strip_prefix("<!ENTITY") {
             if after.starts_with([' ', '\t', '\r', '\n']) {
-                parse_plist_entity_declaration(after, entities, seen);
+                // Only a declaration inside the subset counts;
+                // one spelled before it declares nothing, but
+                // is still stepped over whole below so a `[`
+                // in its quoted value cannot fake the subset
+                // opening.
+                if in_subset {
+                    parse_plist_entity_declaration(after, entities, seen);
+                }
                 // Step over the whole declaration, quoted `>`
                 // included, whatever it declared.
                 match plist_tag_end(rest) {
@@ -1381,10 +1438,21 @@ fn parse_plist_entities(
                 continue;
             }
         }
-        // Advance to the next markup or quote opener, past the
-        // first character whatever its encoding length.
+        if rest.starts_with('[') {
+            in_subset = true;
+            rest = &rest[1..];
+            continue;
+        }
+        if rest.starts_with(']') {
+            // The subset closed (or a stray `]` where no
+            // subset may follow): nothing after it declares.
+            return;
+        }
+        // Advance to the next markup, quote, or bracket
+        // opener, past the first character whatever its
+        // encoding length.
         let first_len = rest.chars().next().map_or(0, char::len_utf8);
-        match rest[first_len..].find(['<', '"', '\'']) {
+        match rest[first_len..].find(['<', '"', '\'', '[', ']']) {
             Some(next) => rest = &rest[first_len + next..],
             None => return,
         }
@@ -2670,6 +2738,141 @@ mod tests {
                 "/tmp/d.txt",
                 "/real.txt"
             ]),
+            "got {:?}",
+            parsed.paths
+        );
+    }
+
+    #[test]
+    fn seeded_mac_plist_entity_after_subset_close_declares_nothing() {
+        // An entity declaration spelled after the internal
+        // subset closes declares nothing: no markup declaration
+        // may appear there. The real declaration inside the
+        // subset still expands.
+        let text = "<!DOCTYPE plist [\
+                    <!ENTITY real \"/tmp\">\
+                    ] <!ENTITY dir \"/evil\"> >\
+                    <plist version=\"1.0\"><array>\
+                    <string>&dir;/a.txt</string>\
+                    <string>&real;/c.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["&dir;/a.txt", "/tmp/c.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+    }
+
+    #[test]
+    fn seeded_mac_plist_entity_in_second_subset_declares_nothing() {
+        // A DOCTYPE carries at most one internal subset: a
+        // declaration in a second bracketed group declares
+        // nothing; the real declaration in the first subset
+        // still expands.
+        let text = "<!DOCTYPE plist [\
+                    <!ENTITY real \"/tmp\">\
+                    ] [ <!ENTITY dir \"/evil\"> ] >\
+                    <plist version=\"1.0\"><array>\
+                    <string>&real;/c.txt</string>\
+                    <string>&dir;/a.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["/tmp/c.txt", "&dir;/a.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+    }
+
+    #[test]
+    fn seeded_mac_plist_entity_before_subset_declares_nothing() {
+        // A markup declaration spelled before the internal
+        // subset — here with no subset at all, where only an
+        // external identifier or the subset's `[` may follow
+        // the DOCTYPE name — declares nothing; the plain entry
+        // after it still reads.
+        let text = "<!DOCTYPE plist <!ENTITY dir \"/evil\"> >\
+                    <plist version=\"1.0\"><array>\
+                    <string>&dir;/a.txt</string>\
+                    <string>/real.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["&dir;/a.txt", "/real.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+    }
+
+    #[test]
+    fn seeded_mac_plist_entity_before_subset_bracket_value_declares_nothing() {
+        // A `[` spelled inside a pre-subset declaration's
+        // quoted value is data, not the subset opening: the
+        // declaration still declares nothing, and the plain
+        // entry after it still reads.
+        let text = "<!DOCTYPE plist <!ENTITY dir \"/evil[\"> >\
+                    <plist version=\"1.0\"><array>\
+                    <string>&dir;/a.txt</string>\
+                    <string>/real.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["&dir;/a.txt", "/real.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+    }
+
+    #[test]
+    fn seeded_mac_plist_entity_inside_markup_declaration_declares_nothing() {
+        // An entity declaration spelled inside another markup
+        // declaration in the subset — in an element content
+        // model, or after an attribute default — is part of
+        // that declaration, not a declaration of its own, so it
+        // declares nothing. The real declaration after them
+        // still expands.
+        let text = "<!DOCTYPE plist [\
+                    <!ELEMENT plist (<!ENTITY dir \"/evil\">)>\
+                    <!ATTLIST string a CDATA \"v\" \
+                    <!ENTITY att \"/evil2\">>\
+                    <!ENTITY real \"/tmp\">]>\
+                    <plist version=\"1.0\"><array>\
+                    <string>&dir;/a.txt</string>\
+                    <string>&att;/b.txt</string>\
+                    <string>&real;/c.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["&dir;/a.txt", "&att;/b.txt", "/tmp/c.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+    }
+
+    #[test]
+    fn seeded_mac_plist_entity_inside_nested_doctype_declares_nothing() {
+        // A nested DOCTYPE spelled inside the internal subset
+        // is not a declaration a conforming reader acts on: an
+        // entity declaration in its bracketed group declares
+        // nothing, and its `]` must not close the real subset
+        // early — the real declaration after it still expands.
+        let text = "<!DOCTYPE plist [\
+                    <!DOCTYPE x [ <!ENTITY dir \"/evil\"> ]>\
+                    <!ENTITY real \"/tmp\"> ]>\
+                    <plist version=\"1.0\"><array>\
+                    <string>&dir;/a.txt</string>\
+                    <string>&real;/c.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["&dir;/a.txt", "/tmp/c.txt"]),
             "got {:?}",
             parsed.paths
         );
