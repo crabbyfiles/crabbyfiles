@@ -5729,12 +5729,19 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 // samples, edge tiles included, and
                 // planar tiles one sample plane each
                 // in turn beside the stated image
-                // size; beside no stated image size
-                // the tiles per plane are unknown,
-                // but each tile still states some
-                // stated plane's whole block at its
-                // stated depth. Any side alone
-                // states as before.
+                // size; beside only one stated
+                // dimension the tiles per plane are
+                // still a whole number of tile rows
+                // or columns, so the count a plane
+                // is the stated count over the
+                // stated samples and each plane's
+                // consecutive block states that
+                // plane; beside no stated image
+                // size the tiles per plane are
+                // unknown, but each tile still
+                // states some stated plane's whole
+                // block at its stated depth. Any
+                // side alone states as before.
                 if compression == Some(1)
                     && matches!(photometric, Some(0 | 1 | 2 | 3))
                     && planar.is_some()
@@ -5746,6 +5753,14 @@ fn png_exif_exact(data: &[u8]) -> bool {
                             let per_plane = match (image_width, image_length) {
                                 (Some(width), Some(length)) => {
                                     Some(width.div_ceil(tile_w) * length.div_ceil(tile_l))
+                                }
+                                (Some(width), None) | (None, Some(width))
+                                    if width > 0
+                                        && planar == Some(2)
+                                        && spp > 0
+                                        && counts.len() % usize::from(spp) == 0 =>
+                                {
+                                    Some((counts.len() / usize::from(spp)) as u64)
                                 }
                                 _ => None,
                             };
@@ -5832,11 +5847,16 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 // sample plane past the three colour
                 // components is not subsampled, so
                 // its tiles state whole blocks like
-                // the luma plane's. Beside no stated
-                // image size each tile still states
-                // some stated plane's block, as the
-                // non-YCbCr planar tiles above do.
-                // Any side alone states as before.
+                // the luma plane's. Beside only one
+                // stated dimension each plane's
+                // consecutive block, the stated
+                // count over the stated samples
+                // long, states that plane, as the
+                // non-YCbCr planar tiles above do;
+                // beside no stated image size each
+                // tile still states some stated
+                // plane's block. Any side alone
+                // states as before.
                 if compression == Some(1)
                     && photometric == Some(6)
                     && planar == Some(2)
@@ -5863,6 +5883,11 @@ fn png_exif_exact(data: &[u8]) -> bool {
                             let per_plane = match (image_width, image_length) {
                                 (Some(width), Some(length)) if width > 0 && length > 0 => {
                                     Some(width.div_ceil(tile_w) * length.div_ceil(tile_l))
+                                }
+                                (Some(width), None) | (None, Some(width))
+                                    if width > 0 && counts.len() % usize::from(spp) == 0 =>
+                                {
+                                    Some((counts.len() / usize::from(spp)) as u64)
                                 }
                                 _ => None,
                             };
