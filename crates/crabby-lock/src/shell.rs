@@ -150,10 +150,16 @@ pub struct AccessNode {
 
 impl AccessNode {
     pub fn announcement(&self) -> String {
-        let mut out = format!("{}, {}, {}", self.label, self.role.label(), self.value);
-        if !self.detail.is_empty() {
+        // Fields are public, so a forged/restored node may
+        // carry unsanitised text: sanitise at announcement
+        // time too, not only at tree construction.
+        let label = sanitize_display_text(&self.label, MAX_LABEL_CHARS);
+        let value = sanitize_display_text(&self.value, MAX_LABEL_CHARS);
+        let detail = sanitize_display_text(&self.detail, MAX_LABEL_CHARS * 2);
+        let mut out = format!("{label}, {}, {value}", self.role.label());
+        if !detail.is_empty() {
             out.push_str(". ");
-            out.push_str(&self.detail);
+            out.push_str(&detail);
         }
         if !self.enabled {
             out.push_str(". Unavailable");
@@ -224,7 +230,9 @@ pub fn accessibility_tree(
         "status:lock".into(),
         AccessRole::Status,
         "Lock screen".into(),
-        if unlocked {
+        if controller.phase == LockPhase::UnlockedVerified {
+            "unlocked (verified)".into()
+        } else if unlocked {
             "unlocked (demo)".into()
         } else if locked_out {
             "locked, too many attempts".into()
@@ -237,10 +245,15 @@ pub fn accessibility_tree(
     )];
     for (i, user) in controller.users.iter().take(MAX_TREE_USERS).enumerate() {
         let selected = i == controller.selected;
+        let label = sanitize_display_text(&user.display_name, MAX_LABEL_CHARS);
         nodes.push(node(
             format!("user:{i}"),
             AccessRole::Radio,
-            user.display_name.clone(),
+            if label.trim().is_empty() {
+                format!("User {}", i + 1)
+            } else {
+                label
+            },
             if selected {
                 "selected".into()
             } else {
@@ -286,7 +299,9 @@ pub fn accessibility_tree(
         "unlock".into(),
         AccessRole::Button,
         "Unlock".into(),
-        if unlocked {
+        if controller.phase == LockPhase::UnlockedVerified {
+            "already unlocked (verified)".into()
+        } else if unlocked {
             "already unlocked (demo)".into()
         } else if locked_out {
             "locked out".into()

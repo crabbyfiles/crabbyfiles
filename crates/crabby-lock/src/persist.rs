@@ -352,14 +352,29 @@ impl LockPrefs {
     /// junk-tailed — loads safe defaults whole, so weakening
     /// values (idle never, suspend/lid off, show-all) in a
     /// hand-edited or forged file never apply piecemeal.
+    /// Fallback when an existing prefs file is refused or
+    /// corrupt: stricter than first-run defaults, so
+    /// corrupting the file cannot re-enable user switching
+    /// or media controls the user had turned off.
+    pub fn secure_fallback() -> LockPrefs {
+        let mut prefs = LockPrefs::default();
+        prefs.policy.show_media_controls = false;
+        prefs.policy.allow_user_switching = false;
+        prefs.policy.privacy = NotificationPrivacy::HideAll;
+        prefs
+    }
+
     pub fn deserialize(text: &str) -> LockPrefs {
-        let prefs = LockPrefs::default();
+        Self::deserialize_strict(text).unwrap_or_default()
+    }
+
+    fn deserialize_strict(text: &str) -> Option<LockPrefs> {
         if text.len() as u64 > MAX_PREFS_BYTES || !text.ends_with('\n') || text.contains('\r') {
-            return prefs;
+            return None;
         }
         let lines: Vec<&str> = text[..text.len() - 1].split('\n').collect();
         if lines.len() != 9 || lines[0] != "crabby-lock\t1" {
-            return prefs;
+            return None;
         }
         let row = |i: usize, key: &str| -> Option<&str> {
             lines[i].strip_prefix(key)?.strip_prefix('\t')
@@ -369,33 +384,33 @@ impl LockPrefs {
             Some("never") => None,
             Some(raw) => match parse_canonical_u32(raw) {
                 Some(m @ 1..=480) => Some(m),
-                _ => return prefs,
+                _ => return None,
             },
-            None => return prefs,
+            None => return None,
         };
         let (Some(suspend), Some(lid)) = (flag_row(2, "suspend"), flag_row(3, "lid")) else {
-            return prefs;
+            return None;
         };
         let Some(grace) = row(4, "grace")
             .and_then(parse_canonical_u32)
             .filter(|g| *g <= 300)
         else {
-            return prefs;
+            return None;
         };
         let Some(privacy) = row(5, "privacy").and_then(parse_privacy) else {
-            return prefs;
+            return None;
         };
         let (Some(media), Some(switching)) = (flag_row(6, "media"), flag_row(7, "switching"))
         else {
-            return prefs;
+            return None;
         };
         let a11y: Vec<&str> = lines[8].split('\t').collect();
         if a11y.len() != 6 || a11y[0] != "a11y" || a11y[1..].iter().any(|f| parse_flag(f).is_none())
         {
-            return prefs;
+            return None;
         }
         let b = |i: usize| a11y[i] == "1";
-        LockPrefs {
+        Some(LockPrefs {
             policy: crate::model::AutoLockPolicy {
                 idle_minutes: idle,
                 lock_on_suspend: suspend,
@@ -412,7 +427,7 @@ impl LockPrefs {
                 announcements: b(4),
                 focus_credential_first: b(5),
             },
-        }
+        })
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
@@ -423,14 +438,24 @@ impl LockPrefs {
         // Same parent discipline as save: a symlinked parent
         // component means the file read is not where the
         // spelled path says, so defaults win.
+        // Missing file = first run, ordinary defaults. An
+        // existing but refused/corrupt file gets the stricter
+        // secure fallback, never permissive defaults.
+        let exists = std::fs::symlink_metadata(path).is_ok();
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             if check_parent_components(parent).is_err() {
-                return LockPrefs::default();
+                return if exists {
+                    LockPrefs::secure_fallback()
+                } else {
+                    LockPrefs::default()
+                };
             }
         }
-        read_bounded(path)
-            .map(|t| LockPrefs::deserialize(&t))
-            .unwrap_or_default()
+        match read_bounded(path).and_then(|t| LockPrefs::deserialize_strict(&t)) {
+            Some(prefs) => prefs,
+            None if exists => LockPrefs::secure_fallback(),
+            None => LockPrefs::default(),
+        }
     }
 }
 
@@ -529,6 +554,11 @@ impl IdleTracker {
         };
         let reason = crate::shell::sanitize_display_text(reason, 128);
         let expires_at = now.saturating_add(secs.min(MAX_INHIBITOR_SECS));
+        if expires_at <= now {
+            // Saturated clock (now == i64::MAX): no future
+            // expiry exists to grant.
+            return false;
+        }
         if let Some(existing) = self.inhibitors.iter_mut().find(|i| i.holder == holder) {
             let old_expiry = existing.expires_at;
             existing.reason = reason;
@@ -608,7 +638,11 @@ impl IdleTracker {
 
     /// Live inhibitors at `now` (expired ones pruned).
     pub fn active_inhibitors(&mut self, now: i64) -> &[LockInhibitor] {
-        self.inhibitors.retain(|i| i.expires_at > now);
+        // Same future-poison pruning as decide(): an expiry
+        // implausibly far ahead is not a live inhibitor.
+        self.inhibitors.retain(|i| {
+            i.expires_at > now && i.expires_at.saturating_sub(now) <= MAX_INHIBITOR_SECS + 300
+        });
         &self.inhibitors
     }
 
@@ -899,7 +933,7 @@ mod hostile_tests {
         assert_eq!(LockPrefs::load_from(&target), marked);
         let link = base.join("prefs.txt");
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        assert_eq!(LockPrefs::load_from(&link), LockPrefs::default());
+        assert_eq!(LockPrefs::load_from(&link), LockPrefs::secure_fallback());
         // A fifo at the prefs path refuses instead of blocking.
         let fifo = base.join("fifo-prefs.txt");
         let made = std::process::Command::new("mkfifo")
@@ -908,7 +942,7 @@ mod hostile_tests {
             .map(|s| s.success())
             .unwrap_or(false);
         if made {
-            assert_eq!(LockPrefs::load_from(&fifo), LockPrefs::default());
+            assert_eq!(LockPrefs::load_from(&fifo), LockPrefs::secure_fallback());
         }
         // An oversized prefs file loads as defaults whole,
         // never truncated into a parseable prefix; padding to
@@ -921,10 +955,10 @@ mod hostile_tests {
         // would load as defaults for that reason alone.
         std::fs::set_permissions(&big, std::os::unix::fs::PermissionsExt::from_mode(0o600))
             .unwrap();
-        assert_eq!(LockPrefs::load_from(&big), LockPrefs::default());
+        assert_eq!(LockPrefs::load_from(&big), LockPrefs::secure_fallback());
         text.truncate(MAX_PREFS_BYTES as usize);
         std::fs::write(&big, &text).unwrap();
-        assert_eq!(LockPrefs::load_from(&big), LockPrefs::default());
+        assert_eq!(LockPrefs::load_from(&big), LockPrefs::secure_fallback());
         // Plain parent still saves and loads.
         let plain = base.join("plain").join("prefs.txt");
         prefs.save_to(&plain).unwrap();
@@ -1025,7 +1059,7 @@ mod hostile_tests {
         prefs.save_to(&path).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
         let loaded = LockPrefs::load_from(&path);
-        assert_eq!(loaded.policy.privacy, NotificationPrivacy::HideBody);
+        assert_eq!(loaded.policy.privacy, NotificationPrivacy::HideAll);
         assert_eq!(loaded.policy.idle_minutes, Some(5));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1054,7 +1088,7 @@ mod proof2_tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660)).unwrap();
             assert_eq!(
                 LockPrefs::load_from(&path),
-                LockPrefs::default(),
+                LockPrefs::secure_fallback(),
                 "group-writable prefs must not weaken lock policy"
             );
         }
@@ -1296,5 +1330,25 @@ mod proof24_tests {
         assert_eq!(LockPrefs::deserialize(text), LockPrefs::default());
         let text = "crabby-lock\t1\nmedia\t1\nmedia\t0\nidle\tnever\nidle\t2\n";
         assert_eq!(LockPrefs::deserialize(text), LockPrefs::default());
+    }
+}
+
+#[cfg(test)]
+mod resume1_tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_existing_prefs_load_secure_fallback_missing_loads_default() {
+        let dir = std::env::temp_dir().join(format!("crabby-lock-resume1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("prefs");
+        assert_eq!(LockPrefs::load_from(&path), LockPrefs::default());
+        std::fs::write(&path, "garbage\n").unwrap();
+        let loaded = LockPrefs::load_from(&path);
+        assert_eq!(loaded, LockPrefs::secure_fallback());
+        assert!(!loaded.policy.allow_user_switching);
+        assert!(!loaded.policy.show_media_controls);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
