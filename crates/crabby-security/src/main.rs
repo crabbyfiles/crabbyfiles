@@ -130,10 +130,12 @@ impl Text {
         }
         let mut out = String::new();
         for ch in s.chars() {
-            if self.width(&out, size) + self.width("…", size) > max {
+            let mut trial = out.clone();
+            trial.push(ch);
+            if self.width(&trial, size) + self.width("…", size) > max {
                 break;
             }
-            out.push(ch);
+            out = trial;
         }
         out.push('…');
         out
@@ -160,11 +162,26 @@ impl Text {
                 }
             }
         }
+        let mut truncated = false;
         if lines.len() < max_lines && !cur.is_empty() {
             lines.push(cur);
+        } else if !cur.is_empty() {
+            truncated = true;
         }
-        if let Some(last) = lines.last_mut() {
-            *last = self.fit(last, size, max_w);
+        // Every line fitted (a single long word must not
+        // overflow), and dropped words are marked.
+        for line in lines.iter_mut() {
+            *line = self.fit(line, size, max_w);
+        }
+        if truncated {
+            if let Some(last) = lines.last_mut() {
+                if !last.ends_with('…') {
+                    *last = self.fit(&format!("{last} …"), size, max_w);
+                    if !last.ends_with('…') {
+                        last.push('…');
+                    }
+                }
+            }
         }
         lines
     }
@@ -281,11 +298,11 @@ struct App {
     /// seconds) for the 120-second auto-wipe.
     generated_password: Option<String>,
     generated_password_at: Option<u64>,
-    /// Armed quarantine: (path, sha256, size, expiry unix).
+    /// Armed quarantine: (path, sha256, size, expiry unix, armed unix).
     /// The first Quarantine click arms for 120 seconds showing
     /// the path; only a second click on the same unchanged
     /// file inside the window moves it.
-    quarantine_arm: Option<(std::path::PathBuf, String, u64, u64)>,
+    quarantine_arm: Option<(std::path::PathBuf, String, u64, u64, u64)>,
     /// Held-entry count maintained on mutation, so redraws do
     /// not rescan the registry.
     held_count: usize,
@@ -516,11 +533,24 @@ impl App {
                 // legacy first-save case where no fingerprint was
                 // loaded) so the next save is stale-checked
                 // against it.
-                if let Ok(saved) = PersistedState::load(&dir) {
-                    self.loaded_fingerprint = saved.loaded_fingerprint;
+                match PersistedState::load(&dir) {
+                    Ok(saved) => {
+                        self.loaded_fingerprint = saved.loaded_fingerprint;
+                        self.state_dirty = false;
+                        true
+                    }
+                    Err(e) => {
+                        // Saved but unverifiable (corruption or
+                        // another writer): do not present
+                        // unqualified success or clear dirty.
+                        self.state_dirty = true;
+                        self.status = format!(
+                            "{} (security state saved but could not be verified: {e})",
+                            self.status.trim_end_matches('.')
+                        );
+                        false
+                    }
                 }
-                self.state_dirty = false;
-                true
             }
             Err(e) => {
                 self.state_dirty = true;
@@ -730,8 +760,16 @@ impl App {
         let armed = self
             .quarantine_arm
             .as_ref()
-            .is_some_and(|(p, h, size, expiry)| {
-                *p == path && *h == expected_hash && *size == expected_size && now < *expiry
+            .is_some_and(|(p, h, size, expiry, armed_at)| {
+                // Minimum arm age: a double-click must not
+                // confirm before the path/hash warning can be
+                // read (same-second confirm is ignored, arm
+                // stays live).
+                *p == path
+                    && *h == expected_hash
+                    && *size == expected_size
+                    && now < *expiry
+                    && now > *armed_at
             });
         if !armed {
             self.quarantine_arm = Some((
@@ -739,6 +777,7 @@ impl App {
                 expected_hash.clone(),
                 expected_size,
                 now + 120,
+                now,
             ));
             self.status = format!(
                 "Click Confirm quarantine within 120 seconds to quarantine {} (SHA-256 {}).",
@@ -870,7 +909,10 @@ impl App {
         }
         let now = now_unix() as i64;
         if self.policy.is_granted_at(scope, now) {
-            let _ = self.policy.set_granted(scope, false);
+            if let Err(e) = self.policy.set_granted(scope, false) {
+                self.status = format!("Could not revoke agent scope {}: {e}", scope.id());
+                return;
+            }
             self.audit
                 .append_local("security.permissions.revoke", scope.id(), "revoked by user");
             self.status = format!("Revoked agent scope {}.", scope.id());
@@ -1809,7 +1851,7 @@ fn register_a11y(app: &mut App, w: f32, h: f32) {
             let armed = app
                 .quarantine_arm
                 .as_ref()
-                .is_some_and(|(_, _, _, expiry)| now_unix() < *expiry);
+                .is_some_and(|(_, _, _, expiry, _)| now_unix() < *expiry);
             app.hits.push_semantic(
                 sl.quarantine_btn,
                 "scan:quarantine",
@@ -2445,7 +2487,7 @@ fn draw_scan(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let armed = app
         .quarantine_arm
         .as_ref()
-        .is_some_and(|(_, _, _, expiry)| now_unix() < *expiry);
+        .is_some_and(|(_, _, _, expiry, _)| now_unix() < *expiry);
     button(
         app,
         text,
@@ -3569,11 +3611,19 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     p.border(rect, 8.0, 1.0, accent);
                 }
                 let row = if entry.username.is_empty() {
-                    format!("#{} \u{b7} {} \u{b7} {}", entry.id, entry.kind, entry.title)
+                    format!(
+                        "#{} \u{b7} {} \u{b7} {}",
+                        entry.id,
+                        entry.kind,
+                        sanitize_display(&entry.title, 256)
+                    )
                 } else {
                     format!(
                         "#{} \u{b7} {} \u{b7} {} \u{b7} {}",
-                        entry.id, entry.kind, entry.title, entry.username
+                        entry.id,
+                        entry.kind,
+                        sanitize_display(&entry.title, 256),
+                        sanitize_display(&entry.username, 256)
                     )
                 };
                 text.draw(
@@ -3592,7 +3642,10 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     .revealed_secret(now)
                     .filter(|_| form.is_revealed(entry.id, now))
                 {
-                    Some(secret) => (text.fit(secret, 13.0, 170.0), t.text),
+                    Some(secret) => (
+                        text.fit(&sanitize_display(secret, 256), 13.0, 170.0),
+                        t.text,
+                    ),
                     None => ("********".to_string(), t.text_faint),
                 };
                 text.draw(
@@ -4272,40 +4325,64 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
 /// Honest limit: terminal echo is not disabled (no terminal
 /// backend in this crate yet), so use a trusted terminal or
 /// pipe from a password manager.
-fn read_secret_line(reader: &mut impl std::io::BufRead, what: &str) -> Result<String, String> {
-    use std::io::{BufRead, Read};
+fn read_secret_line(reader: &mut impl std::io::Read, what: &str) -> Result<String, String> {
+    // Byte-at-a-time, never read past the newline: a buffered
+    // reader can read ahead and retain the *next* secret
+    // (password + TOTP code) in an unwiped heap buffer.
     // Reserve the full bounded capacity upfront so the secret
     // never reallocates (leaving copies in freed heap blocks).
-    let mut line = String::with_capacity(4098);
-    // Bounded: an unbounded stdin must not grow memory without
-    // limit on a secret-entry path. The cap is 4096 bytes of
-    // content plus a CRLF line ending, and the ending is
-    // stripped before the length check, so a maximal
-    // 4096-byte password followed by a newline is accepted
-    // rather than rejected for its terminator.
-    let read = match reader.by_ref().take(4098).read_line(&mut line) {
-        Ok(n) => n,
-        Err(e) => {
-            // Partial secret bytes may sit in the buffer.
-            wipe_string(&mut line);
-            return Err(format!("cannot read {what} from stdin: {e}"));
+    let mut bytes: Vec<u8> = Vec::with_capacity(4098);
+    loop {
+        let mut byte = [0u8; 1];
+        match reader.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                bytes.push(byte[0]);
+                if bytes.len() > 4098 {
+                    wipe_bytes(&mut bytes);
+                    return Err(format!("{what} on stdin is oversized"));
+                }
+            }
+            Err(e) => {
+                wipe_bytes(&mut bytes);
+                return Err(format!("cannot read {what} from stdin: {e}"));
+            }
         }
-    };
-    if read == 0 {
-        wipe_string(&mut line);
+    }
+    if bytes.is_empty() {
         return Err(format!("{what} missing on stdin"));
     }
-    if line.ends_with('\n') {
-        line.pop();
-        if line.ends_with('\r') {
-            line.pop();
-        }
+    if bytes.last() == Some(&b'\r') {
+        bytes.pop();
     }
-    if line.len() > 4096 {
-        wipe_string(&mut line);
+    if bytes.len() > 4096 {
+        wipe_bytes(&mut bytes);
         return Err(format!("{what} on stdin is oversized"));
     }
-    Ok(line)
+    match String::from_utf8(bytes) {
+        Ok(line) => Ok(line),
+        Err(e) => {
+            let mut bytes = e.into_bytes();
+            wipe_bytes(&mut bytes);
+            Err(format!("{what} on stdin is not valid UTF-8"))
+        }
+    }
+}
+
+fn wipe_bytes(bytes: &mut Vec<u8>) {
+    for b in bytes.iter_mut() {
+        // SAFETY: valid, uniquely borrowed memory.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    for slot in bytes.spare_capacity_mut() {
+        // SAFETY: valid, uniquely borrowed memory.
+        unsafe { std::ptr::write_volatile(slot.as_mut_ptr(), 0) };
+    }
+    bytes.clear();
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Wipe a secret string's whole allocation (capacity, not
@@ -4338,7 +4415,7 @@ fn run_totp_enroll(entry_id: u64) -> i32 {
         return 1;
     };
     let stdin = std::io::stdin();
-    let mut reader = std::io::BufReader::new(stdin.lock());
+    let mut reader = stdin.lock();
     let mut password = match read_secret_line(&mut reader, "master password") {
         Ok(p) => p,
         Err(e) => {
@@ -4366,7 +4443,7 @@ fn run_totp_verify(entry_id: u64) -> i32 {
         return 1;
     };
     let stdin = std::io::stdin();
-    let mut reader = std::io::BufReader::new(stdin.lock());
+    let mut reader = stdin.lock();
     let mut password = match read_secret_line(&mut reader, "master password") {
         Ok(p) => p,
         Err(e) => {
@@ -4512,8 +4589,14 @@ fn main() {
 
     let choice = match args.theme {
         Some(theme) => theme,
-        None => match std::env::var("CRABBY_SEC_THEME") {
-            Ok(v) if !v.trim().is_empty() => match parse_theme(v.trim()) {
+        None => match std::env::var_os("CRABBY_SEC_THEME") {
+            Some(v) if !v.is_empty() => match v.to_str().and_then(|v| {
+                if v.trim().is_empty() {
+                    Some(ThemeChoice::Glass)
+                } else {
+                    parse_theme(v.trim())
+                }
+            }) {
                 Some(theme) => theme,
                 None => {
                     eprintln!(
@@ -4529,9 +4612,20 @@ fn main() {
     // render never appends audit entries or persists state.
     // An empty CRABBY_SEC_RENDER is not a render request.
     let render_path = args.render.clone().or_else(|| {
-        std::env::var("CRABBY_SEC_RENDER")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
+        match std::env::var_os("CRABBY_SEC_RENDER") {
+            None => None,
+            Some(v) if v.is_empty() => None,
+            Some(v) => match v.to_str() {
+                Some(v) if !v.trim().is_empty() => Some(v.trim().to_string()),
+                Some(_) => None,
+                // Non-UTF-8 render request must not silently
+                // launch the GUI (which persists audit state).
+                None => {
+                    eprintln!("crabby-security: CRABBY_SEC_RENDER is not valid UTF-8");
+                    std::process::exit(2);
+                }
+            },
+        }
     });
     let mut app = App::new_inner(theme_from(choice), render_path.is_some());
     if let Some(locale) = &args.locale {
@@ -4616,7 +4710,9 @@ fn main() {
                 } else if matches!(app.dialog, Some(Dialog::Totp(_))) {
                     match key {
                         Key::Escape => app.dialog = None,
-                        Key::Enter => app.submit_totp_form(),
+                        Key::Enter if !modifiers.ctrl && !modifiers.alt && !modifiers.meta => {
+                            app.submit_totp_form()
+                        }
                         Key::Tab => {
                             if let Some(Dialog::Totp(form)) = &mut app.dialog {
                                 if modifiers.shift {
@@ -4690,7 +4786,7 @@ fn main() {
                                 }
                             }
                         }
-                        Key::Enter => {
+                        Key::Enter if !modifiers.ctrl && !modifiers.alt && !modifiers.meta => {
                             let (unlocked, pending_delete) = match &app.dialog {
                                 Some(Dialog::Vault(form)) => {
                                     (form.is_unlocked(), form.pending_delete_id().is_some())
@@ -4755,7 +4851,9 @@ fn main() {
                     // Escape cancels, Enter confirms.
                     match key {
                         Key::Escape => app.dialog = None,
-                        Key::Enter => app.confirm_dialog(),
+                        Key::Enter if !modifiers.ctrl && !modifiers.alt && !modifiers.meta => {
+                            app.confirm_dialog()
+                        }
                         _ => dirty = false,
                     }
                 } else {
@@ -4923,5 +5021,38 @@ mod totp_cli_tests {
             secret.as_mut_vec().set_len(64);
         }
         assert!(secret.bytes().all(|b| b == 0));
+    }
+}
+
+#[cfg(test)]
+mod security5_tests {
+    use super::*;
+
+    #[test]
+    fn secret_reader_does_not_read_ahead() {
+        let mut cursor = std::io::Cursor::new(b"password-one\n123456\n".to_vec());
+        assert_eq!(
+            read_secret_line(&mut cursor, "master password").unwrap(),
+            "password-one"
+        );
+        // The next secret is still in the stream, not buffered
+        // inside the first reader.
+        assert_eq!(
+            read_secret_line(&mut cursor, "TOTP code").unwrap(),
+            "123456"
+        );
+    }
+
+    #[test]
+    fn wrap_fits_long_words_and_marks_truncation() {
+        let text = Text::load();
+        let lines = text.wrap(&"x".repeat(200), 13.0, 100.0, 2);
+        assert!(
+            lines.iter().all(|l| text.width(l, 13.0) <= 100.0),
+            "{lines:?}"
+        );
+        let lines = text.wrap("one two three four five six seven eight", 13.0, 60.0, 1);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].ends_with('\u{2026}'), "{lines:?}");
     }
 }

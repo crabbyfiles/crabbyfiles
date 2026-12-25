@@ -663,7 +663,13 @@ fn probe_ssh_keys() -> Check {
                 // well as mode, with the actual reason named.
                 if matches!(
                     name.as_str(),
-                    "config" | "authorized_keys" | "known_hosts" | "known_hosts.old"
+                    "config"
+                        | "authorized_keys"
+                        | "authorized_keys2"
+                        | "known_hosts"
+                        | "known_hosts2"
+                        | "known_hosts.old"
+                        | "environment"
                 ) {
                     match std::fs::symlink_metadata(e.path()) {
                         Ok(m) if m.is_file() || m.file_type().is_symlink() => {
@@ -716,11 +722,34 @@ fn probe_ssh_keys() -> Check {
                             return unknown("A file in ~/.ssh could not be stat-ed, so SSH key permissions are not verified.".into());
                         }
                     }
-                    let head = std::fs::File::open(e.path()).and_then(|mut f| {
-                        let mut buf = Vec::new();
-                        f.by_ref().take(8192).read_to_end(&mut buf)?;
-                        Ok(buf)
-                    });
+                    let head = {
+                        // O_NONBLOCK: a FIFO swapped in after the
+                        // stat cannot hang the sniff open; fstat
+                        // re-checks the opened inode is a file.
+                        let mut opts = std::fs::OpenOptions::new();
+                        opts.read(true);
+                        #[cfg(any(target_os = "linux", target_os = "android"))]
+                        {
+                            use std::os::unix::fs::OpenOptionsExt;
+                            opts.custom_flags(0o4000);
+                        }
+                        #[cfg(any(target_os = "macos", target_os = "ios"))]
+                        {
+                            use std::os::unix::fs::OpenOptionsExt;
+                            opts.custom_flags(0x0004);
+                        }
+                        opts.open(e.path()).and_then(|mut f| {
+                            if !f.metadata().is_ok_and(|m| m.is_file()) {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    "not a regular file",
+                                ));
+                            }
+                            let mut buf = Vec::new();
+                            f.by_ref().take(8192).read_to_end(&mut buf)?;
+                            Ok(buf)
+                        })
+                    };
                     match head {
                         Ok(bytes) => {
                             let private_header = bytes
@@ -1273,28 +1302,51 @@ fn check_from_sudoers_multi(texts: &[&str], evidence: &str, includedir_resolved:
                             }
                             continue;
                         }
-                        let (new_tag, command): (Option<Option<bool>>, Option<&str>) =
-                            if token == "NOPASSWD:" {
-                                (Some(Some(true)), None)
-                            } else if token == "PASSWD:" {
-                                (Some(Some(false)), None)
-                            } else if let Some(c) = token.strip_prefix("NOPASSWD:") {
-                                (Some(Some(true)), (!c.is_empty()).then_some(c))
-                            } else if let Some(c) = token.strip_prefix("PASSWD:") {
-                                (Some(Some(false)), (!c.is_empty()).then_some(c))
+                        // Tag chains concatenate: NOEXEC:NOPASSWD:
+                        // and SETENV:NOPASSWD:/bin/ls are valid
+                        // sudoers. Consume every leading TAG:
+                        // segment; the last auth tag wins, other
+                        // tags are ignored, any remainder is the
+                        // command.
+                        let (new_tag, command): (Option<Option<bool>>, Option<&str>) = {
+                            let mut rest = token;
+                            let mut auth: Option<bool> = None;
+                            let mut saw_tag = false;
+                            while let Some((head, tail)) = rest.split_once(':') {
+                                if head.is_empty()
+                                    || !head.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+                                {
+                                    break;
+                                }
+                                saw_tag = true;
+                                match head {
+                                    "NOPASSWD" => auth = Some(true),
+                                    "PASSWD" => auth = Some(false),
+                                    _ => {}
+                                }
+                                rest = tail;
+                                if rest.is_empty() {
+                                    break;
+                                }
+                            }
+                            if saw_tag {
+                                (auth.map(Some), (!rest.is_empty()).then_some(rest))
                             } else {
                                 (None, None)
-                            };
-                        if let Some(new_tag) = new_tag {
-                            if new_tag != tag {
-                                apply_sudo_spec(
-                                    &mut grants,
-                                    principal,
-                                    &cur_host,
-                                    tag,
-                                    std::mem::take(&mut pending),
-                                );
-                                tag = new_tag;
+                            }
+                        };
+                        if new_tag.is_some() || command.is_some() {
+                            if let Some(new_tag) = new_tag {
+                                if new_tag != tag {
+                                    apply_sudo_spec(
+                                        &mut grants,
+                                        principal,
+                                        &cur_host,
+                                        tag,
+                                        std::mem::take(&mut pending),
+                                    );
+                                    tag = new_tag;
+                                }
                             }
                             if let Some(command) = command {
                                 pending.push(command.to_string());
@@ -1547,14 +1599,63 @@ fn read_config_text(path: &Path, authority: &mut Option<String>) -> Option<Strin
     Some(text)
 }
 
-fn probe_sudo() -> Check {
-    let mut texts: Vec<String> = Vec::new();
-    let mut complete = true;
-    let mut authority: Option<String> = None;
-    match read_config_text(Path::new("/etc/sudoers"), &mut authority) {
-        Some(t) => texts.push(t),
-        None => complete = false,
+/// Splice drop-in texts into the main sudoers text at each
+/// `@includedir /etc/sudoers.d` directive (sudo's actual
+/// semantics: drop-ins are read where the directive sits, and
+/// are inert when no directive names them). Returns `None`
+/// when the main text has no such directive.
+fn ordered_sudo_texts(main: &str, dropins: &[String]) -> Option<Vec<String>> {
+    let is_includedir = |line: &str| {
+        let line = line.trim();
+        let Some(rest) = line
+            .strip_prefix('#')
+            .or_else(|| line.strip_prefix('@'))
+            .and_then(|r| r.strip_prefix("includedir"))
+        else {
+            return false;
+        };
+        (rest.is_empty() || rest.starts_with([' ', '\t']))
+            && matches!(rest.trim(), "/etc/sudoers.d" | "/etc/sudoers.d/")
+    };
+    if !main.lines().any(is_includedir) {
+        return None;
     }
+    let mut out: Vec<String> = Vec::new();
+    let mut segment = String::new();
+    for line in main.lines() {
+        if is_includedir(line) {
+            out.push(std::mem::take(&mut segment));
+            out.extend(dropins.iter().cloned());
+        } else {
+            segment.push_str(line);
+            segment.push('\n');
+        }
+    }
+    out.push(segment);
+    Some(out)
+}
+
+fn probe_sudo() -> Check {
+    let mut authority: Option<String> = None;
+    let Some(main) = read_config_text(Path::new("/etc/sudoers"), &mut authority) else {
+        // Without the main file we cannot know whether drop-ins
+        // are even included, so their grants prove nothing.
+        return Check::new(
+            "sudo-nopasswd", Category::Account, "Passwordless sudo", Status::Unknown,
+            "sudoers is not readable without administrator rights, so passwordless-sudo grants are not verified.",
+            "/etc/sudoers unreadable unprivileged".to_string(),
+            Some("Review with sudo visudo / sudo grep -r NOPASSWD /etc/sudoers /etc/sudoers.d.".into()),
+        );
+    };
+    if ordered_sudo_texts(&main, &[]).is_none() {
+        // No @includedir names sudoers.d: drop-ins are inert
+        // and must neither hide a main-file grant (merged last)
+        // nor invent one.
+        let check = check_from_sudoers_multi(&[&main], "/etc/sudoers", true);
+        return cap_for_authority(check, authority);
+    }
+    let mut complete = true;
+    let mut dropins: Vec<String> = Vec::new();
     // The drop-in directory itself must be authoritative: a
     // writable sudoers.d lets another user add a grant file.
     #[cfg(unix)]
@@ -1593,36 +1694,24 @@ fn probe_sudo() -> Check {
                 }
                 paths.push(e.path());
             }
-            // sudo reads includedir files in lexical order, and
-            // last-match wins, so merge in that order.
             paths.sort();
             for path in paths {
                 match read_config_text(&path, &mut authority) {
-                    Some(t) => texts.push(t),
+                    Some(t) => dropins.push(t),
                     None => complete = false,
                 }
             }
         }
         Err(_) => complete = false,
     }
-    if texts.is_empty() {
-        return Check::new(
-            "sudo-nopasswd", Category::Account, "Passwordless sudo", Status::Unknown,
-            "sudoers is not readable without administrator rights, so passwordless-sudo grants are not verified.",
-            "/etc/sudoers unreadable unprivileged".to_string(),
-            Some("Review with sudo visudo / sudo grep -r NOPASSWD /etc/sudoers /etc/sudoers.d.".into()),
-        );
-    }
-    // Each file parsed separately (continuations never cross a
-    // file boundary); the includedir directive is resolved only
-    // when every drop-in was actually read.
+    // Splice drop-ins at the directive position: a PASSWD
+    // drop-in read before a later main-file NOPASSWD does not
+    // override it (last match wins in sudo).
+    let texts = ordered_sudo_texts(&main, &dropins).unwrap_or_else(|| vec![main.clone()]);
     let refs: Vec<&str> = texts.iter().map(|t| t.as_str()).collect();
     let check = check_from_sudoers_multi(&refs, "/etc/sudoers (+ sudoers.d)", complete);
     let check = cap_for_authority(check, authority);
     if !complete && check.status == Status::Protected {
-        // Partial evidence (unreadable main file or drop-ins)
-        // must not read as verified absence of grants. A found
-        // grant (Attention) still stands.
         return Check::new(
             "sudo-nopasswd", Category::Account, "Passwordless sudo", Status::Unknown,
             "Only part of the sudoers configuration was readable, so passwordless-sudo grants are not verified.",
@@ -2544,6 +2633,32 @@ impl PersistedState {
                 .map_err(|e| format!("refusing to save incoherent agent policy: {e}"))?;
             QuarantineStore::parse(&self.quarantine.serialize())
                 .map_err(|e| format!("refusing to save incoherent quarantine registry: {e}"))?;
+            // Held bytes must live in this state dir's
+            // quarantine directory: saving a registry pointing
+            // elsewhere creates evidence load then refuses to
+            // verify/restore/delete.
+            let expected_qdir = Self::quarantine_dir(dir);
+            for entry in &self.quarantine.entries {
+                if entry.state != crate::QuarantineState::Held {
+                    continue;
+                }
+                if let Some(stored) = &entry.stored_path {
+                    let parent_ok = stored.parent().is_some_and(|parent| {
+                        parent == expected_qdir
+                            || std::fs::canonicalize(parent).ok().is_some_and(|canon| {
+                                std::fs::canonicalize(&expected_qdir)
+                                    .is_ok_and(|expected| canon == expected)
+                            })
+                    });
+                    if !parent_ok {
+                        return Err(format!(
+                            "refusing to save quarantine registry: held entry {} stored outside {}",
+                            entry.id,
+                            sanitize_path_display(&expected_qdir)
+                        ));
+                    }
+                }
+            }
         }
         prepare_state_dir(dir)?;
         let _save_lock = SaveLock::acquire(dir)?;
@@ -3957,5 +4072,44 @@ mod security4_tests {
         let loaded = PersistedState::load(&dir).unwrap();
         assert!(loaded.privacy.get("agent-api").unwrap().enabled);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod security5_tests {
+    use super::*;
+
+    #[test]
+    fn sudo_tag_chains_and_includedir_position() {
+        for text in [
+            "alice ALL = NOEXEC:NOPASSWD: /bin/ls\n",
+            "alice ALL = SETENV:NOPASSWD:/bin/ls\n",
+        ] {
+            assert_eq!(
+                check_from_sudoers(text, "t").status,
+                Status::Attention,
+                "{text}"
+            );
+        }
+        // Inert drop-in (no includedir) must not hide a grant.
+        assert!(ordered_sudo_texts("alice ALL = NOPASSWD: /bin/ls\n", &[]).is_none());
+        // Includedir at top: later main NOPASSWD wins over
+        // drop-in PASSWD.
+        let main = "@includedir /etc/sudoers.d\nalice ALL = NOPASSWD: /bin/ls\n";
+        let dropins = vec!["alice ALL = PASSWD: /bin/ls\n".to_string()];
+        let texts = ordered_sudo_texts(main, &dropins).unwrap();
+        let refs: Vec<&str> = texts.iter().map(|t| t.as_str()).collect();
+        assert_eq!(
+            check_from_sudoers_multi(&refs, "t", true).status,
+            Status::Attention
+        );
+        // Includedir at end: drop-in PASSWD overrides.
+        let main2 = "alice ALL = NOPASSWD: /bin/ls\n@includedir /etc/sudoers.d\n";
+        let texts2 = ordered_sudo_texts(main2, &dropins).unwrap();
+        let refs2: Vec<&str> = texts2.iter().map(|t| t.as_str()).collect();
+        assert_eq!(
+            check_from_sudoers_multi(&refs2, "t", true).status,
+            Status::Protected
+        );
     }
 }

@@ -175,6 +175,50 @@ pub(crate) fn read_probe_text(path: &Path) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+/// Open a regular file without ever blocking on a FIFO/device
+/// swapped in after a stat: O_NONBLOCK on unix, then fstat the
+/// opened inode. `nofollow` also refuses a final symlink.
+pub(crate) fn open_regular_nonblock(path: &Path, nofollow: bool) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(if nofollow { 0o400_000 | 0o4000 } else { 0o4000 });
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(if nofollow { 0x0100 | 0x0004 } else { 0x0004 });
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )))]
+    let _ = nofollow;
+    let f = opts.open(path)?;
+    if !f.metadata().is_ok_and(|m| m.is_file()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    Ok(f)
+}
+
+/// Evidence strings are displayed/logged: single-line, no
+/// bidi/format spoofing, never empty.
+pub(crate) fn sanitize_evidence(evidence: &str) -> String {
+    let clean = sanitize_display(evidence, 256);
+    if clean.is_empty() {
+        "evidence not named".to_string()
+    } else {
+        clean
+    }
+}
+
 /// Run a probe/scan tool with a hard timeout and bounded output,
 /// empty environment (no LD_PRELOAD/PATH inheritance into a
 /// security tool), stdin closed. Returns (stdout, exit code).
@@ -1873,7 +1917,7 @@ pub fn backup_check_from_jobs(text: Option<&str>, evidence: &str) -> Check {
             "Backup",
             Status::Unknown,
             "No Crabby Backup jobs file was found, so no backup schedule is verified here. Backups made outside Crabby are not visible to this probe.",
-            evidence.to_string(),
+            sanitize_evidence(evidence),
             Some("Set up a scheduled backup job in Crabby Backup, or verify your existing backup runs.".into()),
         );
     };
@@ -1920,7 +1964,11 @@ pub fn backup_check_from_jobs(text: Option<&str>, evidence: &str) -> Check {
     let mut seen_schedule = false;
     let mut seen_enabled = false;
     let mut seen_destination = false;
+    let mut seen_name = false;
+    let mut seen_source = false;
+    let mut seen_retention = false;
     let mut cur_has_destination = false;
+    let mut cur_has_source = false;
     if text.len() > 4 * 1024 * 1024 || text.chars().any(is_format_char) {
         invalid = true;
     }
@@ -1945,14 +1993,18 @@ pub fn backup_check_from_jobs(text: Option<&str>, evidence: &str) -> Check {
                 invalid = true;
                 continue;
             }
-            if started && !cur_has_destination {
-                invalid = true; // crabby-backup rejects destination-less jobs
+            if started && (!cur_has_destination || !cur_has_source) {
+                invalid = true; // destination-less/source-less jobs back up nothing
             }
             seen_jobs.insert(id.to_string());
             seen_schedule = false;
             seen_enabled = false;
             seen_destination = false;
+            seen_name = false;
+            seen_source = false;
+            seen_retention = false;
             cur_has_destination = false;
+            cur_has_source = false;
             flush(
                 &mut jobs,
                 &mut enabled,
@@ -2016,6 +2068,25 @@ pub fn backup_check_from_jobs(text: Option<&str>, evidence: &str) -> Check {
             {
                 invalid = true;
             }
+            // Singleton keys: a duplicate name/source/retention
+            // is a file crabby-backup's writer never emits.
+            // `exclude` legitimately repeats.
+            let seen = if line.starts_with("name ") {
+                Some(&mut seen_name)
+            } else if line.starts_with("source ") {
+                cur_has_source = true;
+                Some(&mut seen_source)
+            } else if line.starts_with("retention ") {
+                Some(&mut seen_retention)
+            } else {
+                None
+            };
+            if let Some(seen) = seen {
+                if *seen {
+                    invalid = true;
+                }
+                *seen = true;
+            }
         } else {
             // A line neither we nor the backup grammar understand
             // means the file would be rejected there; do not read
@@ -2023,7 +2094,7 @@ pub fn backup_check_from_jobs(text: Option<&str>, evidence: &str) -> Check {
             invalid = true;
         }
     }
-    if started && !cur_has_destination {
+    if started && (!cur_has_destination || !cur_has_source) {
         invalid = true;
     }
     flush(
@@ -2037,12 +2108,12 @@ pub fn backup_check_from_jobs(text: Option<&str>, evidence: &str) -> Check {
     if invalid {
         Check::new("backup", Category::Backup, "Backup", Status::Attention,
             "The Crabby Backup jobs file contains entries Crabby Backup would reject (malformed job/schedule/enabled line), so no backup schedule is verified from it.",
-            evidence.to_string(),
+            sanitize_evidence(evidence),
             Some("Open Crabby Backup and fix the jobs file, then re-check.".into()))
     } else if jobs == 0 {
         Check::new("backup", Category::Backup, "Backup", Status::Attention,
             "The Crabby Backup jobs file exists but defines no jobs, so nothing is scheduled to be backed up.",
-            evidence.to_string(),
+            sanitize_evidence(evidence),
             Some("Create a backup job in Crabby Backup.".into()))
     } else if enabled == 0 {
         Check::new(
@@ -2051,18 +2122,18 @@ pub fn backup_check_from_jobs(text: Option<&str>, evidence: &str) -> Check {
             "Backup",
             Status::Attention,
             format!("{jobs} backup job(s) are defined but every one is disabled."),
-            evidence.to_string(),
+            sanitize_evidence(evidence),
             Some("Enable a backup job in Crabby Backup.".into()),
         )
     } else if scheduled == 0 {
         Check::new("backup", Category::Backup, "Backup", Status::Attention,
             format!("{enabled} of {jobs} backup job(s) are enabled, but all are manual-only, so no recurring backup is verified."),
-            evidence.to_string(),
+            sanitize_evidence(evidence),
             Some("Give a backup job an hourly, daily or weekly schedule.".into()))
     } else {
         Check::new("backup", Category::Backup, "Backup", Status::Unknown,
             format!("{scheduled} enabled, scheduled backup job(s) are configured ({enabled} enabled of {jobs} defined). Configuration is not proof of a successful run: run history is not read by this probe, so backup success is not verified here."),
-            evidence.to_string(),
+            sanitize_evidence(evidence),
             Some("Check the last successful run in Crabby Backup history.".into()))
     }
 }
@@ -2136,7 +2207,7 @@ fn probe_backup() -> Check {
                 Ok(m) if m.len() > MAX_JOBS_BYTES => {
                     unreadable("is larger than the 4 MiB jobs-file limit")
                 }
-                Ok(_) => match std::fs::File::open(&path) {
+                Ok(_) => match open_regular_nonblock(&path, false) {
                     Ok(f) => {
                         let mut buf = Vec::new();
                         match f.take(MAX_JOBS_BYTES + 1).read_to_end(&mut buf) {
@@ -2174,21 +2245,21 @@ pub fn clamav_freshness_check(age_days: Option<u64>, evidence: &str) -> Check {
         None => Check::new("clamav-signatures", Category::MalwareScan,
             "ClamAV signature freshness", Status::Unknown,
             "No ClamAV signature database file was found in the standard locations, so signature freshness is not verified.",
-            evidence.to_string(),
+            sanitize_evidence(evidence),
             Some("Run freshclam (or your package manager's ClamAV update) so signatures exist and stay current.".into())),
         Some(d) if d <= 2 => Check::new("clamav-signatures", Category::MalwareScan,
             "ClamAV signature freshness", Status::Protected,
             format!("The deciding ClamAV signature database (daily if present, else main) is {d} day(s) old."),
-            evidence.to_string(), None),
+            sanitize_evidence(evidence), None),
         Some(d) if d <= 7 => Check::new("clamav-signatures", Category::MalwareScan,
             "ClamAV signature freshness", Status::Attention,
             format!("The deciding ClamAV signature database (daily if present, else main) is {d} days old; signatures should update daily."),
-            evidence.to_string(),
+            sanitize_evidence(evidence),
             Some("Run freshclam to update ClamAV signatures.".into())),
         Some(d) => Check::new("clamav-signatures", Category::MalwareScan,
             "ClamAV signature freshness", Status::AtRisk,
             format!("The deciding ClamAV signature database (daily if present, else main) is {d} days old; scans are missing weeks of known malware."),
-            evidence.to_string(),
+            sanitize_evidence(evidence),
             Some("Run freshclam now and check why signature updates stopped.".into())),
     }
 }
@@ -2293,8 +2364,12 @@ fn probe_clamav_freshness(engine: &ScanEngine) -> Check {
     // bytecode/main file must not mask a stale daily database
     // (bytecode alone proves nothing about signature coverage, so
     // it is not counted at all). Newest wins within the tier.
-    let mut best: Option<(u8, std::time::SystemTime, PathBuf)> = None;
-    for dir in &dirs {
+    // (rank, mtime, path, is_home): a plausible system
+    // database decides freshness; a fresh home database must
+    // not mask a stale system one the engine actually loads.
+    let mut best: Option<(u8, std::time::SystemTime, PathBuf, bool)> = None;
+    for (dir_idx, dir) in dirs.iter().enumerate() {
+        let is_home = dir_idx == dirs.len() - 1 && dirs.len() > 3;
         for (rank, name) in [
             (0u8, "daily.cld"),
             (0, "daily.cvd"),
@@ -2310,7 +2385,7 @@ fn probe_clamav_freshness(engine: &ScanEngine) -> Check {
                 // or headerless file is not a signature
                 // database, however new its mtime is.
                 let mut header = [0u8; 512];
-                let header_len = std::fs::File::open(&path)
+                let header_len = open_regular_nonblock(&path, false)
                     .and_then(|mut f| {
                         let mut filled = 0;
                         while filled < header.len() {
@@ -2329,17 +2404,23 @@ fn probe_clamav_freshness(engine: &ScanEngine) -> Check {
                 if let Ok(mtime) = m.modified() {
                     let better = best
                         .as_ref()
-                        .map(|(r, t, _)| rank < *r || (rank == *r && mtime > *t))
+                        .map(|(r, t, _, home)| {
+                            // System tier beats home tier outright;
+                            // within a tier daily beats main, then
+                            // newest wins.
+                            (*home && !is_home)
+                                || (*home == is_home && (rank < *r || (rank == *r && mtime > *t)))
+                        })
                         .unwrap_or(true);
                     if better {
-                        best = Some((rank, mtime, path));
+                        best = Some((rank, mtime, path, is_home));
                     }
                 }
             }
         }
     }
     match best {
-        Some((_, mtime, path)) => {
+        Some((_, mtime, path, _)) => {
             let now = std::time::SystemTime::now();
             // A database dated well in the future (clock skew or a
             // planted file) is not evidence of fresh signatures.
@@ -2898,16 +2979,26 @@ pub fn parse_clamscan_output(stdout: &str, exit_code: Option<i32>) -> ScanVerdic
 /// errors, so a verdict can never pair with other bytes.
 fn make_scan_snapshot(path: &Path, expected: &FileHash) -> Result<PathBuf, String> {
     use std::io::{Read, Write};
-    let mut source = std::fs::File::open(path)
+    // O_NOFOLLOW|O_NONBLOCK: hash_file refused symlinks, and a
+    // FIFO/device swapped in since must neither hang the open
+    // nor be scanned in place of the hashed regular file.
+    let mut source = open_regular_nonblock(path, true)
         .map_err(|e| format!("cannot open {} for scan snapshot: {e}", path.display()))?;
-    if !source.metadata().is_ok_and(|m| m.is_file()) {
-        return Err("scan target is not a regular file".into());
-    }
     let mut snapshot: Option<(PathBuf, std::fs::File)> = None;
     for _ in 0..16 {
         let n = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let cand =
-            std::env::temp_dir().join(format!("crabby-scan-{}-{n}.snapshot", std::process::id()));
+        // Unpredictable suffix: a predictable name in shared
+        // temp lets another local user pre-plant every candidate
+        // and DoS scanning.
+        let mut rand = [0u8; 8];
+        if foundation::tls::fill_random(&mut rand).is_err() {
+            return Err("cannot allocate a scan snapshot name (no randomness)".into());
+        }
+        let cand = std::env::temp_dir().join(format!(
+            "crabby-scan-{}-{n}-{}.snapshot",
+            std::process::id(),
+            hex(&rand)
+        ));
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -4236,9 +4327,18 @@ impl QuarantineStore {
                         ));
                     }
                 }
+                // Durable order: restored name synced before
+                // held bytes are removed, then quarantine dir
+                // synced; a sync failure is reported, not
+                // silently marked Restored.
+                sync_parent_dir(&original).map_err(|e| {
+                    format!("restored verified bytes but could not sync destination directory: {e}; entry stays held")
+                })?;
                 std::fs::remove_file(&stored).map_err(|err| format!("restore cleanup: {err}"))?;
+                sync_parent_dir(&stored).map_err(|e| {
+                    format!("restored verified bytes but could not sync quarantine directory: {e}")
+                })?;
             }
-            let _ = sync_parent_dir(&original);
         } else {
             return Err(format!(
                 "entry {id} holds no stored bytes in this store; cannot claim a physical restore"
@@ -4356,6 +4456,9 @@ impl QuarantineStore {
                 }
             }
             std::fs::remove_file(&stored).map_err(|err| format!("delete: {err}"))?;
+            sync_parent_dir(&stored).map_err(|e| {
+                format!("deleted held bytes but could not sync quarantine directory: {e}")
+            })?;
         } else {
             return Err(format!(
                 "entry {id} holds no stored bytes in this store; cannot claim a physical delete"
@@ -4552,14 +4655,21 @@ impl QuarantineStore {
                     ));
                 }
             }
+            let size =
+                parse_u64_canonical(f[3]).ok_or_else(|| format!("line {}: bad size", i + 1))?;
+            if size > MAX_HASH_FILE_BYTES {
+                return Err(format!(
+                    "line {}: size exceeds the hash limit; such an entry could never be verified",
+                    i + 1
+                ));
+            }
             store.next_id = store.next_id.max(id + 1);
             store.entries.push(QuarantineEntry {
                 id,
                 state,
                 quarantined_unix: parse_u64_canonical(f[2])
                     .ok_or_else(|| format!("line {}: bad quarantined time", i + 1))?,
-                size: parse_u64_canonical(f[3])
-                    .ok_or_else(|| format!("line {}: bad size", i + 1))?,
+                size,
                 sha256: f[4].to_string(),
                 original_path,
                 stored_path,
@@ -5539,12 +5649,20 @@ fn redact_secrets(text: &str) -> String {
         "bearer ",
         "basic ",
         "\"password\":",
+        "\"password\" :",
         "\"token\":",
+        "\"token\" :",
         "\"secret\":",
+        "\"secret\" :",
         "password:",
+        "password :",
+        "password =",
         "passwd:",
+        "passwd =",
         "token:",
+        "token =",
         "secret:",
+        "secret =",
         "--password=",
         "--password ",
         "--passwd=",
@@ -5578,6 +5696,21 @@ fn redact_secrets(text: &str) -> String {
                 if let Some(colon) = text[auth_start..at].find(':') {
                     let colon = auth_start + colon;
                     out.push_str(&text[i..=colon]);
+                    out.push_str("[redacted]");
+                    i = at;
+                    continue;
+                }
+                // Token-as-username (https://ghp_...@host): a
+                // long token-shaped userinfo is a credential,
+                // not a username worth preserving.
+                let userinfo = &text[auth_start..at];
+                if userinfo.len() >= 12
+                    && userinfo.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'~')
+                    })
+                    && userinfo.bytes().any(|b| b.is_ascii_digit() || b == b'_')
+                {
+                    out.push_str(&text[i..auth_start]);
                     out.push_str("[redacted]");
                     i = at;
                     continue;
@@ -5632,11 +5765,17 @@ fn redact_secrets(text: &str) -> String {
             let auth_scheme = lower[i..].starts_with("bearer ")
                 || lower[i..].starts_with("basic ")
                 || lower[i..].starts_with("authorization:");
+            // An explicit Authorization header value is a
+            // credential whatever punctuation it carries
+            // (abc:def, %-escapes); the token-shape guard only
+            // protects bare "basic/bearer" prose.
+            let auth_header = lower[i..].starts_with("authorization:");
             let token_shaped = j - value_start >= 8
-                && text[value_start..j].bytes().all(|b| {
-                    b.is_ascii_alphanumeric()
-                        || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
-                });
+                && (auth_header
+                    || text[value_start..j].bytes().all(|b| {
+                        b.is_ascii_alphanumeric()
+                            || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
+                    }));
             if j > value_start && (!auth_scheme || token_shaped) {
                 out.push_str("[redacted]");
                 i = j;
@@ -9377,5 +9516,56 @@ mod security4_tests {
             &mut audit,
         );
         assert!(token.is_none());
+    }
+}
+
+#[cfg(test)]
+mod security5_tests {
+    use super::*;
+
+    #[test]
+    fn redaction_whitespace_auth_and_token_userinfo() {
+        for (input, secret) in [
+            (
+                "Authorization: Bearer abc:defghijklmnop",
+                "abc:defghijklmnop",
+            ),
+            ("password = hunter2hunter2", "hunter2hunter2"),
+            ("{\"password\" : \"hunter2hunter2\"}", "hunter2hunter2"),
+            (
+                "https://ghp_tokenvalue123@example.com/x",
+                "ghp_tokenvalue123",
+            ),
+        ] {
+            let out = redact_secrets(input);
+            assert!(!out.contains(secret), "{input} -> {out}");
+        }
+    }
+
+    #[test]
+    fn backup_source_required_and_evidence_sanitized() {
+        let no_source = "job a\ndestination /backup\nschedule hourly\nenabled true\n";
+        assert_eq!(
+            backup_check_from_jobs(Some(no_source), "ev").status,
+            Status::Attention
+        );
+        let dup_source = "job a\nsource /home\nsource /etc\ndestination /backup\nschedule hourly\n";
+        assert_eq!(
+            backup_check_from_jobs(Some(dup_source), "ev").status,
+            Status::Attention
+        );
+        let c = backup_check_from_jobs(None, "path\nforged\u{202e}line");
+        assert!(!c.evidence.contains('\n') && !c.evidence.contains('\u{202e}'));
+    }
+
+    #[test]
+    fn quarantine_parse_refuses_oversize_entry() {
+        let text = format!(
+            "# crabby-security quarantine v1\n1\tHeld\t100\t{}\t{}\t/tmp/a\t/tmp/q/{}.quarantined\treason\n",
+            MAX_HASH_FILE_BYTES + 1,
+            "a".repeat(64),
+            "a".repeat(64)
+        );
+        assert!(QuarantineStore::parse(&text).is_err());
     }
 }
