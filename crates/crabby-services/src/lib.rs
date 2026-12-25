@@ -46,9 +46,10 @@ pub use unitfiles::{
 };
 pub use units::{
     analyse_graph, format_epoch_utc, format_timespan_us, instantiate_template, journal_tail_plan,
-    next_elapse_utc, parse_journal_json, parse_on_calendar, parse_timespan_us, parse_unit_name,
-    unescape_instance, user_unit_dirs, user_unit_dirs_from_env, validate_instance, CalendarSpec,
-    GraphReport, InstantiatedUnit, JournalEntry, JournalTailPlan, UnitKind, UnitName, UnitScope,
+    next_elapse_utc, parse_journal_json, parse_journal_json_report, parse_on_calendar,
+    parse_timespan_us, parse_unit_name, unescape_instance, user_unit_dirs, user_unit_dirs_from_env,
+    validate_instance, CalendarSpec, GraphReport, InstantiatedUnit, JournalEntry,
+    JournalParseReport, JournalTailPlan, UnitKind, UnitName, UnitScope,
 };
 mod winmac;
 pub use winmac::{
@@ -312,6 +313,14 @@ fn systemd_state(active: &str, sub: &str) -> ServiceState {
 /// Columns: UNIT LOAD ACTIVE SUB DESCRIPTION... Failed units are
 /// prefixed with a bullet glyph, which is stripped.
 pub fn parse_systemctl_list_units(text: &str) -> Vec<Service> {
+    parse_systemctl_list_units_checked(text).0
+}
+
+/// Checked variant for discovery: the bool is `true` when the
+/// 8192-line cap cut non-empty input, so the caller can mark the
+/// listing partial instead of presenting it as complete.
+#[allow(dead_code)] // discovery consumer is Linux-only
+pub(crate) fn parse_systemctl_list_units_checked(text: &str) -> (Vec<Service>, bool) {
     // Bounded, validated, sanitised, de-duplicated: hostile output
     // must not inject path-shaped ids, terminal escapes/bidi in
     // descriptions, or a second row spoofing an earlier unit.
@@ -322,7 +331,14 @@ pub fn parse_systemctl_list_units(text: &str) -> Vec<Service> {
     // one bullet, only on failed units: split('\n'), not
     // lines(), and no Unicode-whitespace trim repair — a
     // CRLF/NBSP/tab row is garbled evidence, not Running.
-    for raw in text.split('\n').take(8192) {
+    let mut partial = false;
+    for (idx, raw) in text.split('\n').enumerate() {
+        if idx >= 8192 {
+            // Non-empty input past the cap: partial, not complete.
+            // (A trailing newline alone is not truncation.)
+            partial = !raw.is_empty();
+            break;
+        }
         if raw.chars().any(|c| c.is_whitespace() && c != ' ') {
             continue;
         }
@@ -388,7 +404,28 @@ pub fn parse_systemctl_list_units(text: &str) -> Vec<Service> {
         out.push(svc);
     }
     out.retain(|svc| !poisoned.contains(&svc.id));
-    out
+    (out, partial)
+}
+
+/// State words `systemctl list-unit-files` actually prints.
+/// Anything else is garbled/spoofed evidence, not a startup
+/// verdict (previously it minted `Startup::Unknown` rows).
+fn known_unit_file_state(word: &str) -> bool {
+    matches!(
+        word,
+        "enabled"
+            | "enabled-runtime"
+            | "linked"
+            | "linked-runtime"
+            | "alias"
+            | "disabled"
+            | "static"
+            | "indirect"
+            | "generated"
+            | "transient"
+            | "masked"
+            | "masked-runtime"
+    )
 }
 
 fn parse_startup(word: &str) -> Startup {
@@ -422,11 +459,23 @@ pub(crate) fn parse_canonical_u64(s: &str) -> Option<u64> {
 /// Parse `systemctl list-unit-files --type=service --no-legend` output.
 /// Columns: UNIT FILE STATE [PRESET]. Returns unit -> startup.
 pub fn parse_unit_files(text: &str) -> HashMap<String, Startup> {
+    parse_unit_files_checked(text).0
+}
+
+/// Checked variant for discovery: the bool is `true` when a cap
+/// (8192 lines / 8192 entries) cut otherwise-valid input.
+#[allow(dead_code)] // discovery consumer is Linux-only
+pub(crate) fn parse_unit_files_checked(text: &str) -> (HashMap<String, Startup>, bool) {
     let mut map = HashMap::new();
     let mut poisoned: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut partial = false;
     // Exact LF/ASCII-space grammar, no leading indent, as
     // systemctl prints it; duplicates poison (below).
-    for line in text.split('\n').take(8192) {
+    for (idx, line) in text.split('\n').enumerate() {
+        if idx >= 8192 {
+            partial = partial || !line.is_empty();
+            break;
+        }
         if line.starts_with(' ') || line.chars().any(|c| c.is_whitespace() && c != ' ') {
             continue;
         }
@@ -443,13 +492,16 @@ pub fn parse_unit_files(text: &str) -> HashMap<String, Startup> {
             // canonical service. Skip them whole.
             if shape_ok
                 && state != "alias"
+                && known_unit_file_state(state)
                 && unit.ends_with(".service")
                 && validate_for_backend(Backend::Systemd, unit).is_ok()
-                && map.len() < 8192
             {
-                // A duplicate line poisons the unit: first-wins
-                // let an enabled row hide a disabled one.
-                if map.insert(unit.to_string(), parse_startup(state)).is_some() {
+                if map.len() >= 8192 && !map.contains_key(unit) {
+                    // Entry cap cut a valid unit: partial listing.
+                    partial = true;
+                } else if map.insert(unit.to_string(), parse_startup(state)).is_some() {
+                    // A duplicate line poisons the unit: first-wins
+                    // let an enabled row hide a disabled one.
                     poisoned.insert(unit.to_string());
                 }
             }
@@ -458,7 +510,7 @@ pub fn parse_unit_files(text: &str) -> HashMap<String, Startup> {
     for unit in &poisoned {
         map.remove(unit);
     }
-    map
+    (map, partial)
 }
 
 /// Fill in startup states from a unit-files map. Units that only exist
@@ -466,8 +518,13 @@ pub fn parse_unit_files(text: &str) -> HashMap<String, Startup> {
 /// disabled service is still listed and can be enabled/started.
 pub fn merge_unit_files(services: &mut Vec<Service>, files: &HashMap<String, Startup>) {
     for svc in services.iter_mut() {
-        if let Some(startup) = files.get(&svc.id) {
-            svc.startup = *startup;
+        // Keys are validated, not trusted: a hand-built map must
+        // not stamp startup state via a non-service/path-shaped
+        // key, nor append such a row below.
+        if validate_for_backend(Backend::Systemd, &svc.id).is_ok() {
+            if let Some(startup) = files.get(&svc.id) {
+                svc.startup = *startup;
+            }
         }
     }
     let mut known: std::collections::HashSet<String> =
@@ -476,7 +533,10 @@ pub fn merge_unit_files(services: &mut Vec<Service>, files: &HashMap<String, Sta
         // Template instances (getty@tty1.service) are runnable
         // units and are listed; bare templates (autovt@.service)
         // are not.
-        if known.insert(unit.clone()) && unit.ends_with(".service") && !unit.ends_with("@.service")
+        if validate_for_backend(Backend::Systemd, unit).is_ok()
+            && known.insert(unit.clone())
+            && unit.ends_with(".service")
+            && !unit.ends_with("@.service")
         {
             let mut svc = Service::new(unit, Backend::Systemd);
             svc.state = ServiceState::Stopped;
@@ -608,9 +668,10 @@ fn parse_exec_start(value: &str) -> String {
 /// scripts do not implement it.
 pub fn services_from_initd(names: &[String]) -> Vec<Service> {
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    // Filter before the cap: taking 4096 raw names first let
+    // 4096 junk entries crowd out every real script after them.
     names
         .iter()
-        .take(4096)
         .filter(|n| {
             !n.starts_with('.')
                 && validate_service_id(n).is_ok()
@@ -625,6 +686,7 @@ pub fn services_from_initd(names: &[String]) -> Vec<Service> {
             svc.description = "SysV init script".into();
             svc
         })
+        .take(4096)
         .collect()
 }
 
@@ -840,6 +902,7 @@ pub fn parse_launchctl_domain(text: &str, domain: LaunchdDomain) -> Option<Vec<S
     let mut poisoned: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut in_services = false;
     let mut saw_services = false;
+    let mut closed_services = false;
     for line in lines {
         if line.contains('\r') {
             continue;
@@ -853,6 +916,7 @@ pub fn parse_launchctl_domain(text: &str, domain: LaunchdDomain) -> Option<Vec<S
             continue;
         }
         if trimmed == "}" {
+            closed_services = true;
             break;
         }
         // Rows are `PID Status Label`, whitespace separated.
@@ -869,11 +933,17 @@ pub fn parse_launchctl_domain(text: &str, domain: LaunchdDomain) -> Option<Vec<S
             poisoned.insert(label.into());
             continue;
         }
-        if out.len() < 8192 {
-            out.push(launchd_row(pid, status, label, Some(domain)));
+        if out.len() >= 8192 {
+            // Overflow is fail-closed (None -> discovery marks
+            // the domain partial), never a silently cut listing
+            // presented as complete.
+            return None;
         }
+        out.push(launchd_row(pid, status, label, Some(domain)));
     }
-    if !saw_services {
+    // Truncated output with no closing brace for the services
+    // block is not a complete listing.
+    if !saw_services || !closed_services {
         return None;
     }
     out.retain(|svc| !poisoned.contains(&svc.id));
@@ -939,15 +1009,20 @@ pub fn filter_services<'a>(
         let (h, n) = (haystack.as_bytes(), needle.as_bytes());
         !n.is_empty() && h.len() >= n.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
     }
-    let q: String = query.trim().chars().take(256).collect();
+    // Match the full query, never a truncated prefix: a query
+    // longer than 256 chars previously matched on its first 256
+    // chars alone, so `aaaa...b` matched a field of pure `a`s.
+    // contains_ci length-checks first, so an over-long query
+    // against capped fields fails fast.
+    let q = query.trim();
     services
         .iter()
         .filter(|s| filter.matches(s))
         .filter(|s| {
             q.is_empty()
-                || contains_ci(&s.id, &q)
-                || contains_ci(&s.name, &q)
-                || contains_ci(&s.description, &q)
+                || contains_ci(&s.id, q)
+                || contains_ci(&s.name, q)
+                || contains_ci(&s.description, q)
         })
         .collect()
 }
@@ -1282,9 +1357,13 @@ pub fn validate_for_backend(backend: Backend, id: &str) -> Result<(), String> {
 /// Map a failed control command to an honest, actionable message.
 /// Privilege failures are named as such; nothing is retried with sudo.
 pub fn describe_action_error(action: Action, id: &str, stderr: &str) -> String {
-    // Backend stderr is untrusted: strip escapes/controls and cap
-    // before it reaches a terminal, dialog, or audit log.
-    let cleaned = bundle::sanitize_text(stderr.trim(), 512);
+    // Backend stderr is untrusted: strip escapes/controls, cap,
+    // and redact secret-looking key=value / key: value patterns
+    // (password=..., token: ...) before it reaches a terminal,
+    // dialog, or audit log. Cap first so redaction sees bounded
+    // input; a value cut at the cap is still behind its key.
+    let id = &bundle::sanitize_text(id, 255);
+    let cleaned = unitfiles::redact_exec(&bundle::sanitize_text(stderr.trim(), 512));
     let s = cleaned.as_str();
     let lower = s.to_ascii_lowercase();
     if lower.contains("interactive authentication required")
@@ -1596,8 +1675,46 @@ impl ConfirmationGate {
         Ok(pending)
     }
 
+    /// Cancel the armed action, if any. Audited as its own
+    /// outcome (ok, "cancelled: ..."), distinct from a refusal
+    /// and from an execution; cancelling nothing records nothing.
     pub fn cancel(&mut self) -> Option<PendingAction> {
-        self.pending.take()
+        let pending = self.pending.take()?;
+        self.next_seq = self.next_seq.saturating_add(1);
+        let seq = self.next_seq;
+        self.push_audit(AuditEntry {
+            seq,
+            action: pending.action,
+            service_id: pending.service_id.clone(),
+            command: pending.command.clone(),
+            outcome: "cancelled: armed action not executed".into(),
+            ok: true,
+            undo_note: pending.undo_note.clone(),
+        });
+        Some(pending)
+    }
+
+    /// Drop the pending action without a cancel audit entry:
+    /// internal disarm paths that already record the refusal
+    /// explaining why the arm was dropped.
+    fn discard_pending(&mut self) {
+        self.pending = None;
+    }
+
+    /// Audit a successful arm. Distinct from a refusal (ok=true,
+    /// "armed: ...") and from an execution: nothing ran yet.
+    pub fn record_arm(&mut self, pending: &PendingAction) {
+        self.next_seq = self.next_seq.saturating_add(1);
+        let seq = self.next_seq;
+        self.push_audit(AuditEntry {
+            seq,
+            action: pending.action,
+            service_id: pending.service_id.clone(),
+            command: pending.command.clone(),
+            outcome: "armed: confirmation required, not executed".into(),
+            ok: true,
+            undo_note: pending.undo_note.clone(),
+        });
     }
 
     /// Older audit entries dropped by the retention cap.
@@ -1608,7 +1725,9 @@ impl ConfirmationGate {
     fn push_audit(&mut self, mut entry: AuditEntry) {
         entry.service_id = cap_audit_field(&entry.service_id);
         entry.command = cap_audit_field(&entry.command);
-        entry.outcome = cap_audit_field(&entry.outcome);
+        // Outcomes can carry backend stderr: redact secret
+        // key=value patterns before they persist in the trail.
+        entry.outcome = unitfiles::redact_exec(&cap_audit_field(&entry.outcome));
         entry.undo_note = cap_audit_field(&entry.undo_note);
         self.audit.push(entry);
         if self.audit.len() > AUDIT_CAP {
@@ -1622,16 +1741,21 @@ impl ConfirmationGate {
     /// denied, or confirmation not given), so the trail covers
     /// refusals as well as executions.
     pub fn record_refusal(&mut self, action: Action, service_id: &str, outcome: &str) {
+        // Bound before cloning: an oversized caller-supplied id
+        // must not be copied whole into the entry/undo note only
+        // to be capped afterwards.
+        let service_id: String = service_id.chars().take(AUDIT_FIELD_CAP).collect();
+        let outcome: String = outcome.chars().take(AUDIT_FIELD_CAP).collect();
         self.next_seq = self.next_seq.saturating_add(1);
         let seq = self.next_seq;
         self.push_audit(AuditEntry {
             seq,
             action,
-            service_id: service_id.to_string(),
+            undo_note: action.undo_note(&service_id),
+            service_id,
             command: String::new(),
-            outcome: outcome.to_string(),
+            outcome,
             ok: false,
-            undo_note: action.undo_note(service_id),
         });
     }
 
@@ -1693,7 +1817,9 @@ pub struct Discovery {
     pub captured_at: i64,
     pub services: Vec<Service>,
     pub backend: Backend,
-    /// Human note about where the list came from (or why it is empty).
+    /// Human note about where the list came from (or why it is
+    /// empty). A cut/failed sub-listing is marked here with
+    /// "partial listing: ..." rather than presented as complete.
     pub source_note: String,
 }
 
@@ -1717,9 +1843,13 @@ pub fn discover() -> Discovery {
             8 * 1024 * 1024,
         ) {
             if out.success() {
-                let mut services =
-                    parse_systemctl_list_units(&String::from_utf8_lossy(&out.stdout));
-                if let Ok(files) = run_bounded_cmd(
+                let (mut services, units_partial) =
+                    parse_systemctl_list_units_checked(&String::from_utf8_lossy(&out.stdout));
+                let mut partial: Vec<&str> = Vec::new();
+                if units_partial {
+                    partial.push("list-units exceeded the 8192-line cap");
+                }
+                match run_bounded_cmd(
                     "systemctl",
                     &[
                         "list-unit-files",
@@ -1730,17 +1860,35 @@ pub fn discover() -> Discovery {
                     std::time::Duration::from_secs(15),
                     8 * 1024 * 1024,
                 ) {
-                    if files.success() {
-                        let map = parse_unit_files(&String::from_utf8_lossy(&files.stdout));
+                    Ok(files) if files.success() => {
+                        let (map, files_partial) =
+                            parse_unit_files_checked(&String::from_utf8_lossy(&files.stdout));
+                        if files_partial {
+                            partial.push("list-unit-files exceeded the 8192-entry cap");
+                        }
                         merge_unit_files(&mut services, &map);
                     }
+                    // Failure/timeout/truncation is a partial
+                    // listing (startup states and unloaded units
+                    // may be missing), never silently complete.
+                    _ => partial.push(
+                        "list-unit-files failed; startup states and unloaded units may be missing",
+                    ),
                 }
                 sort_services(&mut services);
+                let source_note = if partial.is_empty() {
+                    "systemd via systemctl".to_string()
+                } else {
+                    format!(
+                        "systemd via systemctl; partial listing: {}",
+                        partial.join("; ")
+                    )
+                };
                 return Discovery {
                     captured_at: now_unix_secs(),
                     services,
                     backend: Backend::Systemd,
-                    source_note: "systemd via systemctl".into(),
+                    source_note,
                 };
             }
         }
@@ -1754,22 +1902,37 @@ pub fn discover() -> Discovery {
                 source_note: note,
             };
         }
-        // Fallback: SysV init scripts.
-        let mut names: Vec<String> = std::fs::read_dir("/etc/init.d")
-            .map(|rd| {
-                rd.filter_map(|e| e.ok())
-                    .map(|e| e.file_name().to_string_lossy().into_owned())
-                    .collect()
-            })
-            .unwrap_or_default();
+        // Fallback: SysV init scripts. Bounded collect: a huge
+        // /etc/init.d must not be read whole into memory, and
+        // hitting the bound (or unreadable entries) is a partial
+        // listing, said out loud in the note.
+        let mut names: Vec<String> = Vec::new();
+        let mut initd_partial = false;
+        if let Ok(rd) = std::fs::read_dir("/etc/init.d") {
+            for entry in rd {
+                match entry {
+                    Ok(e) => {
+                        if names.len() >= 16384 {
+                            initd_partial = true;
+                            break;
+                        }
+                        names.push(e.file_name().to_string_lossy().into_owned());
+                    }
+                    Err(_) => initd_partial = true,
+                }
+            }
+        }
         names.sort();
         let mut services = services_from_initd(&names);
         sort_services(&mut services);
-        let note = if services.is_empty() {
+        let mut note = if services.is_empty() {
             "systemctl unavailable and no /etc/init.d scripts found".to_string()
         } else {
             "systemctl unavailable; listing /etc/init.d scripts (state unknown)".to_string()
         };
+        if initd_partial {
+            note.push_str("; partial listing: /etc/init.d scan was cut or had unreadable entries");
+        }
         Discovery {
             captured_at: now_unix_secs(),
             services,
@@ -1834,11 +1997,52 @@ pub fn discover() -> Discovery {
     }
 }
 
+/// A parsed detail is only this service's detail when its Id
+/// matches the request exactly and its LoadState is a plausible
+/// backend word. Empty/mismatched/garbled detail is an error,
+/// never a blank or wrong-unit detail pane.
+#[allow(dead_code)] // no detail backend on some platforms
+fn checked_service_detail(
+    backend: Backend,
+    id: &str,
+    detail: ServiceDetail,
+) -> Result<ServiceDetail, String> {
+    // systemd LoadState words, plus the offline unit-file
+    // fallback's "unit-file" and the SCM/launchd "loaded".
+    const PLAUSIBLE_LOAD_STATES: [&str; 8] = [
+        "loaded",
+        "stub",
+        "not-found",
+        "bad-setting",
+        "error",
+        "merged",
+        "masked",
+        "unit-file",
+    ];
+    if detail.id.is_empty() || detail.id != id {
+        return Err(format!(
+            "detail for {id} was not bound to that service (parsed Id {:?}); refusing it",
+            bundle::sanitize_text(&detail.id, 255)
+        ));
+    }
+    if !PLAUSIBLE_LOAD_STATES.contains(&detail.load_state.as_str()) {
+        return Err(format!(
+            "detail for {id} on the {} backend has no plausible LoadState ({:?}); refusing partial detail",
+            backend.label(),
+            bundle::sanitize_text(&detail.load_state, 64)
+        ));
+    }
+    Ok(detail)
+}
+
 /// Detail for one service. Linux/systemd, Windows SCM (FFI) and
 /// macOS launchd (`launchctl print`) are real; mismatched backends
 /// return an honest error.
 pub fn service_detail(backend: Backend, id: &str) -> Result<ServiceDetail, String> {
-    validate_service_id(id)?;
+    // Backend grammar up front: a `.target`/suffixless systemd
+    // name, a dotted SysV name, or a colon launchd label is
+    // refused before any tool runs, not merely generic-id checked.
+    validate_for_backend(backend, id)?;
     #[cfg(target_os = "linux")]
     {
         if backend != Backend::Systemd {
@@ -1864,7 +2068,7 @@ pub fn service_detail(backend: Backend, id: &str) -> Result<ServiceDetail, Strin
         }
         if !out.status.success() {
             if let Some(d) = unitfiles::unit_file_detail(id) {
-                return Ok(d);
+                return checked_service_detail(backend, id, d);
             }
             return Err(describe_action_error(
                 Action::Start,
@@ -1872,7 +2076,11 @@ pub fn service_detail(backend: Backend, id: &str) -> Result<ServiceDetail, Strin
                 &String::from_utf8_lossy(&out.stderr),
             ));
         }
-        Ok(parse_systemctl_show(&String::from_utf8_lossy(&out.stdout)))
+        checked_service_detail(
+            backend,
+            id,
+            parse_systemctl_show(&String::from_utf8_lossy(&out.stdout)),
+        )
     }
     #[cfg(windows)]
     {
@@ -1882,7 +2090,7 @@ pub fn service_detail(backend: Backend, id: &str) -> Result<ServiceDetail, Strin
                 backend.label()
             ));
         }
-        winmac::scm_detail(id)
+        checked_service_detail(backend, id, winmac::scm_detail(id)?)
     }
     #[cfg(target_os = "macos")]
     {
@@ -1892,7 +2100,7 @@ pub fn service_detail(backend: Backend, id: &str) -> Result<ServiceDetail, Strin
                 backend.label()
             ));
         }
-        winmac::launchd_detail_any_domain(id)
+        checked_service_detail(backend, id, winmac::launchd_detail_any_domain(id)?)
     }
     #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     {
@@ -1914,8 +2122,12 @@ pub fn service_detail_for(svc: &Service) -> Result<ServiceDetail, String> {
                     svc.id
                 )
             })?;
-            validate_service_id(&svc.id)?;
-            return winmac::launchd_detail(domain, &svc.id);
+            validate_for_backend(svc.backend, &svc.id)?;
+            return checked_service_detail(
+                svc.backend,
+                &svc.id,
+                winmac::launchd_detail(domain, &svc.id)?,
+            );
         }
     }
     service_detail(svc.backend, &svc.id)
@@ -2039,6 +2251,17 @@ pub struct AgentApi {
 /// How long an armed agent confirmation stays confirmable.
 const AGENT_CONFIRM_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// Oldest snapshot an agent may control from. Past this (or with
+/// an unknown/future capture time) arm/confirm are refused: the
+/// service state being acted on may no longer exist. Reads are
+/// unaffected; refresh and retry.
+pub const AGENT_SNAPSHOT_MAX_AGE_SECS: i64 = 3600;
+
+/// Longest agent lookup id (identity keys add a domain prefix to
+/// a <=255-char id). Longer is refused with a bounded error that
+/// does not echo the id, instead of being scanned/echoed whole.
+const AGENT_ID_MAX_LEN: usize = 512;
+
 impl AgentApi {
     pub fn new(services: Vec<Service>, backend: Backend, permissions: AgentPermissions) -> Self {
         Self {
@@ -2081,9 +2304,27 @@ impl AgentApi {
             .collect())
     }
 
+    /// Why control from this snapshot is refused as stale, if it is.
+    fn stale_control_reason(&self) -> Option<String> {
+        let now = now_unix_secs();
+        match snapshot_age_secs(self.captured_at, now) {
+            Some(age) if age <= AGENT_SNAPSHOT_MAX_AGE_SECS => None,
+            Some(age) => Some(format!(
+                "stale service snapshot: captured {age}s ago (limit {AGENT_SNAPSHOT_MAX_AGE_SECS}s); refresh before controlling services"
+            )),
+            None => Some(
+                "stale service snapshot: capture time unknown; refresh before controlling services"
+                    .into(),
+            ),
+        }
+    }
+
     pub fn get(&self, id: &str) -> Result<Service, String> {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read services".into());
+        }
+        if id.len() > AGENT_ID_MAX_LEN {
+            return Err("service id is oversized".into());
         }
         // A blank identifier names nothing: it must not resolve
         // through a blank id/name row to an arbitrary service.
@@ -2136,17 +2377,29 @@ impl AgentApi {
         Ok(Action::ALL
             .iter()
             .map(|action| {
-                let availability = action.availability(&svc);
-                let (allowed, reason) = if !self.permissions.can_control {
-                    (
-                        false,
-                        "permission denied: agent has read-only access".to_string(),
-                    )
+                // Allowed means a request would be allowed to arm:
+                // backend must match this API, the id must pass
+                // backend grammar, the snapshot must be fresh
+                // enough to control from, and the action must be
+                // available -- each refusal carries its reason.
+                let blocker: Option<String> = if svc.backend != self.backend {
+                    Some(format!(
+                        "backend mismatch: service belongs to the {} backend, this API executes via {}",
+                        svc.backend.label(),
+                        self.backend.label()
+                    ))
+                } else if let Err(e) = validate_for_backend(svc.backend, &svc.id) {
+                    Some(e)
+                } else if !self.permissions.can_control {
+                    Some("permission denied: agent has read-only access".to_string())
+                } else if let Some(stale) = self.stale_control_reason() {
+                    Some(stale)
                 } else {
-                    match availability {
-                        Ok(()) => (true, String::new()),
-                        Err(e) => (false, e),
-                    }
+                    action.availability(&svc).err()
+                };
+                let (allowed, reason) = match blocker {
+                    None => (true, String::new()),
+                    Some(reason) => (false, reason),
                 };
                 ActionDescriptor {
                     action: *action,
@@ -2195,14 +2448,34 @@ impl AgentApi {
         // confirm and execute after permissions change back.
         // A refused arm attempt leaves the pending action alone.
         let executing = confirmed || !self.permissions.require_confirmation;
+        if id.len() > AGENT_ID_MAX_LEN {
+            // Bounded error/audit: never echo or store the whole
+            // oversized id (record_refusal also caps its copy).
+            if executing {
+                self.gate.discard_pending();
+                self.armed_at = None;
+            }
+            self.gate
+                .record_refusal(action, id, "service id is oversized");
+            return Err("service id is oversized".into());
+        }
         if !self.permissions.can_control {
             if executing {
-                self.gate.cancel();
+                self.gate.discard_pending();
                 self.armed_at = None;
             }
             self.gate
                 .record_refusal(action, id, "permission denied: agent has read-only access");
             return Err("permission denied: agent has read-only access".into());
+        }
+        // Stale/unknown-age snapshot: refuse arm, confirm, and
+        // unconfirmed control alike, and drop any arm taken from
+        // it -- it must not execute after a later refresh either.
+        if let Some(stale) = self.stale_control_reason() {
+            self.gate.discard_pending();
+            self.armed_at = None;
+            self.gate.record_refusal(action, id, &stale);
+            return Err(stale);
         }
         // Resolution failures (no such / ambiguous / blank id, or
         // can_read revoked since arming) are audited refusals too,
@@ -2211,7 +2484,7 @@ impl AgentApi {
             Ok(svc) => svc,
             Err(e) => {
                 if executing {
-                    self.gate.cancel();
+                    self.gate.discard_pending();
                     self.armed_at = None;
                 }
                 self.gate.record_refusal(action, id, &e);
@@ -2229,7 +2502,7 @@ impl AgentApi {
                 self.backend.label()
             );
             if executing {
-                self.gate.cancel();
+                self.gate.discard_pending();
                 self.armed_at = None;
             }
             self.gate.record_refusal(action, id, &msg);
@@ -2244,21 +2517,39 @@ impl AgentApi {
         }
         if !confirmed {
             // Step 1: arm exactly this action. Re-arming the same
-            // action refreshes the window; arming a different one
-            // while one is pending is refused by the gate.
+            // action revalidates it but does NOT extend the
+            // original confirm deadline (repeated re-arms must
+            // not keep a confirmation alive indefinitely); an
+            // expired arm is dropped and must be re-requested.
+            // Arming a different action while one is pending is
+            // refused by the gate.
             if let Some(p) = &self.gate.pending {
                 if p.backend == svc.backend
                     && p.launchd_domain == svc.launchd_domain
                     && p.service_id == svc.id
                     && p.action == action
                 {
-                    self.armed_at = Some(std::time::Instant::now());
                     let pending = p.clone();
-                    self.gate.record_refusal(
-                        action,
-                        id,
-                        "confirmation required: armed, not executed",
-                    );
+                    let fresh = self
+                        .armed_at
+                        .is_some_and(|t| t.elapsed() <= AGENT_CONFIRM_TTL);
+                    if !fresh {
+                        self.gate.discard_pending();
+                        self.armed_at = None;
+                        let msg = "confirmation expired: re-request unconfirmed, then confirm";
+                        self.gate.record_refusal(action, id, msg);
+                        return Err(msg.into());
+                    }
+                    if let Err(e) = validate_for_backend(svc.backend, &svc.id)
+                        .and_then(|()| action.availability(&svc))
+                    {
+                        self.gate.discard_pending();
+                        self.armed_at = None;
+                        self.gate.record_refusal(action, id, &e);
+                        return Err(e);
+                    }
+                    // armed_at deliberately unchanged.
+                    self.gate.record_arm(&pending);
                     return Err(format!(
                         "confirmation required: {} (command: {}; {})",
                         pending.consequence, pending.command, pending.undo_note
@@ -2267,8 +2558,7 @@ impl AgentApi {
             }
             let pending = self.gate.request(&svc, action)?;
             self.armed_at = Some(std::time::Instant::now());
-            self.gate
-                .record_refusal(action, id, "confirmation required: armed, not executed");
+            self.gate.record_arm(&pending);
             return Err(format!(
                 "confirmation required: {} (command: {}; {})",
                 pending.consequence, pending.command, pending.undo_note
@@ -2287,7 +2577,7 @@ impl AgentApi {
                 && p.command == action.command_preview_for(&svc)
         });
         if !matches || !fresh {
-            self.gate.cancel();
+            self.gate.discard_pending();
             self.armed_at = None;
             let msg = if armed.is_none() {
                 "confirmation required: no armed action to confirm; request unconfirmed first, then confirm"
@@ -2302,8 +2592,10 @@ impl AgentApi {
         }
         // Re-validate against the current snapshot: state may have
         // changed since arming (e.g. already stopped).
-        if let Err(e) = action.availability(&svc) {
-            self.gate.cancel();
+        if let Err(e) =
+            validate_for_backend(svc.backend, &svc.id).and_then(|()| action.availability(&svc))
+        {
+            self.gate.discard_pending();
             self.armed_at = None;
             self.gate.record_refusal(action, id, &e);
             return Err(e);
@@ -2469,7 +2761,12 @@ pub fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
                     ));
                 }
             }
-            Err(_) => break,
+            // Continue past missing ancestors: breaking at the
+            // first NotFound let a symlinked ancestor above the
+            // missing component escape the check, and
+            // create_dir_all then created through the symlink
+            // before the re-check refused.
+            Err(_) => {}
         }
         cur = dir.parent();
     }
@@ -2488,7 +2785,9 @@ pub fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
 /// of blocking or absorbing it, and a hardlinked destination is
 /// refused before truncation so the shared inode under its
 /// other name is never clobbered. New files are created 0600;
-/// an existing file keeps its mode. Non-Unix has no std
+/// an existing file with group/other permission bits is
+/// tightened to 0600 on the handle before truncation (or the
+/// write is refused). Non-Unix has no std
 /// no-follow/nlink, so there the guard's metadata pre-check is
 /// the documented best effort. Parent components are still
 /// path-checked rather than fd-pinned.
@@ -2529,13 +2828,25 @@ pub fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt as _;
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
         if meta.nlink() != 1 {
             return Err(format!(
                 "refusing hardlinked render destination {} ({} links)",
                 dest.display(),
                 meta.nlink()
             ));
+        }
+        // A pre-existing world/group-readable destination must
+        // not keep those bits for the new render: tighten on
+        // the opened handle before truncating, or refuse.
+        if meta.mode() & 0o077 != 0 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| {
+                    format!(
+                        "refusing render destination {} with group/other permissions that cannot be tightened: {e}",
+                        dest.display()
+                    )
+                })?;
         }
     }
     // Validated on the handle: now truncate and write through it.
@@ -2612,7 +2923,8 @@ pub fn freshness_label(captured_at: i64, now: i64, max_age_secs: i64) -> String 
 }
 
 /// Bounded read of a regular file (sysfs/proc/config): opens
-/// nonblocking on unix so a FIFO swap cannot hang us, refuses
+/// nonblocking + no-follow on unix so a FIFO swap cannot hang
+/// us and a symlink swap cannot redirect the read, refuses
 /// non-regular files, retains at most `cap` bytes.
 pub fn read_bounded_bytes(path: &std::path::Path, cap: usize) -> Option<Vec<u8>> {
     use std::io::Read as _;
@@ -2621,14 +2933,15 @@ pub fn read_bounded_bytes(path: &std::path::Path, cap: usize) -> Option<Vec<u8>>
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        // O_NONBLOCK raw value (no libc dep): Linux/Android
-        // 0o4000, macOS/BSD 0x0004. The Linux value is
-        // O_EXCL on macOS, so a FIFO would block the open.
+        // O_NONBLOCK | O_NOFOLLOW raw values (no libc dep):
+        // Linux/Android 0o4000|0o400000, macOS/BSD 0x0004|0x0100.
+        // The Linux O_NONBLOCK value is O_EXCL on macOS, so a
+        // FIFO would block the open there.
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        let nonblock = 0o4000;
+        let flags = 0o4000 | 0o400000;
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let nonblock = 0x0004;
-        opts.custom_flags(nonblock);
+        let flags = 0x0004 | 0x0100;
+        opts.custom_flags(flags);
     }
     let mut f = opts.open(path).ok()?;
     if !f.metadata().ok()?.is_file() {
@@ -2936,6 +3249,12 @@ pub fn parse_args<I: Iterator<Item = String>>(it: I) -> Result<Args, String> {
         };
         if v.is_empty() {
             return Err(format!("{name} needs a non-empty value"));
+        }
+        // Values consumed from the next argv slot bypass the
+        // per-argument cap in the main loop; cap them here too
+        // (4096 covers any real path/id) without echoing them.
+        if v.len() > 4096 {
+            return Err(format!("{name} value is oversized"));
         }
         Ok(v)
     }
@@ -3330,9 +3649,11 @@ autovt@.service alias -
             .confirm_with(|action, id| Ok(format!("{} {id}", action.verb())))
             .unwrap();
         assert_eq!(out, "stop systemd-journald.service");
-        assert_eq!(gate.audit.len(), 1);
-        assert!(gate.audit[0].ok);
-        assert!(gate.audit[0].undo_note.contains("start"));
+        // Cancel and execution are distinct audited outcomes.
+        assert_eq!(gate.audit.len(), 2);
+        assert!(gate.audit[0].ok && gate.audit[0].outcome.starts_with("cancelled:"));
+        assert!(gate.audit[1].ok);
+        assert!(gate.audit[1].undo_note.contains("start"));
         // Unavailable actions cannot even be armed.
         assert!(gate.request(&svcs[0], Action::Start).is_err());
     }
@@ -3373,10 +3694,11 @@ autovt@.service alias -
             })
             .unwrap_err();
         assert!(err.contains("confirmation required"), "{err}");
-        // Unconfirmed request is audited as a refusal, not executed.
+        // Unconfirmed request arms: audited as an arm (ok,
+        // distinct outcome), not as a refusal, and not executed.
         assert_eq!(api.audit().len(), 1);
-        assert!(!api.audit()[0].ok);
-        assert!(api.audit()[0].outcome.contains("confirmation"));
+        assert!(api.audit()[0].ok);
+        assert!(api.audit()[0].outcome.starts_with("armed:"));
         let ok = api
             .request_action_with("cron.service", Action::Stop, true, |a, id| {
                 Ok(format!("{} {id} done", a.verb()))
@@ -4205,7 +4527,10 @@ mod resume3_guard_tests {
         assert_eq!(api.gate.audit.len(), 1, "refusal still recorded");
         api.permissions.can_read = true;
         assert_eq!(api.audit().len(), 1);
+        // can_read was false at request time, so resolution was
+        // refused and recorded as a refusal, not an arm.
         assert!(!api.audit()[0].ok);
+        assert!(api.audit()[0].outcome.contains("may not read"));
 
         // Resolution failure, unavailable arm and arm-while-pending
         // are all audited refusals, not silent `?` exits.
@@ -4238,7 +4563,15 @@ mod resume3_guard_tests {
             "cron.service"
         );
         assert_eq!(api.audit().len(), 4, "{:?}", api.audit());
-        assert!(api.audit().iter().all(|e| !e.ok));
+        // Three refusals and one arm (ok, distinct outcome).
+        assert_eq!(api.audit().iter().filter(|e| !e.ok).count(), 3);
+        assert_eq!(
+            api.audit()
+                .iter()
+                .filter(|e| e.ok && e.outcome.starts_with("armed:"))
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -4328,5 +4661,458 @@ mod resume3_guard_tests {
             assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod services4_guard_tests {
+    use super::*;
+
+    fn running(id: &str, backend: Backend) -> Service {
+        let mut svc = Service::new(id, backend);
+        svc.state = ServiceState::Running;
+        svc.startup = Startup::Enabled;
+        svc
+    }
+
+    fn control_api(svcs: Vec<Service>) -> AgentApi {
+        AgentApi::new(
+            svcs,
+            Backend::Systemd,
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                require_confirmation: true,
+            },
+        )
+    }
+
+    #[test]
+    fn stale_or_unknown_snapshot_refuses_arm_confirm_and_unconfirmed() {
+        // Unknown capture time (0): arm refused, audited as refusal.
+        let mut api = control_api(vec![running("cron.service", Backend::Systemd)]);
+        api.captured_at = 0;
+        let err = api
+            .request_action_with("cron.service", Action::Stop, false, |_, _| {
+                panic!("stale arm must not run")
+            })
+            .unwrap_err();
+        assert!(err.contains("capture time unknown"), "{err}");
+        assert!(api.gate.pending.is_none());
+        assert!(!api.audit().last().unwrap().ok);
+
+        // Armed fresh, snapshot then goes stale: confirm refused
+        // and disarmed, runner never called.
+        let mut api = control_api(vec![running("cron.service", Backend::Systemd)]);
+        assert!(api
+            .request_action_with("cron.service", Action::Stop, false, |_, _| {
+                panic!("arm must not run")
+            })
+            .is_err());
+        api.captured_at = now_unix_secs() - AGENT_SNAPSHOT_MAX_AGE_SECS - 60;
+        let err = api
+            .request_action_with("cron.service", Action::Stop, true, |_, _| {
+                panic!("stale confirm must not run")
+            })
+            .unwrap_err();
+        assert!(err.contains("stale service snapshot"), "{err}");
+        assert!(api.gate.pending.is_none() && api.armed_at.is_none());
+
+        // Unconfirmed-control grant is still control: stale refuses.
+        let mut api = AgentApi::new(
+            vec![running("cron.service", Backend::Systemd)],
+            Backend::Systemd,
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                require_confirmation: false,
+            },
+        );
+        api.captured_at = now_unix_secs() - AGENT_SNAPSHOT_MAX_AGE_SECS - 60;
+        assert!(api
+            .request_action_with("cron.service", Action::Stop, false, |_, _| {
+                panic!("stale unconfirmed must not run")
+            })
+            .is_err());
+
+        // Inside the bound, arming still works.
+        let mut api = control_api(vec![running("cron.service", Backend::Systemd)]);
+        api.captured_at = now_unix_secs() - AGENT_SNAPSHOT_MAX_AGE_SECS + 60;
+        assert!(api
+            .request_action_with("cron.service", Action::Stop, false, |_, _| {
+                panic!("arm must not run")
+            })
+            .unwrap_err()
+            .contains("confirmation required"));
+    }
+
+    #[test]
+    fn rearm_revalidates_and_does_not_extend_deadline() {
+        let mut api = control_api(vec![running("cron.service", Backend::Systemd)]);
+        assert!(api
+            .request_action_with("cron.service", Action::Stop, false, |_, _| {
+                panic!("arm must not run")
+            })
+            .is_err());
+        // Pretend the arm is 10s old; re-arming must keep that
+        // original deadline, not refresh it.
+        let original = std::time::Instant::now() - std::time::Duration::from_secs(10);
+        api.armed_at = Some(original);
+        assert!(api
+            .request_action_with("cron.service", Action::Stop, false, |_, _| {
+                panic!("re-arm must not run")
+            })
+            .unwrap_err()
+            .contains("confirmation required"));
+        assert_eq!(api.armed_at, Some(original), "re-arm extended the deadline");
+
+        // State changed since arming: re-arm revalidates and disarms.
+        api.services[0].state = ServiceState::Stopped;
+        let err = api
+            .request_action_with("cron.service", Action::Stop, false, |_, _| {
+                panic!("unavailable re-arm must not run")
+            })
+            .unwrap_err();
+        assert!(err.contains("not running"), "{err}");
+        assert!(api.gate.pending.is_none() && api.armed_at.is_none());
+
+        // Expired arm: re-arm reports expiry instead of reviving
+        // it; a fresh request then arms anew.
+        api.services[0].state = ServiceState::Running;
+        assert!(api
+            .request_action_with("cron.service", Action::Stop, false, |_, _| {
+                panic!("arm must not run")
+            })
+            .is_err());
+        api.armed_at = std::time::Instant::now()
+            .checked_sub(AGENT_CONFIRM_TTL + std::time::Duration::from_secs(1));
+        let err = api
+            .request_action_with("cron.service", Action::Stop, false, |_, _| {
+                panic!("expired re-arm must not run")
+            })
+            .unwrap_err();
+        assert!(err.contains("expired"), "{err}");
+        assert!(api.gate.pending.is_none());
+        assert!(api
+            .request_action_with("cron.service", Action::Stop, false, |_, _| {
+                panic!("fresh arm must not run")
+            })
+            .unwrap_err()
+            .contains("confirmation required"));
+    }
+
+    #[test]
+    fn service_detail_validates_backend_and_binds_parsed_detail() {
+        // Backend grammar up front, before any tool/platform path.
+        for (backend, id) in [
+            (Backend::Systemd, "cron"),
+            (Backend::Systemd, "poweroff.target"),
+            (Backend::Systemd, "foo@.service"),
+            (Backend::SysVInit, "cron.service"),
+            (Backend::Launchd, "com.example:agent"),
+        ] {
+            assert!(service_detail(backend, id).is_err(), "{backend:?} {id}");
+        }
+        let detail = |id: &str, load: &str| ServiceDetail {
+            id: id.into(),
+            load_state: load.into(),
+            ..Default::default()
+        };
+        // Mismatched/empty Id and implausible/empty LoadState refuse.
+        assert!(checked_service_detail(
+            Backend::Systemd,
+            "cron.service",
+            detail("ssh.service", "loaded")
+        )
+        .is_err());
+        assert!(
+            checked_service_detail(Backend::Systemd, "cron.service", detail("", "loaded")).is_err()
+        );
+        assert!(checked_service_detail(
+            Backend::Systemd,
+            "cron.service",
+            detail("cron.service", "")
+        )
+        .is_err());
+        assert!(checked_service_detail(
+            Backend::Systemd,
+            "cron.service",
+            detail("cron.service", "running-ish")
+        )
+        .is_err());
+        assert!(
+            checked_service_detail(Backend::Systemd, "cron.service", ServiceDetail::default())
+                .is_err()
+        );
+        for load in ["loaded", "masked", "not-found", "unit-file", "error"] {
+            assert!(checked_service_detail(
+                Backend::Systemd,
+                "cron.service",
+                detail("cron.service", load)
+            )
+            .is_ok());
+        }
+    }
+
+    #[test]
+    fn unit_files_known_states_only_and_merge_validates_keys() {
+        let map = parse_unit_files(
+            "cron.service bogus -\nssh.service enabled enabled\n\
+             a.service enabled-runtime -\nb.service linked -\n\
+             c.service indirect -\nd.service transient -\n\
+             e.service masked-runtime -\nf.service generated -\n",
+        );
+        assert!(
+            !map.contains_key("cron.service"),
+            "unknown state minted a row"
+        );
+        assert_eq!(map.len(), 7);
+        assert!(map.values().all(|s| *s != Startup::Unknown));
+
+        let mut files: HashMap<String, Startup> = HashMap::new();
+        files.insert("../evil.service".into(), Startup::Enabled);
+        files.insert("poweroff.target".into(), Startup::Enabled);
+        files.insert("cron".into(), Startup::Enabled);
+        files.insert("foo@.service".into(), Startup::Enabled);
+        files.insert("never.service".into(), Startup::Disabled);
+        let mut svcs = vec![running("poweroff.target", Backend::Systemd)];
+        svcs[0].startup = Startup::Unknown;
+        merge_unit_files(&mut svcs, &files);
+        assert_eq!(
+            svcs[0].startup,
+            Startup::Unknown,
+            "invalid key stamped startup"
+        );
+        let ids: Vec<&str> = svcs.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["poweroff.target", "never.service"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn render_ancestor_symlink_refused_before_create_and_mode_tightened() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base =
+            std::env::temp_dir().join(format!("crabby-services4-render-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("real")).unwrap();
+        std::os::unix::fs::symlink(base.join("real"), base.join("linkdir")).unwrap();
+        // Missing intermediate under a symlinked ancestor: refused
+        // before create_dir_all creates through the symlink.
+        let dest = base.join("linkdir/missing/new.png");
+        assert!(write_render_png(dest.to_str().unwrap(), b"evil").is_err());
+        assert!(
+            !base.join("real/missing").exists(),
+            "directory created through symlinked ancestor"
+        );
+        // Existing group/other-readable destination: tightened to
+        // 0600, contents replaced.
+        let existing = base.join("real/existing.png");
+        std::fs::write(&existing, b"old").unwrap();
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o666)).unwrap();
+        write_render_png(existing.to_str().unwrap(), b"new").unwrap();
+        assert_eq!(std::fs::read(&existing).unwrap(), b"new");
+        let mode = std::fs::metadata(&existing).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "mode {mode:o} not tightened");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn actions_for_requires_backend_match_valid_id_and_fresh_snapshot() {
+        // Backend mismatch: nothing allowed, reason names it.
+        let api = control_api(vec![running("Spooler", Backend::WindowsScm)]);
+        let actions = api.actions_for("Spooler").unwrap();
+        assert!(actions
+            .iter()
+            .all(|a| !a.allowed && a.reason.contains("backend mismatch")));
+
+        // Invalid-for-backend id: nothing allowed, reason set.
+        let api = control_api(vec![running("poweroff.target", Backend::Systemd)]);
+        let actions = api.actions_for("poweroff.target").unwrap();
+        assert!(actions.iter().all(|a| !a.allowed && !a.reason.is_empty()));
+
+        // Valid + fresh: Stop allowed with empty reason.
+        let api = control_api(vec![running("cron.service", Backend::Systemd)]);
+        let stop = api
+            .actions_for("cron.service")
+            .unwrap()
+            .into_iter()
+            .find(|a| a.action == Action::Stop)
+            .unwrap();
+        assert!(stop.allowed && stop.reason.is_empty());
+
+        // Stale snapshot: not allowed, reason says why.
+        let mut api = control_api(vec![running("cron.service", Backend::Systemd)]);
+        api.captured_at = 0;
+        let stop = api
+            .actions_for("cron.service")
+            .unwrap()
+            .into_iter()
+            .find(|a| a.action == Action::Stop)
+            .unwrap();
+        assert!(!stop.allowed && stop.reason.contains("stale"), "{stop:?}");
+    }
+
+    #[test]
+    fn caps_args_values_agent_ids_and_filter_query() {
+        // take_value cap, both spellings; value not echoed.
+        let long = "a".repeat(4097);
+        for argv in [
+            vec!["--render".to_string(), long.clone()],
+            vec![format!("--render={long}")],
+            vec!["--detail".to_string(), long.clone()],
+        ] {
+            let err = parse_args(argv.into_iter()).unwrap_err();
+            assert!(err.contains("oversized"), "{err}");
+            assert!(err.len() < 64, "error echoes value: {err}");
+        }
+        assert!(parse_args(["--detail".into(), "a".repeat(4096)].into_iter()).is_ok());
+
+        // Oversized agent id: bounded error and bounded audit.
+        let mut api = control_api(vec![running("cron.service", Backend::Systemd)]);
+        let huge = "x".repeat(100_000);
+        let err = api.get(&huge).unwrap_err();
+        assert!(err.len() < 64 && !err.contains(&huge[..64]), "{err}");
+        let err = api
+            .request_action_with(&huge, Action::Stop, false, |_, _| {
+                panic!("oversized id must not run")
+            })
+            .unwrap_err();
+        assert!(err.len() < 64, "{err}");
+        let entry = api.audit().last().unwrap();
+        assert!(entry.service_id.chars().count() <= AUDIT_FIELD_CAP);
+        assert!(entry.outcome.contains("oversized"));
+
+        // Over-long filter query matches in full or not at all,
+        // never on a truncated 256-char prefix.
+        let mut svc = running("cron.service", Backend::Systemd);
+        svc.description = "a".repeat(300);
+        let svcs = vec![svc];
+        let prefix_plus = format!("{}b", "a".repeat(256));
+        assert!(filter_services(&svcs, &prefix_plus, StateFilter::All).is_empty());
+        assert_eq!(
+            filter_services(&svcs, &"a".repeat(300), StateFilter::All).len(),
+            1
+        );
+        assert!(filter_services(&svcs, &"a".repeat(301), StateFilter::All).is_empty());
+    }
+
+    #[test]
+    fn sysv_filter_before_cap() {
+        let mut names: Vec<String> = (0..5000).map(|i| format!(".junk{i}")).collect();
+        names.push("README".into());
+        names.push("cron".into());
+        names.push("ssh".into());
+        let svcs = services_from_initd(&names);
+        let ids: Vec<&str> = svcs.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["cron", "ssh"]);
+    }
+
+    #[test]
+    fn launchctl_domain_requires_closing_brace_and_fails_closed_on_overflow() {
+        let truncated = "system = {\n\tservices = {\n\t\t412\t0\tcom.example.agent\n";
+        assert!(parse_launchctl_domain(truncated, LaunchdDomain::System).is_none());
+        let closed = "system = {\n\tservices = {\n\t\t412\t0\tcom.example.agent\n\t}\n}\n";
+        assert_eq!(
+            parse_launchctl_domain(closed, LaunchdDomain::System)
+                .unwrap()
+                .len(),
+            1
+        );
+        let mut big = String::from("system = {\n\tservices = {\n");
+        for i in 0..8193 {
+            big.push_str(&format!("\t\t-\t0\tcom.example.s{i}\n"));
+        }
+        big.push_str("\t}\n}\n");
+        assert!(parse_launchctl_domain(&big, LaunchdDomain::System).is_none());
+    }
+
+    #[test]
+    fn audit_arm_cancel_distinct_and_secrets_redacted() {
+        // Cancelling nothing records nothing.
+        let mut gate = ConfirmationGate::new();
+        assert!(gate.cancel().is_none());
+        assert!(gate.audit.is_empty());
+        // Arm (agent) is ok/armed; cancel is ok/cancelled.
+        let mut api = control_api(vec![running("cron.service", Backend::Systemd)]);
+        assert!(api
+            .request_action_with("cron.service", Action::Stop, false, |_, _| {
+                panic!("arm must not run")
+            })
+            .is_err());
+        assert!(api.audit()[0].ok && api.audit()[0].outcome.starts_with("armed:"));
+        assert!(api.gate.cancel().is_some());
+        let last = api.audit().last().unwrap();
+        assert!(
+            last.ok && last.outcome.starts_with("cancelled:"),
+            "{last:?}"
+        );
+        assert!(api
+            .request_action_with("cron.service", Action::Stop, true, |_, _| {
+                panic!("cancelled arm must not run")
+            })
+            .is_err());
+
+        // Secret key=value / key: value patterns never survive
+        // describe_action_error or the audit trail.
+        for stderr in [
+            "failed password=hunter2 retry",
+            "failed token: abc123 retry",
+            "failed api_key=xyz789 retry",
+            "failed Authorization: Bearer tok123 retry",
+            "permission denied password=hunter2",
+        ] {
+            let msg = describe_action_error(Action::Stop, "cron.service", stderr);
+            for secret in ["hunter2", "abc123", "xyz789", "tok123"] {
+                assert!(!msg.contains(secret), "{secret} leaked in {msg}");
+            }
+            assert!(msg.contains("[redacted]"), "{msg}");
+        }
+        // Non-secret key=value is preserved.
+        assert!(
+            describe_action_error(Action::Stop, "cron.service", "monkey=banana").contains("banana")
+        );
+        let mut gate = ConfirmationGate::new();
+        gate.record_refusal(Action::Stop, "cron.service", "failed password=hunter2");
+        assert!(!gate.audit[0].outcome.contains("hunter2"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_bounded_bytes_refuses_symlink() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-services4-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("real"), b"data").unwrap();
+        std::os::unix::fs::symlink(base.join("real"), base.join("link")).unwrap();
+        assert_eq!(read_bounded_bytes(&base.join("real"), 16).unwrap(), b"data");
+        assert!(read_bounded_bytes(&base.join("link"), 16).is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parser_cap_overflow_signals_partial() {
+        let mut units = String::new();
+        for i in 0..8193 {
+            units.push_str(&format!("u{i}.service loaded active running Unit {i}\n"));
+        }
+        let (svcs, partial) = parse_systemctl_list_units_checked(&units);
+        assert!(partial, "8193 lines must signal partial");
+        assert_eq!(svcs.len(), 8192);
+        // Exactly at the cap (plus trailing newline) is complete.
+        let exact: String = units.lines().take(8192).collect::<Vec<_>>().join("\n") + "\n";
+        let (svcs, partial) = parse_systemctl_list_units_checked(&exact);
+        assert!(!partial && svcs.len() == 8192);
+
+        let mut files = String::new();
+        for i in 0..8193 {
+            files.push_str(&format!("u{i}.service enabled enabled\n"));
+        }
+        let (map, partial) = parse_unit_files_checked(&files);
+        assert!(partial, "8193 unit-files lines must signal partial");
+        assert_eq!(map.len(), 8192);
+        let exact: String = files.lines().take(8192).collect::<Vec<_>>().join("\n") + "\n";
+        let (map, partial) = parse_unit_files_checked(&exact);
+        assert!(!partial && map.len() == 8192);
     }
 }

@@ -70,6 +70,11 @@ pub struct UnitDependencies {
     /// entries were dropped: the lists are a prefix, not the whole
     /// truth, and callers must not treat missing deps as absent.
     pub truncated: bool,
+    /// True when any token/line was dropped or malformed (invalid
+    /// or suffixless id, bad separator grammar, duplicate key
+    /// line), or the lists were truncated: the lists are not the
+    /// whole truth even when `truncated` (caps only) is false.
+    pub incomplete: bool,
     pub requires: Vec<String>,
     pub wants: Vec<String>,
     pub after: Vec<String>,
@@ -90,11 +95,32 @@ pub fn parse_systemd_dependencies(show_text: &str) -> UnitDependencies {
     let mut lines = show_text.split('\n');
     for line in lines.by_ref().take(4096) {
         let Some((key, value)) = line.split_once('=') else {
+            // A bare recognised key with no `=` is garbled
+            // dependency evidence, not an absent list.
+            if matches!(
+                line.trim_matches([' ', '\t']),
+                "Requires" | "Wants" | "After" | "Before" | "Conflicts"
+            ) {
+                deps.incomplete = true;
+            }
             continue;
         };
-        if !matches!(key, "Requires" | "Wants" | "After" | "Before" | "Conflicts")
-            || !seen_keys.insert(key)
-        {
+        if !matches!(key, "Requires" | "Wants" | "After" | "Before" | "Conflicts") {
+            // A padded recognised key (` Requires=`, `Requires =`)
+            // does not claim the key, but its tokens were dropped:
+            // flag the reading incomplete rather than clean.
+            if matches!(
+                key.trim_matches([' ', '\t']),
+                "Requires" | "Wants" | "After" | "Before" | "Conflicts"
+            ) {
+                deps.incomplete = true;
+            }
+            continue;
+        }
+        if !seen_keys.insert(key) {
+            // Duplicate key line: its tokens are dropped
+            // (first-wins anti-spoof), so this is not complete.
+            deps.incomplete = true;
             continue;
         }
         let malformed = !value.is_empty()
@@ -102,16 +128,28 @@ pub fn parse_systemd_dependencies(show_text: &str) -> UnitDependencies {
                 || value.ends_with(' ')
                 || value.contains("  ")
                 || value.chars().any(|c| c.is_whitespace() && c != ' '));
+        if malformed {
+            deps.incomplete = true;
+        }
         let mut seen: HashSet<&str> = HashSet::new();
         let mut list: Vec<String> = Vec::new();
         if !malformed && !value.is_empty() {
             for v in value.split(' ') {
-                if validate_service_id(v).is_ok() && v.contains('.') && seen.insert(v) {
-                    if list.len() >= 256 {
-                        deps.truncated = true;
-                        break;
+                if validate_service_id(v).is_ok() && v.contains('.') {
+                    // A duplicate token carries no new information;
+                    // dropping it is not incompleteness.
+                    if seen.insert(v) {
+                        if list.len() >= 256 {
+                            deps.truncated = true;
+                            deps.incomplete = true;
+                            break;
+                        }
+                        list.push(v.to_string());
                     }
-                    list.push(v.to_string());
+                } else {
+                    // Invalid/suffixless token dropped: the list
+                    // must not read as the complete dependency set.
+                    deps.incomplete = true;
                 }
             }
         }
@@ -126,6 +164,7 @@ pub fn parse_systemd_dependencies(show_text: &str) -> UnitDependencies {
     }
     if lines.any(|l| !l.is_empty()) {
         deps.truncated = true;
+        deps.incomplete = true;
     }
     deps
 }
@@ -680,13 +719,30 @@ fn parse_systemd_span_secs_inner(s: &str) -> Option<(u64, bool)> {
         }
         // Full systemd span units; sub-second values ceil to 1s
         // (handled by the caller's floor), never collapse to a
-        // guessed 1s-from-malformed or a zero delay.
-        let (num, unit, mult) = if let Some(n) = part.strip_suffix("min") {
-            (n, "min", 60u64)
+        // guessed 1s-from-malformed or a zero delay. Longest
+        // suffix first (`months`/`years` must not parse as `s`),
+        // and the unit key is canonical so `1month 2months` or
+        // `1y 1year` is a duplicate, not a sum. systemd defines
+        // month = 30.44d and year = 365.25d; both clamp to the
+        // sanity cap above like every other unit.
+        let (num, unit, mult) = if let Some(n) = part.strip_suffix("months") {
+            (n, "month", 2_630_016u64)
+        } else if let Some(n) = part.strip_suffix("month") {
+            (n, "month", 2_630_016)
+        } else if let Some(n) = part.strip_suffix("years") {
+            (n, "year", 31_557_600)
+        } else if let Some(n) = part.strip_suffix("year") {
+            (n, "year", 31_557_600)
+        } else if let Some(n) = part.strip_suffix("min") {
+            (n, "min", 60)
         } else if let Some(n) = part.strip_suffix("ms") {
             (n, "ms", 0)
         } else if let Some(n) = part.strip_suffix("us") {
             (n, "us", 0)
+        } else if let Some(n) = part.strip_suffix('M') {
+            (n, "month", 2_630_016)
+        } else if let Some(n) = part.strip_suffix('y') {
+            (n, "year", 31_557_600)
         } else if let Some(n) = part.strip_suffix('s') {
             (n, "s", 1)
         } else if let Some(n) = part.strip_suffix('h') {
@@ -1175,5 +1231,55 @@ mod services3_resume1_tests {
         let plan = start_plan(&g, &refs, &states).unwrap();
         assert_eq!(plan.len(), 201);
         assert!(plan.iter().all(|p| p.skip_reason.is_some()));
+    }
+}
+
+#[cfg(test)]
+mod services4_resume1_tests {
+    use super::*;
+
+    #[test]
+    fn restart_sec_month_year_units_clamped() {
+        assert_eq!(parse_systemd_span_secs("1month"), Some(2_630_016));
+        assert_eq!(parse_systemd_span_secs("2months"), Some(5_260_032));
+        assert_eq!(parse_systemd_span_secs("1M"), Some(2_630_016));
+        assert_eq!(parse_systemd_span_secs("1y"), Some(31_557_600));
+        assert_eq!(parse_systemd_span_secs("1year"), Some(31_557_600));
+        assert_eq!(parse_systemd_span_secs("1years 1month"), None, "over cap");
+        // Clamped variant (RestartSec path): huge month/year spans
+        // clamp to the cap, never collapse to the 1s default.
+        let p = parse_restart_policy("Restart=always\nRestartSec=100y\n");
+        assert_eq!(p.base_delay_secs, 366 * 86_400);
+        let p = parse_restart_policy("Restart=always\nRestartSec=1month\n");
+        assert_eq!(p.base_delay_secs, 2_630_016);
+        // Duplicate canonical units are not summed.
+        assert_eq!(parse_systemd_span_secs("1month 2months"), None);
+        assert_eq!(parse_systemd_span_secs("1y 1year"), None);
+        assert_eq!(parse_systemd_span_secs("1M 1month"), None);
+    }
+
+    #[test]
+    fn dependency_parse_incomplete_flag() {
+        let d = parse_systemd_dependencies("Requires=db.service cache.service\n");
+        assert!(!d.truncated && !d.incomplete, "{d:?}");
+        // Duplicate token only: no information lost.
+        let d = parse_systemd_dependencies("Requires=db.service db.service\n");
+        assert!(!d.incomplete, "{d:?}");
+        for bad in [
+            "Requires=db.service ../../etc\n",
+            "Requires=backup\n",
+            "Requires=db.service\tcache.service\n",
+            "Requires=db.service  cache.service\n",
+            "Requires=db.service\nRequires=evil.service\n",
+            " Requires=evil.service\nRequires=db.service\n",
+            "Requires\n",
+        ] {
+            let d = parse_systemd_dependencies(bad);
+            assert!(d.incomplete, "{bad:?} -> {d:?}");
+        }
+        // Cap truncation is also incomplete.
+        let many: Vec<String> = (0..300).map(|i| format!("u{i}.service")).collect();
+        let d = parse_systemd_dependencies(&format!("Requires={}\n", many.join(" ")));
+        assert!(d.truncated && d.incomplete);
     }
 }
