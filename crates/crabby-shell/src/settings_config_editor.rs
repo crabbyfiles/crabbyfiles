@@ -96,7 +96,13 @@ impl ConfigValue {
     }
     fn from_text(text: &str) -> Option<ConfigValue> {
         let (kind, rest) = text.split_once(':')?;
-        match kind {
+        // Kind case is framing too (`Bool:True`, `STR:dark`
+        // from an autocapitalizing editor): only the token
+        // before the colon is folded, so a str:/list:
+        // payload after it stays byte-exact. Paths are not
+        // folded — they stay lowercase-only, so no
+        // protected/reserved key gains an alias.
+        match kind.to_ascii_lowercase().as_str() {
             // str:/list: are exact to end of line; num:/bool:
             // have no whitespace-bearing form, so hand-edited
             // space around the scalar payload (`num: 5`,
@@ -105,7 +111,7 @@ impl ConfigValue {
             // fails the parse/match below.
             "str" => Some(ConfigValue::Str(unesc(rest))),
             "num" => rest.trim().parse().ok().map(ConfigValue::Number),
-            "bool" => match rest.trim() {
+            "bool" => match rest.trim().to_ascii_lowercase().as_str() {
                 "true" => Some(ConfigValue::Bool(true)),
                 "false" => Some(ConfigValue::Bool(false)),
                 _ => None,
@@ -536,13 +542,18 @@ impl ConfigEditorSettings {
             // before it must not make the wrapper line fall
             // through to the tree and flip the pref to default.
             match line.trim().split_once('=').map(|(k, v)| (k.trim_end(), v)) {
-                Some(("config_editor.show_protected", v)) => match v.trim() {
-                    "true" | "false" if !seen_wrapper => {
-                        seen_wrapper = true;
-                        s.show_protected = v.trim() == "true";
+                // Bool case folds here exactly as in
+                // ConfigValue::from_text, or `=False` would
+                // flip the pref back to its default.
+                Some(("config_editor.show_protected", v)) => {
+                    match v.trim().to_ascii_lowercase().as_str() {
+                        "true" | "false" if !seen_wrapper => {
+                            seen_wrapper = true;
+                            s.show_protected = v.trim().eq_ignore_ascii_case("true");
+                        }
+                        _ => skipped += 1,
                     }
-                    _ => skipped += 1,
-                },
+                }
                 _ => rest.push(line),
             }
         }
