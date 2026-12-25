@@ -1196,12 +1196,24 @@ pub enum TaskSyncAction {
 /// hostile uid cannot traverse or inject path segments.
 pub fn task_resource_href(collection_href: &str, uid: &str) -> String {
     let mut name = String::new();
-    for byte in uid.bytes().take(200) {
+    for byte in uid.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
             name.push(byte as char);
         } else {
             name.push_str(&format!("%{byte:02X}"));
         }
+    }
+    if name.len() > 200 {
+        // Truncating alone would collide distinct long UIDs
+        // sharing a prefix onto one href (last upload wins);
+        // bind the full UID in with a hash suffix instead.
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in uid.bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        name.truncate(180);
+        name.push_str(&format!("-{hash:016x}"));
     }
     if name.is_empty() || name == "." || name == ".." {
         name = "task".to_string();
@@ -1228,7 +1240,48 @@ pub fn plan_task_sync(
         .collect();
     let mut actions = Vec::new();
     let mut matched_remote: Vec<bool> = vec![false; remote.len()];
+    // Ambiguous identity must never plan a write/delete:
+    // duplicate UIDs on either side are conflicts, and a
+    // local list past the cap must not make the tasks past
+    // it look locally deleted (remote DELETEs).
+    let mut local_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for task in local {
+        *local_counts.entry(task.uid.as_str()).or_default() += 1;
+    }
+    let mut remote_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for res in remote {
+        if let Some(uid) = &res.uid {
+            *remote_counts.entry(uid.as_str()).or_default() += 1;
+        }
+    }
+    let mut conflicted: Vec<&str> = Vec::new();
     for task in local.iter().take(MAX_TASKS) {
+        let duplicate_local = local_counts[task.uid.as_str()] > 1;
+        let duplicate_remote = remote_counts.get(task.uid.as_str()).copied().unwrap_or(0) > 1;
+        if duplicate_local || duplicate_remote {
+            for (idx, res) in remote.iter().enumerate() {
+                if res.uid.as_deref() == Some(task.uid.as_str()) {
+                    matched_remote[idx] = true;
+                }
+            }
+            if !conflicted.contains(&task.uid.as_str()) {
+                conflicted.push(task.uid.as_str());
+                actions.push(TaskSyncAction::Conflict {
+                    uid: task.uid.clone(),
+                    href: remote
+                        .iter()
+                        .find(|r| r.uid.as_deref() == Some(task.uid.as_str()))
+                        .map(|r| r.href.clone())
+                        .unwrap_or_else(|| task_resource_href(collection_href, &task.uid)),
+                    reason: if duplicate_local {
+                        "duplicate task UID locally; identity is ambiguous".into()
+                    } else {
+                        "duplicate task UID remotely; identity is ambiguous".into()
+                    },
+                });
+            }
+            continue;
+        }
         let local_hash = task_content_hash(task);
         let found = remote
             .iter()
@@ -1288,6 +1341,19 @@ pub fn plan_task_sync(
             continue;
         }
         match &res.uid {
+            // Present locally but past the planning cap (or a
+            // duplicate): absence from the plan is not a
+            // local deletion; never plan a remote DELETE.
+            Some(uid)
+                if known.contains_key(uid.as_str()) && local_counts.contains_key(uid.as_str()) =>
+            {
+                actions.push(TaskSyncAction::Conflict {
+                    uid: uid.clone(),
+                    href: res.href.clone(),
+                    reason: "task is present locally but outside the sync planning cap; delete not planned"
+                        .into(),
+                });
+            }
             // Previously synced, now deleted locally: delete.
             Some(uid) if known.contains_key(uid.as_str()) => {
                 actions.push(TaskSyncAction::Delete {
