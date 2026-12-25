@@ -282,6 +282,16 @@ impl SlideAnimationBook {
     /// Record one animation, or
     /// `retime:<slide>:<object>:<start-ms>:<duration-ms>`.
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
+        // Transactional: run on a candidate clone and swap
+        // in only on success, so a record or step refused by
+        // book-level validation leaves the book unchanged
+        // instead of sticking the pushed/updated entry.
+        let mut candidate = self.clone();
+        let lines = candidate.apply_record_candidate(spec)?;
+        *self = candidate;
+        Ok(lines)
+    }
+    fn apply_record_candidate(&mut self, spec: &str) -> Result<Vec<String>, String> {
         let spec = spec.trim();
         if let Some(rest) = spec.strip_prefix("retime:") {
             let parts: Vec<&str> = rest.split(':').collect();
@@ -605,6 +615,62 @@ mod tests {
         assert!(
             SlideAnimationBook::parse_spec("password=x", "3", "1|A|fade|on-click|0|100|1").is_err()
         );
+    }
+    #[test]
+    fn refused_animation_record_on_padded_deck_leaves_book_unchanged() {
+        let mut book = SlideAnimationBook::demo();
+        book.deck = " Q1 Review ".into();
+        let before = book.clone();
+        assert!(book.apply_record("3|Footer|fade|on-click|0|400|1").is_err());
+        assert_eq!(book, before, "refused record must not stick");
+    }
+    #[test]
+    fn refused_animation_record_on_excess_slide_count_leaves_book_unchanged() {
+        let mut book = SlideAnimationBook::demo();
+        book.slide_count = MAX_SLIDE + 1;
+        let before = book.clone();
+        assert!(book.apply_record("3|Footer|fade|on-click|0|400|1").is_err());
+        assert_eq!(book, before, "refused record must not stick");
+    }
+    #[test]
+    fn refused_animation_record_on_secret_deck_leaves_book_unchanged() {
+        let mut book = SlideAnimationBook::demo();
+        book.deck = "password=x".into();
+        let before = book.clone();
+        assert!(book.apply_record("3|Footer|fade|on-click|0|400|1").is_err());
+        assert_eq!(book, before, "refused record must not stick");
+    }
+    #[test]
+    fn refused_animation_record_on_invalid_existing_entry_leaves_book_unchanged() {
+        let mut book = SlideAnimationBook::demo();
+        book.animations[0].effect = "bogus".into();
+        let before = book.clone();
+        assert!(book.apply_record("3|Footer|fade|on-click|0|400|1").is_err());
+        assert_eq!(book, before, "refused record must not stick");
+    }
+    #[test]
+    fn refused_animation_retime_on_padded_deck_leaves_book_unchanged() {
+        let mut book = SlideAnimationBook::demo();
+        book.deck = " Q1 Review ".into();
+        let before = book.clone();
+        assert!(book.apply_record("retime:2:Logo:0:900").is_err());
+        assert_eq!(book, before, "refused retime step must not stick");
+    }
+    #[test]
+    fn refused_animation_retime_on_excess_slide_count_leaves_book_unchanged() {
+        let mut book = SlideAnimationBook::demo();
+        book.slide_count = MAX_SLIDE + 1;
+        let before = book.clone();
+        assert!(book.apply_record("retime:2:Logo:0:900").is_err());
+        assert_eq!(book, before, "refused retime step must not stick");
+    }
+    #[test]
+    fn refused_animation_retime_on_invalid_existing_entry_leaves_book_unchanged() {
+        let mut book = SlideAnimationBook::demo();
+        book.animations[0].effect = "bogus".into();
+        let before = book.clone();
+        assert!(book.apply_record("retime:2:Logo:0:900").is_err());
+        assert_eq!(book, before, "refused retime step must not stick");
     }
     #[test]
     fn encode_decode_corrupt_and_persistence_0600() {
