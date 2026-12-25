@@ -862,8 +862,11 @@ fn plist_non_element_tail(rest: &str) -> Option<Option<&str>> {
 /// sections contribute their content literally (no entity
 /// decoding, and a `</string>` spelled inside one does not end
 /// the entry — some plist writers emit CDATA for filenames
-/// containing `&` or `<`); comments and processing
-/// instructions contribute nothing; other text is
+/// containing `&` or `<`); comments, processing
+/// instructions, and conditional sections spelled inside the
+/// entry (where conditional sections cannot legally appear)
+/// contribute nothing, so a `</string>` inside one does not
+/// end the entry either; other text is
 /// entity-unescaped, expanding the DOCTYPE internal entities
 /// in `entities` under the shared `expansion` budgets. An
 /// entry whose expansion exceeds its budget comes back empty
@@ -901,6 +904,16 @@ fn plist_string_content<'a>(
                 out.push_str(&cdata[..end]);
             }
             rest = &cdata[end + "]]>".len()..];
+            continue;
+        }
+        // A conditional section inside the entry is likewise
+        // not character data (see the top-array search): step
+        // over it whole, contributing nothing like a comment,
+        // so a `</string>` spelled inside one does not end the
+        // entry and the fake entry after it is not harvested.
+        if rest.starts_with("<![") {
+            let len = plist_bracket_section_len(rest)?;
+            rest = &rest[len..];
             continue;
         }
         match plist_non_element_tail(rest) {
