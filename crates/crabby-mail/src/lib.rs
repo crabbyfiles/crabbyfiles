@@ -6576,71 +6576,127 @@ fn parse_content_type(raw: &str) -> (String, Vec<(String, String)>) {
         }
         raw_params.push((key, value.chars().take(4096).collect()));
     }
-    // RFC 2231 folding.
-    let mut params: Vec<(String, String)> = Vec::new();
-    let push_param = |params: &mut Vec<(String, String)>, k: String, v: String| {
-        if params.len() < 32 && !params.iter().any(|(ek, _)| *ek == k) {
-            params.push((k, v));
-        }
-    };
-    for (key, value) in &raw_params {
-        if let Some(base) = key.strip_suffix('*') {
-            if !base.contains('*') {
-                push_param(&mut params, base.to_string(), decode_rfc2231_value(value));
-            }
-        } else if !key.contains('*') {
-            push_param(&mut params, key.clone(), value.clone());
-        }
-    }
-    // Continuations: base*0[*], base*1[*], ... in order.
-    let mut bases: Vec<String> = Vec::new();
-    for (key, _) in &raw_params {
-        if let Some((base, rest)) = key.split_once('*') {
-            if rest
-                .trim_end_matches('*')
-                .chars()
-                .all(|c| c.is_ascii_digit())
-                && !rest.is_empty()
-                && !bases.iter().any(|b| b == base)
-            {
-                bases.push(base.to_string());
-            }
-        }
-    }
-    for base in bases {
-        if params.iter().any(|(k, _)| *k == base) {
-            continue;
-        }
-        let mut joined = String::new();
-        let mut charset = "utf-8".to_string();
-        for i in 0..16 {
-            let plain = format!("{base}*{i}");
-            let encoded = format!("{base}*{i}*");
-            if let Some((_, v)) = raw_params.iter().find(|(k, _)| *k == encoded) {
-                if i == 0 {
-                    // charset'lang'percent-encoded
-                    let mut split = v.splitn(3, '\'');
-                    if let (Some(cs), Some(_lang), Some(rest)) =
-                        (split.next(), split.next(), split.next())
-                    {
-                        charset = cs.to_string();
-                        joined.push_str(&percent_decode_bytes(rest));
-                        continue;
+    // RFC 2231 folding, with duplicate parameters refused
+    // whole, never read first-wins (the same policy as
+    // duplicate singleton headers in `get_header`):
+    // `boundary=AAA; boundary=BBB` names no value another
+    // reader would agree on, and a reader that takes the
+    // last copy splits/decodes/names differently — how an
+    // attachment hides from one reader and appears in
+    // another. The one legitimate pairing is plain + RFC
+    // 2231 extended/continuation fallback, where the
+    // extended form wins in either order. Two extended
+    // forms, or a repeated continuation segment, conflict
+    // and are refused even when the copies agree.
+    // Classify each raw key: (base, form, segment) with
+    // form 0 = plain, 1 = single extended `base*`,
+    // 2 = continuation segment `base*N[*]`. Anything else
+    // with a '*' is not a parameter form we honour.
+    let classify = |key: &str| -> Option<(String, u8, Option<usize>)> {
+        match key.split_once('*') {
+            None => Some((key.to_string(), 0, None)),
+            Some((base, rest)) if !base.is_empty() => {
+                if rest.is_empty() {
+                    Some((base.to_string(), 1, None))
+                } else {
+                    let digits = rest.strip_suffix('*').unwrap_or(rest);
+                    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                        digits
+                            .parse::<usize>()
+                            .ok()
+                            .map(|n| (base.to_string(), 2, Some(n)))
+                    } else {
+                        None
                     }
                 }
-                joined.push_str(&percent_decode_bytes(v));
-            } else if let Some((_, v)) = raw_params.iter().find(|(k, _)| *k == plain) {
-                joined.push_str(v);
-            } else {
-                break;
             }
+            _ => None,
         }
-        if !joined.is_empty() {
-            // `joined` may hold raw bytes smuggled as chars
-            // 0-255 from percent decoding; reinterpret them.
-            let bytes: Vec<u8> = joined.chars().map(|c| (c as u32).min(255) as u8).collect();
-            push_param(&mut params, base, decode_charset(&bytes, &charset));
+    };
+    let mut seen: Vec<(String, u8, Option<usize>)> = Vec::new();
+    let mut poisoned: Vec<String> = Vec::new();
+    for (key, _) in &raw_params {
+        let Some(class) = classify(key) else { continue };
+        // A repeated form (plain, extended, or one
+        // continuation segment in either encoding) poisons
+        // the whole parameter name.
+        if seen.contains(&class) && !poisoned.contains(&class.0) {
+            poisoned.push(class.0.clone());
         }
+        seen.push(class);
+    }
+    // Single-extended beside a continuation is two extended
+    // forms claiming one name: poisoned too.
+    for (base, form, _) in &seen {
+        if *form == 1
+            && seen.iter().any(|(b, f, _)| b == base && *f == 2)
+            && !poisoned.contains(base)
+        {
+            poisoned.push(base.clone());
+        }
+    }
+    let mut params: Vec<(String, String)> = Vec::new();
+    for (key, value) in &raw_params {
+        let Some((base, form, _)) = classify(key) else {
+            continue;
+        };
+        if poisoned.contains(&base) || params.len() >= 32 || params.iter().any(|(k, _)| *k == base)
+        {
+            continue;
+        }
+        // Only the winning form emits; a plain copy beside an
+        // extended form is fallback data, not the value.
+        let winning = if seen.iter().any(|(b, f, _)| *b == base && *f == 2) {
+            2
+        } else if seen.iter().any(|(b, f, _)| *b == base && *f == 1) {
+            1
+        } else {
+            0
+        };
+        if form != winning {
+            continue;
+        }
+        let value = match form {
+            0 => value.clone(),
+            1 => decode_rfc2231_value(value),
+            _ => {
+                // Continuations: base*0[*], base*1[*], ... in
+                // order, stopping at the first gap.
+                let mut joined = String::new();
+                let mut charset = "utf-8".to_string();
+                for i in 0..16 {
+                    let plain = format!("{base}*{i}");
+                    let encoded = format!("{base}*{i}*");
+                    if let Some((_, v)) = raw_params.iter().find(|(k, _)| *k == encoded) {
+                        if i == 0 {
+                            // charset'lang'percent-encoded
+                            let mut split = v.splitn(3, '\'');
+                            if let (Some(cs), Some(_lang), Some(rest)) =
+                                (split.next(), split.next(), split.next())
+                            {
+                                charset = cs.to_string();
+                                joined.push_str(&percent_decode_bytes(rest));
+                                continue;
+                            }
+                        }
+                        joined.push_str(&percent_decode_bytes(v));
+                    } else if let Some((_, v)) = raw_params.iter().find(|(k, _)| *k == plain) {
+                        joined.push_str(v);
+                    } else {
+                        break;
+                    }
+                }
+                if joined.is_empty() {
+                    continue;
+                }
+                // `joined` may hold raw bytes smuggled as
+                // chars 0-255 from percent decoding;
+                // reinterpret them.
+                let bytes: Vec<u8> = joined.chars().map(|c| (c as u32).min(255) as u8).collect();
+                decode_charset(&bytes, &charset)
+            }
+        };
+        params.push((base, value));
     }
     (main, params)
 }
@@ -13332,6 +13388,123 @@ mod address_list_corpus_912_tests {
         let (main, params) = parse_content_type(r"text/plain (a\)) ; charset=utf-8");
         assert_eq!(main, "text/plain");
         assert_eq!(params, [("charset".to_string(), "utf-8".to_string())]);
+    }
+
+    /// Duplicate MIME parameters must not read first-wins:
+    /// `boundary=AAA; boundary=BBB` (likewise `charset`,
+    /// `filename`) names no value another reader would agree
+    /// on — parsers that take the last copy split/decode/name
+    /// differently, which is how an attachment hides from one
+    /// reader and appears in another. Same refusal policy as
+    /// duplicate singleton headers (`get_header`): the
+    /// duplicated name is dropped whole, in either order, even
+    /// when the copies agree. The one legitimate pairing,
+    /// plain + RFC 2231 extended/continuation fallback, is
+    /// not a duplicate: the extended form wins in either
+    /// order. Two extended forms, or a repeated continuation
+    /// segment, conflict and are refused.
+    #[test]
+    fn duplicate_mime_parameters_refused_not_first_wins() {
+        let get = |raw: &str, name: &str| {
+            let (_, params) = parse_content_type(raw);
+            param(&params, name).map(str::to_string)
+        };
+        // Duplicate boundary/charset/filename: refused whole.
+        assert_eq!(
+            get("multipart/mixed; boundary=AAA; boundary=BBB", "boundary"),
+            None
+        );
+        assert_eq!(
+            get("multipart/mixed; boundary=BBB; boundary=AAA", "boundary"),
+            None
+        );
+        assert_eq!(
+            get("multipart/mixed; boundary=AAA; boundary=AAA", "boundary"),
+            None
+        );
+        assert_eq!(
+            get("text/plain; charset=utf-8; charset=iso-8859-1", "charset"),
+            None
+        );
+        assert_eq!(
+            get(
+                "attachment; filename=safe.txt; filename=evil.exe",
+                "filename"
+            ),
+            None
+        );
+        // Case-insensitive name, quoted or not: still duplicate.
+        assert_eq!(
+            get(
+                "multipart/mixed; Boundary=\"AAA\"; boundary=BBB",
+                "boundary"
+            ),
+            None
+        );
+        // Distinct parameters and single copies are unaffected.
+        assert_eq!(
+            get("multipart/mixed; boundary=AAA; charset=utf-8", "boundary"),
+            Some("AAA".to_string())
+        );
+        assert_eq!(
+            get("text/plain; charset=utf-8", "charset"),
+            Some("utf-8".to_string())
+        );
+        // Plain + extended fallback: extended wins either order.
+        assert_eq!(
+            get(
+                "attachment; filename=plain.txt; filename*=utf-8''%E2%82%AC.txt",
+                "filename"
+            ),
+            Some("\u{20ac}.txt".to_string())
+        );
+        assert_eq!(
+            get(
+                "attachment; filename*=utf-8''%E2%82%AC.txt; filename=plain.txt",
+                "filename"
+            ),
+            Some("\u{20ac}.txt".to_string())
+        );
+        // Plain + continuation fallback: continuation wins.
+        assert_eq!(
+            get(
+                "attachment; filename=plain.txt; filename*0*=utf-8''%E2%82%AC; filename*1*=.txt",
+                "filename"
+            ),
+            Some("\u{20ac}.txt".to_string())
+        );
+        // Repeated continuation segment, plain/encoded segment
+        // clash, and single-extended vs continuation: refused.
+        assert_eq!(
+            get(
+                "attachment; filename*0=a; filename*0=b; filename*1=.txt",
+                "filename"
+            ),
+            None
+        );
+        assert_eq!(
+            get(
+                "attachment; filename*0=a; filename*0*=utf-8''b; filename*1=.txt",
+                "filename"
+            ),
+            None
+        );
+        assert_eq!(
+            get(
+                "attachment; filename*=utf-8''a.txt; filename*0=b.txt",
+                "filename"
+            ),
+            None
+        );
+        // End to end: a duplicated boundary splits nothing —
+        // no fabricated parts/attachments from either copy.
+        let raw = "From: a@example.com\r\nContent-Type: multipart/mixed; boundary=AAA; boundary=BBB\r\n\r\n--AAA\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=x.pdf\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n--AAA--\r\n";
+        let parsed = parse_mime_message(raw);
+        assert!(
+            parsed.attachments.is_empty(),
+            "duplicate boundary fabricated attachments: {:?}",
+            parsed.attachments.len()
+        );
     }
 
     /// Issue #912 follow-up: an unterminated domain literal
