@@ -8,10 +8,19 @@
 //!   crabby-devmgr --render out.png   (headless screenshot)
 //!   crabby-devmgr --once [--json] [--search q] [--category name]
 //! Env equivalents: CRABBY_DEVMGR_THEME, CRABBY_DEVMGR_RENDER.
+//!
+//! Mode matrix (conflicts are usage errors, exit 2; see
+//! `validate_modes`): exactly one of GUI / --render / --once-family
+//! (--once, --json, --export) / --help. --json and --export conflict
+//! with each other. --theme/--locale apply only to GUI/--render.
+//! --search/--category/--problems apply to GUI/--render/--once-family.
+//! CRABBY_DEVMGR_RENDER selects render mode (empty/non-UTF-8 is an
+//! error, never a GUI fall-through); CRABBY_DEVMGR_THEME is validated
+//! where a theme applies and no --theme overrides it.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crabby_devmgr::*;
 use crabby_suite_ui::chrome as suite;
@@ -29,6 +38,434 @@ fn row_h() -> f32 {
 /// Density-scaled (was const 38.0 at 100%).
 fn cat_row_h() -> f32 {
     38.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+}
+
+// ---------- safety helpers (pure, unit-tested) ----------
+
+/// Confirmation dialog lifetime; after this the pending action is
+/// cancelled without calling the executor.
+const CONFIRM_TTL: Duration = Duration::from_secs(120);
+/// Confirm clicks/Enter inside this window after the dialog opens
+/// are ignored (a click/keystroke already in flight must not confirm
+/// a dialog the user has not seen yet).
+const CONFIRM_DEBOUNCE: Duration = Duration::from_millis(400);
+/// Undo-arm lifetime; an expired arm re-arms on the next Ctrl+Z
+/// instead of executing.
+const UNDO_ARM_TTL: Duration = Duration::from_secs(30);
+/// GUI search caps (mirrors the library matcher bound).
+const SEARCH_MAX_BYTES: usize = 512;
+const SEARCH_MAX_TOKENS: usize = 16;
+/// Smallest window in which the 480x260 confirmation dialog (plus
+/// margin) is fully visible; confirming below this is refused.
+const DIALOG_MIN_W: f32 = 520.0;
+const DIALOG_MIN_H: f32 = 320.0;
+
+/// Strip terminal/GUI injection characters (controls incl. ESC and
+/// newline, bidi overrides, zero-width/invisible format chars) and
+/// cap length in chars. Used for every untrusted string that reaches
+/// stdout, stderr, the status line or the confirmation dialog.
+fn sanitize_terminal(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+                        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+                        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                        | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+                        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+                        | '\u{e0100}'..='\u{e01ef}' | '\u{fdd0}'..='\u{fdef}'
+                        | '\u{fff0}'..='\u{fff8}'
+                )
+        })
+        .take(max_chars)
+        .collect()
+}
+
+/// Whether `query` is inside the GUI search caps.
+fn search_within_caps(query: &str) -> bool {
+    query.len() <= SEARCH_MAX_BYTES && query.split_whitespace().count() <= SEARCH_MAX_TOKENS
+}
+
+/// Candidate query after appending typed text (control/invisible
+/// chars dropped), or `Err(())` when the result would exceed the
+/// caps -- the caller refuses the input and says so, rather than
+/// silently truncating the search.
+fn search_candidate(query: &str, add: &str) -> Result<String, ()> {
+    let add = sanitize_terminal(add, SEARCH_MAX_BYTES);
+    if add.is_empty() {
+        return Ok(query.to_string());
+    }
+    let cand = format!("{query}{add}");
+    if search_within_caps(&cand) {
+        Ok(cand)
+    } else {
+        Err(())
+    }
+}
+
+/// (total, working, no_driver, disabled, unknown); the four status
+/// counts always sum to the total.
+fn status_counts(devices: &[Device]) -> (usize, usize, usize, usize, usize) {
+    let mut c = (devices.len(), 0, 0, 0, 0);
+    for d in devices {
+        match d.status {
+            Status::Working => c.1 += 1,
+            Status::NoDriver => c.2 += 1,
+            Status::Disabled => c.3 += 1,
+            Status::Unknown => c.4 += 1,
+        }
+    }
+    c
+}
+
+fn count_label(
+    visible: usize,
+    total: usize,
+    category: Option<Category>,
+    problems_only: bool,
+) -> String {
+    let mut label = format!("{visible} of {total} devices");
+    if let Some(c) = category {
+        label.push_str(&format!(" in {}", c.label()));
+    }
+    if problems_only {
+        label.push_str(" \u{b7} problems only");
+    }
+    label
+}
+
+/// Effective UID from `/proc/self/status` text: the `Uid:` line is
+/// real, effective, saved, fs -- the effective field decides what
+/// the process may actually do (a setuid/dropped-privilege process
+/// must not be labelled by its real UID).
+fn parse_effective_uid(status: &str) -> Option<u32> {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            return rest.split_whitespace().nth(1)?.parse().ok();
+        }
+    }
+    None
+}
+
+/// Identity snapshot a confirmation was issued for. Any change to
+/// these fields before confirming cancels the action: the user
+/// confirmed a specific device in a specific state, not whatever
+/// later occupies the id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DeviceSnapshot {
+    id: String,
+    name: String,
+    location: String,
+    bus: String,
+    status: Status,
+    driver: Option<String>,
+}
+
+impl DeviceSnapshot {
+    fn of(d: &Device) -> Self {
+        Self {
+            id: d.id.clone(),
+            name: d.name.clone(),
+            location: d.location.clone(),
+            bus: d.bus.clone(),
+            status: d.status,
+            driver: d.driver.clone(),
+        }
+    }
+    fn matches(&self, d: &Device) -> bool {
+        *self == Self::of(d)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ConfirmState {
+    action: Action,
+    snapshot: DeviceSnapshot,
+    opened_at: Instant,
+    deadline: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConfirmDecision {
+    Execute,
+    /// Too soon after opening; keep the dialog, do nothing.
+    IgnoreDebounce,
+    /// Window too small to show the dialog; keep it, do nothing.
+    RefuseTooSmall,
+    /// Deadline passed; cancel without executing.
+    CancelExpired,
+    /// Device changed/gone since the dialog opened; cancel.
+    CancelMismatch,
+    /// Preflight now refuses (permission/platform/can_perform); cancel.
+    CancelBlocked,
+}
+
+fn confirm_decision(
+    state: &ConfirmState,
+    now: Instant,
+    w: f32,
+    h: f32,
+    current: Option<&Device>,
+    blocked: bool,
+) -> ConfirmDecision {
+    if now >= state.deadline {
+        return ConfirmDecision::CancelExpired;
+    }
+    if now < state.opened_at + CONFIRM_DEBOUNCE {
+        return ConfirmDecision::IgnoreDebounce;
+    }
+    if w < DIALOG_MIN_W || h < DIALOG_MIN_H {
+        return ConfirmDecision::RefuseTooSmall;
+    }
+    match current {
+        Some(d) if state.snapshot.matches(d) => {}
+        _ => return ConfirmDecision::CancelMismatch,
+    }
+    if blocked {
+        return ConfirmDecision::CancelBlocked;
+    }
+    ConfirmDecision::Execute
+}
+
+/// What an armed undo would act on, mirrored from the actions this
+/// window performed (the library exposes no undo-target accessor).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UndoTarget {
+    id: Option<String>,
+    name: String,
+}
+
+#[derive(Clone, Debug)]
+struct UndoArm {
+    target: UndoTarget,
+    deadline: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UndoDecision {
+    /// No live arm: arm now and warn, do not execute.
+    Arm,
+    /// Arm expired or aimed at a different target: re-arm and warn
+    /// again, do not execute.
+    Rearm,
+    Execute,
+}
+
+fn undo_decision(
+    arm: Option<&UndoArm>,
+    target: &UndoTarget,
+    now: Instant,
+    needs_confirmation: bool,
+) -> UndoDecision {
+    if !needs_confirmation {
+        return UndoDecision::Execute;
+    }
+    match arm {
+        Some(a) if now < a.deadline && a.target == *target => UndoDecision::Execute,
+        Some(_) => UndoDecision::Rearm,
+        None => UndoDecision::Arm,
+    }
+}
+
+/// Selection after a filter/refresh/action change: keep it when
+/// still visible, else first visible, else none; scroll clamped so
+/// a full page is shown when possible.
+fn reconciled_selection(
+    selected: Option<&str>,
+    visible_ids: &[String],
+    scroll: usize,
+    page: usize,
+) -> (Option<String>, usize) {
+    let sel = match selected {
+        Some(id) if visible_ids.iter().any(|v| v == id) => Some(id.to_string()),
+        _ => visible_ids.first().cloned(),
+    };
+    let max_scroll = visible_ids.len().saturating_sub(page.max(1));
+    (sel, scroll.min(max_scroll))
+}
+
+/// Why `action` cannot run on `dev` right now, checked *before* any
+/// confirmation dialog: platform/update unavailability, then
+/// permission, then per-device applicability. `platform_block` is
+/// the cfg-derived reason (macOS/other: actions unimplemented;
+/// UpdateDriver: no driver store on any platform).
+fn action_block_reason_with(
+    dev: &Device,
+    action: Action,
+    permission: Permission,
+    platform_block: Option<String>,
+) -> Option<String> {
+    if action != Action::Rescan {
+        if let Err(reason) = can_perform(dev, action) {
+            return Some(sanitize_terminal(&reason, 256));
+        }
+    }
+    if let Some(reason) = platform_block {
+        return Some(reason);
+    }
+    let needed = action.required_permission();
+    if permission < needed {
+        return Some(format!(
+            "{} needs {} permission; you are {}.",
+            action.label(),
+            needed.label(),
+            permission.label()
+        ));
+    }
+    None
+}
+
+fn platform_block_reason(dev: &Device, action: Action) -> Option<String> {
+    if action == Action::UpdateDriver {
+        // Honest per-device wording from the diagnosis (not
+        // applicable vs no driver store); never confirmable.
+        return Some(sanitize_terminal(&diagnose(dev).driver_update.summary, 256));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Some("Device actions are not implemented on macOS (read-only enumeration).".into())
+    }
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    {
+        Some(platform_note().into())
+    }
+    #[cfg(any(target_os = "linux", windows))]
+    {
+        None
+    }
+}
+
+fn action_block_reason(dev: &Device, action: Action, permission: Permission) -> Option<String> {
+    action_block_reason_with(dev, action, permission, platform_block_reason(dev, action))
+}
+
+/// Export completion status: says *all* devices (the export ignores
+/// the current filter) and the destination, sanitized; a failed
+/// parent-directory fsync is reported, not hidden.
+fn export_status(count: usize, dest: &str, dir_sync_error: Option<&str>) -> String {
+    let dest = sanitize_terminal(dest, 256);
+    match dir_sync_error {
+        None => format!("Exported all {count} devices to {dest}"),
+        Some(e) => format!(
+            "Exported all {count} devices to {dest}, but syncing its directory failed: {}",
+            sanitize_terminal(e, 160)
+        ),
+    }
+}
+
+/// One `--once` table row; name/driver are untrusted enumeration
+/// text and must not inject terminal escapes or extra lines.
+fn once_line(dev: &Device) -> String {
+    format!(
+        "  {:<52} {:<14} driver: {}",
+        sanitize_terminal(&dev.name, 52),
+        dev.status.short_label(),
+        sanitize_terminal(dev.driver.as_deref().unwrap_or("none"), 64)
+    )
+}
+
+fn render_success_line(path: &str, w: u32, h: u32) -> String {
+    format!("rendered {} ({w}x{h})", sanitize_terminal(path, 256))
+}
+
+// ---------- CLI/env mode validation ----------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Mode {
+    Help,
+    Once,
+    Render(String),
+    Gui,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResolvedModes {
+    mode: Mode,
+    /// Theme from --theme / CRABBY_DEVMGR_THEME, if either supplied
+    /// one (prefs/default are the caller's fallback).
+    theme: Option<ThemeChoice>,
+}
+
+/// Validate CLI + env mode selection. `env_render`/`env_theme` are
+/// `None` when unset and `Some(Err(()))` when set but non-UTF-8.
+/// Error strings name flags/variables only -- a supplied value is
+/// never echoed. Matrix: see the crate docs at the top of this file.
+fn validate_modes(
+    args: &Args,
+    env_render: Option<Result<String, ()>>,
+    env_theme: Option<Result<String, ()>>,
+) -> Result<ResolvedModes, String> {
+    // A set-but-empty/non-UTF-8 render variable is a broken mode
+    // selection, never a silent GUI fall-through -- even when a CLI
+    // mode would also conflict with it.
+    let env_render_path = match &env_render {
+        None => None,
+        Some(Ok(p)) if !p.is_empty() => Some(p.clone()),
+        Some(_) => return Err("CRABBY_DEVMGR_RENDER is set but empty or not valid UTF-8".into()),
+    };
+    if let Some(p) = &args.render {
+        if p.is_empty() {
+            return Err("--render needs a non-empty path".into());
+        }
+    }
+    let render = args.render.clone().or(env_render_path);
+    let once_family = args.once || args.json || args.export.is_some();
+
+    if args.help {
+        if render.is_some()
+            || once_family
+            || args.theme.is_some()
+            || args.locale.is_some()
+            || !args.search.is_empty()
+            || args.category.is_some()
+            || args.problems_only
+        {
+            return Err("--help cannot be combined with other options".into());
+        }
+        return Ok(ResolvedModes {
+            mode: Mode::Help,
+            theme: None,
+        });
+    }
+    if render.is_some() && once_family {
+        return Err("--render cannot be combined with --once, --json or --export".into());
+    }
+    if args.json && args.export.is_some() {
+        return Err("--export cannot be combined with --json".into());
+    }
+    if once_family && (args.theme.is_some() || args.locale.is_some()) {
+        return Err("--theme and --locale do not apply to --once, --json or --export".into());
+    }
+    if once_family {
+        // Env theme is ambient configuration for a mode that has no
+        // theme; it is neither applied nor validated here.
+        return Ok(ResolvedModes {
+            mode: Mode::Once,
+            theme: None,
+        });
+    }
+    // GUI or render: a theme applies. --theme wins; a supplied env
+    // theme that would be used must be valid, not silently ignored.
+    let theme =
+        match (args.theme, &env_theme) {
+            (Some(t), _) => Some(t),
+            (None, None) => None,
+            (None, Some(Ok(v))) => Some(parse_theme(v).ok_or(
+                "CRABBY_DEVMGR_THEME is not a valid theme (expected light, dark or glass)",
+            )?),
+            (None, Some(Err(()))) => return Err("CRABBY_DEVMGR_THEME is not valid UTF-8".into()),
+        };
+    Ok(ResolvedModes {
+        mode: match render {
+            Some(path) => Mode::Render(path),
+            None => Mode::Gui,
+        },
+        theme,
+    })
 }
 
 // ---------- text (same glyph-cache approach as the explorer/shell) ----------
@@ -142,33 +579,57 @@ struct App {
     query: String,
     selected: Option<String>,
     scroll: usize,
+    /// Last known list page size, for scroll clamping on reconcile.
+    page: usize,
     hover: Point,
     status: String,
-    confirm: Option<(String, Action)>,
-    undo_armed: bool,
+    confirm: Option<ConfirmState>,
+    undo_arm: Option<UndoArm>,
+    /// Mirror of this window's undoable actions, newest last, so an
+    /// armed undo can name its target.
+    undo_targets: Vec<UndoTarget>,
     permission: Permission,
+    /// Honest header label for `permission` (effective UID where
+    /// known, "elevation undetected" where not).
+    permission_note: String,
     locale: Locale,
     problems_only: bool,
 }
 
-fn local_permission() -> Permission {
-    // Root on Linux may uninstall; everyone else is an operator and the
-    // agent API will honestly refuse admin actions.
+/// Local permission from the *effective* UID on Linux (the only
+/// platform with a std-only source: `/proc/self/status`). No
+/// platform/foundation helper exposes euid, so elsewhere this fails
+/// closed to Operator and labels itself undetected rather than
+/// guessing administrator.
+fn local_permission() -> (Permission, String) {
     #[cfg(target_os = "linux")]
     {
-        if let Ok(status) =
-            read_bounded_text(std::path::Path::new("/proc/self/status"), 64 * 1024).ok_or(())
+        if let Some(status) =
+            read_bounded_text(std::path::Path::new("/proc/self/status"), 64 * 1024)
         {
-            for line in status.lines() {
-                if let Some(rest) = line.strip_prefix("Uid:") {
-                    if rest.split_whitespace().next() == Some("0") {
-                        return Permission::Admin;
-                    }
-                }
+            if let Some(euid) = parse_effective_uid(&status) {
+                return if euid == 0 {
+                    (Permission::Admin, "administrator (effective UID 0)".into())
+                } else {
+                    (
+                        Permission::Operator,
+                        format!("operator (effective UID {euid})"),
+                    )
+                };
             }
         }
+        (
+            Permission::Operator,
+            "operator (effective UID unknown)".into(),
+        )
     }
-    Permission::Operator
+    #[cfg(not(target_os = "linux"))]
+    {
+        (
+            Permission::Operator,
+            "operator (elevation undetected)".into(),
+        )
+    }
 }
 
 impl App {
@@ -179,6 +640,19 @@ impl App {
         locale: Locale,
         problems_only: bool,
     ) -> Self {
+        let (permission, permission_note) = local_permission();
+        // An over-cap initial query (CLI/prefs) is refused whole,
+        // not silently truncated into a different search.
+        let (query, status) = if search_within_caps(&query) {
+            (query, platform_note().to_string())
+        } else {
+            (
+                String::new(),
+                format!(
+                    "Search refused: over {SEARCH_MAX_BYTES} bytes or {SEARCH_MAX_TOKENS} words."
+                ),
+            )
+        };
         let mut app = Self {
             theme,
             mgr: DeviceManager::system(),
@@ -186,11 +660,14 @@ impl App {
             query,
             selected: None,
             scroll: 0,
+            page: 10,
             hover: Point::new(-100.0, -100.0),
-            status: platform_note().into(),
+            status,
             confirm: None,
-            undo_armed: false,
-            permission: local_permission(),
+            undo_arm: None,
+            undo_targets: Vec::new(),
+            permission,
+            permission_note,
             locale,
             problems_only,
         };
@@ -208,10 +685,50 @@ impl App {
             .filter(|d| !self.problems_only || is_problem(d))
             .collect()
     }
+    /// Any status change disarms a pending undo confirmation: the
+    /// warning the user armed against is no longer what is on
+    /// screen. Status text is sanitized/capped centrally.
+    fn set_status(&mut self, status: String) {
+        self.disarm_undo();
+        self.status = sanitize_terminal(&status, 512);
+    }
+    fn disarm_undo(&mut self) {
+        if self.undo_arm.take().is_some() && self.status.contains("Press Ctrl+Z again") {
+            self.status = "Undo confirmation cancelled.".into();
+        }
+    }
+    /// Selection reconcile after search/category/problems/refresh/
+    /// action/undo changes: visible-or-first-visible-or-none, any
+    /// pending confirmation/arm cleared, scroll clamped.
+    fn reconcile_selection(&mut self) {
+        self.confirm = None;
+        self.disarm_undo();
+        let ids: Vec<String> = self.visible().iter().map(|d| d.id.clone()).collect();
+        let (sel, scroll) =
+            reconciled_selection(self.selected.as_deref(), &ids, self.scroll, self.page);
+        self.selected = sel;
+        self.scroll = scroll;
+    }
+    /// Deadline housekeeping, run every event-loop tick: an expired
+    /// confirmation cancels (no executor call) and an expired undo
+    /// arm clears so the next Ctrl+Z re-arms instead of executing.
+    fn expire_pending(&mut self, now: Instant) {
+        if self.confirm.as_ref().is_some_and(|c| now >= c.deadline) {
+            self.confirm = None;
+            self.set_status(
+                "Confirmation expired; nothing was done. Request the action again.".into(),
+            );
+        }
+        if self.undo_arm.as_ref().is_some_and(|a| now >= a.deadline) {
+            self.undo_arm = None;
+            self.status = "Undo confirmation expired. Press Ctrl+Z to re-arm.".into();
+        }
+    }
     fn toggle_problems(&mut self) {
         self.problems_only = !self.problems_only;
         self.scroll = 0;
-        self.status = if self.problems_only {
+        self.reconcile_selection();
+        let status = if self.problems_only {
             format!(
                 "{}: {} devices need attention. Ctrl+P shows all.",
                 self.locale.tr("problems_only"),
@@ -220,29 +737,26 @@ impl App {
         } else {
             "Showing all devices.".into()
         };
-        if self
-            .selected_device()
-            .map_or(true, |d| self.problems_only && !is_problem(d))
-        {
-            self.selected = self.visible().first().map(|d| d.id.clone());
-        }
+        self.set_status(status);
         self.save_prefs();
     }
     fn export_inventory(&mut self) {
         // Never clobber: create_new with a numeric suffix, 0600 on Unix
         // (inventory carries device ids/locations), no symlink following.
+        // Exports *all* devices, ignoring the current filter; the
+        // status line says so.
         let Some(dir) = std::env::var_os("HOME")
             .map(std::path::PathBuf::from)
             .filter(|p| p.is_absolute())
         else {
-            self.status = "Export failed: HOME is not an absolute path".into();
+            self.set_status("Export failed: HOME is not an absolute path".into());
             return;
         };
+        let count = self.mgr.devices().len();
         let body = export_csv(self.mgr.devices());
-        let mut result = Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "export name exhausted",
-        ));
+        let mut result: Result<(std::path::PathBuf, Option<String>), std::io::Error> = Err(
+            std::io::Error::new(std::io::ErrorKind::AlreadyExists, "export name exhausted"),
+        );
         for n in 0..100u32 {
             let name = if n == 0 {
                 "devmgr-inventory.csv".to_string()
@@ -263,7 +777,19 @@ impl App {
                     result = f
                         .write_all(body.as_bytes())
                         .and_then(|()| f.sync_all())
-                        .map(|()| path.clone());
+                        .map(|()| {
+                            // Fsync the parent directory too, or the
+                            // new directory entry itself may not
+                            // survive a crash (unix).
+                            #[cfg(unix)]
+                            let dir_sync_error = std::fs::File::open(&dir)
+                                .and_then(|d| d.sync_all())
+                                .err()
+                                .map(|e| e.to_string());
+                            #[cfg(not(unix))]
+                            let dir_sync_error: Option<String> = None;
+                            (path.clone(), dir_sync_error)
+                        });
                     if result.is_err() {
                         drop(f);
                         let _ = std::fs::remove_file(&path);
@@ -277,16 +803,17 @@ impl App {
                 }
             }
         }
-        self.status = match result {
-            Ok(path) => format!(
-                "Exported {} devices to {}",
-                self.mgr.devices().len(),
-                path.display()
+        let status = match result {
+            Ok((path, dir_sync_error)) => export_status(
+                count,
+                &path.display().to_string(),
+                dir_sync_error.as_deref(),
             ),
             Err(e) => format!("Export failed: {e}"),
         };
+        self.set_status(status);
     }
-    fn save_prefs(&self) {
+    fn save_prefs(&mut self) {
         let prefs = Prefs {
             theme: match self.theme.kind {
                 ThemeKind::Light => "light",
@@ -298,7 +825,9 @@ impl App {
             category: self.category,
             problems_only: self.problems_only,
         };
-        let _ = prefs.save();
+        if let Err(e) = prefs.save() {
+            self.set_status(format!("Preferences not saved: {e}"));
+        }
     }
     fn selected_device(&self) -> Option<&Device> {
         self.selected
@@ -323,23 +852,16 @@ impl App {
         // A pending confirmation describes the pre-refresh device;
         // never let it survive into changed state.
         self.confirm = None;
-        self.undo_armed = false;
+        self.disarm_undo();
         let n = self.mgr.refresh();
-        if let Some(id) = &self.selected {
-            if self.mgr.get_device(id).is_none() {
-                self.selected = None;
-                self.confirm = None;
-            }
-        }
-        if self.selected.is_none() {
-            self.select_first_interesting();
-        }
-        self.scroll = self.scroll.min(self.visible().len().saturating_sub(1));
-        self.status = format!("Refreshed: {n} devices. {}", platform_note());
+        self.reconcile_selection();
+        self.set_status(format!("Refreshed: {n} devices. {}", platform_note()));
     }
     fn move_selection(&mut self, delta: i32, page: usize) {
+        self.page = page.max(1);
         let vis = self.visible();
         if vis.is_empty() {
+            self.reconcile_selection();
             return;
         }
         let cur = self
@@ -350,38 +872,172 @@ impl App {
         let next = (cur + delta).clamp(0, vis.len() as i32 - 1) as usize;
         self.selected = Some(vis[next].id.clone());
         self.confirm = None;
-        self.undo_armed = false;
+        self.disarm_undo();
         if next < self.scroll {
             self.scroll = next;
         } else if next >= self.scroll + page {
             self.scroll = next + 1 - page;
         }
     }
+    /// Typed search input, capped: over-cap input is refused whole
+    /// with a status explanation, never silently truncated.
+    fn apply_search_text(&mut self, text: &str) {
+        match search_candidate(&self.query, text) {
+            Ok(cand) if cand != self.query => {
+                self.query = cand;
+                self.scroll = 0;
+                self.reconcile_selection();
+            }
+            // Control-only input changes nothing, but it is still an
+            // intervening keystroke for an armed undo.
+            Ok(_) => self.disarm_undo(),
+            Err(()) => self.set_status(format!(
+                "Search refused: limit is {SEARCH_MAX_BYTES} bytes / {SEARCH_MAX_TOKENS} words."
+            )),
+        }
+    }
+    fn search_backspace(&mut self) {
+        if self.query.pop().is_some() {
+            self.scroll = 0;
+            self.reconcile_selection();
+        } else {
+            self.disarm_undo();
+        }
+    }
     /// Destructive actions open the opaque confirmation dialog first;
-    /// enable/rescan run immediately through the agent API.
+    /// enable/rescan run immediately through the agent API. Every
+    /// action is preflighted (can_perform / platform / permission)
+    /// before any dialog, so a doomed action never asks to confirm.
     fn request_action(&mut self, action: Action) {
+        self.disarm_undo();
         if action == Action::Rescan {
+            // Preflight against any device record for the platform
+            // wording; with no devices, platform/permission still gate.
+            let blocked = match self.mgr.devices().first() {
+                Some(dev) => action_block_reason(dev, action, self.permission),
+                None => platform_block_reason(
+                    &Device {
+                        id: String::new(),
+                        name: String::new(),
+                        category: Category::Other,
+                        status: Status::Unknown,
+                        manufacturer: None,
+                        driver: None,
+                        bus: String::new(),
+                        location: String::new(),
+                        sysfs_path: None,
+                        properties: Vec::new(),
+                    },
+                    action,
+                )
+                .or_else(|| {
+                    (self.permission < action.required_permission()).then(|| {
+                        format!(
+                            "{} needs {} permission; you are {}.",
+                            action.label(),
+                            action.required_permission().label(),
+                            self.permission.label()
+                        )
+                    })
+                }),
+            };
+            if let Some(reason) = blocked {
+                self.set_status(reason);
+                return;
+            }
             self.run_action(None, action);
             return;
         }
         let Some(dev) = self.selected_device().cloned() else {
-            self.status = "Select a device first".into();
+            self.set_status("Select a device first".into());
             return;
         };
-        if let Err(reason) = can_perform(&dev, action) {
-            self.status = reason;
+        if let Some(reason) = action_block_reason(&dev, action, self.permission) {
+            self.set_status(reason);
             return;
         }
         if action.needs_confirmation() {
-            self.confirm = Some((dev.id.clone(), action));
+            let now = Instant::now();
+            self.confirm = Some(ConfirmState {
+                action,
+                snapshot: DeviceSnapshot::of(&dev),
+                opened_at: now,
+                deadline: now + CONFIRM_TTL,
+            });
+            self.set_status(format!(
+                "Confirm {} for {} ({}) within {} seconds.",
+                action.label(),
+                sanitize_terminal(&dev.name, 80),
+                sanitize_terminal(&dev.id, 80),
+                CONFIRM_TTL.as_secs()
+            ));
         } else {
             self.run_action(Some(dev.id), action);
         }
     }
+    /// The one confirm path (click and Enter): debounce, window
+    /// size, deadline, identity snapshot and preflight are all
+    /// re-checked here; expiry/mismatch/blocked cancel without
+    /// calling the executor.
+    fn attempt_confirm(&mut self, now: Instant, w: f32, h: f32) {
+        let Some(state) = self.confirm.clone() else {
+            return;
+        };
+        let current = self.mgr.get_device(&state.snapshot.id).cloned();
+        let blocked = current
+            .as_ref()
+            .is_some_and(|d| action_block_reason(d, state.action, self.permission).is_some());
+        match confirm_decision(&state, now, w, h, current.as_ref(), blocked) {
+            ConfirmDecision::Execute => {
+                self.confirm = None;
+                self.run_action(Some(state.snapshot.id.clone()), state.action);
+            }
+            ConfirmDecision::IgnoreDebounce => {
+                self.set_status("Confirmation ignored: too soon after the dialog opened.".into());
+            }
+            ConfirmDecision::RefuseTooSmall => {
+                self.set_status(
+                    "Window too small to show the confirmation; enlarge it, then confirm.".into(),
+                );
+            }
+            ConfirmDecision::CancelExpired => {
+                self.confirm = None;
+                self.set_status(
+                    "Confirmation expired; nothing was done. Request the action again.".into(),
+                );
+            }
+            ConfirmDecision::CancelMismatch => {
+                self.confirm = None;
+                self.set_status(
+                    "Device changed since the dialog opened; cancelled, nothing was done.".into(),
+                );
+            }
+            ConfirmDecision::CancelBlocked => {
+                self.confirm = None;
+                let reason = current
+                    .as_ref()
+                    .and_then(|d| action_block_reason(d, state.action, self.permission))
+                    .unwrap_or_else(|| "action is no longer available".into());
+                self.set_status(format!("Cancelled: {reason}"));
+            }
+        }
+    }
+    fn cancel_confirm(&mut self) {
+        self.confirm = None;
+        self.set_status("Cancelled".into());
+    }
     fn run_action(&mut self, device_id: Option<String>, action: Action) {
         // An intervening action pushes a new undo record; a stale
         // armed confirmation must not confirm it sight-unseen.
-        self.undo_armed = false;
+        self.disarm_undo();
+        let target = UndoTarget {
+            id: device_id.clone(),
+            name: device_id
+                .as_deref()
+                .and_then(|id| self.mgr.get_device(id))
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| "(global)".into()),
+        };
         let result = self.mgr.perform_action(
             "local user",
             self.permission,
@@ -389,7 +1045,7 @@ impl App {
             action,
             true,
         );
-        self.status = match result {
+        let status = match &result {
             Ok(outcome) => {
                 let undo = if outcome.undoable {
                     " Undo is available (Ctrl+Z)."
@@ -400,26 +1056,75 @@ impl App {
             }
             Err(e) => e.to_string(),
         };
-        // Reflect the new hardware state honestly.
-        let keep = self.selected.clone();
-        self.mgr.refresh();
-        self.selected = keep.filter(|id| self.mgr.get_device(id).is_some());
-        if self.selected.is_none() {
-            self.select_first_interesting();
+        if let Ok(outcome) = &result {
+            if outcome.undoable {
+                self.undo_targets.push(target);
+            }
         }
+        // Reflect the new hardware state honestly, then reconcile
+        // selection against the (possibly filtered) visible list.
+        self.mgr.refresh();
+        self.reconcile_selection();
+        self.set_status(status);
     }
     fn undo(&mut self) {
-        if self.mgr.undo_needs_confirmation() && !self.undo_armed {
-            self.undo_armed = true;
-            self.status = "Undo would disable a device. Press Ctrl+Z again to confirm.".into();
-            return;
+        let target = self.undo_targets.last().cloned().unwrap_or(UndoTarget {
+            id: self.selected.clone(),
+            name: self
+                .selected_device()
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| "the last changed device".into()),
+        });
+        let now = Instant::now();
+        match undo_decision(
+            self.undo_arm.as_ref(),
+            &target,
+            now,
+            self.mgr.undo_needs_confirmation(),
+        ) {
+            UndoDecision::Arm | UndoDecision::Rearm => {
+                let expired = self.undo_arm.is_some();
+                self.undo_arm = Some(UndoArm {
+                    target: target.clone(),
+                    deadline: now + UNDO_ARM_TTL,
+                });
+                // Direct assignment: set_status would disarm the arm
+                // this warning belongs to.
+                self.status = sanitize_terminal(
+                    &format!(
+                        "{}Undo would disable {} ({}). Press Ctrl+Z again within {} seconds to confirm.",
+                        if expired {
+                            "Undo confirmation expired or target changed. "
+                        } else {
+                            ""
+                        },
+                        target.name,
+                        target.id.as_deref().unwrap_or("global"),
+                        UNDO_ARM_TTL.as_secs()
+                    ),
+                    512,
+                );
+                return;
+            }
+            UndoDecision::Execute => {}
         }
-        self.undo_armed = false;
-        self.status = match self.mgr.undo_last("local user", self.permission, true) {
+        self.undo_arm = None;
+        let result = self.mgr.undo_last("local user", self.permission, true);
+        // Keep the mirrored target stack in sync with the library:
+        // a consumed/dropped record pops, a refused one stays.
+        match &result {
+            Ok(_) | Err(ActionError::NotApplicable(_)) => {
+                self.undo_targets.pop();
+            }
+            Err(_) => {}
+        }
+        let status = match result {
             Ok(outcome) => outcome.message,
             Err(e) => e.to_string(),
         };
         self.mgr.refresh();
+        self.reconcile_selection();
+        self.set_status(status);
     }
 }
 
@@ -783,25 +1488,10 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     suite::draw_background(&mut p, w, h, t.kind, &suite::palette(t.kind));
 
     let devices = app.mgr.devices();
-    let working = devices
-        .iter()
-        .filter(|d| d.status == Status::Working)
-        .count();
-    let no_driver = devices
-        .iter()
-        .filter(|d| d.status == Status::NoDriver)
-        .count();
-    let disabled = devices
-        .iter()
-        .filter(|d| d.status == Status::Disabled)
-        .count();
+    let (total, working, no_driver, disabled, unknown) = status_counts(devices);
     let sub = format!(
-        "{} devices  ·  {} working  ·  {} no driver  ·  {} disabled  ·  {}",
-        devices.len(),
-        working,
-        no_driver,
-        disabled,
-        app.permission.label()
+        "{total} devices  ·  {working} working  ·  {no_driver} no driver  ·  {disabled} disabled  ·  {unknown} unknown  ·  {}",
+        app.permission_note
     );
     // Navy OS header band (shared suite chrome); Refresh/Scan stay
     // in the toolbar row below, so the band carries no action.
@@ -862,6 +1552,10 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         None,
         true,
     );
+    let rescan_ok = devices
+        .first()
+        .map(|d| action_block_reason(d, Action::Rescan, app.permission).is_none())
+        .unwrap_or(app.permission >= Action::Rescan.required_permission());
     button(
         app,
         text,
@@ -869,17 +1563,10 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         l.rescan_btn,
         app.locale.tr("rescan"),
         None,
-        true,
+        rescan_ok,
     );
     let vis = app.visible();
-    let count_label = format!(
-        "{} of {} devices{}",
-        vis.len(),
-        devices.len(),
-        app.category
-            .map(|c| format!(" in {}", c.label()))
-            .unwrap_or_default()
-    );
+    let count_label = count_label(vis.len(), devices.len(), app.category, app.problems_only);
     text.draw(
         &mut p,
         &text.fit(&count_label, 13.0, l.refresh_btn.x() - s.right() - 24.0),
@@ -908,8 +1595,8 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         t.text_faint,
     );
 
-    if let Some((id, action)) = &app.confirm {
-        draw_confirm(app, text, &mut p, w, h, id, *action);
+    if let Some(state) = &app.confirm {
+        draw_confirm(app, text, &mut p, w, h, state);
     }
 }
 
@@ -1160,7 +1847,9 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     rows.extend(dev.properties.iter().cloned());
     let rows_top = cat_y + 44.0;
     let diag_h = 124.0;
-    let diag_top = l.update_btn.y() - 14.0 - diag_h;
+    // 24px between card and Update button carries the disabled-
+    // button reason line.
+    let diag_top = l.update_btn.y() - 38.0 - diag_h;
     let rows_bottom = diag_top - 12.0;
     p.push_clip(Rect::new(
         l.detail.x() + 1.0,
@@ -1188,7 +1877,8 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     } else {
         Action::Disable
     };
-    let toggle_ok = can_perform(dev, toggle).is_ok();
+    let toggle_block = action_block_reason(dev, toggle, app.permission);
+    let toggle_ok = toggle_block.is_none();
     button(
         app,
         text,
@@ -1204,7 +1894,8 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         }),
         toggle_ok,
     );
-    let uninstall_ok = can_perform(dev, Action::Uninstall).is_ok();
+    let uninstall_block = action_block_reason(dev, Action::Uninstall, app.permission);
+    let uninstall_ok = uninstall_block.is_none();
     // Outlined danger button.
     let ub = l.uninstall_btn;
     p.rounded_rect(
@@ -1265,11 +1956,39 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         11.5,
         t.text_faint,
     );
-    button(app, text, p, l.update_btn, "Update driver", None, true);
+    // Update is always preflight-blocked today (no driver store, or
+    // not applicable); the button is disabled and the reason line
+    // above it says why. Clicking it still surfaces the reason in
+    // the status line via request_action.
+    let update_block = action_block_reason(dev, Action::UpdateDriver, app.permission);
+    if let Some(reason) = toggle_block
+        .as_ref()
+        .or(uninstall_block.as_ref())
+        .or(update_block.as_ref())
+    {
+        text.draw(
+            p,
+            &text.fit(reason, 11.5, inner_w),
+            x,
+            l.update_btn.y() - 10.0,
+            11.5,
+            t.text_faint,
+        );
+    }
+    button(
+        app,
+        text,
+        p,
+        l.update_btn,
+        "Update driver",
+        None,
+        update_block.is_none(),
+    );
 }
 
-fn draw_confirm(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, id: &str, action: Action) {
+fn draw_confirm(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, state: &ConfirmState) {
     let t = &app.theme;
+    let action = state.action;
     // Dim the chrome; the dialog itself is fully opaque in every theme.
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(120));
     let d = dialog_rect(w, h);
@@ -1282,11 +2001,10 @@ fn draw_confirm(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, id: &st
     );
     p.rounded_rect(d, 16.0, t.dialog_surface());
     p.border(d, 16.0, 1.0, t.border);
-    let dev_name = app
-        .mgr
-        .get_device(id)
-        .map(|dev| dev.name.clone())
-        .unwrap_or_else(|| id.to_string());
+    // Identity comes from the snapshot the confirmation was issued
+    // for, sanitized: the dialog must name the exact device (name,
+    // id and location), not whatever the list now shows.
+    let dev_name = sanitize_terminal(&state.snapshot.name, 96);
     text.draw(
         p,
         &format!("{}?", action.label()),
@@ -1305,7 +2023,7 @@ fn draw_confirm(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, id: &st
         _ => format!("Apply {} to {dev_name}?", action.label()),
     };
     for (i, line) in text
-        .wrap(&body, 14.0, d.width() - 48.0, 5)
+        .wrap(&body, 14.0, d.width() - 48.0, 3)
         .iter()
         .enumerate()
     {
@@ -1313,9 +2031,40 @@ fn draw_confirm(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, id: &st
             p,
             line,
             d.x() + 24.0,
-            d.y() + 76.0 + i as f32 * 20.0,
+            d.y() + 72.0 + i as f32 * 20.0,
             14.0,
             t.text_muted,
+        );
+    }
+    let id_line = format!("ID: {}", sanitize_terminal(&state.snapshot.id, 96));
+    text.draw(
+        p,
+        &text.fit(&id_line, 12.5, d.width() - 48.0),
+        d.x() + 24.0,
+        d.y() + 148.0,
+        12.5,
+        t.text_muted,
+    );
+    let loc_line = format!(
+        "Location: {}",
+        sanitize_terminal(&state.snapshot.location, 96)
+    );
+    text.draw(
+        p,
+        &text.fit(&loc_line, 12.5, d.width() - 48.0),
+        d.x() + 24.0,
+        d.y() + 170.0,
+        12.5,
+        t.text_muted,
+    );
+    if w < DIALOG_MIN_W || h < DIALOG_MIN_H {
+        text.draw(
+            p,
+            "Window too small: enlarge it to confirm.",
+            d.x() + 24.0,
+            d.y() + 192.0,
+            12.5,
+            t.danger,
         );
     }
     let (cancel, confirm) = dialog_buttons(d);
@@ -1340,29 +2089,33 @@ fn draw_confirm(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, id: &st
 // ---------- input ----------
 fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
+    // Any click is an intervening action for an armed undo.
+    app.disarm_undo();
     // Modal confirmation captures all clicks.
-    if let Some((id, action)) = app.confirm.clone() {
+    if app.confirm.is_some() {
         let (cancel, confirm) = dialog_buttons(dialog_rect(w, h));
         if cancel.contains(pt) {
-            app.confirm = None;
-            app.status = "Cancelled".into();
+            app.cancel_confirm();
         } else if confirm.contains(pt) {
-            app.confirm = None;
-            app.run_action(Some(id), action);
+            app.attempt_confirm(Instant::now(), w, h);
         }
         return;
     }
     let l = layout(w, h);
+    app.page = page_size(&l);
     for (i, kind) in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass]
         .iter()
         .enumerate()
     {
         if l.theme_btns[i].contains(pt) {
-            app.theme = match kind {
-                ThemeKind::Light => suite::theme_for(ThemeKind::Light),
-                ThemeKind::Dark => suite::theme_for(ThemeKind::Dark),
-                ThemeKind::Glass => suite::theme_for(ThemeKind::Glass),
-            };
+            if app.theme.kind != *kind {
+                app.theme = match kind {
+                    ThemeKind::Light => suite::theme_for(ThemeKind::Light),
+                    ThemeKind::Dark => suite::theme_for(ThemeKind::Dark),
+                    ThemeKind::Glass => suite::theme_for(ThemeKind::Glass),
+                };
+                app.save_prefs();
+            }
             return;
         }
     }
@@ -1382,22 +2135,22 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         let idx = ((y - l.sidebar.y() - 42.0) / cat_row_h()).floor();
         if idx >= 0.0 {
             if let Some(cat) = cats.get(idx as usize) {
-                app.category = *cat;
-                app.scroll = 0;
-                if app
-                    .selected_device()
-                    .map_or(true, |d| app.category.map_or(false, |c| d.category != c))
-                {
-                    app.select_first_interesting();
+                if app.category != *cat {
+                    app.category = *cat;
+                    app.scroll = 0;
+                    app.reconcile_selection();
+                    app.save_prefs();
                 }
             }
         }
         return;
     }
-    // Detail actions.
-    if let Some(dev) = app.selected_device().cloned() {
+    // Detail actions. Disabled buttons still route here so the
+    // preflight reason lands in the status line; request_action
+    // refuses before any confirmation dialog.
+    if app.selected_device().is_some() {
         if l.enable_btn.contains(pt) {
-            let toggle = if dev.status == Status::Disabled {
+            let toggle = if app.selected_device().map(|d| d.status) == Some(Status::Disabled) {
                 Action::Enable
             } else {
                 Action::Disable
@@ -1425,6 +2178,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         if let Some(dev) = vis.get(idx) {
             app.selected = Some(dev.id.clone());
             app.confirm = None;
+            app.disarm_undo();
         }
     }
 }
@@ -1477,12 +2231,7 @@ fn print_once(args: &Args) {
             current = Some(dev.category);
             println!("\n{}", dev.category.label());
         }
-        println!(
-            "  {:<52.52} {:<14} driver: {}",
-            dev.name,
-            dev.status.short_label(),
-            dev.driver.as_deref().unwrap_or("none")
-        );
+        println!("{}", once_line(dev));
     }
 }
 
@@ -1492,50 +2241,68 @@ fn render_png(app: &App, text: &Text, path: &str) {
     draw(app, text, &mut fb, w as f32, h as f32, 1.0);
     let png = encode_png_argb(fb.pixels(), w, h);
     if let Err(e) = write_render_png(path, &png) {
-        eprintln!("{e}");
+        // The library error may embed the destination path; sanitize
+        // the whole line so a hostile path cannot inject terminal
+        // escapes or extra lines into stderr.
+        eprintln!("crabby-devmgr: {}", sanitize_terminal(&e, 512));
         std::process::exit(1);
     }
-    println!("rendered {path} ({w}x{h})");
+    println!("{}", render_success_line(path, w, h));
+}
+
+fn env_var(name: &str) -> Option<Result<String, ()>> {
+    std::env::var_os(name).map(|v| v.into_string().map_err(|_| ()))
 }
 
 fn main() {
     let argv = match utf8_args(std::env::args_os().skip(1)) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("crabby-devmgr: {e}");
+            eprintln!("crabby-devmgr: {}", sanitize_terminal(&e, 512));
             std::process::exit(2);
         }
     };
     let args = match parse_args(argv.into_iter()) {
         Ok(a) => a,
         Err(e) => {
+            eprintln!("crabby-devmgr: {}", sanitize_terminal(&e, 512));
+            std::process::exit(2);
+        }
+    };
+    // CLI/env mode conflicts are usage errors (exit 2), decided
+    // before any mode runs; see validate_modes for the matrix.
+    let resolved = match validate_modes(
+        &args,
+        env_var("CRABBY_DEVMGR_RENDER"),
+        env_var("CRABBY_DEVMGR_THEME"),
+    ) {
+        Ok(r) => r,
+        Err(e) => {
             eprintln!("crabby-devmgr: {e}");
             std::process::exit(2);
         }
     };
-    if args.help {
-        print!("{HELP}");
-        return;
-    }
-    if args.once || args.json || args.export.is_some() {
-        print_once(&args);
-        return;
+    match &resolved.mode {
+        Mode::Help => {
+            print!("{HELP}");
+            return;
+        }
+        Mode::Once => {
+            print_once(&args);
+            return;
+        }
+        Mode::Render(_) | Mode::Gui => {}
     }
     // Screenshot renders are hermetic: explicit args only, never the
     // operator's saved prefs (theme/locale/category/problems filter).
-    let rendering = args.render.is_some() || std::env::var_os("CRABBY_DEVMGR_RENDER").is_some();
+    let rendering = matches!(resolved.mode, Mode::Render(_));
     let prefs = if rendering {
         Prefs::default()
     } else {
         Prefs::load()
     };
-    let choice = args
+    let choice = resolved
         .theme
-        .or_else(|| {
-            std::env::var("CRABBY_DEVMGR_THEME")
-                .ok()
-                .and_then(|v| parse_theme(&v))
-        })
         .or_else(|| parse_theme(&prefs.theme))
         .unwrap_or(ThemeChoice::Glass);
     let locale = args.locale.unwrap_or(prefs.locale);
@@ -1548,12 +2315,8 @@ fn main() {
     );
     let text = Text::load();
 
-    if let Some(path) = args
-        .render
-        .clone()
-        .or_else(|| std::env::var("CRABBY_DEVMGR_RENDER").ok())
-    {
-        render_png(&app, &text, &path);
+    if let Mode::Render(path) = &resolved.mode {
+        render_png(&app, &text, path);
         return;
     }
 
@@ -1565,7 +2328,7 @@ fn main() {
     let mut window = match create_window(&config) {
         Ok(w) => w,
         Err(e) => {
-            eprintln!("crabby-devmgr: {e}");
+            eprintln!("crabby-devmgr: {}", sanitize_terminal(&e.to_string(), 512));
             std::process::exit(1);
         }
     };
@@ -1573,6 +2336,8 @@ fn main() {
     let mut app = app;
     loop {
         let mut dirty = true;
+        app.page = page_size(&layout(w as f32, h as f32));
+        app.expire_pending(Instant::now());
         match window.next_event(Duration::from_millis(200)) {
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {
@@ -1586,8 +2351,10 @@ fn main() {
                 button: MouseButton::Left,
                 ..
             }) => click(&mut app, x as f32, y as f32, w as f32, h as f32),
+            Some(Event::MouseDown { .. }) => app.disarm_undo(),
             Some(Event::Wheel { delta_y, .. }) => {
                 if app.confirm.is_none() {
+                    app.disarm_undo();
                     let page = page_size(&layout(w as f32, h as f32));
                     let n = app.visible().len();
                     let max_scroll = n.saturating_sub(page);
@@ -1597,8 +2364,7 @@ fn main() {
             }
             Some(Event::Text(s)) => {
                 if app.confirm.is_none() {
-                    app.query.push_str(&s);
-                    app.scroll = 0;
+                    app.apply_search_text(&s);
                 }
             }
             Some(Event::Key {
@@ -1609,31 +2375,38 @@ fn main() {
                 let page = page_size(&layout(w as f32, h as f32));
                 // Confirmation is modal for keyboard too: refresh/
                 // undo/export must not change state under the dialog.
-                if app.confirm.is_some() && !matches!(key, Key::Escape | Key::Enter) {
-                    dirty = false;
+                // Enter confirms only unmodified (no Ctrl/Alt/Shift/
+                // Meta chord can confirm by accident).
+                if app.confirm.is_some() {
+                    match key {
+                        Key::Escape => app.cancel_confirm(),
+                        Key::Enter
+                            if !modifiers.shift
+                                && !modifiers.ctrl
+                                && !modifiers.alt
+                                && !modifiers.meta =>
+                        {
+                            app.attempt_confirm(Instant::now(), w as f32, h as f32)
+                        }
+                        _ => dirty = false,
+                    }
+                } else if matches!(key, Key::Char('z')) && modifiers.primary() {
+                    app.undo();
                 } else {
+                    // Any other key is intervening for an armed undo.
+                    app.disarm_undo();
                     match key {
                         Key::Escape => {
-                            if app.confirm.is_some() {
-                                app.confirm = None;
-                                app.status = "Cancelled".into();
-                            } else {
-                                app.query.clear();
-                                app.category = None;
-                                app.scroll = 0;
+                            let had_category = app.category.is_some();
+                            app.query.clear();
+                            app.category = None;
+                            app.scroll = 0;
+                            app.reconcile_selection();
+                            if had_category {
+                                app.save_prefs();
                             }
                         }
-                        Key::Enter => {
-                            if let Some((id, action)) = app.confirm.take() {
-                                app.run_action(Some(id), action);
-                            }
-                        }
-                        Key::Backspace => {
-                            if app.confirm.is_none() {
-                                app.query.pop();
-                                app.scroll = 0;
-                            }
-                        }
+                        Key::Backspace => app.search_backspace(),
                         Key::Down => app.move_selection(1, page),
                         Key::Up => app.move_selection(-1, page),
                         Key::PageDown => app.move_selection(page as i32, page),
@@ -1648,7 +2421,6 @@ fn main() {
                         }
                         Key::F(5) => app.refresh(),
                         Key::Char('r') if modifiers.primary() => app.refresh(),
-                        Key::Char('z') if modifiers.primary() => app.undo(),
                         Key::Char('p') if modifiers.primary() => app.toggle_problems(),
                         Key::Char('e') if modifiers.primary() => app.export_inventory(),
                         _ => dirty = false,
@@ -1664,5 +2436,440 @@ fn main() {
             draw(&app, &text, &mut fb, w as f32, h as f32, scale);
             window.present(fb.pixels(), pw, ph);
         }
+    }
+}
+
+#[cfg(test)]
+mod resume1_tests {
+    use super::*;
+
+    fn dev(id: &str, status: Status) -> Device {
+        Device {
+            id: id.into(),
+            name: format!("Device {id}"),
+            category: Category::Network,
+            status,
+            manufacturer: Some("Acme".into()),
+            driver: Some("e1000e".into()),
+            bus: "pci".into(),
+            location: "PCI bus 0".into(),
+            sysfs_path: None,
+            properties: vec![],
+        }
+    }
+
+    fn args() -> Args {
+        Args::default()
+    }
+
+    #[test]
+    fn mode_conflicts_are_usage_errors_without_echoing_values() {
+        // --render vs once-family/help
+        for mut a in [
+            Args {
+                once: true,
+                ..args()
+            },
+            Args {
+                json: true,
+                ..args()
+            },
+            Args {
+                export: Some("csv".into()),
+                ..args()
+            },
+        ] {
+            a.render = Some("secret-path.png".into());
+            let e = validate_modes(&a, None, None).unwrap_err();
+            assert!(!e.contains("secret-path"), "{e}");
+        }
+        let a = Args {
+            help: true,
+            render: Some("x.png".into()),
+            ..args()
+        };
+        assert!(validate_modes(&a, None, None).is_err());
+        // env render counts as render mode for conflicts
+        let a = Args {
+            once: true,
+            ..args()
+        };
+        assert!(validate_modes(&a, Some(Ok("x.png".into())), None).is_err());
+        let a = Args {
+            help: true,
+            ..args()
+        };
+        assert!(validate_modes(&a, Some(Ok("x.png".into())), None).is_err());
+        // --export vs --json
+        let a = Args {
+            json: true,
+            export: Some("csv".into()),
+            ..args()
+        };
+        assert!(validate_modes(&a, None, None).is_err());
+        // inapplicable theme/locale with once-family
+        for a in [
+            Args {
+                once: true,
+                theme: Some(ThemeChoice::Dark),
+                ..args()
+            },
+            Args {
+                json: true,
+                locale: Some(Locale::Fr),
+                ..args()
+            },
+            Args {
+                export: Some("text".into()),
+                theme: Some(ThemeChoice::Light),
+                ..args()
+            },
+        ] {
+            assert!(validate_modes(&a, None, None).is_err(), "{a:?}");
+        }
+        // help is exclusive
+        let a = Args {
+            help: true,
+            search: "q".into(),
+            ..args()
+        };
+        assert!(validate_modes(&a, None, None).is_err());
+    }
+
+    #[test]
+    fn mode_matrix_accepts_coherent_combinations() {
+        // GUI with theme/locale/search/category/problems
+        let a = Args {
+            theme: Some(ThemeChoice::Dark),
+            locale: Some(Locale::De),
+            search: "eth".into(),
+            category: Some(Category::Network),
+            problems_only: true,
+            ..args()
+        };
+        let r = validate_modes(&a, None, None).unwrap();
+        assert_eq!(r.mode, Mode::Gui);
+        assert_eq!(r.theme, Some(ThemeChoice::Dark));
+        // render with theme/locale/filters (initial view)
+        let a = Args {
+            render: Some("x.png".into()),
+            theme: Some(ThemeChoice::Light),
+            locale: Some(Locale::Fr),
+            search: "eth".into(),
+            ..args()
+        };
+        assert_eq!(
+            validate_modes(&a, None, None).unwrap().mode,
+            Mode::Render("x.png".into())
+        );
+        // once-family with filters; json/export imply once
+        for a in [
+            Args {
+                once: true,
+                search: "q".into(),
+                problems_only: true,
+                ..args()
+            },
+            Args {
+                json: true,
+                ..args()
+            },
+            Args {
+                export: Some("csv".into()),
+                ..args()
+            },
+        ] {
+            assert_eq!(validate_modes(&a, None, None).unwrap().mode, Mode::Once);
+        }
+        assert_eq!(
+            validate_modes(
+                &Args {
+                    help: true,
+                    ..args()
+                },
+                None,
+                None
+            )
+            .unwrap()
+            .mode,
+            Mode::Help
+        );
+        // CLI render overrides env render path
+        let a = Args {
+            render: Some("cli.png".into()),
+            ..args()
+        };
+        assert_eq!(
+            validate_modes(&a, Some(Ok("env.png".into())), None)
+                .unwrap()
+                .mode,
+            Mode::Render("cli.png".into())
+        );
+    }
+
+    #[test]
+    fn env_render_and_theme_validation() {
+        // empty / non-UTF-8 env render: error, never GUI
+        assert!(validate_modes(&args(), Some(Ok(String::new())), None).is_err());
+        assert!(validate_modes(&args(), Some(Err(())), None).is_err());
+        // invalid env theme where a theme applies: error, no echo
+        let e = validate_modes(&args(), None, Some(Ok("SECRETTHEME".into()))).unwrap_err();
+        assert!(!e.contains("SECRETTHEME"), "{e}");
+        assert!(validate_modes(&args(), None, Some(Err(()))).is_err());
+        assert!(validate_modes(&args(), None, Some(Ok(String::new()))).is_err());
+        // valid env theme resolves; --theme overrides (env not validated)
+        let r = validate_modes(&args(), None, Some(Ok("dark".into()))).unwrap();
+        assert_eq!(r.theme, Some(ThemeChoice::Dark));
+        let a = Args {
+            theme: Some(ThemeChoice::Light),
+            ..args()
+        };
+        let r = validate_modes(&a, None, Some(Ok("bogus".into()))).unwrap();
+        assert_eq!(r.theme, Some(ThemeChoice::Light));
+        // env theme is ambient/inapplicable for once-family and help
+        let a = Args {
+            once: true,
+            ..args()
+        };
+        assert!(validate_modes(&a, None, Some(Ok("bogus".into()))).is_ok());
+        let a = Args {
+            help: true,
+            ..args()
+        };
+        assert!(validate_modes(&a, None, Some(Ok("bogus".into()))).is_ok());
+    }
+
+    fn confirm_state(opened: Instant) -> ConfirmState {
+        ConfirmState {
+            action: Action::Disable,
+            snapshot: DeviceSnapshot::of(&dev("pci:1", Status::Working)),
+            opened_at: opened,
+            deadline: opened + CONFIRM_TTL,
+        }
+    }
+
+    #[test]
+    fn confirm_decision_debounce_expiry_mismatch_size_blocked() {
+        let opened = Instant::now();
+        let state = confirm_state(opened);
+        let cur = dev("pci:1", Status::Working);
+        let ready = opened + CONFIRM_DEBOUNCE + Duration::from_millis(1);
+        assert_eq!(
+            confirm_decision(&state, ready, 1180.0, 740.0, Some(&cur), false),
+            ConfirmDecision::Execute
+        );
+        // in-flight click/Enter right after opening is ignored
+        assert_eq!(
+            confirm_decision(&state, opened, 1180.0, 740.0, Some(&cur), false),
+            ConfirmDecision::IgnoreDebounce
+        );
+        // expired cancels
+        assert_eq!(
+            confirm_decision(
+                &state,
+                opened + CONFIRM_TTL,
+                1180.0,
+                740.0,
+                Some(&cur),
+                false
+            ),
+            ConfirmDecision::CancelExpired
+        );
+        // identity drift (status/driver/location/name/bus) or gone cancels
+        let mut changed = cur.clone();
+        changed.status = Status::Disabled;
+        assert_eq!(
+            confirm_decision(&state, ready, 1180.0, 740.0, Some(&changed), false),
+            ConfirmDecision::CancelMismatch
+        );
+        let mut changed = cur.clone();
+        changed.driver = Some("other".into());
+        assert_eq!(
+            confirm_decision(&state, ready, 1180.0, 740.0, Some(&changed), false),
+            ConfirmDecision::CancelMismatch
+        );
+        assert_eq!(
+            confirm_decision(&state, ready, 1180.0, 740.0, None, false),
+            ConfirmDecision::CancelMismatch
+        );
+        // too-small window refuses (dialog not fully visible)
+        assert_eq!(
+            confirm_decision(&state, ready, DIALOG_MIN_W - 1.0, 740.0, Some(&cur), false),
+            ConfirmDecision::RefuseTooSmall
+        );
+        assert_eq!(
+            confirm_decision(&state, ready, 1180.0, DIALOG_MIN_H - 1.0, Some(&cur), false),
+            ConfirmDecision::RefuseTooSmall
+        );
+        // preflight block cancels
+        assert_eq!(
+            confirm_decision(&state, ready, 1180.0, 740.0, Some(&cur), true),
+            ConfirmDecision::CancelBlocked
+        );
+    }
+
+    #[test]
+    fn undo_decision_arm_rearm_execute() {
+        let now = Instant::now();
+        let target = UndoTarget {
+            id: Some("pci:1".into()),
+            name: "NIC".into(),
+        };
+        assert_eq!(undo_decision(None, &target, now, true), UndoDecision::Arm);
+        let arm = UndoArm {
+            target: target.clone(),
+            deadline: now + UNDO_ARM_TTL,
+        };
+        assert_eq!(
+            undo_decision(Some(&arm), &target, now, true),
+            UndoDecision::Execute
+        );
+        // expired arm re-arms instead of executing
+        assert_eq!(
+            undo_decision(Some(&arm), &target, now + UNDO_ARM_TTL, true),
+            UndoDecision::Rearm
+        );
+        // arm aimed at another target re-arms
+        let other = UndoTarget {
+            id: Some("pci:2".into()),
+            name: "GPU".into(),
+        };
+        assert_eq!(
+            undo_decision(Some(&arm), &other, now, true),
+            UndoDecision::Rearm
+        );
+        // no confirmation needed: execute directly
+        assert_eq!(
+            undo_decision(None, &target, now, false),
+            UndoDecision::Execute
+        );
+    }
+
+    #[test]
+    fn reconciled_selection_visible_first_none_and_scroll_clamp() {
+        let ids: Vec<String> = (0..10).map(|i| format!("id{i}")).collect();
+        // still visible: keep, clamp scroll to a full page
+        assert_eq!(
+            reconciled_selection(Some("id7"), &ids, 99, 4),
+            (Some("id7".into()), 6)
+        );
+        // not visible: first visible
+        assert_eq!(
+            reconciled_selection(Some("gone"), &ids, 3, 4),
+            (Some("id0".into()), 3)
+        );
+        // none visible: none, scroll 0
+        assert_eq!(reconciled_selection(Some("id1"), &[], 5, 4), (None, 0));
+        assert_eq!(
+            reconciled_selection(None, &ids, 0, 4),
+            (Some("id0".into()), 0)
+        );
+    }
+
+    #[test]
+    fn search_caps_refuse_over_byte_and_token_limits() {
+        assert!(search_candidate("", "eth").is_ok());
+        let full = "a".repeat(SEARCH_MAX_BYTES);
+        assert!(search_candidate(&full, "b").is_err());
+        assert!(search_candidate("", &full).is_ok());
+        let tokens = (0..SEARCH_MAX_TOKENS)
+            .map(|i| format!("t{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(search_candidate(&tokens, " extra").is_err());
+        // control chars are dropped, not searched or displayed
+        assert_eq!(search_candidate("ab", "\u{1b}[31m\nc").unwrap(), "ab[31mc");
+        assert!(!search_within_caps(&"x".repeat(SEARCH_MAX_BYTES + 1)));
+    }
+
+    #[test]
+    fn header_counts_include_unknown_and_sum_to_total() {
+        let devices = vec![
+            dev("a", Status::Working),
+            dev("b", Status::NoDriver),
+            dev("c", Status::Disabled),
+            dev("d", Status::Unknown),
+            dev("e", Status::Unknown),
+        ];
+        let (total, w, nd, dis, unk) = status_counts(&devices);
+        assert_eq!((total, w, nd, dis, unk), (5, 1, 1, 1, 2));
+        assert_eq!(w + nd + dis + unk, total);
+        assert!(count_label(2, 5, None, true).contains("problems only"));
+        assert!(!count_label(2, 5, Some(Category::Network), false).contains("problems"));
+    }
+
+    #[test]
+    fn effective_uid_is_second_uid_field() {
+        let status = "Name:\tx\nUid:\t1000\t0\t0\t1000\nGid:\t1000\t1000\t1000\t1000\n";
+        assert_eq!(parse_effective_uid(status), Some(0));
+        let status = "Uid:\t0\t1000\t1000\t0\n";
+        assert_eq!(parse_effective_uid(status), Some(1000));
+        assert_eq!(parse_effective_uid("no uid here"), None);
+        assert_eq!(parse_effective_uid("Uid:\t1000\n"), None);
+    }
+
+    #[test]
+    fn once_line_and_render_line_sanitize_and_cap() {
+        let mut d = dev("pci:1", Status::Working);
+        d.name = format!("\u{1b}[31mEvil\nName\u{202e}{}", "x".repeat(200));
+        d.driver = Some("\u{1b}]8;;http://evil\u{7}drv\n".into());
+        let line = once_line(&d);
+        assert!(!line.contains('\u{1b}'), "{line:?}");
+        assert!(!line.contains('\n'), "{line:?}");
+        assert!(!line.contains('\u{202e}'), "{line:?}");
+        assert!(line.chars().count() < 140, "{}", line.chars().count());
+        let rendered = render_success_line("/tmp/\u{1b}[31mx\n.png", 1240, 780);
+        assert!(!rendered.contains('\u{1b}') && !rendered.contains('\n'));
+        assert!(rendered.contains("1240x780"));
+    }
+
+    #[test]
+    fn export_status_says_all_devices_and_destination() {
+        let s = export_status(42, "/home/u/devmgr-inventory.csv", None);
+        assert!(s.contains("all 42 devices"), "{s}");
+        assert!(s.contains("/home/u/devmgr-inventory.csv"), "{s}");
+        let s = export_status(1, "/tmp/\u{1b}x.csv", Some("io error\n"));
+        assert!(!s.contains('\u{1b}') && !s.contains('\n'), "{s:?}");
+        assert!(s.contains("syncing its directory failed"), "{s}");
+    }
+
+    #[test]
+    fn action_preflight_blocks_update_permission_and_platform() {
+        let d = dev("pci:1", Status::Working);
+        // UpdateDriver: unavailable on every platform, even as admin
+        let reason = action_block_reason(&d, Action::UpdateDriver, Permission::Admin)
+            .expect("update must be preflight-blocked");
+        assert!(reason.contains("driver"), "{reason}");
+        // Uninstall needs admin: operator blocked before any dialog
+        let reason = action_block_reason(&d, Action::Uninstall, Permission::Operator)
+            .expect("operator uninstall must be blocked");
+        assert!(
+            reason.contains("administrator") || reason.contains("not implemented"),
+            "{reason}"
+        );
+        // Platform block wins over permission, can_perform over both
+        let reason = action_block_reason_with(
+            &d,
+            Action::Disable,
+            Permission::Operator,
+            Some("not implemented here".into()),
+        );
+        assert_eq!(reason.as_deref(), Some("not implemented here"));
+        let mut cpu = dev("cpu:0", Status::Working);
+        cpu.category = Category::Processors;
+        cpu.bus = "cpu".into();
+        cpu.driver = None;
+        let reason = action_block_reason(&cpu, Action::Disable, Permission::Admin)
+            .expect("cpu disable must be blocked");
+        assert!(reason.contains("cannot be disabled"), "{reason}");
+        // Update on a CPU says not-applicable, not no-driver-store
+        let reason = action_block_reason(&cpu, Action::UpdateDriver, Permission::Admin).unwrap();
+        assert!(reason.contains("No loadable driver"), "{reason}");
+        // A plain disable as operator on Linux/Windows is allowed;
+        // on macOS/other the platform block applies.
+        #[cfg(any(target_os = "linux", windows))]
+        assert!(action_block_reason(&d, Action::Disable, Permission::Operator).is_none());
+        #[cfg(not(any(target_os = "linux", windows)))]
+        assert!(action_block_reason(&d, Action::Disable, Permission::Operator).is_some());
     }
 }

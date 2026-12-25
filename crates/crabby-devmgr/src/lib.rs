@@ -23,7 +23,7 @@
 //! - "Update driver" is not implemented on any platform yet (there is no
 //!   driver-store integration); it reports that instead of pretending.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 pub mod bundle;
 pub mod diagnosis;
@@ -189,33 +189,55 @@ impl Device {
     pub fn matches(&self, query: &str) -> bool {
         // Bounded search: an uncapped query/property set made every
         // keystroke rebuild+scan an unbounded haystack per token.
-        if query.len() > 512 || query.split_whitespace().count() > 16 {
+        // 512 chars (matching the CLI --search cap); the byte
+        // pre-check bounds the char count on a hostile query.
+        if query.len() > 2048
+            || query.chars().count() > 512
+            || query.split_whitespace().count() > 16
+        {
             return false;
         }
         let q = query.trim().to_ascii_lowercase();
         if q.is_empty() {
             return true;
         }
-        let mut hay = format!(
-            "{} {} {} {} {} {} {} {}",
-            self.id,
-            self.name,
+        // Truncate each field to the remaining budget *before*
+        // lowercasing, so a huge field is never copied whole just
+        // to be discarded past the cap.
+        fn push_capped(hay: &mut String, field: &str) {
+            let room = 8192usize.saturating_sub(hay.len());
+            if room == 0 {
+                return;
+            }
+            if !hay.is_empty() {
+                hay.push(' ');
+            }
+            let room = 8192usize.saturating_sub(hay.len());
+            let mut end = room.min(field.len());
+            while end > 0 && !field.is_char_boundary(end) {
+                end -= 1;
+            }
+            hay.push_str(&field[..end].to_ascii_lowercase());
+        }
+        let mut hay = String::new();
+        for field in [
+            self.id.as_str(),
+            self.name.as_str(),
             self.category.label(),
             self.status.label(),
             self.manufacturer.as_deref().unwrap_or(""),
             self.driver.as_deref().unwrap_or(""),
-            self.bus,
-            self.location
-        )
-        .to_ascii_lowercase();
+            self.bus.as_str(),
+            self.location.as_str(),
+        ] {
+            push_capped(&mut hay, field);
+        }
         for (k, v) in self.properties.iter().take(64) {
-            if hay.len() > 8192 {
+            if hay.len() >= 8192 {
                 break;
             }
-            hay.push(' ');
-            hay.push_str(&k.to_ascii_lowercase());
-            hay.push(' ');
-            hay.push_str(&v.to_ascii_lowercase());
+            push_capped(&mut hay, k);
+            push_capped(&mut hay, v);
         }
         q.split_whitespace().all(|tok| hay.contains(tok))
     }
@@ -448,7 +470,8 @@ fn canonical_u32(s: &str) -> Option<u32> {
 pub fn parse_cpuinfo(text: &str) -> Vec<CpuInfo> {
     let mut cpus: Vec<CpuInfo> = Vec::new();
     let mut cur: Option<CpuInfo> = None;
-    let mut seen: Vec<&str> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut seen_index: HashSet<u32> = HashSet::new();
     let mut index_ok = true;
     for line in text.lines().take(262_144).chain(std::iter::once("")) {
         let line = line.trim_matches(|c| c == ' ' || c == '\t');
@@ -460,7 +483,7 @@ pub fn parse_cpuinfo(text: &str) -> Vec<CpuInfo> {
                 if index_ok
                     && !c.model.is_empty()
                     && cpus.len() < 8192
-                    && !cpus.iter().any(|x: &CpuInfo| x.index == c.index)
+                    && seen_index.insert(c.index)
                 {
                     cpus.push(c);
                 }
@@ -478,10 +501,9 @@ pub fn parse_cpuinfo(text: &str) -> Vec<CpuInfo> {
         );
         // First occurrence of each key wins; a repeated key later
         // in the block cannot rewrite the model/index already read.
-        if seen.contains(&k) {
+        if !seen.insert(k) {
             continue;
         }
-        seen.push(k);
         let c = cur.get_or_insert_with(CpuInfo::default);
         match k {
             "processor" => match canonical_u32(v) {
@@ -529,12 +551,7 @@ pub fn parse_cpuinfo(text: &str) -> Vec<CpuInfo> {
             }
             "microcode" => c.microcode = sanitize_untrusted(v, 256),
             "flags" | "Features" => {
-                let mut uniq: Vec<&str> = Vec::new();
-                for f in v.split_ascii_whitespace().take(4096) {
-                    if !uniq.contains(&f) {
-                        uniq.push(f);
-                    }
-                }
+                let uniq: HashSet<&str> = v.split_ascii_whitespace().take(4096).collect();
                 c.flags = uniq.len();
             }
             _ => {}
@@ -547,6 +564,7 @@ pub fn parse_cpuinfo(text: &str) -> Vec<CpuInfo> {
 /// ` 0 [PCH            ]: HDA-Intel - HDA Intel PCH`
 pub fn parse_asound_cards(text: &str) -> Vec<(u32, String, String)> {
     let mut out: Vec<(u32, String, String)> = Vec::new();
+    let mut seen_idx: HashSet<u32> = HashSet::new();
     for line in text.lines().take(8192) {
         let t = line.trim_start_matches(|c| c == ' ' || c == '\t');
         let Some((num, rest)) = t.split_once(' ') else {
@@ -557,7 +575,7 @@ pub fn parse_asound_cards(text: &str) -> Vec<(u32, String, String)> {
         let Some(idx) = canonical_u32(num) else {
             continue;
         };
-        if out.iter().any(|(i, _, _)| *i == idx) || out.len() >= 1024 {
+        if seen_idx.contains(&idx) || out.len() >= 1024 {
             continue;
         }
         if rest
@@ -574,6 +592,7 @@ pub fn parse_asound_cards(text: &str) -> Vec<(u32, String, String)> {
                     None => (String::new(), sanitize_untrusted(after, 256)),
                 };
                 if !name.is_empty() {
+                    seen_idx.insert(idx);
                     out.push((idx, name, driver));
                 }
             }
@@ -584,11 +603,20 @@ pub fn parse_asound_cards(text: &str) -> Vec<(u32, String, String)> {
 
 // ---------- enumeration ----------
 
-fn read_trim(path: &Path) -> Option<String> {
+fn read_trim(root: &Path, path: &Path) -> Option<String> {
     // Bounded + sanitized: sysfs strings are untrusted (USB/DMI
     // descriptors can carry control/bidi chars and be huge in a
     // fixture/hostile tree); cap at 64KiB read, 512 chars kept.
-    read_bounded_text(path, 64 * 1024)
+    // Canonical containment: a symlinked attribute (or a symlinked
+    // device directory) must not redirect the read outside the
+    // enumeration root. Real sysfs device dirs are symlinks into
+    // /sys/devices, which is still under the /sys root.
+    let root = std::fs::canonicalize(root).ok()?;
+    let canon = std::fs::canonicalize(path).ok()?;
+    if !canon.starts_with(&root) {
+        return None;
+    }
+    read_bounded_text(&canon, 64 * 1024)
         .map(|s| sanitize_untrusted(s.trim().trim_matches('\0').trim(), 512))
         .filter(|s| !s.is_empty())
 }
@@ -603,7 +631,10 @@ fn list_sorted(dir: &Path) -> Vec<String> {
             rd.filter_map(|e| e.ok())
                 .take(8192)
                 .filter_map(|e| {
-                    let raw = e.file_name().to_string_lossy().into_owned();
+                    // Non-UTF8 names are refused outright: a lossy
+                    // name reused as a path component/id would point
+                    // at a different (or no) directory.
+                    let raw = e.file_name().into_string().ok()?;
                     let clean = sanitize_untrusted(&raw, 256);
                     if clean != raw
                         || clean.is_empty()
@@ -634,7 +665,10 @@ fn driver_of(device_dir: &Path) -> Option<String> {
 
 fn driver_version(sys: &Path, driver: &Option<String>) -> Option<String> {
     let d = driver.as_ref()?;
-    read_trim(&sys.join("module").join(d.replace('-', "_")).join("version"))
+    read_trim(
+        sys,
+        &sys.join("module").join(d.replace('-', "_")).join("version"),
+    )
 }
 fn props(pairs: Vec<(&str, Option<String>)>) -> Vec<(String, String)> {
     pairs
@@ -713,7 +747,7 @@ fn enumerate_bluetooth(sys: &Path, out: &mut Vec<Device>) {
             continue;
         }
         let dir = base.join(&name);
-        let address = read_trim(&dir.join("address"));
+        let address = read_trim(sys, &dir.join("address"));
         let driver = driver_of(&dir);
         out.push(Device {
             id: format!("bluetooth:{name}"),
@@ -777,30 +811,38 @@ fn enumerate_pci(sys: &Path, out: &mut Vec<Device>) {
     let base = sys.join("bus/pci/devices");
     for addr in list_sorted(&base) {
         let dir = base.join(&addr);
-        let vendor = read_trim(&dir.join("vendor"))
+        // Missing/unparseable identity fields stay missing: no
+        // fabricated 0000:0000 vendor/device, no invented class.
+        // Vendor 0 is not a real PCI vendor id either.
+        let vendor = read_trim(sys, &dir.join("vendor"))
             .and_then(|s| parse_hex_u32(&s))
-            .unwrap_or(0);
-        let device = read_trim(&dir.join("device"))
+            .filter(|v| *v != 0 && *v <= 0xffff);
+        let device = read_trim(sys, &dir.join("device"))
             .and_then(|s| parse_hex_u32(&s))
-            .unwrap_or(0);
-        let class = read_trim(&dir.join("class"))
-            .and_then(|s| parse_hex_u32(&s))
-            .unwrap_or(0);
-        let (category, desc) = pci_class_info(class);
-        let vendor_name = pci_vendor_name(vendor);
-        let name = if vendor == 0x1af4 {
-            match virtio_device_name(device) {
-                Some(v) => format!("{vendor_name} {v}"),
-                None => format!("{vendor_name} {desc}"),
-            }
-        } else {
-            format!("{vendor_name} {desc}")
+            .filter(|v| *v <= 0xffff);
+        let class = read_trim(sys, &dir.join("class")).and_then(|s| parse_hex_u32(&s));
+        let identity_complete = vendor.is_some() && device.is_some() && class.is_some();
+        let (category, desc) = match class {
+            Some(c) => pci_class_info(c),
+            None => (Category::Other, "PCI device"),
+        };
+        let vendor_name = vendor.map(pci_vendor_name);
+        let name = match (&vendor_name, vendor, device) {
+            (Some(vn), Some(0x1af4), Some(dev)) => match virtio_device_name(dev) {
+                Some(v) => format!("{vn} {v}"),
+                None => format!("{vn} {desc}"),
+            },
+            (Some(vn), _, _) => format!("{vn} {desc}"),
+            (None, _, _) => desc.to_string(),
         };
         let driver = driver_of(&dir);
-        let enabled = read_trim(&dir.join("enable"));
+        let enabled = read_trim(sys, &dir.join("enable"));
         // Host bridges etc. report enable=0 with no driver bound; that
-        // is "no driver", not a user-disabled device.
-        let status = if enabled.as_deref() == Some("0") && driver.is_some() {
+        // is "no driver", not a user-disabled device. An incomplete
+        // identity is Unknown, never Working/NoDriver by default.
+        let status = if !identity_complete {
+            Status::Unknown
+        } else if enabled.as_deref() == Some("0") && driver.is_some() {
             Status::Disabled
         } else if driver.is_some() {
             Status::Working
@@ -808,8 +850,8 @@ fn enumerate_pci(sys: &Path, out: &mut Vec<Device>) {
             Status::NoDriver
         };
         let subsystem = match (
-            read_trim(&dir.join("subsystem_vendor")),
-            read_trim(&dir.join("subsystem_device")),
+            read_trim(sys, &dir.join("subsystem_vendor")),
+            read_trim(sys, &dir.join("subsystem_device")),
         ) {
             (Some(v), Some(d)) => Some(format!("{v}:{d}")),
             _ => None,
@@ -819,7 +861,7 @@ fn enumerate_pci(sys: &Path, out: &mut Vec<Device>) {
             name,
             category,
             status,
-            manufacturer: Some(vendor_name),
+            manufacturer: vendor_name,
             driver: driver.clone(),
             bus: "pci".into(),
             location: pci_location(&addr),
@@ -828,14 +870,17 @@ fn enumerate_pci(sys: &Path, out: &mut Vec<Device>) {
                 ("PCI address", Some(addr.clone())),
                 (
                     "Vendor / device ID",
-                    Some(format!("{vendor:04x}:{device:04x}")),
+                    match (vendor, device) {
+                        (Some(v), Some(d)) => Some(format!("{v:04x}:{d:04x}")),
+                        _ => None,
+                    },
                 ),
-                ("Class code", Some(format!("{class:06x}"))),
+                ("Class code", class.map(|c| format!("{c:06x}"))),
                 ("Subsystem", subsystem),
-                ("IRQ", read_trim(&dir.join("irq"))),
-                ("Modalias", read_trim(&dir.join("modalias"))),
+                ("IRQ", read_trim(sys, &dir.join("irq"))),
+                ("Modalias", read_trim(sys, &dir.join("modalias"))),
                 ("Enabled (sysfs)", enabled),
-                ("Revision", read_trim(&dir.join("revision"))),
+                ("Revision", read_trim(sys, &dir.join("revision"))),
                 ("Driver version", driver_version(sys, &driver)),
             ]),
         });
@@ -849,23 +894,35 @@ fn enumerate_usb(sys: &Path, out: &mut Vec<Device>) {
             continue; // interface, not a device
         }
         let dir = base.join(&name);
-        let Some(vid) = read_trim(&dir.join("idVendor")) else {
+        let Some(vid) = read_trim(sys, &dir.join("idVendor")) else {
             continue;
         };
-        let pid = read_trim(&dir.join("idProduct")).unwrap_or_default();
-        let product = read_trim(&dir.join("product"));
-        let manufacturer = read_trim(&dir.join("manufacturer"));
-        let authorized = read_trim(&dir.join("authorized"));
-        let status = if authorized.as_deref() == Some("0") {
-            Status::Disabled
-        } else {
-            Status::Working
+        let pid = read_trim(sys, &dir.join("idProduct"));
+        let product = read_trim(sys, &dir.join("product"));
+        let manufacturer = read_trim(sys, &dir.join("manufacturer"));
+        let authorized = read_trim(sys, &dir.join("authorized"));
+        // Only an exact "1"/"0" is evidence; garbage or a missing
+        // authorized file is Unknown, not Working by default.
+        let status = match authorized.as_deref() {
+            Some("1") => Status::Working,
+            Some("0") => Status::Disabled,
+            _ => Status::Unknown,
+        };
+        let vendor_product = match (
+            parse_hex_u32(&vid).filter(|v| *v != 0 && *v <= 0xffff),
+            pid.as_deref()
+                .and_then(parse_hex_u32)
+                .filter(|v| *v <= 0xffff),
+        ) {
+            (Some(v), Some(p)) => Some(format!("{v:04x}:{p:04x}")),
+            _ => None,
         };
         out.push(Device {
             id: format!("usb:{name}"),
-            name: product
-                .clone()
-                .unwrap_or_else(|| format!("USB device {vid}:{pid}")),
+            name: product.clone().unwrap_or_else(|| match &vendor_product {
+                Some(vp) => format!("USB device {vp}"),
+                None => format!("USB device {name}"),
+            }),
             category: Category::Usb,
             status,
             manufacturer,
@@ -874,13 +931,13 @@ fn enumerate_usb(sys: &Path, out: &mut Vec<Device>) {
             location: format!("USB {name}"),
             sysfs_path: Some(dir.to_string_lossy().into_owned()),
             properties: props(vec![
-                ("Vendor / product ID", Some(format!("{vid}:{pid}"))),
-                ("Serial", read_trim(&dir.join("serial"))),
+                ("Vendor / product ID", vendor_product),
+                ("Serial", read_trim(sys, &dir.join("serial"))),
                 (
                     "Speed",
-                    read_trim(&dir.join("speed")).map(|s| format!("{s} Mbit/s")),
+                    read_trim(sys, &dir.join("speed")).map(|s| format!("{s} Mbit/s")),
                 ),
-                ("Device class", read_trim(&dir.join("bDeviceClass"))),
+                ("Device class", read_trim(sys, &dir.join("bDeviceClass"))),
                 ("Authorized (sysfs)", authorized),
             ]),
         });
@@ -891,28 +948,35 @@ fn enumerate_net(sys: &Path, out: &mut Vec<Device>) {
     let base = sys.join("class/net");
     for name in list_sorted(&base) {
         let dir = base.join(&name);
-        let operstate = read_trim(&dir.join("operstate"));
-        let speed = read_trim(&dir.join("speed")).filter(|s| s != "-1");
+        let operstate = read_trim(sys, &dir.join("operstate"));
+        let speed = read_trim(sys, &dir.join("speed")).filter(|s| s != "-1");
         let driver = driver_of(&dir.join("device"));
         out.push(Device {
             id: format!("net:{name}"),
             name: format!("Network interface {name}"),
             category: Category::Network,
-            status: Status::Working,
+            // Only operstate "up" is Working. "down", "unknown",
+            // missing, or garbage link state is Unknown, not a
+            // working adapter by presence alone.
+            status: if operstate.as_deref() == Some("up") {
+                Status::Working
+            } else {
+                Status::Unknown
+            },
             manufacturer: None,
             driver,
             bus: "net".into(),
             location: format!("Interface {name}"),
             sysfs_path: Some(dir.to_string_lossy().into_owned()),
             properties: props(vec![
-                ("MAC address", read_trim(&dir.join("address"))),
+                ("MAC address", read_trim(sys, &dir.join("address"))),
                 ("Link state", operstate),
                 ("Speed", speed.map(|s| format!("{s} Mbit/s"))),
-                ("Duplex", read_trim(&dir.join("duplex"))),
-                ("MTU", read_trim(&dir.join("mtu"))),
+                ("Duplex", read_trim(sys, &dir.join("duplex"))),
+                ("MTU", read_trim(sys, &dir.join("mtu"))),
                 (
                     "Type",
-                    read_trim(&dir.join("type")).map(|t| match t.as_str() {
+                    read_trim(sys, &dir.join("type")).map(|t| match t.as_str() {
                         "1" => "Ethernet".to_string(),
                         "772" => "Loopback".to_string(),
                         other => other.to_string(),
@@ -933,12 +997,12 @@ fn enumerate_block(sys: &Path, out: &mut Vec<Device>) {
         if dir.join("partition").exists() {
             continue; // partitions are volumes, not disk drives
         }
-        let sectors: u64 = read_trim(&dir.join("size"))
+        let sectors: u64 = read_trim(sys, &dir.join("size"))
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
-        let model = read_trim(&dir.join("device/model"));
-        let vendor = read_trim(&dir.join("device/vendor"));
-        let rotational = read_trim(&dir.join("queue/rotational"));
+        let model = read_trim(sys, &dir.join("device/model"));
+        let vendor = read_trim(sys, &dir.join("device/vendor"));
+        let rotational = read_trim(sys, &dir.join("queue/rotational"));
         let kind = match rotational.as_deref() {
             Some("0") => "Solid state / virtual disk",
             Some("1") => "Rotational disk",
@@ -972,9 +1036,9 @@ fn enumerate_block(sys: &Path, out: &mut Vec<Device>) {
                 ),
                 ("Media type", Some(kind.to_string())),
                 ("Model", model),
-                ("Serial", read_trim(&dir.join("device/serial"))),
-                ("Removable", read_trim(&dir.join("removable"))),
-                ("Read-only", read_trim(&dir.join("ro"))),
+                ("Serial", read_trim(sys, &dir.join("device/serial"))),
+                ("Removable", read_trim(sys, &dir.join("removable"))),
+                ("Read-only", read_trim(sys, &dir.join("ro"))),
             ]),
         });
     }
@@ -988,7 +1052,7 @@ fn enumerate_input(sys: &Path, out: &mut Vec<Device>) {
         }
         let dir = base.join(&name);
         let dev = dir.join("device");
-        let Some(dev_name) = read_trim(&dev.join("name")) else {
+        let Some(dev_name) = read_trim(sys, &dev.join("name")) else {
             continue;
         };
         out.push(Device {
@@ -1003,13 +1067,13 @@ fn enumerate_input(sys: &Path, out: &mut Vec<Device>) {
             sysfs_path: Some(dir.to_string_lossy().into_owned()),
             properties: props(vec![
                 ("Device node", Some(format!("/dev/input/{name}"))),
-                ("Physical path", read_trim(&dev.join("phys"))),
-                ("Unique ID", read_trim(&dev.join("uniq"))),
+                ("Physical path", read_trim(sys, &dev.join("phys"))),
+                ("Unique ID", read_trim(sys, &dev.join("uniq"))),
                 (
                     "Vendor / product ID",
                     match (
-                        read_trim(&dev.join("id/vendor")),
-                        read_trim(&dev.join("id/product")),
+                        read_trim(sys, &dev.join("id/vendor")),
+                        read_trim(sys, &dev.join("id/product")),
                     ) {
                         (Some(v), Some(p)) => Some(format!("{v}:{p}")),
                         _ => None,
@@ -1022,24 +1086,34 @@ fn enumerate_input(sys: &Path, out: &mut Vec<Device>) {
 
 fn enumerate_drm(sys: &Path, out: &mut Vec<Device>) {
     let base = sys.join("class/drm");
-    let all = list_sorted(&base); // once: per-card relist was quadratic
-    for name in &all {
-        if !name.starts_with("card") || name.contains('-') {
+    let all = list_sorted(&base);
+    // Group connectors by card in one linear pass; scanning the
+    // whole listing per card was quadratic in connector count.
+    let cards: Vec<&String> = all
+        .iter()
+        .filter(|n| n.starts_with("card") && !n.contains('-'))
+        .collect();
+    let card_set: HashSet<&str> = cards.iter().map(|c| c.as_str()).collect();
+    let mut connectors_by_card: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for conn in &all {
+        let Some((card, _rest)) = conn.split_once('-') else {
+            continue;
+        };
+        if !card_set.contains(card) {
             continue;
         }
-        let dir = base.join(&name);
-        let driver = driver_of(&dir.join("device"));
-        let mut connectors = Vec::new();
-        for conn in &all {
-            if connectors.len() >= 64 {
-                break;
-            }
-            if conn.starts_with(&format!("{name}-")) {
-                if let Some(st) = read_trim(&base.join(conn).join("status")) {
-                    connectors.push(format!("{conn}: {st}"));
-                }
-            }
+        let entry = connectors_by_card.entry(card).or_default();
+        if entry.len() >= 64 {
+            continue;
         }
+        if let Some(st) = read_trim(sys, &base.join(conn).join("status")) {
+            entry.push(format!("{conn}: {st}"));
+        }
+    }
+    for name in cards {
+        let dir = base.join(name);
+        let driver = driver_of(&dir.join("device"));
+        let connectors = connectors_by_card.get(name.as_str());
         out.push(Device {
             id: format!("drm:{name}"),
             name: format!("Display adapter {name}"),
@@ -1058,7 +1132,7 @@ fn enumerate_drm(sys: &Path, out: &mut Vec<Device>) {
                 ("Device node", Some(format!("/dev/dri/{name}"))),
                 (
                     "Connectors",
-                    (!connectors.is_empty()).then(|| connectors.join(", ")),
+                    connectors.filter(|c| !c.is_empty()).map(|c| c.join(", ")),
                 ),
             ]),
         });
@@ -1096,7 +1170,7 @@ fn enumerate_sound(sys: &Path, proc_: &Path, out: &mut Vec<Device>) {
             continue;
         }
         let dir = base.join(&name);
-        let id = read_trim(&dir.join("id")).unwrap_or_else(|| name.clone());
+        let id = read_trim(sys, &dir.join("id")).unwrap_or_else(|| name.clone());
         out.push(Device {
             id: format!("sound:{name}"),
             name: format!("Audio device {id}"),
@@ -1116,14 +1190,14 @@ fn enumerate_power(sys: &Path, out: &mut Vec<Device>) {
     let base = sys.join("class/power_supply");
     for name in list_sorted(&base) {
         let dir = base.join(&name);
-        let kind = read_trim(&dir.join("type")).unwrap_or_else(|| "Power supply".into());
-        let model = read_trim(&dir.join("model_name"));
+        let kind = read_trim(sys, &dir.join("type")).unwrap_or_else(|| "Power supply".into());
+        let model = read_trim(sys, &dir.join("model_name"));
         out.push(Device {
             id: format!("power:{name}"),
             name: model.clone().unwrap_or_else(|| format!("{kind} {name}")),
             category: Category::Power,
             status: Status::Working,
-            manufacturer: read_trim(&dir.join("manufacturer")),
+            manufacturer: read_trim(sys, &dir.join("manufacturer")),
             driver: None,
             bus: "power".into(),
             location: name.clone(),
@@ -1132,11 +1206,11 @@ fn enumerate_power(sys: &Path, out: &mut Vec<Device>) {
                 ("Type", Some(kind)),
                 (
                     "Charge",
-                    read_trim(&dir.join("capacity")).map(|c| format!("{c}%")),
+                    read_trim(sys, &dir.join("capacity")).map(|c| format!("{c}%")),
                 ),
-                ("State", read_trim(&dir.join("status"))),
+                ("State", read_trim(sys, &dir.join("status"))),
                 ("Model", model),
-                ("Serial", read_trim(&dir.join("serial_number"))),
+                ("Serial", read_trim(sys, &dir.join("serial_number"))),
             ]),
         });
     }
@@ -1149,8 +1223,8 @@ fn enumerate_thermal(sys: &Path, out: &mut Vec<Device>) {
             continue;
         }
         let dir = base.join(&name);
-        let kind = read_trim(&dir.join("type")).unwrap_or_else(|| name.clone());
-        let temp = read_trim(&dir.join("temp"))
+        let kind = read_trim(sys, &dir.join("type")).unwrap_or_else(|| name.clone());
+        let temp = read_trim(sys, &dir.join("temp"))
             .and_then(|s| s.parse::<i64>().ok())
             .map(|milli| format!("{:.1} °C", milli as f64 / 1000.0));
         out.push(Device {
@@ -1166,7 +1240,7 @@ fn enumerate_thermal(sys: &Path, out: &mut Vec<Device>) {
             properties: props(vec![
                 ("Sensor type", Some(kind)),
                 ("Temperature", temp),
-                ("Policy", read_trim(&dir.join("policy"))),
+                ("Policy", read_trim(sys, &dir.join("policy"))),
             ]),
         });
     }
@@ -1174,8 +1248,8 @@ fn enumerate_thermal(sys: &Path, out: &mut Vec<Device>) {
 
 fn enumerate_dmi(sys: &Path, out: &mut Vec<Device>) {
     let dir = sys.join("class/dmi/id");
-    let vendor = read_trim(&dir.join("sys_vendor"));
-    let product = read_trim(&dir.join("product_name"));
+    let vendor = read_trim(sys, &dir.join("sys_vendor"));
+    let product = read_trim(sys, &dir.join("product_name"));
     if vendor.is_none() && product.is_none() {
         return;
     }
@@ -1203,34 +1277,40 @@ fn enumerate_dmi(sys: &Path, out: &mut Vec<Device>) {
         sysfs_path: Some(dir.to_string_lossy().into_owned()),
         properties: props(vec![
             ("Product", product),
-            ("Product version", read_trim(&dir.join("product_version"))),
-            ("Product family", read_trim(&dir.join("product_family"))),
-            ("Board", read_trim(&dir.join("board_name"))),
-            ("BIOS vendor", read_trim(&dir.join("bios_vendor"))),
-            ("BIOS version", read_trim(&dir.join("bios_version"))),
-            ("BIOS date", read_trim(&dir.join("bios_date"))),
+            (
+                "Product version",
+                read_trim(sys, &dir.join("product_version")),
+            ),
+            (
+                "Product family",
+                read_trim(sys, &dir.join("product_family")),
+            ),
+            ("Board", read_trim(sys, &dir.join("board_name"))),
+            ("BIOS vendor", read_trim(sys, &dir.join("bios_vendor"))),
+            ("BIOS version", read_trim(sys, &dir.join("bios_version"))),
+            ("BIOS date", read_trim(sys, &dir.join("bios_date"))),
             // Deliberately no product_serial: serials stay out of the UI,
             // screenshots and agent output by default.
         ]),
     });
-    if let Some(bios) = read_trim(&dir.join("bios_version")) {
+    if let Some(bios) = read_trim(sys, &dir.join("bios_version")) {
         out.push(Device {
             id: "firmware:bios".into(),
             name: format!(
                 "{} firmware {}",
-                read_trim(&dir.join("bios_vendor")).unwrap_or_else(|| "System".into()),
+                read_trim(sys, &dir.join("bios_vendor")).unwrap_or_else(|| "System".into()),
                 bios
             ),
             category: Category::Firmware,
             status: Status::Working,
-            manufacturer: read_trim(&dir.join("bios_vendor")),
+            manufacturer: read_trim(sys, &dir.join("bios_vendor")),
             driver: None,
             bus: "dmi".into(),
             location: "System firmware".into(),
             sysfs_path: Some(dir.to_string_lossy().into_owned()),
             properties: props(vec![
                 ("Version", Some(bios)),
-                ("Release date", read_trim(&dir.join("bios_date"))),
+                ("Release date", read_trim(sys, &dir.join("bios_date"))),
             ]),
         });
     }
@@ -1417,12 +1497,13 @@ impl From<ActionError> for crabby_agent_types::AgentError {
 }
 
 /// Executes an already-authorized, already-confirmed action. The real
-/// implementation is [`SystemExecutor`]; tests inject a fake.
+/// implementation is the crate-private system executor (reached via
+/// [`DeviceManager::system`]); tests inject a fake.
 pub trait ActionExecutor: Send {
     fn execute(&mut self, device: Option<&Device>, action: Action) -> Result<String, ActionError>;
 }
 
-pub struct SystemExecutor;
+pub(crate) struct SystemExecutor;
 
 impl ActionExecutor for SystemExecutor {
     fn execute(&mut self, device: Option<&Device>, action: Action) -> Result<String, ActionError> {
@@ -1470,6 +1551,56 @@ fn sysfs_write(path: &Path, value: &str, what: &str) -> Result<String, ActionErr
         }
     })?;
     Ok(format!("{what}: wrote {value:?} to {}", path.display()))
+}
+
+/// Verify a PCI/USB record's claimed vendor/device (or
+/// vendor/product) identity against the values read back from the
+/// sysfs node about to be written. The record property is required:
+/// a record without one, with an unparseable one, or one that does
+/// not match the node (device swapped at the same address/port) is
+/// refused rather than acted on.
+#[allow(dead_code)]
+fn verify_vendor_identity(
+    record: Option<&str>,
+    sysfs_first: Option<&str>,
+    sysfs_second: Option<&str>,
+) -> Result<(), String> {
+    let parse_pair = |v: &str| -> Option<(u32, u32)> {
+        let (a, b) = v.split_once(':')?;
+        Some((parse_hex_u32(a)?, parse_hex_u32(b)?))
+    };
+    let (want_a, want_b) = record
+        .and_then(parse_pair)
+        .ok_or("record has no usable vendor/device identity property")?;
+    let got_a = sysfs_first
+        .and_then(parse_hex_u32)
+        .ok_or("sysfs vendor id is missing or unparseable")?;
+    let got_b = sysfs_second
+        .and_then(parse_hex_u32)
+        .ok_or("sysfs device/product id is missing or unparseable")?;
+    if want_a == 0 || want_a > 0xffff || want_b > 0xffff || got_a == 0 {
+        return Err("vendor/device identity is out of range".into());
+    }
+    if (want_a, want_b) != (got_a, got_b) {
+        return Err(format!(
+            "record identity {want_a:04x}:{want_b:04x} does not match sysfs node {got_a:04x}:{got_b:04x}"
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a PCI class is protected from disable/uninstall,
+/// derived from the class code itself (not the record's claimed
+/// category): host/PCI bridges (0x06), memory controllers (0x05),
+/// and system peripherals (0x08) all map to the System category
+/// that `can_perform` protects.
+#[allow(dead_code)]
+fn pci_protected_for_action(class: u32, action: Action) -> bool {
+    matches!(action, Action::Disable | Action::Uninstall)
+        && matches!(
+            pci_class_info(class).0,
+            Category::Processors | Category::Firmware | Category::System
+        )
 }
 
 #[cfg(target_os = "linux")]
@@ -1520,31 +1651,51 @@ fn linux_execute(device: Option<&Device>, action: Action) -> Result<String, Acti
     // category=Other for a host bridge must not disable it).
     match device.bus.as_str() {
         "pci" => {
-            let class = read_trim(&base.join("class")).unwrap_or_default();
-            if !base.join("vendor").exists() || !base.join("device").exists() || class.is_empty() {
+            let vendor = read_trim(&base, &base.join("vendor"));
+            let dev_id = read_trim(&base, &base.join("device"));
+            let class = read_trim(&base, &base.join("class")).and_then(|c| parse_hex_u32(&c));
+            let Some(class) = class else {
                 return Err(ActionError::Failed(format!(
                     "refusing sysfs control write: {} is not a PCI device node",
                     base.display()
                 )));
-            }
-            // Base class 06 = bridge (host/PCI), 05 = memory controller.
-            if matches!(action, Action::Disable | Action::Uninstall)
-                && (class.starts_with("0x06") || class.starts_with("0x05"))
-            {
-                return Err(ActionError::NotApplicable(format!(
-                    "refusing {} of bridge/memory-controller PCI device {} (class {class})",
-                    action.label(),
+            };
+            // Bind to the displayed identity: the node now at this
+            // address must be the vendor/device the record claims.
+            verify_vendor_identity(
+                device.property("Vendor / device ID"),
+                vendor.as_deref(),
+                dev_id.as_deref(),
+            )
+            .map_err(|e| {
+                ActionError::Failed(format!(
+                    "refusing sysfs control write for {}: {e}",
                     device.id
+                ))
+            })?;
+            if pci_protected_for_action(class, action) {
+                return Err(ActionError::NotApplicable(format!(
+                    "refusing {} of protected PCI device {} (class {class:06x}, {})",
+                    action.label(),
+                    device.id,
+                    pci_class_info(class).1
                 )));
             }
         }
         "usb" => {
-            if !base.join("idVendor").exists() || !base.join("idProduct").exists() {
-                return Err(ActionError::Failed(format!(
-                    "refusing sysfs control write: {} is not a USB device node",
-                    base.display()
-                )));
-            }
+            let vendor = read_trim(&base, &base.join("idVendor"));
+            let product = read_trim(&base, &base.join("idProduct"));
+            verify_vendor_identity(
+                device.property("Vendor / product ID"),
+                vendor.as_deref(),
+                product.as_deref(),
+            )
+            .map_err(|e| {
+                ActionError::Failed(format!(
+                    "refusing sysfs control write for {}: {e}",
+                    device.id
+                ))
+            })?;
         }
         _ => {}
     }
@@ -1576,19 +1727,25 @@ struct UndoRecord {
     /// Permission the original action required; undoing an Admin
     /// uninstall (inverse: Operator rescan) still needs Admin.
     original_permission: Permission,
-    /// Identity snapshot (name|bus|location|manufacturer|driver);
-    /// a different device reusing the id after replug/refresh must
-    /// not receive the inverse action.
+    /// Identity snapshot; a different device reusing the id after
+    /// replug/refresh must not receive the inverse action.
     identity: Option<String>,
+    device_name: Option<String>,
 }
 fn device_identity(d: &Device) -> String {
+    // Both vendor-id spellings (PCI "Vendor / device ID" and USB
+    // "Vendor / product ID") plus the sysfs path: a same-address
+    // PCI swap with a different vendor/device must not match.
     format!(
-        "{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}",
         d.name,
         d.bus,
         d.location,
         d.manufacturer.as_deref().unwrap_or(""),
-        d.property("Vendor / product ID").unwrap_or("")
+        d.driver.as_deref().unwrap_or(""),
+        d.property("Vendor / device ID").unwrap_or(""),
+        d.property("Vendor / product ID").unwrap_or(""),
+        d.sysfs_path.as_deref().unwrap_or("")
     )
 }
 
@@ -1683,14 +1840,37 @@ impl DeviceManager {
         device: Option<&Device>,
         result: &Result<String, ActionError>,
     ) {
+        self.record_attempt(
+            actor,
+            permission,
+            action,
+            device.map(|d| d.id.as_str()),
+            device.map(|d| d.name.as_str()),
+            result,
+        );
+    }
+
+    /// Audit one attempt by attempted id/name, for refusals where
+    /// no (single) device record exists: not-found, ambiguous id,
+    /// rescan-with-id, and undo refusals. The attempted id is
+    /// recorded so the trail shows what was targeted.
+    fn record_attempt(
+        &mut self,
+        actor: &str,
+        permission: Permission,
+        action: Action,
+        device_id: Option<&str>,
+        device_name: Option<&str>,
+        result: &Result<String, ActionError>,
+    ) {
         self.seq += 1;
         self.audit.push(AuditEntry {
             seq: self.seq,
             actor: cap_audit_field(actor),
             permission,
             action,
-            device_id: device.map(|d| cap_audit_field(&d.id)),
-            device_name: device.map(|d| cap_audit_field(&d.name)),
+            device_id: device_id.map(cap_audit_field),
+            device_name: device_name.map(cap_audit_field),
             result: result
                 .clone()
                 .map(|m| cap_audit_field(&m))
@@ -1717,13 +1897,20 @@ impl DeviceManager {
             let err = ActionError::NotApplicable(
                 "rescan is a global action, not a per-device action".into(),
             );
-            self.record(actor, permission, action, None, &Err(err.clone()));
+            self.record_attempt(
+                actor,
+                permission,
+                action,
+                device_id,
+                None,
+                &Err(err.clone()),
+            );
             return Err(err);
         }
         if let Some(id) = device_id {
             if self.devices.iter().filter(|d| d.id == id).count() > 1 {
                 let err = ActionError::NotApplicable(format!("ambiguous device id {id}: multiple records; refusing to act on an arbitrary one"));
-                self.record(actor, permission, action, None, &Err(err.clone()));
+                self.record_attempt(actor, permission, action, Some(id), None, &Err(err.clone()));
                 return Err(err);
             }
         }
@@ -1732,7 +1919,14 @@ impl DeviceManager {
                 Some(d) => Some(d),
                 None => {
                     let err = ActionError::NotFound(id.to_string());
-                    self.record(actor, permission, action, None, &Err(err.clone()));
+                    self.record_attempt(
+                        actor,
+                        permission,
+                        action,
+                        Some(id),
+                        None,
+                        &Err(err.clone()),
+                    );
                     return Err(err);
                 }
             },
@@ -1781,6 +1975,7 @@ impl DeviceManager {
                         inverse,
                         original_permission: action.required_permission(),
                         identity: device.as_ref().map(device_identity),
+                        device_name: device.as_ref().map(|d| d.name.clone()),
                         description: cap_audit_field(&format!(
                             "undo {} {}",
                             action.label(),
@@ -1854,6 +2049,14 @@ impl DeviceManager {
         // original action too, not only the inverse.
         if rec.inverse.needs_confirmation() && !confirmed {
             let err = ActionError::ConfirmationRequired(rec.inverse);
+            self.record_attempt(
+                actor,
+                permission,
+                rec.inverse,
+                rec.device_id.as_deref(),
+                rec.device_name.as_deref(),
+                &Err(err.clone()),
+            );
             self.undo_stack.push(rec);
             return Err(err);
         }
@@ -1862,6 +2065,14 @@ impl DeviceManager {
                 needed: rec.original_permission,
                 have: permission,
             };
+            self.record_attempt(
+                actor,
+                permission,
+                rec.inverse,
+                rec.device_id.as_deref(),
+                rec.device_name.as_deref(),
+                &Err(err.clone()),
+            );
             self.undo_stack.push(rec);
             return Err(err);
         }
@@ -1872,8 +2083,17 @@ impl DeviceManager {
                     _ => {
                         // Replacement/gone device: drop the record
                         // (pushing it back would poison the stack).
-                        return Err(ActionError::NotApplicable(format!(
-                            "undo target {id} no longer matches the device that was acted on; refusing to act on a replacement")));
+                        let err = ActionError::NotApplicable(format!(
+                            "undo target {id} no longer matches the device that was acted on; refusing to act on a replacement"));
+                        self.record_attempt(
+                            actor,
+                            permission,
+                            rec.inverse,
+                            rec.device_id.as_deref(),
+                            rec.device_name.as_deref(),
+                            &Err(err.clone()),
+                        );
+                        return Err(err);
                     }
                 }
             }
@@ -1914,11 +2134,22 @@ pub fn json_escape(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20
-                || c == '\u{7f}'
-                || sanitize_untrusted(&c.to_string(), 1).is_empty() =>
-            {
-                out.push_str(&format!("\\u{:04x}", c as u32))
+            // Control/format chars are escaped, never emitted raw
+            // (bidi/zero-width spoofing in agent JSON). Astral chars
+            // need a surrogate pair: a single \\u{...} with five+
+            // hex digits is not a valid JSON escape.
+            c if is_untrusted_format_char(c) => {
+                let v = c as u32;
+                if v > 0xffff {
+                    let v = v - 0x1_0000;
+                    out.push_str(&format!(
+                        "\\u{:04x}\\u{:04x}",
+                        0xd800 + (v >> 10),
+                        0xdc00 + (v & 0x3ff)
+                    ));
+                } else {
+                    out.push_str(&format!("\\u{v:04x}"));
+                }
             }
             c => out.push(c),
         }
@@ -1928,64 +2159,83 @@ pub fn json_escape(s: &str) -> String {
 
 fn json_opt(v: &Option<String>) -> String {
     match v {
-        Some(s) => format!("\"{}\"", json_escape(s)),
+        Some(s) => format!("\"{}\"", json_escape(&sanitize_untrusted(s, 512))),
         None => "null".into(),
     }
 }
 
 /// Property keys whose values are unique hardware identifiers;
 /// redacted in agent/export output by default (serial policy).
+/// Matching is token-normalized: format/zero-width chars are
+/// stripped and separators collapsed first, so "Serial_Number",
+/// "MAC-Address", or a zero-width-spoofed "bluetooth address"
+/// cannot slip past, while "PCI address" (a public bus address)
+/// stays visible — only an exact "address" key is sensitive.
 pub fn is_sensitive_property(key: &str) -> bool {
-    let k = key.to_ascii_lowercase();
-    k.contains("serial")
-        || k.contains("mac address")
-        || k.contains("unique id")
-        || k.contains("hardware uuid")
-        || k.contains("provisioning udid")
-        || k.contains("bluetooth address")
-        || k == "instance id"
+    let mut norm = String::with_capacity(key.len());
+    for c in key.chars() {
+        if is_untrusted_format_char(c) {
+            continue;
+        }
+        if c.is_ascii_alphanumeric() {
+            norm.push(c.to_ascii_lowercase());
+        } else if !norm.ends_with(' ') && !norm.is_empty() {
+            norm.push(' ');
+        }
+    }
+    let norm = norm.trim();
+    if matches!(norm, "address" | "physical path" | "instance id") {
+        return true;
+    }
+    // Spaceless form catches zero-width/camel joins
+    // ("bluetoothaddress", "macaddress") the spaced form misses.
+    let flat: String = norm.chars().filter(|c| *c != ' ').collect();
+    flat.contains("serial")
+        || flat.contains("macaddress")
+        || flat.contains("uniqueid")
+        || flat.contains("hardwareuuid")
+        || flat.contains("provisioningudid")
+        || flat.contains("bluetoothaddress")
+        || flat == "physicalpath"
 }
+
 pub fn device_to_json(d: &Device) -> String {
     // Duplicate keys: first wins (matching Device::property), never
     // last-wins ambiguity for JSON consumers. Serials redacted.
-    let mut seen: Vec<&str> = Vec::new();
+    // Every field is capped: a hostile record must not emit an
+    // unbounded JSON document through any single field.
+    let mut seen: HashSet<String> = HashSet::new();
     let props: Vec<String> = d
         .properties
         .iter()
         .take(128)
-        .filter(|(k, _)| {
-            if seen.contains(&k.as_str()) {
-                false
-            } else {
-                seen.push(k);
-                true
+        .filter_map(|(k, v)| {
+            // Sensitivity is judged on the full key, before capping.
+            let sensitive = is_sensitive_property(k);
+            let k = sanitize_untrusted(k, 256);
+            if !seen.insert(k.clone()) {
+                return None;
             }
-        })
-        .map(|(k, v)| {
-            let v = if is_sensitive_property(k) {
-                "[redacted]"
+            let v = if sensitive {
+                "[redacted]".to_string()
             } else {
-                v.as_str()
+                sanitize_untrusted(v, 512)
             };
-            format!(
-                "\"{}\":\"{}\"",
-                json_escape(k),
-                json_escape(&sanitize_untrusted(v, 512))
-            )
+            Some(format!("\"{}\":\"{}\"", json_escape(&k), json_escape(&v)))
         })
         .collect();
     format!(
         "{{\"id\":\"{}\",\"name\":\"{}\",\"category\":\"{}\",\"status\":\"{}\",\
          \"manufacturer\":{},\"driver\":{},\"bus\":\"{}\",\"location\":\"{}\",\
          \"properties\":{{{}}}}}",
-        json_escape(&d.id),
-        json_escape(&d.name),
+        json_escape(&sanitize_untrusted(&d.id, 512)),
+        json_escape(&sanitize_untrusted(&d.name, 512)),
         d.category.label(),
         d.status.label(),
         json_opt(&d.manufacturer),
         json_opt(&d.driver),
-        json_escape(&d.bus),
-        json_escape(&d.location),
+        json_escape(&sanitize_untrusted(&d.bus, 64)),
+        json_escape(&sanitize_untrusted(&d.location, 512)),
         props.join(",")
     )
 }
@@ -2064,6 +2314,18 @@ pub fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
 
 /// Write a render PNG through the destination guard; errors, never panics.
 pub fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
+    // Refuse empty/non-PNG payloads before touching the
+    // destination: a failed/empty encode must not truncate an
+    // existing render. Signature + IHDR + IEND trailer required.
+    const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+    const IEND: [u8; 12] = [0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82];
+    if png.len() < PNG_SIG.len() + 12 + IEND.len()
+        || png[..8] != PNG_SIG
+        || &png[12..16] != b"IHDR"
+        || png[png.len() - IEND.len()..] != IEND
+    {
+        return Err("refusing to write empty or non-PNG render payload".into());
+    }
     let dest = std::path::Path::new(path);
     check_render_destination(dest)?;
     if let Some(parent) = dest.parent() {
@@ -2079,12 +2341,17 @@ pub fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::io::Write;
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        // O_NONBLOCK too: a FIFO swapped in at the destination
+        // must fail the open, not hang the render. (Parent-dir
+        // symlink swap between check and open is not fully closed
+        // without an openat dirfd walk; the final component is
+        // no-follow and parents are checked above.)
         let mut f = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
-            .custom_flags(libc_o_nofollow())
+            .custom_flags(libc_o_nofollow() | libc_o_nonblock())
             .mode(0o600)
             .open(dest)
             .map_err(|e| format!("write screenshot png: {e}"))?;
@@ -2097,12 +2364,30 @@ pub fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
                 dest.display()
             ));
         }
+        // Tighten a pre-existing file (e.g. 0644) to 0600 through
+        // the handle before writing: the pane can show serials/MACs.
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("write screenshot png: {e}"))?;
         f.set_len(0)
             .and_then(|_| f.write_all(png))
             .map_err(|e| format!("write screenshot png: {e}"))
     }
     #[cfg(not(unix))]
     std::fs::write(dest, png).map_err(|e| format!("write screenshot png: {e}"))
+}
+
+#[cfg(unix)]
+pub(crate) fn libc_o_nonblock() -> i32 {
+    // O_NONBLOCK: Linux/Android 0o4000, macOS/BSD 0x0004. The
+    // Linux value is O_EXCL on macOS, so values must not be shared.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        0o4000
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        0x0004
+    }
 }
 
 #[cfg(unix)]
@@ -2135,23 +2420,27 @@ pub const AUDIT_FIELD_CAP: usize = 512;
 /// Strip control/bidi-override chars and cap length for untrusted
 /// strings (device names, audit fields, partition names, ...).
 #[allow(dead_code)]
+pub(crate) fn is_untrusted_format_char(c: char) -> bool {
+    c.is_control()
+        || (c as u32 & 0xffff) >= 0xfffe
+        || matches!(
+            c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+                | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+                | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}'
+                | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
+        )
+}
+
+#[allow(dead_code)]
 pub(crate) fn sanitize_untrusted(text: &str, max_chars: usize) -> String {
     text.chars()
-        .filter(|c| {
-            !c.is_control()
-                && (*c as u32 & 0xffff) < 0xfffe
-                && !matches!(
-                    c,
-                    '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
-                        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
-                        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
-                        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-                        | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
-                        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
-                        | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
-                )
-        })
+        .filter(|c| !is_untrusted_format_char(*c))
         .take(max_chars)
         .collect()
 }
@@ -2217,14 +2506,7 @@ pub fn read_bounded_bytes(path: &std::path::Path, cap: usize) -> Option<Vec<u8>>
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        // O_NONBLOCK raw value (no libc dep): Linux/Android
-        // 0o4000, macOS/BSD 0x0004. The Linux value is
-        // O_EXCL on macOS, so a FIFO would block the open.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        let nonblock = 0o4000;
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let nonblock = 0x0004;
-        opts.custom_flags(nonblock);
+        opts.custom_flags(libc_o_nonblock());
     }
     let mut f = opts.open(path).ok()?;
     if !f.metadata().ok()?.is_file() {
@@ -2418,7 +2700,11 @@ mod chunk3_guard_tests {
                 b"keep"
             );
         }
-        assert!(write_render_png(base.join("real/new.png").to_str().unwrap(), b"png").is_ok());
+        assert!(write_render_png(
+            base.join("real/new.png").to_str().unwrap(),
+            &encode_png_argb(&[0xff00_0000], 1, 1)
+        )
+        .is_ok());
         let _ = std::fs::remove_dir_all(&base);
     }
     #[test]
@@ -2504,9 +2790,12 @@ pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
 }
 
 pub fn parse_args<I: Iterator<Item = String>>(it: I) -> Result<Args, String> {
+    // Parse errors name the flag only, never echo the supplied
+    // value (argv can carry paths/queries that must not land in
+    // logs or screenshots via an error message).
     fn no_value(inline: &Option<String>, name: &str) -> Result<(), String> {
         match inline {
-            Some(v) => Err(format!("{name} takes no value, got {v:?}")),
+            Some(_) => Err(format!("{name} takes no value")),
             None => Ok(()),
         }
     }
@@ -2580,26 +2869,39 @@ pub fn parse_args<I: Iterator<Item = String>>(it: I) -> Result<Args, String> {
             }
             "--locale" => {
                 let v = take_value(inline, &mut it, "--locale")?;
-                a.locale = Some(Locale::parse(&v).ok_or(format!("unknown locale {v:?}"))?);
+                a.locale = Some(Locale::parse(&v).ok_or("unknown --locale value".to_string())?);
             }
             "--export" => {
                 let v = take_value(inline, &mut it, "--export")?;
                 if v != "csv" && v != "text" {
-                    return Err(format!("unknown export {v:?}"));
+                    return Err("unknown --export value (expected csv or text)".into());
                 }
                 a.export = Some(v);
             }
             "--theme" => {
                 let v = take_value(inline, &mut it, "--theme")?;
-                a.theme = Some(parse_theme(&v).ok_or(format!("unknown theme {v:?}"))?);
+                a.theme = Some(parse_theme(&v).ok_or("unknown --theme value".to_string())?);
             }
             "--render" => a.render = Some(take_value(inline, &mut it, "--render")?),
-            "--search" => a.search = take_value(inline, &mut it, "--search")?,
+            "--search" => {
+                let v = take_value(inline, &mut it, "--search")?;
+                // An over-long query is a parse error, not a silent
+                // zero-result search (Device::matches caps at the
+                // same limits).
+                if v.chars().count() > 512 {
+                    return Err("--search query is too long (max 512 characters)".into());
+                }
+                if v.split_whitespace().count() > 16 {
+                    return Err("--search query has too many terms (max 16)".into());
+                }
+                a.search = v;
+            }
             "--category" => {
                 let v = take_value(inline, &mut it, "--category")?;
-                a.category = Some(Category::parse(&v).ok_or(format!("unknown category {v:?}"))?);
+                a.category =
+                    Some(Category::parse(&v).ok_or("unknown --category value".to_string())?);
             }
-            other => return Err(format!("unknown argument {other:?} (try --help)")),
+            _ => return Err("unknown argument (try --help)".into()),
         }
     }
     Ok(a)
@@ -3161,6 +3463,7 @@ mod chunk3_audit_tests {
                 description: long.clone(),
                 original_permission: Permission::Operator,
                 identity: None,
+                device_name: None,
             });
         }
         assert_eq!(mgr.undo_stack.len(), AUDIT_CAP);
@@ -3383,5 +3686,384 @@ mod devmgr2_tests {
     #[test]
     fn search_caps() {
         assert!(!d("usb:1", "usb").matches(&"x ".repeat(100)));
+    }
+}
+
+#[cfg(test)]
+mod devmgr3_tests {
+    use super::*;
+
+    fn dev(id: &str, bus: &str, status: Status) -> Device {
+        Device {
+            id: id.into(),
+            name: "Widget".into(),
+            category: Category::Network,
+            status,
+            manufacturer: Some("Acme".into()),
+            driver: Some("acme_drv".into()),
+            bus: bus.into(),
+            location: "Slot 1".into(),
+            sysfs_path: Some("/sys/devices/pci0000:00/0000:00:01.0".into()),
+            properties: vec![
+                ("Vendor / device ID".into(), "1234:5678".into()),
+                ("Vendor / product ID".into(), "1234:5678".into()),
+            ],
+        }
+    }
+
+    #[derive(Default)]
+    struct Fake;
+    impl ActionExecutor for Fake {
+        fn execute(
+            &mut self,
+            _device: Option<&Device>,
+            action: Action,
+        ) -> Result<String, ActionError> {
+            Ok(format!("did {}", action.label()))
+        }
+    }
+
+    fn tempdir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("crabby-devmgr3-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn executor_identity_verify_pure() {
+        assert!(verify_vendor_identity(Some("1234:5678"), Some("0x1234"), Some("0x5678")).is_ok());
+        assert!(verify_vendor_identity(Some("1234:5678"), Some("1234"), Some("5678")).is_ok());
+        // Mismatch (swapped device), missing property, missing or
+        // garbage sysfs values, and fabricated 0000 vendor refuse.
+        assert!(verify_vendor_identity(Some("1234:5678"), Some("0x1234"), Some("0x9999")).is_err());
+        assert!(verify_vendor_identity(None, Some("0x1234"), Some("0x5678")).is_err());
+        assert!(verify_vendor_identity(Some("1234:5678"), None, Some("0x5678")).is_err());
+        assert!(verify_vendor_identity(Some("1234:5678"), Some("junk"), Some("0x5678")).is_err());
+        assert!(verify_vendor_identity(Some("0000:0000"), Some("0x0000"), Some("0x0000")).is_err());
+        assert!(verify_vendor_identity(Some("1234"), Some("0x1234"), Some("0x5678")).is_err());
+    }
+
+    #[test]
+    fn pci_protected_class_from_class_code() {
+        // 0x08 system peripheral is protected, like bridges (0x06)
+        // and memory controllers (0x05); network/display are not.
+        for class in [0x080000, 0x060000, 0x060400, 0x050000] {
+            assert!(
+                pci_protected_for_action(class, Action::Disable),
+                "{class:06x}"
+            );
+            assert!(
+                pci_protected_for_action(class, Action::Uninstall),
+                "{class:06x}"
+            );
+            assert!(
+                !pci_protected_for_action(class, Action::Enable),
+                "{class:06x}"
+            );
+        }
+        for class in [0x020000, 0x030000, 0x0c0330, 0x010802] {
+            assert!(
+                !pci_protected_for_action(class, Action::Disable),
+                "{class:06x}"
+            );
+        }
+    }
+
+    #[test]
+    fn undo_refuses_pci_swap_with_different_vendor_device() {
+        let mut mgr = DeviceManager::with_devices(
+            vec![dev("pci:0000:00:01.0", "pci", Status::Working)],
+            Box::new(Fake),
+        );
+        mgr.perform_action(
+            "a",
+            Permission::Operator,
+            Some("pci:0000:00:01.0"),
+            Action::Disable,
+            true,
+        )
+        .unwrap();
+        // Same id/name/location/sysfs path, different hardware.
+        let mut swapped = dev("pci:0000:00:01.0", "pci", Status::Disabled);
+        swapped.properties[0].1 = "9999:5678".into();
+        assert_ne!(device_identity(&mgr.devices[0]), device_identity(&swapped));
+        mgr.devices[0] = swapped;
+        let err = mgr.undo_last("a", Permission::Operator, true).unwrap_err();
+        assert!(err.to_string().contains("replacement"), "{err}");
+        assert!(!mgr.can_undo());
+        // The identity refusal is audited with the attempted id.
+        let last = mgr.audit_log().last().unwrap();
+        assert_eq!(last.device_id.as_deref(), Some("pci:0000:00:01.0"));
+        assert!(last.result.is_err());
+    }
+
+    #[test]
+    fn sensitive_property_token_normalized_and_bluetooth_json_redacted() {
+        for key in [
+            "Address",
+            "address",
+            "Physical path",
+            "physical_path",
+            "Serial_Number",
+            "MAC-Address",
+            "bluetooth\u{200b}address",
+            "Bluetooth Address",
+            "Unique\u{200b}ID",
+            "Instance ID",
+        ] {
+            assert!(is_sensitive_property(key), "{key:?}");
+        }
+        for key in [
+            "PCI address",
+            "Driver version",
+            "Vendor / device ID",
+            "Link state",
+        ] {
+            assert!(!is_sensitive_property(key), "{key:?}");
+        }
+        let mut bt = dev("bluetooth:hci0", "bluetooth", Status::Working);
+        bt.properties = vec![
+            ("Address".into(), "AA:BB:CC:DD:EE:FF".into()),
+            ("Physical path".into(), "/secret/phys".into()),
+        ];
+        let json = device_to_json(&bt);
+        assert!(!json.contains("AA:BB"), "{json}");
+        assert!(!json.contains("/secret/phys"), "{json}");
+        assert!(json.contains("[redacted]"), "{json}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn render_refuses_non_png_and_tightens_existing_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempdir("render");
+        let dest = dir.join("out.png");
+        std::fs::write(&dest, b"keep-me").unwrap();
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let path = dest.to_str().unwrap();
+        assert!(write_render_png(path, b"").is_err());
+        assert!(write_render_png(path, b"not a png at all........").is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"keep-me");
+        let png = encode_png_argb(&[0xff11_2233], 1, 1);
+        write_render_png(path, &png).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), png);
+        let mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "existing 0644 must tighten to 0600");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_sorted_refuses_non_utf8_and_read_trim_containment() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = tempdir("names");
+        let sys = dir.join("sys");
+        let net = sys.join("class/net/eth0");
+        std::fs::create_dir_all(&net).unwrap();
+        std::fs::write(net.join("operstate"), "up\n").unwrap();
+        let outside = dir.join("secret");
+        std::fs::write(&outside, "outside-value\n").unwrap();
+        std::os::unix::fs::symlink(&outside, net.join("address")).unwrap();
+        // Symlinked attribute escaping the root is not read.
+        assert_eq!(read_trim(&sys, &net.join("address")), None);
+        assert_eq!(
+            read_trim(&sys, &net.join("operstate")).as_deref(),
+            Some("up")
+        );
+        let names_dir = dir.join("names");
+        std::fs::create_dir_all(&names_dir).unwrap();
+        std::fs::write(names_dir.join("good"), "").unwrap();
+        let bad = std::ffi::OsStr::from_bytes(&[0xff, 0xfe]);
+        std::fs::write(names_dir.join(bad), "").unwrap();
+        assert_eq!(list_sorted(&names_dir), vec!["good".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_records_undo_refusals_and_attempted_ids() {
+        // Confirmation refusal (undo of Enable is a Disable).
+        let mut mgr = DeviceManager::with_devices(
+            vec![dev("pci:1", "pci", Status::Disabled)],
+            Box::new(Fake),
+        );
+        mgr.perform_action(
+            "a",
+            Permission::Operator,
+            Some("pci:1"),
+            Action::Enable,
+            false,
+        )
+        .unwrap();
+        let before = mgr.audit_log().len();
+        assert!(matches!(
+            mgr.undo_last("a", Permission::Operator, false),
+            Err(ActionError::ConfirmationRequired(Action::Disable))
+        ));
+        assert_eq!(mgr.audit_log().len(), before + 1);
+        assert_eq!(
+            mgr.audit_log().last().unwrap().device_id.as_deref(),
+            Some("pci:1")
+        );
+        assert!(mgr.can_undo(), "refused undo stays on the stack");
+
+        // Permission refusal (undo of Admin uninstall needs Admin).
+        let mut mgr =
+            DeviceManager::with_devices(vec![dev("pci:2", "pci", Status::Working)], Box::new(Fake));
+        mgr.perform_action(
+            "a",
+            Permission::Admin,
+            Some("pci:2"),
+            Action::Uninstall,
+            true,
+        )
+        .unwrap();
+        assert!(matches!(
+            mgr.undo_last("a", Permission::Operator, true),
+            Err(ActionError::PermissionDenied { .. })
+        ));
+        let last = mgr.audit_log().last().unwrap();
+        assert_eq!(last.device_id.as_deref(), Some("pci:2"));
+        assert!(last.result.is_err());
+        assert!(mgr.can_undo());
+
+        // Attempted id on early perform_action refusals.
+        let mut mgr = DeviceManager::with_devices(
+            vec![
+                dev("pci:dup", "pci", Status::Working),
+                dev("pci:dup", "pci", Status::Working),
+            ],
+            Box::new(Fake),
+        );
+        assert!(mgr
+            .perform_action(
+                "a",
+                Permission::Admin,
+                Some("pci:missing"),
+                Action::Disable,
+                true
+            )
+            .is_err());
+        assert_eq!(
+            mgr.audit_log().last().unwrap().device_id.as_deref(),
+            Some("pci:missing")
+        );
+        assert!(mgr
+            .perform_action(
+                "a",
+                Permission::Admin,
+                Some("pci:dup"),
+                Action::Disable,
+                true
+            )
+            .is_err());
+        assert_eq!(
+            mgr.audit_log().last().unwrap().device_id.as_deref(),
+            Some("pci:dup")
+        );
+        assert!(mgr
+            .perform_action(
+                "a",
+                Permission::Admin,
+                Some("pci:dup"),
+                Action::Rescan,
+                true
+            )
+            .is_err());
+        assert_eq!(
+            mgr.audit_log().last().unwrap().device_id.as_deref(),
+            Some("pci:dup")
+        );
+    }
+
+    #[test]
+    fn json_escape_astral_format_char_surrogate_pair_and_field_caps() {
+        let esc = json_escape("\u{e0001}");
+        assert_eq!(esc, "\\udb40\\udc01");
+        assert!(!esc.contains("\\ue0001"), "no five-hex escape: {esc}");
+        assert_eq!(json_escape("a\u{200b}b"), "a\\u200bb");
+        let mut d = dev(&"i".repeat(5000), "pci", Status::Working);
+        d.name = "x".repeat(5000);
+        d.location = "y".repeat(5000);
+        d.manufacturer = Some("m".repeat(5000));
+        d.driver = Some("d".repeat(5000));
+        d.properties = vec![("k".repeat(5000), "v".repeat(5000))];
+        let json = device_to_json(&d);
+        assert!(json.len() < 6000, "capped json: {}", json.len());
+        assert!(!json.contains(&"x".repeat(600)));
+        assert!(!json.contains(&"k".repeat(600)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enumeration_honesty_pci_net_usb() {
+        let dir = tempdir("honesty");
+        let sys = dir.join("sys");
+        let proc_ = dir.join("proc");
+        std::fs::create_dir_all(&proc_).unwrap();
+        // PCI node with no vendor/device/class files.
+        let pci = sys.join("bus/pci/devices/0000:00:01.0");
+        std::fs::create_dir_all(&pci).unwrap();
+        std::fs::write(pci.join("enable"), "1\n").unwrap();
+        for (name, state) in [("eth0", "down"), ("eth1", "unknown"), ("eth2", "up")] {
+            let net = sys.join(format!("class/net/{name}"));
+            std::fs::create_dir_all(&net).unwrap();
+            std::fs::write(net.join("operstate"), format!("{state}\n")).unwrap();
+        }
+        for (name, authorized) in [("1-1", Some("garbage")), ("1-2", None), ("1-3", Some("1"))] {
+            let usb = sys.join(format!("bus/usb/devices/{name}"));
+            std::fs::create_dir_all(&usb).unwrap();
+            std::fs::write(usb.join("idVendor"), "1234\n").unwrap();
+            std::fs::write(usb.join("idProduct"), "5678\n").unwrap();
+            if let Some(a) = authorized {
+                std::fs::write(usb.join("authorized"), format!("{a}\n")).unwrap();
+            }
+        }
+        let devices = enumerate_from(&sys, &proc_);
+        let _ = std::fs::remove_dir_all(&dir);
+        let pci = devices.iter().find(|d| d.bus == "pci").unwrap();
+        assert_eq!(pci.status, Status::Unknown);
+        assert_eq!(pci.property("Vendor / device ID"), None);
+        assert_eq!(pci.property("Class code"), None);
+        assert_eq!(pci.manufacturer, None);
+        let net = |id: &str| devices.iter().find(|d| d.id == id).unwrap().status;
+        assert_eq!(net("net:eth0"), Status::Unknown);
+        assert_eq!(net("net:eth1"), Status::Unknown);
+        assert_eq!(net("net:eth2"), Status::Working);
+        let usb = |id: &str| devices.iter().find(|d| d.id == id).unwrap().status;
+        assert_eq!(usb("usb:1-1"), Status::Unknown);
+        assert_eq!(usb("usb:1-2"), Status::Unknown);
+        assert_eq!(usb("usb:1-3"), Status::Working);
+    }
+
+    #[test]
+    fn cli_parse_errors_do_not_echo_values_and_search_caps() {
+        for argv in [
+            vec!["--theme", "SECRETVALUE"],
+            vec!["--locale", "SECRETVALUE"],
+            vec!["--export", "SECRETVALUE"],
+            vec!["--category", "SECRETVALUE"],
+            vec!["--once=SECRETVALUE"],
+            vec!["SECRETVALUE"],
+            vec!["--bogus=SECRETVALUE"],
+        ] {
+            let err = parse_args(argv.iter().map(|s| s.to_string())).unwrap_err();
+            assert!(!err.contains("SECRETVALUE"), "{argv:?}: {err}");
+        }
+        let err =
+            parse_args(["--theme".to_string(), "SECRETVALUE".to_string()].into_iter()).unwrap_err();
+        assert!(err.contains("--theme"), "{err}");
+        assert!(parse_args(["--search".to_string(), "x".repeat(513)].into_iter()).is_err());
+        assert!(parse_args(["--search".to_string(), "x".repeat(512)].into_iter()).is_ok());
+        let many = (0..17)
+            .map(|i| format!("t{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(parse_args(["--search".to_string(), many].into_iter()).is_err());
+        let ok = (0..16)
+            .map(|i| format!("t{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(parse_args(["--search".to_string(), ok].into_iter()).is_ok());
     }
 }
