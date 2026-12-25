@@ -853,8 +853,7 @@ impl ExtensionDownloads {
                     "download".to_string()
                 } else {
                     let from_url = filename_from_url(&url);
-                    validate_download_filename(&from_url)
-                        .unwrap_or_else(|_| "download".to_string())
+                    validate_download_filename(&from_url).unwrap_or_else(|_| "download".to_string())
                 }
             }
         };

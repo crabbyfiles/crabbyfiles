@@ -7336,17 +7336,13 @@ mod tests {
         // GROUPBY/PIVOTBY/PERCENTOF strip back to live
         // functions from both spellings (Leap-50).
         assert_eq!(
-            normalize_xlsx_formula(
-                "_xlfn.GROUPBY(A1:A6,C1:C6,SUM,3)+_xlfn.PERCENTOF(C2,C2:C6)"
-            )
-            .as_deref(),
+            normalize_xlsx_formula("_xlfn.GROUPBY(A1:A6,C1:C6,SUM,3)+_xlfn.PERCENTOF(C2,C2:C6)")
+                .as_deref(),
             Some("GROUPBY(A1:A6,C1:C6,SUM,3)+PERCENTOF(C2,C2:C6)")
         );
         assert_eq!(
-            odf_formula_to_crabby(
-                "of:=COM.MICROSOFT.PIVOTBY([.A1:.A6];[.B1:.B6];[.C1:.C6];SUM;0)"
-            )
-            .as_deref(),
+            odf_formula_to_crabby("of:=COM.MICROSOFT.PIVOTBY([.A1:.A6];[.B1:.B6];[.C1:.C6];SUM;0)")
+                .as_deref(),
             Some("PIVOTBY(A1:A6,B1:B6,C1:C6,SUM,0)")
         );
         // Leap-50 LET/LAMBDA family strips back to live

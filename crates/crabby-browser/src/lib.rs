@@ -272,22 +272,22 @@ pub mod download_queue;
 pub mod downloads;
 pub mod editor;
 pub mod engine;
+pub mod extension_action;
+pub mod extension_api;
 pub mod extension_background;
 pub mod extension_bookmarks;
+pub mod extension_cookies;
+pub mod extension_downloads;
+pub mod extension_history;
+pub mod extension_install;
 pub mod extension_menus;
 pub mod extension_notifications;
-pub mod extension_api;
-pub mod extension_cookies;
-pub mod extension_history;
-pub mod extension_downloads;
-pub mod extension_action;
-pub mod extension_install;
 pub mod extension_package;
 pub mod extension_registry;
 pub mod extension_storage;
 pub mod extension_tabs;
-pub mod extension_web_navigation;
 pub mod extension_update;
+pub mod extension_web_navigation;
 pub mod extensions;
 pub mod favicon;
 pub mod forms;
@@ -379,10 +379,9 @@ pub use engine::{
     document_cookie, effective_overflow, element_at_path, fetch, fetch_api, fetch_binary,
     fetch_binary_fetched_with_referrer, fetch_binary_from, fetch_binary_with_referrer,
     fetch_download, fetch_from, fetch_from_with_policy, fetch_range, fetch_request,
-    fetch_request_from, fetch_subresource, fetch_subresource_from,
-    fetch_subresource_with_referrer, fetch_worker_script, host_address_space, hsts_pinned_count,
-    hsts_upgraded_url, image_url_for, is_blocked_link, is_redirect_status, layout_document,
-    layout_document_animated,
+    fetch_request_from, fetch_subresource, fetch_subresource_from, fetch_subresource_with_referrer,
+    fetch_worker_script, host_address_space, hsts_pinned_count, hsts_upgraded_url, image_url_for,
+    is_blocked_link, is_redirect_status, layout_document, layout_document_animated,
     layout_document_viewport, layout_document_viewport_with_scroll, layout_document_with_state,
     open_net_state, parse_css, parse_declarations, parse_declarations_full, parse_html,
     parse_media_query_list, parse_tracks, pick_srcset, propagate_root_overflow,
@@ -398,18 +397,14 @@ pub use engine::{
     StyleRule, StyleSheet, TrackSize, ViewportOverflowSource, MAX_DOWNLOAD_BYTES, MAX_IMAGE_BYTES,
     MAX_REDIRECTS, MAX_ROUNDED_CLIPS, SCROLLBAR_MIN_THUMB, SCROLLBAR_W,
 };
-pub use extension_background::{
-    event_permission as background_event_permission, BackgroundDelivery, BackgroundHost,
-    BackgroundKind, BackgroundListener, BackgroundSnapshot, HostState as BackgroundHostState,
-    SkipReason as BackgroundSkipReason, StopNotice as BackgroundStopNotice,
-    StopReason as BackgroundStopReason, WakeOutcome as BackgroundWakeOutcome, WakeReason,
-    BACKOFF_BASE_MS as BACKGROUND_BACKOFF_BASE_MS, BACKOFF_CAP_MS as BACKGROUND_BACKOFF_CAP_MS,
-    FAILURE_WINDOW_MS as BACKGROUND_FAILURE_WINDOW_MS,
-    IDLE_TIMEOUT_MS as BACKGROUND_IDLE_TIMEOUT_MS,
-    MAX_BACKGROUND_EXTENSIONS, MAX_BACKGROUND_STATE_BYTES, MAX_LIFETIME_MS as BACKGROUND_MAX_LIFETIME_MS,
-    MAX_LISTENERS_PER_EXTENSION, MAX_QUEUED_DELIVERIES as MAX_QUEUED_BACKGROUND_DELIVERIES,
-    QUARANTINE_FAILURES as BACKGROUND_QUARANTINE_FAILURES,
-    START_TIMEOUT_MS as BACKGROUND_START_TIMEOUT_MS,
+pub use extension_action::{
+    ActionChange, ActionClickEvent, ActionField, ActionKind, ActionStateView, ActionUiUsage,
+    BadgeColor, ClickOutcome, ExtensionActionUi, IconSet, OptionsOutcome, PopupCloseReason,
+    PopupSession, SidePanelSession, SidePanelView, DEFAULT_BADGE_BACKGROUND,
+    DEFAULT_BADGE_TEXT_COLOR, MAX_ACTION_CHANGE_RECORDS, MAX_ACTION_EXTENSIONS,
+    MAX_ACTION_STATE_BYTES, MAX_ACTION_TABS_PER_EXTENSION, MAX_ACTION_TITLE_CHARS,
+    MAX_BADGE_TEXT_CHARS as MAX_ACTION_BADGE_TEXT_CHARS, MAX_ICON_SIZES, MAX_ICON_SIZE_PX,
+    MAX_QUEUED_CLICK_EVENTS, POPUP_MAX_HEIGHT_PX, POPUP_MAX_WIDTH_PX, POPUP_MIN_PX,
 };
 pub use extension_api::{
     api_descriptor, ApiCall, ApiCaller, ApiCompletion, ApiContextKind, ApiDescriptor,
@@ -417,14 +412,25 @@ pub use extension_api::{
     MAX_ALARMS_PER_EXTENSION, MAX_API_LISTENERS, MAX_API_PORTS, MAX_API_STATE_BYTES,
     MAX_BADGE_TEXT_CHARS, MAX_MESSAGE_BYTES, MAX_PENDING_MESSAGES, MIN_ALARM_PERIOD_MS,
 };
-pub use extension_tabs::{
-    glob_match as tab_glob_match, tab_url_matches, validate_tab_url, CreateTabProps,
-    CreateWindowProps, ExtTab, ExtTabGroup, ExtWindow, ExtensionTabs, GroupColor as TabGroupColor, GroupQuery,
-    MutedInfo as TabMutedInfo, TabChangeInfo, TabQuery, TabStatus, TabWindowEvent, TabsMutation,
-    UpdateTabProps, UpdateWindowProps, WindowState, WindowType, ZoomSettings,
-    DEFAULT_ZOOM_FACTOR, MAX_INVENTORY_TABS, MAX_TAB_GROUPS, MAX_TAB_NAV_STACK,
-    MAX_TAB_TITLE_CHARS, MAX_TAB_URL_CHARS, MAX_TAB_WINDOWS, MAX_TABS_STATE_BYTES,
-    TAB_GROUP_ID_NONE, TAB_ID_NONE, WINDOW_ID_CURRENT, WINDOW_ID_NONE,
+pub use extension_background::{
+    event_permission as background_event_permission, BackgroundDelivery, BackgroundHost,
+    BackgroundKind, BackgroundListener, BackgroundSnapshot, HostState as BackgroundHostState,
+    SkipReason as BackgroundSkipReason, StopNotice as BackgroundStopNotice,
+    StopReason as BackgroundStopReason, WakeOutcome as BackgroundWakeOutcome, WakeReason,
+    BACKOFF_BASE_MS as BACKGROUND_BACKOFF_BASE_MS, BACKOFF_CAP_MS as BACKGROUND_BACKOFF_CAP_MS,
+    FAILURE_WINDOW_MS as BACKGROUND_FAILURE_WINDOW_MS,
+    IDLE_TIMEOUT_MS as BACKGROUND_IDLE_TIMEOUT_MS, MAX_BACKGROUND_EXTENSIONS,
+    MAX_BACKGROUND_STATE_BYTES, MAX_LIFETIME_MS as BACKGROUND_MAX_LIFETIME_MS,
+    MAX_LISTENERS_PER_EXTENSION, MAX_QUEUED_DELIVERIES as MAX_QUEUED_BACKGROUND_DELIVERIES,
+    QUARANTINE_FAILURES as BACKGROUND_QUARANTINE_FAILURES,
+    START_TIMEOUT_MS as BACKGROUND_START_TIMEOUT_MS,
+};
+pub use extension_bookmarks::{
+    BookmarkCreate, BookmarkDestination, BookmarkEvent, BookmarkNode, BookmarkSearch, BookmarkTree,
+    BookmarkUnmodifiable, BookmarkUpdate, BOOKMARKS_BAR_ID, MANAGED_BOOKMARKS_ID,
+    MAX_BOOKMARK_DEPTH, MAX_BOOKMARK_NODES, MAX_BOOKMARK_RECENT, MAX_BOOKMARK_STATE_BYTES,
+    MAX_BOOKMARK_TITLE_CHARS, MAX_MANAGED_BOOKMARKS, MOBILE_BOOKMARKS_ID, OTHER_BOOKMARKS_ID,
+    ROOT_ID as BOOKMARK_ROOT_ID,
 };
 pub use extension_cookies::{
     ChangeCause as CookieChangeCause, CookieCaller, CookieChange, CookieStoreId, CookieStoreInfo,
@@ -434,53 +440,21 @@ pub use extension_cookies::{
     SetDetails as CookieSetDetails, SetOutcome as CookieSetOutcome, INCOGNITO_STORE_ID,
     MAX_COOKIE_STATE_BYTES, MAX_COOKIE_TABS, NORMAL_STORE_ID,
 };
-pub use extension_notifications::{
-    ExtNotification, ExtensionNotifications, NotificationButton, NotificationCreateOutcome,
-    NotificationEvent, NotificationItem, NotificationOptions, NotificationPermissionLevel,
-    NotificationTemplate, MAX_NOTIFICATIONS_PER_EXTENSION, MAX_NOTIFICATIONS_TOTAL,
-    MAX_NOTIFICATION_BUTTONS, MAX_NOTIFICATION_ID_CHARS, MAX_NOTIFICATION_ITEMS,
-    MAX_NOTIFICATION_MESSAGE_CHARS, MAX_NOTIFICATION_STATE_BYTES,
-    MAX_NOTIFICATION_TITLE_CHARS, MAX_NOTIFICATION_URL_CHARS,
-};
-pub use extension_web_navigation::{
-    nav_filters_match, ExtensionWebNavigation, NavEvent, NavFrame, NavUrlFilter, NavigationStart,
-    TransitionQualifier, MAX_DOCUMENT_ID_CHARS, MAX_FILTER_CRITERION_CHARS, MAX_FILTER_PORTS,
-    MAX_FILTER_SCHEMES, MAX_NAV_ERROR_CHARS, MAX_NAV_FRAMES, MAX_NAV_FRAMES_PER_TAB, MAX_NAV_TABS,
-    MAX_NAV_URL_BYTES, MAX_URL_FILTERS,
+pub use extension_downloads::{
+    iso8601_ms as download_iso8601_ms, parse_iso8601_ms as parse_download_iso8601_ms,
+    validate_download_filename, validate_download_url as validate_extension_download_url,
+    DangerType as DownloadDangerType, DeltaValue as DownloadDeltaValue, DownloadChange,
+    DownloadDelta, DownloadItem, DownloadOptions, DownloadQuery,
+    DownloadState as ExtensionDownloadState, ExtensionDownloads, FilenameConflictAction,
+    InterruptReason as DownloadInterruptReason, MAX_DOWNLOAD_BODY_BYTES,
+    MAX_DOWNLOAD_FILENAME_CHARS, MAX_DOWNLOAD_HEADERS, MAX_DOWNLOAD_ITEMS,
+    MAX_DOWNLOAD_STATE_BYTES, MAX_DOWNLOAD_URL_CHARS,
 };
 pub use extension_history::{
-    DeleteRangeOutcome as HistoryDeleteRangeOutcome, ExtensionHistory, HistoryItem,
-    HistoryRemoved, HistorySearchQuery, RecordOutcome as HistoryRecordOutcome, TransitionType,
-    VisitItem, MAX_HISTORY_ITEMS, MAX_HISTORY_SEARCH_CHARS, MAX_HISTORY_SEARCH_RESULTS,
+    DeleteRangeOutcome as HistoryDeleteRangeOutcome, ExtensionHistory, HistoryItem, HistoryRemoved,
+    HistorySearchQuery, RecordOutcome as HistoryRecordOutcome, TransitionType, VisitItem,
+    MAX_HISTORY_ITEMS, MAX_HISTORY_SEARCH_CHARS, MAX_HISTORY_SEARCH_RESULTS,
     MAX_HISTORY_STATE_BYTES, MAX_HISTORY_VISITS,
-};
-pub use extension_downloads::{
-    iso8601_ms as download_iso8601_ms,
-    parse_iso8601_ms as parse_download_iso8601_ms, validate_download_filename,
-    validate_download_url as validate_extension_download_url,
-    DangerType as DownloadDangerType,
-    DeltaValue as DownloadDeltaValue, DownloadChange, DownloadDelta, DownloadItem,
-    DownloadOptions, DownloadQuery, DownloadState as ExtensionDownloadState,
-    ExtensionDownloads,
-    FilenameConflictAction, InterruptReason as DownloadInterruptReason,
-    MAX_DOWNLOAD_BODY_BYTES, MAX_DOWNLOAD_FILENAME_CHARS, MAX_DOWNLOAD_HEADERS,
-    MAX_DOWNLOAD_ITEMS, MAX_DOWNLOAD_STATE_BYTES, MAX_DOWNLOAD_URL_CHARS,
-};
-pub use extension_action::{
-    ActionChange, ActionClickEvent, ActionField, ActionKind, ActionStateView, ActionUiUsage,
-    BadgeColor, ClickOutcome, ExtensionActionUi, IconSet, OptionsOutcome, PopupCloseReason,
-    PopupSession, SidePanelSession, SidePanelView, DEFAULT_BADGE_BACKGROUND,
-    DEFAULT_BADGE_TEXT_COLOR, MAX_ACTION_CHANGE_RECORDS, MAX_ACTION_EXTENSIONS,
-    MAX_ACTION_STATE_BYTES, MAX_ACTION_TABS_PER_EXTENSION, MAX_ACTION_TITLE_CHARS,
-    MAX_BADGE_TEXT_CHARS as MAX_ACTION_BADGE_TEXT_CHARS, MAX_ICON_SIZES, MAX_ICON_SIZE_PX, MAX_QUEUED_CLICK_EVENTS,
-    POPUP_MAX_HEIGHT_PX, POPUP_MAX_WIDTH_PX, POPUP_MIN_PX,
-};
-pub use extension_bookmarks::{
-    BookmarkCreate, BookmarkDestination, BookmarkEvent, BookmarkNode, BookmarkSearch,
-    BookmarkTree, BookmarkUnmodifiable, BookmarkUpdate, BOOKMARKS_BAR_ID, MANAGED_BOOKMARKS_ID,
-    MAX_BOOKMARK_DEPTH, MAX_BOOKMARK_NODES, MAX_BOOKMARK_RECENT, MAX_BOOKMARK_STATE_BYTES,
-    MAX_BOOKMARK_TITLE_CHARS, MAX_MANAGED_BOOKMARKS, MOBILE_BOOKMARKS_ID, OTHER_BOOKMARKS_ID,
-    ROOT_ID as BOOKMARK_ROOT_ID,
 };
 pub use extension_install::{
     AckKind, AuditEntry, AuditEvent, CapabilityInventory, CleanupStep, ConsentItem,
@@ -490,19 +464,27 @@ pub use extension_install::{
     MAX_PENDING_PROPOSALS, MAX_POLICY_IDS, PROPOSAL_TTL_MS,
 };
 pub use extension_menus::{
-    parse_shortcut, substitute_title, CommandDispatch, CommandInfo, CommandRegistry,
-    CommandRoute, ExtensionMenus, MenuClickDispatch, MenuClickRoute, MenuContext, MenuCreate,
-    MenuItem, MenuItemType, MenuRegistry, MenuRenderEntry, MenuUpdate, OnClickData, RightClick,
-    Shortcut, ShortcutDiagnostic, ShortcutPlatform, MAX_MENU_DEPTH, MAX_MENU_EXTENSIONS,
-    MAX_MENU_ID_CHARS, MAX_MENU_ITEMS_PER_EXTENSION, MAX_MENU_STATE_BYTES, MAX_MENU_TITLE_CHARS,
+    parse_shortcut, substitute_title, CommandDispatch, CommandInfo, CommandRegistry, CommandRoute,
+    ExtensionMenus, MenuClickDispatch, MenuClickRoute, MenuContext, MenuCreate, MenuItem,
+    MenuItemType, MenuRegistry, MenuRenderEntry, MenuUpdate, OnClickData, RightClick, Shortcut,
+    ShortcutDiagnostic, ShortcutPlatform, MAX_MENU_DEPTH, MAX_MENU_EXTENSIONS, MAX_MENU_ID_CHARS,
+    MAX_MENU_ITEMS_PER_EXTENSION, MAX_MENU_STATE_BYTES, MAX_MENU_TITLE_CHARS,
     MAX_MENU_URL_PATTERNS, MAX_SELECTION_TEXT_CHARS, MAX_SUGGESTED_SHORTCUTS,
 };
+pub use extension_notifications::{
+    ExtNotification, ExtensionNotifications, NotificationButton, NotificationCreateOutcome,
+    NotificationEvent, NotificationItem, NotificationOptions, NotificationPermissionLevel,
+    NotificationTemplate, MAX_NOTIFICATIONS_PER_EXTENSION, MAX_NOTIFICATIONS_TOTAL,
+    MAX_NOTIFICATION_BUTTONS, MAX_NOTIFICATION_ID_CHARS, MAX_NOTIFICATION_ITEMS,
+    MAX_NOTIFICATION_MESSAGE_CHARS, MAX_NOTIFICATION_STATE_BYTES, MAX_NOTIFICATION_TITLE_CHARS,
+    MAX_NOTIFICATION_URL_CHARS,
+};
 pub use extension_package::{
-    extension_id_from_crx_id, extension_id_from_public_key, inspect_package,
-    is_valid_extension_id, unpacked_extension_id, ExtensionPackage, LoadedRuleset,
-    PackageEntry, PackageFormat, PackageReport, SignatureStatus, UnpackReport,
-    MAX_CRX_HEADER_BYTES, MAX_PACKAGE_BYTES, MAX_PACKAGE_ENTRIES, MAX_PACKAGE_FILE_BYTES,
-    MAX_PACKAGE_PATH_CHARS, MAX_PACKAGE_RATIO, MAX_PACKAGE_TOTAL_BYTES,
+    extension_id_from_crx_id, extension_id_from_public_key, inspect_package, is_valid_extension_id,
+    unpacked_extension_id, ExtensionPackage, LoadedRuleset, PackageEntry, PackageFormat,
+    PackageReport, SignatureStatus, UnpackReport, MAX_CRX_HEADER_BYTES, MAX_PACKAGE_BYTES,
+    MAX_PACKAGE_ENTRIES, MAX_PACKAGE_FILE_BYTES, MAX_PACKAGE_PATH_CHARS, MAX_PACKAGE_RATIO,
+    MAX_PACKAGE_TOTAL_BYTES,
 };
 pub use extension_registry::{
     ContentScriptMatch, ExtensionRegistry, ExtensionResource, ExtensionSummary, InstallConsent,
@@ -514,33 +496,45 @@ pub use extension_registry::{
     MAX_STATIC_RULESETS,
 };
 pub use extension_storage::{
-    ExtensionStorage, GetKeys, SessionAccessLevel, StorageArea, StorageChange,
-    StorageContext, StorageError, StoragePermissions, StorageUsage, StorageValue,
-    LOCAL_QUOTA_BYTES, MANAGED_QUOTA_BYTES, MAX_STORAGE_EXTENSIONS,
-    MAX_STORAGE_KEY_BYTES, MAX_STORAGE_STATE_BYTES, MAX_STORAGE_VALUE_DEPTH,
-    MAX_STORAGE_VALUE_NODES, SESSION_QUOTA_BYTES, SYNC_MAX_ITEMS,
+    ExtensionStorage, GetKeys, SessionAccessLevel, StorageArea, StorageChange, StorageContext,
+    StorageError, StoragePermissions, StorageUsage, StorageValue, LOCAL_QUOTA_BYTES,
+    MANAGED_QUOTA_BYTES, MAX_STORAGE_EXTENSIONS, MAX_STORAGE_KEY_BYTES, MAX_STORAGE_STATE_BYTES,
+    MAX_STORAGE_VALUE_DEPTH, MAX_STORAGE_VALUE_NODES, SESSION_QUOTA_BYTES, SYNC_MAX_ITEMS,
     SYNC_MAX_WRITES_PER_HOUR, SYNC_MAX_WRITES_PER_MINUTE, SYNC_QUOTA_BYTES,
     SYNC_QUOTA_BYTES_PER_ITEM, UNLIMITED_LOCAL_QUOTA_BYTES,
+};
+pub use extension_tabs::{
+    glob_match as tab_glob_match, tab_url_matches, validate_tab_url, CreateTabProps,
+    CreateWindowProps, ExtTab, ExtTabGroup, ExtWindow, ExtensionTabs, GroupColor as TabGroupColor,
+    GroupQuery, MutedInfo as TabMutedInfo, TabChangeInfo, TabQuery, TabStatus, TabWindowEvent,
+    TabsMutation, UpdateTabProps, UpdateWindowProps, WindowState, WindowType, ZoomSettings,
+    DEFAULT_ZOOM_FACTOR, MAX_INVENTORY_TABS, MAX_TABS_STATE_BYTES, MAX_TAB_GROUPS,
+    MAX_TAB_NAV_STACK, MAX_TAB_TITLE_CHARS, MAX_TAB_URL_CHARS, MAX_TAB_WINDOWS, TAB_GROUP_ID_NONE,
+    TAB_ID_NONE, WINDOW_ID_CURRENT, WINDOW_ID_NONE,
 };
 pub use extension_update::{
     compare_extension_versions, evaluate_update, parse_update_manifest, plan_update_check,
     plan_update_checks, AppUpdate, AvailableUpdate, ExtensionUpdateState, InstalledForUpdate,
-    ManualCheck, UpdateCheckRequest, UpdateDecision, UpdateManifest, UpdateScheduler,
-    UpdateStatus, MAX_UPDATE_APPS, MAX_UPDATE_BATCH_EXTENSIONS, MAX_UPDATE_IDS_PER_REQUEST,
+    ManualCheck, UpdateCheckRequest, UpdateDecision, UpdateManifest, UpdateScheduler, UpdateStatus,
+    MAX_UPDATE_APPS, MAX_UPDATE_BATCH_EXTENSIONS, MAX_UPDATE_IDS_PER_REQUEST,
     MAX_UPDATE_MANIFEST_BYTES, MAX_UPDATE_SCHEDULE_ENTRIES, MAX_UPDATE_STATE_BYTES,
-    MAX_UPDATE_URL_BYTES, UPDATE_BACKOFF_BASE_MS, UPDATE_BACKOFF_MAX_MS,
-    UPDATE_CHECK_INTERVAL_MS, UPDATE_INITIAL_SPREAD_MS, UPDATE_MANUAL_MIN_INTERVAL_MS,
+    MAX_UPDATE_URL_BYTES, UPDATE_BACKOFF_BASE_MS, UPDATE_BACKOFF_MAX_MS, UPDATE_CHECK_INTERVAL_MS,
+    UPDATE_INITIAL_SPREAD_MS, UPDATE_MANUAL_MIN_INTERVAL_MS,
+};
+pub use extension_web_navigation::{
+    nav_filters_match, ExtensionWebNavigation, NavEvent, NavFrame, NavUrlFilter, NavigationStart,
+    TransitionQualifier, MAX_DOCUMENT_ID_CHARS, MAX_FILTER_CRITERION_CHARS, MAX_FILTER_PORTS,
+    MAX_FILTER_SCHEMES, MAX_NAV_ERROR_CHARS, MAX_NAV_FRAMES, MAX_NAV_FRAMES_PER_TAB, MAX_NAV_TABS,
+    MAX_NAV_URL_BYTES, MAX_URL_FILTERS,
 };
 pub use extensions::{
-    glob_match, parse_extension_version, parse_manifest, parse_manifest_bytes,
-    parse_match_pattern, Action as ExtensionAction, Background as ExtensionBackground,
-    ContentScript, Diagnostic as ManifestDiagnostic, ExtensionManifest, HostAccess,
-    HostPattern, ManifestReport, MatchPattern, Permission as ExtensionPermission,
-    Risk as PermissionRisk, SchemePattern, Severity as ManifestSeverity,
-    WebAccessibleResource, MAX_CONTENT_SCRIPTS,
-    MAX_DIAGNOSTICS as MAX_MANIFEST_DIAGNOSTICS,
-    MAX_JSON_DEPTH as MAX_MANIFEST_JSON_DEPTH, MAX_MANIFEST_BYTES, MAX_MATCH_PATTERNS,
-    MAX_PERMISSIONS as MAX_EXTENSION_PERMISSIONS,
+    glob_match, parse_extension_version, parse_manifest, parse_manifest_bytes, parse_match_pattern,
+    Action as ExtensionAction, Background as ExtensionBackground, ContentScript,
+    Diagnostic as ManifestDiagnostic, ExtensionManifest, HostAccess, HostPattern, ManifestReport,
+    MatchPattern, Permission as ExtensionPermission, Risk as PermissionRisk, SchemePattern,
+    Severity as ManifestSeverity, WebAccessibleResource, MAX_CONTENT_SCRIPTS,
+    MAX_DIAGNOSTICS as MAX_MANIFEST_DIAGNOSTICS, MAX_JSON_DEPTH as MAX_MANIFEST_JSON_DEPTH,
+    MAX_MANIFEST_BYTES, MAX_MATCH_PATTERNS, MAX_PERMISSIONS as MAX_EXTENSION_PERMISSIONS,
 };
 pub use favicon::{
     capture as capture_favicon, decode_ico, discover_candidates as discover_favicon_candidates,
@@ -629,20 +623,19 @@ pub use reading_list::{
     MAX_SNAPSHOT_PARAGRAPHS,
 };
 pub use reporting::{
-    extract_csp_reporting, legacy_csp_report_json, normalize_origin, parse_nel,
-    parse_report_to, parse_reporting_endpoints, redact_report_url, resolve_report_uri,
-    should_sample, validate_endpoint_url, CrashReason, CspReporting, DeliveryOutcome,
-    DeliveryPlan, Disposition as ReportDisposition, DropReason as ReportDropReason,
-    EndpointGroup, EnqueueOutcome, IngestReport, NelPhase, NelPolicy, OutcomeReport,
-    QueuedReport, ReportBody, ReportInput, ReportType, ReportingClient, ReportingDiagnostic,
-    ReportingEndpoint, ReportingStats, DEFAULT_GROUP_MAX_AGE_SECS, DELIVERY_BACKOFF_BASE_MS,
-    DELIVERY_BACKOFF_MAX_MS, MAX_DELIVERY_ATTEMPTS, MAX_DELIVERY_BATCH_BYTES,
-    MAX_DELIVERY_BATCH_REPORTS, MAX_ENDPOINTS_PER_GROUP, MAX_ENDPOINT_GROUPS_PER_ORIGIN,
-    MAX_ENDPOINT_URL_BYTES, MAX_GROUP_MAX_AGE_SECS,
-    MAX_GROUP_NAME_CHARS as MAX_REPORTING_GROUP_NAME_CHARS, MAX_POLICY_CHARS,
-    MAX_QUEUED_REPORTS_PER_ORIGIN, MAX_QUEUED_REPORTS_TOTAL, MAX_REPORTING_HEADER_BYTES,
-    MAX_REPORTING_STATE_BYTES, MAX_REPORT_FIELD_CHARS, MAX_REPORT_SAMPLE_CHARS,
-    REPORT_DEDUPE_WINDOW_MS, REPORT_MAX_AGE_MS,
+    extract_csp_reporting, legacy_csp_report_json, normalize_origin, parse_nel, parse_report_to,
+    parse_reporting_endpoints, redact_report_url, resolve_report_uri, should_sample,
+    validate_endpoint_url, CrashReason, CspReporting, DeliveryOutcome, DeliveryPlan,
+    Disposition as ReportDisposition, DropReason as ReportDropReason, EndpointGroup,
+    EnqueueOutcome, IngestReport, NelPhase, NelPolicy, OutcomeReport, QueuedReport, ReportBody,
+    ReportInput, ReportType, ReportingClient, ReportingDiagnostic, ReportingEndpoint,
+    ReportingStats, DEFAULT_GROUP_MAX_AGE_SECS, DELIVERY_BACKOFF_BASE_MS, DELIVERY_BACKOFF_MAX_MS,
+    MAX_DELIVERY_ATTEMPTS, MAX_DELIVERY_BATCH_BYTES, MAX_DELIVERY_BATCH_REPORTS,
+    MAX_ENDPOINTS_PER_GROUP, MAX_ENDPOINT_GROUPS_PER_ORIGIN, MAX_ENDPOINT_URL_BYTES,
+    MAX_GROUP_MAX_AGE_SECS, MAX_GROUP_NAME_CHARS as MAX_REPORTING_GROUP_NAME_CHARS,
+    MAX_POLICY_CHARS, MAX_QUEUED_REPORTS_PER_ORIGIN, MAX_QUEUED_REPORTS_TOTAL,
+    MAX_REPORTING_HEADER_BYTES, MAX_REPORTING_STATE_BYTES, MAX_REPORT_FIELD_CHARS,
+    MAX_REPORT_SAMPLE_CHARS, REPORT_DEDUPE_WINDOW_MS, REPORT_MAX_AGE_MS,
 };
 pub use restore::{
     apply_restore_plan, capture_snapshot, plan_restore, sanitize_form_fields, validate_restore_url,

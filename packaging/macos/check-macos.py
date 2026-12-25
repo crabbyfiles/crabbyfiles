@@ -304,9 +304,12 @@ def main():
           "prints the SHA256SUMS.txt line")
 
     install = read_text_bounded((macos / "INSTALL-MACOS.md"))
+    # The checksum file is per-arch (SHA256SUMS-macos-<arch>.txt,
+    # renamed 2026-12-24); pin the per-arch token, not the old
+    # generic SHA256SUMS.txt name.
     check("Not Developer ID signed and not notarized" in install
           and "Gatekeeper" in install
-          and "SHA256SUMS.txt" in install,
+          and "SHA256SUMS-macos-" in install,
           "INSTALL-MACOS.md keeps unsigned/Gatekeeper/checksum guidance")
     check(re.search(r"macOS 11(?![0-9])", install) is not None
           and not re.search(r"macOS (?:1[2-9]|[2-9][0-9])"

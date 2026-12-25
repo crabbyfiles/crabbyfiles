@@ -9,6 +9,10 @@
 # unnotarized, with Gatekeeper bypass notes in every zip
 # (packaging/macos/INSTALL-MACOS.md). Optionally attaches
 # zips + SHA256SUMS-macos.txt to an existing release tag.
+# Permissions: top-level stays read-only (least-privilege pin in
+# test-packaging.py); only the "Attach to release" step escalates
+# to contents: write, because gh release upload is the sole
+# write action this workflow performs.
 name: macOS build (unsigned)
 on:
   workflow_dispatch:
@@ -24,7 +28,7 @@ on:
         type: choice
         options: ["all", "arm64", "x86_64"]
 permissions:
-  contents: write
+  contents: read
 jobs:
   build-arm64:
     name: Build macOS arm64
@@ -91,6 +95,8 @@ jobs:
           if-no-files-found: error
       - name: Attach to release
         if: inputs.release_tag != ''
+        permissions:
+          contents: write
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "${{ inputs.release_tag }}" dist/*.zip "dist/SHA256SUMS-macos-arm64.txt" --clobber
@@ -156,6 +162,8 @@ jobs:
           if-no-files-found: error
       - name: Attach to release
         if: inputs.release_tag != ''
+        permissions:
+          contents: write
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "${{ inputs.release_tag }}" dist/*.zip "dist/SHA256SUMS-macos-x86_64.txt" --clobber

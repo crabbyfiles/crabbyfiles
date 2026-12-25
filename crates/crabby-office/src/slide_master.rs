@@ -43,12 +43,11 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
                 | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
                 | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
     };
-    if text.chars().any(|c| {
-        c.is_control() || format(c) || (c.is_whitespace() && c != ' ')
-    }) {
-        return Err(format!(
-            "{what} holds control or format characters"
-        ));
+    if text
+        .chars()
+        .any(|c| c.is_control() || format(c) || (c.is_whitespace() && c != ' '))
+    {
+        return Err(format!("{what} holds control or format characters"));
     }
     // Credential scan on a normalized copy: fullwidth ASCII
     // folded, lowercased, whitespace removed, so
@@ -798,5 +797,4 @@ mod tests {
             assert!(book.validate().is_err(), "{bad:?} must refuse");
         }
     }
-
 }

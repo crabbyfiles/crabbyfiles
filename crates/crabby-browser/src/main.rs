@@ -3306,12 +3306,8 @@ impl App {
                         .unwrap_or_default();
                 // Form POST navigation: SameSite compares
                 // against the submitting document.
-                let fetched = fetch_request_from(
-                    &submission.url,
-                    &request,
-                    &document_url,
-                    document_policy,
-                );
+                let fetched =
+                    fetch_request_from(&submission.url, &request, &document_url, document_policy);
                 if let Some((final_url, title)) =
                     self.load_fetched(fetched, &submission.url, "Form submission")
                 {

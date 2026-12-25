@@ -1281,12 +1281,10 @@ fn validate_component(part: &str, entry_name: &str) -> Result<()> {
     if part.is_empty()
         || part.ends_with('.')
         || part.ends_with(' ')
-        || part
-            .chars()
-            .any(|c| {
-                matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*')
-                    || crate::dup_detect::is_hostile_char(c)
-            })
+        || part.chars().any(|c| {
+            matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*')
+                || crate::dup_detect::is_hostile_char(c)
+        })
         || is_windows_reserved(part)
     {
         return Err(ArchiveError::UnsafePath(entry_name.to_string()));
@@ -3990,10 +3988,46 @@ mod chief1725_tests {
     use super::*;
     #[test]
     fn chief1725_safe_join_rejects_canonical_format_set() {
-        for c in ['\u{00ad}','\u{034f}','\u{061c}','\u{115f}','\u{1160}','\u{17b4}','\u{180b}','\u{180f}','\u{200b}','\u{2028}','\u{202e}','\u{2065}','\u{2800}','\u{3164}','\u{fe0f}','\u{feff}','\u{ffa0}','\u{fff9}','\u{fffc}','\u{1bca0}','\u{1d173}','\u{e0001}','\u{e0100}','\u{13430}','\u{1343f}','\u{fdd0}','\u{fdef}','\u{fff0}','\u{fff8}','\u{fffe}','\u{ffff}','\u{1fffe}','\u{10ffff}'] {
-            assert!(safe_join(Path::new("/tmp/dest"), &format!("report{c}.txt")).is_err(), "{c:?} accepted");
+        for c in [
+            '\u{00ad}',
+            '\u{034f}',
+            '\u{061c}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{17b4}',
+            '\u{180b}',
+            '\u{180f}',
+            '\u{200b}',
+            '\u{2028}',
+            '\u{202e}',
+            '\u{2065}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{fe0f}',
+            '\u{feff}',
+            '\u{ffa0}',
+            '\u{fff9}',
+            '\u{fffc}',
+            '\u{1bca0}',
+            '\u{1d173}',
+            '\u{e0001}',
+            '\u{e0100}',
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert!(
+                safe_join(Path::new("/tmp/dest"), &format!("report{c}.txt")).is_err(),
+                "{c:?} accepted"
+            );
         }
         assert!(safe_join(Path::new("/tmp/dest"), "report.txt").is_ok());
     }
 }
-
