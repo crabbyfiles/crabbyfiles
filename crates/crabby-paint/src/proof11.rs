@@ -284,13 +284,13 @@ mod tests {
         let png = png_with(&[
             ihdr(6),
             png_chunk(b"tEXt", b"Title\x00Hello"),
-            png_chunk(b"iCCP", b"sRGB\x00\x00\x78\x9c\x00"),
+            png_chunk(b"iCCP", &crate::codecs::iccp_test_payload()),
             idat,
             iend,
         ]);
         let meta = parse_png_metadata(&png).unwrap();
         assert_eq!(meta.text[0].value, "Hello");
-        assert_eq!(meta.icc_compressed_bytes, Some(3));
+        assert!(meta.icc_compressed_bytes.is_some_and(|n| n > 3));
     }
 
     #[test]

@@ -495,8 +495,11 @@ mod tests {
                 bits.push((code >> i) & 1 == 1);
             }
         };
-        push(&mut bits, 1, 1); // BFINAL
-        push(&mut bits, 0b01, 2); // BTYPE fixed
+        // Header fields are LSB-first (Huffman codes
+        // below are MSB-first).
+        bits.push(true); // BFINAL
+        bits.push(true); // BTYPE=01, low bit first
+        bits.push(false);
         for &byte in data {
             let sym = byte as u32;
             if sym <= 143 {
@@ -691,13 +694,13 @@ mod tests {
         // inside the block. IFD0 3 entries: extra at 50;
         // strip bytes at 50..58.
         let honest = exif(
-            &[ORIENT, (0x0111, 4, 1, long1(50)), (0x0117, 4, 1, long1(8))],
+            &[(0x0111, 4, 1, long1(50)), ORIENT, (0x0117, 4, 1, long1(8))],
             &[0xaa; 8],
             0,
         );
         assert!(parse_exif_tiff(&honest).is_ok(), "honest strips refused");
         // Offsets with no byte counts (and vice versa).
-        let unpaired = exif(&[ORIENT, (0x0111, 4, 1, long1(38))], &[0xaa; 8], 0);
+        let unpaired = exif(&[(0x0111, 4, 1, long1(38)), ORIENT], &[0xaa; 8], 0);
         assert!(
             parse_exif_tiff(&unpaired).is_err(),
             "StripOffsets without ByteCounts certified"
@@ -710,8 +713,8 @@ mod tests {
         // Strip range running past the block.
         let overrun = exif(
             &[
-                ORIENT,
                 (0x0111, 4, 1, long1(50)),
+                ORIENT,
                 (0x0117, 4, 1, long1(999)),
             ],
             &[0xaa; 8],
@@ -723,7 +726,7 @@ mod tests {
         );
         // Count mismatch between the pair.
         let mismatch = exif(
-            &[ORIENT, (0x0111, 4, 2, long1(50)), (0x0117, 4, 1, long1(8))],
+            &[(0x0111, 4, 2, long1(50)), ORIENT, (0x0117, 4, 1, long1(8))],
             &[0u8; 16],
             0,
         );

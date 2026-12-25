@@ -445,7 +445,9 @@ mod tests {
             elem(b"mAB ", &p)
         };
         let curve = curv_elem();
-        assert!(parse_icc(&icc(&[(b"A2B0", mab([32, 0, 0, 0, 0], &curve))], None)).is_ok());
+        // B-curve array: one per output channel (proof33).
+        let curves = [curve.clone(), curve.clone(), curve.clone()].concat();
+        assert!(parse_icc(&icc(&[(b"A2B0", mab([32, 0, 0, 0, 0], &curves))], None)).is_ok());
         for bad in [
             mab([0, 0, 0, 0, 0], &curve),        // no processing elements
             mab([999, 0, 0, 0, 0], &curve),      // offset past element
@@ -466,6 +468,11 @@ mod tests {
             let mut p = vendor.to_be_bytes().to_vec();
             p.extend_from_slice(&count.to_be_bytes());
             p.extend_from_slice(&[0u8; 64]); // prefix + suffix
+                                             // One whole record per declared colour
+                                             // (proof33): name + PCS + RGB device coords.
+            for _ in 0..count {
+                p.extend_from_slice(&[0u8; 44]);
+            }
             elem(b"ncl2", &p)
         };
         assert!(parse_icc(&icc(&[(b"ncl2", ncl2(0, 1))], None)).is_ok());
@@ -830,7 +837,10 @@ mod tests {
     }
 
     fn jpeg(parts: &[Vec<u8>]) -> Vec<u8> {
+        // Honest fixtures carry the tables their scans
+        // name (proof33).
         let mut b = vec![0xff, 0xd8];
+        b.extend_from_slice(&crate::color_mgmt::jpeg_test_tables());
         for part in parts {
             b.extend_from_slice(part);
         }

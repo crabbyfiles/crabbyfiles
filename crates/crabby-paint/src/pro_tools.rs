@@ -1172,7 +1172,12 @@ pub fn quantize_dithered(
                 if a == 0 {
                     continue;
                 }
-                let offset = matrix[(y % n) as usize][(x % n) as usize] * 255.0 * strength;
+                // The threshold offset is display-space,
+                // like diffused error (proof32): on a
+                // semi-transparent pixel it scales by
+                // 1/alpha in straight space (proof33).
+                let offset = matrix[(y % n) as usize][(x % n) as usize] * 255.0 * strength
+                    / (a as f32 / 255.0);
                 let c = channels(px);
                 let nearest = nearest_in(
                     [

@@ -227,7 +227,7 @@ fn md5(data: &[u8]) -> [u8; 16] {
 /// however well they frame. Private types pass (forward
 /// compat); a private tag carrying a standard type must
 /// still carry that type whole.
-fn icc_element_ok(element: &[u8]) -> bool {
+fn icc_element_ok(element: &[u8], device_channels: usize) -> bool {
     let ty = &element[..4];
     let u32_at = |at: usize| -> Option<u32> {
         element
@@ -430,9 +430,12 @@ fn icc_element_ok(element: &[u8]) -> bool {
         b"mAB " | b"mBA " => {
             // Header: channels, reserved, offsets to B
             // curves / matrix / M curves / CLUT / A curves.
-            // At least one element, offsets aligned, inside
-            // the element, distinct, and curve offsets
-            // point at curve elements.
+            // At depth (proof33): a curve slot holds an
+            // array of one whole curve per channel (B/M:
+            // output, A: input), the CLUT holds its full
+            // grid data and no grid points for absent
+            // channels, and sub-element extents are whole,
+            // aligned, inside and non-overlapping.
             if element.len() < 32
                 || element[8] == 0
                 || element[8] > 15
@@ -444,7 +447,42 @@ fn icc_element_ok(element: &[u8]) -> bool {
             if u16_at(10) != Some(0) {
                 return false;
             }
-            let mut offsets: Vec<usize> = Vec::new();
+            let (input, output) = (element[8] as usize, element[9] as usize);
+            // One whole curv/para sub-element at `at`;
+            // returns its padded extent end.
+            let curve_end = |at: usize| -> Option<usize> {
+                let sub = element.get(at..)?;
+                if sub.len() < 8 || sub[4..8] != [0, 0, 0, 0] {
+                    return None;
+                }
+                let size = match &sub[..4] {
+                    b"curv" => {
+                        let count = u32::from_be_bytes(sub.get(8..12)?.try_into().ok()?) as usize;
+                        12usize.checked_add(count.checked_mul(2)?)?
+                    }
+                    b"para" => {
+                        let func = u16::from_be_bytes(sub.get(8..10)?.try_into().ok()?);
+                        let params = match func {
+                            0 => 1,
+                            1 => 3,
+                            2 => 4,
+                            3 => 5,
+                            4 => 7,
+                            _ => return None,
+                        };
+                        12 + 4 * params
+                    }
+                    _ => return None,
+                };
+                let padded = size.checked_add(3)? & !3;
+                let slice = element.get(at..at.checked_add(padded)?)?;
+                if slice[size..].iter().any(|&b| b != 0) || !icc_element_ok(slice, device_channels)
+                {
+                    return None;
+                }
+                Some(at + padded)
+            };
+            let mut extents: Vec<(usize, usize)> = Vec::new();
             for i in 0..5 {
                 let Some(off) = u32_at(12 + i * 4).map(|v| v as usize) else {
                     return false;
@@ -452,32 +490,78 @@ fn icc_element_ok(element: &[u8]) -> bool {
                 if off == 0 {
                     continue;
                 }
-                if off < 32 || off % 4 != 0 || off + 8 > element.len() || offsets.contains(&off) {
+                if off < 32 || off % 4 != 0 || off + 8 > element.len() {
                     return false;
                 }
-                offsets.push(off);
-                // Curve slots (0, 2, 4) hold curv/para;
-                // the CLUT slot (3) holds grid+precision.
-                let sub = &element[off..off + 4];
-                let slot_ok = match i {
-                    0 | 2 | 4 => matches!(sub, b"curv" | b"para"),
-                    3 => {
-                        element.get(off + 16).is_some_and(|&p| p == 1 || p == 2)
-                            && element[off..off + element[8] as usize]
-                                .iter()
-                                .all(|&g| g >= 2)
+                let end = match i {
+                    0 | 2 | 4 => {
+                        let channels = if i == 4 { input } else { output };
+                        let mut at = off;
+                        for _ in 0..channels {
+                            match curve_end(at) {
+                                Some(next) => at = next,
+                                None => return false,
+                            }
+                        }
+                        at
                     }
-                    _ => off + 48 <= element.len(), // matrix: 12 s15Fixed16
+                    3 => {
+                        // CLUT: 16 grid bytes, precision,
+                        // 3 padding bytes, then grid data.
+                        let Some(grid) = element.get(off..off + 16) else {
+                            return false;
+                        };
+                        if grid[..input].iter().any(|&g| g < 2)
+                            || grid[input..].iter().any(|&g| g != 0)
+                        {
+                            return false;
+                        }
+                        let Some(&precision) = element.get(off + 16) else {
+                            return false;
+                        };
+                        if precision != 1 && precision != 2 {
+                            return false;
+                        }
+                        if element.get(off + 17..off + 20) != Some(&[0, 0, 0][..]) {
+                            return false;
+                        }
+                        let cells = grid[..input]
+                            .iter()
+                            .try_fold(1usize, |acc, &g| acc.checked_mul(g as usize));
+                        let Some(data) = cells
+                            .and_then(|c| c.checked_mul(output))
+                            .and_then(|c| c.checked_mul(precision as usize))
+                        else {
+                            return false;
+                        };
+                        match off.checked_add(20).and_then(|v| v.checked_add(data)) {
+                            Some(end) if end <= element.len() => end,
+                            _ => return false,
+                        }
+                    }
+                    _ => {
+                        // Matrix: 12 s15Fixed16 values.
+                        if off + 48 > element.len() {
+                            return false;
+                        }
+                        off + 48
+                    }
                 };
-                if !slot_ok {
+                if extents.iter().any(|&(a, b)| off < b && a < end) {
                     return false;
                 }
+                extents.push((off, end));
             }
-            !offsets.is_empty()
+            !extents.is_empty()
         }
         b"ncl2" => {
             // Vendor flag, colour count, 32-byte prefix
-            // and suffix (printable ASCII, NUL-padded).
+            // and suffix, then one record per colour
+            // (proof33): 32-byte name, 3 PCS coordinates,
+            // and one device coordinate per device
+            // channel. A header claiming colours whose
+            // records are absent is not a named-colour
+            // table.
             if element.len() < 80 {
                 return false;
             }
@@ -486,10 +570,20 @@ fn icc_element_ok(element: &[u8]) -> bool {
                 name[..end].iter().all(|&b| (0x20..=0x7e).contains(&b))
                     && name[end..].iter().all(|&b| b == 0)
             };
+            let Some(count) = u32_at(12).map(|v| v as usize) else {
+                return false;
+            };
+            let record = 38 + 2 * device_channels;
+            let want = count.checked_mul(record).and_then(|v| v.checked_add(80));
             u32_at(8).is_some_and(|v| v <= 1)
-                && u32_at(12).is_some_and(|v| v >= 1)
+                && count >= 1
                 && name_ok(&element[16..48])
                 && name_ok(&element[48..80])
+                && want.is_some_and(|want| exact(want))
+                && (0..count).all(|i| {
+                    let at = 80 + i * record;
+                    name_ok(&element[at..at + 32])
+                })
         }
         _ => true,
     }
@@ -535,6 +629,12 @@ pub(crate) fn icc_test_element(ty: &[u8; 4]) -> Vec<u8> {
             b.extend_from_slice(&[0; 4]); // vendor flag
             b.extend_from_slice(&1u32.to_be_bytes());
             b.extend_from_slice(&[0u8; 64]); // prefix + suffix
+                                             // One whole record (proof33): name, PCS and
+                                             // RGB device coordinates.
+            let mut name = [0u8; 32];
+            name[..4].copy_from_slice(b"Crab");
+            b.extend_from_slice(&name);
+            b.extend_from_slice(&[0; 12]);
         }
         b"para" => {
             b.extend_from_slice(&[0; 4]); // function 0, reserved
@@ -583,7 +683,11 @@ pub(crate) fn icc_test_element(ty: &[u8; 4]) -> Vec<u8> {
             b.extend_from_slice(&[3, 3, 0, 0]);
             b.extend_from_slice(&32u32.to_be_bytes());
             b.extend_from_slice(&[0; 16]);
-            b.extend_from_slice(&icc_test_element(b"curv"));
+            // B-curve array: one curve per output channel
+            // (proof33).
+            for _ in 0..3 {
+                b.extend_from_slice(&icc_test_element(b"curv"));
+            }
         }
         _ => b.extend_from_slice(&[0; 8]),
     }
@@ -591,6 +695,137 @@ pub(crate) fn icc_test_element(ty: &[u8; 4]) -> Vec<u8> {
         b.push(0);
     }
     b
+}
+
+/// The profile's own description strings (desc ASCII
+/// and/or mluc records), for checking an embedding
+/// container's claimed profile name against the profile
+/// it actually carries (proof33). Empty when no desc tag
+/// can be read; callers run `parse_icc` first.
+pub(crate) fn icc_descriptions(bytes: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(count) = be_u32(bytes, 128).map(|v| v as usize) else {
+        return out;
+    };
+    for i in 0..count.min(MAX_ICC_TAGS) {
+        let at = 132 + i * 12;
+        if bytes.get(at..at + 4) != Some(b"desc") {
+            continue;
+        }
+        let (Some(offset), Some(size)) = (be_u32(bytes, at + 4), be_u32(bytes, at + 8)) else {
+            continue;
+        };
+        let Some(element) = bytes.get(offset as usize..(offset + size) as usize) else {
+            continue;
+        };
+        match element.get(..4) {
+            Some(b"desc") => {
+                if let Some(n) = be_u32(element, 8).map(|v| v as usize) {
+                    if let Some(text) = element.get(12..12 + n.saturating_sub(1)) {
+                        out.push(String::from_utf8_lossy(text).into_owned());
+                    }
+                }
+            }
+            Some(b"mluc") => {
+                let records = be_u32(element, 8).unwrap_or(0) as usize;
+                for r in 0..records.min(256) {
+                    let rec = 16 + r * 12;
+                    let (Some(len), Some(off)) =
+                        (be_u32(element, rec + 4), be_u32(element, rec + 8))
+                    else {
+                        continue;
+                    };
+                    if let Some(raw) = element.get(off as usize..(off + len) as usize) {
+                        let units: Vec<u16> = raw
+                            .chunks_exact(2)
+                            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                            .collect();
+                        if let Ok(text) = String::from_utf16(&units) {
+                            out.push(text);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Honest mntr/RGB test profile (desc "Crab") built from
+/// whole elements, for embedding fixtures (proof33).
+#[cfg(test)]
+pub(crate) fn icc_test_profile() -> Vec<u8> {
+    let tags: [(&[u8; 4], &[u8; 4]); 9] = [
+        (b"desc", b"desc"),
+        (b"cprt", b"text"),
+        (b"wtpt", b"XYZ "),
+        (b"rXYZ", b"XYZ "),
+        (b"gXYZ", b"XYZ "),
+        (b"bXYZ", b"XYZ "),
+        (b"rTRC", b"curv"),
+        (b"gTRC", b"curv"),
+        (b"bTRC", b"curv"),
+    ];
+    let elements: Vec<Vec<u8>> = tags.iter().map(|(_, ty)| icc_test_element(ty)).collect();
+    let table_end = 132 + tags.len() * 12;
+    let mut offsets = Vec::new();
+    let mut at = table_end;
+    for element in &elements {
+        offsets.push(at);
+        at += element.len();
+    }
+    let mut b = vec![0u8; at];
+    let size = b.len() as u32;
+    b[0..4].copy_from_slice(&size.to_be_bytes());
+    b[8..12].copy_from_slice(&0x0430_0000u32.to_be_bytes());
+    b[12..16].copy_from_slice(b"mntr");
+    b[16..20].copy_from_slice(b"RGB ");
+    b[20..24].copy_from_slice(b"XYZ ");
+    b[36..40].copy_from_slice(b"acsp");
+    for (i, v) in [0x0000_f6d6u32, 0x0001_0000, 0x0000_d32d]
+        .iter()
+        .enumerate()
+    {
+        b[68 + i * 4..72 + i * 4].copy_from_slice(&v.to_be_bytes());
+    }
+    b[80..84].copy_from_slice(b"CRAB");
+    b[128..132].copy_from_slice(&(tags.len() as u32).to_be_bytes());
+    for (i, (sig, _)) in tags.iter().enumerate() {
+        let entry = 132 + i * 12;
+        b[entry..entry + 4].copy_from_slice(*sig);
+        b[entry + 4..entry + 8].copy_from_slice(&(offsets[i] as u32).to_be_bytes());
+        b[entry + 8..entry + 12].copy_from_slice(&(elements[i].len() as u32).to_be_bytes());
+        b[offsets[i]..offsets[i] + elements[i].len()].copy_from_slice(&elements[i]);
+    }
+    b
+}
+
+/// Complete DQT (0, 1) + DHT (DC/AC 0, 1) table segments
+/// for JPEG fixtures (proof33: scans must name defined
+/// tables, so honest fixtures carry them).
+#[cfg(test)]
+pub(crate) fn jpeg_test_tables() -> Vec<u8> {
+    let seg = |marker: u8, payload: &[u8]| {
+        let mut b = vec![0xff, marker];
+        b.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+        b.extend_from_slice(payload);
+        b
+    };
+    let mut dqt = Vec::new();
+    for id in [0u8, 1] {
+        dqt.push(id);
+        dqt.extend_from_slice(&[16u8; 64]);
+    }
+    let mut dht = Vec::new();
+    for id in [0x00u8, 0x10, 0x01, 0x11] {
+        dht.push(id);
+        let mut counts = [0u8; 16];
+        counts[0] = 1;
+        dht.extend_from_slice(&counts);
+        dht.push(0);
+    }
+    [seg(0xdb, &dqt), seg(0xc4, &dht)].concat()
 }
 
 /// Parse an ICC profile summary. Requires the 128-byte header
@@ -825,7 +1060,27 @@ pub fn parse_icc(bytes: &[u8]) -> Result<IccSummary, String> {
             }
             // The element's internal structure must be
             // whole for its type (proof32).
-            if !icc_element_ok(&bytes[offset as usize..(offset + size) as usize]) {
+            let device_channels = match &bytes[16..20] {
+                b"GRAY" => 1,
+                b"CMYK" | b"4CLR" => 4,
+                b"2CLR" => 2,
+                b"5CLR" => 5,
+                b"6CLR" => 6,
+                b"7CLR" => 7,
+                b"8CLR" => 8,
+                b"9CLR" => 9,
+                b"ACLR" => 10,
+                b"BCLR" => 11,
+                b"CCLR" => 12,
+                b"DCLR" => 13,
+                b"ECLR" => 14,
+                b"FCLR" => 15,
+                _ => 3,
+            };
+            if !icc_element_ok(
+                &bytes[offset as usize..(offset + size) as usize],
+                device_channels,
+            ) {
                 return Err(format!("ICC tag {sig:?} element structure is invalid"));
             }
             // Distinct tags may share one identical element,
@@ -1197,6 +1452,15 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
     let mut seen_xmp_app1 = false;
     let mut dqt_ids: Vec<u8> = Vec::new();
     let mut dht_ids: Vec<u8> = Vec::new();
+    // Tables actually defined (proof33): dqt_ids/dht_ids
+    // reset between progressive scans for duplicate
+    // detection, but a defined table stays defined (and
+    // may be redefined) for later scans. SOF component
+    // quantiser selectors are checked against these at
+    // each scan.
+    let mut defined_dqt: Vec<u8> = Vec::new();
+    let mut defined_dht: Vec<u8> = Vec::new();
+    let mut sof_quants: Vec<(u8, u8)> = Vec::new();
     // Restart interval (proof30): unique DRI, and restart
     // markers in the scan only when one is set.
     let mut restart_interval: Option<u16> = None;
@@ -1236,6 +1500,12 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
             }
             if seen_sof && sof_height == 0 && !seen_dnl {
                 return Err("JPEG zero-height frame has no DNL".into());
+            }
+            // A frame with no scan is not an image
+            // (proof33); SOI+EOI claims no frame and stays
+            // the pinned minimal Ok.
+            if seen_sof && scan_count == 0 {
+                return Err("JPEG frame has no scan".into());
             }
             segments.push(JpegSegment { marker, length: 0 });
             return Ok(segments);
@@ -1334,6 +1604,7 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
                 }
                 sampling_sum += (sampling >> 4) as usize * (sampling & 0x0f) as usize;
                 sof_ids.push(id);
+                sof_quants.push((id, quant));
             }
             // The interleaved MCU holds at most 10 blocks.
             if sampling_sum > 10 {
@@ -1362,6 +1633,9 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
                         return Err("JPEG has a duplicate DQT table id".into());
                     }
                     dqt_ids.push(id);
+                    if !defined_dqt.contains(&id) {
+                        defined_dqt.push(id);
+                    }
                     // A zero quantiser divides by zero in
                     // every decoder (proof30).
                     let values = &rest[1..table];
@@ -1394,6 +1668,9 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
                         return Err("JPEG has a duplicate DHT table id".into());
                     }
                     dht_ids.push(rest[0]);
+                    if !defined_dht.contains(&rest[0]) {
+                        defined_dht.push(rest[0]);
+                    }
                     let symbols: usize = rest[1..17].iter().map(|&c| c as usize).sum();
                     if symbols > 256 || rest.len() < 17 + symbols {
                         return Err("JPEG DHT symbol counts do not match its length".into());
@@ -1496,6 +1773,38 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
                 };
                 if !params_ok {
                     return Err("JPEG SOS spectral parameters are inconsistent".into());
+                }
+                // Table-reference completeness (proof33):
+                // every selector this scan actually uses
+                // names a table defined before the scan.
+                // Sequential scans use both Huffman tables;
+                // progressive DC/AC scans use one (the other
+                // nibble is unused); lossless uses DC only
+                // and no quantiser table.
+                for i in 0..components {
+                    let (id, tables) = (payload[1 + 2 * i], payload[2 + 2 * i]);
+                    if sof_marker != 0xC3 {
+                        let quant = sof_quants
+                            .iter()
+                            .find(|(cid, _)| *cid == id)
+                            .map(|(_, q)| *q)
+                            .unwrap_or(0xff);
+                        if !defined_dqt.contains(&quant) {
+                            return Err("JPEG scan names an undefined quantiser table".into());
+                        }
+                    }
+                    let (dc, ac) = (tables >> 4, tables & 0x0f);
+                    let need_dc = sof_marker != 0xC2 || ss == 0;
+                    let need_ac = match sof_marker {
+                        0xC2 => ss != 0,
+                        0xC3 => false,
+                        _ => true,
+                    };
+                    if (need_dc && !defined_dht.contains(&dc))
+                        || (need_ac && !defined_dht.contains(&(0x10 | ac)))
+                    {
+                        return Err("JPEG scan names an undefined Huffman table".into());
+                    }
                 }
                 scan_count += 1;
                 // Initial (Ah=0) scans count toward
@@ -2308,6 +2617,222 @@ fn validate_exif_sub_tag(
     Ok(())
 }
 
+/// Image-structure tags shared by IFD0 and the
+/// next-IFD (thumbnail) chain (proof33): dimensions,
+/// bits/samples, compression, photometric, planar and
+/// YCbCr tags, strip and JPEG-thumbnail pointers carry
+/// fixed types and value ranges when present. Unknown
+/// tags pass (forward compat). Pairing/range rules that
+/// need sibling tags live in `validate_exif_pairing`.
+fn validate_exif_structure_tag(
+    tag: u16,
+    ty: u16,
+    count: u32,
+    raw: &[u8],
+    little: bool,
+) -> Result<(), String> {
+    let err = |what: &str| Err(format!("EXIF tag {tag:#06x} {what}"));
+    let short = |raw: &[u8]| -> u16 {
+        if little {
+            u16::from_le_bytes([raw[0], raw[1]])
+        } else {
+            u16::from_be_bytes([raw[0], raw[1]])
+        }
+    };
+    let long = |raw: &[u8]| -> u32 {
+        if little {
+            u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])
+        } else {
+            u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]])
+        }
+    };
+    let dim = |ty: u16, count: u32, raw: &[u8]| -> Option<u32> {
+        match (ty, count) {
+            (3, 1) => Some(short(raw) as u32),
+            (4, 1) => Some(long(raw)),
+            _ => None,
+        }
+    };
+    match tag {
+        // ImageWidth / ImageLength / RowsPerStrip: one
+        // SHORT/LONG, nonzero.
+        0x0100 | 0x0101 | 0x0116 => {
+            if dim(ty, count, raw).is_none_or(|v| v == 0) {
+                return err("is not one nonzero SHORT/LONG dimension");
+            }
+        }
+        // BitsPerSample: SHORT(s), each a real depth.
+        0x0102 => {
+            if ty != 3 || count == 0 || raw.chunks_exact(2).any(|c| !(1..=32).contains(&short(c))) {
+                return err("is not SHORT bit depth(s) in 1..=32");
+            }
+        }
+        // Compression: a known TIFF scheme (1 none, 5 LZW,
+        // 6/7 JPEG, 32773 PackBits, ...).
+        0x0103 => {
+            if ty != 3 || count != 1 || !matches!(short(raw), 1..=9 | 32773 | 32809 | 34712 | 34887)
+            {
+                return err("is not a known Compression value");
+            }
+        }
+        // PhotometricInterpretation: known colour model.
+        0x0106 => {
+            if ty != 3
+                || count != 1
+                || !matches!(
+                    short(raw),
+                    0..=6 | 8 | 9 | 10 | 32803 | 32844 | 32845 | 34892
+                )
+            {
+                return err("is not a known PhotometricInterpretation");
+            }
+        }
+        // StripOffsets / StripByteCounts: SHORT/LONG array
+        // (pairing and ranges checked by the caller).
+        0x0111 | 0x0117 => {
+            if !matches!(ty, 3 | 4) || count == 0 {
+                return err("is not a SHORT/LONG array");
+            }
+        }
+        // SamplesPerPixel: one SHORT, at least one sample.
+        0x0115 => {
+            if ty != 3 || count != 1 || short(raw) == 0 || short(raw) > 15 {
+                return err("is not a SHORT sample count in 1..=15");
+            }
+        }
+        // PlanarConfiguration: chunky or planar.
+        0x011c => {
+            if ty != 3 || count != 1 || !matches!(short(raw), 1 | 2) {
+                return err("is not PlanarConfiguration 1/2");
+            }
+        }
+        // Predictor: none / horizontal / floating point.
+        0x013d => {
+            if ty != 3 || count != 1 || !matches!(short(raw), 1..=3) {
+                return err("is not a Predictor in 1..=3");
+            }
+        }
+        // YCbCrSubSampling: horizontal 1/2/4, vertical 1/2.
+        0x0212 => {
+            if ty != 3
+                || count != 2
+                || !matches!(short(raw), 1 | 2 | 4)
+                || !matches!(short(&raw[2..]), 1 | 2)
+            {
+                return err("is not a YCbCr subsampling pair");
+            }
+        }
+        // YCbCrPositioning: centred or co-sited.
+        0x0213 => {
+            if ty != 3 || count != 1 || !matches!(short(raw), 1 | 2) {
+                return err("is not YCbCrPositioning 1/2");
+            }
+        }
+        // ReferenceBlackWhite: 6 rationals, real
+        // denominators.
+        0x0214 => {
+            if ty != 5 || count != 6 {
+                return err("is not 6 RATIONALs");
+            }
+            if (0..6).any(|i| long(&raw[i * 8 + 4..i * 8 + 8]) == 0) {
+                return err("rational denominator is zero");
+            }
+        }
+        // JPEGInterchangeFormat / Length: one LONG each
+        // (pairing and the embedded JPEG checked by the
+        // caller).
+        0x0201 | 0x0202 => {
+            if ty != 4 || count != 1 {
+                return err("is not one LONG");
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Sibling-tag rules for one IFD (proof33):
+/// BitsPerSample count matches SamplesPerPixel,
+/// StripOffsets/StripByteCounts pair up with ranges
+/// inside the block, and JPEGInterchangeFormat/Length
+/// pair up around a whole embedded JPEG. `forbidden`
+/// ranges (header, IFD0, this IFD) may not be aliased
+/// by strip/thumbnail data.
+fn validate_exif_pairing(
+    bytes: &[u8],
+    little: bool,
+    entries: &[(u16, u16, u32, Vec<u8>)],
+    forbidden: &[(usize, usize)],
+) -> Result<(), String> {
+    let find = |tag: u16| entries.iter().find(|e| e.0 == tag);
+    let values = |entry: &(u16, u16, u32, Vec<u8>)| -> Vec<u64> {
+        let raw = &entry.3;
+        if entry.1 == 3 {
+            raw.chunks_exact(2)
+                .map(|c| {
+                    if little {
+                        u16::from_le_bytes([c[0], c[1]]) as u64
+                    } else {
+                        u16::from_be_bytes([c[0], c[1]]) as u64
+                    }
+                })
+                .collect()
+        } else {
+            raw.chunks_exact(4)
+                .map(|c| {
+                    if little {
+                        u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u64
+                    } else {
+                        u32::from_be_bytes([c[0], c[1], c[2], c[3]]) as u64
+                    }
+                })
+                .collect()
+        }
+    };
+    if let (Some(bps), Some(spp)) = (find(0x0102), find(0x0115)) {
+        if bps.2 != values(spp)[0] as u32 {
+            return Err("EXIF BitsPerSample count does not match SamplesPerPixel".into());
+        }
+    }
+    let range_ok = |offset: u64, len: u64| -> bool {
+        let (offset, len) = (offset as usize, len as usize);
+        len > 0
+            && offset >= 8
+            && offset
+                .checked_add(len)
+                .is_some_and(|end| end <= bytes.len())
+            && forbidden
+                .iter()
+                .all(|&(a, b)| offset >= b || offset + len <= a)
+    };
+    match (find(0x0111), find(0x0117)) {
+        (Some(offsets), Some(counts)) => {
+            let (offsets, counts) = (values(offsets), values(counts));
+            if offsets.len() != counts.len()
+                || offsets.iter().zip(&counts).any(|(&o, &c)| !range_ok(o, c))
+            {
+                return Err("EXIF strip offsets/byte counts are inconsistent".into());
+            }
+        }
+        (None, None) => {}
+        _ => return Err("EXIF StripOffsets/StripByteCounts are not paired".into()),
+    }
+    match (find(0x0201), find(0x0202)) {
+        (Some(format), Some(length)) => {
+            let (offset, len) = (values(format)[0], values(length)[0]);
+            if !range_ok(offset, len) {
+                return Err("EXIF thumbnail JPEG range is inconsistent".into());
+            }
+            let thumb = &bytes[offset as usize..(offset + len) as usize];
+            list_jpeg_segments(thumb)
+                .map_err(|e| format!("EXIF thumbnail is not a whole JPEG: {e}"))?;
+        }
+        (None, None) => {}
+        _ => return Err("EXIF JPEGInterchangeFormat/Length are not paired".into()),
+    }
+    Ok(())
+}
+
 /// Validate one non-IFD0 IFD (next-IFD chain link or
 /// Exif/GPS sub-IFD) the way IFD0 entries are validated:
 /// non-empty, ascending tags, real types, values inside
@@ -2362,6 +2887,8 @@ fn validate_exif_ifd(
         |offset: usize, end: usize, range: (usize, usize)| offset < range.1 && end > range.0;
     let mut previous_tag: Option<u16> = None;
     let mut seen_tags: Vec<u16> = Vec::new();
+    // Structure entries for sibling pairing (proof33).
+    let mut structure: Vec<(u16, u16, u32, Vec<u8>)> = Vec::new();
     for i in 0..count {
         let entry = at + 2 + i * 12;
         let tag = u16_at(entry).ok_or("truncated EXIF entry")?;
@@ -2396,6 +2923,63 @@ fn validate_exif_ifd(
         }
         // Known sub-IFD tag semantics (proof31).
         seen_tags.push(tag);
+        if kind == ExifIfdKind::Next {
+            // Thumbnail-chain IFDs carry image-structure
+            // tags with IFD0 semantics (proof33), plus
+            // orientation/resolution values.
+            let raw: &[u8] = if total <= 4 {
+                &bytes[entry + 8..entry + 8 + total]
+            } else {
+                let offset = u32_at(entry + 8).ok_or("truncated EXIF entry")? as usize;
+                &bytes[offset..offset + total]
+            };
+            validate_exif_structure_tag(tag, ty, n as u32, raw, little)?;
+            match tag {
+                0x0112 => {
+                    if ty != 3 || n != 1 {
+                        return Err("EXIF thumbnail orientation is outside 1..=8".into());
+                    }
+                    let v = if little {
+                        u16::from_le_bytes([raw[0], raw[1]])
+                    } else {
+                        u16::from_be_bytes([raw[0], raw[1]])
+                    };
+                    if !(1..=8).contains(&v) {
+                        return Err("EXIF thumbnail orientation is outside 1..=8".into());
+                    }
+                }
+                0x011a | 0x011b => {
+                    if ty != 5 || n != 1 {
+                        return Err(format!("EXIF tag {tag:#06x} is not one positive RATIONAL"));
+                    }
+                    let read = |b: &[u8]| {
+                        if little {
+                            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+                        } else {
+                            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+                        }
+                    };
+                    if read(&raw[..4]) == 0 || read(&raw[4..8]) == 0 {
+                        return Err(format!("EXIF tag {tag:#06x} is not one positive RATIONAL"));
+                    }
+                }
+                0x0128 => {
+                    if ty != 3 || n != 1 {
+                        return Err("EXIF thumbnail resolution unit is outside 1..=3".into());
+                    }
+                    let v = if little {
+                        u16::from_le_bytes([raw[0], raw[1]])
+                    } else {
+                        u16::from_be_bytes([raw[0], raw[1]])
+                    };
+                    if !(1..=3).contains(&v) {
+                        return Err("EXIF thumbnail resolution unit is outside 1..=3".into());
+                    }
+                }
+                _ => {}
+            }
+            structure.push((tag, ty, n as u32, raw.to_vec()));
+        }
         if kind != ExifIfdKind::Next {
             let raw: &[u8] = if total <= 4 {
                 &bytes[entry + 8..entry + 8 + total]
@@ -2424,6 +3008,9 @@ fn validate_exif_ifd(
                 }
             }
         }
+    }
+    if kind == ExifIfdKind::Next {
+        validate_exif_pairing(bytes, little, &structure, &[(0, 8), ifd0, frame])?;
     }
     // A GPS coordinate without its hemisphere ref (or a
     // ref without its coordinate) is half a position
@@ -2620,6 +3207,7 @@ pub fn parse_exif_tiff(bytes: &[u8]) -> Result<ExifSummary, String> {
     let mut seen_known: Vec<u16> = Vec::new();
     let mut seen_tags: Vec<u16> = Vec::new();
     let mut previous_tag: Option<u16> = None;
+    let mut structure: Vec<(u16, u16, u32, Vec<u8>)> = Vec::new();
     for i in 0..count {
         let at = ifd0 + 2 + i * 12;
         let tag = match u16_at(at) {
@@ -2783,6 +3371,15 @@ pub fn parse_exif_tiff(bytes: &[u8]) -> Result<ExifSummary, String> {
                 _ => {}
             }
         }
+        // Image-structure tags (proof33) validate when
+        // present; sibling pairing runs after the loop.
+        {
+            let ty = u16_at(at + 2).unwrap_or(0);
+            let n = u32_at(at + 4).unwrap_or(0);
+            let raw = value_bytes(at).ok_or("EXIF value runs past the block")?;
+            validate_exif_structure_tag(tag, ty, n, raw, little)?;
+            structure.push((tag, ty, n, raw.to_vec()));
+        }
         match tag {
             0x010F => summary.make = ascii(at),
             0x0110 => summary.model = ascii(at),
@@ -2822,6 +3419,12 @@ pub fn parse_exif_tiff(bytes: &[u8]) -> Result<ExifSummary, String> {
             _ => {}
         }
     }
+    validate_exif_pairing(
+        bytes,
+        little,
+        &structure,
+        &[(0, 8), (ifd0, entries_end + 4)],
+    )?;
     Ok(summary)
 }
 
@@ -2997,6 +3600,7 @@ mod tests {
         b.extend([0, 0]);
         b.extend([0xFF, 0xE1, 0, 8]); // APP1 len 8
         b.extend([0u8; 6]);
+        b.extend_from_slice(&jpeg_test_tables());
         // SOF0: 8-bit 16x16, 3 components (proof30: a
         // scan needs its frame).
         b.extend([0xFF, 0xC0, 0, 17, 8, 0, 16, 0, 16, 3]);
@@ -3007,7 +3611,7 @@ mod tests {
         b.extend([0x11, 0x22, 0xFF, 0xD9]); // scan data + EOI (unwalked)
         let segs = list_jpeg_segments(&b).unwrap();
         let labels: Vec<String> = segs.iter().map(|s| s.label()).collect();
-        assert_eq!(labels, ["SOI", "APP0", "APP1", "SOF0", "SOS"]);
+        assert_eq!(labels, ["SOI", "APP0", "APP1", "DQT", "DHT", "SOF0", "SOS"]);
         assert!(segs[1].is_metadata() && segs[2].is_metadata());
         assert!(!segs[3].is_metadata());
 

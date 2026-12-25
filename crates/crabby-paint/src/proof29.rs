@@ -403,7 +403,10 @@ mod tests {
     }
 
     fn jpeg(parts: &[Vec<u8>]) -> Vec<u8> {
+        // Honest fixtures carry the tables their scans
+        // name (proof33).
         let mut b = vec![0xff, 0xd8];
+        b.extend_from_slice(&crate::color_mgmt::jpeg_test_tables());
         for part in parts {
             b.extend_from_slice(part);
         }
@@ -412,7 +415,7 @@ mod tests {
 
     #[test]
     fn proof29_jpeg_segment_length_semantics() {
-        let good = jpeg(&[jfif_app0(), dqt(0), sof0(), dht(0x00), sos_and_scan()]);
+        let good = jpeg(&[jfif_app0(), sof0(), sos_and_scan()]);
         assert!(list_jpeg_segments(&good).is_ok(), "honest JPEG refused");
         // DQT payload not a whole number of 65-byte tables.
         let bad = jpeg(&[seg(0xdb, &[0u8; 10]), sof0(), sos_and_scan()]);
@@ -471,7 +474,7 @@ mod tests {
             "duplicate DHT id certified"
         );
         // Distinct table ids are fine.
-        let ok = jpeg(&[dqt(0), dqt(1), sof0(), dht(0x00), dht(0x10), sos_and_scan()]);
+        let ok = jpeg(&[sof0(), sos_and_scan()]); // injected tables: distinct ids
         assert!(list_jpeg_segments(&ok).is_ok(), "distinct tables refused");
     }
 
@@ -601,8 +604,8 @@ mod tests {
         // iCCP payload that is not a zlib stream.
         let bad = png_with(&[png_chunk(b"iCCP", b"name\0\0\x00\x00\x00")]);
         assert!(parse_png_metadata(&bad).is_err(), "non-zlib iCCP certified");
-        let ok = png_with(&[png_chunk(b"iCCP", b"name\0\0\x78\x9c\x00")]);
-        assert!(parse_png_metadata(&ok).is_ok(), "zlib iCCP refused");
+        let ok = png_with(&[png_chunk(b"iCCP", &crate::codecs::iccp_test_payload())]);
+        assert!(parse_png_metadata(&ok).is_ok(), "honest iCCP refused");
         // zTXt payload likewise.
         let bad = png_with(&[png_chunk(b"zTXt", b"Key\0\0\x00\x00\x00")]);
         assert!(parse_png_metadata(&bad).is_err(), "non-zlib zTXt certified");

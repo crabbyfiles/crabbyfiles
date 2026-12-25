@@ -996,8 +996,9 @@ pub struct PngMetadata {
     pub chromaticities: Option<[(f32, f32); 4]>,
     /// `tIME` as (year, month, day, hour, minute, second) UTC.
     pub modified: Option<(u16, u8, u8, u8, u8, u8)>,
-    /// `iCCP` profile name when present (profile bytes are
-    /// not inflated; presence + name is the honest report).
+    /// `iCCP` profile name when present (the payload is
+    /// inflated and validated as an ICC profile whose
+    /// description is this name, proof33).
     pub icc_profile_name: Option<String>,
     /// Compressed ICC payload size when `iCCP` is present.
     pub icc_compressed_bytes: Option<usize>,
@@ -1036,6 +1037,297 @@ fn zlib_header_ok(data: &[u8]) -> bool {
         && data[0] & 0x0f == 8
         && (data[0] as u16 * 256 + data[1] as u16) % 31 == 0
         && data[1] & 0x20 == 0
+}
+
+/// Bounded zlib inflater (proof33): stored, fixed- and
+/// dynamic-Huffman deflate blocks, output capped at
+/// `max_out`, Adler-32 verified, no trailing bytes.
+/// An iCCP payload that cannot inflate to a whole
+/// profile is not a profile, whatever its header says.
+/// Returns `None` on any malformed stream.
+fn inflate_zlib(data: &[u8], max_out: usize) -> Option<Vec<u8>> {
+    if data.len() < 2
+        || data[0] & 0x0f != 8
+        || data[0] >> 4 > 7
+        || (data[0] as u16 * 256 + data[1] as u16) % 31 != 0
+        || data[1] & 0x20 != 0
+    {
+        return None;
+    }
+    struct Bits<'a> {
+        data: &'a [u8],
+        pos: usize, // byte position
+        bit: u32,   // bit position in current byte
+    }
+    impl Bits<'_> {
+        fn take(&mut self, n: u32) -> Option<u32> {
+            let mut value = 0u32;
+            for i in 0..n {
+                let byte = *self.data.get(self.pos)?;
+                if (byte >> self.bit) & 1 == 1 {
+                    value |= 1 << i;
+                }
+                self.bit += 1;
+                if self.bit == 8 {
+                    self.bit = 0;
+                    self.pos += 1;
+                }
+            }
+            Some(value)
+        }
+        fn align(&mut self) {
+            if self.bit != 0 {
+                self.bit = 0;
+                self.pos += 1;
+            }
+        }
+    }
+    /// Canonical Huffman table: counts per length and
+    /// symbols in code order. Oversubscribed or (beyond
+    /// the one-code case) incomplete tables refuse.
+    struct Huffman {
+        counts: [u16; 16],
+        symbols: Vec<u16>,
+    }
+    impl Huffman {
+        fn new(lengths: &[u8]) -> Option<Huffman> {
+            let mut counts = [0u16; 16];
+            for &len in lengths {
+                if len > 15 {
+                    return None;
+                }
+                counts[len as usize] += 1;
+            }
+            if counts[0] as usize == lengths.len() {
+                return None; // no codes at all
+            }
+            // Kraft check: left < 0 oversubscribed,
+            // left > 0 incomplete (one 1-bit code is the
+            // sanctioned exception).
+            let mut left: i32 = 1;
+            for len in 1..16 {
+                left <<= 1;
+                left -= counts[len] as i32;
+                if left < 0 {
+                    return None;
+                }
+            }
+            let total: usize = counts[1..].iter().map(|&c| c as usize).sum();
+            if left > 0 && total != 1 {
+                return None;
+            }
+            let mut offsets = [0usize; 16];
+            for len in 1..15 {
+                offsets[len + 1] = offsets[len] + counts[len] as usize;
+            }
+            let mut symbols = vec![0u16; total];
+            for (symbol, &len) in lengths.iter().enumerate() {
+                if len != 0 {
+                    symbols[offsets[len as usize]] = symbol as u16;
+                    offsets[len as usize] += 1;
+                }
+            }
+            Some(Huffman { counts, symbols })
+        }
+        fn decode(&self, bits: &mut Bits) -> Option<u16> {
+            let (mut code, mut first, mut index) = (0i32, 0i32, 0i32);
+            for len in 1..16 {
+                code |= bits.take(1)? as i32;
+                let count = self.counts[len] as i32;
+                if code - count < first {
+                    return Some(self.symbols[(index + (code - first)) as usize]);
+                }
+                index += count;
+                first = (first + count) << 1;
+                code <<= 1;
+            }
+            None
+        }
+    }
+    const LENGTH_BASE: [usize; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 258,
+    ];
+    const LENGTH_EXTRA: [u32; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    const DIST_BASE: [usize; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ];
+    const DIST_EXTRA: [u32; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+        13, 13,
+    ];
+    let mut bits = Bits {
+        data,
+        pos: 2,
+        bit: 0,
+    };
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let last = bits.take(1)?;
+        let kind = bits.take(2)?;
+        match kind {
+            0 => {
+                bits.align();
+                let header = data.get(bits.pos..bits.pos + 4)?;
+                let len = u16::from_le_bytes([header[0], header[1]]) as usize;
+                let nlen = u16::from_le_bytes([header[2], header[3]]);
+                if nlen != !(len as u16) {
+                    return None;
+                }
+                bits.pos += 4;
+                let chunk = data.get(bits.pos..bits.pos + len)?;
+                if out.len() + len > max_out {
+                    return None;
+                }
+                out.extend_from_slice(chunk);
+                bits.pos += len;
+            }
+            1 | 2 => {
+                let (lit, dist) = if kind == 1 {
+                    let mut lit_lengths = [0u8; 288];
+                    lit_lengths[..144].fill(8);
+                    lit_lengths[144..256].fill(9);
+                    lit_lengths[256..280].fill(7);
+                    lit_lengths[280..].fill(8);
+                    (Huffman::new(&lit_lengths)?, Huffman::new(&[5u8; 32])?) // incl. invalid 30/31, refused if used
+                } else {
+                    let hlit = bits.take(5)? as usize + 257;
+                    let hdist = bits.take(5)? as usize + 1;
+                    let hclen = bits.take(4)? as usize + 4;
+                    if hlit > 286 || hdist > 30 {
+                        return None;
+                    }
+                    const ORDER: [usize; 19] = [
+                        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+                    ];
+                    let mut code_lengths = [0u8; 19];
+                    for &at in &ORDER[..hclen] {
+                        code_lengths[at] = bits.take(3)? as u8;
+                    }
+                    let code_table = Huffman::new(&code_lengths)?;
+                    let mut lengths = vec![0u8; hlit + hdist];
+                    let mut i = 0;
+                    while i < lengths.len() {
+                        let symbol = code_table.decode(&mut bits)?;
+                        match symbol {
+                            0..=15 => {
+                                lengths[i] = symbol as u8;
+                                i += 1;
+                            }
+                            16 => {
+                                if i == 0 {
+                                    return None;
+                                }
+                                let prev = lengths[i - 1];
+                                let repeat = 3 + bits.take(2)? as usize;
+                                if i + repeat > lengths.len() {
+                                    return None;
+                                }
+                                lengths[i..i + repeat].fill(prev);
+                                i += repeat;
+                            }
+                            17 => {
+                                let repeat = 3 + bits.take(3)? as usize;
+                                if i + repeat > lengths.len() {
+                                    return None;
+                                }
+                                i += repeat;
+                            }
+                            18 => {
+                                let repeat = 11 + bits.take(7)? as usize;
+                                if i + repeat > lengths.len() {
+                                    return None;
+                                }
+                                i += repeat;
+                            }
+                            _ => return None,
+                        }
+                    }
+                    if lengths[256] == 0 {
+                        return None; // no end-of-block code
+                    }
+                    (
+                        Huffman::new(&lengths[..hlit])?,
+                        Huffman::new(&lengths[hlit..])?,
+                    )
+                };
+                loop {
+                    let symbol = lit.decode(&mut bits)?;
+                    match symbol {
+                        0..=255 => {
+                            if out.len() + 1 > max_out {
+                                return None;
+                            }
+                            out.push(symbol as u8);
+                        }
+                        256 => break,
+                        257..=285 => {
+                            let at = (symbol - 257) as usize;
+                            let length = LENGTH_BASE[at] + bits.take(LENGTH_EXTRA[at])? as usize;
+                            let dist_symbol = dist.decode(&mut bits)? as usize;
+                            if dist_symbol > 29 {
+                                return None;
+                            }
+                            let distance = DIST_BASE[dist_symbol]
+                                + bits.take(DIST_EXTRA[dist_symbol])? as usize;
+                            if distance > out.len() || out.len() + length > max_out {
+                                return None;
+                            }
+                            let start = out.len() - distance;
+                            for j in 0..length {
+                                let byte = out[start + j];
+                                out.push(byte);
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            _ => return None, // reserved block type
+        }
+        if last == 1 {
+            break;
+        }
+    }
+    bits.align();
+    let adler_bytes = data.get(bits.pos..bits.pos + 4)?;
+    if bits.pos + 4 != data.len() {
+        return None; // trailing bytes after the stream
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in &out {
+        a = (a + byte as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    if ((b << 16) | a) != u32::from_be_bytes(adler_bytes.try_into().ok()?) {
+        return None;
+    }
+    Some(out)
+}
+
+/// Honest iCCP chunk payload for fixtures (proof33):
+/// profile name "Crab", method 0, stored-zlib wrapping
+/// the honest test profile whose desc is "Crab".
+#[cfg(test)]
+pub(crate) fn iccp_test_payload() -> Vec<u8> {
+    let profile = crate::color_mgmt::icc_test_profile();
+    let mut payload = b"Crab".to_vec();
+    payload.push(0);
+    payload.push(0);
+    payload.extend_from_slice(&[0x78, 0x01, 1]);
+    payload.extend_from_slice(&(profile.len() as u16).to_le_bytes());
+    payload.extend_from_slice(&(!(profile.len() as u16)).to_le_bytes());
+    payload.extend_from_slice(&profile);
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in &profile {
+        a = (a + byte as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    payload.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    payload
 }
 
 fn sanitize_utf8_text(raw: &str) -> String {
@@ -1571,11 +1863,23 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                 if data.len() < nul + 3 || data[nul + 1] != 0 {
                     return Err("PNG iCCP compression method/payload is invalid".into());
                 }
-                // The payload is a zlib stream; a header no
-                // inflater could start on is not a profile
-                // (proof29, cf. IDAT proof24).
-                if !zlib_header_ok(&data[nul + 2..]) {
-                    return Err("PNG iCCP payload is not a zlib stream".into());
+                // The payload must really inflate
+                // (proof33, bounded at the ICC size cap)
+                // to a profile parse_icc accepts, whose
+                // own description is the chunk's profile
+                // name: a zlib header over garbage, or a
+                // name claiming a different profile than
+                // the bytes carry, is not a colour profile.
+                let profile = inflate_zlib(&data[nul + 2..], crate::color_mgmt::MAX_ICC_BYTES)
+                    .ok_or("PNG iCCP payload does not inflate")?;
+                crate::color_mgmt::parse_icc(&profile)
+                    .map_err(|e| format!("PNG iCCP profile is invalid: {e}"))?;
+                let name = sanitize_text(&data[..nul]);
+                if !crate::color_mgmt::icc_descriptions(&profile)
+                    .iter()
+                    .any(|desc| desc == &name)
+                {
+                    return Err("PNG iCCP profile name does not match the embedded profile".into());
                 }
                 meta.icc_profile_name = Some(sanitize_text(&data[..nul]));
                 meta.icc_compressed_bytes = Some(data.len() - (nul + 2));
@@ -1920,7 +2224,7 @@ mod tests {
         png.extend(png_chunk(b"pHYs", &phys));
         png.extend(png_chunk(b"gAMA", &45455u32.to_be_bytes()));
         png.extend(png_chunk(b"tEXt", b"Title\x00Hello\x07World"));
-        png.extend(png_chunk(b"iCCP", b"sRGB IEC\x00\x00\x78\x9c\x00"));
+        png.extend(png_chunk(b"iCCP", &iccp_test_payload()));
         // eXIf carries a parseable TIFF block (proof29).
         let mut tiff = b"II*\0\x08\0\0\0\x01\0".to_vec();
         tiff.extend_from_slice(&0x0112u16.to_le_bytes());
@@ -1941,7 +2245,7 @@ mod tests {
         assert!((meta.gamma.unwrap() - 0.45455).abs() < 1e-4);
         assert_eq!(meta.text[0].key, "Title");
         assert_eq!(meta.text[0].value, "Hello World"); // control stripped
-        assert_eq!(meta.icc_profile_name.as_deref(), Some("sRGB IEC"));
+        assert_eq!(meta.icc_profile_name.as_deref(), Some("Crab"));
         assert_eq!(meta.exif_bytes, Some(26));
         assert_eq!(meta.crc_errors, 0);
         assert_eq!(sniff_format(&png), ImageFormat::Png);
