@@ -41,6 +41,30 @@ mod tests {
     // --- ICC ---
 
     fn icc(tags: &[(&[u8; 4], u32, u32)]) -> Vec<u8> {
+        // Required mntr/RGB tag set (proof30): append
+        // any missing required tags sharing the first
+        // element, shifting supplied offsets past the
+        // grown table. An empty tag list stays empty.
+        const REQUIRED: [&[u8; 4]; 9] = [
+            b"desc", b"cprt", b"wtpt", b"rXYZ", b"gXYZ", b"bXYZ", b"rTRC", b"gTRC", b"bTRC",
+        ];
+        let mut all: Vec<(&[u8; 4], u32, u32)> = tags.to_vec();
+        if !tags.is_empty() {
+            let missing: Vec<&[u8; 4]> = REQUIRED
+                .iter()
+                .filter(|req| !tags.iter().any(|(sig, _, _)| *sig == **req))
+                .copied()
+                .collect();
+            let shift = missing.len() as u32 * 12;
+            for entry in &mut all {
+                entry.1 += shift;
+            }
+            let (off, sz) = (all[0].1, all[0].2);
+            for req in missing {
+                all.push((req, off, sz));
+            }
+        }
+        let tags = &all[..];
         let table_end = 132 + tags.len() * 12;
         let mut b = vec![0u8; table_end + 48];
         let size = b.len() as u32;
@@ -124,10 +148,10 @@ mod tests {
     #[test]
     fn proof29_icc_tag_element_header_validated() {
         let mut bad = icc(&[(b"desc", 144, 16)]);
-        bad[144..148].copy_from_slice(&[0, 1, 2, 3]);
+        bad[240..244].copy_from_slice(&[0, 1, 2, 3]);
         assert!(parse_icc(&bad).is_err(), "tag type signature non-printable");
         let mut bad = icc(&[(b"desc", 144, 16)]);
-        bad[148..152].copy_from_slice(&1u32.to_be_bytes());
+        bad[244..248].copy_from_slice(&1u32.to_be_bytes());
         assert!(parse_icc(&bad).is_err(), "tag reserved word nonzero");
     }
 

@@ -551,6 +551,30 @@ mod tests {
     // --- color_mgmt: ICC / EXIF / ink limit / JPEG ---
 
     fn icc_with(tags: &[(&[u8; 4], u32, u32)], intent: u32) -> Vec<u8> {
+        // Required mntr/RGB tag set (proof30): append
+        // any missing required tags sharing the first
+        // element, shifting supplied offsets past the
+        // grown table. An empty tag list stays empty.
+        const REQUIRED: [&[u8; 4]; 9] = [
+            b"desc", b"cprt", b"wtpt", b"rXYZ", b"gXYZ", b"bXYZ", b"rTRC", b"gTRC", b"bTRC",
+        ];
+        let mut all: Vec<(&[u8; 4], u32, u32)> = tags.to_vec();
+        if !tags.is_empty() {
+            let missing: Vec<&[u8; 4]> = REQUIRED
+                .iter()
+                .filter(|req| !tags.iter().any(|(sig, _, _)| *sig == **req))
+                .copied()
+                .collect();
+            let shift = missing.len() as u32 * 12;
+            for entry in &mut all {
+                entry.1 += shift;
+            }
+            let (off, sz) = (all[0].1, all[0].2);
+            for req in missing {
+                all.push((req, off, sz));
+            }
+        }
+        let tags = &all[..];
         let table_end = 132 + tags.len() * 12;
         let mut b = vec![0u8; table_end + 32];
         let size = b.len() as u32;
@@ -709,9 +733,11 @@ mod tests {
         // SOI+EOI stays the pinned minimal Ok (proof2).
         assert!(list_jpeg_segments(&[0xff, 0xd8, 0xff, 0xd9]).is_ok());
         // A scan terminated by EOI lists fine.
-        // SOS header: 1 component, length 6 + 2 (proof29).
+        // SOF0 (1 component) then SOS (proof30: a scan
+        // needs its frame; proof29 SOS length).
         let scan = [
-            0xff, 0xd8, 0xff, 0xda, 0x00, 0x08, 1, 1, 0, 0, 63, 0, 0x11, 0x22, 0xff, 0xd9,
+            0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 8, 0, 16, 0, 16, 1, 1, 0x11, 0, 0xff, 0xda, 0x00,
+            0x08, 1, 1, 0, 0, 63, 0, 0x11, 0x22, 0xff, 0xd9,
         ];
         assert!(list_jpeg_segments(&scan).is_ok());
     }
