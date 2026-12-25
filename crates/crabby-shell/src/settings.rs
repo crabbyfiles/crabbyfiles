@@ -2912,10 +2912,18 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
             } else {
                 snap.bluetooth_adapters.join(", ")
             };
-            let radio_desc = match snap.bluetooth_soft_blocked {
-                Some(true) => "Radio is soft-blocked (rfkill); toggling asks first",
-                Some(false) => "Radio on (rfkill); toggling asks first",
-                None => "Applied via rfkill when present, else stored",
+            let radio_desc = if s.airplane_mode {
+                // Effective state, matching the Wi-Fi row and
+                // the Quick tile: stored-on under airplane mode
+                // still reads off, and toggling is refused
+                // until airplane mode is turned off.
+                "Off (airplane mode); turn airplane mode off first; toggling asks first"
+            } else {
+                match snap.bluetooth_soft_blocked {
+                    Some(true) => "Radio is soft-blocked (rfkill); toggling asks first",
+                    Some(false) => "Radio on (rfkill); toggling asks first",
+                    None => "Applied via rfkill when present, else stored",
+                }
             };
             vec![
                 info(
@@ -2928,7 +2936,7 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
                     "bluetooth.enabled",
                     "Bluetooth",
                     radio_desc,
-                    s.bluetooth_enabled,
+                    s.bluetooth_enabled && !s.airplane_mode,
                 ),
                 toggle(
                     "bluetooth.discoverable",
@@ -4044,7 +4052,20 @@ pub fn apply(s: &mut Settings, id: &str, action: Action) -> (Effect, String) {
                 format!("Do not disturb {}", on_off(s.do_not_disturb)),
             )
         }
-        ("network.bluetooth", Action::Toggle) => {
+        ("network.bluetooth" | "bluetooth.enabled", Action::Toggle) => {
+            // Same suppression the Quick Settings tile enforces:
+            // under airplane mode Bluetooth is effectively off
+            // whatever the stored preference says, so toggling
+            // must refuse instead of flipping the stored bit,
+            // claiming "Bluetooth on", and handing the backend
+            // an unblock that defeats airplane mode. (Wi-Fi is
+            // the documented exit path; Bluetooth is not.)
+            if s.airplane_mode {
+                return (
+                    Effect::None,
+                    "Bluetooth is suppressed by airplane mode; turn airplane mode off first".into(),
+                );
+            }
             s.bluetooth_enabled = !s.bluetooth_enabled;
             (
                 Effect::Bluetooth,
@@ -4554,6 +4575,10 @@ pub fn confirmation_for(
             if s.airplane_mode { "Turn off" } else { "Turn on" },
             false,
         ),
+        // Under airplane mode the toggle is refused (see
+        // apply), so no confirmation may promise to unblock
+        // or disconnect a suppressed radio.
+        ("bluetooth.enabled", Action::Toggle) if s.airplane_mode => None,
         ("bluetooth.enabled", Action::Toggle) => c(
             if s.bluetooth_enabled { "Turn Bluetooth off?" } else { "Turn Bluetooth on?" },
             if s.bluetooth_enabled {
@@ -6120,7 +6145,14 @@ impl AgentApi {
                     );
                     status.push_str(&backend_plan_suffix(platform, id, &plan, confirmed));
                 }
-                if id == "bluetooth.enabled" && self.apply_system_writes {
+                // Only when apply actually toggled: under
+                // airplane mode it refuses with Effect::None,
+                // and running the backend plan for `want` here
+                // would unblock the radio anyway.
+                if id == "bluetooth.enabled"
+                    && effect == Effect::Bluetooth
+                    && self.apply_system_writes
+                {
                     use crate::settings_backends as backends;
                     use crate::settings_backends_platform as platform_backends;
                     let platform = crate::settings_display::Platform::current();
@@ -6919,6 +6951,67 @@ mod tests {
         );
         let startup = rows(Category::Startup, &s, &snap);
         assert!(startup.iter().any(|r| r.id == "startup.entry:sync.desktop"));
+    }
+
+    #[test]
+    fn bluetooth_toggle_under_airplane_is_refused_on_every_id() {
+        // The Quick Settings tile refuses Bluetooth under
+        // airplane mode ("suppressed; turn airplane mode off
+        // first"), but the Settings row id and the radio alias
+        // flipped the stored preference and returned
+        // Effect::Bluetooth, so the backend unblocked the radio
+        // while airplane mode was on and the status claimed
+        // "Bluetooth on" for a radio every surface shows off.
+        for stored in [false, true] {
+            for id in ["bluetooth.enabled", "network.bluetooth"] {
+                let mut s = Settings::default();
+                s.airplane_mode = true;
+                s.bluetooth_enabled = stored;
+                let before = s.clone();
+                let (fx, status) = apply(&mut s, id, Action::Toggle);
+                assert_eq!(s, before, "{id} stored={stored} must not change");
+                assert_eq!(fx, Effect::None, "{id} stored={stored}");
+                assert!(status.contains("airplane"), "{id}: {status}");
+            }
+        }
+        // Without airplane mode both ids still toggle for real.
+        for id in ["bluetooth.enabled", "network.bluetooth"] {
+            let mut s = Settings::default();
+            s.bluetooth_enabled = false;
+            let (fx, status) = apply(&mut s, id, Action::Toggle);
+            assert_eq!(fx, Effect::Bluetooth, "{id}");
+            assert!(s.bluetooth_enabled, "{id}: {status}");
+        }
+    }
+
+    #[test]
+    fn bluetooth_row_and_confirmation_follow_effective_state_under_airplane() {
+        // Stored-on under airplane mode (imported/hand-edited
+        // file) is effectively off, exactly like the Wi-Fi row:
+        // the Bluetooth row must not render on, its description
+        // must carry the suppression, and no confirmation may
+        // promise to unblock/disconnect a suppressed radio.
+        let snap = test_snapshot();
+        let mut s = Settings::default();
+        s.airplane_mode = true;
+        s.bluetooth_enabled = true;
+        let row = rows(Category::Bluetooth, &s, &snap)
+            .into_iter()
+            .find(|r| r.id == "bluetooth.enabled")
+            .expect("bluetooth row");
+        assert!(
+            matches!(row.kind, RowKind::Toggle { on: false, .. }),
+            "row must show effective off: {:?}",
+            row.kind
+        );
+        assert!(row.desc.contains("airplane"), "{}", row.desc);
+        assert!(
+            confirmation_for("bluetooth.enabled", Action::Toggle, &s, &snap).is_none(),
+            "no confirmation for a toggle that will be refused"
+        );
+        // Normal state keeps the confirmation gate.
+        s.airplane_mode = false;
+        assert!(confirmation_for("bluetooth.enabled", Action::Toggle, &s, &snap).is_some());
     }
 
     #[test]
