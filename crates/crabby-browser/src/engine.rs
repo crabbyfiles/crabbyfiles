@@ -18150,13 +18150,45 @@ fn read_capped(stream: &mut dyn Read, kind: FetchKind) -> FetchResult<Vec<u8>> {
     Ok(raw)
 }
 
+/// Status code from a response head's status line, parsed the
+/// same way `parse_http_response` parses it.
+fn head_status(head: &str) -> Option<u16> {
+    head.lines().next()?.splitn(3, ' ').nth(1)?.parse().ok()
+}
+
+/// Informational responses (RFC 9110 section 15.2) precede the
+/// final response and carry no body; 101 is final because the
+/// upgrade takes over the connection.
+fn is_interim_status(status: u16) -> bool {
+    (100..200).contains(&status) && status != 101
+}
+
 /// Is `raw` a complete HTTP response (headers plus a body that
 /// satisfies Content-Length or the chunked terminator)?
 fn response_complete(raw: &[u8]) -> bool {
-    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return false;
+    // Skip interim heads iteratively: a hostile server can
+    // stack thousands of tiny 1xx heads inside the read cap,
+    // so this must neither stop at the first one (the final
+    // response has not arrived yet) nor recurse per head.
+    let mut raw = raw;
+    let (split, head, status) = loop {
+        let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+            return false;
+        };
+        let head = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
+        let status = head_status(&head).unwrap_or(0);
+        if is_interim_status(status) {
+            raw = &raw[split + 4..];
+            continue;
+        }
+        break (split, head, status);
     };
-    let head = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
+    // 101/204/304 end at the empty line whatever framing
+    // headers claim (RFC 9112 section 6.3); a 304's
+    // Content-Length is the would-be length, not wire bytes.
+    if status == 101 || status == 204 || status == 304 {
+        return true;
+    }
     let body_len = raw.len() - (split + 4);
     if head.contains("transfer-encoding:") && head.contains("chunked") {
         // Terminal chunk, with or without trailers.
@@ -18172,14 +18204,8 @@ fn response_complete(raw: &[u8]) -> bool {
             }
         }
     }
-    // No framing headers: only EOF completes the response,
-    // except bodyless statuses.
-    let status: u16 = head
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    status == 204 || status == 304 || (100..200).contains(&status)
+    // No framing headers: only EOF completes the response.
+    false
 }
 
 #[derive(Debug)]
@@ -18200,6 +18226,28 @@ impl HttpResponse {
 }
 
 pub fn parse_http_response(raw: &[u8]) -> FetchResult<HttpResponse> {
+    // Skip informational (1xx) heads before the final response
+    // (RFC 9110 section 15.2): 100 Continue / 103 Early Hints
+    // carry no body, and their headers are not the final
+    // response's -- an interim Set-Cookie or HSTS pin must not
+    // be processed as final, and the final head must not be
+    // delivered as the interim's body. Iterative, like
+    // `response_complete`, so stacked hostile 1xx heads cannot
+    // overflow the stack. An interim with nothing after it
+    // falls through to the malformed-response error below.
+    let mut raw = raw;
+    loop {
+        let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+            break;
+        };
+        let head = String::from_utf8_lossy(&raw[..split]);
+        match head_status(&head) {
+            Some(status) if is_interim_status(status) => {
+                raw = &raw[split + 4..];
+            }
+            _ => break,
+        }
+    }
     let split = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -18265,7 +18313,12 @@ pub fn parse_http_response(raw: &[u8]) -> FetchResult<HttpResponse> {
             }
         }
     }
-    if header("transfer-encoding")
+    if status == 101 || status == 204 || status == 304 {
+        // Bodyless final statuses (RFC 9112 section 6.3):
+        // framing headers do not describe wire bytes here, and
+        // anything after the head is not this response's body.
+        body.clear();
+    } else if header("transfer-encoding")
         .map(|v| v.to_ascii_lowercase().contains("chunked"))
         .unwrap_or(false)
     {
@@ -19449,6 +19502,78 @@ mod tests {
             let resp = parse_http_response(raw.as_bytes()).unwrap();
             assert_eq!(resp.body, b"hello", "{head}");
         }
+    }
+
+    #[test]
+    fn http_response_skips_interim_1xx_before_final() {
+        // RFC 9110 section 15.2: a client must parse one or
+        // more informational (1xx) responses before the final
+        // response. 103 Early Hints (common behind CDNs) and
+        // 100 Continue carry no body; treating the first head
+        // as final delivers the real response's raw head as
+        // this body and processes the interim's headers
+        // (Set-Cookie/HSTS) as if they were the final ones.
+        let resp = parse_http_response(
+            b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\
+              Set-Cookie: interim=1\r\n\r\n\
+              HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+        )
+        .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"hello");
+        assert_eq!(resp.header("set-cookie"), None);
+        // Stacked interims before a chunked final.
+        let resp = parse_http_response(
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\n\r\n\
+              HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"hello");
+        // An interim alone is not a response: no final head
+        // means truncated, never a 103 "page".
+        assert!(parse_http_response(b"HTTP/1.1 103 Early Hints\r\n\r\n").is_err());
+        // 101 Switching Protocols is final (the upgrade owns
+        // the connection); it must not be skipped.
+        let resp =
+            parse_http_response(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n")
+                .unwrap();
+        assert_eq!(resp.status, 101);
+        // The read loop must not stop at an interim head on a
+        // keep-alive connection, nor recurse per interim: a
+        // hostile server can stack thousands of tiny 1xx
+        // heads inside the read cap.
+        assert!(!response_complete(b"HTTP/1.1 103 Early Hints\r\n\r\n"));
+        assert!(!response_complete(
+            b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhel"
+        ));
+        assert!(response_complete(
+            b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"
+        ));
+        let mut stacked = Vec::new();
+        for _ in 0..5000 {
+            stacked.extend_from_slice(b"HTTP/1.1 103 Early Hints\r\n\r\n");
+        }
+        stacked.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        assert!(response_complete(&stacked));
+        let resp = parse_http_response(&stacked).unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"ok");
+        // Same RFC 9112 section 6.3 rule for final bodyless
+        // statuses: 204/304 end at the empty line whatever
+        // framing headers claim (a 304's Content-Length is
+        // the would-be length of the selected representation,
+        // not bytes on the wire), so the read loop must not
+        // wait for a body that never arrives, and bytes after
+        // the head are not this response's body.
+        assert!(response_complete(
+            b"HTTP/1.1 304 Not Modified\r\nContent-Length: 9999\r\n\r\n"
+        ));
+        let resp =
+            parse_http_response(b"HTTP/1.1 204 No Content\r\nContent-Length: 5\r\n\r\nhello")
+                .unwrap();
+        assert_eq!(resp.status, 204);
+        assert!(resp.body.is_empty());
     }
 
     #[test]
