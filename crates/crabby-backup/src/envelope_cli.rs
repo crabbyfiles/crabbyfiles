@@ -321,10 +321,37 @@ fn parent_of(path: &Path) -> PathBuf {
 }
 
 /// Best-effort zero-overwrite then remove (plaintext temps).
+/// Never scrub through a symlink/hardlink: the temp name is
+/// guessable, and following a planted link would zero an
+/// arbitrary victim file. A link is just unlinked. (Same
+/// pattern as `envelope::scrub_remove`.)
 fn scrub_remove(path: &Path) {
     use std::io::Write;
-    if let Ok(meta) = fs::metadata(path) {
-        if let Ok(mut f) = fs::OpenOptions::new().write(true).open(path) {
+    let meta = fs::symlink_metadata(path).ok().filter(|m| {
+        m.is_file() && !m.file_type().is_symlink() && {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                m.nlink() <= 1
+            }
+            #[cfg(not(unix))]
+            {
+                true
+            }
+        }
+    });
+    if let Some(meta) = meta {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            #[cfg(target_os = "linux")]
+            opts.custom_flags(0o400000); // O_NOFOLLOW
+            #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd"))]
+            opts.custom_flags(0x0100); // O_NOFOLLOW
+        }
+        if let Ok(mut f) = opts.open(path) {
             let zeros = [0u8; 64 * 1024];
             let mut left = meta.len();
             while left > 0 {
@@ -338,6 +365,63 @@ fn scrub_remove(path: &Path) {
         }
     }
     let _ = fs::remove_file(path);
+}
+
+/// Land a finished staging file at `dst` without ever
+/// replacing anything already there. `refuse_existing` is
+/// only a pre-check: between it and a plain rename, another
+/// process could create `dst` and the rename would silently
+/// overwrite it (the refuse-overwrite race). A hard link
+/// fails with `AlreadyExists` instead, which is the
+/// create-new semantics the CLI promises; the staging name
+/// is then unlinked. Staging is a sibling of `dst`, so the
+/// link is same-filesystem. On a filesystem without hard
+/// links this refuses honestly rather than falling back to
+/// a racy rename.
+fn land_no_replace(staging: &Path, dst: &Path, what: &str) -> Result<()> {
+    match fs::hard_link(staging, dst) {
+        Ok(()) => {
+            let _ = fs::remove_file(staging);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(staging);
+            invalid(format!(
+                "{what}: {} already exists; refusing to overwrite",
+                dst.display()
+            ))
+        }
+        Err(e) => {
+            let _ = fs::remove_file(staging);
+            invalid(format!(
+                "{what}: cannot land {} without overwriting ({e}); refusing",
+                dst.display()
+            ))
+        }
+    }
+}
+
+/// Run `produce` writing to a unique sibling staging file,
+/// then land it at `dst` with [`land_no_replace`]. On any
+/// failure the staging file is scrub-removed (it may hold
+/// plaintext) and `dst` is untouched.
+fn produce_no_replace<T>(
+    dst: &Path,
+    what: &str,
+    produce: impl FnOnce(&Path) -> Result<T>,
+) -> Result<T> {
+    refuse_existing(dst, what)?;
+    let staging = unique_sibling(&parent_of(dst), "crabby-env-out");
+    match produce(&staging) {
+        Ok(value) => {
+            land_no_replace(&staging, dst, what)?;
+            Ok(value)
+        }
+        Err(e) => {
+            scrub_remove(&staging);
+            Err(e)
+        }
+    }
 }
 
 fn trust_policy(args: &Args) -> Result<BundleTrustPolicy> {
@@ -422,26 +506,30 @@ pub fn run_envelope_cli(args: &Args, env: &dyn Fn(&str) -> Option<String>) -> Re
         let dst = PathBuf::from(args.envelope_out.as_deref().unwrap_or_default());
         refuse_existing(&dst, "--envelope-seal")?;
         let password = password_only(args, env, "--envelope-seal")?;
-        let report = seal_file_envelope(
-            Path::new(src),
-            &dst,
-            &password,
-            &EnvelopeMetadata::file(args.envelope_label.clone()),
-            args.envelope_recovery,
-        )?;
+        let report = produce_no_replace(&dst, "--envelope-seal", |staging| {
+            seal_file_envelope(
+                Path::new(src),
+                staging,
+                &password,
+                &EnvelopeMetadata::file(args.envelope_label.clone()),
+                args.envelope_recovery,
+            )
+        })?;
         return Ok(seal_lines(&dst, &report));
     }
     if let Some(snapshot_dir) = &args.envelope_seal_snapshot {
         let dst = PathBuf::from(args.envelope_out.as_deref().unwrap_or_default());
         refuse_existing(&dst, "--envelope-seal-snapshot")?;
         let password = password_only(args, env, "--envelope-seal-snapshot")?;
-        let report = seal_snapshot_envelope(
-            Path::new(snapshot_dir),
-            &dst,
-            &password,
-            args.envelope_label.clone(),
-            args.envelope_recovery,
-        )?;
+        let report = produce_no_replace(&dst, "--envelope-seal-snapshot", |staging| {
+            seal_snapshot_envelope(
+                Path::new(snapshot_dir),
+                staging,
+                &password,
+                args.envelope_label.clone(),
+                args.envelope_recovery,
+            )
+        })?;
         let mut lines = vec![format!("snapshot bundle: {}", report.bundle.summary())];
         lines.extend(seal_lines(&dst, &report.seal));
         return Ok(lines);
@@ -452,7 +540,9 @@ pub fn run_envelope_cli(args: &Args, env: &dyn Fn(&str) -> Option<String>) -> Re
         refuse_existing(&dst, "--envelope-open")?;
         let credential = one_credential(args, env, "--envelope-open")?;
         if inspect_envelope(src).is_ok() {
-            let info = open_envelope_file(src, &dst, credential.as_credential())?;
+            let info = produce_no_replace(&dst, "--envelope-open", |staging| {
+                open_envelope_file(src, staging, credential.as_credential())
+            })?;
             let mut lines = vec![format!(
                 "opened {} -> {} with {} ({} plaintext bytes, digest verified)",
                 src.display(),
@@ -469,7 +559,9 @@ pub fn run_envelope_cli(args: &Args, env: &dyn Fn(&str) -> Option<String>) -> Re
                     "--envelope-open: v1 .crabenc is password-only; a recovery key cannot open it (migrate with --envelope-migrate)",
                 );
             };
-            let bytes = decrypt_backup_file(src, &dst, password)?;
+            let bytes = produce_no_replace(&dst, "--envelope-open", |staging| {
+                decrypt_backup_file(src, staging, password)
+            })?;
             return Ok(vec![format!(
                 "opened {} -> {} with password ({bytes} plaintext bytes; v1 format, consider --envelope-migrate)",
                 src.display(),
@@ -692,11 +784,17 @@ pub fn run_envelope_cli(args: &Args, env: &dyn Fn(&str) -> Option<String>) -> Re
             }
         };
         // Land only after the v2 envelope is fully written;
-        // in-place replaces the v1 file at the last step.
-        fs::rename(&sealed_tmp, &dst).map_err(|e| {
-            let _ = fs::remove_file(&sealed_tmp);
-            BackupError::from(e)
-        })?;
+        // in-place replaces the v1 file at the last step,
+        // out-of-place lands no-replace so a file created at
+        // the destination since the pre-check is not clobbered.
+        if in_place {
+            fs::rename(&sealed_tmp, &dst).map_err(|e| {
+                let _ = fs::remove_file(&sealed_tmp);
+                BackupError::from(e)
+            })?;
+        } else {
+            land_no_replace(&sealed_tmp, &dst, "--envelope-migrate")?;
+        }
         let mut lines = vec![format!(
             "migrated {path} from v1 to v2 envelope{} ({})",
             if in_place { " in place" } else { "" },
@@ -1178,6 +1276,60 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("neither v2 envelope nor v1"), "{err}");
+        let _ = fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn land_no_replace_refuses_destination_created_after_precheck() {
+        // The refuse-overwrite race: dst appears between the
+        // pre-check and landing. The interloper's file must
+        // survive byte-identical and the staging file go away.
+        let d = dir("landrace");
+        let dst = d.join("out.bin");
+        let staging = d.join(".staging");
+        fs::write(&staging, b"new content").unwrap();
+        fs::write(&dst, b"interloper").unwrap();
+        let err = land_no_replace(&staging, &dst, "--envelope-open").unwrap_err();
+        assert!(err.to_string().contains("already exists"), "{err}");
+        assert_eq!(fs::read(&dst).unwrap(), b"interloper");
+        assert!(!staging.exists());
+        // Uncontested landing works and consumes the staging.
+        let dst2 = d.join("out2.bin");
+        fs::write(&staging, b"new content").unwrap();
+        land_no_replace(&staging, &dst2, "--envelope-open").unwrap();
+        assert_eq!(fs::read(&dst2).unwrap(), b"new content");
+        assert!(!staging.exists());
+        // A symlink at dst also refuses (hard link will not
+        // replace it) and its target is untouched.
+        let victim = d.join("victim.txt");
+        fs::write(&victim, b"keep me").unwrap();
+        #[cfg(unix)]
+        {
+            let link = d.join("link.bin");
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            fs::write(&staging, b"new content").unwrap();
+            assert!(land_no_replace(&staging, &link, "--envelope-open").is_err());
+            assert_eq!(fs::read(&victim).unwrap(), b"keep me");
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scrub_remove_never_zeroes_through_a_symlink() {
+        let d = dir("scrub");
+        let victim = d.join("victim.txt");
+        fs::write(&victim, b"keep me exactly").unwrap();
+        let link = d.join("planted-temp");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        scrub_remove(&link);
+        assert!(!link.exists(), "link itself unlinked");
+        assert_eq!(fs::read(&victim).unwrap(), b"keep me exactly");
+        // A hardlink to the victim is likewise only unlinked.
+        let hard = d.join("hard-temp");
+        fs::hard_link(&victim, &hard).unwrap();
+        scrub_remove(&hard);
+        assert!(!hard.exists());
+        assert_eq!(fs::read(&victim).unwrap(), b"keep me exactly");
         let _ = fs::remove_dir_all(&d);
     }
 }

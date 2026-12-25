@@ -204,13 +204,30 @@ fn new_owner(operation: &str) -> LockOwner {
     }
 }
 
-/// Read a lock file's raw contents (capped; a lock record is a
-/// few short lines, anything huge is not ours to interpret).
+/// Largest lock file that is a Crabby lock record (a few
+/// short lines). Anything larger is refused, never truncated
+/// into a plausible-looking record: plan/execute must not
+/// confirm a break against only the first bytes of a file
+/// whose full contents were never shown.
+pub const MAX_LOCK_FILE_BYTES: u64 = 4096;
+
+/// Read a lock file's raw contents. Oversized files are an
+/// error (owner reads report them unreadable; the break
+/// plan/execute propagate the refusal).
 fn read_lock_raw(path: &Path) -> std::io::Result<String> {
     let mut buf = Vec::new();
     crate::open_regular_no_follow(path)?
-        .take(4096)
+        .take(MAX_LOCK_FILE_BYTES + 1)
         .read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_LOCK_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "lock file {} is larger than {MAX_LOCK_FILE_BYTES} bytes; refusing to interpret or break it",
+                path.display()
+            ),
+        ));
+    }
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
@@ -726,5 +743,44 @@ mod proof100_tests {
         // lock file from_text then refused as unreadable.
         assert_eq!(sanitize_field("ho\u{202e}st\u{e0100}"), "ho-st-");
         assert_eq!(sanitize_field("plain-host"), "plain-host");
+    }
+}
+
+#[cfg(test)]
+mod backup3_lock_tests {
+    use super::*;
+
+    #[test]
+    fn oversized_lock_file_refuses_plan_and_execute() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-backup3-lock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let job_dir = dir.join("job");
+        fs::create_dir_all(&job_dir).unwrap();
+        fs::write(
+            job_dir.join(JOB_LOCK_NAME),
+            vec![b'x'; (MAX_LOCK_FILE_BYTES + 1) as usize],
+        )
+        .unwrap();
+        let err = plan_lock_break(&job_dir).unwrap_err();
+        assert!(err.to_string().contains("larger than"), "{err}");
+        // A hand-built plan against the oversized file also
+        // refuses at execute and removes nothing.
+        let plan = LockBreakPlan {
+            job_dir: job_dir.clone(),
+            entries: vec![LockBreakEntry {
+                path: job_dir.join(JOB_LOCK_NAME),
+                raw: "x".repeat(MAX_LOCK_FILE_BYTES as usize),
+                owner: None,
+            }],
+        };
+        assert!(execute_lock_break(&plan).is_err());
+        assert!(job_dir.join(JOB_LOCK_NAME).exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

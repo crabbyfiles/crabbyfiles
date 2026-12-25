@@ -1943,10 +1943,14 @@ pub(crate) fn apply_no_follow(opts: &mut fs::OpenOptions) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW | O_NONBLOCK: the latter keeps opening a
+        // planted FIFO from blocking until a writer appears;
+        // the regular-file check then refuses it. Regular
+        // files are unaffected by O_NONBLOCK reads.
         #[cfg(target_os = "linux")]
-        opts.custom_flags(0o400000);
+        opts.custom_flags(0o400000 | 0o4000);
         #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd"))]
-        opts.custom_flags(0x0100);
+        opts.custom_flags(0x0100 | 0x0004);
     }
     #[cfg(not(unix))]
     let _ = opts;
@@ -2020,11 +2024,17 @@ pub(crate) fn unescape(s: &str) -> Option<String> {
 /// run is removed and retried once; a symlink or other
 /// non-regular entry is refused, never followed or removed.
 pub(crate) fn create_temp_file(path: &Path) -> Result<fs::File> {
-    match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-    {
+    let open_new = |path: &Path| {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(path)
+    };
+    match open_new(path) {
         Ok(f) => Ok(f),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             let regular = fs::symlink_metadata(path)
@@ -2037,10 +2047,7 @@ pub(crate) fn create_temp_file(path: &Path) -> Result<fs::File> {
                 ));
             }
             fs::remove_file(path)?;
-            Ok(fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)?)
+            Ok(open_new(path)?)
         }
         Err(e) => Err(e.into()),
     }
@@ -2058,6 +2065,41 @@ pub fn hash_file(path: &Path) -> Result<(u64, String)> {
         }
         hasher.update(&buf[..n]);
         size += n as u64;
+    }
+    Ok((size, hex(&hasher.finalize())))
+}
+
+/// Bounded, no-follow hash for manifest-described files
+/// (legacy verify/restore, restore-plan/execute identity
+/// checks): the file must be a regular non-symlink (a planted
+/// symlink/FIFO is refused, never followed or blocked on),
+/// its metadata size is prechecked against `expected_size`,
+/// and at most `expected_size + 1` bytes are read, so a
+/// swapped-in huge or growing file cannot make a check read
+/// unboundedly before the size mismatch is known. A size
+/// mismatch returns `(actual_or_capped_size, "")`, which no
+/// manifest hash can equal; callers compare size+hash exactly
+/// as with [`hash_file`].
+pub(crate) fn hash_file_bounded(path: &Path, expected_size: u64) -> Result<(u64, String)> {
+    let file = open_regular_no_follow(path)?;
+    let md_len = file.metadata()?.len();
+    if md_len != expected_size {
+        return Ok((md_len, String::new()));
+    }
+    let mut limited = file.take(expected_size.saturating_add(1));
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut size = 0u64;
+    loop {
+        let n = limited.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        size += n as u64;
+        if size > expected_size {
+            return Ok((size, String::new()));
+        }
     }
     Ok((size, hex(&hasher.finalize())))
 }
@@ -2502,8 +2544,19 @@ fn dir_entry(rel_path: String, md: &fs::Metadata) -> DirEntry {
 
 fn push_file(scan: &mut ScanResult, rel_path: String, path: PathBuf) -> Result<()> {
     check_rel_path(&rel_path)?;
-    let md = fs::metadata(&path)?;
-    let (size, sha256_hex) = hash_file(&path)?;
+    // No-follow regular-file open, size from the handle: a
+    // source swapped for a symlink/FIFO between the walk's
+    // metadata check and here is refused, never followed or
+    // blocked on, and a growing file reads at most len+1.
+    let file = open_regular_no_follow(&path)?;
+    let md = file.metadata()?;
+    let (size, sha256_hex) = hash_file_bounded(&path, md.len())?;
+    if size != md.len() || sha256_hex.is_empty() {
+        return invalid(format!(
+            "source {:?} changed during scan; retry",
+            path.display()
+        ));
+    }
     scan.files.push((
         FileEntry {
             rel_path,
@@ -2658,9 +2711,9 @@ pub fn diff_against_with_dirs(
         .map(|m| m.files.iter().map(|f| (f.rel_path.as_str(), f)).collect())
         .unwrap_or_default();
     let mut diff = Diff::default();
-    let mut seen: Vec<&str> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     for f in current {
-        seen.push(&f.rel_path);
+        seen.insert(&f.rel_path);
         match prev.get(f.rel_path.as_str()) {
             None => diff.added.push(f.rel_path.clone()),
             // A mode-only change (chmod +x a script) is a real
@@ -2689,13 +2742,15 @@ pub fn diff_against_with_dirs(
     let prev_empty: Vec<&str> = previous
         .map(|m| m.empty_dirs.iter().map(|s| s.as_str()).collect())
         .unwrap_or_default();
+    let prev_empty_set: HashSet<&str> = prev_empty.iter().copied().collect();
+    let current_empty_set: HashSet<&str> = current_empty_dirs.iter().map(|s| s.as_str()).collect();
     for dir in current_empty_dirs {
-        if !prev_empty.contains(&dir.as_str()) {
+        if !prev_empty_set.contains(dir.as_str()) {
             diff.added_empty_dirs.push(dir.clone());
         }
     }
     for dir in prev_empty {
-        if !current_empty_dirs.iter().any(|d| d == dir) {
+        if !current_empty_set.contains(dir) {
             diff.deleted_empty_dirs.push(dir.to_string());
         }
     }
@@ -2709,9 +2764,9 @@ pub fn diff_against_with_dirs(
                 .collect()
         })
         .unwrap_or_default();
-    let mut seen_links: Vec<&str> = Vec::new();
+    let mut seen_links: HashSet<&str> = HashSet::new();
     for link in current_links {
-        seen_links.push(&link.rel_path);
+        seen_links.insert(&link.rel_path);
         match prev_links.get(link.rel_path.as_str()) {
             None => diff.added_links.push(link.rel_path.clone()),
             Some(old) if old.target != link.target || old.target_kind != link.target_kind => {
@@ -2927,8 +2982,22 @@ pub struct SnapshotInfo {
     pub manifest: SnapshotManifest,
 }
 
+/// Most snapshots [`list_snapshots`] will parse/list. Snapshot
+/// ids are timestamp-sortable, so past the cap the
+/// lexicographically newest directory names win; a hostile
+/// snapshots/ folder with unbounded entries cannot make every
+/// listing (GUI refresh, retention, daemon tick) parse
+/// unbounded manifests.
+pub const MAX_LISTED_SNAPSHOTS: usize = 4096;
+
 /// All complete snapshots for a job, oldest first. `.partial-`
-/// directories and folders without a parseable manifest are ignored.
+/// directories and folders without a parseable manifest are
+/// ignored, as are folders whose name is not exactly the
+/// manifest's snapshot id, whose manifest belongs to another
+/// job, or whose snapshot id is claimed by more than one
+/// directory (a spliced/copied catalog entry must not be
+/// listed — and so never pruned or restored — under an
+/// identity its directory does not prove).
 pub fn list_snapshots(job: &BackupJob) -> Vec<SnapshotInfo> {
     let mut out = Vec::new();
     // The job dir and snapshots/ themselves must be real
@@ -2945,12 +3014,17 @@ pub fn list_snapshots(job: &BackupJob) -> Vec<SnapshotInfo> {
     let Ok(entries) = fs::read_dir(job.snapshots_dir()) else {
         return out;
     };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') {
-            continue;
-        }
-        let dir = entry.path();
+    let mut names: Vec<std::ffi::OsString> = entries
+        .flatten()
+        .map(|e| e.file_name())
+        .filter(|n| !n.to_string_lossy().starts_with('.'))
+        .collect();
+    names.sort();
+    if names.len() > MAX_LISTED_SNAPSHOTS {
+        names.drain(..names.len() - MAX_LISTED_SNAPSHOTS);
+    }
+    for name in names {
+        let dir = job.snapshots_dir().join(&name);
         // A symlinked "snapshot" is never listed (and so never
         // pruned or restored from): retention must only ever
         // remove real directories inside snapshots/.
@@ -2962,6 +3036,10 @@ pub fn list_snapshots(job: &BackupJob) -> Vec<SnapshotInfo> {
         }
         if let Ok(text) = read_manifest_text(&dir) {
             if let Ok(manifest) = SnapshotManifest::from_text(&text) {
+                if name != std::ffi::OsStr::new(&manifest.snapshot_id) || manifest.job_id != job.id
+                {
+                    continue;
+                }
                 out.push(SnapshotInfo {
                     id: manifest.snapshot_id.clone(),
                     dir,
@@ -2970,6 +3048,15 @@ pub fn list_snapshots(job: &BackupJob) -> Vec<SnapshotInfo> {
             }
         }
     }
+    // Duplicate ids (only possible via distinct names that
+    // both passed the name check if the filesystem folded
+    // case, or a future format change): exclude every copy
+    // rather than guess which one retention/restore means.
+    let mut id_counts: HashMap<String, usize> = HashMap::new();
+    for snap in &out {
+        *id_counts.entry(snap.id.clone()).or_default() += 1;
+    }
+    out.retain(|snap| id_counts.get(snap.id.as_str()).copied().unwrap_or(0) == 1);
     out.sort_by_key(|s| (s.manifest.created_unix, s.id.clone()));
     out
 }
@@ -3235,7 +3322,7 @@ pub fn run_backup_with_progress(
     };
     let (mut resumed_files, mut resumed_bytes) = (0usize, 0u64);
 
-    let unchanged: Vec<&str> = diff.unchanged.iter().map(|s| s.as_str()).collect();
+    let unchanged: HashSet<&str> = diff.unchanged.iter().map(|s| s.as_str()).collect();
     let store = job.chunk_store_dir();
     let mut stats = dedup::IngestStats::default();
     let (mut copied_files, mut fully_deduped_files) = (0usize, 0usize);
@@ -3733,7 +3820,7 @@ pub fn verify_snapshot(snapshot_dir: &Path) -> Result<VerifyReport> {
             report.corrupt.push(f.rel_path.clone());
             continue;
         }
-        match hash_file(&path) {
+        match hash_file_bounded(&path, f.size) {
             Ok((size, hash)) if size == f.size && hash == f.sha256_hex => report.ok += 1,
             Ok(_) => report.corrupt.push(f.rel_path.clone()),
             Err(BackupError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
@@ -4371,7 +4458,7 @@ pub fn plan_restore(
             }
         } else if fs::symlink_metadata(&destination).is_err() {
             RestoreActionKind::Copy
-        } else if hash_file(&destination)
+        } else if hash_file_bounded(&destination, f.size)
             .map(|(size, hash)| size == f.size && hash == f.sha256_hex)
             .unwrap_or(false)
         {
@@ -4466,7 +4553,7 @@ pub fn plan_restore(
                         | RestoreActionKind::Overwrite
                         | RestoreActionKind::Rename
                         | RestoreActionKind::Metadata => true,
-                        RestoreActionKind::Skip => hash_file(dest)
+                        RestoreActionKind::Skip => hash_file_bounded(dest, a.size)
                             .map(|(s, h)| s == a.size && h == a.sha256_hex)
                             .unwrap_or(false),
                         RestoreActionKind::Fail => false,
@@ -4625,6 +4712,17 @@ pub fn plan_restore(
                 .map(|l| l.rel_path.as_str()),
         )
         .collect();
+    // Ancestors of every creating entry, computed once:
+    // testing each directory against every creating path is
+    // quadratic on large manifests.
+    let mut creating_ancestors: HashSet<&str> = HashSet::new();
+    for rel in &creating {
+        let mut rest = *rel;
+        while let Some((parent, _)) = rest.rsplit_once('/') {
+            creating_ancestors.insert(parent);
+            rest = parent;
+        }
+    }
     let mut dir_meta = Vec::new();
     for dir in &manifest.dirs {
         check_rel_path(&dir.rel_path)?;
@@ -4637,9 +4735,7 @@ pub fn plan_restore(
             match fs::symlink_metadata(&destination) {
                 Err(_) => RestoreDirMetaKind::Apply,
                 Ok(md) if md.is_dir() => {
-                    let receives_entries = creating
-                        .iter()
-                        .any(|rel| rel.starts_with(&format!("{}/", dir.rel_path)));
+                    let receives_entries = creating_ancestors.contains(dir.rel_path.as_str());
                     if !receives_entries && dir_metadata_matches(dir, &destination) {
                         RestoreDirMetaKind::Skip
                     } else {
@@ -4877,11 +4973,20 @@ pub(crate) fn create_unique_temp(dir: &Path, prefix: &str) -> Result<(PathBuf, f
     for _ in 0..100 {
         let seq = SEQ.fetch_add(1, Ordering::SeqCst);
         let candidate = dir.join(format!(".{prefix}-{}-{seq}", std::process::id()));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            // Staged bytes are the user's file contents:
+            // owner-only from creation, never umask-default
+            // while they sit beside the destination. The
+            // recorded mode is applied before landing where
+            // one exists (restore), so this only narrows the
+            // staging window.
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
             Ok(file) => return Ok((candidate, file)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e.into()),
@@ -4993,16 +5098,64 @@ fn stage_restore_temp(destination: &Path) -> Result<(PathBuf, fs::File)> {
 /// Land a hash-verified, fsynced staging temp at its destination
 /// without ever truncating the destination in place: a crash or
 /// copy failure mid-restore leaves either the old file or the
-/// new file, never a half-written mixture. Unix rename replaces
-/// atomically; elsewhere (Windows rename refuses an existing
-/// destination) the old file is first renamed aside under a
-/// unique staging name, the new file renamed in, and the old
-/// copy removed only after the new one is in place — if landing
-/// the new file fails, the old copy is renamed back. The parent
-/// directory is fsynced best-effort on Unix so the rename itself
-/// is durable; some filesystems refuse directory fsync, and the
-/// file data was already synced before landing.
-fn land_staged_restore(temp_path: &Path, destination: &Path) -> Result<()> {
+/// new file, never a half-written mixture.
+///
+/// `replace` is the planned Overwrite/Metadata case: Unix
+/// rename replaces atomically; elsewhere (Windows rename
+/// refuses an existing destination) the old file is first
+/// renamed aside under a unique staging name, the new file
+/// renamed in, and the old copy removed only after the new
+/// one is in place — if landing the new file fails, the old
+/// copy is renamed back.
+///
+/// Without `replace` (planned Copy/Rename: the destination
+/// was absent at planning and at the pre-landing recheck) the
+/// landing itself must be no-replace, or a file created
+/// during staging would be silently clobbered by the rename:
+/// hard-link the temp to the destination name (atomic, and
+/// refuses an existing name on every platform), then unlink
+/// the temp name. The temp is staged beside the destination,
+/// so this is same-filesystem by construction; if the
+/// filesystem cannot hard-link at all, refuse rather than
+/// fall back to a clobbering rename — the interloper (or the
+/// absent destination) stays exactly as it was and the
+/// caller re-plans. The parent directory is fsynced
+/// best-effort on Unix so the landing itself is durable; some
+/// filesystems refuse directory fsync, and the file data was
+/// already synced before landing.
+fn land_staged_restore(temp_path: &Path, destination: &Path, replace: bool) -> Result<()> {
+    if !replace {
+        match fs::hard_link(temp_path, destination) {
+            Ok(()) => {
+                if let Err(e) = fs::remove_file(temp_path) {
+                    return invalid(format!(
+                        "restore landed {} but could not remove the staging temp {}: {e}",
+                        destination.display(),
+                        temp_path.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                return invalid(format!(
+                    "restore refused: {} appeared since planning; re-plan",
+                    destination.display()
+                ));
+            }
+            Err(e) => {
+                return invalid(format!(
+                    "restore refused: cannot land {} without risking replacing an existing file ({e}); re-plan",
+                    destination.display()
+                ));
+            }
+        }
+        #[cfg(unix)]
+        if let Some(parent) = destination.parent() {
+            if let Ok(dir) = fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+        return Ok(());
+    }
     #[cfg(unix)]
     {
         fs::rename(temp_path, destination)?;
@@ -5075,10 +5228,56 @@ fn land_staged_restore(temp_path: &Path, destination: &Path) -> Result<()> {
 /// landed file keeps the permissions `fs::copy` would have
 /// produced: the existing destination's on overwrite, else the
 /// snapshot file's.
+/// Whether landing `a` may replace an existing destination:
+/// only the planned Overwrite, and the metadata-only hard-link
+/// re-link (identical bytes already there). Copy/Rename land
+/// no-replace (see [`land_staged_restore`]).
+fn restore_landing_replaces(a: &RestoreAction) -> bool {
+    matches!(
+        a.kind,
+        RestoreActionKind::Overwrite | RestoreActionKind::Metadata
+    )
+}
+
+/// Apply the recorded mode to the staging temp before it
+/// lands, so the destination never exists with wider (or
+/// narrower) permissions than recorded while metadata is
+/// re-applied after landing. No recorded mode: the temp's
+/// owner-only staging mode stands until the caller decides.
+fn apply_recorded_mode_to_temp(temp_path: &Path, a: &RestoreAction) -> Result<()> {
+    if let Some(mode) = a.mode {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(temp_path, fs::Permissions::from_mode(mode & 0o777))?;
+        }
+        #[cfg(windows)]
+        {
+            let mut perms = fs::metadata(temp_path)?.permissions();
+            perms.set_readonly(mode & 0o222 == 0);
+            fs::set_permissions(temp_path, perms)?;
+        }
+        #[cfg(not(any(unix, windows)))]
+        let _ = mode;
+    }
+    Ok(())
+}
+
 fn restore_plain_file(a: &RestoreAction) -> Result<u64> {
     let (temp_path, mut temp_file) = stage_restore_temp(&a.destination)?;
     let outcome = (|| -> Result<u64> {
-        let mut source = fs::File::open(&a.source)?;
+        // No-follow + regular-only + size precheck: a source
+        // swapped for a symlink/FIFO/huge file after preflight
+        // is refused, never followed, blocked on, or streamed
+        // unboundedly into the staging temp.
+        let source_file = open_regular_no_follow(&a.source)?;
+        if source_file.metadata()?.len() != a.size {
+            return invalid(format!(
+                "restore refused: snapshot file {:?} does not match its manifest size; destination untouched",
+                a.rel_path
+            ));
+        }
+        let mut source = source_file.take(a.size.saturating_add(1));
         let mut hasher = Sha256::new();
         let mut size = 0u64;
         let mut holes = 0u64;
@@ -5108,6 +5307,7 @@ fn restore_plain_file(a: &RestoreAction) -> Result<u64> {
                 a.rel_path
             ));
         }
+        apply_recorded_mode_to_temp(&temp_path, a)?;
         temp_file.sync_all()?;
         if a.mode.is_none() {
             let perms = match fs::symlink_metadata(&a.destination) {
@@ -5123,7 +5323,7 @@ fn restore_plain_file(a: &RestoreAction) -> Result<u64> {
         let _ = fs::remove_file(&temp_path);
         return Err(e);
     }
-    if let Err(e) = land_staged_restore(&temp_path, &a.destination) {
+    if let Err(e) = land_staged_restore(&temp_path, &a.destination, restore_landing_replaces(a)) {
         let _ = fs::remove_file(&temp_path);
         return Err(e);
     }
@@ -5144,10 +5344,9 @@ fn restore_chunked_file(a: &RestoreAction) -> Result<u64> {
         Ok((size, hash, holes))
             if size == a.size && hash == a.sha256_hex.to_ascii_lowercase() =>
         {
-            temp_file
-                .sync_all()
+            apply_recorded_mode_to_temp(&temp_path, a)
+                .and_then(|()| temp_file.sync_all().map_err(BackupError::from))
                 .map(|()| holes)
-                .map_err(BackupError::from)
         }
         Ok(_) => invalid(format!(
             "restore refused: assembled {:?} does not match its manifest hash; destination untouched",
@@ -5163,7 +5362,7 @@ fn restore_chunked_file(a: &RestoreAction) -> Result<u64> {
         let _ = fs::remove_file(&temp_path);
         return Err(e);
     }
-    if let Err(e) = land_staged_restore(&temp_path, &a.destination) {
+    if let Err(e) = land_staged_restore(&temp_path, &a.destination, restore_landing_replaces(a)) {
         let _ = fs::remove_file(&temp_path);
         return Err(e);
     }
@@ -5347,7 +5546,7 @@ fn try_land_hardlink(plan: &RestorePlan, a: &RestoreAction) -> HardlinkLanding {
             fs::symlink_metadata(&primary.destination),
             Ok(md) if md.is_file() && !md.file_type().is_symlink()
         )
-        || !hash_file(&primary.destination)
+        || !hash_file_bounded(&primary.destination, a.size)
             .map(|(size, hash)| size == a.size && hash == a.sha256_hex)
             .unwrap_or(false)
     {
@@ -5372,7 +5571,11 @@ fn try_land_hardlink(plan: &RestorePlan, a: &RestoreAction) -> HardlinkLanding {
         let candidate = parent.join(format!(".crabby-restore-link-{}-{seq}", std::process::id()));
         match fs::hard_link(&primary.destination, &candidate) {
             Ok(()) => {
-                return match land_staged_restore(&candidate, &a.destination) {
+                return match land_staged_restore(
+                    &candidate,
+                    &a.destination,
+                    restore_landing_replaces(a),
+                ) {
                     Ok(()) => HardlinkLanding::Landed,
                     Err(_) => {
                         let _ = fs::remove_file(&candidate);
@@ -5559,7 +5762,7 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
             // write: a corrupt/missing legacy file must refuse
             // the whole restore in preflight, not surface after
             // earlier files have already landed.
-            match hash_file(&a.source) {
+            match hash_file_bounded(&a.source, a.size) {
                 Ok((size, hash)) if size == a.size && hash == a.sha256_hex => {}
                 _ => {
                     return invalid(format!(
@@ -5670,7 +5873,7 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                 // since planning, touching its mode/mtime would
                 // bless content the snapshot does not hold.
                 let identical = dest_exists
-                    && hash_file(&a.destination)
+                    && hash_file_bounded(&a.destination, a.size)
                         .map(|(size, hash)| size == a.size && hash == a.sha256_hex)
                         .unwrap_or(false);
                 if !identical {
@@ -6289,7 +6492,11 @@ pub fn apply_retention(job: &BackupJob, now_unix: u64) -> Result<Vec<String>> {
         .iter()
         .map(|s| (s.id.clone(), s.manifest.created_unix))
         .collect();
-    let candidates = job.retention.prune_candidates(&pairs, now_unix);
+    let candidates: HashSet<String> = job
+        .retention
+        .prune_candidates(&pairs, now_unix)
+        .into_iter()
+        .collect();
     // Catalog consistency gate: an id claimed by two
     // directories, a directory whose name disagrees with its
     // manifest, or a manifest belonging to another job is a
@@ -7161,7 +7368,34 @@ pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
 
 pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
     let mut a = Args::default();
+    // Singleton flags refuse duplicates: `--jobs a --jobs b`
+    // or `--once --once` is a spliced command line, not a
+    // last-one-wins override, and silently picking one is how
+    // a script backs up (or deletes from) the wrong jobs
+    // file. Only the documented repeatables may repeat.
+    let mut seen_flags: HashSet<String> = HashSet::new();
     while let Some(arg) = it.next() {
+        let flag_key = match arg.as_str() {
+            "-h" => "--help",
+            "-V" => "--version",
+            other => other.split('=').next().unwrap_or(other),
+        };
+        if flag_key.starts_with('-')
+            && !matches!(
+                flag_key,
+                "--source"
+                    | "--exclude"
+                    | "--exclude-path"
+                    | "--shared-job"
+                    | "--trusted-key"
+                    | "--trusted-key-file"
+            )
+            && !seen_flags.insert(flag_key.to_string())
+        {
+            return invalid(format!(
+                "duplicate flag {flag_key}; give it once (repeatable flags: --source/--exclude/--exclude-path/--shared-job/--trusted-key/--trusted-key-file)"
+            ));
+        }
         match arg.as_str() {
             "--help" | "-h" => a.help = true,
             "--version" | "-V" => a.version = true,
@@ -8529,6 +8763,198 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                 "--recovery-key-env/--recovery-key-file are only for --recovery-shares-split here; combine/inspect read shares from their file",
             );
         }
+    }
+    // Exactly one primary command: dispatch is first-match,
+    // so `--run-job x --gc-execute y` used to run only the
+    // first and silently ignore the second — a script that
+    // believes both happened is worse than one that errors.
+    // Companion flags (validated above against their primary)
+    // and the GUI modifiers --theme/--locale/--jobs do not
+    // count. --help/--version are primaries: documented
+    // standalone use is unchanged, combining them with a
+    // command refuses instead of guessing which was meant.
+    let primaries: &[(&str, bool)] = &[
+        ("--help", a.help),
+        ("--version", a.version),
+        ("--render", a.render.is_some()),
+        ("--once", a.once),
+        ("--daemon-once", a.daemon_once.is_some()),
+        ("--daemon-loop", a.daemon_loop.is_some()),
+        ("--service-plan", a.service_plan.is_some()),
+        ("--tz-next", a.tz_next.is_some()),
+        ("--tz-due", a.tz_due.is_some()),
+        ("--daemon-zone-plan", a.daemon_zone_plan.is_some()),
+        ("--daemon-zone-once", a.daemon_zone_once.is_some()),
+        ("--target-health", a.target_health.is_some()),
+        ("--job-templates", a.job_templates.is_some()),
+        ("--backup-set", a.backup_set.is_some()),
+        ("--restore-remap", a.restore_remap.is_some()),
+        ("--job-deps", a.job_deps.is_some()),
+        ("--job-hooks", a.job_hooks.is_some()),
+        ("--media-rotation", a.media_rotation.is_some()),
+        ("--encryption-audit", a.encryption_audit.is_some()),
+        ("--restore-tags", a.restore_tags.is_some()),
+        ("--job-priority", a.job_priority.is_some()),
+        ("--job-health", a.job_health.is_some()),
+        ("--restore-compare", a.restore_compare.is_some()),
+        ("--notification-rules", a.notification_rules.is_some()),
+        ("--catalog-search", a.catalog_search.is_some()),
+        ("--catalog-search-all", a.catalog_search_all.is_some()),
+        ("--partials", a.partials.is_some()),
+        ("--catalog-check", a.catalog_check.is_some()),
+        ("--discard-partials", a.discard_partials.is_some()),
+        ("--verify-schedule", a.verify_schedule.is_some()),
+        ("--verify-record", a.verify_record.is_some()),
+        ("--recovery-kit", a.recovery_kit.is_some()),
+        ("--transfer-window", a.transfer_window.is_some()),
+        ("--exclude-check", a.exclude_check),
+        ("--add-job", a.add_job.is_some()),
+        ("--run-job", a.run_job.is_some()),
+        ("--gc-plan", a.gc_plan.is_some()),
+        ("--gc-execute", a.gc_execute.is_some()),
+        ("--lock-break-plan", a.lock_break_plan.is_some()),
+        ("--lock-break-execute", a.lock_break_execute.is_some()),
+        ("--list-jobs", a.list_jobs),
+        ("--enable-job", a.enable_job.is_some()),
+        ("--disable-job", a.disable_job.is_some()),
+        ("--delete-job-plan", a.delete_job_plan.is_some()),
+        ("--delete-job", a.delete_job.is_some()),
+        ("--verify-job", a.verify_job.is_some()),
+        ("--export-bundle", a.export_bundle.is_some()),
+        ("--inspect-bundle", a.inspect_bundle.is_some()),
+        ("--import-bundle", a.import_bundle.is_some()),
+        ("--timeline", a.timeline.is_some()),
+        ("--diff", a.diff.is_some()),
+        ("--restore-plan", a.restore_plan.is_some()),
+        ("--drill-plan", a.drill_plan.is_some()),
+        ("--drill-record", a.drill_record.is_some()),
+        ("--repair-plan", a.repair_plan.is_some()),
+        ("--repair-execute", a.repair_execute.is_some()),
+        ("--shared-store-plan", a.shared_store_plan.is_some()),
+        ("--shared-store-execute", a.shared_store_execute.is_some()),
+        ("--shared-gc-plan", a.shared_gc_plan.is_some()),
+        ("--shared-gc-execute", a.shared_gc_execute.is_some()),
+        ("--orchestration-plan", a.orchestration_plan.is_some()),
+        ("--sign-manifest", a.sign_manifest.is_some()),
+        ("--sign-all-manifests", a.sign_all_manifests.is_some()),
+        ("--generate-signing-key", a.generate_signing_key.is_some()),
+        ("--signing-public-key", a.signing_public_key.is_some()),
+        ("--verify-signatures", a.verify_signatures.is_some()),
+        (
+            "--rotate-signing-key-plan",
+            a.rotate_signing_key_plan.is_some(),
+        ),
+        ("--rotate-signing-key", a.rotate_signing_key.is_some()),
+        ("--envelope-seal", a.envelope_seal.is_some()),
+        (
+            "--envelope-seal-snapshot",
+            a.envelope_seal_snapshot.is_some(),
+        ),
+        ("--envelope-open", a.envelope_open.is_some()),
+        (
+            "--envelope-open-snapshot",
+            a.envelope_open_snapshot.is_some(),
+        ),
+        ("--envelope-inspect", a.envelope_inspect.is_some()),
+        ("--envelope-verify", a.envelope_verify.is_some()),
+        (
+            "--envelope-rotate-password",
+            a.envelope_rotate_password.is_some(),
+        ),
+        ("--envelope-recovery-add", a.envelope_recovery_add.is_some()),
+        (
+            "--envelope-recovery-remove",
+            a.envelope_recovery_remove.is_some(),
+        ),
+        ("--envelope-reseal", a.envelope_reseal.is_some()),
+        ("--envelope-migrate", a.envelope_migrate.is_some()),
+        ("--recovery-shares-split", a.recovery_shares_split.is_some()),
+        (
+            "--recovery-shares-combine",
+            a.recovery_shares_combine.is_some(),
+        ),
+        (
+            "--recovery-share-inspect",
+            a.recovery_share_inspect.is_some(),
+        ),
+    ];
+    let given: Vec<&str> = primaries
+        .iter()
+        .filter(|(_, on)| *on)
+        .map(|(name, _)| *name)
+        .collect();
+    if given.len() > 1 {
+        return invalid(format!(
+            "commands {} cannot be combined; run one command at a time",
+            given.join(" and ")
+        ));
+    }
+    // Orphan companions the group checks above do not cover:
+    // silently ignoring them would launch the GUI (or run a
+    // different command) as if the flag had not been given.
+    if !a.sources.is_empty() && a.add_job.is_none() {
+        return invalid("--source needs --add-job <name>");
+    }
+    if a.destination.is_some()
+        && a.add_job.is_none()
+        && a.import_bundle.is_none()
+        && a.envelope_open_snapshot.is_none()
+    {
+        return invalid(
+            "--destination needs --add-job, --import-bundle or --envelope-open-snapshot",
+        );
+    }
+    if !a.excludes.is_empty() && a.add_job.is_none() && !a.exclude_check {
+        return invalid("--exclude needs --add-job or --exclude-check");
+    }
+    if !a.exclude_paths.is_empty() && !a.exclude_check {
+        return invalid("--exclude-path needs --exclude-check");
+    }
+    if a.bundle_file.is_some() && a.export_bundle.is_none() {
+        return invalid("--bundle-file needs --export-bundle <snapshot-dir>");
+    }
+    if (a.timeline_file.is_some()
+        || a.timeline_at.is_some()
+        || a.timeline_quota.is_some()
+        || a.timeline_limit.is_some())
+        && a.timeline.is_none()
+    {
+        return invalid("--timeline-file/--timeline-at/--timeline-quota/--timeline-limit need --timeline <job-id>");
+    }
+    if (a.diff_from.is_some() || a.diff_to.is_some() || a.diff_limit.is_some()) && a.diff.is_none()
+    {
+        return invalid("--diff-from/--diff-to/--diff-limit need --diff <job-id>");
+    }
+    if (a.restore_snapshot.is_some() || a.restore_policy.is_some()) && a.restore_plan.is_none() {
+        return invalid("--restore-snapshot/--policy need --restore-plan <job-id>");
+    }
+    if a.signing_key_file.is_some()
+        && a.sign_manifest.is_none()
+        && a.sign_all_manifests.is_none()
+        && a.rotate_signing_key_plan.is_none()
+        && a.rotate_signing_key.is_none()
+    {
+        return invalid(
+            "--signing-key-file needs --sign-manifest/--sign-all-manifests/--rotate-signing-key-plan/--rotate-signing-key",
+        );
+    }
+    if a.skip_missed && a.daemon_once.is_none() && a.daemon_loop.is_none() {
+        return invalid("--skip-missed needs --daemon-once or --daemon-loop");
+    }
+    if (a.daemon_orchestrated
+        || a.orch_parallel.is_some()
+        || a.orch_cpu.is_some()
+        || a.orch_io.is_some()
+        || a.orch_byte_budget.is_some()
+        || a.orch_window_secs.is_some()
+        || a.orch_run_dependents)
+        && a.daemon_once.is_none()
+        && a.daemon_loop.is_none()
+        && a.orchestration_plan.is_none()
+    {
+        return invalid(
+            "--daemon-orchestrated/--orch-* need --daemon-once, --daemon-loop or --orchestration-plan",
+        );
     }
     Ok(a)
 }
@@ -12847,10 +13273,10 @@ mod proof100_tests {
         // count were a second identity for the same command.
         let parse = |args: &[&str]| parse_args(args.iter().map(|a| a.to_string()));
         let cases: Vec<Vec<&str>> = vec![
-            vec!["--timeline-at"],
-            vec!["--timeline-quota"],
-            vec!["--timeline-limit"],
-            vec!["--diff-limit"],
+            vec!["--timeline", "docs", "--timeline-at"],
+            vec!["--timeline", "docs", "--timeline-quota"],
+            vec!["--timeline", "docs", "--timeline-limit"],
+            vec!["--diff", "docs", "--diff-limit"],
             vec!["--drill-record", "docs:snap-1", "--drill-mismatches"],
             vec!["--drill-record", "docs:snap-1", "--drill-finished"],
             vec!["--daemon-loop", "jobs.txt", "--daemon-ticks"],
@@ -12861,11 +13287,11 @@ mod proof100_tests {
                 "3",
                 "--daemon-interval-secs",
             ],
-            vec!["--orch-parallel"],
-            vec!["--orch-cpu"],
-            vec!["--orch-io"],
-            vec!["--orch-byte-budget"],
-            vec!["--orch-window-secs"],
+            vec!["--orchestration-plan", "jobs.txt", "--orch-parallel"],
+            vec!["--orchestration-plan", "jobs.txt", "--orch-cpu"],
+            vec!["--orchestration-plan", "jobs.txt", "--orch-io"],
+            vec!["--orchestration-plan", "jobs.txt", "--orch-byte-budget"],
+            vec!["--orchestration-plan", "jobs.txt", "--orch-window-secs"],
             vec!["--transfer-window", "docs", "--window-bytes"],
             vec![
                 "--service-plan",
@@ -13217,5 +13643,208 @@ mod restore_hardening_tests {
         let fresh = tmp.path().join("fresh/nested");
         ensure_restore_parent_dirs(&fresh, &fresh.join("x/y.txt")).unwrap();
         assert!(fresh.join("x").is_dir());
+    }
+}
+
+#[cfg(test)]
+mod backup3_hardening_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let n = SEQ.fetch_add(1, Ordering::SeqCst);
+            let dir = std::env::temp_dir()
+                .join(format!("crabby-backup3-{}-{tag}-{n}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn legacy_snapshot(tmp: &TempDir) -> PathBuf {
+        let snap = tmp.path().join("snap");
+        fs::create_dir_all(snap.join("files/0-docs")).unwrap();
+        fs::write(snap.join("files/0-docs/a.txt"), b"alpha").unwrap();
+        let manifest = SnapshotManifest {
+            version: MANIFEST_VERSION,
+            snapshot_id: snapshot_id_for(1_700_000_000),
+            job_id: "docs".into(),
+            job_name: "Docs".into(),
+            created_unix: 1_700_000_000,
+            parent_id: None,
+            parent_manifest_sha256: None,
+            sources: vec![],
+            empty_dirs: vec![],
+            symlinks: vec![],
+            dirs: vec![],
+            files: vec![FileEntry {
+                rel_path: "0-docs/a.txt".into(),
+                size: 5,
+                modified_unix: 1_700_000_000,
+                sha256_hex: hex(&foundation::crypto::sha256(b"alpha")),
+                chunks: vec![],
+                mode: Some(0o640),
+                hardlink_of: None,
+            }],
+        };
+        fs::write(snap.join(MANIFEST_NAME), manifest.to_text()).unwrap();
+        snap
+    }
+
+    #[test]
+    fn copy_landing_never_clobbers_destination_created_during_staging() {
+        // Direct landing check: no-replace landing refuses an
+        // interloper and leaves it (and the temp) intact.
+        let tmp = TempDir::new("land");
+        let dest = tmp.path().join("a.txt");
+        fs::write(&dest, b"interloper").unwrap();
+        let (temp, mut file) = create_unique_temp(tmp.path(), "test").unwrap();
+        file.write_all(b"alpha").unwrap();
+        drop(file);
+        let err = land_staged_restore(&temp, &dest, false).unwrap_err();
+        assert!(err.to_string().contains("appeared since planning"), "{err}");
+        assert_eq!(fs::read(&dest).unwrap(), b"interloper");
+        assert_eq!(fs::read(&temp).unwrap(), b"alpha");
+        // Absent destination lands, temp name gone.
+        let dest2 = tmp.path().join("b.txt");
+        land_staged_restore(&temp, &dest2, false).unwrap();
+        assert_eq!(fs::read(&dest2).unwrap(), b"alpha");
+        assert!(!temp.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_temp_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new("temp-mode");
+        let (temp, file) = create_unique_temp(tmp.path(), "test").unwrap();
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        drop(file);
+        let _ = fs::remove_file(temp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_hash_refuses_symlink_fifo_and_oversize() {
+        let tmp = TempDir::new("bounded");
+        let real = tmp.path().join("real.txt");
+        fs::write(&real, b"alpha").unwrap();
+        let link = tmp.path().join("link.txt");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(hash_file_bounded(&link, 5).is_err(), "symlink followed");
+        let fifo = tmp.path().join("fifo");
+        // mkfifo via /bin/sh-free route: use std process.
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        // Must return (refuse), not block waiting for a writer.
+        assert!(hash_file_bounded(&fifo, 5).is_err(), "fifo accepted");
+        // Oversize: size mismatch without hashing the whole file.
+        let big = tmp.path().join("big.bin");
+        fs::write(&big, vec![7u8; 1_000_000]).unwrap();
+        let (size, hash) = hash_file_bounded(&big, 5).unwrap();
+        assert_eq!(size, 1_000_000);
+        assert!(hash.is_empty());
+        // Exact match still hashes.
+        let (size, hash) = hash_file_bounded(&real, 5).unwrap();
+        assert_eq!(size, 5);
+        assert_eq!(hash, hex(&foundation::crypto::sha256(b"alpha")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_verify_and_restore_refuse_fifo_source() {
+        let tmp = TempDir::new("legacy-fifo");
+        let snap = legacy_snapshot(&tmp);
+        let file = snap.join("files/0-docs/a.txt");
+        fs::remove_file(&file).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(&file)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let verify = verify_snapshot(&snap).unwrap();
+        assert!(!verify.is_healthy(), "{}", verify.summary());
+        let target = tmp.path().join("target");
+        let plan = plan_restore(&snap, &target, ConflictPolicy::Overwrite).unwrap();
+        assert!(execute_restore(&plan).is_err());
+        assert!(!target.join("0-docs/a.txt").exists());
+    }
+
+    #[test]
+    fn list_snapshots_requires_dir_manifest_job_identity() {
+        let tmp = TempDir::new("identity");
+        let src = tmp.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), b"alpha").unwrap();
+        let job = BackupJob::new("Docs", vec![src], tmp.path().join("dest"));
+        run_backup(&job, 1_700_000_000).unwrap();
+        assert_eq!(list_snapshots(&job).len(), 1);
+        let good = list_snapshots(&job)[0].dir.clone();
+        // Copy under a different directory name: identity
+        // mismatch, excluded (not listed twice).
+        let copy = job.snapshots_dir().join("20990101-000000");
+        fs::create_dir_all(&copy).unwrap();
+        fs::copy(good.join(MANIFEST_NAME), copy.join(MANIFEST_NAME)).unwrap();
+        assert_eq!(list_snapshots(&job).len(), 1);
+        // Manifest of another job under its own id name:
+        // excluded by job_id.
+        let other = BackupJob::new(
+            "Other",
+            vec![tmp.path().join("src")],
+            tmp.path().join("dest"),
+        );
+        assert!(list_snapshots(&other).is_empty());
+    }
+
+    #[test]
+    fn cli_duplicate_singletons_and_multiple_primaries_refuse() {
+        let parse = |args: &[&str]| parse_args(args.iter().map(|a| a.to_string()));
+        assert!(parse(&["--once", "--once"]).is_err());
+        assert!(parse(&["--jobs", "a", "--jobs", "b", "--once"]).is_err());
+        assert!(parse(&["-h", "--help"]).is_err());
+        assert!(parse(&["--theme", "dark", "--theme=light"]).is_err());
+        assert!(parse(&["--run-job", "x", "--gc-execute", "y"]).is_err());
+        assert!(parse(&["--help", "--run-job", "x"]).is_err());
+        assert!(parse(&["--help", "--version"]).is_err());
+        assert!(parse(&["--once", "--list-jobs"]).is_err());
+        // Orphan companions refuse instead of launching GUI.
+        assert!(parse(&["--source", "/tmp/x"]).is_err());
+        assert!(parse(&["--destination", "/tmp/x"]).is_err());
+        assert!(parse(&["--timeline-file", "a.txt"]).is_err());
+        // Documented standalone/companion use still parses.
+        assert!(parse(&["--help"]).unwrap().help);
+        assert!(parse(&["--locale", "de", "-V"]).unwrap().version);
+        assert!(parse(&["--theme", "dark", "--once"]).unwrap().once);
+        assert!(parse(&[
+            "--add-job",
+            "Docs",
+            "--source",
+            "/a",
+            "--source",
+            "/b",
+            "--destination",
+            "/d",
+            "--exclude",
+            "*.tmp",
+            "--exclude",
+            "*.log",
+        ])
+        .is_ok());
+        assert!(parse(&["--timeline", "docs", "--timeline-file", "a.txt"]).is_ok());
     }
 }

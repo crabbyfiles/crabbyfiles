@@ -600,8 +600,42 @@ pub fn load_job_health(dir: &Path) -> Result<Option<JobHealthBook>, String> {
     JobHealthBook::decode(&text).map(Some)
 }
 pub fn save_job_health(dir: &Path, book: &JobHealthBook) -> Result<PathBuf, String> {
+    // Validate + encode + prove the encoded form loads back,
+    // all before touching the destination: a save must never
+    // replace a readable book with an unreadable/oversize one.
     book.validate()?;
+    let encoded = book.encode();
+    if encoded.len() > MAX_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_BYTES} load cap; refusing to save an unreadable book",
+            encoded.len()
+        ));
+    }
+    JobHealthBook::decode(&encoded)
+        .map_err(|e| format!("refusing to save a book that would not load back: {e}"))?;
+    // Refuse a symlinked destination directory: create_dir_all
+    // would happily follow it and write outside the named tree.
+    match fs::symlink_metadata(dir) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+            return Err(format!(
+                "destination directory {} is not a real directory; refusing to save through it",
+                dir.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    match fs::symlink_metadata(dir) {
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+        _ => {
+            return Err(format!(
+                "destination directory {} is not a real directory; refusing",
+                dir.display()
+            ));
+        }
+    }
     let path = job_health_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
         if meta.file_type().is_symlink() || !meta.is_file() {
@@ -627,8 +661,7 @@ pub fn save_job_health(dir: &Path, book: &JobHealthBook) -> Result<PathBuf, Stri
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(book.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -649,6 +682,28 @@ pub fn save_job_health(dir: &Path, book: &JobHealthBook) -> Result<PathBuf, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn save_refuses_symlinked_destination_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-backup-save-symlink-job-health-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let real = base.join("real");
+        fs::create_dir_all(&real).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(save_job_health(&link, &JobHealthBook::demo()).is_err());
+        assert_eq!(
+            fs::read_dir(&real).unwrap().count(),
+            0,
+            "nothing written through the link"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn demo_audit_and_plan() {
         let book = JobHealthBook::demo();

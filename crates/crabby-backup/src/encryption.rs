@@ -180,6 +180,24 @@ pub fn is_encrypted_file(path: &Path) -> bool {
     inspect_encrypted(path).is_ok()
 }
 
+/// Create a temp file that is owner-only on Unix from the
+/// moment it exists: decrypt temps hold plaintext, and the
+/// shared `create_unique_temp` leaves the mode to the umask
+/// (typically world-readable). The mode survives the rename
+/// to `dst`, so sealed/opened outputs land owner-only too.
+fn create_private_temp(dir: &Path, prefix: &str) -> Result<(std::path::PathBuf, fs::File)> {
+    let (tmp, file) = create_unique_temp(dir, prefix)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+    }
+    Ok((tmp, file))
+}
+
 fn chunk_nonce(base: &[u8; 12], counter: u64) -> [u8; 12] {
     let mut nonce = *base;
     for (i, b) in counter.to_le_bytes().iter().enumerate() {
@@ -245,7 +263,7 @@ pub fn encrypt_file_with(
     let header_bytes = header.encode();
     let mut key = derive_key(password, &salt, iterations);
 
-    let (tmp, mut out) = create_unique_temp(dst_parent(dst), "crabby-enc")?;
+    let (tmp, mut out) = create_private_temp(dst_parent(dst), "crabby-enc")?;
     let result = (|| -> Result<u64> {
         let mut input = fs::File::open(src)?;
         out.write_all(&header_bytes)?;
@@ -277,6 +295,18 @@ pub fn encrypt_file_with(
                 break;
             }
             current = next;
+        }
+        // The header length was stat()ed before this pass. If
+        // the source changed size while sealing, the header
+        // would declare a length the payload does not have
+        // and every later open would refuse: refuse here and
+        // drop the temp instead of landing an unopenable seal.
+        if let Some(declared) = plaintext_len {
+            if total != declared {
+                return invalid(format!(
+                    "source changed size while sealing ({declared} bytes declared, {total} read); refusing to land an unopenable seal"
+                ));
+            }
         }
         out.sync_all()?;
         drop(out);
@@ -323,7 +353,7 @@ pub fn decrypt_file(src: &Path, dst: &Path, password: &str) -> Result<u64> {
     let header = EncryptedHeader::decode(&header_bytes)?;
     let mut key = derive_key(password, &header.salt, header.iterations);
 
-    let (tmp, mut out) = create_unique_temp(dst_parent(dst), "crabby-enc")?;
+    let (tmp, mut out) = create_private_temp(dst_parent(dst), "crabby-enc")?;
     let result = (|| -> Result<u64> {
         let mut counter: u64 = 0;
         let mut total: u64 = 0;
@@ -464,6 +494,46 @@ mod tests {
             );
             assert_eq!(fs::read(&out).unwrap(), data);
         }
+        fs::remove_dir_all(&d).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sealed_and_opened_outputs_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = dir("modes");
+        let src = d.join("a.bin");
+        fs::write(&src, b"secret bytes").unwrap();
+        let enc = d.join("a.crabenc");
+        encrypt_file_with(&src, &enc, "right password", FAST, Some(([1; 16], [2; 12]))).unwrap();
+        let mode = fs::metadata(&enc).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "sealed temp/output must be owner-only");
+        let out = d.join("a.out");
+        decrypt_file(&enc, &out, "right password").unwrap();
+        let mode = fs::metadata(&out).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "plaintext temp/output must be owner-only");
+        fs::remove_dir_all(&d).ok();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn source_size_changing_while_sealing_refuses() {
+        // /proc files stat as 0 bytes but read as more: the
+        // declared header length cannot match the payload,
+        // so sealing must refuse instead of landing a file
+        // decrypt would reject.
+        let d = dir("changing");
+        let enc = d.join("uptime.crabenc");
+        let err = encrypt_file_with(
+            Path::new("/proc/uptime"),
+            &enc,
+            "right password",
+            FAST,
+            Some(([1; 16], [2; 12])),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("changed size"), "{err}");
+        assert!(!enc.exists());
         fs::remove_dir_all(&d).ok();
     }
 

@@ -830,6 +830,24 @@ fn dst_parent(dst: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
+/// Create a temp file that is owner-only on Unix from the
+/// moment it exists. Open/reseal temps hold plaintext and
+/// the shared `create_unique_temp` leaves the mode to the
+/// umask (typically world-readable); the mode survives the
+/// rename, so sealed/opened outputs land owner-only too.
+fn create_private_temp(dir: &Path, prefix: &str) -> Result<(PathBuf, fs::File)> {
+    let (tmp, file) = create_unique_temp(dir, prefix)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+    }
+    Ok((tmp, file))
+}
+
 fn hash_file(path: &Path) -> Result<(u64, [u8; 32])> {
     let mut f = fs::File::open(path)?;
     let mut h = Sha256::new();
@@ -986,7 +1004,7 @@ fn seal_impl(
     }
 
     let header_len = PREFIX_LEN + core.len() + 1 + slots.len() * SLOT_LEN;
-    let (tmp, mut out) = create_unique_temp(dst_parent(dst), "crabby-env")?;
+    let (tmp, mut out) = create_private_temp(dst_parent(dst), "crabby-env")?;
     let result = (|| -> Result<()> {
         out.write_all(ENVELOPE_MAGIC)?;
         out.write_all(&(header_len as u32).to_le_bytes())?;
@@ -998,6 +1016,14 @@ fn seal_impl(
         }
         let mut input = fs::File::open(src)?;
         let mut counter: u64 = 0;
+        // Hash and count the bytes actually encrypted. The
+        // header core (already authenticated into every slot
+        // and chunk) declares the length/digest from the
+        // earlier hash pass; if the source changed between
+        // passes, sealing the new bytes under the old core
+        // would land an envelope no credential can open.
+        let mut digest = Sha256::new();
+        let mut total: u64 = 0;
         let mut current = read_chunk(&mut input, CHUNK_SIZE as usize)?;
         loop {
             let next = if current.len() == CHUNK_SIZE as usize {
@@ -1014,11 +1040,18 @@ fn seal_impl(
             );
             out.write_all(&(ct.len() as u32).to_le_bytes())?;
             out.write_all(&ct)?;
+            digest.update(&current);
+            total = total.saturating_add(current.len() as u64);
             counter += 1;
             if is_final {
                 break;
             }
             current = next;
+        }
+        if total != plaintext_len || digest.finalize() != plaintext_sha256 {
+            return invalid(
+                "source changed while sealing; refusing to land an envelope that would not open",
+            );
         }
         out.sync_all()?;
         drop(out);
@@ -1086,7 +1119,7 @@ pub fn open_envelope_file(
     let mut input = fs::File::open(src)?;
     let header = read_header(&mut input)?;
     let mut dek = unwrap_dek(&header, credential)?;
-    let (tmp, mut out) = create_unique_temp(dst_parent(dst), "crabby-env")?;
+    let (tmp, mut out) = create_private_temp(dst_parent(dst), "crabby-env")?;
     let result = (|| -> Result<()> {
         let mut counter: u64 = 0;
         let mut total: u64 = 0;
@@ -1165,14 +1198,137 @@ pub fn open_envelope_file(
 
 // ---------------------------------------------------------------- rotation / slots
 
+// ---------------------------------------------------------------- mutation lock
+
+/// Advisory lock beside an envelope, held across a whole
+/// credential mutation (rotate / recovery-slot add-remove /
+/// reseal). Without it, two concurrent mutations each read
+/// the header, then each rename their rewrite over the
+/// other: the loser's credential change silently vanishes
+/// (e.g. a rotated password stops working, or a removed
+/// recovery slot comes back). The lock is a `create_new`
+/// file, so exactly one cooperating mutation proceeds; the
+/// other refuses by name. It is advisory — a writer that
+/// ignores it can still replace the envelope — so
+/// [`rewrite_header`] and [`reseal_envelope`] also recheck
+/// the envelope identity before their rename and refuse if
+/// it changed under them. A lock left by a crashed process
+/// is stale, not stolen: the refusal names the file so the
+/// user can remove it once no mutation is running.
+struct EnvelopeLock {
+    path: PathBuf,
+    token: String,
+}
+
+fn envelope_lock_path(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "envelope".to_string());
+    dst_parent(path).join(format!(".{name}.crabby-lock"))
+}
+
+impl EnvelopeLock {
+    fn acquire(path: &Path) -> Result<EnvelopeLock> {
+        let lock_path = envelope_lock_path(path);
+        let mut token_bytes = [0u8; 8];
+        fill_random(&mut token_bytes)?;
+        let token = format!(
+            "pid {} unix {} token {}\n",
+            std::process::id(),
+            now_unix(),
+            hex(&token_bytes)
+        );
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&lock_path) {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(token.as_bytes()).and_then(|()| f.sync_all()) {
+                    let _ = fs::remove_file(&lock_path);
+                    return Err(e.into());
+                }
+                Ok(EnvelopeLock {
+                    path: lock_path,
+                    token,
+                })
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => invalid(format!(
+                "envelope {} is locked by another credential change ({}); if no rotate/reseal is running, remove that stale lock file and retry",
+                path.display(),
+                lock_path.display()
+            )),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+impl Drop for EnvelopeLock {
+    fn drop(&mut self) {
+        // Remove only our own lock: if it was deleted and
+        // recreated by someone else, theirs stays.
+        if fs::read_to_string(&self.path).ok().as_deref() == Some(self.token.as_str()) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Identity of the envelope on disk right now, for the
+/// before-rename recheck: header core + slot bytes + file
+/// length. A cooperating mutation cannot change it while
+/// the lock is held; a non-cooperating replacement (almost)
+/// always does — same core, slots and length with different
+/// payload bytes is the residual this cannot see.
+fn envelope_identity(path: &Path) -> Result<(Vec<u8>, Vec<[u8; SLOT_LEN]>, u64)> {
+    let mut f = fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    let header = read_header(&mut f)?;
+    Ok((
+        header.core,
+        header.slots.iter().map(|slot| slot.encode()).collect(),
+        len,
+    ))
+}
+
+fn check_identity_unchanged(
+    path: &Path,
+    expected: &(Vec<u8>, Vec<[u8; SLOT_LEN]>, u64),
+) -> Result<()> {
+    match envelope_identity(path) {
+        Ok(now) if &now == expected => Ok(()),
+        _ => invalid(format!(
+            "envelope {} changed during the credential update; refusing to overwrite the newer version",
+            path.display()
+        )),
+    }
+}
+
 /// Rewrite only the header of an envelope, copying the payload
 /// chunk bytes verbatim (streaming, so size does not matter).
 /// The core — and therefore every chunk's AAD — is unchanged.
-fn rewrite_header(path: &Path, header: &Header, slots: &[Slot]) -> Result<EnvelopeInfo> {
+/// The caller holds the envelope lock and read `header` under
+/// it; the identity is rechecked before the rename so a
+/// replacement that ignored the lock is not overwritten.
+fn rewrite_header(
+    path: &Path,
+    header: &Header,
+    slots: &[Slot],
+    _lock: &EnvelopeLock,
+) -> Result<EnvelopeInfo> {
+    let identity = envelope_identity(path)?;
+    if identity.0 != header.core {
+        return invalid(
+            "envelope changed since its header was read; refusing to rewrite a stale header",
+        );
+    }
     let header_len = PREFIX_LEN + header.core.len() + 1 + slots.len() * SLOT_LEN;
     let mut input = fs::File::open(path)?;
     input.seek(SeekFrom::Start(header.header_len as u64))?;
-    let (tmp, mut out) = create_unique_temp(dst_parent(path), "crabby-env")?;
+    let (tmp, mut out) = create_private_temp(dst_parent(path), "crabby-env")?;
     let result = (|| -> Result<()> {
         out.write_all(ENVELOPE_MAGIC)?;
         out.write_all(&(header_len as u32).to_le_bytes())?;
@@ -1185,6 +1341,7 @@ fn rewrite_header(path: &Path, header: &Header, slots: &[Slot]) -> Result<Envelo
         io::copy(&mut input, &mut out)?;
         out.sync_all()?;
         drop(out);
+        check_identity_unchanged(path, &identity)?;
         rename_replace(&tmp, path)
     })();
     if result.is_err() {
@@ -1207,6 +1364,7 @@ fn rotate_password_impl(
     if !(MIN_ITERATIONS..=MAX_ITERATIONS).contains(&iterations) {
         return invalid("KDF iterations outside accepted range");
     }
+    let lock = EnvelopeLock::acquire(path)?;
     let mut f = fs::File::open(path)?;
     let header = read_header(&mut f)?;
     drop(f);
@@ -1234,7 +1392,7 @@ fn rotate_password_impl(
     if let Some(rec) = header.slot(SLOT_RECOVERY) {
         slots.push(rec.clone());
     }
-    rewrite_header(path, &header, &slots)
+    rewrite_header(path, &header, &slots, &lock)
 }
 
 /// Rotate the password by re-wrapping the same DEK: payload
@@ -1255,6 +1413,7 @@ pub fn rotate_envelope_password(
 /// recovery key stops working), authorized by the password.
 /// Returns the new recovery key exactly once.
 pub fn add_or_replace_recovery_slot(path: &Path, password: &str) -> Result<(EnvelopeInfo, String)> {
+    let lock = EnvelopeLock::acquire(path)?;
     let mut f = fs::File::open(path)?;
     let header = read_header(&mut f)?;
     drop(f);
@@ -1274,7 +1433,7 @@ pub fn add_or_replace_recovery_slot(path: &Path, password: &str) -> Result<(Enve
         .slot(SLOT_PASSWORD)
         .expect("parser guarantees one password slot")
         .clone();
-    let info = rewrite_header(path, &header, &[pw_slot, rec_slot])?;
+    let info = rewrite_header(path, &header, &[pw_slot, rec_slot], &lock)?;
     Ok((info, text))
 }
 
@@ -1282,6 +1441,7 @@ pub fn add_or_replace_recovery_slot(path: &Path, password: &str) -> Result<(Enve
 /// recovery key stops working; the password is unaffected.
 /// Refuses when there is no recovery slot to remove.
 pub fn remove_recovery_slot(path: &Path, password: &str) -> Result<EnvelopeInfo> {
+    let lock = EnvelopeLock::acquire(path)?;
     let mut f = fs::File::open(path)?;
     let header = read_header(&mut f)?;
     drop(f);
@@ -1294,7 +1454,7 @@ pub fn remove_recovery_slot(path: &Path, password: &str) -> Result<EnvelopeInfo>
         .slot(SLOT_PASSWORD)
         .expect("parser guarantees one password slot")
         .clone();
-    rewrite_header(path, &header, &[pw_slot])
+    rewrite_header(path, &header, &[pw_slot], &lock)
 }
 
 /// DEK rotation: decrypt-verify and re-seal under a fresh DEK
@@ -1315,11 +1475,13 @@ pub fn reseal_envelope(
     if keep_recovery_key.is_some() && generate_new_recovery {
         return invalid("choose either keeping the recovery key or generating a new one");
     }
+    let _lock = EnvelopeLock::acquire(path)?;
+    let identity = envelope_identity(path)?;
     let info = inspect_envelope(path)?;
     let parent = dst_parent(path).to_path_buf();
-    let (plain_tmp, plain_file) = create_unique_temp(&parent, "crabby-env-plain")?;
+    let (plain_tmp, plain_file) = create_private_temp(&parent, "crabby-env-plain")?;
     drop(plain_file);
-    let (sealed_tmp, sealed_file) = create_unique_temp(&parent, "crabby-env-sealed")?;
+    let (sealed_tmp, sealed_file) = create_private_temp(&parent, "crabby-env-sealed")?;
     drop(sealed_file);
     let result = (|| -> Result<SealReport> {
         open_envelope_file(path, &plain_tmp, old_credential)?;
@@ -1337,6 +1499,7 @@ pub fn reseal_envelope(
             now_unix(),
             None,
         )?;
+        check_identity_unchanged(path, &identity)?;
         rename_replace(&sealed_tmp, path)?;
         Ok(report)
     })();
@@ -2081,6 +2244,128 @@ mod tests {
         .is_err());
         assert!(!root.join("dest4").join(&sealed.bundle.job_id).exists());
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn credential_mutation_lock_refuses_concurrent_change() {
+        let d = dir("lock");
+        let src = d.join("a.txt");
+        fs::write(&src, b"locked envelope").unwrap();
+        let sealed = d.join("a.crabenc");
+        seal_fast(
+            &src,
+            &sealed,
+            "correct horse battery",
+            RecoveryChoice::None,
+            7,
+        );
+        // A held (or stale) lock refuses rotate/reseal by name
+        // and leaves the envelope byte-identical.
+        let before = fs::read(&sealed).unwrap();
+        let lock_path = envelope_lock_path(&sealed);
+        fs::write(&lock_path, "pid 1 unix 1 token deadbeef\n").unwrap();
+        let err = rotate_password_impl(
+            &sealed,
+            "correct horse battery",
+            "a fresher password",
+            MIN_ITERATIONS,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("locked"), "{err}");
+        assert!(reseal_envelope(
+            &sealed,
+            Credential::Password("correct horse battery"),
+            "a fresher password",
+            None,
+            false,
+        )
+        .is_err());
+        assert_eq!(fs::read(&sealed).unwrap(), before);
+        // Removing the stale lock lets the mutation proceed,
+        // and a completed mutation leaves no lock behind.
+        fs::remove_file(&lock_path).unwrap();
+        rotate_password_impl(
+            &sealed,
+            "correct horse battery",
+            "a fresher password",
+            MIN_ITERATIONS,
+        )
+        .unwrap();
+        assert!(!lock_path.exists(), "lock released after rotate");
+        let out = d.join("a.out");
+        open_envelope_file(&sealed, &out, Credential::Password("a fresher password")).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), b"locked envelope");
+        fs::remove_dir_all(&d).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sealed_and_opened_outputs_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = dir("modes");
+        let src = d.join("a.txt");
+        fs::write(&src, b"mode check").unwrap();
+        let sealed = d.join("a.crabenc");
+        seal_fast(
+            &src,
+            &sealed,
+            "correct horse battery",
+            RecoveryChoice::None,
+            9,
+        );
+        assert_eq!(
+            fs::metadata(&sealed).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let out = d.join("a.out");
+        open_envelope_file(&sealed, &out, Credential::Password("correct horse battery")).unwrap();
+        assert_eq!(
+            fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "plaintext output must be owner-only"
+        );
+        fs::remove_dir_all(&d).ok();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn source_changing_while_sealing_refuses_instead_of_unopenable() {
+        // /proc/uptime changes between the hash pass and the
+        // encrypt pass (the KDF runs between them); the seal
+        // must refuse rather than land an envelope whose
+        // declared digest matches neither read.
+        let d = dir("changing");
+        let mut refused = false;
+        for i in 0..5 {
+            let dst = d.join(format!("uptime-{i}.crabenc"));
+            match seal_impl(
+                Path::new("/proc/uptime"),
+                &dst,
+                "correct horse battery",
+                &EnvelopeMetadata::file(None),
+                RecoveryChoice::None,
+                MIN_ITERATIONS,
+                1_700_000_000,
+                Some(fixed(3)),
+            ) {
+                Err(e) => {
+                    assert!(e.to_string().contains("changed while sealing"), "{e}");
+                    assert!(!dst.exists(), "no unopenable seal landed");
+                    refused = true;
+                    break;
+                }
+                Ok(_) => {
+                    // Both passes read the same tick; the seal
+                    // is consistent and must open. Retry for
+                    // the changing case.
+                    let out = d.join(format!("uptime-{i}.out"));
+                    open_envelope_file(&dst, &out, Credential::Password("correct horse battery"))
+                        .unwrap();
+                }
+            }
+        }
+        assert!(refused, "changing source never refused in 5 attempts");
+        fs::remove_dir_all(&d).ok();
     }
 
     #[test]

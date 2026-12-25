@@ -389,6 +389,10 @@ pub enum KeepReason {
     YearlyTier,
     /// Empty id: unidentifiable, never deleted by a plan.
     Unidentifiable,
+    /// Id differs from another snapshot's only by case: on a
+    /// case-insensitive filesystem they are one directory, so
+    /// neither is ever pruned by a plan.
+    AmbiguousCaseFoldId,
 }
 
 impl KeepReason {
@@ -406,6 +410,9 @@ impl KeepReason {
             KeepReason::MonthlyTier => "monthly tier",
             KeepReason::YearlyTier => "yearly tier",
             KeepReason::Unidentifiable => "empty id (unidentifiable)",
+            KeepReason::AmbiguousCaseFoldId => {
+                "id differs from another snapshot only by case (ambiguous)"
+            }
         }
     }
 }
@@ -711,8 +718,15 @@ fn sanitize_id_for_explain(id: &str) -> String {
 /// newest timestamp wins (safer for age math), byte figures
 /// take the max, and every merge is an anomaly. Empty ids are
 /// never merged (they are distinct unidentifiable entries).
-fn merge_duplicates(input: &[SnapshotMeta]) -> (Vec<SnapshotMeta>, Vec<String>) {
+fn merge_duplicates(input: &[SnapshotMeta]) -> (Vec<SnapshotMeta>, Vec<String>, HashSet<String>) {
     let mut by_id: HashMap<&str, usize> = HashMap::new();
+    // Case-folded id -> first exact spelling seen. A second
+    // spelling (Snap vs snap) is a different directory on a
+    // case-sensitive filesystem and the *same* directory on a
+    // case-insensitive one: both spellings are protected,
+    // neither is merged away or pruned.
+    let mut folded: HashMap<String, String> = HashMap::new();
+    let mut ambiguous: HashSet<String> = HashSet::new();
     let mut parent_conflicts: HashSet<&str> = HashSet::new();
     let mut out: Vec<SnapshotMeta> = Vec::with_capacity(input.len());
     let mut anomalies = Vec::new();
@@ -724,6 +738,20 @@ fn merge_duplicates(input: &[SnapshotMeta]) -> (Vec<SnapshotMeta>, Vec<String>) 
         }
         match by_id.get(snap.id.as_str()) {
             None => {
+                let fold = snap.id.to_lowercase();
+                match folded.get(&fold) {
+                    Some(first) if first != &snap.id => {
+                        anomalies.push(format!(
+                            "snapshot ids {first:?} and {:?} differ only by case; both kept, neither pruned",
+                            snap.id
+                        ));
+                        ambiguous.insert(first.clone());
+                        ambiguous.insert(snap.id.clone());
+                    }
+                    _ => {
+                        folded.insert(fold, snap.id.clone());
+                    }
+                }
                 by_id.insert(snap.id.as_str(), out.len());
                 out.push(snap.clone());
             }
@@ -780,7 +808,7 @@ fn merge_duplicates(input: &[SnapshotMeta]) -> (Vec<SnapshotMeta>, Vec<String>) 
             }
         }
     }
-    (out, anomalies)
+    (out, anomalies, ambiguous)
 }
 
 /// Newest usable snapshot index per bucket, restricted to the
@@ -854,7 +882,7 @@ pub fn plan_prune_in_zone(
             snapshots.len()
         ));
     }
-    let (mut sorted, mut anomalies) = merge_duplicates(snapshots);
+    let (mut sorted, mut anomalies, ambiguous_ids) = merge_duplicates(snapshots);
     // Deterministic even with duplicate timestamps.
     sorted.sort_by(|a, b| {
         a.created_unix
@@ -909,6 +937,9 @@ pub fn plan_prune_in_zone(
         let r = &mut reasons[i];
         if snap.id.is_empty() {
             r.push(KeepReason::Unidentifiable);
+        }
+        if ambiguous_ids.contains(&snap.id) {
+            r.push(KeepReason::AmbiguousCaseFoldId);
         }
         if snap.pinned {
             r.push(KeepReason::Pinned);
@@ -1040,10 +1071,17 @@ pub fn plan_prune_in_zone(
             ),
         );
     }
-    let verified_kept = sorted
-        .iter()
-        .enumerate()
-        .any(|(i, s)| !prune_set.contains(&i) && s.verified == Some(true));
+    // Only a complete, non-future, usable verified snapshot
+    // counts: an incomplete or clock-skewed "verified" record
+    // is not a restore point the plan may lean on.
+    let verified_kept = sorted.iter().enumerate().any(|(i, s)| {
+        !prune_set.contains(&i)
+            && s.verified == Some(true)
+            && s.complete
+            && s.is_usable()
+            && s.created_unix <= now_unix
+            && !ambiguous_ids.contains(&s.id)
+    });
     if policy.require_verified_kept && prune_count > 0 && !verified_kept {
         gate(
             GateSeverity::Block,
@@ -1345,6 +1383,90 @@ mod tests {
                 m
             })
             .collect()
+    }
+
+    #[test]
+    fn case_fold_duplicate_ids_are_never_pruned() {
+        let now = 1_800_000_000u64;
+        let policy = PrunePolicy {
+            keep_last: 1,
+            keep_daily: 0,
+            keep_weekly: 0,
+            keep_monthly: 0,
+            keep_yearly: 0,
+            min_age_days: 0,
+            max_prune_per_run: None,
+            max_prune_percent: 100,
+            require_verified_kept: false,
+            max_coverage_gap_days: None,
+        };
+        let snaps = vec![
+            SnapshotMeta::new("Snap", now - 90 * DAY),
+            SnapshotMeta::new("snap", now - 80 * DAY),
+            SnapshotMeta::new("old", now - 70 * DAY),
+            SnapshotMeta::new("newest", now - DAY),
+        ];
+        let plan = plan_prune(&snaps, &policy, now).unwrap();
+        for id in ["Snap", "snap"] {
+            let d = plan.decisions.iter().find(|d| d.snapshot_id == id).unwrap();
+            assert_eq!(d.action, PruneAction::Keep, "{id}: {d:?}");
+            assert!(d.keep_reasons.contains(&KeepReason::AmbiguousCaseFoldId));
+        }
+        assert!(
+            plan.anomalies
+                .iter()
+                .any(|a| a.contains("differ only by case")),
+            "{:?}",
+            plan.anomalies
+        );
+    }
+
+    #[test]
+    fn require_verified_kept_ignores_incomplete_and_future_verified() {
+        let now = 1_800_000_000u64;
+        let policy = PrunePolicy {
+            keep_last: 1,
+            keep_daily: 0,
+            keep_weekly: 0,
+            keep_monthly: 0,
+            keep_yearly: 0,
+            min_age_days: 0,
+            max_prune_per_run: None,
+            max_prune_percent: 100,
+            require_verified_kept: true,
+            max_coverage_gap_days: None,
+        };
+        let mut incomplete = SnapshotMeta::new("incomplete-verified", now - 90 * DAY);
+        incomplete.verified = Some(true);
+        incomplete.complete = false;
+        let mut future = SnapshotMeta::new("future-verified", now + 90 * DAY);
+        future.verified = Some(true);
+        let snaps = vec![
+            incomplete,
+            future,
+            SnapshotMeta::new("old", now - 70 * DAY),
+            SnapshotMeta::new("newest", now - DAY),
+        ];
+        let plan = plan_prune(&snaps, &policy, now).unwrap();
+        assert!(
+            plan.gates
+                .iter()
+                .any(|g| g.code == "no-verified-kept" && g.severity == GateSeverity::Block),
+            "{:?}",
+            plan.gates
+        );
+        // A complete non-future verified kept snapshot satisfies it.
+        let mut good = SnapshotMeta::new("good-verified", now - 60 * DAY);
+        good.verified = Some(true);
+        good.pinned = true;
+        let mut snaps2 = snaps.clone();
+        snaps2.push(good);
+        let plan = plan_prune(&snaps2, &policy, now).unwrap();
+        assert!(
+            !plan.gates.iter().any(|g| g.code == "no-verified-kept"),
+            "{:?}",
+            plan.gates
+        );
     }
 
     #[test]

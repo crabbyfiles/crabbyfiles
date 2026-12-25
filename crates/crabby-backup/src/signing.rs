@@ -533,6 +533,18 @@ impl SignatureReport {
     }
 }
 
+/// Short digest for display in a chain-break message. Never
+/// slice blindly: an unreadable previous manifest leaves its
+/// digest empty (and a recorded digest need not be ASCII), so
+/// `&digest[..8]` panicked instead of reporting the break.
+fn short_digest(digest: &str) -> String {
+    if digest.is_empty() {
+        "<unreadable>".to_string()
+    } else {
+        digest.chars().take(8).collect()
+    }
+}
+
 /// Verify every snapshot of a job: sidecars plus the parent
 /// digest chain, oldest first.
 pub fn verify_job_signatures(job: &BackupJob, trusted: &[[u8; 32]]) -> SignatureReport {
@@ -558,9 +570,9 @@ pub fn verify_job_signatures(job: &BackupJob, trusted: &[[u8; 32]]) -> Signature
                             "{} records parent {:?} digest {}…, previous snapshot is {} digest {}…",
                             snap.id,
                             snap.manifest.parent_id,
-                            &recorded[..8.min(recorded.len())],
+                            short_digest(recorded),
                             pid,
-                            &pdigest[..8]
+                            short_digest(pdigest)
                         ));
                     }
                 }
@@ -1125,6 +1137,16 @@ mod tests {
         assert_eq!(report.chain_breaks.len(), 1, "{:?}", report.chain_breaks);
         assert!(!report.ok(true));
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn short_digest_never_panics_on_empty_or_non_ascii() {
+        // Regression: `&pdigest[..8]` panicked when the previous
+        // manifest was unreadable (empty digest).
+        assert_eq!(short_digest(""), "<unreadable>");
+        assert_eq!(short_digest("abc"), "abc");
+        assert_eq!(short_digest("0123456789abcdef"), "01234567");
+        assert_eq!(short_digest("ééééééééé"), "éééééééé");
     }
 
     #[test]

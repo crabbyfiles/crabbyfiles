@@ -54,6 +54,14 @@ use crate::{
     MANIFEST_NAME,
 };
 
+/// Most partial snapshots one listing/discard/scan pass will
+/// process. Past it the excess is named as truncated (discard
+/// re-runs clear the rest) instead of an unbounded directory
+/// walk with a checkpoint read per entry.
+pub const MAX_PARTIAL_SNAPSHOTS: usize = 1_000;
+/// Most entries one catalog-consistency scan will examine.
+pub const MAX_CATALOG_SCAN_ENTRIES: usize = 100_000;
+
 /// Which operation an interrupted partial belonged to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PartialKind {
@@ -165,14 +173,30 @@ fn modified_unix_of(dir: &std::path::Path) -> Option<u64> {
 /// `is_real_dir` as found) so it is visible -- but
 /// [`discard_partial_snapshots`] refuses it by name.
 pub fn list_partial_snapshots(job: &BackupJob) -> Vec<PartialSnapshot> {
+    list_partial_snapshots_inner(job, true).0
+}
+
+/// `(partials, truncated)`. `count_checkpoints` streams a
+/// record count per partial for display; discard passes
+/// `false` -- it deletes by name/age/real-dir only and must
+/// not read (let alone parse) every checkpoint first.
+fn list_partial_snapshots_inner(
+    job: &BackupJob,
+    count_checkpoints: bool,
+) -> (Vec<PartialSnapshot>, bool) {
     let mut out = Vec::new();
+    let mut truncated = false;
     let Ok(entries) = fs::read_dir(job.snapshots_dir()) else {
-        return out;
+        return (out, truncated);
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if !name.starts_with(".partial-") {
             continue;
+        }
+        if out.len() >= MAX_PARTIAL_SNAPSHOTS {
+            truncated = true;
+            break;
         }
         let dir = entry.path();
         let is_real_dir = fs::symlink_metadata(&dir)
@@ -185,8 +209,8 @@ pub fn list_partial_snapshots(job: &BackupJob) -> Vec<PartialSnapshot> {
                 && fs::symlink_metadata(dir.join(MANIFEST_NAME))
                     .map(|m| m.is_file() && !m.file_type().is_symlink())
                     .unwrap_or(false),
-            checkpoint_files: if is_real_dir {
-                crate::resume::load_checkpoint(&dir).map(|c| c.files.len())
+            checkpoint_files: if is_real_dir && count_checkpoints {
+                crate::resume::checkpoint_file_count(&dir)
             } else {
                 None
             },
@@ -199,7 +223,7 @@ pub fn list_partial_snapshots(job: &BackupJob) -> Vec<PartialSnapshot> {
         });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
-    out
+    (out, truncated)
 }
 
 /// Outcome of [`discard_partial_snapshots`].
@@ -209,15 +233,32 @@ pub struct DiscardPartialReport {
     pub discarded: Vec<String>,
     /// `name: reason` for every partial left in place.
     pub refused: Vec<String>,
+    /// History-append failure after deletions happened. The
+    /// deletions are real and reported; the missing history
+    /// entry is named here instead of replacing the whole
+    /// report with an `Err` that hides what was removed.
+    pub history_error: Option<String>,
+    /// More partials exist than one pass processes
+    /// ([`MAX_PARTIAL_SNAPSHOTS`]); re-run to continue.
+    pub truncated: bool,
 }
 
 impl DiscardPartialReport {
     pub fn summary(&self) -> String {
-        format!(
+        let mut out = format!(
             "{} partial snapshot(s) discarded, {} refused; re-run the backup to resume (ingested chunks are reused)",
             self.discarded.len(),
             self.refused.len()
-        )
+        );
+        if self.truncated {
+            out.push_str("; more partials remain than one pass processes, re-run discard");
+        }
+        if let Some(error) = &self.history_error {
+            out.push_str(&format!(
+                "; WARNING: discard history entry could not be written: {error}"
+            ));
+        }
+        out
     }
 }
 
@@ -238,7 +279,14 @@ pub fn discard_partial_snapshots(
 ) -> Result<DiscardPartialReport> {
     let _job_lock = JobLock::acquire_for_job(job, "discard-partial")?;
     let mut report = DiscardPartialReport::default();
-    for partial in list_partial_snapshots(job) {
+    let (partials, truncated) = list_partial_snapshots_inner(job, false);
+    report.truncated = truncated;
+    if truncated {
+        report.refused.push(format!(
+            "*: more than {MAX_PARTIAL_SNAPSHOTS} partials; only the first pass was processed, re-run discard"
+        ));
+    }
+    for partial in partials {
         let refuse = |report: &mut DiscardPartialReport, reason: &str| {
             report.refused.push(format!("{}: {reason}", partial.name));
         };
@@ -282,11 +330,16 @@ pub fn discard_partial_snapshots(
             refuse(&mut report, "changed since listing; re-check");
             continue;
         }
-        fs::remove_dir_all(&partial.dir)?;
-        report.discarded.push(partial.name.clone());
+        // One partial failing to remove (permissions, racing
+        // writer) refuses that partial and continues: aborting
+        // would lose the report of what already was removed.
+        match fs::remove_dir_all(&partial.dir) {
+            Ok(()) => report.discarded.push(partial.name.clone()),
+            Err(e) => refuse(&mut report, &format!("removal failed: {e}")),
+        }
     }
     if !report.discarded.is_empty() {
-        append_history(
+        if let Err(e) = append_history(
             &job.job_dir(),
             &HistoryEntry {
                 unix: now_unix,
@@ -298,7 +351,9 @@ pub fn discard_partial_snapshots(
                 message: "discarded interrupted partial snapshot(s); re-run backup to resume"
                     .into(),
             },
-        )?;
+        ) {
+            report.history_error = Some(e.to_string());
+        }
     }
     Ok(report)
 }
@@ -319,6 +374,9 @@ pub struct CatalogReport {
     /// non-directories -- never listed, pruned or restored
     /// from, named here.
     pub not_directories: Vec<String>,
+    /// The scan stopped at [`MAX_CATALOG_SCAN_ENTRIES`]; counts
+    /// are a lower bound and the catalog is not called sound.
+    pub truncated: bool,
 }
 
 impl CatalogReport {
@@ -328,7 +386,10 @@ impl CatalogReport {
     /// snapshots still form their chain), but they block GC
     /// and are reported separately via [`Self::has_partials`].
     pub fn is_sound(&self) -> bool {
-        self.chain.is_sound() && self.unparseable.is_empty() && self.not_directories.is_empty()
+        !self.truncated
+            && self.chain.is_sound()
+            && self.unparseable.is_empty()
+            && self.not_directories.is_empty()
     }
 
     pub fn has_partials(&self) -> bool {
@@ -345,7 +406,11 @@ impl CatalogReport {
             self.unparseable.len(),
             self.not_directories.len(),
             if self.is_sound() { "sound" } else { "UNSOUND" }
-        )
+        ) + if self.truncated {
+            "; scan truncated at the entry cap, counts are a lower bound"
+        } else {
+            ""
+        }
     }
 }
 
@@ -360,8 +425,15 @@ pub fn catalog_consistency(job: &BackupJob) -> CatalogReport {
     let mut partials = Vec::new();
     let mut unparseable = Vec::new();
     let mut not_directories = Vec::new();
+    let mut truncated = false;
     if let Ok(entries) = fs::read_dir(job.snapshots_dir()) {
+        let mut examined = 0usize;
         for entry in entries.flatten() {
+            examined += 1;
+            if examined > MAX_CATALOG_SCAN_ENTRIES {
+                truncated = true;
+                break;
+            }
             let name = entry.file_name().to_string_lossy().into_owned();
             let dir = entry.path();
             if name.starts_with(".partial-") {
@@ -387,6 +459,7 @@ pub fn catalog_consistency(job: &BackupJob) -> CatalogReport {
         partials,
         unparseable,
         not_directories,
+        truncated,
     }
 }
 
@@ -499,7 +572,7 @@ fn bounded_rows<T>(
 /// Bounded partial-snapshot report lines for a job (exact
 /// total first). Read-only.
 pub fn partial_report_lines(job: &BackupJob) -> Vec<String> {
-    let partials = list_partial_snapshots(job);
+    let (partials, truncated) = list_partial_snapshots_inner(job, true);
     let mut lines = vec![format!(
         "job {}: {} partial snapshot(s) under {}",
         report_name(&job.id),
@@ -509,6 +582,11 @@ pub fn partial_report_lines(job: &BackupJob) -> Vec<String> {
     if partials.is_empty() {
         lines.push("no interrupted backup or bundle-import partials".into());
         return lines;
+    }
+    if truncated {
+        lines.push(format!(
+            "partial list truncated at {MAX_PARTIAL_SNAPSHOTS}; more partials exist"
+        ));
     }
     bounded_rows(&mut lines, &partials, "partial(s)", |p| {
         let mut line = format!("partial {}", report_name(&p.summary()));
@@ -587,6 +665,11 @@ pub fn catalog_report_lines(job: &BackupJob) -> Vec<String> {
 /// [`discard_partial_snapshots`] run.
 pub fn discard_report_lines(report: &DiscardPartialReport) -> Vec<String> {
     let mut lines = vec![report.summary()];
+    if let Some(error) = &report.history_error {
+        lines.push(format!(
+            "history: discard entry could not be written ({error}); deletions above still happened"
+        ));
+    }
     bounded_rows(&mut lines, &report.discarded, "discarded partial(s)", |n| {
         format!("discarded {}", report_name(n))
     });
@@ -930,12 +1013,12 @@ mod tests {
         .unwrap();
         let catalog = catalog_consistency(&job);
         assert!(!catalog.is_sound(), "{}", catalog.summary());
+        // Listing binds manifest id to directory name, so the
+        // spliced copy is never listed/pruned; the genuine old
+        // snapshot is the unique candidate and prunes normally.
         let removed = apply_retention(&job, 1_700_172_800).unwrap();
-        assert!(
-            removed.is_empty(),
-            "duplicate-id candidate must not be pruned: {removed:?}"
-        );
-        assert!(old.snapshot_dir.exists() && copy.exists());
+        assert_eq!(removed, vec![old.snapshot_id.clone()], "{removed:?}");
+        assert!(!old.snapshot_dir.exists() && copy.exists());
     }
     #[test]
     fn job_shell_and_report_lines_name_hostile_entries() {
@@ -1025,6 +1108,42 @@ mod tests {
     }
 
     #[test]
+    fn discard_history_failure_is_reported_not_substituted_for_deletions() {
+        let (_dir, job, _src) = fixture("histfail");
+        run_backup(&job, 1_700_000_000).unwrap();
+        let partial = job.snapshots_dir().join(".partial-20231114-221320");
+        fs::create_dir_all(&partial).unwrap();
+        // History append will refuse: history.log is a directory.
+        let history = job.job_dir().join(crate::HISTORY_NAME);
+        let _ = fs::remove_file(&history);
+        fs::create_dir_all(&history).unwrap();
+        let report = discard_partial_snapshots(&job, 1_700_100_000, 0).unwrap();
+        assert_eq!(report.discarded.len(), 1, "{report:?}");
+        assert!(!partial.exists());
+        assert!(report.history_error.is_some(), "{report:?}");
+        assert!(report.summary().contains("WARNING"));
+    }
+
+    #[test]
+    fn discard_partial_cap_is_named_and_rerun_continues() {
+        let (_dir, job, _src) = fixture("cap");
+        run_backup(&job, 1_700_000_000).unwrap();
+        for i in 0..(MAX_PARTIAL_SNAPSHOTS + 5) {
+            fs::create_dir_all(
+                job.snapshots_dir()
+                    .join(format!(".partial-20231114-{i:06}")),
+            )
+            .unwrap();
+        }
+        let report = discard_partial_snapshots(&job, 1_700_100_000, 0).unwrap();
+        assert!(report.truncated, "{report:?}");
+        assert_eq!(report.discarded.len(), MAX_PARTIAL_SNAPSHOTS);
+        let report = discard_partial_snapshots(&job, 1_700_100_000, 0).unwrap();
+        assert!(!report.truncated);
+        assert_eq!(report.discarded.len(), 5);
+    }
+
+    #[test]
     fn report_rows_are_bounded_with_exact_totals() {
         let (_dir, job, _src) = fixture("bounded");
         run_backup(&job, 1_700_000_000).unwrap();
@@ -1036,8 +1155,20 @@ mod tests {
             .unwrap();
         }
         let lines = partial_report_lines(&job);
-        assert!(lines[0].contains(&format!("{} partial", MAX_CATALOG_REPORT_ROWS + 5)));
-        assert_eq!(lines.len(), MAX_CATALOG_REPORT_ROWS + 3);
-        assert!(lines.iter().any(|l| l.contains("and 5 more partial(s)")));
+        // Listing itself caps at MAX_PARTIAL_SNAPSHOTS and says
+        // so; rows are bounded with the truncation named.
+        assert!(
+            lines[0].contains(&format!("{MAX_PARTIAL_SNAPSHOTS} partial")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("partial list truncated")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.len() <= MAX_CATALOG_REPORT_ROWS + 4,
+            "{}",
+            lines.len()
+        );
     }
 }

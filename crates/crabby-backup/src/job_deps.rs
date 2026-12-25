@@ -145,6 +145,31 @@ pub struct JobDepsBook {
 }
 
 impl JobDepsBook {
+    /// Whole-book validation for save. Dependencies may name
+    /// jobs recorded later (as `record`/decode allow), so this
+    /// is not `validate_graph`; duplicates, invalid nodes and
+    /// cycles refuse.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.nodes.len() > MAX_NODES {
+            return Err(format!(
+                "job deps record {} jobs, over {MAX_NODES}; refusing",
+                self.nodes.len()
+            ));
+        }
+        let mut names: Vec<String> = Vec::new();
+        for node in &self.nodes {
+            node.validate()?;
+            let key = node.name.to_ascii_lowercase();
+            if names.contains(&key) {
+                return Err(format!("job deps repeat job {:?}; refusing", node.name));
+            }
+            names.push(key);
+        }
+        if let Some(cycle) = self.find_cycle() {
+            return Err(format!("dependency cycle {}; refusing", cycle.join(" -> ")));
+        }
+        Ok(())
+    }
     /// Nodes spec: `name:deps:group:minutes:enabled;...`.
     pub fn parse_spec(spec: &str) -> Result<JobDepsBook, String> {
         if spec.is_empty() {
@@ -613,7 +638,42 @@ pub fn load_job_deps(dir: &Path) -> Result<Option<JobDepsBook>, String> {
 }
 
 pub fn save_job_deps(dir: &Path, book: &JobDepsBook) -> Result<PathBuf, String> {
+    // Validate + encode + prove the encoded form loads back,
+    // all before touching the destination: a save must never
+    // replace a readable book with an unreadable/oversize one.
+    book.validate()?;
+    let encoded = book.encode();
+    if encoded.len() > MAX_JOB_DEPS_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_JOB_DEPS_BYTES} load cap; refusing to save an unreadable book",
+            encoded.len()
+        ));
+    }
+    JobDepsBook::decode(&encoded)
+        .map_err(|e| format!("refusing to save a book that would not load back: {e}"))?;
+    // Refuse a symlinked destination directory: create_dir_all
+    // would happily follow it and write outside the named tree.
+    match fs::symlink_metadata(dir) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+            return Err(format!(
+                "destination directory {} is not a real directory; refusing to save through it",
+                dir.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    match fs::symlink_metadata(dir) {
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+        _ => {
+            return Err(format!(
+                "destination directory {} is not a real directory; refusing",
+                dir.display()
+            ));
+        }
+    }
     let path = job_deps_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
         if meta.file_type().is_symlink() || !meta.is_file() {
@@ -639,8 +699,7 @@ pub fn save_job_deps(dir: &Path, book: &JobDepsBook) -> Result<PathBuf, String> 
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(book.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -661,6 +720,27 @@ pub fn save_job_deps(dir: &Path, book: &JobDepsBook) -> Result<PathBuf, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn save_refuses_symlinked_destination_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-backup-save-symlink-job-deps-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let real = base.join("real");
+        fs::create_dir_all(&real).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(save_job_deps(&link, &JobDepsBook::demo()).is_err());
+        assert_eq!(
+            fs::read_dir(&real).unwrap().count(),
+            0,
+            "nothing written through the link"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn waves_critical_path_and_blocked_named() {
