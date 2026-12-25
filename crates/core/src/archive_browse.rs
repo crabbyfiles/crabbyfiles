@@ -74,7 +74,10 @@ impl Default for BrowseLimits {
 /// the shared normalizer, never extracted either).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnsafeReason {
-    /// A `..` component anywhere in the name.
+    /// A `..` component anywhere in the name, including a
+    /// Windows-normalized spelling made only of dots/spaces
+    /// (`.. `, `...`, `. `, ` `), which Win32 resolves as the
+    /// parent/current directory or nothing.
     Traversal,
     /// A Windows drive-letter prefix (`C:...`).
     DriveLetter,
@@ -96,7 +99,15 @@ pub enum UnsafeReason {
 /// empty and `.` components drop, and a leading `/` (or UNC
 /// `//`) is made relative rather than escaping the root — the
 /// entry is shown under the archive root, matching where
-/// extraction writes it. Drive letters and any `..` reject.
+/// extraction writes it. Drive letters and any `..` reject,
+/// including components spelled with only dots and spaces
+/// (`.. `, `...`, `. `, ` `): Win32 strips trailing
+/// dots/spaces, so those resolve there as the parent, the
+/// current directory, or nothing rather than a name inside
+/// the root — extraction (`safe_join`) refuses them, and
+/// browsing must agree on exactly which names are unsafe.
+/// Ordinary names that merely contain dots or end in one
+/// (`..hidden`, `trailing.`) keep the legacy semantics.
 pub fn normalize_archive_entry_name(name: &str) -> Result<String, UnsafeReason> {
     let replaced = name.replace('\\', "/");
     let bytes = replaced.as_bytes();
@@ -109,6 +120,9 @@ pub fn normalize_archive_entry_name(name: &str) -> Result<String, UnsafeReason> 
             "" | "." => {}
             ".." => return Err(UnsafeReason::Traversal),
             p => {
+                if p.bytes().all(|b| matches!(b, b'.' | b' ')) {
+                    return Err(UnsafeReason::Traversal);
+                }
                 if p.chars().any(|c| c.is_control()) {
                     return Err(UnsafeReason::ControlChar);
                 }
@@ -672,6 +686,50 @@ mod tests {
         ];
         for (raw, want) in bad {
             assert_eq!(normalize_archive_entry_name(raw), Err(want), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn chief1541_windows_normalized_parent_is_traversal() {
+        // Win32 strips trailing dots/spaces from each component,
+        // so a component spelled with only dots and spaces
+        // resolves there as the parent (`.. `, `...`), the
+        // current directory (`. `), or nothing (` `) even though
+        // it is not spelled `..`/`.`. Extraction (`safe_join`)
+        // already refuses every such component; the browse
+        // normalizer must agree, or the virtual folder shows a
+        // contained row for a name that escapes (or aliases the
+        // root) when joined under a destination on Windows.
+        for raw in [
+            ".. /evil.txt",
+            ".../evil.txt",
+            ".. ./evil.txt",
+            "a/.. /.. /evil.txt",
+            "..\\evil.txt",
+            ". /evil.txt",
+            " /evil.txt",
+            ".. ",
+        ] {
+            assert_eq!(
+                normalize_archive_entry_name(raw),
+                Err(UnsafeReason::Traversal),
+                "{raw:?}"
+            );
+        }
+        // The tree records the skip instead of showing the row.
+        let entries = vec![entry(".. /evil.txt", 99, false), entry("ok.txt", 1, false)];
+        let tree = ArchiveTree::build(&entries);
+        let root = tree.children("");
+        let names: Vec<&str> = root.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["ok.txt"]);
+        assert_eq!(
+            tree.diagnostics().skipped,
+            vec![(0, UnsafeReason::Traversal)]
+        );
+        // Ordinary names that merely contain dots or end in one
+        // keep the legacy browse semantics.
+        for raw in ["..hidden/evil.txt", "a..b/evil.txt", "sp ace/trailing."] {
+            assert!(normalize_archive_entry_name(raw).is_ok(), "{raw:?}");
         }
     }
 
