@@ -4674,11 +4674,33 @@ pub fn parse_headers(raw: &str) -> (Vec<Header>, &str) {
     }
 }
 
+/// Read a singleton header (`From`, `Reply-To`, `To`,
+/// `Cc`, `Subject`, `Date`, `Message-ID`, `Content-Type`
+/// and the other one-per-message/part fields every caller
+/// asks for here; `name` is the lowercased form
+/// [`parse_headers`] produces). A field that occurs more
+/// than once is refused whole, never read first-wins:
+/// RFC 5322 / MIME allow at most one copy, so two copies
+/// name no value another reader would agree on, and
+/// picking the first is the duplicate-header spoof (one
+/// parser displays/authenticates the first `From`, another
+/// acts on the second; likewise a second `To` list or
+/// `Content-Type` another reader would honour). Neither
+/// copy is trusted, in either order, even when they
+/// agree; the raw copies stay in the header list as
+/// evidence. Legitimately repeatable headers
+/// (`Received`, `Authentication-Results`,
+/// `DKIM-Signature`, `Autocrypt-Gossip`, ARC) must be
+/// iterated directly, never read through here.
 pub fn get_header<'a>(headers: &'a [Header], name: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|h| h.name == name)
-        .map(|h| h.value.as_str())
+    let mut found: Option<&'a str> = None;
+    for header in headers.iter().filter(|h| h.name == name) {
+        if found.is_some() {
+            return None;
+        }
+        found = Some(header.value.as_str());
+    }
+    found
 }
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -15031,5 +15053,131 @@ mod address_list_corpus_912_tests {
             .expect("encoded-word name decodes after address parse");
         assert_eq!(decoded.name.as_deref(), Some("Maya Chen"));
         assert_eq!(decoded.email, "maya@example.com");
+    }
+
+    /// Issue #912 follow-up: a duplicated singleton header
+    /// is not a header another reader would agree on.
+    /// RFC 5322 allows at most one `From`, `Reply-To`,
+    /// `To`, `Cc`, `Subject`, `Date`, and `Message-ID`
+    /// (and MIME at most one `Content-Type` per part), but
+    /// `get_header` read first-wins, so which sender,
+    /// recipient list, subject, or body type a message
+    /// had depended on which copy a reader happened to
+    /// pick -- the classic duplicate-header spoof, where
+    /// one parser authenticates/displays the first `From`
+    /// and another acts on the second. The duplicated
+    /// field is now refused whole (neither copy trusted,
+    /// in either order, even when the copies agree),
+    /// while the raw headers stay in `headers` as
+    /// evidence, unrelated singletons still parse, and
+    /// legitimately repeatable headers
+    /// (`Autocrypt-Gossip`, `Received`) keep every copy.
+    #[test]
+    fn issue912_duplicate_singleton_headers_refused_not_first_wins() {
+        // The shared accessor itself: exactly one copy
+        // reads, zero or two-plus refuse, and the name
+        // match is over parse_headers' lowercased names,
+        // so case variants of one field still collide.
+        let (headers, _) = parse_headers(
+            "From: ceo@example.com\r\nFROM: attacker@evil.com\r\n\
+             Reply-To: help@example.com\r\nSubject: hi\r\n\r\nbody",
+        );
+        assert_eq!(get_header(&headers, "from"), None);
+        assert_eq!(get_header(&headers, "reply-to"), Some("help@example.com"));
+        assert_eq!(get_header(&headers, "subject"), Some("hi"));
+        assert_eq!(get_header(&headers, "cc"), None);
+        assert_eq!(
+            headers.iter().filter(|h| h.name == "from").count(),
+            2,
+            "both copies stay as evidence"
+        );
+
+        // Duplicate From in either order: no sender is
+        // trusted and no authentication verdict is built
+        // on one copy, but the rest of the message reads.
+        for raw in [
+            "From: ceo@example.com\r\nFrom: attacker@evil.com\r\n\
+             To: me@example.com\r\nSubject: hi\r\n\r\nbody",
+            "From: attacker@evil.com\r\nFrom: ceo@example.com\r\n\
+             To: me@example.com\r\nSubject: hi\r\n\r\nbody",
+            // Identical copies are still two fields where
+            // the grammar allows one.
+            "From: ceo@example.com\r\nFrom: ceo@example.com\r\n\
+             To: me@example.com\r\nSubject: hi\r\n\r\nbody",
+        ] {
+            let parsed = parse_mime_message(raw);
+            assert_eq!(parsed.from, None, "input {raw:?}");
+            assert!(parsed.authentication.is_none(), "input {raw:?}");
+            assert_eq!(emails("me@example.com"), ["me@example.com"]);
+            assert_eq!(parsed.to.len(), 1, "input {raw:?}");
+            assert_eq!(parsed.subject, "hi", "input {raw:?}");
+            assert_eq!(parsed.body_text, "body", "input {raw:?}");
+        }
+
+        // Duplicate recipient lists: neither list is the
+        // recipient list, so no recipient is read from
+        // either copy; the single From still parses.
+        let parsed = parse_mime_message(
+            "From: a@example.com\r\nTo: me@example.com\r\nTo: victim@example.com\r\n\
+             Cc: x@example.com\r\nCc: y@example.com\r\n\r\nbody",
+        );
+        assert_eq!(
+            parsed.from.as_ref().map(|a| a.email.as_str()),
+            Some("a@example.com")
+        );
+        assert!(parsed.to.is_empty(), "duplicate To: {:?}", parsed.to);
+        assert!(parsed.cc.is_empty(), "duplicate Cc: {:?}", parsed.cc);
+
+        // Duplicate Subject/Date/Message-ID refuse the
+        // same way instead of reading the first copy.
+        let parsed = parse_mime_message(
+            "From: a@example.com\r\nSubject: one\r\nSubject: two\r\n\
+             Date: Thu, 1 Jan 1970 00:00:00 +0000\r\n\
+             Date: Fri, 2 Jan 1970 00:00:00 +0000\r\n\
+             Message-ID: <one@example.com>\r\nMessage-ID: <two@example.com>\r\n\r\nbody",
+        );
+        assert_eq!(parsed.subject, "");
+        assert_eq!(parsed.date_unix, None);
+        assert_eq!(parsed.message_id, None);
+
+        // Duplicate Content-Type in either order falls
+        // back to the text/plain default: the body is
+        // never read as the HTML one copy claimed.
+        for raw in [
+            "From: a@example.com\r\nContent-Type: text/plain\r\n\
+             Content-Type: text/html\r\n\r\n<b>hi</b>",
+            "From: a@example.com\r\nContent-Type: text/html\r\n\
+             Content-Type: text/plain\r\n\r\n<b>hi</b>",
+        ] {
+            let parsed = parse_mime_message(raw);
+            assert_eq!(parsed.content_type, "text/plain", "input {raw:?}");
+            assert_eq!(parsed.body_text, "<b>hi</b>", "input {raw:?}");
+            assert_eq!(parsed.body_html, None, "input {raw:?}");
+        }
+
+        // Pins: singletons that occur once read exactly
+        // as before, and repeatable headers keep every
+        // copy through their own paths.
+        let parsed = parse_mime_message(
+            "From: Maya <maya@example.com>\r\nTo: me@example.com\r\n\
+             Subject: hi\r\nReceived: from one.example\r\nReceived: from two.example\r\n\
+             Autocrypt-Gossip: addr=a@example.com; keydata=AA==\r\n\
+             Autocrypt-Gossip: addr=b@example.com; keydata=BB==\r\n\r\nbody",
+        );
+        assert_eq!(
+            parsed.from.as_ref().map(|a| a.email.as_str()),
+            Some("maya@example.com")
+        );
+        assert_eq!(parsed.to.len(), 1);
+        assert_eq!(parsed.subject, "hi");
+        assert_eq!(
+            parsed
+                .headers
+                .iter()
+                .filter(|h| h.name == "received")
+                .count(),
+            2
+        );
+        assert_eq!(parsed.autocrypt_gossip.len(), 2);
     }
 }

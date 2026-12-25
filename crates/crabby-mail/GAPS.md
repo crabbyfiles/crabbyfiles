@@ -209,9 +209,9 @@ comments, CFWS, digest defaults, transport padding, QP
 generation, injection refusal). Still owed/honest: real-server
 IMAP/SMTP interop and other clients importing our .eml/mbox;
 multi-byte charset tables (Shift_JIS/GB18030/EUC-JP) fall back
-to lossy UTF-8; duplicate singleton headers read first-wins
-rather than being
-rejected; a multipart with no/invalid boundary is preserved as
+to lossy UTF-8; duplicate singleton headers are refused whole
+(neither copy read) rather than first-wins since 2026-12-25
+(#912); a multipart with no/invalid boundary is preserved as
 raw body text, not reconstructed.
 
 Sync reconciliation notes (2026-12-21): UIDVALIDITY changes
