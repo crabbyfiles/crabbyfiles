@@ -357,14 +357,33 @@ pub fn plan_rollout(
     // advances and never completes, even when a wave's
     // configured minimum sample is 0 (the default final wave).
     let sample_met = outcomes.completed() > 0 && outcomes.completed() >= wave.min_sample;
+    // Exact rate comparison: truncated permille would let
+    // 50.9 permille pass a 50 budget. Compare cross-multiplied
+    // and report the ceiling permille in blockers.
+    let completed128 = outcomes.installed as u128 + outcomes.failed as u128;
+    let failure_exceeds = |budget: u32| {
+        completed128 > 0 && outcomes.failed as u128 * 1000 > budget as u128 * completed128
+    };
+    let rolled_exceeds = |budget: u32| {
+        outcomes.installed > 0
+            && outcomes.rolled_back as u128 * 1000 > budget as u128 * outcomes.installed as u128
+    };
+    let ceil_permille = |n: u64, d: u128| -> u32 {
+        if d == 0 {
+            0
+        } else {
+            ((n as u128 * 1000).div_ceil(d)) as u32
+        }
+    };
     if sample_met {
         if let Some(p) = failure {
-            if p > schedule.rollback_failure_permille {
+            let p = ceil_permille(outcomes.failed, completed128).max(p);
+            if failure_exceeds(schedule.rollback_failure_permille) {
                 blockers.push(RolloutBlocker::RollbackTrigger {
                     permille: p,
                     budget_permille: schedule.rollback_failure_permille,
                 });
-            } else if p > schedule.halt_failure_permille {
+            } else if failure_exceeds(schedule.halt_failure_permille) {
                 blockers.push(RolloutBlocker::FailureBudgetExceeded {
                     permille: p,
                     budget_permille: schedule.halt_failure_permille,
@@ -372,7 +391,8 @@ pub fn plan_rollout(
             }
         }
         if let Some(p) = rolled {
-            if p > schedule.rollback_rolled_back_permille {
+            let p = ceil_permille(outcomes.rolled_back, outcomes.installed as u128).max(p);
+            if rolled_exceeds(schedule.rollback_rolled_back_permille) {
                 blockers.push(RolloutBlocker::RolledBackTrigger {
                     permille: p,
                     budget_permille: schedule.rollback_rolled_back_permille,
@@ -581,10 +601,15 @@ pub fn plan_channel_promotion(
     };
     match failure_permille {
         None => unmet.push("no completed attempts; failure rate unknown".into()),
-        Some(p) if p > gate.max_failure_permille => unmet.push(format!(
-            "failure rate {p} permille over the {} ceiling",
-            gate.max_failure_permille
-        )),
+        Some(_p)
+            if facts.failures as u128 * 1000 > gate.max_failure_permille as u128 * attempts =>
+        {
+            let p = ((facts.failures as u128 * 1000).div_ceil(attempts)) as u32;
+            unmet.push(format!(
+                "failure rate {p} permille over the {} ceiling",
+                gate.max_failure_permille
+            ))
+        }
         _ => {}
     }
     if facts.open_critical > gate.max_open_critical {
@@ -844,5 +869,30 @@ mod tests {
             10 * 86_400
         )
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod store3_tests {
+    use super::*;
+    #[test]
+    fn fractional_permille_over_budget_halts() {
+        // 509/10000 = 50.9 permille > 50 halt budget; truncated
+        // permille (50) previously passed.
+        let plan = plan_rollout(
+            "app",
+            &RolloutSchedule::default(),
+            0,
+            0,
+            &WaveOutcomes {
+                offered: 10_000,
+                installed: 9_491,
+                failed: 509,
+                rolled_back: 0,
+            },
+            10 * 86_400,
+        )
+        .unwrap();
+        assert_eq!(plan.decision, RolloutDecision::Halt);
     }
 }

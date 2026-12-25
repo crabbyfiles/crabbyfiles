@@ -172,6 +172,11 @@ pub struct ImportPreview {
     pub installed_removed: Vec<String>,
     pub pins_applied: usize,
     pub skips_applied: usize,
+    pub pins_removed: usize,
+    pub skips_removed: usize,
+    pub journal_entries_removed: usize,
+    pub history_changed: bool,
+    pub clock_raised: bool,
     pub hold_applied: bool,
     pub channel_from: String,
     pub channel_to: String,
@@ -188,6 +193,11 @@ impl ImportPreview {
             && self.installed_removed.is_empty()
             && self.pins_applied == 0
             && self.skips_applied == 0
+            && self.pins_removed == 0
+            && self.skips_removed == 0
+            && self.journal_entries_removed == 0
+            && !self.history_changed
+            && !self.clock_raised
             && !self.hold_applied
             && self.channel_from == self.channel_to
             && self.journal_entries_added == 0
@@ -322,6 +332,23 @@ pub fn preview_import(
         .iter()
         .filter(|(id, v)| current.skipped.get(*id) != Some(*v))
         .count();
+    preview.pins_removed = current
+        .pinned
+        .keys()
+        .filter(|id| !after.pinned.contains_key(*id))
+        .count();
+    preview.skips_removed = current
+        .skipped
+        .keys()
+        .filter(|id| !after.skipped.contains_key(*id))
+        .count();
+    preview.journal_entries_removed = current
+        .journal
+        .iter()
+        .filter(|e| !after.journal.contains(e))
+        .count();
+    preview.history_changed = after.history != current.history;
+    preview.clock_raised = after.last_seen_manifest_epoch > current.last_seen_manifest_epoch;
     preview.hold_applied = after.hold_until_unix != current.hold_until_unix;
     preview.journal_entries_added = after
         .journal

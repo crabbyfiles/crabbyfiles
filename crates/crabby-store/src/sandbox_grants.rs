@@ -359,8 +359,27 @@ impl SandboxGrantsBook {
                     existing.scope.key()
                 ));
             }
+            // Expiry is part of the request: a transition may
+            // shorten it, never extend it. Revoked/denied
+            // records retain no scope residue.
+            if grant.state == GrantState::Granted
+                && existing.expires_day != 0
+                && (grant.expires_day == 0 || grant.expires_day > existing.expires_day)
+            {
+                return Err(format!(
+                    "sandbox grant {} {} transition would extend expiry day {} to {}; refusing (a longer grant is a new request)",
+                    grant.app_id,
+                    grant.permission.key(),
+                    existing.expires_day,
+                    grant.expires_day
+                ));
+            }
             let from = existing.state.key();
-            existing.scope = grant.scope;
+            existing.scope = if matches!(grant.state, GrantState::Revoked | GrantState::Denied) {
+                GrantScope::None
+            } else {
+                grant.scope
+            };
             existing.state = grant.state;
             existing.expires_day = grant.expires_day;
             let line = existing.line();

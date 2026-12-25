@@ -282,7 +282,19 @@ impl DeveloperVerificationBook {
             let mut candidate = entry.clone();
             candidate.state = next.into();
             if next == "submitted" && candidate.evidence == "-" {
-                candidate.evidence = "resubmitted-label".into();
+                return Err(format!(
+                    "verification check {check} has no evidence recorded; refusing to fabricate a submission (record evidence first)"
+                ));
+            }
+            if next == "verified"
+                && candidate.expiry_day > 0
+                && self.as_of_day > 0
+                && candidate.expiry_day < self.as_of_day
+            {
+                return Err(format!(
+                    "verification check {check} expiry day {} already lapsed as of day {}; refusing to mark verified",
+                    candidate.expiry_day, self.as_of_day
+                ));
             }
             candidate.validate()?;
             *entry = candidate;
@@ -352,12 +364,17 @@ impl DeveloperVerificationBook {
         }
         lines
     }
-    pub fn plan(&self) -> Vec<String> {
-        let verified = self
-            .entries
+    fn verified_current(&self) -> usize {
+        self.entries
             .iter()
-            .filter(|e| e.state == "verified")
-            .count();
+            .filter(|e| {
+                e.state == "verified"
+                    && !(e.expiry_day > 0 && self.as_of_day > 0 && e.expiry_day < self.as_of_day)
+            })
+            .count()
+    }
+    pub fn plan(&self) -> Vec<String> {
+        let verified = self.verified_current();
         let mut lines = vec![format!(
             "Developer-verification plan for {:?}: {verified}/{} checks verified.",
             self.developer,
@@ -384,10 +401,7 @@ impl DeveloperVerificationBook {
         format!(
             "developer verification: {:?}, {}/{} checks verified",
             self.developer,
-            self.entries
-                .iter()
-                .filter(|e| e.state == "verified")
-                .count(),
+            self.verified_current(),
             CHECKS.len()
         )
     }
@@ -556,7 +570,10 @@ mod tests {
             book.apply_record("state:payout:verified").is_err(),
             "missing cannot verify"
         );
-        book.apply_record("state:payout:submitted").unwrap();
+        assert!(
+            book.apply_record("state:payout:submitted").is_err(),
+            "no evidence, no fabricated submission"
+        );
         book.apply_record("state:support:submitted").unwrap();
         assert!(
             book.apply_record("identity|other-label|verified|22000|trust-safety")

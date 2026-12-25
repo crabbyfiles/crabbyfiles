@@ -225,7 +225,7 @@ impl DownloadQueue {
         self.entries
             .iter_mut()
             .rev()
-            .find(|e| e.app_id == app_id && !e.state.is_terminal())
+            .find(|e| e.app_id.eq_ignore_ascii_case(app_id) && !e.state.is_terminal())
             .ok_or_else(|| format!("no active queue entry for {app_id:?}"))
     }
 
@@ -257,7 +257,9 @@ impl DownloadQueue {
         } else {
             self.entries
                 .iter()
-                .rposition(|e| e.app_id == app_id && e.state == QueueState::Queued)
+                .rposition(|e| {
+                    e.app_id.eq_ignore_ascii_case(app_id) && e.state == QueueState::Queued
+                })
                 .ok_or_else(|| format!("{app_id:?} is not queued"))?
         };
         let entry = &mut self.entries[index];
@@ -370,6 +372,22 @@ impl DownloadQueue {
                 .any(|c| c.is_control() || crate::is_format_char(c))
         {
             return Err("failure reason must be 1..=200 chars, no control characters".into());
+        }
+        // Persisted and echoed back: never store credential-
+        // shaped failure text.
+        let lower = reason.to_ascii_lowercase();
+        if [
+            "password=",
+            "token=",
+            "secret=",
+            "api_key=",
+            "private key",
+            "bearer ",
+        ]
+        .iter()
+        .any(|m| lower.contains(m))
+        {
+            return Err("failure reason carries credential-shaped material; refusing".into());
         }
         let entry = self.entry_mut(app_id)?;
         if !matches!(
@@ -965,5 +983,19 @@ mod tests {
             assert!(save_queue(&home, &q).is_err());
         }
         let _ = fs::remove_dir_all(&home);
+    }
+}
+
+#[cfg(test)]
+mod store3_tests {
+    use super::*;
+    #[test]
+    fn case_variant_lookup_and_secret_fail_reason() {
+        let mut q = DownloadQueue::default();
+        q.enqueue("Com.Example.App", "1.0.0", 100, 0, 3, 10)
+            .unwrap();
+        assert!(q.fail("com.example.app", "token=abc123").is_err());
+        let failed = q.fail("com.example.app", "network reset").unwrap();
+        assert_eq!(failed.state, QueueState::Failed);
     }
 }

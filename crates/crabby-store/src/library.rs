@@ -619,16 +619,21 @@ fn audit_version_dir(
         .find(|(id, _)| id.eq_ignore_ascii_case(app_id))
         .map(|(_, v)| v);
     let refused = symlink || non_regular;
+    // Unknown integrity (e.g. audit hash budget exhausted, or a
+    // non-regular entry that was not read) is not evidence the
+    // artifact is unusable: reclaim must never delete bytes it
+    // could not verify, staged or installed.
+    let unverified = matches!(integrity, Integrity::Unknown(_));
     let (role, reclaimable) = match location {
         ArtifactLocation::Installed => match current {
             Some(v) if v == version => (ArtifactRole::Current, false),
-            Some(_) => (ArtifactRole::Superseded, !refused),
-            None => (ArtifactRole::Orphan, !refused),
+            Some(_) => (ArtifactRole::Superseded, !refused && !unverified),
+            None => (ArtifactRole::Orphan, !refused && !unverified),
         },
         ArtifactLocation::Staged => {
             if current == Some(version) {
-                (ArtifactRole::StagedRedundant, !refused)
-            } else if integrity.is_ok() || refused {
+                (ArtifactRole::StagedRedundant, !refused && !unverified)
+            } else if integrity.is_ok() || refused || unverified {
                 (ArtifactRole::StagedPending, false)
             } else {
                 (ArtifactRole::StagedUnusable, true)

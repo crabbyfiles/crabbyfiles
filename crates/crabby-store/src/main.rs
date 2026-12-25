@@ -15202,6 +15202,15 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 .entry(app_id)
                 .ok_or_else(|| format!("manifest has no entry for {app_id}"))?
                 .clone();
+            // Emergency yank: refuse before fetching a single
+            // byte of a revoked offered version (downstream
+            // staging also refuses, but only after download).
+            if entry.offered_revoked() {
+                return Err(format!(
+                    "{} v{} was revoked by the publisher; refusing to download",
+                    entry.app_id, entry.version
+                ));
+            }
             println!(
                 "downloading {} v{} ({}) from {}",
                 entry.app_id,
@@ -15335,6 +15344,12 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 .filter(|e| e.version == version)
                 .ok_or("signed manifest has no entry for that app/version")?
                 .clone();
+            if entry.offered_revoked() {
+                return Err(format!(
+                    "{} v{} was revoked by the publisher; refusing to install",
+                    entry.app_id, entry.version
+                ));
+            }
             let installed = install_staged(
                 std::path::Path::new(stage_dir),
                 std::path::Path::new(install_dir),

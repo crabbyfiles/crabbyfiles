@@ -404,6 +404,21 @@ impl StoreState {
         let mut pinned_seen: HashSet<String> = HashSet::new();
         let mut skipped_seen: HashSet<String> = HashSet::new();
         let mut history_total: usize = 0;
+        // One exact spelling per app across all maps: a pin
+        // under a case variant of the installed id would
+        // otherwise miss exact policy lookup.
+        let mut spelling: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        let check_spelling =
+            |id: &str, spelling: &mut std::collections::HashMap<String, String>| -> bool {
+                match spelling.get(&id.to_ascii_lowercase()) {
+                    Some(prev) => prev == id,
+                    None => {
+                        spelling.insert(id.to_ascii_lowercase(), id.to_string());
+                        true
+                    }
+                }
+            };
         for (i, line) in body.lines().enumerate() {
             let bad = |what: &str| format!("store state line {}: {what}", i + 2);
             if line.is_empty() {
@@ -443,6 +458,9 @@ impl StoreState {
                 if version.raw != v.split_once('|').map(|(_, raw)| raw).unwrap_or("") {
                     return Err(bad("version is not canonical"));
                 }
+                if !check_spelling(id, &mut spelling) {
+                    return Err(bad("app id case variant across state maps"));
+                }
                 if !installed_seen.insert(id.to_ascii_lowercase()) {
                     return Err(bad("duplicate installed app"));
                 }
@@ -463,6 +481,9 @@ impl StoreState {
                 // of one app and is refused. Distinct-app and
                 // total-record caps bite during the parse,
                 // before the map/entry list grows past them.
+                if !check_spelling(id, &mut spelling) {
+                    return Err(bad("app id case variant across state maps"));
+                }
                 if history_seen.insert(id.to_ascii_lowercase()) {
                     if history_seen.len() > MAX_STATE_APPS {
                         return Err(bad("too many history apps"));
@@ -483,6 +504,9 @@ impl StoreState {
             } else if let Some(v) = line.strip_prefix("pinned: ") {
                 let (id, version) =
                     parse_id_version(v).ok_or_else(|| bad("pinned needs id|version"))?;
+                if !check_spelling(&id, &mut spelling) {
+                    return Err(bad("app id case variant across state maps"));
+                }
                 if !pinned_seen.insert(id.to_ascii_lowercase()) {
                     return Err(bad("duplicate pinned app"));
                 }
@@ -493,6 +517,9 @@ impl StoreState {
             } else if let Some(v) = line.strip_prefix("skipped: ") {
                 let (id, version) =
                     parse_id_version(v).ok_or_else(|| bad("skipped needs id|version"))?;
+                if !check_spelling(&id, &mut spelling) {
+                    return Err(bad("app id case variant across state maps"));
+                }
                 if !skipped_seen.insert(id.to_ascii_lowercase()) {
                     return Err(bad("duplicate skipped app"));
                 }
@@ -1509,5 +1536,17 @@ mod tests {
         let mut quiet = StoreState::default();
         quiet.set_pin("com.crabbyfiles.files", v("0.1.3"));
         assert!(quiet.journal.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod store3_tests {
+    use super::*;
+    #[test]
+    fn case_variant_pin_across_maps_refused() {
+        let bad = "crabby-store-state v1\nchannel: stable\ninstalled: com.example.app|1.0.0\npinned: Com.Example.App|1.0.0\n";
+        assert!(StoreState::decode(bad).is_err());
+        let ok = "crabby-store-state v1\nchannel: stable\ninstalled: com.example.app|1.0.0\npinned: com.example.app|1.0.0\n";
+        assert!(StoreState::decode(ok).is_ok());
     }
 }

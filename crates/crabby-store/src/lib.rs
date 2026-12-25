@@ -407,6 +407,18 @@ impl Version {
     }
 }
 
+impl Version {
+    /// True only when `raw` is the canonical spelling of
+    /// `parts`/`prerelease`. Hand-built versions with a forged
+    /// `raw` (pipes/newlines) must never reach signed text,
+    /// directory names, or markers.
+    pub fn is_canonical(&self) -> bool {
+        Version::parse(&self.raw).is_some_and(|p| {
+            p.raw == self.raw && p.parts == self.parts && p.prerelease == self.prerelease
+        })
+    }
+}
+
 impl fmt::Display for Version {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.raw)
@@ -1985,6 +1997,16 @@ impl Manifest {
             // case-insensitive filesystems.
             if !seen.insert(e.app_id.to_ascii_lowercase()) {
                 return invalid(format!("duplicate app id {}", e.app_id));
+            }
+            if !e.version.is_canonical()
+                || e.security_floor.as_ref().is_some_and(|v| !v.is_canonical())
+                || e.revoked.iter().any(|r| !r.version.is_canonical())
+                || e.deltas.iter().any(|d| !d.from_version.is_canonical())
+                || e.depends_on
+                    .iter()
+                    .any(|d| d.min_version.as_ref().is_some_and(|v| !v.is_canonical()))
+            {
+                return invalid(format!("non-canonical version spelling for {}", e.app_id));
             }
             if e.size_bytes == 0 || e.size_bytes > MAX_ARTIFACT_BYTES {
                 return invalid(format!("implausible size for {}", e.app_id));
@@ -4882,5 +4904,20 @@ mod tests {
         }
         many.push_str(&format!("signature: {}\n", "b".repeat(128)));
         assert!(SignedManifest::parse(&many).is_err());
+    }
+}
+
+#[cfg(test)]
+mod store3_tests {
+    use super::*;
+    #[test]
+    fn forged_version_raw_is_not_canonical() {
+        let mut v = Version::parse("1.2.3").unwrap();
+        assert!(v.is_canonical());
+        v.raw = "1.2.3|forged\nentry: evil".into();
+        assert!(!v.is_canonical());
+        let mut w = Version::parse("1.2.3").unwrap();
+        w.parts = [9, 9, 9];
+        assert!(!w.is_canonical());
     }
 }
