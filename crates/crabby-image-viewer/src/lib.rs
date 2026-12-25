@@ -67,6 +67,7 @@
 //! - [`proof29`]: hostile/false-ready depth round 29.
 //! - [`proof31`]: hostile/false-ready depth round 31.
 //! - [`proof32`]: hostile/false-ready depth round 32.
+//! - [`proof33`]: hostile/false-ready depth round 33.
 //! - [`hostile`]: strict structural audit (false-ready /
 //!   hostile-input findings per container) plus the seeded
 //!   mutation/truncation corpus harness over every parser.
@@ -120,6 +121,7 @@ pub mod proof3;
 pub mod proof30;
 pub mod proof31;
 pub mod proof32;
+pub mod proof33;
 pub mod proof4;
 pub mod proof5;
 pub mod proof6;
@@ -271,12 +273,13 @@ pub fn unsupported_bmff_brand(data: &[u8]) -> Option<&'static str> {
 /// as truncated or size-lying, and strip/embed refuse,
 /// must not render as a clean still. Each gate judges
 /// only the accounting its format makes exact; bytes
-/// after PNG IEND / JPEG EOI stay tolerated (audit
-/// warning only), and anything a gate cannot account for
-/// is left to the decoder's own verdict.
+/// after PNG IEND / JPEG EOI are refused by the render
+/// decoder (audit warning only), and anything a gate
+/// cannot account for is left to the decoder's verdict.
 ///
 /// GIF and BMP joined PNM under the full audit in
-/// proof31, and SVG in proof32 (pixel-claim exempt):
+/// proof31, SVG in proof32 (pixel-claim exempt), and
+/// PNG in proof33 (metadata/ICC exempt):
 /// like PNM they carry no EXIF/XMP payload to
 /// spare (a GIF comment extension audits as info, a BMP
 /// V5 profile is a colour claim the colour reader
@@ -347,26 +350,20 @@ fn still_gate_refusal(data: &[u8]) -> Option<String> {
         return None;
     }
     if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
-        // Chunk-header walk to IEND; a walk that ends at
-        // EOF (or in a partial chunk) without it is a
-        // truncated PNG however complete the IDAT was.
-        let mut pos = 8usize;
-        loop {
-            let Some(header) = data.get(pos..pos + 8) else {
-                return Some("PNG: missing IEND (truncated)".into());
-            };
-            let len = u32::from_be_bytes(header[0..4].try_into().unwrap()) as usize;
-            if &header[4..8] == b"IEND" {
-                return None;
-            }
-            let Some(next) = pos.checked_add(12).and_then(|v| v.checked_add(len)) else {
-                return Some("PNG: missing IEND (truncated)".into());
-            };
-            if next > data.len() {
-                return Some("PNG: missing IEND (truncated)".into());
-            }
-            pos = next;
+        // PNG joined the audit in proof33, the first
+        // metadata-payload format to do so: critical-
+        // chunk structure, colour description, palette/
+        // transparency shape and placement, IDAT
+        // exactness and APNG structure refuse, while
+        // metadata-payload and ICC-family errors stay
+        // exempt (see hostile::audit_png_still); trailing
+        // bytes after IEND are refused by the render
+        // decoder, at audit-warning parity.
+        let report = hostile::audit_png_still(data);
+        if report.has_errors() {
+            return Some(format!("PNG: {}", report.summary()));
         }
+        return None;
     }
     if data.starts_with(&[0xFF, 0xD8]) {
         // Segment/entropy walk to EOI, mirroring the

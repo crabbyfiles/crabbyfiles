@@ -3295,6 +3295,72 @@ pub fn audit_png(data: &[u8]) -> AuditReport {
     png_chunks(data).1
 }
 
+/// [`audit_png`] as the still-decoder gate judges it
+/// (proof33): PNG is the first metadata-payload format
+/// under the audit, so metadata-payload errors are
+/// exempt -- bad, duplicated or late tIME/pHYs/text/
+/// eXIf/XMP/sPLT/oFFs/pCAL/sCAL/sTER/GIF-extension/
+/// mDCv/cLLI chunks keep decoding while the audit and
+/// the metadata readers name them -- and so is the
+/// whole ICC family (bad, duplicated or late iCCP,
+/// iCCP beside sRGB/cICP: shapes real encoders
+/// produce, whose verdict the colour reader owns).
+/// The audit's own pixel budget is exempt at
+/// animation-parity precedent: past it the audit is
+/// incomplete, not the file wrong. Everything else
+/// the audit errors on refuses: critical-chunk
+/// structure, colour description (gAMA/sRGB/cHRM/
+/// cICP), palette/transparency/background/histogram/
+/// significant-bits shape and placement, IDAT
+/// exactness, APNG structure, CRCs, and the pixel
+/// claim. Suppressed errors past the findings cap
+/// stay errors: which findings they were is unknown.
+pub(crate) fn audit_png_still(data: &[u8]) -> AuditReport {
+    // Generic ancillary codes name their chunk in the
+    // message ("second gAMA chunk", "gAMA is 3 bytes",
+    // "tEXt chunk value ...", "pHYs appears after
+    // ..."); the chunk decides metadata vs colour.
+    fn finding_chunk(message: &str) -> Option<[u8; 4]> {
+        let rest = message.strip_prefix("second ").unwrap_or(message);
+        let kind: [u8; 4] = rest.as_bytes().get(..4)?.try_into().ok()?;
+        (rest.as_bytes().get(4) == Some(&b' ')).then_some(kind)
+    }
+    fn exempt(finding: &Finding) -> bool {
+        const METADATA: &[[u8; 4]] = &[
+            *b"tEXt", *b"zTXt", *b"iTXt", *b"eXIf", *b"iCCP", *b"tIME", *b"pHYs", *b"sPLT",
+            *b"oFFs", *b"pCAL", *b"sCAL", *b"sTER", *b"gIFg", *b"gIFt", *b"gIFx", *b"mDCv",
+            *b"cLLI",
+        ];
+        match finding.code {
+            "png-exif-after-idat"
+            | "png-exif-subaudit"
+            | "png-xmp-subaudit"
+            | "png-duplicate-xmp-carrier"
+            | "png-iccp-after-plte-idat"
+            | "png-iccp-srgb-conflict"
+            | "png-cicp-colour-conflict"
+            | "png-bad-time"
+            | "png-bad-phys-unit"
+            | "png-duplicate-splt-name"
+            | "png-pcal-after-plte"
+            | "png-ancillary-after-idat"
+            | "png-audit-pixel-budget" => true,
+            "png-duplicate-singleton-chunk"
+            | "png-bad-ancillary-length"
+            | "png-bad-ancillary-value"
+            | "png-ancillary-after-plte-idat" => {
+                finding_chunk(&finding.message).is_some_and(|kind| METADATA.contains(&kind))
+            }
+            _ => false,
+        }
+    }
+    let mut report = audit_png(data);
+    report
+        .findings
+        .retain(|finding| finding.severity != Severity::Error || !exempt(finding));
+    report
+}
+
 // ---------------------------------------------------------------- WebP
 
 /// Strict WebP container walk: RIFF declared size vs actual,
