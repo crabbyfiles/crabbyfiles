@@ -8790,10 +8790,20 @@ impl AppsState {
         // for an app that is not in inventory claims stored
         // bytes for a ghost app (storing it is refused the
         // same way), so a hand-edited file cannot load it.
-        for app_id in state.offline_bytes.keys() {
+        for (app_id, bytes) in &state.offline_bytes {
             if state.inventory.get(app_id).is_none() {
                 return Err(format!(
                     "apps state refused: offline storage points at unlisted app {app_id}"
+                ));
+            }
+            // Zero means no stored offline bytes and setting
+            // it removes the row, so an explicit zero row is
+            // contradictory persisted state, like an explicit
+            // default graphics row: refuse, never round-trip
+            // a phantom row.
+            if *bytes == 0 {
+                return Err(format!(
+                    "apps state refused: offline storage zero row for {app_id}"
                 ));
             }
         }
@@ -21357,6 +21367,70 @@ mod proof6_tests {
             .expect_err("explicit default graphics row must not round-trip");
         assert!(
             err.contains("org.example.game"),
+            "refusal names the app: {err}"
+        );
+    }
+
+    #[test]
+    fn offline_storage_zero_is_not_a_stored_row_on_load() {
+        // Per-app offline storage is an extra Apps surface
+        // field outside model validation. Setting it to zero
+        // removes the row (zero means no stored offline
+        // bytes), like a graphics preference back to default,
+        // but a hand-edited file could load an explicit zero
+        // row for a listed app: state rows then claimed an
+        // offline-storage row for an app with none, and the
+        // phantom row round-tripped forever.
+        let mut apps = AppsSurface::in_memory();
+        assert!(apps
+            .apply(
+                AppsAction::RegisterApp {
+                    app: Box::new(InstalledApp::new(
+                        "org.example.notes",
+                        "Example Notes",
+                        "notes %U",
+                    )),
+                },
+                true,
+            )
+            .is_applied());
+        assert!(apps
+            .apply(
+                AppsAction::SetOfflineBytes {
+                    app_id: "org.example.notes".into(),
+                    bytes: 4096,
+                },
+                true,
+            )
+            .is_applied());
+        let loaded = AppsState::parse_checked(&apps.state.to_text())
+            .expect("stored offline storage round-trips");
+        assert_eq!(loaded.offline_bytes.get("org.example.notes"), Some(&4096));
+        // Back to zero removes the row entirely.
+        assert!(apps
+            .apply(
+                AppsAction::SetOfflineBytes {
+                    app_id: "org.example.notes".into(),
+                    bytes: 0,
+                },
+                false,
+            )
+            .is_applied());
+        assert!(apps.state.offline_bytes.is_empty());
+        assert!(AppsState::parse_checked(&apps.state.to_text())
+            .expect("cleared offline storage round-trips")
+            .offline_bytes
+            .is_empty());
+        // Contradictory persisted state refuses to load,
+        // like an explicit default graphics row. The app is
+        // listed, so this is the zero row itself refusing,
+        // not the unlisted-app refusal.
+        let mut bad = apps.state.clone();
+        bad.offline_bytes.insert("org.example.notes".into(), 0);
+        let err = AppsState::parse_checked(&bad.to_text())
+            .expect_err("explicit zero offline-storage row must not round-trip");
+        assert!(
+            err.contains("org.example.notes"),
             "refusal names the app: {err}"
         );
     }
