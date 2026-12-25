@@ -62796,4 +62796,1010 @@ mod proof223b_tests {
             "PNG eXIf planar YCbCr tile one-dimension cases wrong: {bad:?}"
         );
     }
+    #[allow(clippy::too_many_arguments)]
+    fn proof344_strip_case(
+        width: Option<u32>,
+        length: Option<u32>,
+        bps: &[u16],
+        compression: Option<u16>,
+        photometric: Option<u16>,
+        spp: Option<u16>,
+        planar: Option<u16>,
+        rows: Option<u32>,
+        sub: Option<(u16, u16)>,
+        counts: &[u32],
+    ) -> Vec<u8> {
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let k = 3
+            + width.is_some() as usize
+            + length.is_some() as usize
+            + compression.is_some() as usize
+            + photometric.is_some() as usize
+            + spp.is_some() as usize
+            + planar.is_some() as usize
+            + rows.is_some() as usize
+            + sub.is_some() as usize;
+        let ifd_end = 8 + 2 + 12 * k + 4;
+        let bps_ext = if bps.len() > 2 { 2 * bps.len() } else { 0 };
+        let arr_ext = if counts.len() > 1 {
+            8 * counts.len()
+        } else {
+            0
+        };
+        let mut offsets = Vec::new();
+        let mut at = ifd_end + bps_ext + arr_ext;
+        for count in counts {
+            offsets.push(at as u32);
+            at += *count as usize;
+            if at % 2 != 0 {
+                at += 1;
+            }
+        }
+        let sh = |v: u16| {
+            let mut f = [0u8; 4];
+            f[..2].copy_from_slice(&v.to_le_bytes());
+            f
+        };
+        let mut entries = Vec::new();
+        if let Some(v) = width {
+            entries.push(entry(0x0100, 4, 1, v.to_le_bytes()));
+        }
+        if let Some(v) = length {
+            entries.push(entry(0x0101, 4, 1, v.to_le_bytes()));
+        }
+        if bps.len() > 2 {
+            entries.push(entry(
+                0x0102,
+                3,
+                bps.len() as u32,
+                (ifd_end as u32).to_le_bytes(),
+            ));
+        } else {
+            let mut f = [0u8; 4];
+            for (i, v) in bps.iter().enumerate() {
+                f[2 * i..2 * i + 2].copy_from_slice(&v.to_le_bytes());
+            }
+            entries.push(entry(0x0102, 3, bps.len() as u32, f));
+        }
+        if let Some(v) = compression {
+            entries.push(entry(0x0103, 3, 1, sh(v)));
+        }
+        if let Some(v) = photometric {
+            entries.push(entry(0x0106, 3, 1, sh(v)));
+        }
+        entries.push(if counts.len() == 1 {
+            entry(0x0111, 4, 1, offsets[0].to_le_bytes())
+        } else {
+            entry(
+                0x0111,
+                4,
+                counts.len() as u32,
+                ((ifd_end + bps_ext) as u32).to_le_bytes(),
+            )
+        });
+        if let Some(v) = spp {
+            entries.push(entry(0x0115, 3, 1, sh(v)));
+        }
+        if let Some(v) = rows {
+            entries.push(entry(0x0116, 4, 1, v.to_le_bytes()));
+        }
+        entries.push(if counts.len() == 1 {
+            entry(0x0117, 4, 1, counts[0].to_le_bytes())
+        } else {
+            entry(
+                0x0117,
+                4,
+                counts.len() as u32,
+                ((ifd_end + bps_ext + 4 * counts.len()) as u32).to_le_bytes(),
+            )
+        });
+        if let Some(v) = planar {
+            entries.push(entry(0x011C, 3, 1, sh(v)));
+        }
+        if let Some((h, v)) = sub {
+            let mut f = [0u8; 4];
+            f[..2].copy_from_slice(&h.to_le_bytes());
+            f[2..].copy_from_slice(&v.to_le_bytes());
+            entries.push(entry(0x0212, 3, 2, f));
+        }
+        let mut d = b"II*\0".to_vec();
+        d.extend_from_slice(&8u32.to_le_bytes());
+        d.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for e in &entries {
+            d.extend_from_slice(e);
+        }
+        d.extend_from_slice(&0u32.to_le_bytes());
+        if bps.len() > 2 {
+            for v in bps {
+                d.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        if counts.len() > 1 {
+            for v in &offsets {
+                d.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in counts {
+                d.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        for count in counts {
+            d.extend_from_slice(&vec![7u8; *count as usize]);
+            if d.len() % 2 != 0 {
+                d.push(0);
+            }
+        }
+        p234_png(&[
+            (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+            (b"eXIf", d),
+            (b"IDAT", zlib(&[0, 1, 2, 3])),
+            (b"IEND", Vec::new()),
+        ])
+    }
+
+    type Proof344Case<'a> = (
+        Option<u32>,
+        Option<u32>,
+        &'a [u16],
+        Option<u16>,
+        Option<u16>,
+        Option<u16>,
+        Option<u16>,
+        Option<u32>,
+        Option<(u16, u16)>,
+        &'a [u32],
+        &'static str,
+    );
+
+    fn proof344_run(pins: &[Proof344Case], hostile: &[Proof344Case], what: &str) {
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut bad: Vec<&str> = Vec::new();
+        for (cases, want) in [(pins, true), (hostile, false)] {
+            for (w, l, bps, comp, photo, spp, planar, rows, sub, counts, label) in cases {
+                let value = proof344_strip_case(
+                    *w, *l, bps, *comp, *photo, *spp, *planar, *rows, *sub, counts,
+                );
+                let got = cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, &value)), ok),
+                )
+                .is_some();
+                if got != want {
+                    bad.push(label);
+                }
+            }
+        }
+        assert!(bad.is_empty(), "PNG eXIf {what} cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof344_png_exif_planar_strip_byte_count_no_length_sequence_agreement() {
+        // Planar strips state one sample plane each
+        // in turn (proof340 pinned each strip
+        // stating some stated plane's rows beside no
+        // stated ImageLength, and proof343 the
+        // planar tile sequence beside one stated
+        // dimension): beside no stated length, a
+        // stated strip count divisible by the stated
+        // SamplesPerPixel still states the strips a
+        // plane, so each plane's consecutive block
+        // states that plane -- every strip but the
+        // block's last exactly RowsPerStrip rows at
+        // its stated depth, the last a whole number
+        // of rows up to it, the same last-strip row
+        // count in every plane. A count stating no
+        // whole strips a plane and any side alone
+        // state as before.
+        // Width 2, depths 8/16/8, RowsPerStrip 2:
+        // plane rows state 2/4/2 bytes, full strips
+        // 4/8/4, one-row strips 2/4/2.
+        let pins: &[Proof344Case] = &[
+            (
+                Some(2),
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                Some(2),
+                None,
+                &[4, 2, 8, 4, 4, 2],
+                "pin: planar strip sequence, no length",
+            ),
+            (
+                Some(2),
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                Some(2),
+                None,
+                &[4, 4, 8, 8, 4, 4],
+                "pin: planar full strip sequence, no length",
+            ),
+            (
+                Some(2),
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                Some(2),
+                None,
+                &[2, 4, 2],
+                "pin: planar strip a plane, no length",
+            ),
+            (
+                Some(2),
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                Some(2),
+                None,
+                &[4, 4, 2, 8, 8, 4, 4, 4, 2],
+                "pin: planar three strips a plane, no length",
+            ),
+            (
+                Some(2),
+                None,
+                &[8, 8, 8, 16],
+                Some(1),
+                Some(2),
+                Some(4),
+                Some(2),
+                Some(2),
+                None,
+                &[4, 2, 4, 2, 4, 2, 8, 4],
+                "pin: planar extra plane strip sequence, no length",
+            ),
+            (
+                Some(2),
+                None,
+                &[8, 16],
+                Some(1),
+                Some(1),
+                Some(2),
+                Some(2),
+                Some(2),
+                None,
+                &[4, 2, 8, 4],
+                "pin: planar gray extra plane strips, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[4, 8, 4],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                Some(2),
+                None,
+                &[4, 2, 8, 4, 4, 2],
+                "pin: planar packed depth strip sequence, no length",
+            ),
+            (
+                Some(2),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                Some(2),
+                None,
+                &[4, 2, 4, 2, 4, 2],
+                "pin: planar equal depth strip sequence, no length",
+            ),
+            (
+                Some(2),
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                Some(2),
+                None,
+                &[8, 4],
+                "pin: planar strip plane sizes, count not whole planes, no length",
+            ),
+            (
+                Some(2),
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                Some(2),
+                None,
+                &[8],
+                "pin: planar single plane strip, no length",
+            ),
+            (
+                Some(2),
+                None,
+                &[8, 16, 8],
+                None,
+                Some(2),
+                Some(3),
+                Some(2),
+                Some(2),
+                None,
+                &[8, 4, 4, 2, 4, 2],
+                "pin: planar strip sequence, no compression stated",
+            ),
+            (
+                Some(2),
+                None,
+                &[8, 16, 8],
+                Some(1),
+                None,
+                Some(3),
+                Some(2),
+                Some(2),
+                None,
+                &[8, 4, 4, 2, 4, 2],
+                "pin: planar strip sequence, no photometric stated",
+            ),
+            (
+                Some(2),
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                None,
+                Some(2),
+                Some(2),
+                None,
+                &[8, 4, 4, 2, 4, 2],
+                "pin: planar strip sequence, no sample count stated",
+            ),
+            (
+                Some(2),
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                None,
+                Some(2),
+                None,
+                &[8, 4, 4, 2, 4, 2],
+                "pin: planar strip sequence, no planar stated",
+            ),
+            (
+                None,
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                Some(2),
+                None,
+                &[8, 4, 4, 2, 4, 2],
+                "pin: planar strip sequence, no width stated",
+            ),
+            (
+                Some(2),
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                None,
+                None,
+                &[8, 4, 4, 2, 4, 2],
+                "pin: planar strip sequence, no rows per strip stated",
+            ),
+            (
+                Some(2),
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(1),
+                Some(2),
+                None,
+                &[16, 8],
+                "pin: chunky strips exact, no length",
+            ),
+            (
+                Some(2),
+                Some(3),
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                Some(2),
+                None,
+                &[4, 2, 8, 4, 4, 2],
+                "pin: planar strip sequence beside stated length",
+            ),
+        ];
+        let hostile: &[Proof344Case] = &[
+            (
+                Some(2),
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                Some(2),
+                None,
+                &[8, 4, 4, 2, 4, 2],
+                "planar strip planes rotated, no length",
+            ),
+            (
+                Some(2),
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                Some(2),
+                None,
+                &[4, 8, 8, 4, 4, 2],
+                "planar first strip block mixed, no length",
+            ),
+            (
+                Some(2),
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                Some(2),
+                None,
+                &[4, 2, 4, 2, 8, 4],
+                "planar last strip block wrong plane, no length",
+            ),
+            (
+                Some(2),
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                Some(2),
+                None,
+                &[2, 4, 8, 4, 4, 2],
+                "planar short strip before block last, no length",
+            ),
+            (
+                Some(2),
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                Some(2),
+                None,
+                &[4, 2, 4, 8, 4, 2],
+                "planar short strip opening second plane, no length",
+            ),
+            (
+                Some(2),
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                Some(2),
+                None,
+                &[4, 2, 8, 8, 4, 4],
+                "planar last strip rows differ across planes, no length",
+            ),
+            (
+                Some(2),
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                Some(2),
+                None,
+                &[4, 4, 8, 4, 4, 2],
+                "planar middle plane last strip short alone, no length",
+            ),
+            (
+                Some(2),
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                Some(2),
+                None,
+                &[8, 2, 4],
+                "planar strip a plane rotated, no length",
+            ),
+            (
+                Some(2),
+                None,
+                &[8, 8, 8, 16],
+                Some(1),
+                Some(2),
+                Some(4),
+                Some(2),
+                Some(2),
+                None,
+                &[4, 2, 8, 4, 4, 2, 4, 2],
+                "planar extra plane strips early, no length",
+            ),
+            (
+                Some(2),
+                None,
+                &[8, 16],
+                Some(1),
+                Some(1),
+                Some(2),
+                Some(2),
+                Some(2),
+                None,
+                &[8, 4, 4, 2],
+                "planar gray extra plane strips swapped, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[4, 8, 4],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                Some(2),
+                None,
+                &[8, 4, 4, 2, 4, 2],
+                "planar packed depth strip planes rotated, no length",
+            ),
+            (
+                Some(2),
+                None,
+                &[8, 16, 8],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                Some(2),
+                None,
+                &[4, 4, 2, 4, 4, 2, 8, 8, 4],
+                "planar strip blocks swapped, three a plane, no length",
+            ),
+            (
+                Some(2),
+                None,
+                &[16, 8, 16],
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(2),
+                Some(2),
+                None,
+                &[4, 2, 8, 4, 8, 4],
+                "planar deep planes rotated, no length",
+            ),
+        ];
+        proof344_run(pins, hostile, "planar strip no-length sequence");
+    }
+
+    #[test]
+    fn proof344_png_exif_planar_ycbcr_strip_byte_count_no_length_sequence_agreement() {
+        // Planar YCbCr strips likewise state one
+        // plane each in turn, the luma and extra
+        // planes whole and each chroma plane
+        // subsampled (proof340 pinned each strip
+        // stating some stated plane's rows beside no
+        // stated ImageLength): beside no stated
+        // length, a stated strip count divisible by
+        // the stated SamplesPerPixel states each
+        // plane's consecutive block -- every strip
+        // but the block's last full, the last a
+        // whole number of plane rows up to full,
+        // with one last-strip image-row count
+        // across planes (chroma stating its ceiling
+        // over the vertical subsampling). A count
+        // stating no whole strips a plane, a
+        // RowsPerStrip stating no whole chroma
+        // rows, and any side alone state as before.
+        // Width 4 at 2x2, 8-bit samples,
+        // RowsPerStrip 4: luma rows state 4 bytes
+        // (16-byte full strips), chroma rows 2
+        // bytes (4-byte full strips), a 16-bit
+        // extra plane 8-byte rows (32-byte full).
+        let pins: &[Proof344Case] = &[
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some(4),
+                Some((2, 2)),
+                &[16, 8, 4, 2, 4, 2],
+                "pin: planar YCbCr strip sequence, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some(4),
+                Some((2, 2)),
+                &[16, 16, 4, 4, 4, 4],
+                "pin: planar YCbCr full strip sequence, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some(4),
+                Some((2, 2)),
+                &[16, 4, 4, 2, 4, 2],
+                "pin: planar YCbCr one-row last strip, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some(4),
+                Some((2, 2)),
+                &[16, 12, 4, 4, 4, 4],
+                "pin: planar YCbCr three-row last strip, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some(4),
+                Some((2, 2)),
+                &[8, 2, 2],
+                "pin: planar YCbCr strip a plane, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8, 16],
+                Some(1),
+                Some(6),
+                Some(4),
+                Some(2),
+                Some(4),
+                Some((2, 2)),
+                &[16, 8, 4, 2, 4, 2, 32, 16],
+                "pin: planar YCbCr extra plane strip sequence, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 16, 16],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some(4),
+                Some((2, 2)),
+                &[16, 8, 8, 4, 8, 4],
+                "pin: planar YCbCr deep chroma strip sequence, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some(2),
+                Some((2, 1)),
+                &[8, 4, 4, 2, 4, 2],
+                "pin: planar YCbCr 2x1 strip sequence, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some(4),
+                Some((2, 2)),
+                &[4, 16],
+                "pin: planar YCbCr strip plane sizes, count not whole planes, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                None,
+                Some(6),
+                Some(3),
+                Some(2),
+                Some(4),
+                Some((2, 2)),
+                &[4, 2, 4, 2, 16, 8],
+                "pin: planar YCbCr strip sequence, no compression stated",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                None,
+                Some(3),
+                Some(2),
+                Some(4),
+                Some((2, 2)),
+                &[4, 2, 4, 2, 16, 8],
+                "pin: planar YCbCr strip sequence, no photometric stated",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                None,
+                Some(4),
+                Some((2, 2)),
+                &[4, 2, 4, 2, 16, 8],
+                "pin: planar YCbCr strip sequence, no planar stated",
+            ),
+            (
+                None,
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some(4),
+                Some((2, 2)),
+                &[4, 2, 4, 2, 16, 8],
+                "pin: planar YCbCr strip sequence, no width stated",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                None,
+                Some((2, 2)),
+                &[4, 2, 4, 2, 16, 8],
+                "pin: planar YCbCr strip sequence, no rows per strip stated",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some(4),
+                None,
+                &[4, 2, 4, 2, 16, 8],
+                "pin: planar YCbCr strip sequence, no subsampling stated",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some(3),
+                Some((2, 2)),
+                &[4, 4, 12, 4, 4, 4],
+                "pin: planar YCbCr rows stating no whole chroma rows, no length",
+            ),
+            (
+                Some(4),
+                Some(6),
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some(4),
+                Some((2, 2)),
+                &[16, 8, 4, 2, 4, 2],
+                "pin: planar YCbCr strip sequence beside stated length",
+            ),
+        ];
+        let hostile: &[Proof344Case] = &[
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some(4),
+                Some((2, 2)),
+                &[4, 2, 4, 2, 16, 8],
+                "planar YCbCr strip planes rotated, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some(4),
+                Some((2, 2)),
+                &[4, 8, 4, 2, 4, 2],
+                "planar YCbCr short strip opening luma plane, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some(4),
+                Some((2, 2)),
+                &[16, 8, 2, 4, 4, 2],
+                "planar YCbCr short strip opening chroma plane, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some(4),
+                Some((2, 2)),
+                &[16, 8, 4, 4, 4, 4],
+                "planar YCbCr chroma last strip past luma rows, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some(4),
+                Some((2, 2)),
+                &[16, 16, 4, 2, 4, 2],
+                "planar YCbCr chroma last strip short of luma rows, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some(4),
+                Some((2, 2)),
+                &[2, 2, 8],
+                "planar YCbCr strip a plane rotated, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8, 16],
+                Some(1),
+                Some(6),
+                Some(4),
+                Some(2),
+                Some(4),
+                Some((2, 2)),
+                &[16, 8, 32, 16, 4, 2, 4, 2],
+                "planar YCbCr extra plane strips early, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8, 16],
+                Some(1),
+                Some(6),
+                Some(4),
+                Some(2),
+                Some(4),
+                Some((2, 2)),
+                &[16, 8, 4, 2, 4, 2, 32, 32],
+                "planar YCbCr extra plane last strip rows differ, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 16, 16],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some(4),
+                Some((2, 2)),
+                &[8, 4, 8, 4, 16, 8],
+                "planar YCbCr deep chroma strip planes rotated, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some(2),
+                Some((2, 1)),
+                &[4, 2, 4, 2, 8, 4],
+                "planar YCbCr 2x1 strip planes rotated, no length",
+            ),
+            (
+                Some(4),
+                None,
+                &[8, 8, 8],
+                Some(1),
+                Some(6),
+                Some(3),
+                Some(2),
+                Some(2),
+                Some((2, 1)),
+                &[8, 4, 4, 4, 4, 2],
+                "planar YCbCr 2x1 chroma last strip rows differ, no length",
+            ),
+        ];
+        proof344_run(pins, hostile, "planar YCbCr strip no-length sequence");
+    }
 }
