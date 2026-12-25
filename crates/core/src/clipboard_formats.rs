@@ -1477,11 +1477,24 @@ fn xml_entity_name_len(s: &str) -> usize {
     len
 }
 
+/// Whether `c` is a legal XML 1.0 character (the `Char`
+/// production): tab, LF, CR, and the ranges excluding the
+/// other C0 controls and the non-characters U+FFFE/U+FFFF.
+fn is_xml_char(c: char) -> bool {
+    matches!(c,
+        '\t' | '\n' | '\r'
+        | '\u{20}'..='\u{d7ff}'
+        | '\u{e000}'..='\u{fffd}'
+        | '\u{10000}'..='\u{10ffff}')
+}
+
 /// A numeric character reference at the start of `tail`
 /// (`&#65;`, `&#x41;`, leading zeros allowed): the character
 /// and bytes consumed. `None` for anything else — no digits, a
-/// sign, a missing `;`, or a value that is not a character —
-/// so the caller keeps the spelling literal.
+/// sign, a missing `;`, or a value that is not a legal XML
+/// character (WFC: Legal Character, so `&#1;` and `&#xFFFE;`
+/// are not references a conforming reader expands) — so the
+/// caller keeps the spelling literal.
 fn parse_char_ref(tail: &str) -> Option<(char, usize)> {
     let after = tail.strip_prefix("&#")?;
     let (hex, digits) = match after.strip_prefix('x') {
@@ -1513,7 +1526,7 @@ fn parse_char_ref(tail: &str) -> Option<(char, usize)> {
     } else {
         significant.parse().ok()?
     };
-    let c = char::from_u32(value)?;
+    let c = char::from_u32(value).filter(|&c| is_xml_char(c))?;
     Some((c, tail.len() - digits.len() + digit_len + 1))
 }
 
@@ -1814,12 +1827,45 @@ fn plist_is_external_entity_def(def: &str) -> bool {
             .starts_with('>')
 }
 
+/// Whether an entity value is well-formed (XML
+/// `EntityValue`): every character is a legal XML `Char`,
+/// `&` appears only as a reference (`&name;` or a character
+/// reference to a legal character), and `%` does not appear
+/// at all — in the value it could only open a
+/// parameter-entity reference, which the internal subset
+/// forbids inside a markup declaration (WFC: PEs in Internal
+/// Subset), so a literal percent sign is spelled `&#37;`
+/// and a literal ampersand `&amp;`/`&#38;`.
+fn plist_entity_value_is_well_formed(value: &str) -> bool {
+    let mut rest = value;
+    while let Some(c) = rest.chars().next() {
+        if !is_xml_char(c) || c == '%' {
+            return false;
+        }
+        if c != '&' {
+            rest = &rest[c.len_utf8()..];
+            continue;
+        }
+        if let Some((_, consumed)) = parse_char_ref(rest) {
+            rest = &rest[consumed..];
+            continue;
+        }
+        let name_len = xml_entity_name_len(&rest[1..]);
+        if name_len == 0 || !rest[1 + name_len..].starts_with(';') {
+            return false;
+        }
+        rest = &rest[1 + name_len + 1..];
+    }
+    true
+}
+
 /// One `<!ENTITY ...>` declaration body (`after` is the text
 /// past `<!ENTITY`, starting with whitespace); stores it in
 /// `entities` when it is a usable general internal entity.
 /// Only a complete declaration binds its name — a malformed
-/// spelling (junk after a quoted value, an incomplete
-/// external definition) declares nothing, so the first valid
+/// spelling (junk after a quoted value, a value that is not
+/// a well-formed `EntityValue`, an incomplete external
+/// definition) declares nothing, so the first valid
 /// declaration of the name after it still counts.
 fn parse_plist_entity_declaration(
     after: &str,
@@ -1855,6 +1901,9 @@ fn parse_plist_entity_declaration(
         .starts_with('>')
     {
         return; // junk after the value: no declaration
+    }
+    if !plist_entity_value_is_well_formed(value) {
+        return; // not an EntityValue: no declaration
     }
     if !seen.insert(name.to_string()) {
         return; // first declaration wins
@@ -3514,6 +3563,72 @@ mod tests {
                 "/srv/4.txt",
                 "&e;/5.txt",
                 "&f;/6.txt",
+            ]),
+            "got {:?}",
+            parsed.paths
+        );
+    }
+
+    #[test]
+    fn seeded_mac_plist_malformed_entity_value_does_not_bind_name() {
+        // An entity value is not free text (XML EntityValue):
+        // `&` may appear only as a reference (`&name;` or a
+        // character reference to a legal XML Char), and `%`
+        // only as a parameter-entity reference — which the
+        // internal subset forbids inside a markup declaration
+        // at all (WFC: PEs in Internal Subset), so a percent
+        // sign must be spelled `&#37;`. A value breaking those
+        // rules (bare `&`/`%`, a `%pe;` reference, a reference
+        // with no `;`, a malformed or illegal character
+        // reference, a raw non-Char control) is no declaration
+        // a conforming reader acts on, so it must not bind the
+        // name or supply the directory prefix: the first valid
+        // declaration after it counts. Legal spellings of the
+        // same characters (`&amp;`, `&#37;`) still expand, and
+        // an illegal character reference spelled directly in
+        // an entry stays literal text, like any other
+        // malformed reference there.
+        let text = "<!DOCTYPE plist [\
+                    <!ENTITY a \"/evil & junk\">\
+                    <!ENTITY a \"/tmp\">\
+                    <!ENTITY b \"/evil%\">\
+                    <!ENTITY b \"/var\">\
+                    <!ENTITY % pe \"/evil\">\
+                    <!ENTITY c \"%pe;\">\
+                    <!ENTITY c \"/opt\">\
+                    <!ENTITY d \"/evil &dir\">\
+                    <!ENTITY d \"/srv\">\
+                    <!ENTITY e \"/evil&#xZZ;\">\
+                    <!ENTITY e \"/home\">\
+                    <!ENTITY f \"/evil&#1;\">\
+                    <!ENTITY f \"/mnt\">\
+                    <!ENTITY g \"/tmp/a&amp;b&#37;c\">\
+                    <!ENTITY h \"/evil\u{1}\">\
+                    <!ENTITY h \"/media\">]>\
+                    <plist version=\"1.0\"><array>\
+                    <string>&a;/1.txt</string>\
+                    <string>&b;/2.txt</string>\
+                    <string>&c;/3.txt</string>\
+                    <string>&d;/4.txt</string>\
+                    <string>&e;/5.txt</string>\
+                    <string>&f;/6.txt</string>\
+                    <string>&g;/7.txt</string>\
+                    <string>&h;/8.txt</string>\
+                    <string>/tmp/&#1;9.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&[
+                "/tmp/1.txt",
+                "/var/2.txt",
+                "/opt/3.txt",
+                "/srv/4.txt",
+                "/home/5.txt",
+                "/mnt/6.txt",
+                "/tmp/a&b%c/7.txt",
+                "/media/8.txt",
+                "/tmp/&#1;9.txt",
             ]),
             "got {:?}",
             parsed.paths
