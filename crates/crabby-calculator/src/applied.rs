@@ -66,7 +66,7 @@ fn mean_of(values: &[f64]) -> f64 {
 // ---------- special functions ----------
 
 /// Precision for the BigFloat log-space kernels below.
-const BIG_PREC: usize = 192;
+pub(crate) const BIG_PREC: usize = 192;
 
 /// ln Gamma(z) in BigFloat for z > 0 (represented f64
 /// input): recurrence shift to z >= 32, Stirling series
@@ -80,20 +80,37 @@ const BIG_PREC: usize = 192;
 /// cancelling ln Gamma values stay far inside the
 /// precision; huge-parameter regimes keep their scaled
 /// Stirling forms.
-fn ln_gamma_big(x: f64) -> Option<crate::leap14::BigFloat> {
-    use crate::leap14::{bigfloat_ln, bigfloat_pi, BigFloat};
+pub(crate) fn ln_gamma_big(x: f64) -> Option<crate::leap14::BigFloat> {
     if !(x > 0.0 && x.is_finite()) {
         return None;
     }
-    let bf = |v: f64| BigFloat::from_f64(v, BIG_PREC);
+    ln_gamma_big_bf(&crate::leap14::BigFloat::from_f64(x, BIG_PREC)?)
+}
+
+/// ln Gamma(z) for a BigFloat z > 0, so callers can form
+/// z = alpha + 1 without the f64 rounding of alpha + 1
+/// (proof28 Gauss-rule mu0).
+pub(crate) fn ln_gamma_big_bf(z0: &crate::leap14::BigFloat) -> Option<crate::leap14::BigFloat> {
+    use crate::leap14::{bigfloat_ln, bigfloat_pi, BigFloat};
+    if z0.signum() <= 0 {
+        return None;
+    }
     let bi = |v: i64| BigFloat::from_i64(v, BIG_PREC);
     let frac = |n: i64, d: i64| -> Option<BigFloat> { bi(n)?.div(&bi(d)?) };
-    let mut z = bf(x)?;
-    let mut log_product = BigFloat::zero(BIG_PREC)?;
+    let mut z = z0.clone();
+    // Accumulate the recurrence product and take one ln
+    // at the end: a bigfloat_ln per shift step dominated
+    // the kernel cost (proof28).
+    let mut product = BigFloat::one(BIG_PREC)?;
     while z.sub(&bi(32)?)?.signum() < 0 {
-        log_product = log_product.add(&bigfloat_ln(&z)?)?;
+        product = product.mul(&z)?;
         z = z.add(&bi(1)?)?;
     }
+    let log_product = if product.cmp_total(&BigFloat::one(BIG_PREC)?) == std::cmp::Ordering::Equal {
+        BigFloat::zero(BIG_PREC)?
+    } else {
+        bigfloat_ln(&product)?
+    };
     // ln Gamma(z) = (z - 1/2) ln z - z + (1/2) ln(2 pi)
     //   + 1/(12z) - 1/(360 z^3) + 1/(1260 z^5)
     //   - 1/(1680 z^7) + 1/(1188 z^9) - 691/(360360 z^11)
@@ -116,10 +133,74 @@ fn ln_gamma_big(x: f64) -> Option<crate::leap14::BigFloat> {
 }
 
 /// ln B(a, b) in BigFloat (see [`ln_gamma_big`]).
-fn ln_beta_big(a: f64, b: f64) -> Option<crate::leap14::BigFloat> {
+pub(crate) fn ln_beta_big(a: f64, b: f64) -> Option<crate::leap14::BigFloat> {
     ln_gamma_big(a)?
         .add(&ln_gamma_big(b)?)?
         .sub(&ln_gamma_big(a + b)?)
+}
+
+/// ln Gamma(z) in double-double for z > 0 (DD input, so
+/// z = alpha + 1 stays exact): recurrence product to
+/// z >= 32, Stirling through z^-11, all DD. Same
+/// cancellation removal as [`ln_gamma_big`] at a
+/// fraction of the cost, for hot paths (PMFs, PDFs,
+/// Gauss-rule mu0) where the BigFloat kernel's ~60 ms
+/// debug-build cost is untenable (proof28). DD's ~106
+/// bits absorb the ~1e7-magnitude cancelling terms at
+/// z = 1e6 (and ~1e11 at z = 4e9) with orders of
+/// magnitude to spare.
+pub(crate) fn ln_gamma_dd(z0: crate::numeric::Dd) -> crate::numeric::Dd {
+    use crate::numeric::Dd;
+    let mut z = z0;
+    let mut product = Dd::from(1.0);
+    while z.hi < 32.0 {
+        product = product.mul(z);
+        z = z.add(Dd::from(1.0));
+    }
+    let inv = Dd::from(1.0).div(z);
+    let inv2 = inv.mul(inv);
+    // 1/(12z) - 1/(360 z^3) + 1/(1260 z^5) - 1/(1680 z^7)
+    // + 1/(1188 z^9) - 691/(360360 z^11)
+    let corr = inv.mul(
+        Dd::from(1.0 / 12.0).add(inv2.mul(Dd::from(-1.0 / 360.0).add(inv2.mul(
+            Dd::from(1.0 / 1260.0).add(inv2.mul(Dd::from(-1.0 / 1680.0).add(
+                inv2.mul(Dd::from(1.0 / 1188.0).add(inv2.mul(Dd::from(-691.0 / 360_360.0)))),
+            ))),
+        )))),
+    );
+    // (1/2) ln(2 pi) in DD.
+    let half_ln_two_pi = Dd {
+        hi: 0.918_938_533_204_672_7,
+        lo: -3.878_294_158_067_241_6e-17,
+    };
+    let log_product = if product.hi == 1.0 && product.lo == 0.0 {
+        Dd::from(0.0)
+    } else {
+        product.ln()
+    };
+    z.sub(Dd::from(0.5))
+        .mul(z.ln())
+        .sub(z)
+        .add(half_ln_two_pi)
+        .add(corr)
+        .sub(log_product)
+}
+
+/// ln B(a, b) in double-double (see [`ln_gamma_dd`]).
+pub(crate) fn ln_beta_dd(a: f64, b: f64) -> crate::numeric::Dd {
+    use crate::numeric::Dd;
+    ln_gamma_dd(Dd::from(a))
+        .add(ln_gamma_dd(Dd::from(b)))
+        .sub(ln_gamma_dd(Dd::from(a).add(Dd::from(b))))
+}
+
+/// ln C(n, k) in double-double for integer-valued f64
+/// arguments, via ln B(k+1, n-k+1) + ln(n+1).
+pub(crate) fn ln_choose_dd(n: f64, k: f64) -> crate::numeric::Dd {
+    use crate::numeric::Dd;
+    ln_beta_dd(k + 1.0, n - k + 1.0)
+        .neg()
+        .sub(Dd::from(n + 1.0).ln())
 }
 
 /// Digamma psi(x) = d/dx ln Gamma(x). Poles at non-positive
@@ -1263,6 +1344,25 @@ pub fn beta_pdf(x: f64, a: f64, b: f64) -> Option<f64> {
             0.0
         });
     }
+    // Moderate shapes: log density in double-double. The
+    // f64 forms below still cancelled when one shape was
+    // below the Stirling switch or the log itself was
+    // large (beta_pdf(0.99, 500, 5) was 4e-15 relative
+    // off, proof28); 1-x is formed in DD so
+    // (b-1) ln(1-x) keeps full precision at small x.
+    if a <= 1e6 && b <= 1e6 {
+        use crate::numeric::Dd;
+        let ln = Dd::from(a)
+            .sub(Dd::from(1.0))
+            .mul(Dd::from(x).ln())
+            .add(
+                Dd::from(b)
+                    .sub(Dd::from(1.0))
+                    .mul(Dd::from(1.0).sub(Dd::from(x)).ln()),
+            )
+            .sub(ln_beta_dd(a, b));
+        return fin(ln.exp());
+    }
     // Engage at 16, not 32: below the old switch the
     // lgamma difference cancelled (beta_pdf(0.5,31,31)
     // 4.7e-14 relative off, f_pdf(1,62,62) 5.1e-14,
@@ -1362,6 +1462,21 @@ pub fn gamma_pdf(x: f64, shape: f64, scale: f64) -> Option<f64> {
         } else {
             0.0
         });
+    }
+    // Moderate shape: log density in double-double
+    // (proof28: the combined Stirling form's
+    // shape*bracket term put gamma_pdf(1000, 450, 2)
+    // 1.9e-14 relative off, and below the switch the
+    // lgamma form cancels likewise).
+    if shape <= 1e6 {
+        use crate::numeric::Dd;
+        let ln = Dd::from(shape)
+            .sub(Dd::from(1.0))
+            .mul(Dd::from(x).ln())
+            .sub(Dd::from(x).div(Dd::from(scale)))
+            .sub(ln_gamma_dd(Dd::from(shape)))
+            .sub(Dd::from(shape).mul(Dd::from(scale).ln()));
+        return fin(ln.exp());
     }
     if shape >= 16.0 {
         // Stirling form: lgamma(1e308) overflowed before the
@@ -1639,6 +1754,27 @@ pub fn f_pdf(x: f64, d1: f64, d2: f64) -> Option<f64> {
         // underflows to 0 (ln f ~ ln a as a -> 0).
         return Some(0.0);
     }
+    // Moderate df: log density in double-double with y
+    // and 1-y formed there (proof28: f_pdf(10, 2, 500)
+    // was 6.2e-15 relative off through the f64 ln_beta
+    // form).
+    if a <= 1e6 && b <= 1e6 {
+        use crate::numeric::Dd;
+        let d1x = Dd::from(d1).mul(Dd::from(x));
+        let den = d1x.add(Dd::from(d2));
+        let y = d1x.div(den);
+        let one_my = Dd::from(d2).div(den);
+        if den.hi.is_finite() && y.hi > 0.0 && one_my.hi > 0.0 {
+            let ln = ln_beta_dd(a, b)
+                .neg()
+                .add(Dd::from(a).mul(y.ln()))
+                .add(Dd::from(b).mul(one_my.ln()))
+                .sub(Dd::from(x).ln());
+            return fin(ln.exp());
+        }
+        // d1*x overflowed/underflowed the DD range: the
+        // scaled forms below handle those regimes.
+    }
     // With y = d1 x / (d1 x + d2) ~ Beta(a, b) and
     // logit y = logit(a/(a+b)) + ln x:
     //   ln f = -ln B(a,b) + a ln y + b ln(1-y) - ln x.
@@ -1910,9 +2046,18 @@ pub fn pareto_cdf(x: f64, xm: f64, alpha: f64) -> Option<f64> {
     if x < xm {
         return Some(0.0);
     }
-    // -expm1(alpha * ln(xm/x)) with ln1p: the direct form
-    // cancelled near x = xm.
-    fin(-(alpha * ((xm - x) / x).ln_1p()).exp_m1())
+    // -expm1(alpha * ln(xm/x)): ln1p((xm-x)/x) near xm
+    // (the direct form cancelled there), but far from xm
+    // the ln1p argument sits near -1 where its rounding
+    // is amplified by x/xm (CDF(1e8, 1, 1/2) was 2.5e-13
+    // relative off, proof28), so use ln(xm) - ln(x) there
+    // (the same split pareto_pdf already used).
+    let ln_ratio = if xm > 0.5 * x {
+        ((xm - x) / x).ln_1p()
+    } else {
+        xm.ln() - x.ln()
+    };
+    fin(-(alpha * ln_ratio).exp_m1())
 }
 
 pub fn pareto_quantile(p: f64, xm: f64, alpha: f64) -> Option<f64> {

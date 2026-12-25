@@ -1481,6 +1481,109 @@ pub fn carlson_rf(x: f64, y: f64, z: f64) -> Option<f64> {
     .to_f64()
 }
 
+/// Carlson RF and RD together by duplication in
+/// double-double, for prescaled arguments in `[0, ~1]`
+/// (see [`carlson_big_scaled`]).
+fn carlson_rf_rd_dd(x: f64, y: f64, z: f64) -> Option<(crate::numeric::Dd, crate::numeric::Dd)> {
+    use crate::numeric::Dd;
+    let (mut x, mut y, mut z) = (Dd::from(x), Dd::from(y), Dd::from(z));
+    let mut sum = Dd::from(0.0);
+    let mut factor = Dd::from(1.0);
+    for _ in 0..1200 {
+        let (sx, sy, sz) = (x.sqrt(), y.sqrt(), z.sqrt());
+        let lambda = sx.mul(sy).add(sy.mul(sz)).add(sz.mul(sx));
+        sum = sum.add(factor.div(sz.mul(z.add(lambda))));
+        factor = factor.mul_f64(0.25);
+        x = x.add(lambda).mul_f64(0.25);
+        y = y.add(lambda).mul_f64(0.25);
+        z = z.add(lambda).mul_f64(0.25);
+        let mu_rf = x.add(y).add(z).div_f64(3.0);
+        let mu_rd = x.add(y).add(z.mul_f64(3.0)).div_f64(5.0);
+        if mu_rf.hi == 0.0 || mu_rd.hi == 0.0 {
+            return None;
+        }
+        let dev = [x, y, z]
+            .iter()
+            .map(|v| mu_rf.sub(*v).div(mu_rf).hi.abs())
+            .fold(0.0f64, f64::max);
+        if dev < 1e-28 {
+            let rf = Dd::from(1.0).div(mu_rf.sqrt());
+            let rd = sum.mul_f64(3.0).add(factor.div(mu_rd.mul(mu_rd.sqrt())));
+            return Some((rf, rd));
+        }
+    }
+    None
+}
+
+/// Carlson RF/RD in BigFloat for scaled arguments whose
+/// exponent spread fits the f64 range after an exact
+/// power-of-four prescale (RF is homogeneous of degree
+/// -1/2, RD of degree -3/2). The scaled-f64 duplication
+/// below rounds at every step, and with arguments
+/// spanning many orders of magnitude the iteration count
+/// grows enough to drift: elliptic_f(pi/2, 0.999999),
+/// whose RF argument cos^2 is ~3.7e-33 next to 1e-6 and
+/// 1, was 1.5e-14 relative off (proof28). Wider spreads
+/// keep the scaled-f64 path.
+fn carlson_big_scaled(
+    x: crate::numeric::ScaledFloat,
+    y: crate::numeric::ScaledFloat,
+    z: crate::numeric::ScaledFloat,
+    rd: bool,
+) -> Option<crate::numeric::ScaledFloat> {
+    use crate::numeric::ScaledFloat;
+    let args = [x, y, z];
+    let exps: Vec<i64> = args
+        .iter()
+        .filter(|v| !v.is_zero())
+        .map(|v| v.exponent())
+        .collect();
+    let max_e = *exps.iter().max()?;
+    let min_e = *exps.iter().min()?;
+    if max_e - min_e > 900 {
+        return None;
+    }
+    // Double-double duplication for moderate spreads
+    // (the BigFloat path below costs ~10 ms per call in
+    // a debug build, proof28); DD's exponent range is
+    // f64's, so wider spreads keep BigFloat.
+    if max_e - min_e <= 500 {
+        let shift = -2 * max_e.div_euclid(2);
+        let scaled: Vec<f64> = args
+            .iter()
+            .map(|v| v.shifted(shift).to_f64())
+            .collect::<Option<Vec<f64>>>()?;
+        if scaled.iter().all(|v| v.is_finite()) {
+            if let Some((rf, rd_val)) = carlson_rf_rd_dd(scaled[0], scaled[1], scaled[2]) {
+                let value = if rd { rd_val } else { rf };
+                let result_shift = if rd { 3 * shift / 2 } else { shift / 2 };
+                return Some(
+                    ScaledFloat::from_f64(value.hi)
+                        .add(ScaledFloat::from_f64(value.lo))
+                        .shifted(result_shift),
+                );
+            }
+        }
+    }
+    // Even shift bringing the largest argument to ~1.
+    let shift = -2 * max_e.div_euclid(2);
+    let scaled: Vec<f64> = args
+        .iter()
+        .map(|v| v.shifted(shift).to_f64())
+        .collect::<Option<Vec<f64>>>()?;
+    if scaled.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let (rf, rd_val) = carlson_rf_rd_big(scaled[0], scaled[1], scaled[2])?;
+    let value = if rd { rd_val } else { rf };
+    let (mantissa, exponent) = value.frexp_pair();
+    if mantissa == 0.0 {
+        return None;
+    }
+    let result_shift = if rd { 3 * shift / 2 } else { shift / 2 };
+    Some(ScaledFloat::from_f64(mantissa).shifted(exponent as i64 + result_shift))
+}
+
 /// Scaled-argument RF: elliptic integrals at negative `m`
 /// need arguments like `1 - m = 1e308 + 1` and products
 /// that overflow/underflow f64 while the result is
@@ -1497,6 +1600,9 @@ fn carlson_rf_scaled(
     let zeros = [x, y, z].iter().filter(|v| v.is_zero()).count();
     if zeros > 1 {
         return None;
+    }
+    if let Some(v) = carlson_big_scaled(x, y, z, false) {
+        return Some(v);
     }
     let (mut x, mut y, mut z) = (x, y, z);
     for _ in 0..200 {
@@ -1548,6 +1654,9 @@ fn carlson_rd_scaled(
     if x.is_zero() && y.is_zero() {
         return None;
     }
+    if let Some(v) = carlson_big_scaled(x, y, z, true) {
+        return Some(v);
+    }
     let (mut x, mut y, mut z) = (x, y, z);
     let mut sum = ScaledFloat::zero();
     let mut factor = ScaledFloat::from_f64(1.0);
@@ -1593,7 +1702,7 @@ fn carlson_rf_rd_big(
     let mut sum = BigFloat::zero(prec)?;
     let mut factor = BigFloat::one(prec)?;
     let quarter = bf(0.25)?;
-    for _ in 0..200 {
+    for _ in 0..1200 {
         let (sx, sy, sz) = (x.sqrt()?, y.sqrt()?, z.sqrt()?);
         let lambda = sx.mul(&sy)?.add(&sy.mul(&sz)?)?.add(&sz.mul(&sx)?)?;
         sum = sum.add(&factor.div(&sz.mul(&z.add(&lambda)?)?)?)?;
@@ -1697,7 +1806,22 @@ fn elliptic_reduce(phi: f64) -> Option<(crate::leap14::BigFloat, usize, f64, f64
     } else {
         q.round_to(int_bits as usize, FloatRounding::NearestEven)?
     };
-    let reduced_bf = phi_bf.sub(&periods.mul(&pi)?)?;
+    let mut periods = periods;
+    let mut reduced_bf = phi_bf.sub(&periods.mul(&pi)?)?;
+    // Rounding q through f64 can pick the wrong period
+    // when phi/pi sits just below a half-integer (phi =
+    // represented pi/2: q rounds to 0.5 in f64, then to
+    // 1), leaving |reduced| just past pi/2 where the
+    // sin*RF formula no longer represents F(reduced)
+    // (proof28: elliptic_f(pi/2, 0.999999) was 1.5e-14
+    // relative off through the 2K - RF assembly). Step
+    // the period back toward zero so |reduced| <= pi/2.
+    let half_pi = pi.div(&BigFloat::from_i64(2, prec)?)?;
+    if reduced_bf.abs().cmp_total(&half_pi) == std::cmp::Ordering::Greater {
+        let step = BigFloat::from_i64(reduced_bf.signum() as i64, prec)?;
+        periods = periods.add(&step)?;
+        reduced_bf = phi_bf.sub(&periods.mul(&pi)?)?;
+    }
     let reduced = reduced_bf.to_f64()?;
     let (s, c2) = if reduced.abs() > 0.7 {
         // delta = pi/2 - |reduced| in [0, pi/4].

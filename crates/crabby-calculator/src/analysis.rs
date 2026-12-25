@@ -1184,11 +1184,29 @@ pub fn normal_cdf(z: f64) -> f64 {
     if z.is_nan() {
         return f64::NAN;
     }
-    let x = z / std::f64::consts::SQRT_2;
-    let cdf = if x >= 0.0 {
-        1.0 - 0.5 * erfc_nonneg(x)
+    normal_cdf_dd(crate::numeric::Dd::from(z))
+}
+
+/// [`normal_cdf`] at a double-double z, for callers whose
+/// z is a computed quantity (lognormal ln x) whose f64
+/// rounding the tail would amplify (proof28).
+fn normal_cdf_dd(z: crate::numeric::Dd) -> f64 {
+    if z.hi == f64::INFINITY {
+        return 1.0;
+    }
+    if z.hi == f64::NEG_INFINITY {
+        return 0.0;
+    }
+    // x = z/sqrt(2) in double-double: the f64 quotient's
+    // rounding is amplified by d ln erfc/dx ~ -2x in the
+    // tail (normal_cdf(-10) was 9.2e-15 relative off,
+    // proof28).
+    use crate::numeric::Dd;
+    let x = z.div(Dd::from(2.0).sqrt());
+    let cdf = if x.hi >= 0.0 {
+        1.0 - 0.5 * erfc_nonneg_dd(x)
     } else {
-        0.5 * erfc_nonneg(-x)
+        0.5 * erfc_nonneg_dd(x.neg())
     };
     cdf.clamp(0.0, 1.0)
 }
@@ -1198,7 +1216,8 @@ pub fn normal_cdf(z: f64) -> f64 {
 /// gamma `Q(1/2, x^2)` above it (same algorithm as the
 /// engine's erf/erfc, which keeps full relative accuracy
 /// far into the tail).
-fn erfc_nonneg(x: f64) -> f64 {
+fn erfc_nonneg_dd(xd: crate::numeric::Dd) -> f64 {
+    let x = xd.value();
     if x <= 1.5 {
         // erf Taylor series with Neumaier compensation.
         let mut term = x;
@@ -1223,37 +1242,46 @@ fn erfc_nonneg(x: f64) -> f64 {
     if x > 30.0 {
         return 0.0;
     }
-    let big_x = x * x;
+    // Lentz continued fraction in double-double
+    // (proof28: the f64 form with a delta-1 < 1e-16 stop
+    // put normal_cdf(-10) 9.2e-15 relative off; x^2, the
+    // coefficients and sqrt(pi) are all exact/DD here).
+    use crate::numeric::Dd;
+    let big_x = xd.mul(xd);
     const TINY: f64 = 1e-300;
-    let mut b = big_x + 0.5;
-    let mut c = 1.0 / TINY;
-    let mut d = 1.0 / b;
+    let mut b = big_x.add(Dd::from(0.5));
+    let mut c = Dd::from(1.0 / TINY);
+    let mut d = Dd::from(1.0).div(b);
     let mut h = d;
     for i in 1..=1000u32 {
         let i = i as f64;
         let an = -i * (i - 0.5);
-        b += 2.0;
-        d = an * d + b;
-        if d.abs() < TINY {
-            d = TINY;
+        b = b.add(Dd::from(2.0));
+        d = d.mul_f64(an).add(b);
+        if d.hi.abs() < TINY {
+            d = Dd::from(TINY);
         }
-        c = b + an / c;
-        if c.abs() < TINY {
-            c = TINY;
+        c = b.add(Dd::from(an).div(c));
+        if c.hi.abs() < TINY {
+            c = Dd::from(TINY);
         }
-        d = 1.0 / d;
-        let delta = d * c;
-        h *= delta;
-        if (delta - 1.0).abs() < 1e-16 {
+        d = Dd::from(1.0).div(d);
+        let delta = d.mul(c);
+        h = h.mul(delta);
+        if delta.sub(Dd::from(1.0)).hi.abs() < 1e-30 {
             break;
         }
     }
-    let residual = x.mul_add(x, -big_x);
-    let coeff = x / std::f64::consts::PI.sqrt() * h * (1.0 - residual);
-    if big_x > 600.0 {
-        (-big_x + 700.0).exp() * coeff * (-700.0f64).exp()
+    let pi_dd = Dd {
+        hi: std::f64::consts::PI,
+        lo: 1.224_646_799_147_353_2e-16,
+    };
+    let coeff = xd.div(pi_dd.sqrt()).mul(h).value();
+    // exp(-x^2) with the DD residual: exp(-hi) * (1 - lo).
+    if big_x.hi > 600.0 {
+        (-big_x.hi + 700.0).exp() * coeff * (-700.0f64).exp() * (1.0 - big_x.lo)
     } else {
-        (-big_x).exp() * coeff
+        (-big_x.hi).exp() * coeff * (1.0 - big_x.lo)
     }
 }
 
@@ -1315,6 +1343,17 @@ fn ln_binomial_pmf(n: u32, k: u32, p: f64) -> Option<f64> {
 pub fn binomial_pmf(n: u32, k: u32, p: f64) -> Option<f64> {
     if k > n || !(0.0..=1.0).contains(&p) {
         return None;
+    }
+    if p > 0.0 && p < 1.0 && k.min(n - k) < 32 && k != 0 && k != n {
+        // Small cell: ln C(n, k) + k ln p + (n-k) ln(1-p)
+        // in double-double (proof28: the f64 ln_beta
+        // form's ~n-magnitude terms capped accuracy at
+        // large n, as in hypergeometric_pmf).
+        use crate::numeric::Dd;
+        let ln = crate::applied::ln_choose_dd(n as f64, k as f64)
+            .add(Dd::from(k as f64).mul(Dd::from(p).ln()))
+            .add(Dd::from((n - k) as f64).mul(Dd::from(1.0).sub(Dd::from(p)).ln()));
+        return Some(ln.exp().clamp(0.0, 1.0));
     }
     if p > 0.0 && p < 1.0 && (n > MAX_BINOMIAL_N || k.min(n - k) >= 32) {
         // KL/Stirling form: the log-coefficient sum below
@@ -2297,13 +2336,19 @@ pub fn negative_binomial_pmf(k: u32, r: u32, p: f64) -> Option<f64> {
     // route below the caps cancelled ~k ln k terms at the
     // mode (1.1e-11 relative off at k = r = 50000,
     // proof26).
+    if k.min(r) < 32 {
+        // C(k+r-1, k) = 1 / ((k+r) B(r, k+1)), in
+        // double-double (proof28 ln_beta cancellation).
+        use crate::numeric::Dd;
+        let ln = crate::applied::ln_beta_dd(rf, kf + 1.0)
+            .neg()
+            .sub(Dd::from(kf + rf).ln())
+            .add(Dd::from(rf).mul(Dd::from(p).ln()))
+            .add(Dd::from(kf).mul(Dd::from(1.0).sub(Dd::from(p)).ln()));
+        return Some(ln.exp().clamp(0.0, 1.0));
+    }
     let ln_pmf = {
-        if k.min(r) < 32 {
-            // C(k+r-1, k) = 1 / ((k+r) B(r, k+1)).
-            -crate::applied::ln_beta(rf, kf + 1.0)? - (kf + rf).ln()
-                + rf * p.ln()
-                + kf * (-p).ln_1p()
-        } else {
+        {
             // KL form over N = k+r-1 trials (see
             // ln_binomial_pmf): ln pmf = -N KL(k/N || 1-p)
             // - (1/2) ln(2 pi N q (1-q)) + corr + ln p.
@@ -2379,14 +2424,21 @@ pub fn hypergeometric_pmf(k: u32, population: u32, successes: u32, draws: u32) -
             let ln = -kl + pref(sf, kf) + pref(nf - sf, df - kf) - pref(nf, df);
             return Some(ln.exp().clamp(0.0, 1.0));
         }
-        let ln_choose_beta = |n: u32, kk: u32| -> Option<f64> {
-            Some(
-                -crate::applied::ln_beta(kk as f64 + 1.0, (n - kk) as f64 + 1.0)?
-                    - (n as f64 + 1.0).ln(),
-            )
-        };
-        let ln = ln_choose_beta(successes, k)? + ln_choose_beta(population - successes, draws - k)?
-            - ln_choose_beta(population, draws)?;
+        // Small cell: ln C through double-double ln B.
+        // The f64 ln_beta Stirling forms carry
+        // ~population-magnitude terms whose spacing put
+        // PMF(0) at population 1e5 ~1e-11 relative off,
+        // and the CDF seeded from it inherited the error
+        // (proof28).
+        let ln = crate::applied::ln_choose_dd(successes as f64, k as f64)
+            .add(crate::applied::ln_choose_dd(
+                (population - successes) as f64,
+                (draws - k) as f64,
+            ))
+            .sub(crate::applied::ln_choose_dd(
+                population as f64,
+                draws as f64,
+            ));
         Some(ln.exp().clamp(0.0, 1.0))
     }
 }
@@ -2406,12 +2458,19 @@ pub fn hypergeometric_cdf(k: u32, population: u32, successes: u32, draws: u32) -
         return Some(1.0);
     }
     // Recurrence P(X = i+1) / P(X = i) =
-    // ((successes - i)(draws - i)) / ((i + 1)(population - successes - draws + i + 1)).
-    let ratio = |i: u32| -> f64 {
+    // ((successes - i)(draws - i)) / ((i + 1)(population - successes - draws + i + 1)),
+    // in double-double with DD term/total: the f64
+    // recurrence and naive sum over ~500 steps put
+    // CDF(490) at population 50000 3.7e-12 relative off
+    // even with an accurate seed term (proof28).
+    use crate::numeric::Dd;
+    let ratio = |i: u32| -> Dd {
         // Denominator term in i64: population - successes -
         // draws is negative when lo > 0, before i compensates.
         let denom_tail = population as i64 - successes as i64 - draws as i64 + i as i64 + 1;
-        ((successes - i) as f64 * (draws - i) as f64) / ((i + 1) as f64 * denom_tail as f64)
+        Dd::from((successes - i) as f64)
+            .mul_f64((draws - i) as f64)
+            .div(Dd::from((i + 1) as f64).mul_f64(denom_tail as f64))
     };
     if population > MAX_DISTRIBUTION_N {
         // Walk from k toward the nearer tail, truncating
@@ -2420,51 +2479,51 @@ pub fn hypergeometric_cdf(k: u32, population: u32, successes: u32, draws: u32) -
         // decay Gaussianly with sd <= sqrt(population)/2.
         let mode = (((draws as u64 + 1) * (successes as u64 + 1)) / (population as u64 + 2)) as u32;
         if k < mode {
-            let mut term = hypergeometric_pmf(k, population, successes, draws)?;
+            let mut term = Dd::from(hypergeometric_pmf(k, population, successes, draws)?);
             let mut total = term;
             let mut i = k;
             while i > lo {
                 // P(X=i-1)/P(X=i) = 1/ratio(i-1).
-                let down = 1.0 / ratio(i - 1);
-                term *= down;
-                total += term;
+                let down = Dd::from(1.0).div(ratio(i - 1));
+                term = term.mul(down);
+                total = total.add(term);
                 i -= 1;
-                if down < 1.0 && term * down / (1.0 - down) < 1e-17 {
+                if down.hi < 1.0 && term.hi * down.hi / (1.0 - down.hi) < 1e-18 {
                     break;
                 }
             }
-            return Some(total.clamp(0.0, 1.0));
+            return Some(total.value().clamp(0.0, 1.0));
         }
-        let mut term = hypergeometric_pmf(k + 1, population, successes, draws)?;
+        let mut term = Dd::from(hypergeometric_pmf(k + 1, population, successes, draws)?);
         let mut tail = term;
         let mut i = k + 1;
         while i < hi {
             let up = ratio(i);
-            term *= up;
-            tail += term;
+            term = term.mul(up);
+            tail = tail.add(term);
             i += 1;
-            if up < 1.0 && term * up / (1.0 - up) < 1e-17 {
+            if up.hi < 1.0 && term.hi * up.hi / (1.0 - up.hi) < 1e-18 {
                 break;
             }
         }
-        return Some((1.0 - tail).clamp(0.0, 1.0));
+        return Some(Dd::from(1.0).sub(tail).value().clamp(0.0, 1.0));
     }
     if k - lo <= hi - k {
-        let mut term = hypergeometric_pmf(lo, population, successes, draws)?;
+        let mut term = Dd::from(hypergeometric_pmf(lo, population, successes, draws)?);
         let mut total = term;
         for i in lo..k {
-            term *= ratio(i);
-            total += term;
+            term = term.mul(ratio(i));
+            total = total.add(term);
         }
-        Some(total.clamp(0.0, 1.0))
+        Some(total.value().clamp(0.0, 1.0))
     } else {
-        let mut term = hypergeometric_pmf(k + 1, population, successes, draws)?;
+        let mut term = Dd::from(hypergeometric_pmf(k + 1, population, successes, draws)?);
         let mut tail = term;
         for i in (k + 1)..hi {
-            term *= ratio(i);
-            tail += term;
+            term = term.mul(ratio(i));
+            tail = tail.add(term);
         }
-        Some((1.0 - tail).clamp(0.0, 1.0))
+        Some(Dd::from(1.0).sub(tail).value().clamp(0.0, 1.0))
     }
 }
 
@@ -2490,26 +2549,15 @@ pub fn lognormal_cdf(x: f64, mu: f64, sigma: f64) -> Option<f64> {
     if x <= 0.0 {
         return Some(0.0);
     }
-    let diff = x.ln() - mu;
-    // Cancellation regime: ln(x) and mu are large and nearly
-    // equal, so the f64 spacing of ln(x) (~1.4e-14 at
-    // mu = 100) swamps a tiny sigma's z (proof20). Recompute
-    // ln(x) - mu in BigFloat arithmetic there; elsewhere the
-    // f64 difference is already relatively accurate.
-    let scale = x.ln().abs().max(mu.abs());
-    if diff.abs() <= 0.01 * scale && scale > 1.0 {
-        use crate::leap14::{bigfloat_ln, BigFloat};
-        let prec = 320;
-        if let Some(z) = (|| {
-            let ln_x = bigfloat_ln(&BigFloat::from_f64(x, prec)?)?;
-            ln_x.sub(&BigFloat::from_f64(mu, prec)?)?
-                .div(&BigFloat::from_f64(sigma, prec)?)?
-                .to_f64()
-        })() {
-            return Some(normal_cdf(z));
-        }
-    }
-    Some(normal_cdf(diff / sigma))
+    // z = (ln x - mu)/sigma in double-double, carried
+    // into the normal CDF as DD: the f64 spacing of ln x
+    // (~1.8e-15 at ln x = -18.4) is amplified by |z| in
+    // the tail (lognormal_cdf(1e-8, 0, 1) was 3.3e-14
+    // relative off, proof28), and the same spacing
+    // swamps a tiny sigma when ln x ~ mu (proof20).
+    use crate::numeric::Dd;
+    let z = Dd::from(x).ln().sub(Dd::from(mu)).div(Dd::from(sigma));
+    Some(normal_cdf_dd(z))
 }
 
 /// Weibull CDF with shape `k` > 0 and scale `lambda` > 0:

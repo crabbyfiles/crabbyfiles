@@ -434,6 +434,170 @@ fn widen_up(v: f64, steps: u32) -> f64 {
     v
 }
 
+// ---------- double-double arithmetic ----------
+
+/// Double-double (two-f64, ~106-bit) arithmetic for
+/// recurrences and continued fractions whose f64 form
+/// cancels: orthogonal-polynomial three-term recurrences
+/// near `x = +-1`, the erfc continued fraction in the
+/// normal tail, and the Gauss-rule Newton polish all
+/// carried 1e-14-level relative error in plain f64
+/// (proof28). Inputs are represented f64 values (exact in
+/// DD); coefficients that are small integers or rationals
+/// are formed in DD so their rounding does not re-enter.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Dd {
+    pub hi: f64,
+    pub lo: f64,
+}
+
+impl Dd {
+    pub(crate) fn from(v: f64) -> Dd {
+        Dd { hi: v, lo: 0.0 }
+    }
+    pub(crate) fn norm(hi: f64, lo: f64) -> Dd {
+        let s = hi + lo;
+        Dd {
+            hi: s,
+            lo: lo - (s - hi),
+        }
+    }
+    pub(crate) fn value(self) -> f64 {
+        self.hi + self.lo
+    }
+    pub(crate) fn is_finite(self) -> bool {
+        self.hi.is_finite() && self.lo.is_finite()
+    }
+    pub(crate) fn neg(self) -> Dd {
+        Dd {
+            hi: -self.hi,
+            lo: -self.lo,
+        }
+    }
+    pub(crate) fn add(self, other: Dd) -> Dd {
+        let s = self.hi + other.hi;
+        let bb = s - self.hi;
+        let err = (self.hi - (s - bb)) + (other.hi - bb) + self.lo + other.lo;
+        Dd::norm(s, err)
+    }
+    pub(crate) fn sub(self, other: Dd) -> Dd {
+        self.add(other.neg())
+    }
+    pub(crate) fn mul(self, other: Dd) -> Dd {
+        let p = self.hi * other.hi;
+        let err = self.hi.mul_add(other.hi, -p) + self.hi * other.lo + self.lo * other.hi;
+        Dd::norm(p, err)
+    }
+    pub(crate) fn mul_f64(self, b: f64) -> Dd {
+        let p = self.hi * b;
+        let err = self.hi.mul_add(b, -p) + self.lo * b;
+        Dd::norm(p, err)
+    }
+    pub(crate) fn div(self, other: Dd) -> Dd {
+        let q1 = self.hi / other.hi;
+        let r = self.sub(other.mul_f64(q1));
+        Dd::norm(q1, r.hi / other.hi)
+    }
+    pub(crate) fn div_f64(self, b: f64) -> Dd {
+        let q1 = self.hi / b;
+        let r = (-q1).mul_add(b, self.hi) + self.lo;
+        Dd::norm(q1, r / b)
+    }
+    /// Square root by one Newton step from the f64 root;
+    /// `self` must be non-negative.
+    pub(crate) fn sqrt(self) -> Dd {
+        if self.hi == 0.0 {
+            return Dd::from(0.0);
+        }
+        let r = Dd::from(self.hi.sqrt());
+        // r' = r + (self - r^2) / (2r)
+        let resid = self.sub(r.mul(r));
+        r.add(resid.div(r.mul_f64(2.0)))
+    }
+    /// Natural log for `self > 0` by argument reduction
+    /// `x = f * 2^k`, `f in [1, 2)`, and the atanh series
+    /// `ln f = 2 (z + z^3/3 + ...)`, `z = (f-1)/(f+1)`,
+    /// all in DD. The BigFloat log-space kernels cost
+    /// ~60 ms per call in a debug build (proof28), which
+    /// is untenable on hot paths like PMFs/PDFs; DD keeps
+    /// ~106 bits, far past the cancellation those paths
+    /// need to absorb.
+    pub(crate) fn ln(self) -> Dd {
+        // ln 2 in DD.
+        let ln2 = Dd {
+            hi: std::f64::consts::LN_2,
+            lo: 2.319_046_813_846_3e-17,
+        };
+        if self.hi < f64::MIN_POSITIVE {
+            // Subnormal (or zero, which callers exclude):
+            // scale into the normal range first.
+            return Dd {
+                hi: self.hi * 1.844_674_407_370_955_2e19, // 2^64
+                lo: self.lo * 1.844_674_407_370_955_2e19,
+            }
+            .ln()
+            .sub(ln2.mul_f64(64.0));
+        }
+        let bits = self.hi.to_bits();
+        let exp = ((bits >> 52) & 0x7ff) as i64 - 1023;
+        // f = hi with exponent field set to 0 (f in [1,2)),
+        // plus the lo part scaled by the same power of two.
+        let f_hi = f64::from_bits((bits & !(0x7ff_u64 << 52)) | (1023_u64 << 52));
+        let scale = f64::from_bits(((1023 - exp) as u64) << 52);
+        let f = Dd {
+            hi: f_hi,
+            lo: self.lo * scale,
+        };
+        let z = f.sub(Dd::from(1.0)).div(f.add(Dd::from(1.0)));
+        let z2 = z.mul(z);
+        let mut term = z;
+        let mut sum = z;
+        for k in 1..60usize {
+            term = term.mul(z2);
+            let add = term.div_f64((2 * k + 1) as f64);
+            sum = sum.add(add);
+            if add.hi.abs() < 1e-36 {
+                break;
+            }
+        }
+        sum.mul_f64(2.0).add(ln2.mul_f64(exp as f64))
+    }
+    /// `exp(self)` as f64 with honest underflow to 0:
+    /// `exp(hi) * (1 + lo)`, accurate because `lo` is at
+    /// most half an ulp of `hi`.
+    pub(crate) fn exp(self) -> f64 {
+        if self.hi < -745.0 {
+            return 0.0;
+        }
+        self.hi.exp() * (1.0 + self.lo)
+    }
+    /// `sin`/`cos` for `|self| <= pi` by Taylor series in
+    /// DD (the f64 argument/phase rounding alone cost
+    /// ~1e-15 in spherical harmonics, proof28).
+    pub(crate) fn sin_cos(self) -> (Dd, Dd) {
+        let x2 = self.mul(self);
+        let mut sin = self;
+        let mut term = self;
+        for k in 1..40usize {
+            term = term.mul(x2).div_f64(-(((2 * k) * (2 * k + 1)) as f64));
+            sin = sin.add(term);
+            if term.hi.abs() < 1e-36 {
+                break;
+            }
+        }
+        let mut cos = Dd::from(1.0);
+        let mut term = Dd::from(1.0);
+        for k in 1..40usize {
+            term = term.mul(x2).div_f64(-(((2 * k - 1) * (2 * k)) as f64));
+            cos = cos.add(term);
+            if term.hi.abs() < 1e-36 {
+                break;
+            }
+        }
+        (sin, cos)
+    }
+}
+
 // ---------- interval arithmetic ----------
 
 /// A closed interval `[lo, hi]` with `lo <= hi`, both finite.

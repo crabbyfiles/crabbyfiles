@@ -34,7 +34,7 @@
 //! single-revolution branch, refusing near-180° transfers.
 
 use crate::leap8::SplitMix64;
-use crate::numeric::Complex;
+use crate::numeric::{Complex, Dd};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 // Caps: every public entry point refuses work past these bounds.
@@ -101,38 +101,6 @@ fn norm(x: &[f64]) -> f64 {
         return m;
     }
     m * x.iter().map(|v| (v / m) * (v / m)).sum::<f64>().sqrt()
-}
-
-/// Lanczos log-gamma for positive arguments (reflection below
-/// 0.5); used only for Gauss–Jacobi/Laguerre total weights.
-fn ln_gamma_pos(x: f64) -> Option<f64> {
-    if !fin(x) || x <= 0.0 {
-        return None;
-    }
-    const C: [f64; 9] = [
-        0.999_999_999_999_809_9,
-        676.520_368_121_885_1,
-        -1_259.139_216_722_402_8,
-        771.323_428_777_653_1,
-        -176.615_029_162_140_6,
-        12.507_343_278_686_905,
-        -0.138_571_095_265_720_12,
-        9.984_369_578_019_572e-6,
-        1.505_632_735_149_311_6e-7,
-    ];
-    if x < 0.5 {
-        let inner = ln_gamma_pos(1.0 - x)?;
-        let v = (std::f64::consts::PI / (std::f64::consts::PI * x).sin()).ln() - inner;
-        return fin(v).then_some(v);
-    }
-    let z = x - 1.0;
-    let mut acc = C[0];
-    for (i, c) in C.iter().enumerate().skip(1) {
-        acc += c / (z + i as f64);
-    }
-    let t = z + 7.5;
-    let v = 0.5 * (2.0 * std::f64::consts::PI).ln() + (z + 0.5) * t.ln() - t + acc.ln();
-    fin(v).then_some(v)
 }
 
 /// Eigen-decomposition of a real symmetric matrix by cyclic
@@ -224,17 +192,27 @@ pub fn legendre_p(n: usize, x: f64) -> Option<f64> {
     if n == 0 {
         return Some(1.0);
     }
-    let (mut p0, mut p1) = (1.0, x);
+    // Double-double recurrence: in f64 the two terms
+    // nearly cancel near x = +-1 (P_50(0.999) was 2e-13
+    // relative off, proof28). Coefficients are exact
+    // small integers, x is exact in DD.
+    let xd = Dd::from(x);
+    let (mut p0, mut p1) = (Dd::from(1.0), xd);
     for k in 2..=n {
         let k = k as f64;
-        let p = ((2.0 * k - 1.0) * x * p1 - (k - 1.0) * p0) / k;
-        if !fin(p) {
+        let p = xd
+            .mul(p1)
+            .mul_f64(2.0 * k - 1.0)
+            .sub(p0.mul_f64(k - 1.0))
+            .div_f64(k);
+        if !p.is_finite() {
             return None;
         }
         p0 = p1;
         p1 = p;
     }
-    fin(p1).then_some(p1)
+    let v = p1.value();
+    fin(v).then_some(v)
 }
 
 /// `(P_n(x), P_n'(x))` together, using
@@ -262,16 +240,27 @@ pub fn legendre_p_and_deriv(n: usize, x: f64) -> Option<(f64, f64)> {
     // The closed form n(P_{n-1} - x P_n)/(1 - x^2) cancelled
     // in both factors near x = +-1 (P10' at 1-1e-12 read
     // 54.9972 for 55.0, proof20).
-    let (mut p0, mut d0) = (1.0, 0.0);
-    let (mut p1, mut d1) = (x, 1.0);
+    // Double-double coupled recurrence (proof28: the f64
+    // form put P_50'(0.999) 1.6e-14 relative off).
+    let xd = Dd::from(x);
+    let (mut p0, mut d0) = (Dd::from(1.0), Dd::from(0.0));
+    let (mut p1, mut d1) = (xd, Dd::from(1.0));
     if n == 1 {
-        return Some((p1, d1));
+        return Some((x, 1.0));
     }
     for k in 2..=n {
         let k = k as f64;
-        let p = ((2.0 * k - 1.0) * x * p1 - (k - 1.0) * p0) / k;
-        let d = ((2.0 * k - 1.0) * (p1 + x * d1) - (k - 1.0) * d0) / k;
-        if !fin(p) || !fin(d) {
+        let p = xd
+            .mul(p1)
+            .mul_f64(2.0 * k - 1.0)
+            .sub(p0.mul_f64(k - 1.0))
+            .div_f64(k);
+        let d = p1
+            .add(xd.mul(d1))
+            .mul_f64(2.0 * k - 1.0)
+            .sub(d0.mul_f64(k - 1.0))
+            .div_f64(k);
+        if !p.is_finite() || !d.is_finite() {
             return None;
         }
         p0 = p1;
@@ -279,7 +268,8 @@ pub fn legendre_p_and_deriv(n: usize, x: f64) -> Option<(f64, f64)> {
         p1 = p;
         d1 = d;
     }
-    (fin(p1) && fin(d1)).then_some((p1, d1))
+    let (pv, dv) = (p1.value(), d1.value());
+    (fin(pv) && fin(dv)).then_some((pv, dv))
 }
 
 /// Associated Legendre function `P_l^m(x)` including the
@@ -289,31 +279,43 @@ pub fn associated_legendre(l: usize, m: usize, x: f64) -> Option<f64> {
     if l > MAX_ORTH_POLY_DEGREE || m > l || !fin(x) || x.abs() > 1.0 {
         return None;
     }
-    let somx2 = ((1.0 - x) * (1.0 + x)).max(0.0).sqrt();
-    let mut pmm = 1.0;
+    // Double-double throughout (proof28): sqrt(1-x^2) from
+    // the exact DD product (1-x)(1+x), the pmm product and
+    // the upward recurrence all rounded in f64 before
+    // (P_100^3(0.99) 8e-15 relative off).
+    let xd = Dd::from(x);
+    let somx2 = Dd::from(1.0).sub(xd).mul(Dd::from(1.0).add(xd)).sqrt();
+    let mut pmm = Dd::from(1.0);
     for i in 1..=m {
-        pmm *= -((2 * i - 1) as f64) * somx2;
-        if !fin(pmm) {
+        pmm = pmm.mul(somx2).mul_f64(-((2 * i - 1) as f64));
+        if !pmm.is_finite() {
             return None;
         }
     }
     if l == m {
-        return Some(pmm);
+        let v = pmm.value();
+        return fin(v).then_some(v);
     }
-    let mut pmmp1 = x * (2 * m + 1) as f64 * pmm;
+    let mut pmmp1 = xd.mul_f64((2 * m + 1) as f64).mul(pmm);
     if l == m + 1 {
-        return fin(pmmp1).then_some(pmmp1);
+        let v = pmmp1.value();
+        return fin(v).then_some(v);
     }
     for ll in (m + 2)..=l {
         let llf = ll as f64;
-        let pll = ((2.0 * llf - 1.0) * x * pmmp1 - (llf + m as f64 - 1.0) * pmm) / (llf - m as f64);
-        if !fin(pll) {
+        let pll = xd
+            .mul(pmmp1)
+            .mul_f64(2.0 * llf - 1.0)
+            .sub(pmm.mul_f64(llf + m as f64 - 1.0))
+            .div_f64(llf - m as f64);
+        if !pll.is_finite() {
             return None;
         }
         pmm = pmmp1;
         pmmp1 = pll;
     }
-    fin(pmmp1).then_some(pmmp1)
+    let v = pmmp1.value();
+    fin(v).then_some(v)
 }
 
 /// Complex spherical harmonic `Y_l^m(theta, phi)` (physics
@@ -331,54 +333,78 @@ pub fn spherical_harmonic(l: usize, m: i32, theta: f64, phi: f64) -> Option<Comp
     // theta) with N the spherical-harmonic normalisation.
     // Forming N and P separately under/overflows at high
     // degree (Y_90^90 came out 0); the normalised values
-    // stay O(1) throughout.
-    let x = theta.cos();
-    // sin(theta) directly: recovering it from cos(theta)
-    // lost theta^2 to rounding (Y_1^1 at theta = 1e-8
-    // read -0.0). theta in [0, pi] is validated above.
-    let somx2 = theta.sin();
-    let mut amp = 1.0 / (4.0 * std::f64::consts::PI).sqrt();
+    // stay O(1) throughout. The recurrence, cos/sin(theta)
+    // and the m*phi phase all run in double-double
+    // (proof28: f64 put Y_100^0(0.5, 0) 8.5e-15 relative
+    // off, and the phase rounding alone cost ~1e-15).
+    // pi in DD: hi is the f64 constant, lo the residual.
+    let pi_dd = Dd {
+        hi: std::f64::consts::PI,
+        lo: 1.224_646_799_147_353_2e-16,
+    };
+    let (somx2, x) = Dd::from(theta).sin_cos();
+    let mut amp = Dd::from(1.0).div(pi_dd.mul_f64(4.0).sqrt());
     for mm in 1..=am {
-        amp *= -somx2 * ((2 * mm + 1) as f64 / (2 * mm) as f64).sqrt();
+        let ratio = Dd::from((2 * mm + 1) as f64).div_f64((2 * mm) as f64);
+        amp = amp.mul(somx2).mul(ratio.sqrt()).neg();
     }
     if l > am {
         let mf = am as f64;
         let mut prev2 = amp;
         // l = am + 1 step.
         let ll = (am + 1) as f64;
-        let mut prev1 = ((4.0 * ll * ll - 1.0) / (ll * ll - mf * mf)).sqrt() * x * prev2;
+        let a_coef = Dd::from(4.0 * ll * ll - 1.0)
+            .div_f64(ll * ll - mf * mf)
+            .sqrt();
+        let mut prev1 = a_coef.mul(x).mul(prev2);
         if l == am + 1 {
             amp = prev1;
         } else {
             for ll in (am + 2)..=l {
                 let llf = ll as f64;
-                let a_coef = ((4.0 * llf * llf - 1.0) / (llf * llf - mf * mf)).sqrt();
-                let b_coef = (((2.0 * llf + 1.0) / (2.0 * llf - 3.0))
-                    * ((llf + mf - 1.0) * (llf - mf - 1.0) / ((llf - mf) * (llf + mf))))
+                let a_coef = Dd::from(4.0 * llf * llf - 1.0)
+                    .div_f64(llf * llf - mf * mf)
                     .sqrt();
-                let cur = a_coef * x * prev1 - b_coef * prev2;
+                let b_coef = Dd::from(2.0 * llf + 1.0)
+                    .div_f64(2.0 * llf - 3.0)
+                    .mul(
+                        Dd::from(llf + mf - 1.0)
+                            .mul_f64(llf - mf - 1.0)
+                            .div_f64((llf - mf) * (llf + mf)),
+                    )
+                    .sqrt();
+                let cur = a_coef.mul(x).mul(prev1).sub(b_coef.mul(prev2));
                 prev2 = prev1;
                 prev1 = cur;
             }
             amp = prev1;
         }
     }
-    if !fin(amp) {
+    if !amp.is_finite() {
         return None;
     }
-    let phase = am as f64 * phi;
+    // Phase m*phi in DD, reduced mod 2pi in DD when the
+    // product is moderate; for huge phi the f64 libm
+    // reduction is the only option (and was the old path).
+    let phase = Dd::from(phi).mul_f64(am as f64);
+    let (sin_p, cos_p) = if phase.hi.abs() <= 64.0 {
+        let two_pi = pi_dd.mul_f64(2.0);
+        let k = (phase.hi / two_pi.hi).round();
+        phase.sub(two_pi.mul_f64(k)).sin_cos()
+    } else {
+        let p = am as f64 * phi;
+        (Dd::from(p.sin()), Dd::from(p.cos()))
+    };
+    let (re, im) = (amp.mul(cos_p).value(), amp.mul(sin_p).value());
     if m >= 0 {
-        let v = Complex {
-            re: amp * phase.cos(),
-            im: amp * phase.sin(),
-        };
+        let v = Complex { re, im };
         (fin(v.re) && fin(v.im)).then_some(v)
     } else {
         // Y_l^{-m} = (-1)^m conj(Y_l^m).
         let s = if am % 2 == 0 { 1.0 } else { -1.0 };
         let v = Complex {
-            re: s * amp * phase.cos(),
-            im: -s * amp * phase.sin(),
+            re: s * re,
+            im: -s * im,
         };
         (fin(v.re) && fin(v.im)).then_some(v)
     }
@@ -393,16 +419,22 @@ pub fn hermite_physicists(n: usize, x: f64) -> Option<f64> {
     if n == 0 {
         return Some(1.0);
     }
-    let (mut h0, mut h1) = (1.0, 2.0 * x);
+    // Double-double recurrence (proof28 cancellation).
+    let xd = Dd::from(x);
+    let (mut h0, mut h1) = (Dd::from(1.0), xd.mul_f64(2.0));
     for k in 2..=n {
-        let h = 2.0 * x * h1 - 2.0 * (k - 1) as f64 * h0;
-        if !fin(h) {
+        let h = xd
+            .mul(h1)
+            .mul_f64(2.0)
+            .sub(h0.mul_f64(2.0 * (k - 1) as f64));
+        if !h.is_finite() {
             return None;
         }
         h0 = h1;
         h1 = h;
     }
-    fin(h1).then_some(h1)
+    let v = h1.value();
+    fin(v).then_some(v)
 }
 
 /// Probabilists' Hermite polynomial `He_n(x)` (weight
@@ -414,16 +446,20 @@ pub fn hermite_probabilists(n: usize, x: f64) -> Option<f64> {
     if n == 0 {
         return Some(1.0);
     }
-    let (mut h0, mut h1) = (1.0, x);
+    // Double-double recurrence (proof28: He_50(2) was
+    // 1.3e-15 relative off in f64).
+    let xd = Dd::from(x);
+    let (mut h0, mut h1) = (Dd::from(1.0), xd);
     for k in 2..=n {
-        let h = x * h1 - (k - 1) as f64 * h0;
-        if !fin(h) {
+        let h = xd.mul(h1).sub(h0.mul_f64((k - 1) as f64));
+        if !h.is_finite() {
             return None;
         }
         h0 = h1;
         h1 = h;
     }
-    fin(h1).then_some(h1)
+    let v = h1.value();
+    fin(v).then_some(v)
 }
 
 /// Generalised Laguerre polynomial `L_n^(alpha)(x)` for
@@ -436,17 +472,27 @@ pub fn laguerre_generalized(n: usize, alpha: f64, x: f64) -> Option<f64> {
     if n == 0 {
         return Some(1.0);
     }
-    let (mut l0, mut l1) = (1.0, 1.0 + alpha - x);
+    // Double-double recurrence with DD coefficients
+    // (proof28: L_30^(-1/2)(1) was 1.3e-13 relative off
+    // in f64, the terms cancelling to a 1.8e-3 result).
+    let ad = Dd::from(alpha);
+    let xd = Dd::from(x);
+    let (mut l0, mut l1) = (Dd::from(1.0), Dd::from(1.0).add(ad).sub(xd));
     for k in 2..=n {
         let k = k as f64;
-        let l = ((2.0 * k - 1.0 + alpha - x) * l1 - (k - 1.0 + alpha) * l0) / k;
-        if !fin(l) {
+        let coef = Dd::from(2.0 * k - 1.0).add(ad).sub(xd);
+        let l = coef
+            .mul(l1)
+            .sub(Dd::from(k - 1.0).add(ad).mul(l0))
+            .div_f64(k);
+        if !l.is_finite() {
             return None;
         }
         l0 = l1;
         l1 = l;
     }
-    fin(l1).then_some(l1)
+    let v = l1.value();
+    fin(v).then_some(v)
 }
 
 /// Jacobi polynomial `P_n^(alpha,beta)(x)` for
@@ -474,49 +520,72 @@ pub fn jacobi_p(n: usize, alpha: f64, beta: f64, x: f64) -> Option<f64> {
     // alpha+beta+2 away (proof20). With s2 = u+v =
     // alpha+beta+2 every recurrence coefficient is a sum of
     // a non-negative integer and u, v or s2.
-    let (u, v) = (alpha + 1.0, beta + 1.0);
-    let s2 = u + v;
-    let mut p0 = 1.0;
-    let mut p1 = 0.5 * ((u - v) + s2 * x);
+    // Double-double recurrence and coefficients (proof28:
+    // P_100^(-1/2,-1/2)(0.999) was 8.5e-14 relative off
+    // in f64). u/v/s2 are DD so alpha+1 near alpha = -1
+    // stays exact, as the shifted form intends.
+    let u = Dd::from(alpha).add(Dd::from(1.0));
+    let v = Dd::from(beta).add(Dd::from(1.0));
+    let s2 = u.add(v);
+    let xd = Dd::from(x);
+    let mut p0 = Dd::from(1.0);
+    let mut p1 = u.sub(v).add(s2.mul(xd)).mul_f64(0.5);
     if n == 1 {
-        return fin(p1).then_some(p1);
+        let val = p1.value();
+        return fin(val).then_some(val);
     }
     for k in 2..=n {
         let k = k as f64;
-        let a1 = 2.0 * k * (k - 2.0 + s2) * (2.0 * k - 4.0 + s2);
-        let a2 = (2.0 * k - 3.0 + s2) * (u - v) * (s2 - 2.0);
-        let a3 = (2.0 * k - 4.0 + s2) * (2.0 * k - 3.0 + s2) * (2.0 * k - 2.0 + s2);
-        let a4 = 2.0 * (k - 2.0 + u) * (k - 2.0 + v) * (2.0 * k - 2.0 + s2);
-        if a1 == 0.0 {
+        let a1 = Dd::from(2.0 * k)
+            .mul(Dd::from(k - 2.0).add(s2))
+            .mul(Dd::from(2.0 * k - 4.0).add(s2));
+        let a2 = Dd::from(2.0 * k - 3.0)
+            .add(s2)
+            .mul(u.sub(v))
+            .mul(s2.sub(Dd::from(2.0)));
+        let a3 = Dd::from(2.0 * k - 4.0)
+            .add(s2)
+            .mul(Dd::from(2.0 * k - 3.0).add(s2))
+            .mul(Dd::from(2.0 * k - 2.0).add(s2));
+        let a4 = Dd::from(2.0)
+            .mul(Dd::from(k - 2.0).add(u))
+            .mul(Dd::from(k - 2.0).add(v))
+            .mul(Dd::from(2.0 * k - 2.0).add(s2));
+        if a1.hi == 0.0 {
             return None;
         }
-        let p = ((a2 + a3 * x) * p1 - a4 * p0) / a1;
-        if !fin(p) {
+        let p = a2.add(a3.mul(xd)).mul(p1).sub(a4.mul(p0)).div(a1);
+        if !p.is_finite() {
             return None;
         }
         p0 = p1;
         p1 = p;
     }
-    fin(p1).then_some(p1)
+    let val = p1.value();
+    fin(val).then_some(val)
 }
 
 /// Golub–Welsch: given orthonormal-recurrence diagonal `a`
 /// (length `n`), off-diagonal `b` (length `n-1`, `b[k]` couples
 /// degrees `k` and `k+1`) and total weight `mu0 = ∫w`, return
-fn golub_welsch(a: &[f64], b: &[f64], mu0: f64) -> Option<(Vec<f64>, Vec<f64>)> {
+fn golub_welsch(a: &[Dd], b: &[Dd], mu0: f64) -> Option<(Vec<f64>, Vec<f64>)> {
     let n = a.len();
     if n == 0 || n > MAX_GAUSS_ORDER || b.len() != n - 1 || !fin(mu0) || mu0 <= 0.0 {
         return None;
     }
-    if !fin_slice(a) || !fin_slice(b) {
+    if a.iter().chain(b.iter()).any(|v| !v.is_finite()) {
         return None;
     }
+    // Eigensolver seed in f64; the Newton polish below
+    // uses the DD coefficients, since the f64-rounded
+    // b_k themselves shifted order-128 nodes enough to
+    // put high moments ~1e-14 off (proof28).
     let mut j = vec![vec![0.0; n]; n];
     for i in 0..n {
-        j[i][i] = a[i];
+        j[i][i] = a[i].value();
         if i + 1 < n {
-            j[i][i + 1] = b[i];
-            j[i + 1][i] = b[i];
+            j[i][i + 1] = b[i].value();
+            j[i + 1][i] = b[i].value();
         }
     }
     let (vals, vecs) = symmetric_jacobi_eigen(&j)?;
@@ -550,24 +619,29 @@ fn golub_welsch(a: &[f64], b: &[f64], mu0: f64) -> Option<(Vec<f64>, Vec<f64>)> 
 
 /// One Newton-polished Golub-Welsch node/weight pair, or
 /// `None` to keep the eigensolver pair.
-fn polish_gauss_node(a: &[f64], b: &[f64], mu0: f64, x0: f64) -> Option<(f64, f64)> {
+fn polish_gauss_node(a: &[Dd], b: &[Dd], mu0: f64, x0: f64) -> Option<(f64, f64)> {
     let n = a.len();
-    // Orthonormal recurrence and its derivative at x:
+    // Orthonormal recurrence and its derivative at x, in
+    // double-double (proof28: the f64 polish left
+    // Gauss-Legendre(128) extreme weights 2.8e-13 relative
+    // off and high moments ~5e-14; the recurrence near
+    // x = +-1 cancels like the Legendre recurrence):
     // b[k-1] p_k = (x - a[k-1]) p_{k-1} - b[k-2] p_{k-2].
-    let eval = |x: f64| -> Option<(f64, f64, f64)> {
-        let mut p_prev = 0.0f64; // p_{-1}
-        let mut dp_prev = 0.0f64;
-        let mut p_cur = 1.0 / mu0.sqrt(); // p_0
-        let mut dp_cur = 0.0f64;
-        let mut christoffel = p_cur * p_cur;
+    let eval = |x: Dd| -> Option<(Dd, Dd, Dd)> {
+        let mut p_prev = Dd::from(0.0); // p_{-1}
+        let mut dp_prev = Dd::from(0.0);
+        let mut p_cur = Dd::from(1.0).div(Dd::from(mu0).sqrt()); // p_0
+        let mut dp_cur = Dd::from(0.0);
+        let mut christoffel = p_cur.mul(p_cur);
         for k in 1..n {
             let off = b[k - 1];
-            if off == 0.0 {
+            if off.hi == 0.0 {
                 return None;
             }
-            let back = if k >= 2 { b[k - 2] } else { 0.0 };
-            let p_next = ((x - a[k - 1]) * p_cur - back * p_prev) / off;
-            let dp_next = (p_cur + (x - a[k - 1]) * dp_cur - back * dp_prev) / off;
+            let back = if k >= 2 { b[k - 2] } else { Dd::from(0.0) };
+            let xa = x.sub(a[k - 1]);
+            let p_next = xa.mul(p_cur).sub(p_prev.mul(back)).div(off);
+            let dp_next = p_cur.add(xa.mul(dp_cur)).sub(dp_prev.mul(back)).div(off);
             p_prev = p_cur;
             dp_prev = dp_cur;
             p_cur = p_next;
@@ -575,38 +649,40 @@ fn polish_gauss_node(a: &[f64], b: &[f64], mu0: f64, x0: f64) -> Option<(f64, f6
             if !p_cur.is_finite() || !dp_cur.is_finite() {
                 return None;
             }
-            christoffel += p_cur * p_cur;
+            christoffel = christoffel.add(p_cur.mul(p_cur));
         }
         // Node condition in numerator form (the p_n
         // recurrence would need the next off-diagonal,
         // which the Jacobi matrix does not carry):
         // f(x) = (x - a[n-1]) p_{n-1} - b[n-2] p_{n-2}.
-        let back = if n >= 2 { b[n - 2] } else { 0.0 };
-        let f = (x - a[n - 1]) * p_cur - back * p_prev;
-        let df = p_cur + (x - a[n - 1]) * dp_cur - back * dp_prev;
+        let back = if n >= 2 { b[n - 2] } else { Dd::from(0.0) };
+        let xa = x.sub(a[n - 1]);
+        let f = xa.mul(p_cur).sub(p_prev.mul(back));
+        let df = p_cur.add(xa.mul(dp_cur)).sub(dp_prev.mul(back));
         Some((f, df, christoffel))
     };
-    let mut x = x0;
+    let mut x = Dd::from(x0);
     for _ in 0..3 {
         let (pn, dpn, _) = eval(x)?;
-        if dpn == 0.0 {
+        if dpn.hi == 0.0 {
             return None;
         }
-        let step = pn / dpn;
-        if !step.is_finite() || step.abs() > 1e-6 * (1.0 + x.abs()) {
+        let step = pn.div(dpn);
+        if !step.is_finite() || step.hi.abs() > 1e-6 * (1.0 + x.hi.abs()) {
             return None;
         }
-        x -= step;
-        if step == 0.0 {
+        x = x.sub(step);
+        if step.hi == 0.0 {
             break;
         }
     }
     let (_, _, christoffel) = eval(x)?;
-    if !(christoffel > 0.0) || !christoffel.is_finite() {
+    if !(christoffel.hi > 0.0) || !christoffel.is_finite() {
         return None;
     }
-    let w = 1.0 / christoffel;
-    (x.is_finite() && w.is_finite() && w > 0.0).then_some((x, w))
+    let w = Dd::from(1.0).div(christoffel).value();
+    let xv = x.value();
+    (xv.is_finite() && w.is_finite() && w > 0.0).then_some((xv, w))
 }
 
 /// Gauss–Legendre rule of order `n` on `[-1, 1]`: exact for
@@ -615,11 +691,11 @@ pub fn gauss_legendre(n: usize) -> Option<(Vec<f64>, Vec<f64>)> {
     if n == 0 || n > MAX_GAUSS_ORDER {
         return None;
     }
-    let a = vec![0.0; n];
-    let b: Vec<f64> = (1..n)
+    let a = vec![Dd::from(0.0); n];
+    let b: Vec<Dd> = (1..n)
         .map(|k| {
             let k = k as f64;
-            k / (4.0 * k * k - 1.0).sqrt()
+            Dd::from(k).div(Dd::from(4.0 * k * k - 1.0).sqrt())
         })
         .collect();
     golub_welsch(&a, &b, 2.0)
@@ -631,8 +707,8 @@ pub fn gauss_hermite(n: usize) -> Option<(Vec<f64>, Vec<f64>)> {
     if n == 0 || n > MAX_GAUSS_ORDER {
         return None;
     }
-    let a = vec![0.0; n];
-    let b: Vec<f64> = (1..n).map(|k| (k as f64 / 2.0).sqrt()).collect();
+    let a = vec![Dd::from(0.0); n];
+    let b: Vec<Dd> = (1..n).map(|k| Dd::from(k as f64 / 2.0).sqrt()).collect();
     golub_welsch(&a, &b, std::f64::consts::PI.sqrt())
 }
 
@@ -649,14 +725,23 @@ pub fn gauss_laguerre_generalized(n: usize, alpha: f64) -> Option<(Vec<f64>, Vec
     if n == 0 || n > MAX_GAUSS_ORDER || !fin(alpha) || alpha <= -1.0 || alpha > 1e4 {
         return None;
     }
-    let a: Vec<f64> = (0..n).map(|k| 2.0 * k as f64 + alpha + 1.0).collect();
-    let b: Vec<f64> = (1..n)
+    let ad = Dd::from(alpha);
+    let a: Vec<Dd> = (0..n)
+        .map(|k| Dd::from(2.0 * k as f64 + 1.0).add(ad))
+        .collect();
+    let b: Vec<Dd> = (1..n)
         .map(|k| {
             let k = k as f64;
-            (k * (k + alpha)).sqrt()
+            Dd::from(k).mul(Dd::from(k).add(ad)).sqrt()
         })
         .collect();
-    let mu0 = ln_gamma_pos(alpha + 1.0)?.exp();
+    // mu0 = Gamma(alpha+1) via double-double ln Gamma:
+    // the f64 lgamma spacing scaled every weight
+    // (proof28).
+    let mu0 = crate::applied::ln_gamma_dd(Dd::from(alpha).add(Dd::from(1.0))).exp();
+    if !fin(mu0) {
+        return None;
+    }
     golub_welsch(&a, &b, mu0)
 }
 
@@ -675,29 +760,56 @@ pub fn gauss_jacobi(n: usize, alpha: f64, beta: f64) -> Option<(Vec<f64>, Vec<f6
     {
         return None;
     }
-    let s = alpha + beta;
-    let a: Vec<f64> = (0..n)
+    let (ad, bd) = (Dd::from(alpha), Dd::from(beta));
+    let sd = ad.add(bd);
+    let a: Vec<Dd> = (0..n)
         .map(|k| {
             if k == 0 {
-                (beta - alpha) / (s + 2.0)
+                bd.sub(ad).div(sd.add(Dd::from(2.0)))
             } else {
                 let k = k as f64;
-                (beta * beta - alpha * alpha) / ((2.0 * k + s) * (2.0 * k + s + 2.0))
+                bd.mul(bd).sub(ad.mul(ad)).div(
+                    Dd::from(2.0 * k)
+                        .add(sd)
+                        .mul(Dd::from(2.0 * k + 2.0).add(sd)),
+                )
             }
         })
         .collect();
-    let b: Vec<f64> = (1..n)
+    let b: Vec<Dd> = (1..n)
         .map(|k| {
             let k = k as f64;
-            let num = 4.0 * k * (k + alpha) * (k + beta) * (k + s);
-            let den = (2.0 * k + s).powi(2) * (2.0 * k + s + 1.0) * (2.0 * k + s - 1.0);
-            (num / den).sqrt()
+            let num = Dd::from(4.0 * k)
+                .mul(Dd::from(k).add(ad))
+                .mul(Dd::from(k).add(bd))
+                .mul(Dd::from(k).add(sd));
+            let two_k_s = Dd::from(2.0 * k).add(sd);
+            let den = two_k_s
+                .mul(two_k_s)
+                .mul(Dd::from(2.0 * k + 1.0).add(sd))
+                .mul(Dd::from(2.0 * k - 1.0).add(sd));
+            num.div(den).sqrt()
         })
         .collect();
-    let ln_mu0 =
-        (s + 1.0) * std::f64::consts::LN_2 + ln_gamma_pos(alpha + 1.0)? + ln_gamma_pos(beta + 1.0)?
-            - ln_gamma_pos(s + 2.0)?;
-    golub_welsch(&a, &b, ln_mu0.exp())
+    // mu0 via double-double ln Gamma (proof28: the f64
+    // lgamma sum put Jacobi(32, 1/2, 3/2) moments 2e-15
+    // off through the weight scale alone).
+    let sd = Dd::from(alpha).add(Dd::from(beta));
+    let ln_mu0 = sd
+        .add(Dd::from(1.0))
+        .mul(Dd::from(2.0).ln())
+        .add(crate::applied::ln_gamma_dd(
+            Dd::from(alpha).add(Dd::from(1.0)),
+        ))
+        .add(crate::applied::ln_gamma_dd(
+            Dd::from(beta).add(Dd::from(1.0)),
+        ))
+        .sub(crate::applied::ln_gamma_dd(sd.add(Dd::from(2.0))));
+    let mu0 = ln_mu0.exp();
+    if !fin(mu0) {
+        return None;
+    }
+    golub_welsch(&a, &b, mu0)
 }
 
 /// Gauss–Chebyshev rule of the first kind for
