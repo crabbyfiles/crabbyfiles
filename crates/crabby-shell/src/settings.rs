@@ -878,7 +878,7 @@ pub fn write_config_document(cfg: &Config) -> std::io::Result<()> {
     write_config_atomic(&Settings::file_path(), cfg)
 }
 
-fn write_config_atomic(path: &Path, cfg: &Config) -> std::io::Result<()> {
+pub(crate) fn write_config_atomic(path: &Path, cfg: &Config) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
             std::fs::create_dir_all(dir)?;
@@ -1065,10 +1065,13 @@ pub fn parse_display_mode(modes: &str) -> Option<String> {
 }
 
 pub fn backlight_pct(brightness: u64, max: u64) -> Option<u8> {
-    if max == 0 {
+    // Brightness past max is incoherent, not 100%
+    // (proof19): refuse rather than clamp a forged or
+    // broken readout into full brightness.
+    if max == 0 || brightness > max {
         return None;
     }
-    Some(((brightness.min(max) as u128 * 100 + max as u128 / 2) / max as u128) as u8)
+    Some(((brightness as u128 * 100 + max as u128 / 2) / max as u128) as u8)
 }
 
 /// `/proc/asound/cards`: lines like ` 0 [PCH ]: HDA-Intel - HDA Intel PCH`.
@@ -1092,79 +1095,198 @@ pub fn parse_asound_cards(text: &str) -> Vec<String> {
 }
 
 pub fn parse_resolv(text: &str) -> Vec<String> {
-    text.lines()
-        .filter_map(|l| l.trim().strip_prefix("nameserver"))
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .collect()
+    // Exact keyword + a single parseable IP (proof19):
+    // "nameserverXYZ" and "999.1.1.1" are not DNS servers.
+    // Deduped and capped.
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let Some(rest) = line.trim().strip_prefix("nameserver") else {
+            continue;
+        };
+        if !rest.starts_with(|c: char| c.is_whitespace()) {
+            continue;
+        }
+        let mut tokens = rest.split_whitespace();
+        let (Some(ip), None) = (tokens.next(), tokens.next()) else {
+            continue;
+        };
+        if ip.parse::<std::net::IpAddr>().is_ok() && !out.iter().any(|v| v == ip) {
+            out.push(ip.to_string());
+            if out.len() >= 16 {
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// Default gateway from `/proc/net/route` (little-endian hex IPv4).
 pub fn parse_default_gateway(text: &str) -> Option<String> {
-    for line in text.lines().skip(1) {
+    // Mask and metric matter (proof19): destination 0 with
+    // a non-zero mask is not a default route, and the
+    // kernel picks the lowest metric, not the first line.
+    // Equal-metric defaults via different gateways are
+    // ambiguous and claim neither.
+    let mut best: Option<(u32, String)> = None;
+    let mut ambiguous = false;
+    for line in text.lines() {
         let f: Vec<&str> = line.split_whitespace().collect();
-        if f.len() >= 3 && f[1] == "00000000" && f[2] != "00000000" {
-            let v = u32::from_str_radix(f[2], 16).ok()?;
-            return Some(format!(
-                "{}.{}.{}.{}",
-                v & 0xff,
-                (v >> 8) & 0xff,
-                (v >> 16) & 0xff,
-                (v >> 24) & 0xff
-            ));
+        if f.len() < 8 || f[0] == "Iface" {
+            continue;
+        }
+        if f[1] != "00000000" || f[7] != "00000000" {
+            continue;
+        }
+        if f[2].len() != 8 || !f[2].bytes().all(|b| b.is_ascii_hexdigit()) || f[2] == "00000000" {
+            continue;
+        }
+        let Ok(flags) = u32::from_str_radix(f[3], 16) else {
+            continue;
+        };
+        if flags & 0x1 == 0 {
+            continue;
+        }
+        let metric_ok = !f[6].is_empty()
+            && f[6].bytes().all(|b| b.is_ascii_digit())
+            && !(f[6].len() > 1 && f[6].starts_with('0'));
+        if !metric_ok {
+            continue;
+        }
+        let Ok(metric) = f[6].parse::<u32>() else {
+            continue;
+        };
+        let v = u32::from_str_radix(f[2], 16).ok()?;
+        let gateway = format!(
+            "{}.{}.{}.{}",
+            v & 0xff,
+            (v >> 8) & 0xff,
+            (v >> 16) & 0xff,
+            (v >> 24) & 0xff
+        );
+        match &best {
+            None => best = Some((metric, gateway)),
+            Some((m, _)) if metric < *m => {
+                best = Some((metric, gateway));
+                ambiguous = false;
+            }
+            Some((m, g)) if metric == *m && *g != gateway => ambiguous = true,
+            _ => {}
         }
     }
-    None
+    if ambiguous {
+        None
+    } else {
+        best.map(|(_, g)| g)
+    }
 }
 
 /// Human accounts from `/etc/passwd` (uid 1000..60000, real shell).
 pub fn parse_passwd(text: &str) -> Vec<Account> {
+    // Exactly seven fields and canonical ids (proof19):
+    // a garbage gid must not become root group 0, and a
+    // duplicate name/uid claims its identity first.
+    let canonical = |v: &str| -> Option<u32> {
+        if v.is_empty()
+            || v.len() > 10
+            || !v.bytes().all(|b| b.is_ascii_digit())
+            || (v.len() > 1 && v.starts_with('0'))
+        {
+            return None;
+        }
+        v.parse().ok()
+    };
     let mut out = Vec::new();
+    let mut claimed_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut claimed_uids: std::collections::HashSet<u32> = std::collections::HashSet::new();
     for line in text.lines() {
-        let f: Vec<&str> = line.split(':').collect();
-        if f.len() < 7 {
+        if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let Ok(uid) = f[2].parse::<u32>() else {
+        let f: Vec<&str> = line.split(':').collect();
+        if f.len() < 4 {
+            continue;
+        }
+        let name_claimed = !claimed_names.insert(f[0]);
+        let ids = match (canonical(f[2]), canonical(f[3])) {
+            (Some(uid), Some(gid)) => Some((uid, gid)),
+            _ => None,
+        };
+        let uid_claimed = match ids {
+            Some((uid, _)) => !claimed_uids.insert(uid),
+            None => false,
+        };
+        if f.len() != 7 || name_claimed || uid_claimed {
+            continue;
+        }
+        let Some((uid, gid)) = ids else {
             continue;
         };
-        let shell = f[6].trim();
-        if !(1000..60000).contains(&uid) || shell.ends_with("nologin") || shell.ends_with("/false")
+        let shell = f[6];
+        if f[0].is_empty()
+            || f[0].chars().any(|c| c.is_control() || c.is_whitespace())
+            || !(1000..60000).contains(&uid)
+            || shell.is_empty()
+            || shell.chars().any(|c| c.is_control() || c.is_whitespace())
+            || shell.ends_with("nologin")
+            || shell.ends_with("/false")
         {
             continue;
         }
         out.push(Account {
             name: f[0].to_string(),
             uid,
-            gid: f[3].parse().unwrap_or(0),
+            gid,
             gecos: f[4].split(',').next().unwrap_or("").trim().to_string(),
             home: f[5].to_string(),
             shell: shell.to_string(),
         });
     }
     out.sort_by_key(|a| a.uid);
+    out.truncate(512);
     out
 }
 
 /// Groups a user belongs to from `/etc/group`, plus admin membership
 /// (sudo/wheel/admin). Primary group is resolved by the caller.
 pub fn parse_groups(text: &str, user: &str) -> (Vec<String>, bool) {
-    let mut groups = Vec::new();
+    // An empty user is nobody (proof19): "".split(',')
+    // yielded [""] and reported sudo membership. Exactly
+    // four fields, canonical gid, and a duplicated admin
+    // group poisons the admin claim instead of unioning.
+    if user.is_empty() || user.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return (Vec::new(), false);
+    }
+    let mut groups: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut admin = false;
+    let mut admin_poisoned = false;
     for line in text.lines() {
         let f: Vec<&str> = line.split(':').collect();
-        if f.len() < 4 {
+        if f.len() != 4
+            || f[0].is_empty()
+            || f[0].chars().any(|c| c.is_control() || c.is_whitespace())
+            || f[2].is_empty()
+            || !f[2].bytes().all(|b| b.is_ascii_digit())
+            || (f[2].len() > 1 && f[2].starts_with('0'))
+        {
             continue;
         }
-        if f[3].split(',').any(|m| m.trim() == user) {
+        let is_admin_group = matches!(f[0], "sudo" | "wheel" | "admin");
+        if !seen.insert(f[0]) {
+            if is_admin_group {
+                admin_poisoned = true;
+            }
+            continue;
+        }
+        if f[3].split(',').any(|m| m == user) {
             groups.push(f[0].to_string());
-            if matches!(f[0], "sudo" | "wheel" | "admin") {
+            if is_admin_group {
                 admin = true;
             }
         }
     }
     groups.sort();
-    (groups, admin)
+    (groups, admin && !admin_poisoned)
 }
 
 pub fn parse_os_release(text: &str) -> Option<String> {
@@ -1176,11 +1298,27 @@ pub fn parse_os_release(text: &str) -> Option<String> {
 }
 
 pub fn parse_uptime(text: &str) -> u64 {
-    text.split_whitespace()
-        .next()
-        .and_then(|v| v.parse::<f64>().ok())
-        .map(|v| v as u64)
-        .unwrap_or(0)
+    // Canonical /proc decimal only (proof19): "inf"
+    // saturated to u64::MAX and "-5" read as a reading.
+    let Some(first) = text.split_whitespace().next() else {
+        return 0;
+    };
+    let (whole, frac) = match first.split_once('.') {
+        Some((w, f)) => (w, Some(f)),
+        None => (first, None),
+    };
+    let plain = !whole.is_empty()
+        && whole.bytes().all(|b| b.is_ascii_digit())
+        && !(whole.len() > 1 && whole.starts_with('0'))
+        && frac.is_none_or(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()));
+    if !plain {
+        return 0;
+    }
+    match first.parse::<f64>() {
+        // Beyond a century is corrupt, not uptime.
+        Ok(v) if v.is_finite() && (0.0..=100.0 * 365.25 * 86_400.0).contains(&v) => v as u64,
+        _ => 0,
+    }
 }
 
 pub fn format_uptime(secs: u64) -> String {
@@ -1253,9 +1391,41 @@ pub fn parse_mimeapps(text: &str) -> Vec<(String, String)> {
     out
 }
 
+/// A mime type safe to write as a mimeapps.list key: exactly
+/// `type/subtype`, each an RFC 6838 restricted name (starts
+/// alphanumeric, then alphanumerics or `!#$&^_.+-`). Anything
+/// else — empty, a second `/`, `=`, `;`, brackets, whitespace
+/// or controls — is injection-shaped in an INI-like file: a
+/// newline or `=` in the key would forge a second default.
+fn valid_mime_type(mime: &str) -> bool {
+    let Some((ty, subtype)) = mime.split_once('/') else {
+        return false;
+    };
+    !subtype.contains('/')
+        && [ty, subtype].iter().all(|part| {
+            !part.is_empty()
+                && part.len() <= 127
+                && part
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+                && part.chars().all(|c| {
+                    c.is_ascii_alphanumeric()
+                        || matches!(c, '!' | '#' | '$' | '&' | '^' | '_' | '.' | '+' | '-')
+                })
+        })
+}
+
 /// Set (or with `None`, remove) one mimeapps.list default, preserving
 /// every other line. Creates the section when missing.
+/// Injection-shaped inputs (proof27) — a mime key that is not
+/// a plain `type/subtype`, or a desktop id that is not a plain
+/// file stem per [`valid_desktop_id`] — return `text`
+/// unchanged, so nothing is written under a forged key/value.
 pub fn mimeapps_set(text: &str, mime: &str, desktop_id: Option<&str>) -> String {
+    if !valid_mime_type(mime) || desktop_id.is_some_and(|id| !valid_desktop_id(id)) {
+        return text.to_string();
+    }
     let mut out: Vec<String> = Vec::new();
     let mut in_defaults = false;
     let mut done = false;
@@ -1305,31 +1475,68 @@ pub fn mimeapps_set(text: &str, mime: &str, desktop_id: Option<&str>) -> String 
 /// One autostart `.desktop` file. Enabled unless Hidden=true or
 /// X-GNOME-Autostart-enabled=false (freedesktop conventions).
 pub fn parse_autostart(text: &str, file: &str) -> Option<StartupEntry> {
+    // Fail closed (proof19): booleans are recognised
+    // case-insensitively and anything else refuses the
+    // entry (Hidden=TRUE used to stay enabled); Type must
+    // be exactly Application and Exec non-empty, or the
+    // entry is not startable; duplicate singleton keys or
+    // a repeated [Desktop Entry] group refuse.
     let mut in_entry = false;
+    let mut seen_entry = false;
     let (mut name, mut exec, mut typ) = (String::new(), String::new(), String::new());
+    let mut seen: Vec<&str> = Vec::new();
     let mut enabled = true;
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with('[') {
+            if line == "[Desktop Entry]" {
+                if seen_entry {
+                    return None;
+                }
+                seen_entry = true;
+            }
             in_entry = line == "[Desktop Entry]";
             continue;
         }
-        if !in_entry || line.starts_with('#') {
+        if !in_entry || line.is_empty() || line.starts_with('#') {
             continue;
         }
         let Some((k, v)) = line.split_once('=') else {
-            continue;
+            return None;
         };
-        match (k.trim(), v.trim()) {
-            ("Name", v) if name.is_empty() => name = v.to_string(),
-            ("Exec", v) => exec = v.to_string(),
-            ("Type", v) => typ = v.to_string(),
-            ("Hidden", "true") => enabled = false,
-            ("X-GNOME-Autostart-enabled", "false") => enabled = false,
+        let (k, v) = (k.trim(), v.trim());
+        if matches!(
+            k,
+            "Name" | "Exec" | "Type" | "Hidden" | "X-GNOME-Autostart-enabled"
+        ) {
+            if seen.contains(&k) {
+                return None;
+            }
+            seen.push(k);
+        }
+        match k {
+            "Name" => name = v.to_string(),
+            "Exec" => exec = v.to_string(),
+            "Type" => typ = v.to_string(),
+            "Hidden" => match v.to_ascii_lowercase().as_str() {
+                "true" => enabled = false,
+                "false" => {}
+                _ => return None,
+            },
+            "X-GNOME-Autostart-enabled" => match v.to_ascii_lowercase().as_str() {
+                "false" => enabled = false,
+                "true" => {}
+                _ => return None,
+            },
             _ => {}
         }
     }
-    if name.is_empty() || (!typ.is_empty() && typ != "Application") {
+    if name.is_empty()
+        || name.chars().any(|c| c.is_control())
+        || typ != "Application"
+        || exec.is_empty()
+        || exec.chars().any(|c| c.is_control())
+    {
         return None;
     }
     Some(StartupEntry {
@@ -1340,9 +1547,26 @@ pub fn parse_autostart(text: &str, file: &str) -> Option<StartupEntry> {
     })
 }
 
+/// How many `[Desktop Entry]` group headers `text` carries.
+/// Exactly one is a flippable entry: none means there is no
+/// entry to flip, and a repeat is the corrupt shape
+/// [`parse_autostart`] already refuses.
+fn desktop_entry_groups(text: &str) -> usize {
+    text.lines()
+        .filter(|line| line.trim() == "[Desktop Entry]")
+        .count()
+}
+
 /// Flip an autostart entry by rewriting Hidden /
 /// X-GNOME-Autostart-enabled, preserving other lines.
+/// Without exactly one `[Desktop Entry]` group (proof27) the
+/// text comes back unchanged: appending `Hidden=` under some
+/// other group (or nowhere) must not pretend an entry was
+/// flipped, and callers can tell nothing happened.
 pub fn autostart_set_enabled(text: &str, enabled: bool) -> String {
+    if desktop_entry_groups(text) != 1 {
+        return text.to_string();
+    }
     let mut out: Vec<String> = Vec::new();
     let mut in_entry = false;
     let mut wrote = false;
@@ -2140,6 +2364,7 @@ pub(crate) fn row_info(id: &str, label: &str, desc: &str, value: String) -> Row 
 pub(crate) fn row_toggle(id: &str, label: &str, desc: &str, on: bool) -> Row {
     toggle(id, label, desc, on)
 }
+#[allow(dead_code)]
 pub(crate) fn row_toggle_locked(id: &str, label: &str, desc: &str, on: bool) -> Row {
     Row {
         id: id.into(),
@@ -2160,6 +2385,7 @@ pub(crate) fn row_choice(
 pub(crate) fn row_stepper_pct(id: &str, label: &str, desc: &str, pct: u16) -> Row {
     slider(id, label, desc, pct.min(100), 0, 100)
 }
+#[allow(dead_code)]
 pub(crate) fn row_button(id: &str, label: &str, desc: &str, button: &str, danger: bool) -> Row {
     Row {
         id: id.into(),
@@ -4664,13 +4890,12 @@ pub fn set_default_app(mime: &str, desktop_id: &str) -> std::io::Result<()> {
 /// Write every mimeapps.list key a role owns in one read/write, so
 /// browser http/https/text/html can never half-apply.
 pub fn set_default_app_mimes(mimes: &[&str], desktop_id: &str) -> std::io::Result<()> {
+    // Same predicates `mimeapps_set` enforces (proof27), so a
+    // refused key/id surfaces here as an error instead of an
+    // unchanged file written back under a success report.
     if mimes.is_empty()
         || !valid_desktop_id(desktop_id)
-        || mimes.iter().any(|m| {
-            m.is_empty()
-                || !m.contains('/')
-                || m.chars().any(|c| c.is_control() || c.is_whitespace())
-        })
+        || mimes.iter().any(|m| !valid_mime_type(m))
     {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -5143,6 +5368,15 @@ pub fn set_startup_enabled(file_name: &str, enabled: bool) -> std::io::Result<()
     }
     let path = autostart_dir().join(file_name);
     let text = std::fs::read_to_string(&path)?;
+    // No single [Desktop Entry] group: nothing can flip, so
+    // refuse instead of writing the unchanged text back as a
+    // success (proof27).
+    if desktop_entry_groups(&text) != 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "autostart file has no single [Desktop Entry] group",
+        ));
+    }
     std::fs::write(&path, autostart_set_enabled(&text, enabled))
 }
 
@@ -5636,10 +5870,27 @@ impl AgentApi {
         value: &str,
         confirmed: bool,
     ) -> Result<(Effect, String), String> {
-        let result = self.set_inner(id, value, confirmed);
+        let result = self.set_inner(id, value, confirmed, false);
         match &result {
             Ok((_, status)) => self.record("set", id, status.clone(), true),
             Err(e) => self.record("set", id, e.clone(), false),
+        }
+        result
+    }
+
+    /// The user's own set (Settings GUI journal undo/redo
+    /// buttons, confirmed CLI): same validation, writability
+    /// and backend legs as [`AgentApi::set`], but the
+    /// Privacy > Agent access gate does not apply — the user
+    /// acting on their own settings is not an agent. The
+    /// explicit click/`--confirm` is the confirmation, so
+    /// sensitive/consequential ids are treated as confirmed;
+    /// redacted journal entries never reach here.
+    pub fn set_as_user(&mut self, id: &str, value: &str) -> Result<(Effect, String), String> {
+        let result = self.set_inner(id, value, true, true);
+        match &result {
+            Ok((_, status)) => self.record("set_as_user", id, status.clone(), true),
+            Err(e) => self.record("set_as_user", id, e.clone(), false),
         }
         result
     }
@@ -5649,8 +5900,11 @@ impl AgentApi {
         id: &str,
         value: &str,
         confirmed: bool,
+        as_user: bool,
     ) -> Result<(Effect, String), String> {
-        self.write_gate()?;
+        if !as_user {
+            self.write_gate()?;
+        }
         let desc = self.get(id)?;
         if !desc.writable {
             return Err(format!(
@@ -6319,7 +6573,7 @@ mod tests {
             parse_resolv("# c\nnameserver 1.1.1.1\nnameserver 8.8.8.8\n"),
             vec!["1.1.1.1", "8.8.8.8"]
         );
-        let route = "Iface Destination Gateway Flags\neth0 00000000 0101A8C0 0003\neth0 0001A8C0 00000000 0001\n";
+        let route = "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\neth0 00000000 0101A8C0 0003 0 0 100 00000000 0 0 0\neth0 0001A8C0 00000000 0001 0 0 100 FFFFFF00 0 0 0\n";
         assert_eq!(parse_default_gateway(route).as_deref(), Some("192.168.1.1"));
         let users = parse_passwd(
             "root:x:0:0:root:/root:/bin/bash\nroshan:x:1000:1000:Roshan K:/home/roshan:/bin/bash\nsvc:x:999:999::/home/svc:/usr/sbin/nologin\nnobody:x:65534:65534::/nonexistent:/usr/sbin/nologin\n",
@@ -7368,5 +7622,151 @@ mod tests {
         let (_, status) = api.set("personalization.radius", "14%", false).unwrap();
         assert_eq!(api.settings.radius_pct, 10);
         assert!(status.contains("10%"), "{status}");
+    }
+}
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_parse_groups_empty_user_is_not_admin() {
+        // "".split(',') yields [""], which equalled an empty
+        // user and reported sudo membership.
+        let (groups, admin) = parse_groups("sudo:x:27:\n", "");
+        assert!(groups.is_empty() && !admin, "{groups:?} admin={admin}");
+        // Duplicate admin group lines unioned members.
+        let (_groups, admin) = parse_groups("sudo:x:27:mallory\nsudo:x:27:alice\n", "alice");
+        assert!(!admin, "duplicate sudo lines unioned");
+    }
+
+    #[test]
+    fn proof19_parse_passwd_garbage_gid_is_not_root_group() {
+        // Garbage gid defaulted to 0 (root group), extra
+        // fields and duplicate names were accepted.
+        let text = "eve:x:+1000:garbage:Eve:/home/eve:/bin/bash:extra\n\
+                    alice:x:1000:1000:Alice:/home/alice:/bin/bash\n\
+                    alice:x:1001:1001:Alice2:/home/alice2:/bin/bash\n";
+        let accounts = parse_passwd(text);
+        assert_eq!(accounts.len(), 1, "{accounts:?}");
+        assert_eq!(accounts[0].name, "alice");
+        assert_eq!(accounts[0].gid, 1000);
+    }
+
+    #[test]
+    fn proof19_parse_autostart_hidden_case_and_missing_fields() {
+        // Only exact lowercase true/false were recognised:
+        // Hidden=TRUE stayed enabled, and entries with no
+        // Type/Exec were listed as startable.
+        let entry = parse_autostart(
+            "[Desktop Entry]\nName=X\nType=Application\nExec=/bin/true\nHidden=TRUE\n",
+            "x.desktop",
+        );
+        assert!(
+            entry.map(|e| e.enabled) != Some(true),
+            "Hidden=TRUE shown enabled"
+        );
+        assert!(
+            parse_autostart("[Desktop Entry]\nName=X\n", "x.desktop").is_none(),
+            "missing Type/Exec accepted"
+        );
+    }
+
+    #[test]
+    fn proof19_parse_resolv_requires_keyword_and_ip() {
+        // strip_prefix without a word boundary or IP
+        // validation minted DNS servers from junk.
+        let servers = parse_resolv(
+            "nameserverXYZ\nnameserver 999.1.1.1\nnameserver 1.1.1.1 # evil\n\
+             nameserver 1.1.1.1\nnameserver 1.1.1.1\n",
+        );
+        assert_eq!(servers, vec!["1.1.1.1".to_string()]);
+    }
+
+    #[test]
+    fn proof19_parse_default_gateway_mask_and_metric() {
+        // Mask and metric were ignored: a /32 row and a
+        // high-metric first row won over the real default.
+        let header = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n";
+        let host_route = format!("{header}eth0\t00000000\t0101A8C0\t0003\t0\t0\t0\tFFFFFFFF\n");
+        assert_eq!(parse_default_gateway(&host_route), None);
+        let two = format!(
+            "{header}eth0\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\n\
+             wlan0\t00000000\t0201A8C0\t0003\t0\t0\t0\t00000000\n"
+        );
+        assert_eq!(
+            parse_default_gateway(&two).as_deref(),
+            Some("192.168.1.2"),
+            "lowest metric must win"
+        );
+        let short = format!("{header}eth0\t00000000\t1\t0003\t0\t0\t0\t00000000\n");
+        assert_eq!(parse_default_gateway(&short), None);
+    }
+
+    #[test]
+    fn proof19_backlight_over_max_and_uptime_inf_refused() {
+        // Forged brightness > max clamped to 100%; an "inf"
+        // uptime saturated to u64::MAX seconds.
+        assert_eq!(backlight_pct(200, 100), None);
+        assert_eq!(parse_uptime("inf 0"), 0);
+        assert_eq!(parse_uptime("-5 0"), 0);
+    }
+}
+
+#[cfg(test)]
+mod proof27_tests {
+    use super::*;
+
+    #[test]
+    fn proof27_autostart_disable_without_entry_group_is_not_false_success() {
+        // No [Desktop Entry] group: appending Hidden=true under
+        // some other group (or nowhere) must not pretend the
+        // entry was disabled. The text must come back unchanged
+        // so callers can tell nothing was flipped.
+        for text in [
+            "[Desktop Action new-window]\nExec=browser --new-window\n",
+            "Name=Browser\nExec=browser\nType=Application\n",
+            "",
+        ] {
+            assert_eq!(
+                autostart_set_enabled(text, false),
+                text,
+                "disable without [Desktop Entry] rewrote text: {text:?}"
+            );
+            assert_eq!(
+                autostart_set_enabled(text, true),
+                text,
+                "enable without [Desktop Entry] rewrote text: {text:?}"
+            );
+        }
+        // A real entry still flips, and re-parses disabled.
+        let entry = "[Desktop Entry]\nName=Browser\nExec=browser\nType=Application\n";
+        let disabled = autostart_set_enabled(entry, false);
+        assert_eq!(
+            parse_autostart(&disabled, "browser.desktop").map(|e| e.enabled),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn proof27_mimeapps_set_refuses_injection_shaped_inputs() {
+        let text = "[Default Applications]\ntext/html=old.desktop\n";
+        // Newline in the desktop id must not inject a second
+        // default; newline/equals in the mime key likewise.
+        let injected = mimeapps_set(
+            text,
+            "text/html",
+            Some("evil.desktop\nx-scheme-handler/http=evil"),
+        );
+        assert_eq!(injected, text, "desktop id injection rewrote mimeapps");
+        let injected = mimeapps_set(text, "text/html\nx-scheme-handler/http", Some("evil"));
+        assert_eq!(injected, text, "mime key injection rewrote mimeapps");
+        let injected = mimeapps_set(text, "text/html=evil", Some("evil"));
+        assert_eq!(injected, text, "mime key with '=' rewrote mimeapps");
+        assert_eq!(mimeapps_set(text, "text/html", Some("../evil")), text);
+        assert_eq!(mimeapps_set(text, "", Some("evil")), text);
+        // Legitimate set still works.
+        let ok = mimeapps_set(text, "text/html", Some("chromium"));
+        assert!(ok.contains("text/html=chromium.desktop"), "{ok}");
     }
 }
