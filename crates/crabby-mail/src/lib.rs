@@ -12728,4 +12728,93 @@ mod address_list_corpus_912_tests {
             assert_eq!(emails(raw), *expected, "input {raw:?}");
         }
     }
+    /// Issue #912 follow-up: a display tag opened before a
+    /// bare mailbox and never closed
+    /// (`[EXTERNAL maya@example.com, sam@example.com`) must
+    /// not swallow the neighbours after its first separator.
+    /// The angle-addr spelling already resyncs
+    /// (`[EXTERNAL Maya <maya@example.com>, ...`); the bare
+    /// spelling lost the whole field. The broken entry
+    /// itself keeps its closed reading (a tag-wrapped bare
+    /// mailbox is refused, closed or not); only the entries
+    /// after the separator are recovered. A tag that closes
+    /// makes its separators tag data again, and a mailbox
+    /// that is not yet complete before the separator earns
+    /// no resync point.
+    #[test]
+    fn issue912_unterminated_tag_before_bare_mailbox_resyncs() {
+        let cases: &[(&str, &[&str])] = &[
+            // Bare mailbox inside the unterminated tag.
+            (
+                "[EXTERNAL maya@example.com, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "[EXTERNAL maya@example.com; sam@example.com",
+                &["sam@example.com"],
+            ),
+            // Display name and nested tag before the mailbox.
+            (
+                "[EXTERNAL Maya maya@example.com, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "[[EXTERNAL] maya@example.com, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // Quoted local part and domain literal are
+            // complete mailboxes inside the tag.
+            (
+                "[EXTERNAL \"a b\"@example.com, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "[EXTERNAL maya@[127.0.0.1], sam@example.com",
+                &["sam@example.com"],
+            ),
+            // Neighbours before and after survive; an
+            // angle-addr neighbour in the tail parses whole.
+            (
+                "lee@example.com, [EXTERNAL maya@example.com, sam@example.com, bob@example.com",
+                &["lee@example.com", "sam@example.com", "bob@example.com"],
+            ),
+            (
+                "[EXTERNAL maya@example.com, Bob <bob@example.com>, sam@example.com",
+                &["bob@example.com", "sam@example.com"],
+            ),
+            // Group member: the group ';' inside the tag is
+            // the resync separator.
+            (
+                "Team: [EXTERNAL maya@example.com; sam@example.com;",
+                &["sam@example.com"],
+            ),
+            // A separator before the mailbox completes is
+            // tag data; the first separator after it resyncs.
+            (
+                "[EXTERNAL Maya, maya@example.com, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // The tag closes: its separators were tag data,
+            // never extracted, and the entry stays refused.
+            ("[EXTERNAL maya@example.com, sam@example.com]", &[]),
+            (
+                "[EXTERNAL maya@example.com], sam@example.com",
+                &["sam@example.com"],
+            ),
+            // Incomplete mailbox before the separator: no
+            // resync point, the tail stays untrusted.
+            ("[EXTERNAL maya@example, sam@example.com", &[]),
+            ("[EXTERNAL maya, sam@example.com", &[]),
+            // No separator inside the unterminated tag:
+            // dropped whole, completed neighbours kept.
+            ("[EXTERNAL maya@example.com", &[]),
+            (
+                "lee@example.com, [EXTERNAL maya@example.com",
+                &["lee@example.com"],
+            ),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(emails(raw), *expected, "input {raw:?}");
+        }
+    }
 }
