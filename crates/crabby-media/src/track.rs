@@ -1401,7 +1401,8 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// states no fired/return/compulsory-firing/
 /// red-eye bit; the return-light bits and a
 /// positive FlashEnergy state a fired strobe,
-/// so each agrees with bit 0.
+/// so each agrees with bit 0, as does
+/// LightSource 4, flash as the light source.
 /// MakerNote is manufacturer-opaque UNDEFINED;
 /// no vendor internal form is stated here.
 fn png_exif_exact(data: &[u8]) -> bool {
@@ -1502,6 +1503,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let mut sensitivity_type: Option<u16> = None;
         let (mut sos_stated, mut rei_stated, mut iso_stated) = (false, false, false);
         let (mut flash_value, mut flash_energy_positive) = (None::<u16>, false);
+        let mut light_source_flash = false;
         let (mut cell_width, mut cell_length) = (false, false);
         let mut thresholding_value: Option<u16> = None;
         let (mut number_of_inks, mut dot_range_count) = (None::<u64>, None::<u64>);
@@ -2604,6 +2606,10 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 0x9201 | 0x9203 | 0x9204 => ty == 10 && n == 1,
                 0x9202 | 0x9205 | 0x9206 => ty == 5 && n == 1,
                 0x9208 => {
+                    // LightSource 4 states flash as the
+                    // kind of light source, checked
+                    // below against a stated Flash.
+                    light_source_flash = ty == 3 && n == 1 && short1(value) == 4;
                     ty == 3
                         && n == 1
                         && matches!(
@@ -3147,6 +3153,19 @@ fn png_exif_exact(data: &[u8]) -> bool {
         // beside a fired flash, and at zero it
         // states as before.
         if flash_value.is_some_and(|v| v & 1 == 0) && flash_energy_positive {
+            return false;
+        }
+        // LightSource 4 states flash as the kind of
+        // light source, so it states a fired strobe:
+        // beside a stated Flash whose bit 0 states
+        // the flash did not fire -- no flash
+        // function included -- it states a light
+        // the Flash value denies. Alone, beside a
+        // fired flash, and every other stated light
+        // source beside either Flash state (daylight
+        // beside a fill flash included), it states
+        // as before.
+        if light_source_flash && flash_value.is_some_and(|v| v & 1 == 0) {
             return false;
         }
         // CellWidth/CellLength state one matrix.
@@ -43027,7 +43046,10 @@ mod proof223b_tests {
             add(&png, true, label);
         }
         for (png, label) in [
-            (exif(&[light(4), flash(0x00)]), "LightSource flash not fired"),
+            (
+                exif(&[light(4), flash(0x00)]),
+                "LightSource flash not fired",
+            ),
             (
                 exif(&[light(4), flash(0x10)]),
                 "LightSource flash suppression not fired",
