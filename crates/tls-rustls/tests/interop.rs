@@ -293,3 +293,84 @@ fn connect_over_and_shutdown_close_notify() {
     assert_eq!(&buf, b"ping");
     stream.shutdown().expect("shutdown");
 }
+
+#[test]
+fn roots_counts_are_honest() {
+    // Duplicate + malformed blocks count as skipped, not invisible.
+    let mut bundle = CA_PEM.to_vec();
+    bundle.extend_from_slice(CA_PEM);
+    bundle.extend_from_slice(
+        b"-----BEGIN CERTIFICATE-----\nnot base64!!\n-----END CERTIFICATE-----\n",
+    );
+    let (_roots, added, skipped) = roots_from_pem_bundle(&bundle);
+    assert_eq!((added, skipped), (1, 2));
+    // Oversized bundle: skipped is the marker count, not a fake 1.
+    let mut big = vec![b'#'; 4 * 1024 * 1024 + 1];
+    big.extend_from_slice(CA_PEM);
+    big.extend_from_slice(CA_PEM);
+    let (_roots, added, skipped) = roots_from_pem_bundle(&big);
+    assert_eq!((added, skipped), (0, 2));
+}
+
+#[test]
+fn server_config_rejects_ambiguous_pem() {
+    // Duplicate cert in chain.
+    let mut chain = RSA_LEAF_PEM.to_vec();
+    chain.extend_from_slice(RSA_LEAF_PEM);
+    assert!(server_config_from_pem(&chain, RSA_KEY_PEM, V13).is_err());
+    // Malformed extra cert block must not vanish.
+    let mut chain = RSA_LEAF_PEM.to_vec();
+    chain.extend_from_slice(b"-----BEGIN CERTIFICATE-----\njunk\n-----END CERTIFICATE-----\n");
+    assert!(server_config_from_pem(&chain, RSA_KEY_PEM, V13).is_err());
+    // Extra (encrypted) key block alongside a usable key.
+    let mut key = RSA_KEY_PEM.to_vec();
+    key.extend_from_slice(
+        b"-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n",
+    );
+    assert!(server_config_from_pem(RSA_LEAF_PEM, &key, V13).is_err());
+    // No resumption / early data on the server either.
+    let config = server_config_from_pem(RSA_LEAF_PEM, RSA_KEY_PEM, V13).expect("server config");
+    assert_eq!(config.send_tls13_tickets, 0);
+    assert_eq!(config.max_early_data_size, 0);
+}
+
+#[test]
+fn ipish_hostnames_rejected_before_dns() {
+    let (roots, _, _) = roots_from_pem_bundle(CA_PEM);
+    let config = client_config(roots, &[]).expect("client config");
+    for host in [
+        "127.1",
+        "2130706433",
+        "0x7f000001",
+        "0177.0.0.1",
+        "example.123",
+    ] {
+        assert!(
+            connect(host, 443, config.clone()).is_err(),
+            "{host} must be refused"
+        );
+    }
+}
+
+#[test]
+fn connect_falls_back_past_broken_first_address() {
+    // If ::1 resolves first, a listener there that accepts and
+    // drops must not mask the good IPv4 server (and vice versa
+    // this still passes by connecting directly). Every attempt
+    // verifies the same hostname.
+    let port = spawn_echo_server(RSA_LEAF_PEM, RSA_KEY_PEM, V13);
+    if let Ok(v6) = TcpListener::bind(("::1", port)) {
+        thread::spawn(move || {
+            if let Ok((sock, _)) = v6.accept() {
+                drop(sock);
+            }
+        });
+    }
+    let (roots, _, _) = roots_from_pem_bundle(CA_PEM);
+    let config = client_config(roots, &[b"echo"]).expect("client config");
+    let mut stream = connect("localhost", port, config).expect("connect with fallback");
+    stream.write_all(b"ping").expect("write");
+    let mut buf = [0u8; 4];
+    stream.read_exact(&mut buf).expect("read echo");
+    assert_eq!(&buf, b"ping");
+}
