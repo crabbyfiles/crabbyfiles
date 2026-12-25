@@ -435,8 +435,12 @@ fn modifier_letter_ascii(c: char) -> Option<char> {
 /// (U+1F12B..=U+1F12E, U+1F14A..=U+1F14F,
 /// U+1F16A..=U+1F16C, U+1F190), the partnership sign
 /// U+3250, and the CJK-block enclosed/square Latin
-/// abbreviations (U+32CC..=U+32CF, U+3371..=U+337A;
-/// the dm2/dm3 forms expand to letters plus a digit),
+/// abbreviations (U+32CC..=U+32CF, U+3371..=U+337A,
+/// and the rest of the square unit abbreviations
+/// U+3380..=U+33DD/U+33FF whose expansion is plain
+/// ASCII -- the micro/ohm/fraction and dotted a.m./
+/// Co./p.m. forms stay unmapped/refused; the dm2/dm3
+/// forms expand to letters plus a digit),
 /// expanding to one-to-three ASCII letters,
 /// superscript/subscript digits, the ASCII letters of
 /// that block, and superscript/subscript plus/equals
@@ -607,6 +611,120 @@ fn decode_host_spelling(host: &str) -> Option<String> {
                 ];
                 mapped.push_str(SQUARE_UNIT_ABBREV[(c as u32 - 0x3371) as usize]);
             }
+            // The rest of the square unit abbreviations
+            // U+3380..=U+33DD plus U+33FF (gal), continuing
+            // the U+3371..=U+337A set above: 76 of the 94
+            // in-range forms expand to plain ASCII (case
+            // kept, callers lowercase); the `None` slots
+            // expand to non-ASCII (micro/ohm/fraction
+            // forms, distinct punycode hosts in Node) or
+            // to dotted forms Node refuses (U+33C2 a.m.,
+            // U+33C7 Co., U+33D8 p.m. -- mapping must
+            // never conjure a label boundary), so they
+            // stay unmapped/refused.
+            '\u{3380}'..='\u{33dd}' => {
+                const SQUARE_UNIT_REST: [Option<&str>; 94] = [
+                    Some("pA"),
+                    Some("nA"),
+                    None,
+                    Some("mA"),
+                    Some("kA"),
+                    Some("KB"),
+                    Some("MB"),
+                    Some("GB"),
+                    Some("cal"),
+                    Some("kcal"),
+                    Some("pF"),
+                    Some("nF"),
+                    None,
+                    None,
+                    Some("mg"),
+                    Some("kg"),
+                    Some("Hz"),
+                    Some("kHz"),
+                    Some("MHz"),
+                    Some("GHz"),
+                    Some("THz"),
+                    None,
+                    Some("ml"),
+                    Some("dl"),
+                    Some("kl"),
+                    Some("fm"),
+                    Some("nm"),
+                    None,
+                    Some("mm"),
+                    Some("cm"),
+                    Some("km"),
+                    Some("mm2"),
+                    Some("cm2"),
+                    Some("m2"),
+                    Some("km2"),
+                    Some("mm3"),
+                    Some("cm3"),
+                    Some("m3"),
+                    Some("km3"),
+                    None,
+                    None,
+                    Some("Pa"),
+                    Some("kPa"),
+                    Some("MPa"),
+                    Some("GPa"),
+                    Some("rad"),
+                    None,
+                    None,
+                    Some("ps"),
+                    Some("ns"),
+                    None,
+                    Some("ms"),
+                    Some("pV"),
+                    Some("nV"),
+                    None,
+                    Some("mV"),
+                    Some("kV"),
+                    Some("MV"),
+                    Some("pW"),
+                    Some("nW"),
+                    None,
+                    Some("mW"),
+                    Some("kW"),
+                    Some("MW"),
+                    None,
+                    None,
+                    None,
+                    Some("Bq"),
+                    Some("cc"),
+                    Some("cd"),
+                    None,
+                    None,
+                    Some("dB"),
+                    Some("Gy"),
+                    Some("ha"),
+                    Some("HP"),
+                    Some("in"),
+                    Some("KK"),
+                    Some("KM"),
+                    Some("kt"),
+                    Some("lm"),
+                    Some("ln"),
+                    Some("log"),
+                    Some("lx"),
+                    Some("mb"),
+                    Some("mil"),
+                    Some("mol"),
+                    Some("PH"),
+                    None,
+                    Some("PPM"),
+                    Some("PR"),
+                    Some("sr"),
+                    Some("Sv"),
+                    Some("Wb"),
+                ];
+                match SQUARE_UNIT_REST[(c as u32 - 0x3380) as usize] {
+                    Some(expansion) => mapped.push_str(expansion),
+                    None => mapped.push(c),
+                }
+            }
+            '\u{33ff}' => mapped.push_str("gal"),
             // Superscript digits (1/2/3 live in Latin-1).
             '\u{2070}' => mapped.push('0'),
             '\u{b9}' => mapped.push('1'),
@@ -3197,6 +3315,139 @@ mod tests {
         // rules refuse, as Node keeps them distinct
         // (punycode) hosts.
         for cp in [0x32cb, 0x32d0, 0x3370, 0x337b] {
+            let c = char::from_u32(cp).unwrap();
+            assert!(
+                parse_absolute(&format!("https://a{c}b.example.com/a")).is_none(),
+                "U+{cp:04X}"
+            );
+        }
+    }
+
+    #[test]
+    fn square_unit_abbreviation_host_spellings_canonicalize() {
+        // The rest of the square unit abbreviations --
+        // U+3380..=U+33DD plus U+33FF (gal), continuing
+        // the U+3371..=U+337A set above -- expand to
+        // plain ASCII letters/digits in UTS46
+        // domain-to-ASCII, so each is the same host as
+        // its ASCII spelling, never a distinct origin.
+        // (Verified against Node v24.22.1's WHATWG URL
+        // parser, codepoint by codepoint: all 77 expand
+        // lowercased as sole label, embedded, and as
+        // the TLD. The in-range forms expanding to
+        // non-ASCII (micro/ohm/fraction-slash forms)
+        // stay distinct punycode hosts in Node and
+        // refused here; U+33C2/U+33C7/U+33D8 expand to
+        // dotted forms Node refuses outright, and they
+        // stay refused here too -- mapping must never
+        // conjure a label boundary.)
+        for (cp, expansion) in [
+            (0x3380, "pa"),
+            (0x3381, "na"),
+            (0x3383, "ma"),
+            (0x3384, "ka"),
+            (0x3385, "kb"),
+            (0x3386, "mb"),
+            (0x3387, "gb"),
+            (0x3388, "cal"),
+            (0x3389, "kcal"),
+            (0x338a, "pf"),
+            (0x338b, "nf"),
+            (0x338e, "mg"),
+            (0x338f, "kg"),
+            (0x3390, "hz"),
+            (0x3391, "khz"),
+            (0x3392, "mhz"),
+            (0x3393, "ghz"),
+            (0x3394, "thz"),
+            (0x3396, "ml"),
+            (0x3397, "dl"),
+            (0x3398, "kl"),
+            (0x3399, "fm"),
+            (0x339a, "nm"),
+            (0x339c, "mm"),
+            (0x339d, "cm"),
+            (0x339e, "km"),
+            (0x339f, "mm2"),
+            (0x33a0, "cm2"),
+            (0x33a1, "m2"),
+            (0x33a2, "km2"),
+            (0x33a3, "mm3"),
+            (0x33a4, "cm3"),
+            (0x33a5, "m3"),
+            (0x33a6, "km3"),
+            (0x33a9, "pa"),
+            (0x33aa, "kpa"),
+            (0x33ab, "mpa"),
+            (0x33ac, "gpa"),
+            (0x33ad, "rad"),
+            (0x33b0, "ps"),
+            (0x33b1, "ns"),
+            (0x33b3, "ms"),
+            (0x33b4, "pv"),
+            (0x33b5, "nv"),
+            (0x33b7, "mv"),
+            (0x33b8, "kv"),
+            (0x33b9, "mv"),
+            (0x33ba, "pw"),
+            (0x33bb, "nw"),
+            (0x33bd, "mw"),
+            (0x33be, "kw"),
+            (0x33bf, "mw"),
+            (0x33c3, "bq"),
+            (0x33c4, "cc"),
+            (0x33c5, "cd"),
+            (0x33c8, "db"),
+            (0x33c9, "gy"),
+            (0x33ca, "ha"),
+            (0x33cb, "hp"),
+            (0x33cc, "in"),
+            (0x33cd, "kk"),
+            (0x33ce, "km"),
+            (0x33cf, "kt"),
+            (0x33d0, "lm"),
+            (0x33d1, "ln"),
+            (0x33d2, "log"),
+            (0x33d3, "lx"),
+            (0x33d4, "mb"),
+            (0x33d5, "mil"),
+            (0x33d6, "mol"),
+            (0x33d7, "ph"),
+            (0x33d9, "ppm"),
+            (0x33da, "pr"),
+            (0x33db, "sr"),
+            (0x33dc, "sv"),
+            (0x33dd, "wb"),
+            (0x33ff, "gal"),
+        ] {
+            let c = char::from_u32(cp).unwrap();
+            let raw = format!("https://{c}.example.com/a");
+            let u = parse_absolute(&raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, format!("{expansion}.example.com"), "{raw}");
+            assert!(!u.is_local(), "{raw}");
+            let raw = format!("https://x{c}y.example.com/a");
+            let u = parse_absolute(&raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, format!("x{expansion}y.example.com"), "{raw}");
+            let raw = format!("https://example.{c}/a");
+            let u = parse_absolute(&raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, format!("example.{expansion}"), "{raw}");
+        }
+        // Percent-encoded UTF-8 decodes, then maps
+        // (U+3380, U+3390, U+33FF).
+        for (raw, host) in [
+            ("https://a%e3%8e%80b.example.com/a", "apab.example.com"),
+            ("https://%e3%8e%90.example.com/a", "hz.example.com"),
+            ("https://a%e3%8f%bfb.example.com/a", "agalb.example.com"),
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, host, "{raw}");
+        }
+        // In-range non-ASCII/dotted neighbours and the
+        // block neighbours stay unmapped/refused.
+        for cp in [
+            0x3382, 0x338c, 0x338d, 0x3395, 0x339b, 0x33a7, 0x33a8, 0x33ae, 0x33af, 0x33b2, 0x33b6,
+            0x33bc, 0x33c0, 0x33c1, 0x33c2, 0x33c6, 0x33c7, 0x33d8, 0x33de, 0x33fe,
+        ] {
             let c = char::from_u32(cp).unwrap();
             assert!(
                 parse_absolute(&format!("https://a{c}b.example.com/a")).is_none(),
