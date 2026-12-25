@@ -941,6 +941,8 @@ const EXECUTABLE_EXTS: &[&str] = &[
     "xlam",
     "ppam",
     "sldm",
+    // Agent already refuses wasm (proof30).
+    "wasm",
 ];
 
 /// Credential-bearing local path (proof28): opening one
@@ -1010,17 +1012,27 @@ fn token_like(query_or_frag: &str) -> bool {
         "asp.net_sessionid",
         "sid",
         "otp",
+        // Session-id / OAuth CSRF names (proof30).
+        "session_id",
+        "connect.sid",
+        "cfid",
+        "cftoken",
+        "pwd",
+        "pass",
+        "state",
+        "nonce",
         "api-key",
         "bearer",
     ];
     if lower.split(['&', ';', '#', '?']).any(|pair| {
         pair.split_once('=').is_some_and(|(name, value)| {
             !value.is_empty()
-                && names.iter().any(|n| {
-                    name == *n
-                        || name.ends_with(&format!("_{n}"))
-                        || name.ends_with(&format!("-{n}"))
-                })
+                && (name.starts_with("aspsessionid")
+                    || names.iter().any(|n| {
+                        name == *n
+                            || name.ends_with(&format!("_{n}"))
+                            || name.ends_with(&format!("-{n}"))
+                    }))
         })
     }) {
         return true;

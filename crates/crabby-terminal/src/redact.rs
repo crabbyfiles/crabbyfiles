@@ -175,6 +175,9 @@ const SECRET_KEYWORDS: &[&str] = &[
     "mnemonic",
     // Aligned with env_model (proof29).
     "recovery",
+    // Aligned with env_model (proof30).
+    "keystore",
+    "keyfile",
 ];
 
 fn is_secret_name(name: &str) -> bool {
@@ -221,6 +224,7 @@ fn is_secret_name(name: &str) -> bool {
                 | "hmac"
                 | "pin"
                 | "recovery"
+                | "cert"
         )
     })
 }

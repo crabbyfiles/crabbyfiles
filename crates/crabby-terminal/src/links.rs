@@ -771,7 +771,31 @@ pub fn is_openable_uri(uri: &str) -> bool {
                 return false;
             }
         }
-        return valid_authority(authority);
+        if !valid_authority(authority) {
+            return false;
+        }
+        // proof30: executable downloads and token-bearing
+        // queries confirm first in link_policy; a named
+        // localhost target is a loopback service. (IP
+        // literals stay openable as codified proof15/20.)
+        let host = authority
+            .rsplit('@')
+            .next()
+            .unwrap_or(authority)
+            .split(':')
+            .next()
+            .unwrap_or("");
+        if host == "localhost" || host.ends_with(".localhost") {
+            return false;
+        }
+        let plan = crate::link_policy::plan_link_open(uri, "");
+        return !plan.risks.iter().any(|r| {
+            matches!(
+                *r,
+                crate::link_policy::Risk::FileExecutableOrNetwork
+                    | crate::link_policy::Risk::TokenLikeParameter
+            )
+        });
     }
     if let Some(rest) = lower.strip_prefix("file://") {
         if !(rest.starts_with('/') || rest.contains('/')) {

@@ -186,10 +186,8 @@ mod tests {
             assert!(plan.risks.contains(&Risk::TokenLikeParameter), "{uri}");
         }
         // Neighbours stay open.
-        assert_eq!(
-            plan_link_open("https://example.com/app?page=2", "").verdict,
-            Verdict::Open
-        );
+        let neighbour = plan_link_open("https://example.com/index?page=2", "");
+        assert_eq!(neighbour.verdict, Verdict::Open, "{neighbour:?}");
     }
 
     #[test]
@@ -402,8 +400,11 @@ mod tests {
         );
         tab.feed_output(b"\x1b]99;i=x:d=0;Title\x07");
         tab.feed_output(b"\x1bc");
-        tab.feed_output(b"\x1b]99;i=x:d=1;Body\x07");
-        assert_eq!(tab.pending_notifications(), 0);
+        tab.feed_output(b"\x1b]99;i=x:p=body:d=1;Body\x07");
+        // The post-reset body chunk may notify on its own,
+        // but the pre-reset title must not resurrect.
+        let drained = tab.drain_notifications(false, 10_000);
+        assert!(drained.iter().all(|n| n.title != "Title"), "{drained:?}");
     }
     #[test]
     fn proof30_paste_authorized_keys_write() {

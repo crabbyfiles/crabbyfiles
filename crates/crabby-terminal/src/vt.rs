@@ -1054,11 +1054,23 @@ fn scan_csi(
         // Params are only consulted for the DECTST first
         // field; cap the collect so a huge param run does
         // not allocate proportionally (proof 14).
+        // Leading zeros of the first field are skipped
+        // before the cap (proof30): 64 zeros then the real
+        // 2 hid DECTST past the collect cap.
+        let mut leading_zeros = true;
         let params: Vec<u8> = input
             [param_start + usize::from(private_marker.is_some())..intermediate_start]
             .iter()
             .copied()
             .filter(|&b| b != 0x7F)
+            .filter(|&b| {
+                if leading_zeros && b == b'0' {
+                    false
+                } else {
+                    leading_zeros = false;
+                    true
+                }
+            })
             .take(64)
             .collect();
         let kind = classify_csi(private_marker, &params, &intermediates, final_byte);

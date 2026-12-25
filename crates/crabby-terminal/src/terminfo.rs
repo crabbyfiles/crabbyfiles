@@ -654,7 +654,15 @@ pub struct FeatureVerdict {
 /// which is exactly the honesty split that module describes.
 pub fn negotiate(entry: &Entry) -> Vec<FeatureVerdict> {
     let colors = entry.colors();
-    let has_str = |name: &str| entry.str_cap(name).is_some_and(|b| !b.is_empty());
+    // A feature cap must at least carry an escape
+    // sequence (proof30, as Ms proof27): garbage text
+    // claimed bracketed paste/focus/mouse/sync/cursor.
+    let has_str = |name: &str| entry.str_cap(name).is_some_and(|b| b.contains(&0x1b));
+    let cap_contains = |name: &str, needle: &[u8]| {
+        entry
+            .str_cap(name)
+            .is_some_and(|b| b.windows(needle.len()).any(|w| w == needle))
+    };
     // Ms claims OSC 52 only in its recognised shape
     // (ESC ] 52 ; %p1%s ; %p2%s terminator): any non-empty
     // value claimed clipboard support (proof27).
@@ -683,17 +691,21 @@ pub fn negotiate(entry: &Entry) -> Vec<FeatureVerdict> {
         verdict(Feature::ClipboardOsc52, ms_is_osc52, "Ms"),
         verdict(
             Feature::BracketedPaste,
-            has_str("BE") && has_str("BD"),
+            cap_contains("BE", b"?2004h") && cap_contains("BD", b"?2004l"),
             "BE/BD",
         ),
         verdict(
             Feature::FocusReporting,
-            has_str("fe") && has_str("fd"),
+            cap_contains("fe", b"?1004h") && cap_contains("fd", b"?1004l"),
             "fe/fd",
         ),
-        verdict(Feature::MouseSgr, has_str("XM"), "XM"),
+        verdict(Feature::MouseSgr, cap_contains("XM", b"1006"), "XM"),
         verdict(Feature::AlternateScreen, has_str("smcup"), "smcup"),
-        verdict(Feature::SynchronizedOutput, has_str("Sync"), "Sync"),
+        verdict(
+            Feature::SynchronizedOutput,
+            cap_contains("Sync", b"2026"),
+            "Sync",
+        ),
         verdict(Feature::KittyKeyboard, false, "not in terminfo"),
         // Neither `kbs` (backspace) nor `kind` (insert key)
         // proves modifyOtherKeys; terminfo cannot express it.
@@ -703,7 +715,11 @@ pub fn negotiate(entry: &Entry) -> Vec<FeatureVerdict> {
         verdict(Feature::InlineImages, false, "not in terminfo"),
         verdict(Feature::ShellIntegration, false, "not in terminfo"),
         verdict(Feature::Notifications, false, "not in terminfo"),
-        verdict(Feature::CursorShape, has_str("Ss"), "Ss"),
+        verdict(
+            Feature::CursorShape,
+            cap_contains("Ss", b"%p") && has_str("Ss"),
+            "Ss",
+        ),
         verdict(Feature::GraphemeClustering, false, "not in terminfo"),
         verdict(Feature::InBandResize, false, "not in terminfo"),
         verdict(Feature::ColorSchemeReporting, false, "not in terminfo"),

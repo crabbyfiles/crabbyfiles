@@ -125,6 +125,22 @@ fn host_ok(host: &str) -> bool {
     {
         return name.parse::<std::net::Ipv4Addr>().is_ok();
     }
+    // inet_aton spellings (proof30): resolvers read
+    // 127.1 / 127.0.1 / 0x7f.1 / 2130706433 / 0177.0.0.1
+    // as IP literals, so a numeric-ish host that is not a
+    // canonical IPv4 address is refused rather than
+    // classified as a (non-loopback) hostname.
+    let numeric_label = |label: &str| {
+        !label.is_empty()
+            && (label.bytes().all(|b| b.is_ascii_digit())
+                || label
+                    .strip_prefix("0x")
+                    .or_else(|| label.strip_prefix("0X"))
+                    .is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit())))
+    };
+    if labels.iter().all(|label| numeric_label(label)) {
+        return false;
+    }
     true
 }
 

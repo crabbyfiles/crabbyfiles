@@ -117,6 +117,9 @@ pub enum FindingKind {
     /// Reverse-shell shape: `/dev/tcp|udp/` redirection
     /// or `nc`/`ncat`/`socat` with an exec flag (proof28).
     ReverseShell,
+    /// Writing/appending to `authorized_keys`: grants
+    /// remote access (proof30).
+    CredentialFileWrite,
     /// The text is long enough that a human plausibly did not
     /// read all of it before pasting.
     VeryLong,
@@ -145,6 +148,7 @@ impl FindingKind {
             FindingKind::ForkBomb => "fork bomb",
             FindingKind::InterpreterCodeString => "interpreter code string",
             FindingKind::ReverseShell => "reverse shell",
+            FindingKind::CredentialFileWrite => "writes to authorized_keys",
             FindingKind::VeryLong => "very long paste",
         }
     }
@@ -329,6 +333,22 @@ const COMMAND_WRAPPERS: &[&str] = &[
     "nsenter",
     "chroot",
     "bwrap",
+    // Tracers/sandboxes/schedulers the agent already
+    // refuses (proof30): each runs the next word.
+    "bubblewrap",
+    "strace",
+    "ltrace",
+    "valgrind",
+    "fakeroot",
+    "numactl",
+    "firejail",
+    "proot",
+    "watch",
+    "parallel",
+    "ssh-agent",
+    "dbus-run-session",
+    "chrt",
+    "prlimit",
 ];
 
 fn is_assignment(word: &str) -> bool {
@@ -502,7 +522,7 @@ fn command_words(line: &str) -> Vec<String> {
                 "chroot" | "chroot:root" => {
                     matches!(cur.as_str(), "--userspec" | "--groups")
                 }
-                "bwrap" => matches!(
+                "bwrap" | "bubblewrap" => matches!(
                     cur.as_str(),
                     "--tmpfs"
                         | "--proc"
@@ -533,12 +553,35 @@ fn command_words(line: &str) -> Vec<String> {
                         | "--ro-overlay"
                         | "--overlay-src"
                 ),
+                "strace" | "ltrace" => matches!(
+                    cur.as_str(),
+                    "-o" | "-e" | "-p" | "-s" | "-E" | "-a" | "--output" | "--trace" | "--attach"
+                ),
+                "proot" => matches!(cur.as_str(), "-r" | "-w" | "-b" | "-q" | "--rootfs"),
+                "watch" => matches!(cur.as_str(), "-n" | "--interval"),
+                "parallel" => matches!(
+                    cur.as_str(),
+                    "-j" | "--jobs" | "-n" | "-P" | "--max-args" | "--max-procs"
+                ),
+                "numactl" => matches!(
+                    cur.as_str(),
+                    "-m" | "-C"
+                        | "-N"
+                        | "-i"
+                        | "--cpunodebind"
+                        | "--physcpubind"
+                        | "--membind"
+                        | "--interleave"
+                ),
+                "chrt" => matches!(cur.as_str(), "-p" | "--pid"),
+                "prlimit" => matches!(cur.as_str(), "-p" | "--pid"),
+                "firejail" => matches!(cur.as_str(), "--profile" | "--private" | "--whitelist"),
                 _ => false,
             };
             if flag_takes_arg {
                 // bwrap bind/setenv/symlink/overlay flags
                 // take two arguments (proof29).
-                *skip_wrapper_arg = if wrapper_name.as_str() == "bwrap"
+                *skip_wrapper_arg = if matches!(wrapper_name.as_str(), "bwrap" | "bubblewrap")
                     && matches!(
                         cur.as_str(),
                         "--ro-bind"
@@ -751,6 +794,21 @@ const SHELLS: &[&str] = &[
     "bun",
     // `$SHELL` normalised (proof27).
     "shell",
+    // Shells/interpreters the agent refuses (proof30).
+    "nu",
+    "nushell",
+    "mksh",
+    "xonsh",
+    "elvish",
+    "awk",
+    "gawk",
+    "mawk",
+    "julia",
+    "groovy",
+    "pypy",
+    "rscript",
+    "guile",
+    "racket",
 ];
 
 /// Fetchers whose output/file is untrusted remote content.
@@ -1182,6 +1240,20 @@ pub fn analyze_paste(text: &str, bracketed: bool) -> PasteReport {
                 }))
         {
             push(PasteRisk::Danger, FindingKind::ReverseShell, Some(idx));
+        }
+        // authorized_keys write (proof30): appending a key
+        // grants remote access however it is spelled.
+        if lower.contains("authorized_keys")
+            && (line.contains('>')
+                || cmds
+                    .iter()
+                    .any(|c| matches!(c.as_str(), "tee" | "cp" | "mv" | "install" | "dd")))
+        {
+            push(
+                PasteRisk::Danger,
+                FindingKind::CredentialFileWrite,
+                Some(idx),
+            );
         }
         // Download-or-decode piped into a shell: a pipe whose
         // right-hand command is a shell/interpreter, with a
