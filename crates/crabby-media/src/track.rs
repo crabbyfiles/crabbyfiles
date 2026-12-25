@@ -1323,8 +1323,14 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// stated BitsPerSample depth outside that
 /// precision; Compression 6, JPEG encoding,
 /// likewise never beside a depth outside 2 to 16
-/// bits or a palette photometric, whose indices
-/// JPEG does not code), InkSet states 1 or 2 (1, CMYK,
+/// bits, a palette photometric, whose indices
+/// JPEG does not code, or a SampleFormat stating
+/// a signed, floating-point, or complex sample,
+/// JPEG coding unsigned integer samples; a
+/// palette photometric likewise never beside a
+/// first SampleFormat stating such a sample, its
+/// first sample being an unsigned ColorMap
+/// index), InkSet states 1 or 2 (1, CMYK,
 /// stating four inks against a stated ink/name/
 /// DotRange count; the ink tags state a separated
 /// image, one sample per ink, so never beside
@@ -4607,6 +4613,31 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 || photometric == Some(3))
         {
             return false;
+        }
+        // JPEG likewise codes unsigned integer
+        // samples, so beside Compression 6 a stated
+        // SampleFormat stating a signed (2),
+        // floating-point (3), complex-integer (5),
+        // or complex-floating-point (6) sample
+        // states a sample JPEG does not code. A
+        // palette photometric (3) likewise states
+        // its first sample as an unsigned index
+        // into the ColorMap, so beside it a stated
+        // first SampleFormat stating such a sample
+        // states an index that is not an index; a
+        // non-unsigned extra sample past the index
+        // states its own sample. Either side alone,
+        // those formats beside uncompressed or a
+        // grayscale/RGB/YCbCr photometric, and
+        // unsigned (1) or undefined (4) beside
+        // either state as before.
+        if let Some(formats) = &sample_format_values {
+            let non_unsigned = |format: &u16| matches!(format, 2 | 3 | 5 | 6);
+            if (compression == Some(6) && formats.iter().any(non_unsigned))
+                || (photometric == Some(3) && formats.first().is_some_and(non_unsigned))
+            {
+                return false;
+            }
         }
         // A stated JPEG table lies whole in the
         // profile, as a strip does: a quantization
