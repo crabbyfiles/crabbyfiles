@@ -19,9 +19,13 @@
 //! - `nativeResponderVerify(handle, cA) -> psk (32)`
 //! - `nativeClose(handle)` — abandon a state (secrets wiped on drop)
 //!
-//! Handles are opaque registry ids, never pointers, so a stale or
-//! forged handle from Kotlin cannot dereference freed memory.
-//! Finish/verify consume the handle exactly once.
+//! Handles are opaque, unguessable registry ids, never pointers,
+//! so a stale or forged handle from Kotlin cannot dereference
+//! freed memory or address another handshake's state by counting
+//! up from a known handle. Finish/verify consume the handle
+//! exactly once. Every failure returns `null`: pending JNI
+//! exceptions from the array calls are cleared here rather than
+//! propagating into Kotlin as a throw the contract never promised.
 //!
 //! JNI plumbing: no `jni` crate (dependency policy: pure-Rust
 //! audited crates only, and this needs four functions). The
@@ -31,10 +35,9 @@
 //! chapter 4). The tests below drive these exports through a fake
 //! vtable at exactly those indices.
 
-use crabby_core::nearby::{PakeInitiator, PakeResponder};
+use crabby_core::nearby::{generate_pairing_token, PakeInitiator, PakeResponder};
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Mutex;
 
 enum PakeState {
@@ -48,7 +51,6 @@ struct Entry {
 }
 
 static STATES: Mutex<Option<HashMap<i64, Entry>>> = Mutex::new(None);
-static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
 
 /// Live PAKE states are bounded: a caller that starts states
 /// without finishing/closing them fails closed instead of
@@ -68,7 +70,44 @@ fn wipe(bytes: &mut [u8]) {
 }
 
 fn prune_expired(map: &mut HashMap<i64, Entry>, now: std::time::Instant) {
-    map.retain(|_, entry| now.duration_since(entry.created) < MAX_STATE_AGE);
+    // Saturating: the release profile is panic=abort, so no
+    // clock arithmetic here may panic across the FFI boundary.
+    map.retain(|_, entry| now.saturating_duration_since(entry.created) < MAX_STATE_AGE);
+}
+
+/// Wipe-on-drop wrapper: secret copies are cleared on every
+/// exit path, including an early `?` from a later array read
+/// and unwinding, not only on the happy path.
+struct SecretVec(Vec<u8>);
+
+impl std::ops::Deref for SecretVec {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for SecretVec {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
+}
+
+struct SecretString(String);
+
+impl std::ops::Deref for SecretString {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        // Zeroing keeps the length; the buffer is only freed
+        // afterwards, never read as UTF-8 again.
+        wipe(unsafe { self.0.as_mut_vec() });
+    }
 }
 
 fn lock_states() -> std::sync::MutexGuard<'static, Option<HashMap<i64, Entry>>> {
@@ -77,14 +116,24 @@ fn lock_states() -> std::sync::MutexGuard<'static, Option<HashMap<i64, Entry>>> 
     STATES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn next_handle(counter: &AtomicI64) -> Option<i64> {
-    // Checked: a wrapping counter would spin through negative
-    // values while holding the registry lock. Fail closed at
-    // the end of the handle space instead.
-    counter
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |h| h.checked_add(1))
-        .ok()
-        .filter(|h| *h > 0)
+/// Parse a handle from the first 15 hex digits (60 bits) of a
+/// core pairing token. Positive and nonzero so it survives the
+/// Kotlin `Long` round-trip and never collides with a sentinel.
+fn handle_from_token(token: &str) -> Option<i64> {
+    let hex = token.strip_prefix("ct1_")?.get(..15)?;
+    let value = i64::from_str_radix(hex, 16).ok()?;
+    (value > 0).then_some(value)
+}
+
+fn random_handle() -> Option<i64> {
+    // Unguessable capability, not a sequence: a caller that
+    // learns one handle must not be able to finish, verify, or
+    // close another handshake by counting. Reuses core's OS-RNG
+    // token (the PAKE start that precedes registration has just
+    // drawn from the same RNG successfully); the token copy is
+    // wiped, only 60 bits survive as the handle.
+    let token = SecretString(generate_pairing_token());
+    handle_from_token(&token)
 }
 
 fn register(state: PakeState) -> Option<i64> {
@@ -94,8 +143,12 @@ fn register(state: PakeState) -> Option<i64> {
     if map.len() >= MAX_STATES {
         return None;
     }
-    loop {
-        let handle = next_handle(&NEXT_HANDLE)?;
+    // Bounded collision retry: 60-bit handles in a 64-entry
+    // registry collide with negligible probability; fail
+    // closed rather than spin holding the lock if the RNG
+    // ever repeats itself.
+    for _ in 0..128 {
+        let handle = random_handle()?;
         if !map.contains_key(&handle) {
             map.insert(
                 handle,
@@ -107,6 +160,7 @@ fn register(state: PakeState) -> Option<i64> {
             return Some(handle);
         }
     }
+    None
 }
 
 fn take(handle: i64) -> Option<PakeState> {
@@ -162,7 +216,7 @@ fn take_responder(handle: i64) -> Option<PakeResponder> {
     }
 }
 
-fn secret_string(bytes: &[u8]) -> Option<String> {
+fn secret_string(bytes: &[u8]) -> Option<SecretString> {
     // Exactly a 6-digit PIN or a canonical `ct1_` + 32 lowercase
     // hex token — anything else (short/long PIN, control bytes,
     // uppercase token) is refused here rather than deriving a
@@ -175,15 +229,13 @@ fn secret_string(bytes: &[u8]) -> Option<String> {
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     });
-    (pin || token).then(|| text.to_string())
+    (pin || token).then(|| SecretString(text.to_string()))
 }
 
 fn initiator_start(secret: &[u8]) -> Option<Vec<u8>> {
-    let mut secret = secret_string(secret)?;
-    let started = PakeInitiator::start(&secret);
-    // Our copy of the PIN/token must not linger in freed heap.
-    wipe(unsafe { secret.as_mut_vec() });
-    let (state, payload) = started.ok()?;
+    let secret = secret_string(secret)?;
+    // Our copy of the PIN/token is wiped on drop (SecretString).
+    let (state, payload) = PakeInitiator::start(&secret).ok()?;
     if payload.len() != 33 {
         return None;
     }
@@ -212,10 +264,8 @@ fn responder_start(secret: &[u8], payload: &[u8]) -> Option<Vec<u8>> {
     if payload.len() != 33 {
         return None;
     }
-    let mut secret = secret_string(secret)?;
-    let started = PakeResponder::start(&secret, payload);
-    wipe(unsafe { secret.as_mut_vec() });
-    let (state, reply) = started.ok()?;
+    let secret = secret_string(secret)?;
+    let (state, reply) = PakeResponder::start(&secret, payload).ok()?;
     if reply.len() != 64 {
         return None;
     }
@@ -242,6 +292,9 @@ type JByteArray = *mut c_void;
 type JLong = i64;
 type JSize = i32;
 
+const IDX_EXCEPTION_OCCURRED: usize = 15;
+const IDX_EXCEPTION_CLEAR: usize = 17;
+const IDX_DELETE_LOCAL_REF: usize = 23;
 const IDX_GET_ARRAY_LENGTH: usize = 171;
 const IDX_NEW_BYTE_ARRAY: usize = 176;
 const IDX_GET_BYTE_ARRAY_REGION: usize = 200;
@@ -264,6 +317,49 @@ unsafe fn vtable_fn<T>(env: JNIEnv, index: usize) -> Option<T> {
     Some(std::mem::transmute_copy(&slot))
 }
 
+/// Clear any pending JNI exception, returning whether one was
+/// pending. The contract is `null` on any failure: an array
+/// call that throws (OOM in NewByteArray, a region error) must
+/// not propagate into Kotlin as an undocumented throw, and no
+/// further JNI call may be made while an exception is pending.
+///
+/// # Safety
+/// `env` must be a valid JNI interface pointer from the VM.
+unsafe fn clear_pending_exception(env: JNIEnv) -> bool {
+    let Some(occurred) =
+        vtable_fn::<unsafe extern "system" fn(JNIEnv) -> JObject>(env, IDX_EXCEPTION_OCCURRED)
+    else {
+        return false;
+    };
+    let throwable = occurred(env);
+    if throwable.is_null() {
+        return false;
+    }
+    if let Some(clear) = vtable_fn::<unsafe extern "system" fn(JNIEnv)>(env, IDX_EXCEPTION_CLEAR) {
+        clear(env);
+    }
+    if let Some(delete) =
+        vtable_fn::<unsafe extern "system" fn(JNIEnv, JObject)>(env, IDX_DELETE_LOCAL_REF)
+    {
+        delete(env, throwable);
+    }
+    true
+}
+
+/// # Safety
+/// `env` must be a valid JNI interface pointer from the VM;
+/// `object` a local reference (may be null).
+unsafe fn delete_local_ref(env: JNIEnv, object: JObject) {
+    if object.is_null() {
+        return;
+    }
+    if let Some(delete) =
+        vtable_fn::<unsafe extern "system" fn(JNIEnv, JObject)>(env, IDX_DELETE_LOCAL_REF)
+    {
+        delete(env, object);
+    }
+}
+
 /// # Safety
 /// `env`/`array` must come from the VM (array may be null).
 unsafe fn read_byte_array(env: JNIEnv, array: JByteArray, max_len: JSize) -> Option<Vec<u8>> {
@@ -273,6 +369,9 @@ unsafe fn read_byte_array(env: JNIEnv, array: JByteArray, max_len: JSize) -> Opt
     let get_len: unsafe extern "system" fn(JNIEnv, JByteArray) -> JSize =
         vtable_fn(env, IDX_GET_ARRAY_LENGTH)?;
     let len = get_len(env, array);
+    if clear_pending_exception(env) {
+        return None;
+    }
     // Per-call cap checked before allocating/copying: every
     // legitimate input here is at most 64 bytes.
     if len < 0 || len > max_len {
@@ -283,6 +382,11 @@ unsafe fn read_byte_array(env: JNIEnv, array: JByteArray, max_len: JSize) -> Opt
         let get_region: unsafe extern "system" fn(JNIEnv, JByteArray, JSize, JSize, *mut u8) =
             vtable_fn(env, IDX_GET_BYTE_ARRAY_REGION)?;
         get_region(env, array, 0, len, out.as_mut_ptr());
+        if clear_pending_exception(env) {
+            // Partial copy may hold secret bytes; wipe it.
+            wipe(&mut out);
+            return None;
+        }
     }
     Some(out)
 }
@@ -300,36 +404,80 @@ unsafe fn write_byte_array(env: JNIEnv, bytes: &[u8]) -> JByteArray {
         return std::ptr::null_mut();
     };
     let array = new_array(env, bytes.len() as JSize);
-    if array.is_null() || bytes.is_empty() {
+    if clear_pending_exception(env) || array.is_null() {
+        // OOM: fail as null (contract), not a throw. Nothing
+        // was written yet, so no secret reaches the heap array.
+        delete_local_ref(env, array);
+        return std::ptr::null_mut();
+    }
+    if bytes.is_empty() {
         return array;
     }
     let Some(set_region) = vtable_fn::<
         unsafe extern "system" fn(JNIEnv, JByteArray, JSize, JSize, *const u8),
     >(env, IDX_SET_BYTE_ARRAY_REGION) else {
+        delete_local_ref(env, array);
         return std::ptr::null_mut();
     };
     set_region(env, array, 0, bytes.len() as JSize, bytes.as_ptr());
+    if clear_pending_exception(env) {
+        // Never hand back a partially written array: it may
+        // hold a truncated PSK the caller would misread.
+        delete_local_ref(env, array);
+        return std::ptr::null_mut();
+    }
     array
 }
 
 /// Run `f`, converting panics and `None` to a Java `null`.
+/// `f` also returns an abandon-handle for start calls: if the
+/// output array cannot be written, the just-registered state
+/// is closed instead of orphaned in the registry (holding
+/// secret material, unknown to Kotlin) until expiry.
 ///
 /// # Safety
 /// `env` must be a valid JNI interface pointer from the VM.
-unsafe fn jni_result(env: JNIEnv, f: impl FnOnce() -> Option<Vec<u8>>) -> JByteArray {
+unsafe fn jni_result(
+    env: JNIEnv,
+    f: impl FnOnce() -> Option<(Vec<u8>, Option<i64>)>,
+) -> JByteArray {
+    // A pending exception on entry forbids almost every JNI
+    // call; clear it and fail as null.
+    if clear_pending_exception(env) {
+        return std::ptr::null_mut();
+    }
     // The write is inside the unwind guard too: no panic may
     // cross into the JVM. Output bytes can carry the PSK, so
-    // our copy is wiped once the Java array holds it.
+    // our copy is wiped on drop once the Java array holds it.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut bytes = f()?;
+        let (bytes, abandon) = f()?;
+        let bytes = SecretVec(bytes);
         let array = write_byte_array(env, &bytes);
-        wipe(&mut bytes);
+        if array.is_null() {
+            if let Some(handle) = abandon {
+                let _ = take(handle);
+            }
+            return None;
+        }
         Some(array)
     }));
     match result {
         Ok(Some(array)) => array,
-        _ => std::ptr::null_mut(),
+        _ => {
+            clear_pending_exception(env);
+            std::ptr::null_mut()
+        }
     }
+}
+
+/// Pair a start output with its embedded handle for abandon
+/// cleanup if the output write fails.
+fn with_abandon(out: Vec<u8>) -> (Vec<u8>, Option<i64>) {
+    let handle = out
+        .get(..8)
+        .and_then(|b| b.try_into().ok())
+        .map(i64::from_be_bytes);
+    (out, handle)
 }
 
 /// `NativePake.nativeInitiatorStart(secret: ByteArray): ByteArray?`
@@ -343,10 +491,8 @@ pub unsafe extern "system" fn Java_com_crabbyfiles_app_NativePake_nativeInitiato
     secret: JByteArray,
 ) -> JByteArray {
     jni_result(env, || {
-        let mut secret = read_byte_array(env, secret, 36)?;
-        let out = initiator_start(&secret);
-        wipe(&mut secret);
-        out
+        let secret = SecretVec(read_byte_array(env, secret, 36)?);
+        initiator_start(&secret).map(with_abandon)
     })
 }
 
@@ -362,10 +508,8 @@ pub unsafe extern "system" fn Java_com_crabbyfiles_app_NativePake_nativeInitiato
     payload: JByteArray,
 ) -> JByteArray {
     jni_result(env, || {
-        let mut payload = read_byte_array(env, payload, 64)?;
-        let out = initiator_finish(handle, &payload);
-        wipe(&mut payload);
-        out
+        let payload = SecretVec(read_byte_array(env, payload, 64)?);
+        initiator_finish(handle, &payload).map(|out| (out, None))
     })
 }
 
@@ -381,12 +525,11 @@ pub unsafe extern "system" fn Java_com_crabbyfiles_app_NativePake_nativeResponde
     payload: JByteArray,
 ) -> JByteArray {
     jni_result(env, || {
-        let mut secret = read_byte_array(env, secret, 36)?;
-        let mut payload = read_byte_array(env, payload, 33)?;
-        let out = responder_start(&secret, &payload);
-        wipe(&mut secret);
-        wipe(&mut payload);
-        out
+        // Guards wipe on every path: if the payload read fails,
+        // the secret copy must not linger in freed heap.
+        let secret = SecretVec(read_byte_array(env, secret, 36)?);
+        let payload = SecretVec(read_byte_array(env, payload, 33)?);
+        responder_start(&secret, &payload).map(with_abandon)
     })
 }
 
@@ -402,10 +545,8 @@ pub unsafe extern "system" fn Java_com_crabbyfiles_app_NativePake_nativeResponde
     c_a: JByteArray,
 ) -> JByteArray {
     jni_result(env, || {
-        let mut c_a = read_byte_array(env, c_a, 32)?;
-        let out = responder_verify(handle, &c_a);
-        wipe(&mut c_a);
-        out
+        let c_a = SecretVec(read_byte_array(env, c_a, 32)?);
+        responder_verify(handle, &c_a).map(|out| (out, None))
     })
 }
 
@@ -415,14 +556,17 @@ pub unsafe extern "system" fn Java_com_crabbyfiles_app_NativePake_nativeResponde
 /// Called by the JVM; `handle` is an opaque registry id.
 #[no_mangle]
 pub unsafe extern "system" fn Java_com_crabbyfiles_app_NativePake_nativeClose(
-    _env: JNIEnv,
+    env: JNIEnv,
     _class: JObject,
     handle: JLong,
 ) {
+    // Close never throws into Kotlin either.
+    clear_pending_exception(env);
     let _ = std::panic::catch_unwind(|| {
         // Dropping the state wipes its secrets (core Drop impls).
         let _ = take(handle);
     });
+    clear_pending_exception(env);
 }
 
 #[cfg(test)]
@@ -438,6 +582,29 @@ mod tests {
     unsafe extern "system" fn fake_new_byte_array(_env: JNIEnv, len: JSize) -> JByteArray {
         Box::into_raw(Box::new(vec![0u8; len.max(0) as usize])) as JByteArray
     }
+    static FAKE_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static FAKE_THROW_GET: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    static FAKE_THROW_SET: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    use std::sync::atomic::Ordering::SeqCst;
+
+    unsafe extern "system" fn fake_exception_occurred(_env: JNIEnv) -> JObject {
+        if FAKE_PENDING.load(SeqCst) {
+            1usize as JObject // sentinel throwable, not a box
+        } else {
+            std::ptr::null_mut()
+        }
+    }
+    unsafe extern "system" fn fake_exception_clear(_env: JNIEnv) {
+        FAKE_PENDING.store(false, SeqCst);
+    }
+    unsafe extern "system" fn fake_delete_local_ref(_env: JNIEnv, object: JObject) {
+        // Free boxed byte arrays; ignore the throwable sentinel.
+        if (object as usize) > 0x1000 {
+            drop(Box::from_raw(object as *mut Vec<u8>));
+        }
+    }
     unsafe extern "system" fn fake_get_region(
         _env: JNIEnv,
         array: JByteArray,
@@ -445,6 +612,10 @@ mod tests {
         len: JSize,
         buf: *mut u8,
     ) {
+        if FAKE_THROW_GET.load(SeqCst) {
+            FAKE_PENDING.store(true, SeqCst);
+            return;
+        }
         let src = &*(array as *const Vec<u8>);
         std::ptr::copy_nonoverlapping(src.as_ptr().add(start as usize), buf, len as usize);
     }
@@ -455,6 +626,10 @@ mod tests {
         len: JSize,
         buf: *const u8,
     ) {
+        if FAKE_THROW_SET.load(SeqCst) {
+            FAKE_PENDING.store(true, SeqCst);
+            return;
+        }
         let dst = &mut *(array as *mut Vec<u8>);
         std::ptr::copy_nonoverlapping(buf, dst.as_mut_ptr().add(start as usize), len as usize);
     }
@@ -468,6 +643,9 @@ mod tests {
     impl FakeEnv {
         fn new() -> FakeEnv {
             let mut table = vec![std::ptr::null(); 240];
+            table[IDX_EXCEPTION_OCCURRED] = fake_exception_occurred as *const c_void;
+            table[IDX_EXCEPTION_CLEAR] = fake_exception_clear as *const c_void;
+            table[IDX_DELETE_LOCAL_REF] = fake_delete_local_ref as *const c_void;
             table[IDX_GET_ARRAY_LENGTH] = fake_get_array_length as *const c_void;
             table[IDX_NEW_BYTE_ARRAY] = fake_new_byte_array as *const c_void;
             table[IDX_GET_BYTE_ARRAY_REGION] = fake_get_region as *const c_void;
@@ -677,7 +855,7 @@ mod tests {
     }
 
     #[test]
-    fn expired_states_are_pruned_and_handle_space_fails_closed() {
+    fn expired_states_are_pruned_and_handles_are_unguessable() {
         let _serial = PROOF46_SERIAL.lock().unwrap();
         // Backdate a live state past the TTL: take must refuse
         // (and drop) it instead of finishing a stale handshake.
@@ -689,17 +867,80 @@ mod tests {
             entry.created -= MAX_STATE_AGE + std::time::Duration::from_secs(1);
         }
         assert!(take_initiator(handle).is_none());
-        // Handle counter at the end of its space fails closed
-        // rather than wrapping into a lock-holding spin.
-        let counter = AtomicI64::new(i64::MAX - 1);
-        assert_eq!(next_handle(&counter), Some(i64::MAX - 1));
-        assert_eq!(next_handle(&counter), None);
-        let counter = AtomicI64::new(-5);
-        assert_eq!(next_handle(&counter), None);
+        // Handles are unguessable 60-bit capabilities, not a
+        // sequence another caller can count through.
+        assert_eq!(
+            handle_from_token("ct1_0123456789abcdef0123456789abcdef"),
+            Some(0x0123_4567_89ab_cde)
+        );
+        assert_eq!(
+            handle_from_token("ct1_00000000000000000000000000000000"),
+            None
+        );
+        assert_eq!(handle_from_token("123456"), None);
+        let a = initiator_start(b"123456").unwrap();
+        let b = initiator_start(b"123456").unwrap();
+        assert!(handle_of(&a) > 0 && handle_of(&b) > 0);
+        assert_ne!(handle_of(&a), handle_of(&b));
+        assert_ne!(handle_of(&a).abs_diff(handle_of(&b)), 1);
+        let _ = take(handle_of(&a));
+        let _ = take(handle_of(&b));
         // Wipe actually clears.
         let mut buf = [7u8; 8];
         wipe(&mut buf);
         assert_eq!(buf, [0u8; 8]);
+    }
+
+    #[test]
+    fn jni_exceptions_become_null_and_orphans_are_closed() {
+        let _serial = PROOF46_SERIAL.lock().unwrap();
+        let mut fake = FakeEnv::new();
+        let env = fake.env();
+        let class = std::ptr::null_mut();
+        // Throwing input read: null, exception cleared, and a
+        // following normal call still works.
+        FAKE_THROW_GET.store(true, SeqCst);
+        assert!(fake
+            .take(unsafe {
+                Java_com_crabbyfiles_app_NativePake_nativeInitiatorStart(
+                    env,
+                    class,
+                    fake.array(b"123456"),
+                )
+            })
+            .is_none());
+        assert!(!FAKE_PENDING.load(SeqCst), "exception must be cleared");
+        FAKE_THROW_GET.store(false, SeqCst);
+        // Throwing output write after registration: null, and
+        // the orphaned state is closed, not left holding
+        // secrets until expiry (registry count unchanged).
+        let before = lock_states().as_ref().map_or(0, |m| m.len());
+        FAKE_THROW_SET.store(true, SeqCst);
+        assert!(fake
+            .take(unsafe {
+                Java_com_crabbyfiles_app_NativePake_nativeInitiatorStart(
+                    env,
+                    class,
+                    fake.array(b"123456"),
+                )
+            })
+            .is_none());
+        FAKE_THROW_SET.store(false, SeqCst);
+        assert!(!FAKE_PENDING.load(SeqCst));
+        let after = lock_states().as_ref().map_or(0, |m| m.len());
+        assert_eq!(before, after, "failed start must not orphan a state");
+        let start = fake
+            .take(unsafe {
+                Java_com_crabbyfiles_app_NativePake_nativeInitiatorStart(
+                    env,
+                    class,
+                    fake.array(b"123456"),
+                )
+            })
+            .expect("normal start after exception paths");
+        unsafe {
+            Java_com_crabbyfiles_app_NativePake_nativeClose(env, class, handle_of(&start));
+        }
     }
 
     #[test]
