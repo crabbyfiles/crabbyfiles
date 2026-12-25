@@ -61,22 +61,27 @@ impl Node {
 }
 
 pub fn event_label(e: &Event) -> String {
+    // Sanitized + capped at this boundary: hostile message text
+    // must not spoof nodes/[selected] markers or flood agents.
+    let message = crate::sanitize_log_text(&e.message, 512).replace('\n', " ");
+    let provider = crate::sanitize_log_text(&e.provider, 128);
+    let time = crate::sanitize_log_text(&e.time, 64);
     let pid = e.pid.map(|p| format!(", pid {p}")).unwrap_or_default();
     format!(
         "{}, {}, {}{}: {}",
         e.level.label(),
-        if e.time.is_empty() {
+        if time.is_empty() {
             "unknown time"
         } else {
-            &e.time
+            &time
         },
-        if e.provider.is_empty() {
+        if provider.is_empty() {
             "unknown provider"
         } else {
-            &e.provider
+            &provider
         },
         pid,
-        e.message
+        message
     )
 }
 
@@ -124,7 +129,10 @@ pub fn describe_view(
         if query.is_empty() {
             "Search events".into()
         } else {
-            format!("Search events, current query {query:?}")
+            format!(
+                "Search events, current query {:?}",
+                crate::sanitize_log_text(query, 128)
+            )
         },
     ));
     nodes.push(Node::new(
@@ -137,7 +145,8 @@ pub fn describe_view(
             "No events match the current filter.".into(),
         ));
     }
-    for e in visible {
+    // Bounded node list; count above already reports the total.
+    for e in visible.iter().take(500) {
         let mut n = Node::new(Role::ListItem, event_label(e));
         n.selected = Some(e.id) == selected_id;
         nodes.push(n);
@@ -146,7 +155,13 @@ pub fn describe_view(
         nodes.push(Node::new(Role::Heading, "Event detail".into()));
         nodes.push(Node::new(Role::Text, event_label(e)));
         if !e.raw.is_empty() && e.raw != e.message {
-            nodes.push(Node::new(Role::Text, format!("Raw: {}", e.raw)));
+            nodes.push(Node::new(
+                Role::Text,
+                format!(
+                    "Raw: {}",
+                    crate::sanitize_log_text(&e.raw, 1024).replace('\n', " ")
+                ),
+            ));
         }
     }
     nodes

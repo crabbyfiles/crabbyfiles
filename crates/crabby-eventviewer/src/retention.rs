@@ -169,6 +169,12 @@ fn exact_level(s: &str) -> Option<Level> {
 /// a quoted field is a literal quote; quoted fields may contain
 /// commas and newlines).
 fn parse_csv_rows(text: &str) -> Result<Vec<Vec<String>>, String> {
+    // Caps enforced DURING parsing: checking after materialising
+    // Vec<Vec<String>> let 32 MiB of commas allocate ~33M fields
+    // (OOM) before the bound ever ran.
+    const MAX_ROWS: usize = 100_001;
+    const MAX_FIELDS: usize = 64;
+    const MAX_FIELD_CHARS: usize = 65_536;
     let mut rows = Vec::new();
     let mut row: Vec<String> = Vec::new();
     let mut field = String::new();
@@ -177,6 +183,9 @@ fn parse_csv_rows(text: &str) -> Result<Vec<Vec<String>>, String> {
     let mut field_started = false;
     let mut after_quote = false;
     while let Some(c) = chars.next() {
+        if rows.len() > MAX_ROWS || row.len() > MAX_FIELDS || field.len() > MAX_FIELD_CHARS * 4 {
+            return Err("CSV import exceeds row/field bounds".into());
+        }
         if in_quotes {
             if c == '"' {
                 if chars.peek() == Some(&'"') {
@@ -205,6 +214,9 @@ fn parse_csv_rows(text: &str) -> Result<Vec<Vec<String>>, String> {
                     field_started = false;
                     after_quote = false;
                     rows.push(std::mem::take(&mut row));
+                    if rows.len() > MAX_ROWS {
+                        return Err("CSV import exceeds row/field bounds".into());
+                    }
                 }
                 // CR is only legal as half of CRLF; a bare CR
                 // inside a field is not silently deleted data.
@@ -269,8 +281,8 @@ pub fn import_events_csv(text: &str) -> Result<Vec<Event>, String> {
                 row.len()
             ));
         }
-        let level = exact_level(&row[1])
-            .ok_or_else(|| format!("CSV row {}: unknown level '{}'", i + 2, row[1]))?;
+        let level =
+            exact_level(&row[1]).ok_or_else(|| format!("CSV row {}: unknown level", i + 2))?;
         if !clean_import_field(&row[0], false)
             || !clean_import_field(&row[2], false)
             || !clean_import_field(&row[3], false)
@@ -286,7 +298,7 @@ pub fn import_events_csv(text: &str) -> Result<Vec<Event>, String> {
         } else {
             Some(
                 crate::canonical_pid(&row[4])
-                    .ok_or_else(|| format!("CSV row {}: bad pid '{}'", i + 2, row[4]))?,
+                    .ok_or_else(|| format!("CSV row {}: bad pid", i + 2))?,
             )
         };
         out.push(Event {
@@ -366,12 +378,31 @@ pub fn import_events_json(text: &str) -> Result<Vec<Event>, String> {
         return Err("JSON import exceeds 32 MiB".into());
     }
     let mut out = Vec::new();
+    // Exact exporter shape: one `[` ... `]` array, objects only
+    // inside it, nothing after `]`. Blank/[ ] lines anywhere and
+    // trailing content used to be silently accepted.
+    let mut seen_open = false;
+    let mut seen_close = false;
     for (i, line) in text.lines().enumerate() {
         let line = line.trim();
-        let line = line.strip_suffix(',').unwrap_or(line);
-        if line.is_empty() || line == "[" || line == "]" {
+        if line.is_empty() {
             continue;
         }
+        if !seen_open {
+            if line != "[" {
+                return Err(format!("JSON line {}: expected '['", i + 1));
+            }
+            seen_open = true;
+            continue;
+        }
+        if seen_close {
+            return Err(format!("JSON line {}: trailing data after ']'", i + 1));
+        }
+        if line == "]" {
+            seen_close = true;
+            continue;
+        }
+        let line = line.strip_suffix(',').unwrap_or(line);
         let bad = |what: &str| format!("JSON line {}: {what}", i + 1);
         let mut cur = line
             .strip_prefix('{')
@@ -397,15 +428,16 @@ pub fn import_events_json(text: &str) -> Result<Vec<Event>, String> {
         if rest != "}" {
             return Err(bad("trailing data after message"));
         }
-        if [&time, &source, &provider, &message]
-            .iter()
-            .any(|f| f.chars().count() > 65_536)
+        if level_s.len() > 64
+            || [&time, &source, &provider, &message]
+                .iter()
+                .any(|f| f.chars().count() > 65_536)
             || out.len() >= 100_000
         {
             return Err(bad("import exceeds row/field bounds"));
         }
-        let level =
-            exact_level(&level_s).ok_or_else(|| bad(&format!("unknown level '{level_s}'")))?;
+        let level = exact_level(&level_s)
+            .ok_or_else(|| bad(&format!("unknown level ({} chars)", level_s.len())))?;
         if !clean_import_field(&time, false)
             || !clean_import_field(&source, false)
             || !clean_import_field(&provider, false)
@@ -428,6 +460,9 @@ pub fn import_events_json(text: &str) -> Result<Vec<Event>, String> {
             message,
             raw: String::new(),
         });
+    }
+    if !seen_open || !seen_close {
+        return Err("JSON import is not a complete [ ... ] array".into());
     }
     Ok(out)
 }

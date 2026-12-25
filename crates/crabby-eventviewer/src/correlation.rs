@@ -87,14 +87,52 @@ fn fingerprint_token(token: &str) -> String {
     {
         return "<hex>".into();
     }
-    // key=value keeps the key, collapses a numeric/hex value.
+    // key=value keeps the key, collapses the value. Sensitive
+    // keys collapse regardless of charset: password=hunter2 /
+    // token=abc123 previously leaked most of the secret into
+    // exported fingerprints.
     if let Some((k, v)) = core.split_once('=') {
+        let kl = k.to_ascii_lowercase();
+        let sensitive = [
+            "password",
+            "passwd",
+            "pwd",
+            "token",
+            "secret",
+            "api_key",
+            "apikey",
+            "auth",
+            "credential",
+            "session",
+            "cookie",
+            "private",
+            "key",
+        ]
+        .iter()
+        .any(|s| kl.contains(s));
+        if sensitive && !v.is_empty() {
+            return format!("{k}=<redacted>");
+        }
         if !v.is_empty()
             && v.chars()
-                .all(|c| c.is_ascii_digit() || c.is_ascii_hexdigit() && v.len() >= 8)
+                .all(|c| c.is_ascii_digit() || (c.is_ascii_hexdigit() && v.len() >= 8))
         {
             return format!("{k}=<n>");
         }
+        // Long opaque values collapse too.
+        if v.len() >= 24 && !v.contains(char::is_whitespace) {
+            return format!("{k}=<opaque>");
+        }
+    }
+    // Bare long opaque token (no key=): collapse.
+    if core.len() >= 32
+        && core
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/' | '='))
+        && core.chars().any(|c| c.is_ascii_digit())
+        && core.chars().any(|c| c.is_ascii_alphabetic())
+    {
+        return "<opaque>".into();
     }
     // Replace digit runs inside the token.
     let mut out = String::with_capacity(core.len());
@@ -160,7 +198,9 @@ pub fn group_events(events: &[Event]) -> Vec<EventGroup> {
             max_level: e.level,
             first_seen: None,
             last_seen: None,
-            example: e.message.chars().take(300).collect(),
+            // Example is exported in summaries: sanitized + capped,
+            // never raw control/bidi/secret-bearing text verbatim.
+            example: crate::sanitize_log_text(&fingerprint(&e.message), 300),
         });
         g.count += 1;
         g.max_level = g.max_level.max(e.level);
@@ -207,9 +247,13 @@ pub fn detect_bursts(
     points.sort_by_key(|(t, _)| *t);
     let mut bursts: Vec<Burst> = Vec::new();
     let mut i = 0;
+    // Two-pointer: j only moves forward. Rescanning j from i per
+    // point was O(n^2) when min_count exceeded the window size.
+    let mut j = 0usize;
     while i < points.len() {
-        // Extend j to the last point inside [t_i, t_i + window].
-        let mut j = i;
+        if j < i {
+            j = i;
+        }
         while j + 1 < points.len() && points[j + 1].0 - points[i].0 <= window_secs {
             j += 1;
         }

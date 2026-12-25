@@ -10,6 +10,10 @@ use std::path::{Path, PathBuf};
 /// Directories Crabby apps may log to, in priority order. Pure
 /// function of (home, xdg_state) so it is fixture-testable.
 pub fn crabby_log_dirs(home: Option<&Path>, xdg_state: Option<&Path>) -> Vec<PathBuf> {
+    // Absolute only: empty/relative HOME or XDG_STATE_HOME would
+    // resolve against the CWD and discover planted logs there.
+    let home = home.filter(|h| h.is_absolute());
+    let xdg_state = xdg_state.filter(|x| x.is_absolute());
     let mut out = Vec::new();
     if let Some(x) = xdg_state {
         out.push(x.join("crabby"));
@@ -22,7 +26,10 @@ pub fn crabby_log_dirs(home: Option<&Path>, xdg_state: Option<&Path>) -> Vec<Pat
         out.push(h.join(".config/crabby/logs"));
     }
     out.push(PathBuf::from("/var/log/crabby"));
-    out.dedup();
+    // Order-preserving full dedup (dedup() only removed
+    // consecutive duplicates).
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|d| seen.insert(d.clone()));
     out
 }
 
@@ -33,7 +40,7 @@ pub fn discover_crabby_logs_in(dirs: &[PathBuf]) -> Vec<Source> {
     let mut files: Vec<PathBuf> = Vec::new();
     for dir in dirs {
         if let Ok(rd) = std::fs::read_dir(dir) {
-            for e in rd.flatten() {
+            for e in rd.flatten().take(8192) {
                 let path = e.path();
                 let name = e.file_name().to_string_lossy().to_lowercase();
                 if (name.ends_with(".log") || name.ends_with(".txt"))
@@ -62,7 +69,8 @@ pub fn discover_crabby_logs_in(dirs: &[PathBuf]) -> Vec<Source> {
                 available: true,
                 note: String::new(),
             };
-            if std::fs::File::open(&path).is_err() {
+            // Metadata only: File::open on a FIFO-swapped path hangs.
+            if std::fs::metadata(&path).is_err() {
                 s.available = false;
                 s.note = "not readable by this user".into();
             }

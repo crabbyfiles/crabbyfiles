@@ -488,8 +488,14 @@ pub fn mac_log_level(message_type: &str) -> Level {
 /// Parse `log show --style ndjson` output (one JSON object per line).
 /// Reuses the crate's minimal JSON field extraction.
 pub fn parse_mac_log_ndjson(text: &str, source_id: &str) -> Vec<Event> {
+    // Bounded: 16 MiB of tiny `{}` lines must not materialise
+    // millions of events before the caller's limit applies.
+    const MAX_MAC_EVENTS: usize = 20_000;
     let mut out = Vec::new();
     for line in text.lines() {
+        if out.len() >= MAX_MAC_EVENTS {
+            break;
+        }
         // Canonical ndjson: one exact JSON object per line. Padded,
         // truncated or junk-suffixed lines mint no event (a doubled
         // CR survives lines() as a trailing '\r' and is refused).
@@ -499,7 +505,11 @@ pub fn parse_mac_log_ndjson(text: &str, source_id: &str) -> Vec<Event> {
         if !line.starts_with('{') || !line.ends_with('}') || line.ends_with("\r}") {
             continue;
         }
-        let message = crate::json_string(line, "eventMessage").unwrap_or_default();
+        // No eventMessage = no event (`{}` mints nothing).
+        let Some(message) = crate::json_string(line, "eventMessage") else {
+            continue;
+        };
+        let message = crate::sanitize_log_text(&message, crate::MAX_EVENT_MESSAGE_CHARS);
         let message_type = crate::json_string(line, "messageType").unwrap_or_default();
         let timestamp = crate::json_string(line, "timestamp").unwrap_or_default();
         let epoch = parse_iso8601_epoch(&timestamp);
@@ -522,10 +532,10 @@ pub fn parse_mac_log_ndjson(text: &str, source_id: &str) -> Vec<Event> {
                 mac_log_level(&message_type)
             },
             source: source_id.to_string(),
-            provider,
+            provider: crate::sanitize_log_text(&provider, 256),
             pid,
             message,
-            raw: line.to_string(),
+            raw: crate::sanitize_log_text(line, crate::MAX_EVENT_RAW_CHARS),
         });
     }
     out
@@ -669,6 +679,15 @@ fn render_event_xml(event: ffi::EvtHandle) -> Option<String> {
 /// Read the newest `limit` events from a channel, oldest first.
 #[cfg(windows)]
 pub(crate) fn load_windows_channel(channel: &str, limit: usize) -> Result<Vec<Event>, String> {
+    // Embedded NUL would truncate the channel actually queried
+    // while errors retained the full misleading string.
+    if channel.is_empty()
+        || channel.len() > 256
+        || channel.chars().any(|c| c.is_control())
+        || limit == 0
+    {
+        return Err("invalid Windows event channel or limit".into());
+    }
     let path = wide(channel);
     let query = wide("*");
     let result_set = unsafe {
@@ -709,7 +728,18 @@ pub(crate) fn load_windows_channel(channel: &str, limit: usize) -> Result<Vec<Ev
             }
             break;
         }
+        // Unchecked FFI count must not panic the slice, and
+        // duplicate/zero handles must not double-close.
+        if returned > want {
+            return Err(format!(
+                "EvtNext({channel}) returned {returned} handles for {want} requested"
+            ));
+        }
+        let mut seen_handles = std::collections::HashSet::new();
         for &handle in &handles[..returned as usize] {
+            if handle == 0 || !seen_handles.insert(handle) {
+                continue;
+            }
             let _event_guard = EvtGuard(handle);
             if let Some(xml) = render_event_xml(handle) {
                 if let Some(ev) = parse_windows_event_xml(&xml, &source_id, 0) {

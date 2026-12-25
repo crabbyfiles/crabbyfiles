@@ -1618,6 +1618,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         let idx = app.source_scroll
             + ((y - l.sources_area.y()) / source_row_h()).floor().max(0.0) as usize;
         if let Some(src) = app.sources.get(idx) {
+            // Source change ends follow: otherwise the old file's
+            // new lines append into the newly selected source.
+            app.follow = None;
             app.current = src.id.clone();
             app.reload();
         }
