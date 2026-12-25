@@ -606,6 +606,23 @@ pub fn analyze_layout_with_options(
     sector_size: u64,
     options: LayoutOptions,
 ) -> LayoutAnalysis {
+    // Public-API DoS bound: parsers cap at 4096 entries, a
+    // hand-built table must not mint quadratic analysis.
+    if table.partitions.len() > 4096 {
+        let mut limited = table.clone();
+        limited.partitions.truncate(4096);
+        let mut analysis =
+            analyze_layout_with_options(&limited, disk_size_bytes, sector_size, options);
+        analysis.warnings.insert(
+            0,
+            format!(
+                "partition count {} exceeds the 4096 analysis cap; only the first 4096 were analysed",
+                table.partitions.len()
+            ),
+        );
+        analysis.limits.partition_count = u32::try_from(table.partitions.len()).unwrap_or(u32::MAX);
+        return analysis;
+    }
     let kind = TableKind::from_table_kind(table.kind);
     let mut warnings: Vec<String> = Vec::new();
     let align = alignment_sectors(sector_size, options.alignment_bytes);
@@ -4055,6 +4072,8 @@ mod tests {
             mount_points: Vec::new(),
             filesystem: None,
             usage: None,
+            label: None,
+            uuid: None,
             health: Health::Unknown("test".into()),
         }
     }

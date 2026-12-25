@@ -203,6 +203,9 @@ struct Dialog {
     target_id: String,
     descriptor: ActionDescriptor,
     typed: String,
+    /// Identity captured when the dialog opened; execution
+    /// refuses if the device/state drifted since.
+    identity: Option<TargetIdentity>,
 }
 
 struct App {
@@ -327,8 +330,9 @@ impl App {
     /// Cycle en -> fr -> de -> es, persist, and announce in the
     /// new locale. An open dialog keeps its target/typed text:
     /// typed confirmation is the exact target id in every locale.
-    fn cycle_locale(&mut self) {
-        self.locale = next_locale(&self.locale).to_string();
+    /// Persist theme/locale/selection; failure is reported in
+    /// the status line, never silently swallowed.
+    fn persist_prefs(&mut self) -> bool {
         let mut prefs = DiskPrefs::load();
         prefs.locale = self.locale.clone();
         prefs.theme = match self.theme.kind {
@@ -338,8 +342,20 @@ impl App {
         }
         .into();
         prefs.selected_disk = self.selected_disk.clone();
-        let _ = prefs.save();
-        self.status = format!("{}: {}", self.l("language"), self.locale.to_uppercase());
+        match prefs.save() {
+            Ok(()) => true,
+            Err(e) => {
+                self.status = format!("preferences not saved: {e}");
+                false
+            }
+        }
+    }
+
+    fn cycle_locale(&mut self) {
+        self.locale = next_locale(&self.locale).to_string();
+        if self.persist_prefs() {
+            self.status = format!("{}: {}", self.l("language"), self.locale.to_uppercase());
+        }
     }
 
     fn disk(&self) -> Option<&Disk> {
@@ -370,6 +386,7 @@ impl App {
 
     fn select_disk(&mut self, name: &str) {
         self.selected_disk = Some(name.to_string());
+        self.persist_prefs();
         self.selected_part = self
             .mgr
             .snapshot
@@ -445,11 +462,13 @@ impl App {
                 .record("gui", kind.id(), &target, "refused", why);
             return;
         }
+        let identity = capture_target_identity(&self.mgr.snapshot, &target).ok();
         self.dialog = Some(Dialog {
             kind,
             target_id: target,
             descriptor,
             typed: String::new(),
+            identity,
         });
     }
 
@@ -473,6 +492,7 @@ impl App {
         let Some(d) = self.dialog.take() else { return };
         let mut req = ActionRequest::new(d.kind, &d.target_id, "gui");
         req.confirmed = true;
+        req.expected_identity = d.identity.clone();
         if d.descriptor.requires_typed_confirmation {
             req.typed_confirmation = Some(d.typed.clone());
         }
@@ -2132,6 +2152,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 ThemeKind::Dark => suite::theme_for(ThemeKind::Dark),
                 ThemeKind::Glass => suite::theme_for(ThemeKind::Glass),
             };
+            app.persist_prefs();
             return;
         }
     }
@@ -2400,7 +2421,13 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
             "delete" => Some(ActionKind::DeletePartition),
             "unmount" => Some(ActionKind::Unmount),
             "mount" => Some(ActionKind::Mount),
-            _ => None,
+            "" => None,
+            _ => {
+                eprintln!(
+                    "crabby-diskmgr: CRABBY_DISKMGR_RENDER_DIALOG value is not a known dialog"
+                );
+                std::process::exit(2);
+            }
         };
         if let Some(kind) = kind {
             // For the dialog shot prefer a target the action can
@@ -2504,12 +2531,41 @@ fn main() {
             std::process::exit(2);
         }
     }
+    // Env theme is validated in every mode, not only GUI.
+    if let Ok(v) = std::env::var("CRABBY_DISKMGR_THEME") {
+        if !v.is_empty() && parse_theme(&v).is_none() {
+            eprintln!("crabby-diskmgr: CRABBY_DISKMGR_THEME value is not a known theme");
+            std::process::exit(2);
+        }
+    } else if std::env::var_os("CRABBY_DISKMGR_THEME").is_some() {
+        eprintln!("crabby-diskmgr: CRABBY_DISKMGR_THEME is set but not valid UTF-8");
+        std::process::exit(2);
+    }
+    if (args.once
+        || args.json
+        || args.fstab
+        || args.table_for.is_some()
+        || args.actions_for.is_some())
+        && (args.theme.is_some() || args.locale.is_some())
+    {
+        eprintln!(
+            "crabby-diskmgr: --theme/--locale do not apply to one-shot modes; refusing to ignore them"
+        );
+        std::process::exit(2);
+    }
     if args.help {
         print!("{HELP}");
         return;
     }
     if args.fstab {
-        for e in read_fstab() {
+        let entries = match read_fstab_checked() {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("crabby-diskmgr: {e}");
+                std::process::exit(1);
+            }
+        };
+        for e in entries {
             println!(
                 "{} {} {} {} dump={} pass={}",
                 e.spec,
@@ -2580,15 +2636,6 @@ fn main() {
     if let Some(loc) = &args.locale {
         prefs.locale = loc.clone();
     }
-    if let Ok(v) = std::env::var("CRABBY_DISKMGR_THEME") {
-        if !v.is_empty() && parse_theme(&v).is_none() {
-            eprintln!("crabby-diskmgr: CRABBY_DISKMGR_THEME value is not a known theme");
-            std::process::exit(2);
-        }
-    } else if std::env::var_os("CRABBY_DISKMGR_THEME").is_some() {
-        eprintln!("crabby-diskmgr: CRABBY_DISKMGR_THEME is set but not valid UTF-8");
-        std::process::exit(2);
-    }
     let choice = args
         .theme
         .or_else(|| {
@@ -2611,9 +2658,19 @@ fn main() {
         }
     }
     prefs.selected_disk = app.selected_disk.clone();
+    // One-off --theme/--locale modifiers are not persisted as
+    // the new defaults.
+    if args.theme.is_some() {
+        prefs.theme = DiskPrefs::load().theme;
+    }
+    if args.locale.is_some() {
+        prefs.locale = DiskPrefs::load().locale;
+    }
     // Headless renders stay hermetic: never mutate real prefs.
     if args.render.is_none() && env_render.is_none() {
-        let _ = prefs.save();
+        if let Err(e) = prefs.save() {
+            eprintln!("crabby-diskmgr: preferences not saved: {e}");
+        }
     }
     let text = Text::load();
 
@@ -2764,6 +2821,8 @@ mod audit_disk3_gui_tests {
             mount_points: Vec::new(),
             filesystem: None,
             usage: None,
+            label: None,
+            uuid: None,
             health: Health::Unknown("fixture".into()),
         };
         let snap = DiskSnapshot {

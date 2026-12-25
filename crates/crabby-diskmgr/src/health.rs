@@ -72,7 +72,11 @@ pub struct NvmeHealth {
     pub unsafe_shutdowns: u128,
     pub media_errors: u128,
     pub error_log_entries: u128,
-    /// Nonzero reserved bytes (6..32, 216..512): corrupt/newer log.
+    /// Endurance Group Critical Warning Summary (byte 6).
+    pub endurance_group_warning: u8,
+    /// Nonzero reserved bytes (7..32, 232..512): corrupt/newer
+    /// log. Bytes 216..232 are thermal-management transition
+    /// counters/times, not reserved.
     pub reserved_nonzero: bool,
     pub warning_temp_minutes: u32,
     pub critical_temp_minutes: u32,
@@ -118,7 +122,8 @@ pub fn parse_nvme_health_log(data: &[u8]) -> Result<NvmeHealth, String> {
         unsafe_shutdowns: u128_le(&d[144..160]),
         media_errors: u128_le(&d[160..176]),
         error_log_entries: u128_le(&d[176..192]),
-        reserved_nonzero: d[6..32].iter().chain(&d[216..512]).any(|b| *b != 0),
+        endurance_group_warning: d[6],
+        reserved_nonzero: d[7..32].iter().chain(&d[232..512]).any(|b| *b != 0),
         warning_temp_minutes: u32le(192),
         critical_temp_minutes: u32le(196),
         sensors_c: (0..8).map(|i| kelvin_to_c(u16le(200 + i * 2))).collect(),
@@ -152,6 +157,15 @@ impl NvmeHealth {
             reasons.push((
                 HealthVerdict::Warning,
                 "reserved NVMe health-log bytes are nonzero; log may be corrupt or from a newer spec".into(),
+            ));
+        }
+        if self.endurance_group_warning != 0 {
+            reasons.push((
+                HealthVerdict::Critical,
+                format!(
+                    "endurance group critical warning summary {:#04x}",
+                    self.endurance_group_warning
+                ),
             ));
         }
         if self.critical_warning & 0xc0 != 0 {
@@ -610,6 +624,15 @@ impl AtaSmart {
                 ));
             }
             if let Some(t) = a.threshold {
+                if t > 0 && a.value > t && a.worst <= t {
+                    reasons.push((
+                        HealthVerdict::Warning,
+                        format!(
+                            "attribute {} ({}) worst {} previously crossed threshold {} (now {})",
+                            a.id, a.name, a.worst, t, a.value
+                        ),
+                    ));
+                }
                 if t > 0 && a.value <= t {
                     reasons.push((
                         if a.pre_failure {
@@ -661,11 +684,13 @@ impl AtaSmart {
                 reasons.push((verdict, format!("{}: raw count {}", what, raw)));
             }
         }
+        // 194 temperature / 190 airflow: low byte is signed
+        // Celsius on many drives (0xff is -1, not 255).
         if let Some(temp) = self
             .attributes
             .iter()
-            .filter(|a| a.id == 194)
-            .map(|a| (a.raw & 0xff) as i64)
+            .filter(|a| a.id == 194 || a.id == 190)
+            .map(|a| (a.raw & 0xff) as u8 as i8 as i64)
             .max()
         {
             if temp >= 60 {
@@ -757,7 +782,7 @@ fn gpt_entry_structural_problems(
             problems.push(format!("GPT entry {} unique GUID is all zero", i + 1));
         }
         let attrs = u64::from_le_bytes(e[48..56].try_into().unwrap());
-        if attrs & !0xf000_0000_0000_0007 != 0 {
+        if attrs & !0xffff_0000_0000_0007 != 0 {
             problems.push(format!(
                 "GPT entry {} has reserved attribute bits set ({attrs:#018x})",
                 i + 1
@@ -806,12 +831,20 @@ fn gpt_entry_structural_problems(
         }
     }
     ranges.sort_by_key(|r| r.1);
-    for w in ranges.windows(2) {
-        if w[1].1 <= w[0].2 {
-            problems.push(format!(
-                "GPT partitions #{} and #{} overlap ({}..{} vs {}..{})",
-                w[0].0, w[1].0, w[0].1, w[0].2, w[1].1, w[1].2
-            ));
+    // Track the widest span so far: adjacent-only comparison
+    // misses nested overlaps (A contains B and C).
+    let mut widest: Option<(u32, u64, u64)> = None;
+    for r in &ranges {
+        if let Some(w) = widest {
+            if r.1 <= w.2 {
+                problems.push(format!(
+                    "GPT partitions #{} and #{} overlap ({}..{} vs {}..{})",
+                    w.0, r.0, w.1, w.2, r.1, r.2
+                ));
+            }
+        }
+        if widest.is_none_or(|w| r.2 > w.2) {
+            widest = Some(*r);
         }
     }
     problems
@@ -1240,12 +1273,18 @@ pub fn partition_gaps(
             "usable range {first_usable}..{last_usable} is inverted"
         ));
     }
-    for w in spans.windows(2) {
-        if w[1].1 <= w[0].2 {
-            warnings.push(format!(
-                "partitions #{} and #{} overlap ({}..{} vs {}..{})",
-                w[0].0.index, w[1].0.index, w[0].1, w[0].2, w[1].1, w[1].2
-            ));
+    let mut widest: Option<(&TablePartition, u64, u64)> = None;
+    for span in &spans {
+        if let Some(w) = widest {
+            if span.1 <= w.2 {
+                warnings.push(format!(
+                    "partitions #{} and #{} overlap ({}..{} vs {}..{})",
+                    w.0.index, span.0.index, w.1, w.2, span.1, span.2
+                ));
+            }
+        }
+        if widest.is_none_or(|w| span.2 > w.2) {
+            widest = Some(*span);
         }
     }
     for (p, first, last) in &spans {
@@ -1637,7 +1676,7 @@ mod proof143_tests {
             parse_nvme_health_log(&d).unwrap().assessment().verdict,
             HealthVerdict::Ok
         );
-        for off in [6usize, 31, 216, 511] {
+        for off in [7usize, 31, 232, 511] {
             let mut bad = d.clone();
             bad[off] = 1;
             let h = parse_nvme_health_log(&bad).unwrap();
