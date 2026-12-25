@@ -61,13 +61,19 @@ fn family_gate_from_env() -> (Option<FamilyGate>, Option<String>) {
 /// Pure core: an explicitly configured gate path is honoured
 /// even when it is not valid UTF-8 (`env::var` would error
 /// and silently disable the gate -- fail-open). Only an unset
-/// or empty value means "no gate".
+/// means "no gate"; set-but-empty fails closed (login5).
 fn family_gate_from_path(
     configured: Option<std::ffi::OsString>,
 ) -> (Option<FamilyGate>, Option<String>) {
-    let Some(path) = configured.filter(|p| !p.is_empty()) else {
+    let Some(path) = configured else {
         return (None, None);
     };
+    if path.is_empty() {
+        return (
+            None,
+            Some("CRABBY_FAMILY_GATE_FILE is set but empty".into()),
+        );
+    }
     let path = std::path::PathBuf::from(path);
     match load_family_gate(&path) {
         Ok(gate) => (Some(gate), None),
@@ -215,6 +221,9 @@ struct App {
     prefs_blocked: bool,
     /// Last live-state refresh (gate/policy/offset/readout).
     last_refresh: Option<Instant>,
+    enter_down: bool,
+    last_submit: Option<Instant>,
+    real_readout: bool,
 }
 
 /// Binding for an in-progress greetd conversation.
@@ -309,7 +318,10 @@ impl App {
             };
             (users, users_source, sessions, sessions_source)
         };
-        let locale = std::env::var("LANG")
+        let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
+            .iter()
+            .filter_map(|k| std::env::var(k).ok())
+            .find(|v| !v.trim().is_empty())
             .map(|l| LocalePicker::from_lang(&l))
             .unwrap_or_default();
         let mut app = Self {
@@ -348,6 +360,7 @@ impl App {
                 // says so instead of warning about a made-up 1).
                 other_sessions: 0,
                 confirm_deadline_unix: None,
+                other_sessions_at_request: None,
             },
             reject_demo: false,
             caps_lock: false,
@@ -357,6 +370,9 @@ impl App {
             prefs_baseline: GreeterPrefs::default(),
             prefs_blocked: false,
             last_refresh: None,
+            enter_down: false,
+            last_submit: None,
+            real_readout: real,
         };
         app.apply_prefs();
         app.prefs_baseline = app.desired_prefs();
@@ -388,9 +404,12 @@ impl App {
                 .map(|s| s.is_sample())
                 .unwrap_or(true);
             if sample_user || sample_session {
-                app.status =
-                    "greetd mode: sample users/sessions cannot log in; real /etc/passwd and session files are required."
-                        .into();
+                let sample_note = "greetd mode: sample users/sessions cannot log in; real /etc/passwd and session files are required.";
+                app.status = if app.status.contains("Family limits") {
+                    format!("{} {sample_note}", app.status)
+                } else {
+                    sample_note.into()
+                };
             }
         }
         app.seed(seed, now);
@@ -636,6 +655,14 @@ impl App {
     }
 
     fn submit(&mut self) {
+        let now_i = Instant::now();
+        if self
+            .last_submit
+            .is_some_and(|t| now_i.duration_since(t) < Duration::from_millis(400))
+        {
+            return;
+        }
+        self.last_submit = Some(now_i);
         if self.greetd {
             self.greetd_submit();
             return;
@@ -692,8 +719,12 @@ impl App {
             SubmitResult::AlreadySignedInDemo => {
                 "Already signed in (demo). Preview only: does not log you in.".into()
             }
-            SubmitResult::FamilyBlocked { reason } => {
-                format!("Family limits: {reason}")
+            SubmitResult::FamilyBlocked { reason } => format!("Family limits: {reason}"),
+            SubmitResult::InvalidIdentity => {
+                "Selected identity is invalid or duplicated; sign-in refused.".into()
+            }
+            SubmitResult::EntryBindingMismatch => {
+                "Entry was typed for a different user or session and was cleared.".into()
             }
         };
     }
@@ -765,7 +796,7 @@ impl App {
         let now = Instant::now();
         self.last_entry_input = Some(now);
         if self.prompt.is_some() {
-            self.prompt_deadline = Some(now + PROMPT_IDLE_TIMEOUT);
+            self.prompt_deadline = Some(now.checked_add(PROMPT_IDLE_TIMEOUT).unwrap_or(now));
         }
     }
 
@@ -782,6 +813,41 @@ impl App {
         } else {
             self.status = "Character not accepted (entry full or not allowed).".into();
             self.controller.announcement = self.status.clone();
+        }
+    }
+
+    /// Atomic paste (login5): validate whole, refuse
+    /// excess/controls whole, roll back on refusal. One
+    /// trailing newline is a paste artefact and is dropped.
+    fn push_text(&mut self, text: &str) {
+        let body = text
+            .strip_suffix("\r\n")
+            .or_else(|| text.strip_suffix('\n'))
+            .unwrap_or(text);
+        if body.chars().count() > 256
+            || body
+                .chars()
+                .any(|c| c.is_control() || crabby_auth::is_format_spoof(c))
+        {
+            self.status =
+                "Pasted text refused whole: too long or contains controls; nothing entered.".into();
+            self.controller.announcement = self.status.clone();
+            return;
+        }
+        let before = self.controller.entry.len();
+        for c in body.chars() {
+            let len_before = self.controller.entry.len();
+            self.push_entry(c);
+            if self.controller.entry.len() != len_before + 1 {
+                while self.controller.entry.len() > before {
+                    self.controller.entry_backspace();
+                }
+                self.status =
+                    "Pasted text refused whole: a character was not accepted; nothing entered."
+                        .into();
+                self.controller.announcement = self.status.clone();
+                return;
+            }
         }
     }
 
@@ -1101,7 +1167,11 @@ impl App {
                         }
                         AuthMessageKind::Secret | AuthMessageKind::Visible => {
                             self.prompt = Some(kind);
-                            self.prompt_deadline = Some(Instant::now() + PROMPT_IDLE_TIMEOUT);
+                            self.prompt_deadline = Some(
+                                Instant::now()
+                                    .checked_add(PROMPT_IDLE_TIMEOUT)
+                                    .unwrap_or_else(Instant::now),
+                            );
                             self.controller.entry_clear();
                             self.status = if kind == AuthMessageKind::Secret {
                                 "greetd/PAM secret prompt: type your answer and press Sign in."
@@ -1336,8 +1406,9 @@ impl App {
             }
             match d {
                 "back" => {
-                    self.controller.entry_backspace();
-                    self.note_entry_input();
+                    if self.controller.entry_backspace() {
+                        self.note_entry_input();
+                    }
                 }
                 "clear" => self.controller.entry_clear(),
                 _ => {
@@ -1350,10 +1421,17 @@ impl App {
         }
         if let Some(n) = id.strip_prefix("user:") {
             if let Ok(i) = n.parse::<usize>() {
-                if self.greetd && i != self.controller.selected_user {
+                if i >= self.controller.users.len() {
+                    return;
+                }
+                if self.greetd && (i != self.controller.selected_user || self.prompt.is_some()) {
                     self.cancel_greetd("user switch");
                 }
-                if self.controller.select_user(i) {
+                let same = i == self.controller.selected_user;
+                if self.controller.select_user(i) || same {
+                    if same {
+                        self.controller.entry_clear();
+                    }
                     self.status = format!(
                         "Selected {}. Entry cleared; lockout counters are per user.",
                         clean(
@@ -1370,10 +1448,17 @@ impl App {
         }
         if let Some(n) = id.strip_prefix("session:") {
             if let Ok(i) = n.parse::<usize>() {
-                if self.greetd && i != self.controller.selected_session {
+                if i >= self.controller.sessions.len() {
+                    return;
+                }
+                if self.greetd && (i != self.controller.selected_session || self.prompt.is_some()) {
                     self.cancel_greetd("session switch");
                 }
-                if self.controller.select_session(i) {
+                let same = i == self.controller.selected_session;
+                if self.controller.select_session(i) || same {
+                    if same {
+                        self.controller.entry_clear();
+                    }
                     let s = self.controller.current_session();
                     self.status = format!(
                         "Session: {} ({}){}",
@@ -1519,9 +1604,10 @@ impl App {
                     )
                 } else {
                     format!(
-                        "Language: {} ({}). Stored for the next session; not applied to this preview process.",
+                        "Language: {} ({}). For the next session{}; not applied to this preview process.",
                         self.locale.locale().name,
-                        self.locale.locale().code
+                        self.locale.locale().code,
+                        if self.prefs_path.is_some() { " (stored)" } else { " (not stored: no prefs file)" }
                     )
                 };
             }
@@ -1541,9 +1627,10 @@ impl App {
                     )
                 } else {
                     format!(
-                        "Language: {} ({}). Stored for the next session; not applied to this preview process.",
+                        "Language: {} ({}). For the next session{}; not applied to this preview process.",
                         self.locale.locale().name,
-                        self.locale.locale().code
+                        self.locale.locale().code,
+                        if self.prefs_path.is_some() { " (stored)" } else { " (not stored: no prefs file)" }
                     )
                 };
             }
@@ -1671,7 +1758,9 @@ impl App {
                     {
                         Ok(msg) => self.status = msg,
                         Err(e) => {
-                            self.a11y.magnifier = prev;
+                            if !e.starts_with("APPLIED_UNVERIFIED:") {
+                                self.a11y.magnifier = prev;
+                            }
                             self.status = clean(&e, 240);
                         }
                     }
@@ -1814,13 +1903,30 @@ fn draw_hero(p: &mut Painter, card: Rect, pal: &Pal, glass: bool) {
 /// Caps Lock state everywhere, so clicking toggles a labelled
 /// simulation rather than pretending to sense the keyboard.
 fn draw_caps_chip(text: &Text, p: &mut Painter, field: Rect, caps_on: bool, pal: &Pal) -> Rect {
+    draw_caps_chip_label(
+        text,
+        p,
+        field,
+        caps_on,
+        pal,
+        if caps_on { "CAPS" } else { "caps" },
+    )
+}
+fn draw_caps_chip_label(
+    text: &Text,
+    p: &mut Painter,
+    field: Rect,
+    caps_on: bool,
+    pal: &Pal,
+    label: &str,
+) -> Rect {
     let chip = Rect::new(field.right() - 64.0, field.y() + 11.0, 52.0, 26.0);
     if caps_on {
         p.rounded_rect(chip, 8.0, pal.warn.with_alpha(46));
         p.border(chip, 8.0, 1.4, pal.warn);
         text.draw_center(
             p,
-            "CAPS",
+            label,
             chip.x() + 26.0,
             chip.y() + 18.0,
             11.5,
@@ -1831,7 +1937,7 @@ fn draw_caps_chip(text: &Text, p: &mut Painter, field: Rect, caps_on: bool, pal:
         p.border(chip, 8.0, 1.0, pal.border.with_alpha(150));
         text.draw_center(
             p,
-            "caps",
+            label,
             chip.x() + 26.0,
             chip.y() + 18.0,
             11.5,
@@ -1852,7 +1958,11 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     let glass = app.kind == ThemeKind::Glass;
     app.hits.clear();
     let mut p = Painter::new(fb);
-    p.set_scale(scale);
+    p.set_scale(if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    });
     chrome::draw_background(&mut p, w, h, app.kind, &pal);
     chrome::draw_titlebar(
         text,
@@ -1861,6 +1971,8 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         "Crabby Login",
         if app.greetd {
             "greetd greeter - PAM sign-in, starts your session"
+        } else if app.demo && app.real_readout {
+            "Greeter demo - real readout, does not log you in"
         } else if app.demo {
             "Greeter demo - sample data, does not log you in"
         } else {
@@ -1872,7 +1984,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     );
     let cy = chrome::title_h() + 12.0;
     let ch = h - chrome::status_h() - cy - 12.0;
-    let left_w = 520.0f32.min(w * 0.42);
+    let left_w = 520.0f32
+        .min((w * 0.42).max(300.0))
+        .min((w - 196.0).max(160.0));
     draw_greeter_panel(app, text, &mut p, 16.0, cy, left_w, ch, &pal, glass);
     let rx = 16.0 + left_w + 16.0;
     let rw = w - rx - 16.0;
@@ -2032,7 +2146,8 @@ fn draw_greeter_panel(
         .shake_started
         .map(|t| shake_offset_ms(t.elapsed().as_millis() as u64, app.a11y.reduce_motion))
         .unwrap_or(0.0);
-    let field = Rect::new(cx - 180.0 + shake, y + 252.0, 360.0, 48.0);
+    let field_w = 360.0f32.min((w - 32.0).max(140.0));
+    let field = Rect::new(cx - field_w / 2.0 + shake, y + 252.0, field_w, 48.0);
     p.shadow(
         field,
         10.0,
@@ -2082,7 +2197,11 @@ fn draw_greeter_panel(
     } else if entry.is_empty() {
         text.draw_center(
             p,
-            &format!("Enter {}", entry.kind().label().to_lowercase()),
+            &match app.prompt {
+                Some(AuthMessageKind::Secret) => "Enter answer".to_string(),
+                Some(AuthMessageKind::Visible) => "Type answer".to_string(),
+                _ => format!("Enter {}", entry.kind().label().to_lowercase()),
+            },
             cx + 14.0,
             field.y() + 31.0,
             16.0,
@@ -2090,9 +2209,13 @@ fn draw_greeter_panel(
             false,
         );
     } else {
-        let dots = entry.len().min(24);
-        let spacing = 18.0;
-        let start = cx + 14.0 - (dots as f32 - 1.0) * spacing / 2.0;
+        let dots = entry.len().min(16);
+        let spacing = if dots > 1 {
+            18.0f32.min((field_w - 110.0).max(40.0) / (dots as f32 - 1.0))
+        } else {
+            18.0
+        };
+        let start = cx + 8.0 - (dots as f32 - 1.0) * spacing / 2.0;
         for i in 0..dots {
             p.circle(
                 Point::new(start + i as f32 * spacing, field.y() + 24.0),
@@ -2100,13 +2223,32 @@ fn draw_greeter_panel(
                 pal.ink,
             );
         }
+        if entry.len() > dots {
+            text.draw(
+                p,
+                &format!("+{}", entry.len() - dots),
+                start + dots as f32 * spacing,
+                field.y() + 29.0,
+                12.0,
+                pal.muted,
+            );
+        }
     }
 
-    let caps_chip = draw_caps_chip(text, p, field, app.caps_lock && !app.greetd, pal);
-    if !app.greetd {
+    if app.greetd {
+        // Real Caps state is not sensed (login5): say so
+        // instead of an inert simulation chip.
+        let _ = draw_caps_chip_label(text, p, field, false, pal, "caps?");
+    } else {
+        let caps_chip = draw_caps_chip(text, p, field, app.caps_lock, pal);
         app.hits.push(caps_chip, "caps-toggle");
     }
-    let kind_btn = Rect::new(cx - 180.0, y + 314.0, 170.0, 32.0);
+    let kind_btn = Rect::new(
+        cx - field_w / 2.0,
+        y + 314.0,
+        (field_w / 2.0 - 10.0).max(90.0),
+        32.0,
+    );
     chrome::button(
         text,
         p,
@@ -2154,18 +2296,33 @@ fn draw_greeter_panel(
         );
     }
 
-    if app.a11y.announcements {
+    // PAM prompt always shown (login5), announcements
+    // setting or not; wrapped to two lines.
+    if app.a11y.announcements || app.prompt.is_some() {
         let announcement = match caps_lock_hint(app.caps_lock && !app.greetd, entry.kind()) {
             Some(hint) => format!("{} · {hint}.", app.controller.announcement),
             None => app.controller.announcement.clone(),
         };
         let announcement = clean(&announcement, 240);
-        let msg = text.fit(&announcement, 13.0 * ts, w - 48.0);
         let (color, bold) = match feedback {
             EntryFeedback::Ready => (pal.muted, false),
             _ => (pal.danger, true),
         };
-        text.draw_center(p, &msg, cx, y + 366.0, 13.0 * ts, color, bold);
+        for (i, line) in text
+            .wrap(&announcement, 12.5 * ts, (w - 48.0).max(80.0), 2)
+            .iter()
+            .enumerate()
+        {
+            text.draw_center(
+                p,
+                line,
+                cx,
+                y + 358.0 + i as f32 * 16.0,
+                12.5 * ts,
+                color,
+                bold,
+            );
+        }
     }
 
     let pad_y = y + 378.0;
@@ -2284,7 +2441,8 @@ fn draw_greeter_panel(
         }
     }
     let remaining = app.controller.current_lockout().remaining_secs(now);
-    let signin = Rect::new(cx - 164.0, y + h - 104.0, 328.0, 46.0);
+    let signin_w = 328.0f32.min((w - 32.0).max(140.0));
+    let signin = Rect::new(cx - signin_w / 2.0, y + h - 104.0, signin_w, 46.0);
     if remaining > 0 {
         p.rounded_rect(signin, 9.0, pal.chip);
         p.border(signin, 9.0, 1.2, pal.border);
@@ -2308,7 +2466,8 @@ fn draw_greeter_panel(
             chrome::BtnState {
                 hover: signin.contains(app.hover),
                 pressed: false,
-                focused: true,
+                focused: app.power.phase == PowerPhase::Idle
+                    && app.controller.phase == GreeterPhase::Greeter,
             },
             16.0,
         );
@@ -2815,7 +2974,7 @@ fn dialog_button(
 }
 
 fn draw_signed_in_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
-    let dw = 560.0f32.min(w - 48.0);
+    let dw = 560.0f32.min((w - 48.0).max(200.0));
     let r = opaque_dialog(p, w, h, dw, 300.0);
     chrome::crab_mark(p, Point::new(r.x() + 52.0, r.y() + 58.0), 22.0, CRAB);
     text.draw_bold(
@@ -2865,7 +3024,7 @@ fn draw_signed_in_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h:
 }
 
 fn draw_power_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
-    let dw = 560.0f32.min(w - 48.0);
+    let dw = 560.0f32.min((w - 48.0).max(200.0));
     let r = opaque_dialog(p, w, h, dw, 344.0);
     let (action, confirming) = match app.power.phase {
         PowerPhase::Confirming(a) => (a, true),
@@ -2965,6 +3124,19 @@ struct Args {
     prefs: Option<String>,
 }
 
+fn check_path_value(name: &str, v: &str) -> Result<(), String> {
+    if v == "-" || v.starts_with('-') {
+        return Err(format!("{name} needs a real path, not a flag-shaped value"));
+    }
+    if v.trim().is_empty() || v.trim() != v {
+        return Err(format!("{name} needs a non-blank, unpadded path"));
+    }
+    if v.len() > 4096 || v.chars().any(|c| c.is_control()) {
+        return Err(format!("{name} path is oversize or contains controls"));
+    }
+    Ok(())
+}
+
 fn parse_args(args: Vec<String>) -> Result<Args, String> {
     let mut a = Args {
         theme: None,
@@ -3007,18 +3179,6 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         !digits.is_empty()
             && digits.chars().all(|c| c.is_ascii_digit())
             && ((digits == "0" && !v.starts_with('-')) || !digits.starts_with('0'))
-    }
-    fn check_path_value(name: &str, v: &str) -> Result<(), String> {
-        if v == "-" {
-            return Err(format!("{name} needs a real path, not -"));
-        }
-        if v.trim().is_empty() {
-            return Err(format!("{name} needs a non-blank path"));
-        }
-        if v.len() > 4096 || v.chars().any(|c| c.is_control()) {
-            return Err(format!("{name} path is oversize or contains controls"));
-        }
-        Ok(())
     }
     while let Some(arg) = it.next() {
         count += 1;
@@ -3233,7 +3393,9 @@ Usage: crabby-login [--theme light|dark|glass] [--demo] [--real]
                    default: Crabby config directory; live
                    mode only, refused with demo/render)
   --render <path>  Render one frame headlessly to a PNG and exit
-                   (demo state; env CRABBY_LOGIN_RENDER too)
+                   (demo state; env CRABBY_LOGIN_RENDER too).
+                   Destination must not exist (never clobbers);
+                   with --real it can contain real display names
   --help           This text
 
 Security: without --greetd this window does not log you in,
@@ -3451,34 +3613,27 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let kind = match args.theme {
-        Some(k) => k,
-        None => match env_or_exit("CRABBY_LOGIN_THEME") {
-            Some(v) => match chrome::theme_from_str(&v) {
-                Some(k) => k,
-                None => {
-                    eprintln!(
-                        "crabby-login: CRABBY_LOGIN_THEME is set but is not light|dark|glass"
-                    );
-                    std::process::exit(2);
-                }
-            },
-            None => ThemeKind::Light,
-        },
-    };
-    let render = match args.render.clone() {
-        Some(r) => Some(r),
-        None => match env_or_exit("CRABBY_LOGIN_RENDER") {
-            Some(v) => {
-                if v.len() > 4096 || v.chars().any(|c| c.is_control()) {
-                    eprintln!("crabby-login: CRABBY_LOGIN_RENDER is oversize or contains controls");
-                    std::process::exit(2);
-                }
-                Some(v)
-            }
-            None => None,
-        },
-    };
+    // Set-but-invalid env errors even when CLI overrides it
+    // (login5), and env paths get CLI path validation.
+    let env_theme = env_or_exit("CRABBY_LOGIN_THEME").map(|v| {
+        chrome::theme_from_str(&v).unwrap_or_else(|| {
+            eprintln!("crabby-login: CRABBY_LOGIN_THEME is set but is not light|dark|glass");
+            std::process::exit(2);
+        })
+    });
+    let kind = args.theme.or(env_theme).unwrap_or(ThemeKind::Light);
+    let env_render = env_or_exit("CRABBY_LOGIN_RENDER").map(|v| {
+        if let Err(e) = check_path_value("CRABBY_LOGIN_RENDER", &v) {
+            eprintln!("crabby-login: {e}");
+            std::process::exit(2);
+        }
+        v
+    });
+    let render = args.render.clone().or(env_render);
+    if args.prefs.is_some() && render.is_some() {
+        eprintln!("crabby-login: --prefs cannot be combined with --demo/--state/--render");
+        std::process::exit(2);
+    }
     let demo = args.demo || render.is_some();
     if args.greetd && demo {
         eprintln!("crabby-login: --greetd cannot be combined with --demo/--render");
@@ -3527,22 +3682,19 @@ fn main() {
             }
         }
     };
+    let env_prefs = env_or_exit("CRABBY_LOGIN_PREFS").map(|v| {
+        if let Err(e) = check_path_value("CRABBY_LOGIN_PREFS", &v) {
+            eprintln!("crabby-login: {e}");
+            std::process::exit(2);
+        }
+        v
+    });
     let prefs_path = if demo {
-        if env_or_exit("CRABBY_LOGIN_PREFS").is_some() {
+        if env_prefs.is_some() {
             eprintln!("crabby-login: warning: CRABBY_LOGIN_PREFS is ignored in demo/render mode");
         }
         None
     } else {
-        let env_prefs = match env_or_exit("CRABBY_LOGIN_PREFS") {
-            Some(v) => {
-                if v.len() > 4096 || v.chars().any(|c| c.is_control()) {
-                    eprintln!("crabby-login: CRABBY_LOGIN_PREFS is oversize or contains controls");
-                    std::process::exit(2);
-                }
-                Some(v)
-            }
-            None => None,
-        };
         args.prefs
             .clone()
             .or(env_prefs)
@@ -3635,18 +3787,20 @@ fn main() {
                 app.click(Point::new(x as f32, y as f32));
             }
             Some(Event::Text(s)) => {
-                // Counted for masked dots; stored only in the
-                // secure buffer in greetd mode. Modal dialogs
-                // (power, signed-in demo) take no entry.
+                let mut s = s;
                 if app.controller.phase == GreeterPhase::Greeter
                     && app.power.phase == PowerPhase::Idle
                 {
-                    let mut s = s;
-                    for c in s.chars().take(256) {
-                        app.push_entry(c);
-                    }
-                    wipe_string(&mut s);
+                    app.push_text(&s);
                 }
+                wipe_string(&mut s);
+            }
+            Some(Event::Key {
+                key: PKey::Enter,
+                pressed: false,
+                ..
+            }) => {
+                app.enter_down = false;
             }
             Some(Event::Key {
                 key,
@@ -3657,15 +3811,19 @@ fn main() {
                     if app.power.phase == PowerPhase::Idle
                         && app.controller.phase == GreeterPhase::Greeter
                     {
-                        app.controller.entry_backspace();
-                        app.note_entry_input();
+                        if app.controller.entry_backspace() {
+                            app.note_entry_input();
+                        }
                     }
                 }
                 PKey::Enter => {
-                    if app.power.phase == PowerPhase::Idle
-                        && app.controller.phase == GreeterPhase::Greeter
-                    {
-                        app.submit();
+                    if !app.enter_down {
+                        app.enter_down = true;
+                        if app.power.phase != PowerPhase::Idle {
+                            app.activate("power-confirm");
+                        } else if app.controller.phase == GreeterPhase::Greeter {
+                            app.submit();
+                        }
                     }
                 }
                 PKey::Escape => {
@@ -3716,7 +3874,8 @@ fn main() {
         if frame.width() != pw || frame.height() != ph {
             *frame = Framebuffer::new(pw, ph);
         }
-        draw(&mut app, &text, frame, w as f32, h as f32, scale);
+        let effective_scale = if w > 0 { pw as f32 / w as f32 } else { 1.0 };
+        draw(&mut app, &text, frame, w as f32, h as f32, effective_scale);
         window.present(frame.pixels(), pw, ph);
         if app.should_exit {
             // greetd started the session; the greeter exits.
@@ -3865,7 +4024,10 @@ mod args_tests {
         let (gate, error) = super::family_gate_from_path(None);
         assert!(gate.is_none() && error.is_none());
         let (gate, error) = super::family_gate_from_path(Some(std::ffi::OsString::new()));
-        assert!(gate.is_none() && error.is_none());
+        assert!(
+            gate.is_none() && error.is_some(),
+            "set-but-empty gate fails closed (login5)"
+        );
     }
 
     #[test]
@@ -4416,5 +4578,56 @@ mod login3_tests {
         assert!(parse_args(vec!["--greetd".into(), "--real".into()]).is_err());
         assert!(parse_args(vec!["--render".into(), "-".into()]).is_err());
         assert!(parse_args(vec!["--prefs=-".into()]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod login5_tests {
+    use super::{check_path_value, App, SeedState};
+    use crabby_login::time::OffsetSource;
+
+    fn demo_app() -> App {
+        App::new(
+            ui::ThemeKind::Light,
+            true,
+            false,
+            false,
+            -300,
+            OffsetSource::Explicit,
+            None,
+            SeedState::Greeter,
+            None,
+        )
+    }
+
+    #[test]
+    fn login5_paste_is_atomic() {
+        let mut app = demo_app();
+        app.push_text("secret\n");
+        assert_eq!(app.controller.entry.len(), 6);
+        app.controller.entry_clear();
+        app.push_text("abc\tdef");
+        assert_eq!(
+            app.controller.entry.len(),
+            0,
+            "embedded tab transformed entry"
+        );
+        app.push_text(&"x".repeat(257));
+        assert_eq!(app.controller.entry.len(), 0, "excess silently truncated");
+        app.controller
+            .entry_set_kind(crabby_login::model::CredentialKind::Pin);
+        app.push_text("12a4");
+        assert_eq!(app.controller.entry.len(), 0, "partial PIN inserted");
+    }
+
+    #[test]
+    fn login5_env_path_shapes_refused() {
+        for bad in ["-", "--demo", " padded.png", "padded.png "] {
+            assert!(
+                check_path_value("CRABBY_LOGIN_RENDER", bad).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(check_path_value("CRABBY_LOGIN_RENDER", "out.png").is_ok());
     }
 }

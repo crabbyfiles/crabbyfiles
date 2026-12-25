@@ -64,7 +64,19 @@ pub(crate) fn validated_helper_env(key: &str, value: &str) -> bool {
         v.starts_with('/')
             && !v.contains("//")
             && !v.split('/').any(|part| part == "." || part == "..")
-            && !v.chars().any(|c| c.is_whitespace())
+            // Address/path metacharacters (login5): a `;`
+            // in a D-Bus address splits into a second,
+            // attacker-chosen bus; `,`/`=` likewise.
+            && !v
+                .chars()
+                .any(|c| c.is_whitespace() || matches!(c, ';' | ',' | '='))
+    };
+    // World-writable staging areas are never a home/runtime/
+    // authority location for helpers (login5).
+    let staged = |v: &str| {
+        ["/tmp/", "/var/tmp/", "/dev/shm/"]
+            .iter()
+            .any(|p| v.starts_with(p))
     };
     match key {
         // Local display only (`:0`, `:0.0`): a remote
@@ -93,11 +105,16 @@ pub(crate) fn validated_helper_env(key: &str, value: &str) -> bool {
                 && (!value.contains('/') || clean_abs(value))
         }
         "XDG_RUNTIME_DIR" | "HOME" => {
-            clean_abs(value) && value != "/" && value != "/tmp" && value.matches('/').count() >= 2
+            clean_abs(value)
+                && value != "/"
+                && value != "/tmp"
+                && !staged(value)
+                && value.matches('/').count() >= 2
         }
         "XAUTHORITY" => {
             clean_abs(value)
                 && !matches!(value, "/" | "/dev/null" | "/dev/zero")
+                && !staged(value)
                 && value.matches('/').count() >= 2
         }
         // Session bus: unix:path=<abs> or unix:abstract=<name>,
@@ -111,9 +128,12 @@ pub(crate) fn validated_helper_env(key: &str, value: &str) -> bool {
             if !params_ok {
                 return false;
             }
+            if value.contains(';') {
+                return false;
+            }
             if let Some(path) = value.strip_prefix("unix:path=") {
                 let path = path.split(',').next().unwrap_or("");
-                clean_abs(path) && path != "/" && path.matches('/').count() >= 2
+                clean_abs(path) && path != "/" && !staged(path) && path.matches('/').count() >= 2
             } else if let Some(name) = value.strip_prefix("unix:abstract=") {
                 let name = name.split(',').next().unwrap_or("");
                 !name.is_empty()
@@ -218,7 +238,7 @@ pub(crate) fn check_helper_trusted(program: &str) -> Result<(), String> {
 fn helper_command(program: &str) -> Command {
     use std::os::unix::process::CommandExt;
     let mut cmd = Command::new(program);
-    cmd.env_clear().env("PATH", "/usr/local/bin:/usr/bin:/bin");
+    cmd.env_clear().env("PATH", "/usr/bin:/bin"); // login5: /usr/local/bin unchecked
     cmd.process_group(0);
     for key in [
         "DISPLAY",
@@ -272,7 +292,10 @@ fn run_bounded(program: &str, args: &[&str]) -> Result<(bool, String), String> {
     let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
     std::thread::spawn(move || {
         if let Some(out) = stdout.as_mut() {
-            let mut limited = out.take(16_384);
+            // cap+1 so truncation is proven, not assumed
+            // (login5): exactly-cap output with more behind
+            // it must not mint read-back proof.
+            let mut limited = out.take(16_385);
             loop {
                 let mut chunk = [0u8; 4096];
                 match limited.read(&mut chunk) {
@@ -308,16 +331,26 @@ fn run_bounded(program: &str, args: &[&str]) -> Result<(bool, String), String> {
     };
     let mut buf = Vec::new();
     let drain_deadline = std::time::Instant::now() + Duration::from_millis(500);
+    let mut eof = false;
     loop {
         let Some(wait) = drain_deadline.checked_duration_since(std::time::Instant::now()) else {
             break;
         };
         match rx.recv_timeout(wait) {
             Ok(chunk) => buf.extend_from_slice(&chunk),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                eof = true;
+                break;
+            }
             Err(_) => break,
         }
     }
-    buf.truncate(16_384);
+    // Incomplete/truncated stdout is not proof (login5):
+    // a flooding or grandchild-held pipe supplying a
+    // canonical prefix must fail, not verify.
+    if !eof || buf.len() > 16_384 {
+        return Err(format!("{program} output was truncated or incomplete"));
+    }
     Ok((status.success(), String::from_utf8_lossy(&buf).into_owned()))
 }
 
@@ -361,6 +394,15 @@ pub(crate) fn versioned_interpreter(base: &str) -> bool {
                 | "dash"
                 | "tcsh"
                 | "csh"
+                | "gawk"
+                | "mawk"
+                | "wish"
+                | "guile"
+                | "raku"
+                | "sbcl"
+                | "octave"
+                | "elvish"
+                | "xonsh"
         )
 }
 
@@ -374,6 +416,10 @@ pub(crate) fn is_wrapper_program(program: &str) -> bool {
     let base = program.rsplit('/').next().unwrap_or(program);
     // Suffixed builds are the same wrapper (proof23).
     let base = base.strip_suffix(".static").unwrap_or(base);
+    // Case variants are the same program (login5):
+    // canonical target `Python3`/`BASH` must not pass.
+    let lowered = base.to_ascii_lowercase();
+    let base = lowered.as_str();
     matches!(
         base,
         "env"
@@ -457,7 +503,60 @@ pub(crate) fn is_wrapper_program(program: &str) -> bool {
             | "docker"
             | "ssh"
             | "mosh"
-    ) || versioned_interpreter(base)
+            // login5 families: awk variants, Tcl/Tk, Scheme,
+            // shells, Raku/Lisp/R/Octave, .NET/Mono/Wine,
+            // emulators and exec wrappers.
+            | "gawk"
+            | "mawk"
+            | "nawk"
+            | "wish"
+            | "guile"
+            | "elvish"
+            | "xonsh"
+            | "osh"
+            | "raku"
+            | "sbcl"
+            | "r"
+            | "rscript"
+            | "octave"
+            | "dotnet"
+            | "mono"
+            | "wine"
+            | "wine64"
+            | "runcon"
+            | "aa-exec"
+            | "chpst"
+            | "envdir"
+            | "machinectl"
+            | "php-cgi"
+            | "pythonw"
+            | "groovy"
+            | "kotlin"
+            | "scala"
+            | "erl"
+            | "elixir"
+            | "haskell"
+            | "runghc"
+            | "ocaml"
+            | "sml"
+            | "chez"
+            | "racket"
+            | "mit-scheme"
+            | "chicken"
+            | "bigloo"
+            | "gosh"
+            | "stklos"
+            | "sagittarius"
+            | "kawa"
+            | "sisc"
+            | "js"
+            | "d8"
+            | "rhino"
+            | "qjs"
+            | "hermes"
+    ) || base.starts_with("qemu-")
+        || base.starts_with("wish") && base[4..].chars().all(|c| c.is_ascii_digit() || c == '.')
+        || versioned_interpreter(base)
         || ["python3.", "python2.", "perl5", "ruby3"]
             .iter()
             .any(|p| base.starts_with(p))
@@ -471,11 +570,26 @@ pub(crate) fn is_wrapper_program(program: &str) -> bool {
 pub(crate) fn is_session_interpreter(program: &str) -> bool {
     let base = program.rsplit('/').next().unwrap_or(program);
     let base = base.strip_suffix(".static").unwrap_or(base);
+    let lowered = base.to_ascii_lowercase();
     is_wrapper_program(program)
         || matches!(
-            base,
-            "sh" | "bash" | "dash" | "zsh" | "fish" | "ksh" | "tcsh" | "csh"
+            lowered.as_str(),
+            "sh" | "bash"
+                | "dash"
+                | "zsh"
+                | "fish"
+                | "ksh"
+                | "tcsh"
+                | "csh"
+                | "ash"
+                | "mksh"
+                | "yash"
+                | "xonsh"
+                | "elvish"
+                | "nu"
+                | "pwsh"
         )
+        || versioned_interpreter(&lowered)
 }
 
 /// Parse a Desktop Entry `Exec` value into argv.
@@ -773,10 +887,26 @@ pub fn resolve_program_in_for_user(
         return Err("session program is a relative path; refusing to resolve it".into());
     }
     for dir in dirs {
+        // Caller dirs must be clean absolute (login5): a
+        // relative dir resolves against the greeter cwd,
+        // and a `..` spelling must not be handed to greetd.
+        let Some(dir_str) = dir.to_str() else {
+            continue;
+        };
+        if !dir_str.starts_with('/')
+            || dir_str
+                .split('/')
+                .skip(1)
+                .any(|part| part.is_empty() || part == "." || part == "..")
+        {
+            continue;
+        }
         let candidate = dir.join(program);
         if is_executable_file(&candidate, auth_uid) {
+            let canonical = std::fs::canonicalize(&candidate)
+                .map_err(|_| "session program is not an executable file".to_string())?;
             let mut out = argv.to_vec();
-            out[0] = candidate.to_string_lossy().into_owned();
+            out[0] = canonical.to_string_lossy().into_owned();
             return Ok(out);
         }
     }
@@ -1094,12 +1224,17 @@ pub type GreetdStream = UnavailableGreetdStream;
 /// drive it against a fixture greetd over a socketpair.
 pub struct GreetdSession<S: Read + Write> {
     client: GreetdClient<S>,
+    /// Kind of the outstanding PAM prompt (login5): an
+    /// answer of the wrong kind must be refused before the
+    /// secure entry is consumed/wiped.
+    pending_prompt: Option<AuthMessageKind>,
 }
 
 impl<S: Read + Write> GreetdSession<S> {
     pub fn new(stream: S) -> Self {
         Self {
             client: GreetdClient::new(stream),
+            pending_prompt: None,
         }
     }
     pub fn state(&self) -> ConversationState {
@@ -1111,15 +1246,40 @@ impl<S: Read + Write> GreetdSession<S> {
             ConversationState::Authenticating { .. } | ConversationState::Authenticated
         )
     }
+    fn track(&mut self, step: GreetdStep) -> GreetdStep {
+        self.pending_prompt = match &step {
+            GreetdStep::Prompt { kind, .. } => Some(*kind),
+            _ => None,
+        };
+        step
+    }
     pub fn begin(&mut self, username: &str) -> Result<GreetdStep, String> {
-        self.client
+        // Identity shape bound at the entry point (login5):
+        // empty/control/oversize usernames never reach greetd.
+        if !crate::discover::is_valid_username(username) {
+            return Err("refusing to begin a greetd session for an invalid username".into());
+        }
+        let step = self
+            .client
             .create_session(username)
             .map(step_from)
-            .map_err(|e| clean_error(&e))
+            .map_err(|e| clean_error(&e))?;
+        Ok(self.track(step))
+    }
+    fn require_prompt(&self, want: AuthMessageKind) -> Result<(), String> {
+        // Wrong-kind answer refused before consuming the
+        // secure entry (login5): a password typed for a
+        // secret prompt must never be sent as visible.
+        if self.pending_prompt == Some(want) {
+            Ok(())
+        } else {
+            Err("answer does not match the outstanding PAM prompt kind".into())
+        }
     }
     /// Answer a secret prompt from the secure buffer. The buffer
     /// is wiped whether or not the post succeeds.
     pub fn answer_secret(&mut self, entry: &mut SecureEntry) -> Result<GreetdStep, String> {
+        self.require_prompt(AuthMessageKind::Secret)?;
         let mut secret = SecretAnswer::new();
         for c in entry.as_str().chars() {
             if !secret.push(c) {
@@ -1128,40 +1288,99 @@ impl<S: Read + Write> GreetdSession<S> {
             }
         }
         entry.clear();
-        self.client
+        let step = self
+            .client
             .post_answer(AuthAnswer::Secret(secret))
             .map(step_from)
-            .map_err(|e| clean_error(&e))
+            .map_err(|e| clean_error(&e))?;
+        Ok(self.track(step))
     }
     /// Answer a visible prompt from the secure buffer. The
     /// secure buffer is wiped by `take_string`; the one
     /// `String` copy handed to the client is wiped by the
     /// client on every path (mismatch, encode, write).
     pub fn answer_visible(&mut self, entry: &mut SecureEntry) -> Result<GreetdStep, String> {
+        self.require_prompt(AuthMessageKind::Visible)?;
         let answer = entry.take_string();
-        self.client
+        let step = self
+            .client
             .post_answer(AuthAnswer::Visible(answer))
             .map(step_from)
-            .map_err(|e| clean_error(&e))
+            .map_err(|e| clean_error(&e))?;
+        Ok(self.track(step))
     }
     /// Acknowledge an info/error prompt.
     pub fn answer_none(&mut self) -> Result<GreetdStep, String> {
-        self.client
+        if !matches!(
+            self.pending_prompt,
+            Some(AuthMessageKind::Info | AuthMessageKind::Error)
+        ) {
+            return Err("answer does not match the outstanding PAM prompt kind".into());
+        }
+        let step = self
+            .client
             .post_answer(AuthAnswer::None)
             .map(step_from)
-            .map_err(|e| clean_error(&e))
+            .map_err(|e| clean_error(&e))?;
+        Ok(self.track(step))
     }
     pub fn start(&mut self, cmd: &[String], env: &[String]) -> Result<GreetdStep, String> {
-        self.client
+        // Re-validate at the entry point (login5): arbitrary
+        // argv/env must not bypass parse/resolve/build-env.
+        // Program must be a clean absolute non-interpreter
+        // path (resolution/trust is the caller's, with the
+        // authenticated uid); env is allowlisted exactly.
+        let Some(program) = cmd.first() else {
+            return Err("refusing to start an empty session command".into());
+        };
+        if cmd.len() > 64
+            || cmd.iter().any(|a| {
+                a.len() > 4096
+                    || a.chars()
+                        .any(|c| c.is_control() || crabby_auth::is_format_spoof(c))
+            })
+            || !program.starts_with('/')
+            || program.contains('=')
+            || program
+                .split('/')
+                .skip(1)
+                .any(|part| part.is_empty() || part == "." || part == "..")
+            || is_session_interpreter(program)
+        {
+            return Err("refusing to start an unvalidated session command".into());
+        }
+        let mut seen_keys: Vec<&str> = Vec::new();
+        for item in env {
+            let Some((key, value)) = item.split_once('=') else {
+                return Err("refusing a malformed session environment entry".into());
+            };
+            if seen_keys.contains(&key) {
+                return Err("refusing a duplicate session environment key".into());
+            }
+            seen_keys.push(key);
+            let ok = match key {
+                "LANG" => LOCALES.iter().any(|l| l.code == value),
+                "XDG_SESSION_TYPE" => matches!(value, "wayland" | "x11"),
+                _ => false,
+            };
+            if !ok {
+                return Err("refusing a non-allowlisted session environment entry".into());
+            }
+        }
+        let step = self
+            .client
             .start_session(cmd, env)
             .map(step_from)
-            .map_err(|e| clean_error(&e))
+            .map_err(|e| clean_error(&e))?;
+        Ok(self.track(step))
     }
     pub fn cancel(&mut self) -> Result<GreetdStep, String> {
-        self.client
+        let step = self
+            .client
             .cancel_session()
             .map(step_from)
-            .map_err(|e| clean_error(&e))
+            .map_err(|e| clean_error(&e))?;
+        Ok(self.track(step))
     }
 }
 
@@ -1173,7 +1392,10 @@ impl GreetdSession<GreetdStream> {
     #[cfg(unix)]
     pub fn connect_env() -> Result<Self, String> {
         GreetdClient::connect_env()
-            .map(|client| Self { client })
+            .map(|client| Self {
+                client,
+                pending_prompt: None,
+            })
             .map_err(|e| clean_error(&e))
     }
 
@@ -1360,6 +1582,9 @@ impl A11yLauncher {
                 let waited = child.wait();
                 match (killed, waited) {
                     (Ok(()), Ok(_)) => Ok(format!("{label} stopped.")),
+                    // Kill error but wait reaped it: it is not
+                    // running (login5), do not re-track a corpse.
+                    (Err(_), Ok(_)) => Ok(format!("{label} stopped.")),
                     (Err(e), _) | (_, Err(e)) => {
                         // May still be alive: keep tracking it
                         // rather than orphaning a running tool.
@@ -1447,7 +1672,9 @@ impl A11yLauncher {
                         "screen-magnifier-enabled",
                     ],
                 )
-                .map_err(|e| format!("magnifier set but read-back failed: {e}"))?;
+                .map_err(|e| {
+                    format!("APPLIED_UNVERIFIED: magnifier set but read-back failed: {e}")
+                })?;
                 let want = if on { "true" } else { "false" };
                 if get_ok && out.trim() == want {
                     Ok(format!(
@@ -1456,7 +1683,7 @@ impl A11yLauncher {
                     ))
                 } else {
                     Err(format!(
-                        "magnifier change unverified: gsettings read-back did not confirm {want}"
+                        "APPLIED_UNVERIFIED: magnifier change unverified: gsettings read-back did not confirm {want}"
                     ))
                 }
             }
@@ -1470,6 +1697,20 @@ impl Drop for A11yLauncher {
             if let Some(mut child) = slot.take() {
                 #[cfg(unix)]
                 let _ = child.kill();
+                // Bounded wait (login5): Drop must not hang
+                // the greeter exit on an unkillable child.
+                #[cfg(unix)]
+                {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(_)) | Err(_) => break,
+                            Ok(None) if std::time::Instant::now() >= deadline => break,
+                            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
                 let _ = child.wait();
             }
         }
@@ -2526,9 +2767,11 @@ mod proof20_tests {
             let _ = tx.send(run_bounded("/bin/sh", &["-c", "sleep 30 & exit 0"]));
         });
         let got = rx.recv_timeout(std::time::Duration::from_secs(8));
+        // Incomplete stdout is now an honest error
+        // (login5), but it must arrive, not hang.
         assert!(
-            matches!(got, Ok(Ok((true, _)))),
-            "run_bounded hung: {got:?}"
+            matches!(got, Ok(Err(_))),
+            "run_bounded hung or minted proof: {got:?}"
         );
     }
 }
@@ -2739,5 +2982,72 @@ mod login3_tests {
         }
         assert_eq!(a11y_command(A11yTool::ScreenReader, false).0, "");
         assert_eq!(a11y_command(A11yTool::OnScreenKeyboard, false).0, "");
+    }
+}
+
+#[cfg(test)]
+mod login5_tests {
+    use super::*;
+    use crate::model::CredentialKind;
+
+    #[test]
+    fn login5_helper_env_and_interpreter_families() {
+        assert!(!validated_helper_env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/run/user/1000/bus;unix:path=/tmp/evil/bus"
+        ));
+        assert!(!validated_helper_env("HOME", "/tmp/evil"));
+        assert!(!validated_helper_env("XDG_RUNTIME_DIR", "/tmp/evil"));
+        assert!(!validated_helper_env("XAUTHORITY", "/tmp/evil/auth"));
+        assert!(validated_helper_env("HOME", "/home/alice"));
+        for w in [
+            "gawk",
+            "mawk",
+            "wish8.6",
+            "guile",
+            "elvish",
+            "raku",
+            "sbcl",
+            "R",
+            "octave",
+            "dotnet",
+            "wine",
+            "qemu-system-x86_64",
+            "runcon",
+            "php-cgi",
+            "pythonw",
+            "Python3",
+            "BASH",
+            "/usr/bin/Gawk",
+        ] {
+            assert!(is_session_interpreter(w), "{w}");
+        }
+    }
+
+    #[test]
+    fn login5_greetd_entry_points_bound() {
+        let mut session = GreetdSession::new(std::io::Cursor::new(Vec::new()));
+        assert!(session.begin("bad name").is_err());
+        assert!(session.begin("").is_err());
+        let mut entry = SecureEntry::new();
+        assert!(entry.push(CredentialKind::Password, 'x'));
+        // No outstanding prompt: refused, entry not consumed.
+        assert!(session.answer_secret(&mut entry).is_err());
+        assert_eq!(entry.as_str(), "x");
+        assert!(session
+            .start(&["/usr/bin/env".into(), "LD_PRELOAD=/tmp/x.so".into()], &[])
+            .is_err());
+        assert!(session
+            .start(
+                &["/usr/bin/crabby-shell".into()],
+                &["LD_PRELOAD=/tmp/x.so".into()]
+            )
+            .is_err());
+        assert!(session
+            .start(
+                &["/usr/bin/crabby-shell".into()],
+                &["LANG=en_US.UTF-8".into(), "LANG=de_DE.UTF-8".into()]
+            )
+            .is_err());
     }
 }
