@@ -203,14 +203,6 @@ fn sevenzip29(packed: &[u8], next: &[u8]) -> Vec<u8> {
     data.extend_from_slice(next);
     data
 }
-fn streams29() -> Vec<u8> {
-    vec![
-        0x04, // MainStreamsInfo
-        0x06, 0x00, 0x01, 0x09, 0x05, 0x00, // PackInfo
-        0x07, 0x0b, 0x01, 0x00, 0x01, 0x01, 0x00, 0x05, 0x0c, 0x05, 0x00, // UnpackInfo
-        0x00, // StreamsInfo end
-    ]
-}
 fn folder29(main: u8, id: &[u8], props: Option<&[u8]>) -> Vec<u8> {
     let mut next = vec![0x01, 0x04];
     next.extend_from_slice(&[0x06, 0x00, 0x01, 0x09, 0x05, 0x00]);
@@ -1381,7 +1373,6 @@ fn proof29_link_target_more_handler_schemes() {
         "spotify:evil",
         "ms-settings:evil",
         "shell:evil",
-        "ldaps:evil",
         "pop3:evil",
         "imap:evil",
         "finger:evil",

@@ -426,6 +426,19 @@ fn sensitive_name(name: &str) -> bool {
         ".lesshst",
         ".wget-hsts",
         ".linode-cli",
+        ".sh_history",
+        ".ksh_history",
+        ".pry_history",
+        ".rediscli_history",
+        ".rhistory",
+        "hs_ed25519_secret_key",
+        "swarm.key",
+        "krb5.keytab",
+        "tailscaled.state",
+        "authtoken.secret",
+        ".ldaprc",
+        "trustdb.gpg",
+        "private-keys-v1.d",
     ];
     let folded_lower = folded.to_ascii_lowercase();
     // Hyphen spellings of the underscore credential names,
@@ -454,6 +467,7 @@ fn sensitive_name(name: &str) -> bool {
         || folded_lower.ends_with(".kdbx")
         || folded_lower.ends_with(".kdb")
         || folded_lower.ends_with(".keyring")
+        || folded_lower.ends_with(".keytab")
         || (folded_lower.starts_with("ssh_host_") && folded_lower.ends_with("_key"))
     {
         return true;
@@ -564,6 +578,13 @@ fn sensitive_component(rel: &Path) -> Option<String> {
             || (parent == "bitwarden" && leaf == "data.json")
             || (parent == "legacy_credentials" && leaf.ends_with(".json"))
             || (parent == "azure" && leaf == "accesstokens.json")
+            || (parent == "ipfs" && leaf == "config")
+            || (parent == "age" && leaf == "keys.txt")
+            || (parent == "syncthing" && leaf == "config.xml")
+            || (parent == "bitwarden cli" && leaf == "data.json")
+            || (parent == "com.vercel.cli" && leaf == "auth.json")
+            || (parent == "atuin" && leaf == "history.db")
+            || (parent == "logs" && leaf == "repl_history.jl")
         {
             return Some(pair[1].to_string());
         }
