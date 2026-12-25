@@ -93,14 +93,24 @@ fn read_key_file(path: &Path, what: &str) -> Result<[u8; 32]> {
             path.display()
         ));
     }
+    #[cfg(unix)]
+    if what == "signing seed" {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return invalid(format!(
+                "signing seed file {} is group/world-accessible; chmod 600 it first",
+                path.display()
+            ));
+        }
+    }
     let mut bytes = Vec::new();
-    fs::File::open(path)?
+    crate::open_regular_no_follow(path)?
         .take(MAX_KEY_FILE_BYTES + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_KEY_FILE_BYTES {
         return invalid(format!("{what} file {} is too large", path.display()));
     }
-    let text = String::from_utf8(bytes)
+    let mut text = String::from_utf8(bytes)
         .map_err(|_| BackupError::Invalid(format!("{what} file is not UTF-8")))?;
     // First non-empty, non-comment line is the key, so a seed
     // file can carry a human label above it.
@@ -119,6 +129,8 @@ fn read_key_file(path: &Path, what: &str) -> Result<[u8; 32]> {
         }
         key = Some(parse_hex_32(line, what)?);
     }
+    // Best-effort wipe of the seed-bearing text copy.
+    unsafe { text.as_bytes_mut().fill(0) };
     key.ok_or_else(|| {
         BackupError::Invalid(format!("{what} file {} holds no key line", path.display()))
     })
@@ -1103,6 +1115,14 @@ mod tests {
         let root = tempdir("keys");
         let seed_path = root.join("seed.txt");
         fs::write(&seed_path, format!("# my key\n{}\n", hex(&SEED))).unwrap();
+        // World-readable seed refuses (backup5); owner-only loads.
+        #[cfg(unix)]
+        assert!(load_signing_seed(&seed_path).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&seed_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
         assert_eq!(load_signing_seed(&seed_path).unwrap(), SEED);
         fs::write(&seed_path, "abcd\n").unwrap();
         assert!(load_signing_seed(&seed_path).is_err());
@@ -1242,6 +1262,11 @@ mod tests {
         fs::write(&path, format!("{}\n{}\n", "ab".repeat(32), "cd".repeat(32))).unwrap();
         assert!(load_signing_seed(&path).is_err());
         fs::write(&path, format!("# label\n{}\n# done\n", "ab".repeat(32))).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
         assert!(load_signing_seed(&path).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1291,6 +1316,11 @@ mod tests {
             assert!(load_signing_seed(&path).is_err(), "{bad:?}");
         }
         fs::write(&path, format!("# label\n\n{}\n", "ab".repeat(32))).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
         assert!(load_signing_seed(&path).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1331,13 +1361,22 @@ pub fn generate_signing_key(path: &Path) -> Result<[u8; 32]> {
             path.display()
         ))
     })?;
-    file.write_all(
-        format!(
-            "# Crabby Backup signing seed - keep owner-only, out of the backup destination\n{}\n",
-            hex(&seed)
-        )
-        .as_bytes(),
-    )?;
-    file.sync_all()?;
-    Ok(ed25519_public_key(&seed))
+    let mut text = format!(
+        "# Crabby Backup signing seed - keep owner-only, out of the backup destination\n{}\n",
+        hex(&seed)
+    );
+    let written = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all());
+    unsafe { text.as_bytes_mut().fill(0) };
+    let public = ed25519_public_key(&seed);
+    seed.fill(0);
+    if let Err(e) = written {
+        drop(file);
+        // A partial seed file blocks retry and may hold a
+        // truncated secret; remove the file we just created.
+        let _ = fs::remove_file(path);
+        return Err(e.into());
+    }
+    Ok(public)
 }

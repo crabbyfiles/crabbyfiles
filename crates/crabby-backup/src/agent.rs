@@ -339,6 +339,7 @@ impl RepairPlanView {
 
 struct PendingRepair {
     job_id: String,
+    job_dir: PathBuf,
     plan: RepairPlan,
 }
 
@@ -387,13 +388,13 @@ fn bundle_policy(
 }
 
 pub struct AgentApi {
-    pub jobs: Vec<BackupJob>,
+    jobs: Vec<BackupJob>,
     pending_restore: Option<RestorePlan>,
     pending_bundle_import: Option<PendingBundleImport>,
     pending_repair: Option<PendingRepair>,
     pending_shared_store: Option<PendingSharedStore>,
     pending_shared_gc: Option<PendingSharedGc>,
-    pub permissions: AgentPermissions,
+    permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
 }
 
@@ -409,6 +410,60 @@ impl AgentApi {
             permissions,
             audit: Vec::new(),
         }
+    }
+
+    /// Host-only read access to the job list (backup5 seal:
+    /// fields are private so a holder of &mut AgentApi cannot
+    /// grant itself permissions or swap jobs bypassing audit).
+    pub fn jobs(&self) -> &[BackupJob] {
+        &self.jobs
+    }
+    pub fn permissions(&self) -> AgentPermissions {
+        self.permissions
+    }
+    /// Host replaces jobs/permissions; pending plans approved
+    /// against the old set are cleared, never carried over.
+    pub fn set_jobs(&mut self, jobs: Vec<BackupJob>) {
+        self.jobs = jobs;
+        self.clear_all_pending();
+    }
+    pub fn set_permissions(&mut self, permissions: AgentPermissions) {
+        self.permissions = permissions;
+        self.clear_all_pending();
+    }
+    fn clear_all_pending(&mut self) {
+        self.pending_restore = None;
+        self.pending_bundle_import = None;
+        self.pending_repair = None;
+        self.pending_shared_store = None;
+        self.pending_shared_gc = None;
+    }
+    fn clear_pending_for(&mut self, job_id: &str) {
+        if self
+            .pending_repair
+            .as_ref()
+            .is_some_and(|p| p.job_id == job_id)
+        {
+            self.pending_repair = None;
+        }
+        if self
+            .pending_shared_store
+            .as_ref()
+            .is_some_and(|p| p.job_ids.iter().any(|id| id == job_id))
+        {
+            self.pending_shared_store = None;
+        }
+        if self
+            .pending_shared_gc
+            .as_ref()
+            .is_some_and(|p| p.job_ids.iter().any(|id| id == job_id))
+        {
+            self.pending_shared_gc = None;
+        }
+        // Restore/bundle plans bind paths, not job ids; a job
+        // edit can repoint them, so clear conservatively.
+        self.pending_restore = None;
+        self.pending_bundle_import = None;
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
@@ -435,10 +490,16 @@ impl AgentApi {
     }
 
     fn job(&self, id: &str) -> Result<&BackupJob, String> {
-        self.jobs
-            .iter()
-            .find(|j| j.id == id)
-            .ok_or_else(|| format!("no backup job with id {id:?}"))
+        let mut matches = self.jobs.iter().filter(|j| j.id == id);
+        let first = matches
+            .next()
+            .ok_or_else(|| format!("no backup job with id {id:?}"))?;
+        if matches.next().is_some() {
+            return Err(format!(
+                "duplicate backup job id {id:?}; refusing ambiguous resolution"
+            ));
+        }
+        Ok(first)
     }
 
     pub fn list_jobs(&self) -> Result<Vec<JobView>, String> {
@@ -2041,6 +2102,7 @@ impl AgentApi {
                 );
                 self.pending_repair = Some(PendingRepair {
                     job_id: job_id.to_string(),
+                    job_dir: job.job_dir(),
                     plan,
                 });
                 Ok(view)
@@ -2093,6 +2155,11 @@ impl AgentApi {
                 return Err(e);
             }
         };
+        if job.job_dir() != pending.job_dir {
+            let e = "refused: job destination changed since repair planning; re-plan".to_string();
+            self.log(now, "execute_repair", e.clone(), false, "no state changed");
+            return Err(e);
+        }
         match execute_repair(&job, &pending.plan) {
             Ok(mut report) => {
                 let fully = report.is_fully_repaired();
@@ -4471,6 +4538,18 @@ impl AgentApi {
         Ok(lines)
     }
     fn gate(&mut self, action: &str, confirmed: bool, now: i64) -> Result<(), String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                action,
+                "refused: control without read".into(),
+                false,
+                "no state changed",
+            );
+            return Err(
+                "permission denied: control actions require can_read as well as can_control".into(),
+            );
+        }
         if !self.permissions.can_control {
             self.log(
                 now,
@@ -4858,6 +4937,7 @@ impl AgentApi {
                     true,
                     "edit again to revert; snapshot data was not moved",
                 );
+                self.clear_pending_for(job_id);
                 self.jobs[pos] = job.clone();
                 Ok(job)
             }
@@ -4907,6 +4987,7 @@ impl AgentApi {
             self.log(now, "delete_job", e.clone(), false, "no state changed");
             return Err(e);
         };
+        self.clear_pending_for(job_id);
         let removed = self.jobs.remove(pos);
         self.log(
             now,

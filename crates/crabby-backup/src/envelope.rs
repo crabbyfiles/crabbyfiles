@@ -1252,6 +1252,19 @@ fn envelope_lock_path(path: &Path) -> PathBuf {
 
 impl EnvelopeLock {
     fn acquire(path: &Path) -> Result<EnvelopeLock> {
+        // Credential mutation through a symlink would replace
+        // the link and leave the target on the old credential
+        // (backup5); aliases would also take different locks.
+        match fs::symlink_metadata(path) {
+            Ok(m) if m.is_file() && !m.file_type().is_symlink() => {}
+            Ok(_) => {
+                return invalid(format!(
+                    "envelope {} is not a regular non-symlink file; refusing credential mutation",
+                    path.display()
+                ))
+            }
+            Err(e) => return Err(e.into()),
+        }
         let lock_path = envelope_lock_path(path);
         let mut token_bytes = [0u8; 8];
         fill_random(&mut token_bytes)?;

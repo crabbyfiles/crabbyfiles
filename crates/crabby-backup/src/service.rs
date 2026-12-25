@@ -444,13 +444,33 @@ pub fn assess_job_local(
     let mut latest = None;
     let mut capped = false;
     let mut cursor = last;
+    let mut jumped = false;
     while let Some(next) = next_after_local(job.schedule, zone, cursor) {
         if next > now_unix {
             break;
         }
         if missed >= MAX_COUNTED_MISSED {
+            // Keep latest/overdue honest like planning.rs
+            // without iterating a hostile span (backup5).
             capped = true;
-            break;
+            if !jumped {
+                jumped = true;
+                let window = match job.schedule {
+                    Schedule::Hourly => 2 * 3600,
+                    Schedule::Daily { .. } => 3 * 86_400,
+                    Schedule::Weekly { .. } => 9 * 86_400,
+                    Schedule::Monthly { .. } => 41 * 86_400,
+                    Schedule::Manual => 0,
+                };
+                let target = now_unix.saturating_sub(window);
+                if target > cursor {
+                    cursor = target;
+                    continue;
+                }
+            }
+            latest = Some(next);
+            cursor = next;
+            continue;
         }
         missed += 1;
         first.get_or_insert(next);

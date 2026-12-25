@@ -232,7 +232,13 @@ pub fn load_daemon_state(job: &BackupJob) -> Result<DaemonJobState> {
                         path.display()
                     ));
                 }
-                state.last_error = value.chars().take(512).collect()
+                if value.chars().count() > 512 {
+                    return crate::invalid(format!(
+                        "{}: error longer than the writer emits; refusing",
+                        path.display()
+                    ));
+                }
+                state.last_error = value.to_string()
             }
             other => return crate::invalid(format!("{}: unknown key {other:?}", path.display())),
         }
@@ -248,6 +254,14 @@ pub fn load_daemon_state(job: &BackupJob) -> Result<DaemonJobState> {
             || !state.last_error.is_empty())
     {
         return crate::invalid(format!("{}: incoherent clean state", path.display()));
+    }
+    if state.consecutive_failures > 0
+        && (state.last_failure_unix.is_none() || state.next_retry_unix.is_none())
+    {
+        return crate::invalid(format!(
+            "{}: failures without last-failure/next-retry stamps; refusing spliced backoff state",
+            path.display()
+        ));
     }
     if let (Some(last), Some(next)) = (state.last_failure_unix, state.next_retry_unix) {
         if next < last {
@@ -1215,7 +1229,7 @@ pub const MAX_JOBS_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// a malformed file never yields a partial job list.
 pub fn load_jobs_file(path: &Path) -> Result<Vec<BackupJob>> {
     let mut bytes = Vec::new();
-    fs::File::open(path)?
+    crate::open_regular_no_follow(path)?
         .take(MAX_JOBS_FILE_BYTES + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_JOBS_FILE_BYTES {

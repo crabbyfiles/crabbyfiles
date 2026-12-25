@@ -228,7 +228,17 @@ fn read_lock_raw(path: &Path) -> std::io::Result<String> {
             ),
         ));
     }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    // Byte-identical comparison must be bytewise: lossy
+    // decoding would equate distinct invalid-UTF8 contents.
+    String::from_utf8(buf).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "lock file {} is not UTF-8; refusing to interpret or break it",
+                path.display()
+            ),
+        )
+    })
 }
 
 /// Owner record of an existing lock file, retrying briefly: a
@@ -372,9 +382,29 @@ fn create_lock_file(path: &Path, raw: &str) -> std::io::Result<()> {
 /// never delete a lock someone else re-acquired after ours was
 /// broken manually.
 fn remove_if_ours(path: &Path, raw: &str) {
-    if read_lock_raw(path).map(|cur| cur == raw).unwrap_or(false) {
-        let _ = fs::remove_file(path);
+    // Rename first, then verify: a lock released and
+    // re-acquired between compare and unlink must survive.
+    // Renaming is atomic, so the file we verify in trash is
+    // the file we removed from the lock path; on mismatch we
+    // restore it (hard-link back, never clobbering).
+    if !read_lock_raw(path).map(|cur| cur == raw).unwrap_or(false) {
+        return;
     }
+    let trash = path.with_extension(format!(
+        "break-{}-{}",
+        std::process::id(),
+        TOKEN_SEQ.fetch_add(1, Ordering::SeqCst)
+    ));
+    if fs::rename(path, &trash).is_err() {
+        return;
+    }
+    if read_lock_raw(&trash).map(|cur| cur == raw).unwrap_or(false) {
+        let _ = fs::remove_file(&trash);
+    } else if fs::hard_link(&trash, path).is_ok() {
+        let _ = fs::remove_file(&trash);
+    }
+    // If restore failed, the renamed lock stays beside the
+    // job dir rather than being deleted unverified.
 }
 
 impl Drop for JobLock {
@@ -472,6 +502,26 @@ pub fn plan_lock_break(job_dir: &Path) -> Result<LockBreakPlan> {
 /// is dead; this function cannot know that, which is why it is
 /// only reachable through the explicit plan/confirm flow.
 pub fn execute_lock_break(plan: &LockBreakPlan) -> Result<usize> {
+    // A fabricated plan must not delete arbitrary files
+    // (backup5): entries are exactly the two lock names in
+    // the plan's job directory, non-empty and unique.
+    if plan.entries.is_empty() || plan.entries.len() > 2 {
+        return invalid("lock break refused: plan must hold one or two lock entries");
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in &plan.entries {
+        let name = entry.path.file_name().and_then(|n| n.to_str());
+        if entry.path.parent() != Some(plan.job_dir.as_path())
+            || !matches!(name, Some(JOB_LOCK_NAME) | Some(LEGACY_DAEMON_LOCK_NAME))
+            || !seen.insert(entry.path.clone())
+        {
+            return invalid(format!(
+                "lock break refused: {} is not a job lock in {}; refusing fabricated plan",
+                entry.path.display(),
+                plan.job_dir.display()
+            ));
+        }
+    }
     for entry in &plan.entries {
         match read_lock_raw(&entry.path) {
             Ok(raw) if raw == entry.raw => {}
@@ -492,8 +542,29 @@ pub fn execute_lock_break(plan: &LockBreakPlan) -> Result<usize> {
     }
     let mut removed = 0;
     for entry in &plan.entries {
-        fs::remove_file(&entry.path)?;
-        removed += 1;
+        // Same rename-verify discipline as drop: never unlink
+        // a lock re-acquired after the comparison above.
+        let trash = entry.path.with_extension(format!(
+            "break-{}-{}",
+            std::process::id(),
+            TOKEN_SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        fs::rename(&entry.path, &trash)?;
+        if read_lock_raw(&trash)
+            .map(|cur| cur == entry.raw)
+            .unwrap_or(false)
+        {
+            fs::remove_file(&trash)?;
+            removed += 1;
+        } else {
+            if fs::hard_link(&trash, &entry.path).is_ok() {
+                let _ = fs::remove_file(&trash);
+            }
+            return invalid(format!(
+                "lock break refused: {} changed during removal and was restored; re-plan",
+                entry.path.display()
+            ));
+        }
     }
     Ok(removed)
 }

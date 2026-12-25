@@ -263,7 +263,7 @@ impl SharedStorePlan {
 }
 
 fn valid_hash(h: &str) -> bool {
-    h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())
+    crate::is_lower_sha256_hex(h)
 }
 
 /// SHA-256 over length-prefixed canonical lines. The old
@@ -750,6 +750,21 @@ fn load_job_manifests(job_dir: &Path) -> Result<Vec<(PathBuf, SnapshotManifest)>
             ));
         }
         if name.starts_with('.') {
+            // A hidden snapshot-like directory silently skipped
+            // here would make its chunks look unreferenced to
+            // GC/migration (backup5). Refuse; dotfiles that are
+            // not directories are still ignored.
+            let dir = entry.path();
+            if fs::symlink_metadata(&dir)
+                .map(|m| m.is_dir())
+                .unwrap_or(false)
+            {
+                return invalid(format!(
+                    "hidden snapshot directory {} in {}; refusing GC/migration around an unlisted snapshot",
+                    dir.display(),
+                    job_dir.display()
+                ));
+            }
             continue;
         }
         let dir = entry.path();
@@ -1504,8 +1519,12 @@ pub fn plan_shared_store_gc(jobs: &[BackupJob], shared_store: &Path) -> Result<S
             len: *len,
         })
         .collect();
-    let reclaimable_bytes = unreferenced.iter().map(|c| c.len).sum();
-    let referenced_bytes = referenced.values().map(|len| u64::from(*len)).sum();
+    let reclaimable_bytes = unreferenced
+        .iter()
+        .fold(0u64, |acc, c| acc.saturating_add(c.len));
+    let referenced_bytes = referenced
+        .values()
+        .fold(0u64, |acc, len| acc.saturating_add(u64::from(*len)));
     let mut sorted_jobs: Vec<&BackupJob> = jobs.iter().collect();
     sorted_jobs.sort_by(|a, b| a.id.cmp(&b.id));
     let job_ids: Vec<String> = sorted_jobs.iter().map(|j| j.id.clone()).collect();
@@ -1597,7 +1616,7 @@ pub fn execute_shared_store_gc(
             Ok(md) if md.is_file() && !md.file_type().is_symlink() && md.len() == candidate.len => {
                 fs::remove_file(&path)?;
                 report.deleted_chunks += 1;
-                report.reclaimed_bytes += candidate.len;
+                report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(candidate.len);
                 if let Some(parent) = path.parent() {
                     let _ = fs::remove_dir(parent);
                 }

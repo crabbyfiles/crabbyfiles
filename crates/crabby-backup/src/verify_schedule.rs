@@ -225,9 +225,10 @@ impl IntegrityRecord {
         // instead of forcing a fabricated count or refusing to
         // record a real verification. Failures with zero
         // checked are the extra/missing-directory counts.
-        if self.checked_files > 0 && self.failures > self.checked_files {
-            return Err("a verification record cannot fail more files than it checked".into());
-        }
+        // Failures include extra/missing-empty-dir entries,
+        // which are not checked files: a 1-file snapshot with
+        // 10 extra files honestly records failures=10 and must
+        // be recordable (backup5), so no checked bound here.
         Ok(())
     }
 
@@ -1006,12 +1007,9 @@ mod proof23_tests {
     fn proof23_empty_or_impossible_records_refuse() {
         // Empty snapshot, full-hash: honestly zero checked.
         assert!(rec(1, VerifyTier::FullHash, true, 0, 0).validate().is_ok());
-        assert!(
-            rec(1, VerifyTier::FullHash, false, 2, 3)
-                .validate()
-                .is_err(),
-            "more failures than checked"
-        );
+        // Failures include extra/missing-dir entries beyond
+        // checked files (backup5): recordable, not impossible.
+        assert!(rec(1, VerifyTier::FullHash, false, 2, 3).validate().is_ok());
         // Extra/missing dirs with zero checked files.
         assert!(rec(1, VerifyTier::FullHash, false, 0, 1).validate().is_ok());
         // Manifest tier must not claim checked files, and
