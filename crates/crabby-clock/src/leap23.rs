@@ -241,9 +241,7 @@ fn exp_parts23(y: f64) -> (f64, i32) {
         // through the scaled product's zero numerator).
         return (1.0, 2_000_000);
     }
-    let q = y / std::f64::consts::LN_2;
-    let exponent = q.floor();
-    ((q - exponent).exp2(), exponent as i32)
+    exp_parts_dd23((y, 0.0))
 }
 
 /// Product of `numerators` over product of
@@ -329,6 +327,172 @@ fn dd_div23(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
     let (product, residual) = two_prod23(q1, b.0);
     let remainder = (a.0 - product) + (a.1 - residual - q1 * b.1);
     dd_norm23(q1, remainder / b.0)
+}
+
+/// Double-double log/exp machinery (proof 33): the
+/// remaining log-domain composites formed their exponent
+/// as an f64 sum of logs of magnitude up to about 744
+/// cancelling to a tame result, so the exponent's own
+/// grid (spacing about 1.1e-13 there) bounded the result
+/// near 1e-13 relative. Carrying the exponent, and the
+/// logs that form it, in double-double removes that
+/// floor; the same applies to exponent products and
+/// quotients formed in f64 at magnitude about 700.
+const LN_2_DD23: (f64, f64) = (std::f64::consts::LN_2, 2.319_046_813_846_299_6e-17);
+const LN_10_DD23: (f64, f64) = (std::f64::consts::LN_10, -2.170_756_223_382_249_5e-16);
+
+fn dd_add23(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let (sum, residual) = two_sum23(a.0, b.0);
+    dd_norm23(sum, residual + (a.1 + b.1))
+}
+
+fn dd_sub23(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    dd_add23(a, (-b.0, -b.1))
+}
+
+fn dd_neg23(a: (f64, f64)) -> (f64, f64) {
+    (-a.0, -a.1)
+}
+
+/// Sign of a normalized double-double (the hi part
+/// dominates unless it is exactly zero).
+fn dd_positive23(a: (f64, f64)) -> bool {
+    a.0 > 0.0 || (a.0 == 0.0 && a.1 > 0.0)
+}
+
+fn dd_scale_pow2_23(a: (f64, f64), exponent: i32) -> (f64, f64) {
+    // Split the power of two so subnormal results round
+    // through the same path as scaled_prod_div_exp23.
+    let hi = a.0 * 2f64.powi(exponent / 2) * 2f64.powi(exponent - exponent / 2);
+    let lo = a.1 * 2f64.powi(exponent / 2) * 2f64.powi(exponent - exponent / 2);
+    dd_norm23(hi, lo)
+}
+
+/// Product of `numerators` over product of
+/// `denominators` as a double-double, computed on
+/// mantissas with a summed binary exponent so the
+/// quotient itself neither under/overflows nor rounds
+/// at f64 precision when it is an exponent of magnitude
+/// about 700 (proof 33). A zero numerator yields 0; a
+/// zero denominator yields infinity, matching division.
+fn dd_prod_div23(numerators: &[f64], denominators: &[f64]) -> (f64, f64) {
+    let mut sign = 1.0f64;
+    let mut mantissa = (1.0f64, 0.0f64);
+    let mut exponent = 0i32;
+    for &value in numerators {
+        if value == 0.0 {
+            return (0.0, 0.0);
+        }
+        sign *= value.signum();
+        let (m, e) = decompose23(value);
+        mantissa = dd_mul23(mantissa, (m, 0.0));
+        exponent += e;
+    }
+    for &value in denominators {
+        if value == 0.0 {
+            return (sign * f64::INFINITY, 0.0);
+        }
+        sign *= value.signum();
+        let (m, e) = decompose23(value);
+        mantissa = dd_div23(mantissa, (m, 0.0));
+        exponent -= e;
+    }
+    dd_scale_pow2_23((sign * mantissa.0, sign * mantissa.1), exponent)
+}
+
+/// `ln(x)` in double-double for positive finite `x`:
+/// range-reduce the mantissa to [sqrt(1/2), sqrt(2)] and
+/// sum the atanh series, so a log of magnitude about 744
+/// is known far past its f64 grid (proof 33).
+fn ln_dd23(x: f64) -> (f64, f64) {
+    let (mut mantissa, mut exponent) = decompose23(x);
+    if mantissa > std::f64::consts::SQRT_2 {
+        mantissa /= 2.0;
+        exponent += 1;
+    }
+    // m - 1 is Sterbenz-exact on [1/2, 2]; m + 1 is
+    // carried as its exact two-sum.
+    let z = dd_div23((mantissa - 1.0, 0.0), two_sum23(mantissa, 1.0));
+    let z2 = dd_mul23(z, z);
+    let mut sum = z;
+    let mut term = z;
+    for k in 1..=12 {
+        term = dd_mul23(term, z2);
+        sum = dd_add23(sum, dd_div23(term, ((2 * k + 1) as f64, 0.0)));
+    }
+    dd_add23(
+        dd_mul23(LN_2_DD23, (exponent as f64, 0.0)),
+        (2.0 * sum.0, 2.0 * sum.1),
+    )
+}
+
+/// `ln(1 + z)` in double-double for `-1/2 <= z <= 1`,
+/// through `2 atanh(z / (2 + z))` (proof 33).
+fn ln1p_dd23(z: (f64, f64)) -> (f64, f64) {
+    let w = dd_div23(z, dd_add23((2.0, 0.0), z));
+    let w2 = dd_mul23(w, w);
+    let mut sum = w;
+    let mut term = w;
+    for k in 1..=24 {
+        term = dd_mul23(term, w2);
+        sum = dd_add23(sum, dd_div23(term, ((2 * k + 1) as f64, 0.0)));
+    }
+    (2.0 * sum.0, 2.0 * sum.1)
+}
+
+/// `ln(a / b)` in double-double, as log_ratio23 but
+/// without the f64 grid floor when the logs are large
+/// and cancel against a later term (proof 33).
+fn log_ratio_dd23(a: f64, b: f64) -> (f64, f64) {
+    if a >= 0.5 * b && a <= 2.0 * b {
+        ln1p_dd23(dd_div23((a - b, 0.0), (b, 0.0)))
+    } else {
+        dd_sub23(ln_dd23(a), ln_dd23(b))
+    }
+}
+
+/// `log10(x)` in double-double (proof 33).
+fn log10_dd23(x: f64) -> (f64, f64) {
+    dd_div23(ln_dd23(x), LN_10_DD23)
+}
+
+/// `exp(y)` decomposed as `(mantissa, exponent)` for a
+/// double-double `y`: the remainder `y - exponent ln 2`
+/// is formed in double-double, so the mantissa is not
+/// bounded by the f64 grid of `y / ln 2` at large `|y|`
+/// (proof 33; exp_parts23 routes through here too).
+fn exp_parts_dd23(y: (f64, f64)) -> (f64, i32) {
+    if y.0 == 0.0 && y.1 == 0.0 {
+        return (1.0, 0);
+    }
+    if y.0 < -1.0e6 {
+        return (1.0, -2_000_000);
+    }
+    if y.0 > 1.0e6 {
+        return (1.0, 2_000_000);
+    }
+    let exponent = (y.0 / std::f64::consts::LN_2).floor();
+    let remainder = dd_sub23(y, dd_mul23(LN_2_DD23, (exponent, 0.0)));
+    (
+        remainder.0.exp() * (1.0 + remainder.1.exp_m1()),
+        exponent as i32,
+    )
+}
+
+/// `exp(y)` for a double-double `y` (proof 33).
+fn exp_dd23(y: (f64, f64)) -> f64 {
+    let (mantissa, exponent) = exp_parts_dd23(y);
+    scaled_prod_div_exp23(&[mantissa], &[], exponent)
+}
+
+/// Product of `numerators` over product of
+/// `denominators`, times `exp(y)` for a double-double
+/// `y`, computed scaled as in scaled_exp23 (proof 33).
+fn scaled_exp_dd23(numerators: &[f64], denominators: &[f64], y: (f64, f64)) -> f64 {
+    let (mantissa, exponent) = exp_parts_dd23(y);
+    let mut nums: Vec<f64> = numerators.to_vec();
+    nums.push(mantissa);
+    scaled_prod_div_exp23(&nums, denominators, exponent)
 }
 
 /// A bounded integer argument, checked before any cast so
@@ -2048,8 +2212,15 @@ pub fn first_order_conc23(initial: f64, rate_constant: f64, elapsed_secs: f64) -
     }
     // Scaled exponential: exp(-k t) lands subnormal
     // although the initial concentration restores range
-    // (proof 30).
-    ok23(scaled_exp23(&[initial], &[], -rate_constant * elapsed_secs))
+    // (proof 30). The exponent product is double-double:
+    // formed in f64 at magnitude about 730 it rounded on
+    // that grid and the restored result inherited the
+    // error (proof 33).
+    ok23(scaled_exp_dd23(
+        &[initial],
+        &[],
+        dd_neg23(two_prod23(rate_constant, elapsed_secs)),
+    ))
 }
 
 /// First-order half-life `ln2 / k`, seconds.
@@ -2108,24 +2279,49 @@ pub fn nth_order_conc23(
     // overflowed initial^(1-n) for tiny initial at large
     // order, reporting 0 for an unchanged concentration
     // (proof round 12).
+    // Double-double throughout: exp(initial.ln() - ...)
+    // formed the exponent on the f64 grid at ln(initial)
+    // (about -690 for a tiny initial) although the
+    // concentration is tame, and log_abs_x cancelled the
+    // same way (proof 33). [A] = initial exp(-ln1p(x)/d)
+    // with the initial as a scaled prefactor instead.
     let d = order - 1.0;
-    let log_abs_x = d.abs().ln() + rate_constant.ln() + elapsed_secs.ln() + d * initial.ln();
-    if d < 0.0 && log_abs_x >= 0.0 {
+    let log_abs_x = dd_add23(
+        dd_add23(
+            dd_add23(ln_dd23(d.abs()), ln_dd23(rate_constant)),
+            ln_dd23(elapsed_secs),
+        ),
+        dd_mul23((d, 0.0), ln_dd23(initial)),
+    );
+    if d < 0.0 && !dd_positive23(dd_neg23(log_abs_x)) {
         // x <= -1: zero-order-like depletion.
         return Some(0.0);
     }
     let ln1p_x = if d > 0.0 {
-        if log_abs_x > 40.0 {
+        if log_abs_x.0 > 40.0 {
             log_abs_x
-        } else if log_abs_x < -40.0 {
-            log_abs_x.exp()
+        } else if log_abs_x.0 > 0.0 {
+            // ln1p(x) = ln x + ln1p(1/x) for x > 1.
+            dd_add23(log_abs_x, ln1p_dd23((exp_dd23(dd_neg23(log_abs_x)), 0.0)))
+        } else if log_abs_x.0 < -40.0 {
+            (exp_dd23(log_abs_x), 0.0)
         } else {
-            log_abs_x.exp().ln_1p()
+            ln1p_dd23((exp_dd23(log_abs_x), 0.0))
         }
     } else {
-        (-log_abs_x.exp()).ln_1p()
+        let x = exp_dd23(log_abs_x);
+        if x <= 0.5 {
+            ln1p_dd23((-x, 0.0))
+        } else {
+            // 1 - x is Sterbenz-exact on [1/2, 1].
+            ln_dd23(1.0 - x)
+        }
     };
-    ok23((initial.ln() - ln1p_x / d).exp())
+    ok23(scaled_exp_dd23(
+        &[initial],
+        &[],
+        dd_div23(dd_neg23(ln1p_x), (d, 0.0)),
+    ))
 }
 
 /// General nth-order half-life. For `n != 1`:
@@ -2145,7 +2341,17 @@ pub fn nth_order_half_life23(initial: f64, rate_constant: f64, order: f64) -> Op
     // the initial concentration (proof round 12).
     let d = order - 1.0;
     let numerator = (d * std::f64::consts::LN_2).exp_m1();
-    ok23((numerator.abs().ln() - d.abs().ln() - rate_constant.ln() - d * initial.ln()).exp())
+    // Double-double log sum: -d * ln(initial) cancels the
+    // other logs at magnitude about 700 for a tiny
+    // initial at large order (proof 33).
+    let exponent = dd_sub23(
+        dd_sub23(
+            dd_sub23(ln_dd23(numerator.abs()), ln_dd23(d.abs())),
+            ln_dd23(rate_constant),
+        ),
+        dd_mul23((d, 0.0), ln_dd23(initial)),
+    );
+    ok23(exp_dd23(exponent))
 }
 
 /// Time for a first-order decay to reach `fraction` of
@@ -2237,10 +2443,16 @@ pub fn consecutive_chain23(
     }
     let x = k1 * elapsed_secs;
     let y = k2 * elapsed_secs;
+    // Exponent products in double-double for the scaled
+    // exponentials: formed in f64 at magnitude about 730
+    // they rounded on that grid (proof 33).
+    let x_dd = two_prod23(k1, elapsed_secs);
+    let y_dd = two_prod23(k2, elapsed_secs);
+    let min_dd = if x <= y { x_dd } else { y_dd };
     // Scaled exponentials throughout: exp(-730) lands
     // deep subnormal although the initial concentration
     // restores A (and B) to normal range (proof 32).
-    let a = scaled_exp23(&[initial_a], &[], -x);
+    let a = scaled_exp_dd23(&[initial_a], &[], dd_neg23(x_dd));
     // B = A0 k1 (exp(-k1 t) - exp(-k2 t)) / (k2 - k1), in
     // the expm1 form that stays accurate for near-equal
     // rates at any scale. The old absolute 1e-15 threshold
@@ -2248,7 +2460,7 @@ pub fn consecutive_chain23(
     // product C that can never form (proof round 7).
     let d = k2 - k1;
     let b = if d == 0.0 {
-        scaled_exp23(&[initial_a, k1, elapsed_secs], &[], -x)
+        scaled_exp_dd23(&[initial_a, k1, elapsed_secs], &[], dd_neg23(x_dd))
     } else {
         // B = A0 k1 exp(-min(x, y)) (-expm1(-|y - x|)) / |d|;
         // for a tiny |d| t the expm1 factor over |d| is
@@ -2257,10 +2469,14 @@ pub fn consecutive_chain23(
         // grid.
         let u = d.abs() * elapsed_secs;
         if u < 1.0e-8 {
-            scaled_exp23(&[initial_a, k1, elapsed_secs], &[], -x.min(y))
+            scaled_exp_dd23(&[initial_a, k1, elapsed_secs], &[], dd_neg23(min_dd))
                 * (1.0 - 0.5 * u + u * u / 6.0)
         } else {
-            scaled_exp23(&[initial_a, k1, -(-u).exp_m1()], &[d.abs()], -x.min(y))
+            scaled_exp_dd23(
+                &[initial_a, k1, -(-u).exp_m1()],
+                &[d.abs()],
+                dd_neg23(min_dd),
+            )
         }
     };
     // C without the A0 - A - B cancellation, which read
@@ -2345,16 +2561,22 @@ pub fn consecutive_b_peak_conc23(initial_a: f64, k1: f64, k2: f64) -> Option<f64
     // peak time refused when that time overflowed (tiny
     // equal rates) although B_max = A0/e is tame (proof 25).
     let exponent = if k1 == k2 {
-        -1.0
+        (-1.0, 0.0)
     } else {
         let d = k2 - k1;
         // Log-ratio form: (k2-k1)/k1 overflows for a tiny
         // k1 although ln(k2/k1) is tame, and the formed
         // exponential lands subnormal although the initial
-        // concentration restores range (proof 30).
-        -(k2 / d) * log_ratio23(k2, k1)
+        // concentration restores range (proof 30). The
+        // log ratio and coefficient are double-double:
+        // ln(k2/k1) at about 690 rounded on its f64 grid
+        // (proof 33).
+        dd_neg23(dd_mul23(
+            dd_div23((k2, 0.0), (d, 0.0)),
+            log_ratio_dd23(k2, k1),
+        ))
     };
-    ok23(scaled_exp23(&[initial_a], &[], exponent))
+    ok23(scaled_exp_dd23(&[initial_a], &[], exponent))
 }
 
 /// Reversible first-order A <-> B: equilibrium fraction
@@ -2413,17 +2635,22 @@ pub fn parallel_branching_fraction23(rates: &[f64], index: i64) -> Option<f64> {
         return None;
     }
     let idx = count_in23(index, 0, rates.len() as i64 - 1)? as usize;
-    let mut total = 0.0_f64;
+    // Double-double total: the naive sum dropped every
+    // small rate below half the running total's spacing
+    // (9999 rates of 0.04 against 1e15 vanished, proof
+    // 33).
+    let mut total = (0.0_f64, 0.0_f64);
     for &r in rates {
         if !nonnegative23(r, 1.0e15) {
             return None;
         }
-        total += r;
+        total = dd_add23(total, (r, 0.0));
     }
-    if total <= 0.0 {
+    if total.0 <= 0.0 {
         return None;
     }
-    ok23(rates[idx] / total)
+    let fraction = dd_div23((rates[idx], 0.0), total);
+    ok23(fraction.0 + fraction.1)
 }
 
 /// Eyring transition-state rate
@@ -2435,10 +2662,21 @@ pub fn eyring_rate23(temperature_k: f64, delta_g_activation_j_mol: f64) -> Optio
     }
     // Log domain: the prefactor underflows at tiny T
     // although the Boltzmann factor brings the rate back
-    // into range (proof 25).
-    let ln_prefactor =
-        (BOLTZMANN23 / (2.0 * std::f64::consts::PI * HBAR23)).ln() + temperature_k.ln();
-    ok23((ln_prefactor - delta_g_activation_j_mol / (GAS_CONSTANT23 * temperature_k)).exp())
+    // into range (proof 25). Double-double: ln T at
+    // about -690 cancels the activation quotient there
+    // (proof 33).
+    let ln_prefactor = dd_add23(
+        ln_dd23(BOLTZMANN23 / (2.0 * std::f64::consts::PI * HBAR23)),
+        ln_dd23(temperature_k),
+    );
+    let exponent = dd_sub23(
+        ln_prefactor,
+        dd_prod_div23(
+            &[delta_g_activation_j_mol],
+            &[GAS_CONSTANT23, temperature_k],
+        ),
+    );
+    ok23(exp_dd23(exponent))
 }
 
 /// Activation free energy implied by an Eyring rate, J/mol.
@@ -2527,21 +2765,40 @@ pub fn michaelis_menten_substrate_after23(
     // u = -800 the substrate underflows f64 for every
     // admitted s0, so a longer elapsed time is honestly 0.
     // t(u) = ((s0 - s0 e^u) + km (-u)) / vmax, decreasing
-    // in u.
-    let time_at = |u: f64| ((s0 - s0 * u.exp()) + km * (-u)) / vmax;
-    if time_at(-800.0) <= elapsed_secs {
+    // in u. The bisection and residual are double-double:
+    // s0 * exp(u) landed subnormal at u about -730 although
+    // the substrate is representable, and the formed time
+    // rounded on its grid at large elapsed (proof 33).
+    let residual = |u: (f64, f64)| {
+        let expm1_u = if u.0 < -40.0 {
+            (-1.0, 0.0)
+        } else {
+            dd_add23((u.0.exp_m1(), 0.0), (u.0.exp() * u.1, 0.0))
+        };
+        let consumed = dd_mul23((s0, 0.0), dd_neg23(expm1_u));
+        let log_term = dd_mul23((km, 0.0), dd_neg23(u));
+        dd_sub23(
+            dd_div23(dd_add23(consumed, log_term), (vmax, 0.0)),
+            (elapsed_secs, 0.0),
+        )
+    };
+    if !dd_positive23(residual((-800.0, 0.0))) {
         return Some(0.0);
     }
-    let (mut lo, mut hi) = (-800.0f64, 0.0f64);
+    let (mut lo, mut hi) = ((-800.0f64, 0.0f64), (0.0f64, 0.0f64));
     for _ in 0..200 {
-        let mid = 0.5 * (lo + hi);
-        if time_at(mid) > elapsed_secs {
+        let mid = dd_scale_pow2_23(dd_add23(lo, hi), -1);
+        if dd_positive23(residual(mid)) {
             lo = mid;
         } else {
             hi = mid;
         }
     }
-    ok23(s0 * (0.5 * (lo + hi)).exp())
+    ok23(scaled_exp_dd23(
+        &[s0],
+        &[],
+        dd_scale_pow2_23(dd_add23(lo, hi), -1),
+    ))
 }
 
 /// Turnover number `kcat = Vmax / [E]_total`, 1/s.
@@ -2634,14 +2891,16 @@ pub fn hill_response23(vmax: f64, k_half: f64, hill_n: f64, substrate: f64) -> O
     // S/K itself can overflow/underflow for extreme K
     // even when n * ln(S/K) is moderate. The sigmoid
     // saturates to exactly 0 or 1 at the extremes.
-    let z = hill_n * log_ratio23(substrate, k_half);
-    let fraction = if z >= 0.0 {
-        1.0 / (1.0 + (-z).exp())
+    // Double-double log ratio: at z about -725 the formed
+    // exp(z) landed subnormal and the fraction inherited
+    // its grid error although vmax restores range
+    // (proof 33).
+    let z = dd_mul23((hill_n, 0.0), log_ratio_dd23(substrate, k_half));
+    if dd_positive23(z) || z.0 == 0.0 {
+        ok23(vmax / (1.0 + exp_dd23(dd_neg23(z))))
     } else {
-        let e = z.exp();
-        e / (1.0 + e)
-    };
-    ok23(vmax * fraction)
+        ok23(scaled_exp_dd23(&[vmax], &[], z) / (1.0 + exp_dd23(z)))
+    }
 }
 
 /// Hill coefficient from two fractional responses
@@ -2669,11 +2928,15 @@ pub fn hill_coefficient23(f1: f64, s1: f64, f2: f64, s2: f64) -> Option<f64> {
     // round on a coarser grid than f itself when f is
     // small, quantizing the step again.
     let complement_log = if (1.0 - f2) >= 0.5 * (1.0 - f1) && (1.0 - f2) <= 2.0 * (1.0 - f1) {
-        ((f1 - f2) / (1.0 - f1)).ln_1p()
+        ln1p_dd23(dd_div23((f1 - f2, 0.0), (1.0 - f1, 0.0)))
     } else {
-        (1.0 - f2).ln() - (1.0 - f1).ln()
+        dd_sub23(ln_dd23(1.0 - f2), ln_dd23(1.0 - f1))
     };
-    ok23((log_ratio23(f2, f1) - complement_log) / log_ratio23(s2, s1))
+    let n = dd_div23(
+        dd_sub23(log_ratio_dd23(f2, f1), complement_log),
+        log_ratio_dd23(s2, s1),
+    );
+    ok23(n.0 + n.1)
 }
 
 /// Lineweaver-Burk estimates from `(substrate, rate)`
@@ -2684,18 +2947,19 @@ pub fn lineweaver_burk23(points: &[(f64, f64)]) -> Option<(f64, f64)> {
     if points.len() < 2 || points.len() > MAX_ITEMS23 {
         return None;
     }
-    let n = points.len() as f64;
     // Centered sums on reciprocals scaled into (0, 1] by
-    // the smallest substrate/rate and shifted by the
-    // first point. Unscaled reciprocals of tiny
-    // substrates overflowed the centered squares
+    // the smallest substrate/rate. Unscaled reciprocals
+    // of tiny substrates overflowed the centered squares
     // (substrate ~1e-200 gives dx ~1e200, dx*dx = inf)
-    // although (vmax, km) are representable (proof 26);
-    // the uncentered normal equations also cancel
-    // catastrophically when reciprocals are large and
-    // close, which the shift avoids. With x = s_min/s
-    // and y = v_min/v, the scaled line y = a + b x maps
-    // back as vmax = v_min/a, km = b*s_min/a.
+    // although (vmax, km) are representable (proof 26).
+    // With x = s_min/s and y = v_min/v, the scaled line
+    // y = a + b x maps back as vmax = v_min/a,
+    // km = b*s_min/a. The reciprocals, means, centered
+    // sums, slope and intercept are double-double: with
+    // many points clustered at one end and one far point
+    // the intercept is about 1e-12 formed by cancelling
+    // terms of about 1, and the f64 sums read vmax/km
+    // about 2.2e-5 relative off (proof 33).
     let (mut s_min, mut v_min) = (f64::INFINITY, f64::INFINITY);
     for &(s, v) in points {
         if !positive23(s, 1.0e15) || !positive23(v, 1.0e15) {
@@ -2704,32 +2968,36 @@ pub fn lineweaver_burk23(points: &[(f64, f64)]) -> Option<(f64, f64)> {
         s_min = s_min.min(s);
         v_min = v_min.min(v);
     }
-    let (x0, y0) = (s_min / points[0].0, v_min / points[0].1);
-    let (mut mean_dx, mut mean_dy) = (0.0, 0.0);
-    for &(s, v) in points {
-        mean_dx += (s_min / s - x0) / n;
-        mean_dy += (v_min / v - y0) / n;
+    let xs: Vec<(f64, f64)> = points
+        .iter()
+        .map(|&(s, _)| dd_div23((s_min, 0.0), (s, 0.0)))
+        .collect();
+    let ys: Vec<(f64, f64)> = points
+        .iter()
+        .map(|&(_, v)| dd_div23((v_min, 0.0), (v, 0.0)))
+        .collect();
+    let n = (points.len() as f64, 0.0);
+    let mean_x = dd_div23(xs.iter().fold((0.0, 0.0), |acc, &x| dd_add23(acc, x)), n);
+    let mean_y = dd_div23(ys.iter().fold((0.0, 0.0), |acc, &y| dd_add23(acc, y)), n);
+    let (mut sxx, mut sxy) = ((0.0f64, 0.0f64), (0.0f64, 0.0f64));
+    for (&x, &y) in xs.iter().zip(ys.iter()) {
+        let dx = dd_sub23(x, mean_x);
+        let dy = dd_sub23(y, mean_y);
+        sxx = dd_add23(sxx, dd_mul23(dx, dx));
+        sxy = dd_add23(sxy, dd_mul23(dx, dy));
     }
-    let (mut sxx, mut sxy) = (0.0, 0.0);
-    for &(s, v) in points {
-        let dx = (s_min / s - x0) - mean_dx;
-        let dy = (v_min / v - y0) - mean_dy;
-        sxx += dx * dx;
-        sxy += dx * dy;
-    }
-    if sxx <= 0.0 || !sxx.is_finite() || !sxy.is_finite() {
+    if sxx.0 <= 0.0 || !sxx.0.is_finite() || !sxy.0.is_finite() {
         return None;
     }
-    let slope = sxy / sxx;
-    // Intercept grouped so the small centered correction
-    // is not rounded away against y0 - slope*x0.
-    let intercept = (y0 - slope * x0) + (mean_dy - slope * mean_dx);
-    if !slope.is_finite() || !intercept.is_finite() || intercept <= 0.0 || slope < 0.0 {
+    let slope = dd_div23(sxy, sxx);
+    let intercept = dd_sub23(mean_y, dd_mul23(slope, mean_x));
+    if !slope.0.is_finite() || !intercept.0.is_finite() || intercept.0 <= 0.0 || slope.0 < 0.0 {
         return None;
     }
-    let vmax = scaled_prod_div23(&[v_min], &[intercept]);
-    let km = scaled_prod_div23(&[slope, s_min], &[intercept]);
-    if vmax.is_finite() && km.is_finite() {
+    let vmax_dd = dd_div23((v_min, 0.0), intercept);
+    let km_dd = dd_div23(dd_mul23(slope, (s_min, 0.0)), intercept);
+    let (vmax, km) = (vmax_dd.0 + vmax_dd.1, km_dd.0 + km_dd.1);
+    if vmax.is_finite() && vmax > 0.0 && km.is_finite() && km >= 0.0 {
         Some((vmax, km))
     } else {
         None
@@ -2742,7 +3010,12 @@ pub fn equilibrium_constant23(delta_g_j_mol: f64, temperature_k: f64) -> Option<
     if !finite_in23(delta_g_j_mol, -1.0e7, 1.0e7) || !positive23(temperature_k, 1.0e6) {
         return None;
     }
-    ok23((-delta_g_j_mol / (GAS_CONSTANT23 * temperature_k)).exp())
+    // Double-double quotient: formed in f64 at magnitude
+    // about 700 it rounded on that grid (proof 33).
+    ok23(exp_dd23(dd_neg23(dd_prod_div23(
+        &[delta_g_j_mol],
+        &[GAS_CONSTANT23, temperature_k],
+    ))))
 }
 
 /// Standard free energy from an equilibrium constant,
@@ -2769,11 +3042,11 @@ pub fn vant_hoff_k23(k1: f64, delta_h_j_mol: f64, t1_k: f64, t2_k: f64) -> Optio
     // difference overflows for tiny temperatures) and a
     // scaled exponential: exp(...) lands subnormal
     // although K1 restores range (proof 30).
-    let exponent = scaled_prod_div23(
+    let exponent = dd_prod_div23(
         &[-delta_h_j_mol, t1_k - t2_k],
         &[GAS_CONSTANT23, t1_k, t2_k],
     );
-    ok23(scaled_exp23(&[k1], &[], exponent))
+    ok23(scaled_exp_dd23(&[k1], &[], exponent))
 }
 
 /// Beer-Lambert absorbance `A = epsilon c l`.
@@ -2809,7 +3082,8 @@ pub fn absorbance_from_transmittance23(transmittance: f64) -> Option<f64> {
     if !positive23(transmittance, 1.0) {
         return None;
     }
-    ok23(-transmittance.log10())
+    let log10 = log10_dd23(transmittance);
+    ok23(-(log10.0 + log10.1))
 }
 
 /// Fraction of a weak acid in its deprotonated form at a
@@ -2827,7 +3101,11 @@ pub fn henderson_hasselbalch_ph23(pka: f64, base_to_acid_ratio: f64) -> Option<f
     if !finite_in23(pka, -10.0, 30.0) || !positive23(base_to_acid_ratio, 1.0e30) {
         return None;
     }
-    ok23(pka + base_to_acid_ratio.log10())
+    // Double-double log10: pKa + log10(ratio) cancels at
+    // magnitude about 30 for an extreme ratio, and the
+    // formed log10 rounded on that grid (proof 33).
+    let ph = dd_add23((pka, 0.0), log10_dd23(base_to_acid_ratio));
+    ok23(ph.0 + ph.1)
 }
 
 /// Catalyst turnover frequency: moles of product per mole
@@ -2851,15 +3129,18 @@ fn logistic_core23(carrying: f64, initial: f64, rate: f64, elapsed: f64) -> Opti
     if initial == carrying || rate == 0.0 || elapsed == 0.0 {
         return Some(initial);
     }
-    let log_odds = (carrying - initial).ln() - initial.ln();
-    let log_q = log_odds - rate * elapsed;
-    if log_q > 0.0 {
+    // Double-double log-odds: ln(K - x0) - ln(x0) at
+    // magnitude about 690 cancelled against rate*elapsed
+    // back to a tame population (proof 33).
+    let log_odds = log_ratio_dd23(carrying - initial, initial);
+    let log_q = dd_sub23(log_odds, two_prod23(rate, elapsed));
+    if dd_positive23(log_q) {
         // Scaled exponential: exp(-log_q) lands deep
         // subnormal although the carrying capacity
         // restores range (proof 32).
-        ok23(scaled_exp23(&[carrying], &[], -log_q) / (1.0 + (-log_q).exp()))
+        ok23(scaled_exp_dd23(&[carrying], &[], dd_neg23(log_q)) / (1.0 + exp_dd23(dd_neg23(log_q))))
     } else {
-        ok23(carrying / (1.0 + log_q.exp()))
+        ok23(carrying / (1.0 + exp_dd23(log_q)))
     }
 }
 
@@ -2898,7 +3179,7 @@ pub fn exponential_growth23(initial: f64, rate: f64, elapsed: f64) -> Option<f64
     // Scaled exponential: exp(r t) lands subnormal
     // although the initial population restores range
     // (proof 30).
-    ok23(scaled_exp23(&[initial], &[], rate * elapsed))
+    ok23(scaled_exp_dd23(&[initial], &[], two_prod23(rate, elapsed)))
 }
 
 /// Doubling time `ln2 / r` for a positive growth rate.
@@ -2981,7 +3262,11 @@ pub fn logistic_inflection_time23(carrying_capacity: f64, initial: f64, rate: f6
     }
     // Log-ratio form: (K - N0)/N0 overflows for tiny N0
     // although its logarithm is tame.
-    ok23(log_ratio23(carrying_capacity - initial, initial) / rate)
+    let time = dd_div23(
+        log_ratio_dd23(carrying_capacity - initial, initial),
+        (rate, 0.0),
+    );
+    ok23(time.0 + time.1)
 }
 
 /// Maximum logistic growth rate `r K / 4`, at `N = K/2`.
@@ -3011,9 +3296,14 @@ pub fn logistic_time_to_fraction23(
     }
     // Log-odds throughout: the formed odds overflow when
     // the initial population is subnormal (proof 14).
-    let log_odds0 = log_ratio23(carrying_capacity - initial, initial);
-    let log_odds_target = log_ratio23(fraction, 1.0 - fraction);
-    ok23((log_odds0 + log_odds_target) / rate)
+    // Double-double log-odds: at extreme odds the two
+    // terms are about +690.8 and -690.8 and cancel to a
+    // tiny time the f64 grid at 690 cannot represent
+    // (proof 33).
+    let log_odds0 = log_ratio_dd23(carrying_capacity - initial, initial);
+    let log_odds_target = log_ratio_dd23(fraction, 1.0 - fraction);
+    let time = dd_div23(dd_add23(log_odds0, log_odds_target), (rate, 0.0));
+    ok23(time.0 + time.1)
 }
 
 /// Gompertz population `K exp(-b exp(-r t))`.
@@ -3033,10 +3323,10 @@ pub fn gompertz_population23(
     // Scaled exponential: the outer exp lands deep
     // subnormal although the carrying capacity restores
     // range (proof 32).
-    ok23(scaled_exp23(
+    ok23(scaled_exp_dd23(
         &[carrying_capacity],
         &[],
-        -b * (-rate * elapsed).exp(),
+        dd_neg23(two_prod23(b, exp_dd23(dd_neg23(two_prod23(rate, elapsed))))),
     ))
 }
 
@@ -3481,14 +3771,18 @@ pub fn life_expectancy_from_survival23(survival: &[f64], dt: f64) -> Option<f64>
     if !fraction23(survival[0]) || (survival[0] - 1.0).abs() > 1e-9 {
         return None;
     }
-    let mut area = 0.0_f64;
+    // Double-double area: the naive sum dropped every
+    // trapezoid term below half the running total's
+    // spacing (thousands of small late terms vanished
+    // against a large early area, proof 33).
+    let mut area = (0.0_f64, 0.0_f64);
     for pair in survival.windows(2) {
         if !fraction23(pair[0]) || !fraction23(pair[1]) || pair[1] > pair[0] {
             return None;
         }
-        area += 0.5 * (pair[0] + pair[1]) * dt;
+        area = dd_add23(area, (0.5 * (pair[0] + pair[1]) * dt, 0.0));
     }
-    ok23(area)
+    ok23(area.0 + area.1)
 }
 
 /// Wright-Fisher one-generation drift variance of an allele
@@ -3524,7 +3818,11 @@ pub fn heterozygosity_after_drift23(
     }
     // ln_1p form: 1 - 1/(2Ne) rounds to 1 for Ne > ~4e15
     // and the drift vanished entirely (proof round 7).
-    ok23(h0 * (generations * (-1.0 / (2.0 * effective_population)).ln_1p()).exp())
+    ok23(scaled_exp_dd23(
+        &[h0],
+        &[],
+        two_prod23(generations, (-1.0 / (2.0 * effective_population)).ln_1p()),
+    ))
 }
 
 /// Generations for heterozygosity to halve under drift,
@@ -3553,11 +3851,17 @@ pub fn selection_allele_frequency23(
     // Logistic of log-odds: forming odds overflowed to
     // inf and saturated p to exactly 1 (or 0) for a
     // representable frequency (proof round 12).
-    let log_odds = p0.ln() - (1.0 - p0).ln() + selection_coeff * generations;
-    let p = if log_odds >= 0.0 {
-        1.0 / (1.0 + (-log_odds).exp())
+    // Double-double log-odds: ln(p0) at about -690
+    // cancelled against selection*generations back to a
+    // tame frequency (proof 33).
+    let log_odds = dd_add23(
+        dd_sub23(ln_dd23(p0), ln_dd23(1.0 - p0)),
+        two_prod23(selection_coeff, generations),
+    );
+    let p = if dd_positive23(log_odds) || log_odds.0 == 0.0 {
+        1.0 / (1.0 + exp_dd23(dd_neg23(log_odds)))
     } else {
-        let e = log_odds.exp();
+        let e = exp_dd23(log_odds);
         e / (1.0 + e)
     };
     ok23(p)
@@ -3577,14 +3881,27 @@ pub fn selection_sweep_time23(p0: f64, p1: f64, selection_coeff: f64) -> Option<
     }
     // Difference of log-odds as log ratios: formed
     // logits near -690 quantize a tiny sweep onto their
-    // f64 grid spacing (proof 30).
-    let generations = (log_ratio23(p1, p0) - log_ratio23(1.0 - p1, 1.0 - p0)) / selection_coeff;
+    // f64 grid spacing (proof 30). The complement log
+    // ratio takes its difference as p0 - p1, not
+    // (1 - p1) - (1 - p0): the complements round on a
+    // coarser grid than p itself when p is small,
+    // quantizing a one-ulp step again (proof 33, as
+    // Hill in proof 32).
+    let complement_log = if (1.0 - p1) >= 0.5 * (1.0 - p0) && (1.0 - p1) <= 2.0 * (1.0 - p0) {
+        ln1p_dd23(dd_div23((p0 - p1, 0.0), (1.0 - p0, 0.0)))
+    } else {
+        dd_sub23(ln_dd23(1.0 - p1), ln_dd23(1.0 - p0))
+    };
+    let generations = dd_div23(
+        dd_sub23(log_ratio_dd23(p1, p0), complement_log),
+        (selection_coeff, 0.0),
+    );
     // A negative time means the requested direction is
     // impossible for the sign of the selection coefficient.
-    if generations < 0.0 {
+    if generations.0 < 0.0 {
         return None;
     }
-    ok23(generations)
+    ok23(generations.0 + generations.1)
 }
 
 /// Mutation-selection balance frequency for a deleterious
@@ -3825,13 +4142,23 @@ pub fn gw_time_to_merger_from_freq23(chirp_mass_kg: f64, gw_freq_hz: f64) -> Opt
     // Log domain: tau^(-5/3) overflows although the
     // frequency factor brings the time back into range
     // (proof 30).
-    let ln_tau = GRAVITATIONAL_CONSTANT23.ln() + chirp_mass_kg.ln() - 3.0 * SPEED_OF_LIGHT23.ln();
-    ok23(
-        ((5.0_f64 / 256.0).ln()
-            - (5.0 / 3.0) * ln_tau
-            - (8.0 / 3.0) * (std::f64::consts::PI.ln() + gw_freq_hz.ln()))
-        .exp(),
-    )
+    // Double-double exponent: the log sum cancels at
+    // magnitude about 100 (proof 33).
+    let ln_tau = dd_sub23(
+        dd_add23(ln_dd23(GRAVITATIONAL_CONSTANT23), ln_dd23(chirp_mass_kg)),
+        dd_mul23((3.0, 0.0), ln_dd23(SPEED_OF_LIGHT23)),
+    );
+    let exponent = dd_sub23(
+        dd_sub23(
+            ln_dd23(5.0 / 256.0),
+            dd_mul23(dd_div23((5.0, 0.0), (3.0, 0.0)), ln_tau),
+        ),
+        dd_mul23(
+            dd_div23((8.0, 0.0), (3.0, 0.0)),
+            dd_add23(ln_dd23(std::f64::consts::PI), ln_dd23(gw_freq_hz)),
+        ),
+    );
+    ok23(exp_dd23(exponent))
 }
 
 /// Gravitational-wave frequency a given time before merger,
@@ -3859,14 +4186,24 @@ pub fn gw_chirp_rate23(chirp_mass_kg: f64, gw_freq_hz: f64) -> Option<f64> {
     }
     // Log domain: tau^(5/3) underflows to a false zero
     // although f^(11/3) restores range (proof 30).
-    let ln_tau = GRAVITATIONAL_CONSTANT23.ln() + chirp_mass_kg.ln() - 3.0 * SPEED_OF_LIGHT23.ln();
-    ok23(
-        ((96.0_f64 / 5.0).ln()
-            + (8.0 / 3.0) * std::f64::consts::PI.ln()
-            + (5.0 / 3.0) * ln_tau
-            + (11.0 / 3.0) * gw_freq_hz.ln())
-        .exp(),
-    )
+    let ln_tau = dd_sub23(
+        dd_add23(ln_dd23(GRAVITATIONAL_CONSTANT23), ln_dd23(chirp_mass_kg)),
+        dd_mul23((3.0, 0.0), ln_dd23(SPEED_OF_LIGHT23)),
+    );
+    let exponent = dd_add23(
+        dd_add23(
+            dd_add23(
+                dd_sub23(ln_dd23(96.0), ln_dd23(5.0)),
+                dd_mul23(
+                    dd_div23((8.0, 0.0), (3.0, 0.0)),
+                    ln_dd23(std::f64::consts::PI),
+                ),
+            ),
+            dd_mul23(dd_div23((5.0, 0.0), (3.0, 0.0)), ln_tau),
+        ),
+        dd_mul23(dd_div23((11.0, 0.0), (3.0, 0.0)), ln_dd23(gw_freq_hz)),
+    );
+    ok23(exp_dd23(exponent))
 }
 
 /// Orbital separation at a GW frequency (Kepler):
@@ -3938,14 +4275,26 @@ pub fn gw_strain_amplitude23(chirp_mass_kg: f64, gw_freq_hz: f64, distance_m: f6
     }
     // Log domain: (G Mc)^(5/3) underflows to a false zero
     // although a tiny distance restores range (proof 30).
-    ok23(
-        (4.0_f64.ln()
-            + (5.0 / 3.0) * (GRAVITATIONAL_CONSTANT23.ln() + chirp_mass_kg.ln())
-            + (2.0 / 3.0) * (std::f64::consts::PI.ln() + gw_freq_hz.ln())
-            - 4.0 * SPEED_OF_LIGHT23.ln()
-            - distance_m.ln())
-        .exp(),
-    )
+    let exponent = dd_sub23(
+        dd_sub23(
+            dd_add23(
+                dd_add23(
+                    ln_dd23(4.0),
+                    dd_mul23(
+                        dd_div23((5.0, 0.0), (3.0, 0.0)),
+                        dd_add23(ln_dd23(GRAVITATIONAL_CONSTANT23), ln_dd23(chirp_mass_kg)),
+                    ),
+                ),
+                dd_mul23(
+                    dd_div23((2.0, 0.0), (3.0, 0.0)),
+                    dd_add23(ln_dd23(std::f64::consts::PI), ln_dd23(gw_freq_hz)),
+                ),
+            ),
+            dd_mul23((4.0, 0.0), ln_dd23(SPEED_OF_LIGHT23)),
+        ),
+        ln_dd23(distance_m),
+    );
+    ok23(exp_dd23(exponent))
 }
 
 /// Eddington luminosity `4 pi G M m_p c / sigma_T`, watts
@@ -4559,7 +4908,10 @@ pub fn gutenberg_richter_rate23(a_value: f64, b_value: f64, magnitude: f64) -> O
     {
         return None;
     }
-    ok23(10.0_f64.powf(a_value - b_value * magnitude))
+    // fma: the formed product b*M rounded on the grid at
+    // magnitude about 139 before the subtraction
+    // (proof 33).
+    ok23(10.0_f64.powf((-b_value).mul_add(magnitude, a_value)))
 }
 
 /// Mean return period (years) for events at or above a
@@ -4598,10 +4950,13 @@ pub fn omori_rate23(k: f64, c: f64, p: f64, elapsed: f64) -> Option<f64> {
     if k == 0.0 {
         return Some(0.0);
     }
-    // Log domain: (t + c)^p lands deep subnormal
+    // Scaled power: (t + c)^p lands deep subnormal
     // although the equally tiny K makes the rate tame
-    // (proof 30).
-    ok23((k.ln() - p * (elapsed + c).ln()).exp())
+    // (proof 30), and the log-domain form cancelled
+    // ln K against p ln(t + c) at magnitude about 690
+    // (proof 33).
+    let (mantissa, exponent) = scaled_pow23(elapsed + c, -p);
+    ok23(scaled_prod_div_exp23(&[k, mantissa], &[], exponent))
 }
 
 /// Cumulative Omori aftershocks from 0 to `t`:
@@ -4653,7 +5008,7 @@ pub fn seismic_moment23(moment_magnitude: f64) -> Option<f64> {
     if !finite_in23(moment_magnitude, -10.0, 15.0) {
         return None;
     }
-    ok23(10.0_f64.powf(1.5 * moment_magnitude + 9.1))
+    ok23(10.0_f64.powf(1.5_f64.mul_add(moment_magnitude, 9.1)))
 }
 
 /// Moment magnitude from seismic moment,
@@ -4662,7 +5017,14 @@ pub fn moment_magnitude23(seismic_moment_n_m: f64) -> Option<f64> {
     if !positive23(seismic_moment_n_m, 1.0e35) {
         return None;
     }
-    ok23((2.0 / 3.0) * (seismic_moment_n_m.log10() - 9.1))
+    // Double-double log10: the formed log10 rounded on
+    // the grid at 9.1, so a moment just above 10^9.1
+    // read magnitude exactly 0 (proof 33).
+    let magnitude = dd_mul23(
+        dd_div23((2.0, 0.0), (3.0, 0.0)),
+        dd_sub23(log10_dd23(seismic_moment_n_m), (9.1, 0.0)),
+    );
+    ok23(magnitude.0 + magnitude.1)
 }
 
 /// Radiated seismic energy from magnitude,
@@ -4671,7 +5033,7 @@ pub fn seismic_energy23(magnitude: f64) -> Option<f64> {
     if !finite_in23(magnitude, -10.0, 15.0) {
         return None;
     }
-    ok23(10.0_f64.powf(1.5 * magnitude + 4.8))
+    ok23(10.0_f64.powf(1.5_f64.mul_add(magnitude, 4.8)))
 }
 
 /// Circular-crack stress drop `7 M0 / (16 r^3)`, Pa.
@@ -4767,7 +5129,7 @@ pub fn deep_water_period23(wavelength_m: f64) -> Option<f64> {
 /// `omega^2 = g k tanh(k h)` for wavenumber `k` (rad/m)
 /// given period and depth, by bounded bisection.
 pub fn ocean_wavenumber23(period_secs: f64, depth_m: f64) -> Option<f64> {
-    ok23(ocean_ln_wavenumber23(period_secs, depth_m)?.exp())
+    ok23(exp_dd23(ocean_ln_wavenumber23(period_secs, depth_m)?))
 }
 
 /// Natural log of the ocean wavenumber, by the bisection
@@ -4775,7 +5137,7 @@ pub fn ocean_wavenumber23(period_secs: f64, depth_m: f64) -> Option<f64> {
 /// formed from the log directly: at an extreme period
 /// the wavenumber itself overflows although the speeds
 /// are representable (proof 32).
-fn ocean_ln_wavenumber23(period_secs: f64, depth_m: f64) -> Option<f64> {
+fn ocean_ln_wavenumber23(period_secs: f64, depth_m: f64) -> Option<(f64, f64)> {
     if !positive23(period_secs, 1.0e9) || !positive23(depth_m, 1.0e6) {
         return None;
     }
@@ -4786,40 +5148,48 @@ fn ocean_ln_wavenumber23(period_secs: f64, depth_m: f64) -> Option<f64> {
     // omega/sqrt(g h) are both lower bounds for k
     // (tanh x <= min(1, x)), and twice the larger is an
     // upper bound, so ln k is bracketed within ln 2.
-    let ln_omega = std::f64::consts::TAU.ln() - period_secs.ln();
-    let ln_g = STANDARD_GRAVITY23.ln();
-    let ln_depth = depth_m.ln();
-    let mut lo = (2.0 * ln_omega - ln_g).max(ln_omega - 0.5 * (ln_g + ln_depth));
-    let mut hi = lo + std::f64::consts::LN_2;
-    let residual = |ln_k: f64| {
+    // The bisection is double-double: ln k at about 738
+    // rounded on its f64 grid and bounded the phase and
+    // group speeds near 2e-13 relative (proof 33).
+    let ln_omega = dd_sub23(ln_dd23(std::f64::consts::TAU), ln_dd23(period_secs));
+    let ln_g = ln_dd23(STANDARD_GRAVITY23);
+    let ln_depth = ln_dd23(depth_m);
+    let deep = dd_sub23(dd_scale_pow2_23(ln_omega, 1), ln_g);
+    let shallow = dd_sub23(ln_omega, dd_scale_pow2_23(dd_add23(ln_g, ln_depth), -1));
+    let mut lo = if deep.0 >= shallow.0 { deep } else { shallow };
+    let mut hi = dd_add23(lo, LN_2_DD23);
+    let residual = |ln_k: (f64, f64)| {
         // ln(g k tanh(k h)) - 2 ln omega, with ln tanh
         // formed stably at both ends.
-        let y = ln_k + ln_depth;
-        let ln_tanh = if y > 20.0 {
-            0.0
-        } else if y < -20.0 {
+        let y = dd_add23(ln_k, ln_depth);
+        let ln_tanh = if y.0 > 20.0 {
+            (0.0, 0.0)
+        } else if y.0 < -20.0 {
             y
         } else {
-            y.exp().tanh().ln()
+            ln_dd23(exp_dd23(y).tanh())
         };
-        ln_g + ln_k + ln_tanh - 2.0 * ln_omega
+        dd_sub23(
+            dd_add23(dd_add23(ln_g, ln_k), ln_tanh),
+            dd_scale_pow2_23(ln_omega, 1),
+        )
     };
     for _ in 0..200 {
-        let mid = 0.5 * (lo + hi);
-        if residual(mid) < 0.0 {
-            lo = mid;
-        } else {
+        let mid = dd_scale_pow2_23(dd_add23(lo, hi), -1);
+        if dd_positive23(residual(mid)) {
             hi = mid;
+        } else {
+            lo = mid;
         }
     }
-    Some(0.5 * (lo + hi))
+    Some(dd_scale_pow2_23(dd_add23(lo, hi), -1))
 }
 
 /// Ocean wavelength from period and depth via the solved
 /// dispersion relation, metres.
 pub fn ocean_wavelength23(period_secs: f64, depth_m: f64) -> Option<f64> {
     let ln_k = ocean_ln_wavenumber23(period_secs, depth_m)?;
-    ok23((std::f64::consts::TAU.ln() - ln_k).exp())
+    ok23(exp_dd23(dd_sub23(ln_dd23(std::f64::consts::TAU), ln_k)))
 }
 
 /// Ocean phase speed from period and depth, m/s.
@@ -4827,8 +5197,8 @@ pub fn ocean_phase_speed23(period_secs: f64, depth_m: f64) -> Option<f64> {
     // c = omega / k from the logs, not via the formed
     // wavelength or wavenumber (proof 32).
     let ln_k = ocean_ln_wavenumber23(period_secs, depth_m)?;
-    let ln_omega = std::f64::consts::TAU.ln() - period_secs.ln();
-    ok23((ln_omega - ln_k).exp())
+    let ln_omega = dd_sub23(ln_dd23(std::f64::consts::TAU), ln_dd23(period_secs));
+    ok23(exp_dd23(dd_sub23(ln_omega, ln_k)))
 }
 
 /// Ocean group speed from period and depth:
@@ -4838,11 +5208,11 @@ pub fn ocean_group_speed23(period_secs: f64, depth_m: f64) -> Option<f64> {
     let c = ocean_phase_speed23(period_secs, depth_m)?;
     // kh from the logs: k itself can overflow although
     // kh is simply deep-water large (proof 32).
-    let ln_kh = ln_k + depth_m.ln();
-    let factor = if ln_kh > 20.0_f64.ln() {
+    let ln_kh = dd_add23(ln_k, ln_dd23(depth_m));
+    let factor = if ln_kh.0 > 20.0_f64.ln() {
         0.5
     } else {
-        let kh = ln_kh.exp();
+        let kh = exp_dd23(ln_kh);
         0.5 * (1.0 + 2.0 * kh / (2.0 * kh).sinh())
     };
     ok23(c * factor)
@@ -5196,16 +5566,28 @@ pub fn potential_temperature23(
     // lands deep subnormal with its grid error amplified
     // by the power (proof 30; proof 16 for the 0 K
     // filter).
-    let log_ratio = log_ratio23(reference_pressure_pa, pressure_pa);
-    if log_ratio == 0.0 {
+    let log_ratio = log_ratio_dd23(reference_pressure_pa, pressure_pa);
+    if log_ratio.0 == 0.0 && log_ratio.1 == 0.0 {
         return Some(temperature_k);
     }
-    let ln_abs = log_ratio.abs().ln() + gas_constant_j_kg_k.ln() - cp_j_kg_k.ln();
-    let ln_factor = log_ratio.signum() * ln_abs.exp();
+    // ln_factor = (R/cp) ln(p0/p) as a scaled
+    // double-double quotient: the formed log ratio at
+    // about 744 rounded on its f64 grid, and R/cp itself
+    // overflows for a tiny cp although a tiny log ratio
+    // keeps the factor tame (proof 33).
+    let ln_factor = dd_add23(
+        dd_prod_div23(&[gas_constant_j_kg_k, log_ratio.0], &[cp_j_kg_k]),
+        dd_prod_div23(&[gas_constant_j_kg_k, log_ratio.1], &[cp_j_kg_k]),
+    );
+    if !ln_factor.0.is_finite() {
+        // |ln_factor| past f64 range: theta overflows or
+        // underflows to a filtered zero either way.
+        return None;
+    }
     // Scaled exponential: exp(ln_factor) overflows (or
     // lands subnormal) although the temperature brings
     // theta back into range (proof 32).
-    ok23(scaled_exp23(&[temperature_k], &[], ln_factor)).filter(|theta| *theta > 0.0)
+    ok23(scaled_exp_dd23(&[temperature_k], &[], ln_factor)).filter(|theta| *theta > 0.0)
 }
 
 /// Atmospheric scale height `R_specific T / g`, metres.

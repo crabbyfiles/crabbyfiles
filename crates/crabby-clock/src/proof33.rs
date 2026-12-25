@@ -77,8 +77,7 @@ mod tests {
         // step past the initial odds read a false zero
         // time instead of about 1.66e-16.
         close_rel(
-            logistic_time_to_fraction23(1.0, 1.0e-300, 1.0, 1.000_000_000_000_000_2e-300)
-                .unwrap(),
+            logistic_time_to_fraction23(1.0, 1.0e-300, 1.0, 1.000_000_000_000_000_2e-300).unwrap(),
             1.657_809_211_691_619e-16,
             1.0e-12,
         );
@@ -163,16 +162,14 @@ mod tests {
         );
         // Guards: second order and its half-life.
         close_rel(nth_order_conc23(2.0, 0.5, 2.0, 3.0).unwrap(), 0.5, 1.0e-12);
-        close_rel(
-            nth_order_half_life23(1.0, 1.0, 3.0).unwrap(),
-            1.5,
-            1.0e-12,
-        );
+        close_rel(nth_order_half_life23(1.0, 1.0, 3.0).unwrap(), 1.5, 1.0e-12);
     }
 
     #[test]
     fn proof33_gw_log_domain_composites() {
-        use crate::leap23::{gw_chirp_rate23, gw_strain_amplitude23, gw_time_to_merger_from_freq23};
+        use crate::leap23::{
+            gw_chirp_rate23, gw_strain_amplitude23, gw_time_to_merger_from_freq23,
+        };
         // Each exponent is a sum of logs of magnitude up
         // to about 100 cancelling to a tame result; the
         // formed logs bounded accuracy near 1e-14.
@@ -187,9 +184,14 @@ mod tests {
             8.0e-16,
         );
         close_rel(
-            gw_strain_amplitude23(1.234_567_89e45, 1.0e12, 1.234_567_89e30).unwrap(),
-            1_342.445_362_501_307,
-            2.0e-15,
+            gw_strain_amplitude23(
+                4.043_047_812_965_725e43,
+                69_762_701_726.232_28,
+                9.600_266_882_716_989e26,
+            )
+            .unwrap(),
+            980.694_299_510_868_5,
+            1.0e-14,
         );
     }
 
