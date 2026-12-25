@@ -43868,4 +43868,313 @@ mod proof223b_tests {
             "PNG eXIf InteropIndex ColorSpace agreement cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof313_png_exif_components_configuration_photometric_agreement() {
+        // ComponentsConfiguration states the colour
+        // model of the primary image's components:
+        // 1/2/3 are Y/Cb/Cr and 4/5/6 are R/G/B.
+        // PhotometricInterpretation in IFD0 states
+        // that same image's kind: 2 is RGB and 6 is
+        // YCbCr (as the YCbCr tags' photometric
+        // gating states), so Y/Cb/Cr components
+        // beside photometric 2, or R/G/B components
+        // beside photometric 6, state components of
+        // a colour model the photometric denies.
+        // Either alone and the agreeing pairs state
+        // as before; the grayscale/palette axis is
+        // not stated here.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        // IFD0 states the photometric (when asked)
+        // then the Exif pointer, in tag order; the
+        // Exif IFD states the components (when
+        // asked).
+        let exif = |photo: Option<u16>, components: Option<[u8; 4]>| {
+            let ifd0_count = 1 + usize::from(photo.is_some());
+            let exif_at = 8 + 2 + 12 * ifd0_count + 4;
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(ifd0_count as u16).to_le_bytes());
+            if let Some(photo) = photo {
+                let mut field = photo.to_le_bytes().to_vec();
+                field.extend_from_slice(&[0, 0]);
+                d.extend_from_slice(&entry(0x0106, 3, 1, field.try_into().unwrap()));
+            }
+            d.extend_from_slice(&entry(0x8769, 4, 1, (exif_at as u32).to_le_bytes()));
+            d.extend_from_slice(&0u32.to_le_bytes());
+            let exif_count = usize::from(components.is_some());
+            d.extend_from_slice(&(exif_count as u16).to_le_bytes());
+            if let Some(components) = components {
+                d.extend_from_slice(&entry(0x9101, 7, 4, components));
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            rgb(d)
+        };
+        for (png, label) in [
+            (exif(Some(2), None), "pin: Photometric RGB alone"),
+            (exif(Some(6), None), "pin: Photometric YCbCr alone"),
+            (
+                exif(None, Some([1, 2, 3, 0])),
+                "pin: ComponentsConfiguration YCbCr alone",
+            ),
+            (
+                exif(None, Some([4, 5, 6, 0])),
+                "pin: ComponentsConfiguration RGB alone",
+            ),
+            (
+                exif(Some(2), Some([4, 5, 6, 0])),
+                "pin: RGB components beside RGB photometric",
+            ),
+            (
+                exif(Some(6), Some([1, 2, 3, 0])),
+                "pin: YCbCr components beside YCbCr photometric",
+            ),
+            (
+                exif(Some(2), Some([6, 5, 4, 0])),
+                "pin: BGR sequence beside RGB photometric",
+            ),
+            (
+                exif(Some(6), Some([3, 2, 1, 0])),
+                "pin: CrCbY sequence beside YCbCr photometric",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (
+                exif(Some(2), Some([1, 2, 3, 0])),
+                "YCbCr components beside RGB photometric",
+            ),
+            (
+                exif(Some(6), Some([4, 5, 6, 0])),
+                "RGB components beside YCbCr photometric",
+            ),
+            (
+                exif(Some(2), Some([3, 2, 1, 0])),
+                "CrCbY sequence beside RGB photometric",
+            ),
+            (
+                exif(Some(6), Some([6, 5, 4, 0])),
+                "BGR sequence beside YCbCr photometric",
+            ),
+            (
+                exif(Some(2), Some([1, 0, 0, 0])),
+                "Y component beside RGB photometric",
+            ),
+            (
+                exif(Some(6), Some([4, 0, 0, 0])),
+                "R component beside YCbCr photometric",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf ComponentsConfiguration photometric agreement cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof313_png_exif_subject_centre_pixel_dimension_agreement() {
+        // SubjectLocation and SubjectArea state the
+        // main subject's centre as a column and row
+        // in the image PixelXDimension and
+        // PixelYDimension state, so a centre past
+        // a stated dimension states a subject
+        // outside the image the other tags state.
+        // Either alone, inside, at the stated
+        // dimension (the last column/row stated
+        // either way), and at zero they state as
+        // before; a stated extent reaching past an
+        // edge states a subject partly outside and
+        // stays unpinned.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        // IFD0 states only the Exif pointer (at 26);
+        // the Exif entries state in tag order
+        // (SubjectArea, PixelXDimension,
+        // PixelYDimension, SubjectLocation), a
+        // SubjectArea past two SHORTs external
+        // after the Exif IFD.
+        let exif =
+            |area: Option<&[u16]>, dims: Option<(u32, u32)>, location: Option<(u16, u16)>| {
+                let count = usize::from(area.is_some())
+                    + 2 * usize::from(dims.is_some())
+                    + usize::from(location.is_some());
+                let external_at = 26 + 2 + 12 * count + 4;
+                let mut d = b"II*\0".to_vec();
+                d.extend_from_slice(&8u32.to_le_bytes());
+                d.extend_from_slice(&1u16.to_le_bytes());
+                d.extend_from_slice(&entry(0x8769, 4, 1, 26u32.to_le_bytes()));
+                d.extend_from_slice(&0u32.to_le_bytes());
+                d.extend_from_slice(&(count as u16).to_le_bytes());
+                let mut external = Vec::new();
+                if let Some(area) = area {
+                    let mut bytes = Vec::new();
+                    for value in area {
+                        bytes.extend_from_slice(&value.to_le_bytes());
+                    }
+                    let field = if bytes.len() <= 4 {
+                        let mut field = [0u8; 4];
+                        field[..bytes.len()].copy_from_slice(&bytes);
+                        field
+                    } else {
+                        external = bytes;
+                        (external_at as u32).to_le_bytes()
+                    };
+                    d.extend_from_slice(&entry(0x9214, 3, area.len() as u32, field));
+                }
+                if let Some((width, height)) = dims {
+                    d.extend_from_slice(&entry(0xA002, 4, 1, width.to_le_bytes()));
+                    d.extend_from_slice(&entry(0xA003, 4, 1, height.to_le_bytes()));
+                }
+                if let Some((x, y)) = location {
+                    let mut field = x.to_le_bytes().to_vec();
+                    field.extend_from_slice(&y.to_le_bytes());
+                    d.extend_from_slice(&entry(0xA214, 3, 2, field.try_into().unwrap()));
+                }
+                d.extend_from_slice(&0u32.to_le_bytes());
+                d.extend_from_slice(&external);
+                rgb(d)
+            };
+        let dims = Some((640, 480));
+        for (png, label) in [
+            (exif(None, dims, None), "pin: Pixel dimensions alone"),
+            (
+                exif(None, None, Some((320, 240))),
+                "pin: SubjectLocation alone",
+            ),
+            (
+                exif(Some(&[320, 240]), None, None),
+                "pin: SubjectArea alone",
+            ),
+            (
+                exif(None, dims, Some((320, 240))),
+                "pin: SubjectLocation inside image",
+            ),
+            (
+                exif(None, dims, Some((640, 480))),
+                "pin: SubjectLocation at stated dimensions",
+            ),
+            (
+                exif(None, dims, Some((0, 0))),
+                "pin: SubjectLocation at zero",
+            ),
+            (
+                exif(Some(&[320, 240]), dims, None),
+                "pin: SubjectArea inside image",
+            ),
+            (
+                exif(Some(&[640, 480, 100]), dims, None),
+                "pin: SubjectArea circle at stated dimensions",
+            ),
+            (
+                exif(Some(&[10, 10, 2000, 2000]), dims, None),
+                "pin: SubjectArea rectangle extent past edge",
+            ),
+            (
+                exif(Some(&[320, 240]), dims, Some((100, 100))),
+                "pin: SubjectArea and location inside image",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (
+                exif(None, dims, Some((641, 240))),
+                "SubjectLocation column past width",
+            ),
+            (
+                exif(None, dims, Some((320, 481))),
+                "SubjectLocation row past height",
+            ),
+            (
+                exif(None, dims, Some((10000, 10000))),
+                "SubjectLocation far outside image",
+            ),
+            (
+                exif(Some(&[641, 240]), dims, None),
+                "SubjectArea column past width",
+            ),
+            (
+                exif(Some(&[320, 481, 100]), dims, None),
+                "SubjectArea circle row past height",
+            ),
+            (
+                exif(Some(&[10000, 240, 100, 100]), dims, None),
+                "SubjectArea rectangle column far past width",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf subject centre pixel dimension agreement cases wrong: {bad:?}"
+        );
+    }
 }
