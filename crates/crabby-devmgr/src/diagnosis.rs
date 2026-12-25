@@ -79,6 +79,9 @@ pub const CLEAN_FIELD_MAX_CHARS: usize = 512;
 fn clean_field(v: &Option<String>) -> Option<&str> {
     v.as_deref().filter(|s| {
         !s.is_empty()
+            && !s.eq_ignore_ascii_case("unknown")
+            && !s.eq_ignore_ascii_case("none")
+            && !s.eq_ignore_ascii_case("n/a")
             && s.len() <= CLEAN_FIELD_MAX_CHARS * 4
             && s.chars().take(CLEAN_FIELD_MAX_CHARS + 1).count() <= CLEAN_FIELD_MAX_CHARS
             && s.trim() == *s
@@ -117,14 +120,18 @@ fn driver_plan(d: &Device) -> DriverUpdatePlan {
     ];
     match clean_field(&d.driver) {
         Some(driver) => steps.push(format!(
-            "Currently bound driver: {driver}. Whether a newer one exists is unknown to Crabby."
+            "Currently bound driver: {}. Whether a newer one exists is unknown to Crabby.",
+            crate::inventory::redact_win_field(&d.id, driver)
         )),
         None => steps.push(
             "No driver is bound. Check the vendor/OS package source for this hardware ID.".into(),
         ),
     }
     if let Some(mfr) = clean_field(&d.manufacturer) {
-        steps.push(format!("Vendor of record: {mfr}."));
+        steps.push(format!(
+            "Vendor of record: {}.",
+            crate::inventory::redact_win_field(&d.id, mfr)
+        ));
     }
     DriverUpdatePlan {
         state: DriverUpdateState::NotAvailable,
@@ -134,17 +141,24 @@ fn driver_plan(d: &Device) -> DriverUpdatePlan {
 }
 
 pub fn diagnose(d: &Device) -> Diagnosis {
+    let redact = |f: &str| crate::inventory::redact_win_field(&d.id, f);
     let mut evidence = vec![
         format!("status: {}", d.status.label()),
-        format!("bus: {}", crate::sanitize_untrusted(&d.bus, 128)),
-        format!("location: {}", crate::sanitize_untrusted(&d.location, 256)),
+        format!("bus: {}", redact(&crate::sanitize_untrusted(&d.bus, 128))),
+        format!(
+            "location: {}",
+            redact(&crate::sanitize_untrusted(&d.location, 256))
+        ),
     ];
     evidence.push(match clean_field(&d.driver) {
-        Some(driver) => format!("driver: {driver}"),
+        Some(driver) => format!("driver: {}", redact(driver)),
         None => "driver: none bound".into(),
     });
     if let Some(mfr) = clean_field(&d.manufacturer) {
-        evidence.push(format!("manufacturer: {mfr}"));
+        evidence.push(format!("manufacturer: {}", redact(mfr)));
+    }
+    if d.properties.len() > 1024 {
+        evidence.push("properties truncated: evidence past 1024 rows not examined".into());
     }
     let problem_code = crate::problem::reported_problem_code(d).filter(|c| *c != 0);
     if let Some(code) = problem_code {
@@ -160,9 +174,13 @@ pub fn diagnose(d: &Device) -> Diagnosis {
     let unsigned = prop_exact(d, &["Driver signed", "Signed", "Signature"]).is_some_and(|v| {
         matches!(
             v.to_ascii_lowercase().as_str(),
-            "no" | "false" | "0" | "unsigned"
+            "no" | "false" | "0" | "unsigned" | "not signed"
         )
     });
+    let ambiguous_code = crate::problem::problem_evidence_ambiguous(d);
+    if ambiguous_code {
+        evidence.push("problem code: conflicting reports".into());
+    }
     let plan = driver_plan(d);
     let (severity, headline, detail, next_steps): (Severity, String, String, Vec<String>) =
         match d.status {
@@ -177,7 +195,8 @@ pub fn diagnose(d: &Device) -> Diagnosis {
                 "Working properly".into(),
                 match clean_field(&d.driver) {
                     Some(driver) => format!(
-                        "Driver {driver} is bound. Crabby cannot tell whether a newer driver exists."
+                        "Driver {} is bound. Crabby cannot tell whether a newer driver exists.",
+                        crate::inventory::redact_win_field(&d.id, driver)
                     ),
                     None => "Present and usable; no bound driver was reported by enumeration."
                         .into(),
@@ -241,10 +260,27 @@ pub fn diagnose(d: &Device) -> Diagnosis {
             missing.push("driver");
         }
     }
-    let (severity, headline, detail) = if let Some(code) = problem_code {
+    let mut next_steps = next_steps;
+    let (severity, headline, detail) = if ambiguous_code {
+        next_steps =
+            vec!["Check the OS device properties / event log to resolve the conflict.".into()];
+        (
+            severity.max(Severity::Warning),
+            "Conflicting problem codes reported".into(),
+            format!(
+                "{detail} Enumeration recorded conflicting problem-code properties; neither copy is trusted."
+            ),
+        )
+    } else if let Some(code) = problem_code {
         // A reported non-zero problem code contradicts an
         // unqualified Working verdict; never resolve it in the
         // device's favour.
+        if next_steps == ["No action needed."] {
+            next_steps = vec![
+                "Check the OS device properties / event log for this code.".into(),
+                "Refresh / scan for hardware changes and check again.".into(),
+            ];
+        }
         (
             severity.max(Severity::Warning),
             format!("Problem code {code} reported"),
@@ -253,12 +289,17 @@ pub fn diagnose(d: &Device) -> Diagnosis {
             ),
         )
     } else if restart_required && severity < Severity::Warning {
+        next_steps = vec!["Restart the system to finish the pending change.".into()];
         (
             Severity::Warning,
             "Restart required".into(),
             format!("{detail} Its properties say a restart is required."),
         )
     } else if unsigned && severity < Severity::Warning {
+        next_steps = vec![
+            "Install a signed driver from the manufacturer.".into(),
+            "Do not disable signature enforcement permanently.".into(),
+        ];
         (
             Severity::Warning,
             "Driver signature not verified".into(),
@@ -361,7 +402,7 @@ pub fn health_summary(devices: &[Device]) -> HealthSummary {
     let mut seen: Vec<String> = Vec::new();
     let mut truncated = false;
     for (_, id) in attention {
-        let clean = crate::sanitize_untrusted(&id, 256);
+        let clean = crate::sanitize_untrusted(&crate::inventory::redact_win_field(&id, &id), 256);
         if clean.is_empty() || seen.contains(&clean) {
             truncated = true;
             continue;

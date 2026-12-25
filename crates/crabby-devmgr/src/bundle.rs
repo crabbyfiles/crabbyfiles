@@ -17,6 +17,9 @@ pub enum Locale {
 }
 impl Locale {
     pub fn parse(s: &str) -> Option<Locale> {
+        if s.len() > 64 {
+            return None;
+        }
         // Strip encoding/modifier suffixes ("en_US.UTF-8",
         // "de_DE@euro", "C.UTF-8") before taking the language.
         let lower = s.to_ascii_lowercase();
@@ -570,24 +573,38 @@ pub fn export_csv(devices: &[Device]) -> String {
     out
 }
 pub fn export_text(devices: &[Device]) -> String {
-    let problems = problem_devices(devices).len();
-    let mut out = format!(
-        "Crabby Device Manager inventory\n{} devices, {} needing attention\n\n",
-        devices.len(),
-        problems
-    );
+    // Diagnose only the exported rows; the header says so when
+    // the inventory is truncated.
+    let exported = devices.len().min(crate::inventory::EXPORT_MAX_ROWS);
+    let problems = problem_devices(&devices[..exported]).len();
+    let mut out = if exported < devices.len() {
+        format!(
+            "Crabby Device Manager inventory\n{} devices ({} exported), {} needing attention among exported\n\n",
+            devices.len(),
+            exported,
+            problems
+        )
+    } else {
+        format!(
+            "Crabby Device Manager inventory\n{} devices, {} needing attention\n\n",
+            devices.len(),
+            problems
+        )
+    };
     for (cat, n) in category_counts(devices) {
         out.push_str(&format!("{}: {n}\n", cat.label()));
     }
     out.push('\n');
     for d in devices.iter().take(crate::inventory::EXPORT_MAX_ROWS) {
+        let raw_summary = d.summary();
+        let truncated = raw_summary.chars().count() > 512;
         let summary = crate::inventory::redact_win_field(
             &d.id,
-            &crate::sanitize_untrusted(&d.summary(), 512),
+            &crate::sanitize_untrusted(&raw_summary, 512),
         );
         let capped = crate::sanitize_untrusted(&summary, 512);
         out.push_str(&capped);
-        if summary.chars().count() > 512 {
+        if truncated {
             out.push_str(crate::inventory::TRUNCATION_MARKER);
         }
         out.push('\n');
@@ -641,6 +658,9 @@ pub fn accessibility_tree(
             level: 1,
         });
     }
+    let selected_count = selected
+        .map(|sel| devices.iter().filter(|x| x.id == sel).count())
+        .unwrap_or(0);
     let mut shown = 0usize;
     let mut omitted = 0usize;
     for d in devices {
@@ -664,8 +684,7 @@ pub fn accessibility_tree(
                 )
             ),
             // Duplicate ids: none is "the" selected device.
-            selected: selected == Some(d.id.as_str())
-                && devices.iter().filter(|x| x.id == d.id).count() == 1,
+            selected: selected == Some(d.id.as_str()) && selected_count == 1,
             level: 2,
         });
     }

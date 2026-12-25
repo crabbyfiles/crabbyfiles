@@ -791,7 +791,7 @@ fn property_ci<'a>(d: &'a Device, keys: &[&str]) -> Option<&'a str> {
     // "Error code" must not be silently shadowed by "Problem
     // code", nor a conflicting Signature by Driver signed.
     let mut found: Option<&str> = None;
-    for (k, v) in d.properties.iter().take(1024) {
+    for (k, v) in d.properties.iter().take(8192) {
         if keys.iter().any(|want| k.eq_ignore_ascii_case(want)) {
             match found {
                 None => found = Some(v.as_str()),
@@ -888,6 +888,25 @@ pub fn reported_problem_code(d: &Device) -> Option<u32> {
     digits.parse().ok()
 }
 
+fn driver_unsigned(d: &Device) -> bool {
+    property_ci(d, &["Driver signed", "Signed", "Signature"]).is_some_and(|v| {
+        matches!(
+            v.to_ascii_lowercase().as_str(),
+            "no" | "false" | "0" | "unsigned" | "not signed"
+        )
+    })
+}
+fn clean_driver(d: &Device) -> bool {
+    d.driver.as_deref().is_some_and(|v| {
+        let v = v.trim();
+        !v.is_empty()
+            && v == d.driver.as_deref().unwrap_or("")
+            && !v.eq_ignore_ascii_case("unknown")
+            && !v.eq_ignore_ascii_case("none")
+            && v.chars().count() <= 512
+            && crate::sanitize_untrusted(v, 513) == v
+    })
+}
 fn restart_required(d: &Device) -> bool {
     property_ci(d, &["Restart required", "Needs restart", "Reboot required"])
         .and_then(truthy)
@@ -936,6 +955,14 @@ fn inferred_code_from_text(d: &Device) -> Option<u32> {
         || hay.contains("not failed")
         || hay.contains("no problem")
         || hay.contains("working properly")
+        || hay.contains("not a phantom")
+        || hay.contains("previously")
+        || hay.contains("no longer")
+        || hay.contains("resolved")
+        || hay.contains("verify succeeded")
+        || hay.contains("verification succeeded")
+        || hay.contains("blocked: no")
+        || hay.contains("not blocked")
     {
         return None;
     }
@@ -947,10 +974,14 @@ fn inferred_code_from_text(d: &Device) -> Option<u32> {
         Some(45)
     } else if hay.contains("blocked from starting") || hay.contains("driver blocked") {
         Some(48)
-    } else if hay
-        .lines()
-        .any(|l| l.contains("signature") && (l.contains("unsigned") || l.contains("verify")))
-    {
+    } else if hay.lines().any(|l| {
+        l.contains("signature")
+            && (l.contains("unsigned")
+                || l.contains("not signed")
+                || l.contains("cannot verify")
+                || l.contains("failed to verify")
+                || l.contains("could not be verified"))
+    }) {
         Some(52)
     } else if hay.contains("disabled in firmware") || hay.contains("disabled in bios") {
         Some(29)
@@ -1005,10 +1036,14 @@ fn assessment_from_code(
 /// Assess one device: reported code if enumeration recorded one,
 /// otherwise an explicitly-labelled inference from status and
 /// properties.
-fn problem_evidence_ambiguous(d: &Device) -> bool {
+pub(crate) fn problem_evidence_ambiguous(d: &Device) -> bool {
     // Early exit at the second distinct value: ambiguity is
     // decided there, however many properties follow.
     let keys = ["Problem code", "ProblemCode", "CM_PROB", "Error code"];
+    if d.properties.len() > 8192 {
+        // Evidence past the scan bound could conflict unseen.
+        return true;
+    }
     let mut first: Option<&str> = None;
     for (k, v) in &d.properties {
         if keys.iter().any(|w| k.eq_ignore_ascii_case(w)) {
@@ -1044,6 +1079,40 @@ pub fn assess_device(d: &Device) -> ProblemAssessment {
             };
         }
         if code == 0 {
+            // Code 0 does not override contradictory evidence.
+            if restart_required(d) {
+                return assessment_from_code(
+                    d,
+                    AssessmentSource::Inferred,
+                    14,
+                    "Enumeration reported problem code 0 but its properties say a restart is required.",
+                );
+            }
+            if driver_unsigned(d) {
+                return ProblemAssessment {
+                    device_id: clean_id(d), device_name: clean_name(d),
+                    source: AssessmentSource::Reported, code: Some(0),
+                    severity: Severity::Warning,
+                    headline: "Driver signature not verified".into(),
+                    explanation: "Enumeration reported problem code 0 but its properties say the driver is unsigned.".into(),
+                    remediation: vec!["Install a signed driver from the manufacturer.".into()],
+                };
+            }
+            if !driver_not_applicable(d) && !clean_driver(d) {
+                return ProblemAssessment {
+                    device_id: clean_id(d),
+                    device_name: clean_name(d),
+                    source: AssessmentSource::Reported,
+                    code: Some(0),
+                    severity: Severity::Info,
+                    headline: "No problem reported, but driver evidence is missing".into(),
+                    explanation:
+                        "Enumeration reported problem code 0; no bound driver was reported.".into(),
+                    remediation: vec![
+                        "Refresh enumeration and check the OS device properties.".into()
+                    ],
+                };
+            }
             return ProblemAssessment {
                 device_id: clean_id(d),
                 device_name: clean_name(d),
@@ -1090,7 +1159,20 @@ pub fn assess_device(d: &Device) -> ProblemAssessment {
             14,
             "Device is working but its properties say a restart is required.",
         ),
-        Status::Working if !driver_not_applicable(d) && d.driver.is_none() => ProblemAssessment {
+        Status::Working if driver_unsigned(d) => ProblemAssessment {
+            device_id: clean_id(d),
+            device_name: clean_name(d),
+            source: AssessmentSource::None,
+            code: None,
+            severity: Severity::Warning,
+            headline: "Driver signature not verified".into(),
+            explanation: "Working, but its properties say the driver is unsigned.".into(),
+            remediation: vec![
+                "Install a signed driver from the manufacturer.".into(),
+                "Do not disable signature enforcement permanently.".into(),
+            ],
+        },
+        Status::Working if !driver_not_applicable(d) && !clean_driver(d) => ProblemAssessment {
             device_id: clean_id(d),
             device_name: clean_name(d),
             source: AssessmentSource::None,
@@ -1543,8 +1625,8 @@ impl DriverSnapshot {
             date: date.and_then(DriverDate::parse),
             signed,
             provider: provider
-                .map(str::to_string)
-                .filter(|s| !s.trim().is_empty()),
+                .map(|s| crate::sanitize_untrusted(s.trim(), 256))
+                .filter(|s| !s.is_empty()),
         }
     }
 
@@ -1567,8 +1649,14 @@ impl DriverSnapshot {
             date: property_ci(d, &["Driver date", "Date"]).and_then(DriverDate::parse),
             signed,
             provider: property_ci(d, &["Driver provider", "Provider"])
-                .map(str::to_string)
-                .or_else(|| d.manufacturer.clone()),
+                .map(|s| crate::sanitize_untrusted(s.trim(), 256))
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    d.manufacturer
+                        .as_deref()
+                        .map(|s| crate::sanitize_untrusted(s.trim(), 256))
+                        .filter(|s| !s.is_empty())
+                }),
         }
     }
 
@@ -1850,6 +1938,8 @@ pub fn plan_driver_change(
             }
             if provider_changes {
                 material.push("a different provider");
+            } else if current.provider.is_none() || candidate.provider.is_none() {
+                material.push("provider is unknown on at least one side");
             }
             if material.is_empty() {
                 reasons.push("Candidate version equals the current version.".into());
@@ -2062,7 +2152,13 @@ fn normalize_path(s: &str) -> String {
         match comp {
             "" | "." => {}
             ".." => {
-                parts.pop();
+                // Relative paths keep leading `..`: `../shared`
+                // is not `shared`.
+                if parts.last().is_some_and(|p| *p != "..") {
+                    parts.pop();
+                } else if !absolute {
+                    parts.push("..");
+                }
             }
             c => parts.push(c),
         }
@@ -2089,6 +2185,14 @@ pub fn find_duplicates(devices: &[Device]) -> Vec<DuplicateGroup> {
         if indices.len() < 2 {
             return;
         }
+        // Key/explanation are display surfaces: redact the
+        // serial of every member device from both.
+        let mut key = key;
+        let mut explanation = explanation;
+        for i in &indices {
+            key = crate::inventory::redact_win_field(&devices[*i].id, &key);
+            explanation = crate::inventory::redact_win_field(&devices[*i].id, &explanation);
+        }
         groups.push(DuplicateGroup {
             reason,
             key: crate::sanitize_untrusted(&key, 512),
@@ -2097,7 +2201,7 @@ pub fn find_duplicates(devices: &[Device]) -> Vec<DuplicateGroup> {
             statuses: indices.iter().map(|i| devices[*i].status).collect(),
             device_indices: indices,
             severity,
-            explanation,
+            explanation: crate::sanitize_untrusted(&explanation, 1024),
         });
     };
 
@@ -2107,7 +2211,19 @@ pub fn find_duplicates(devices: &[Device]) -> Vec<DuplicateGroup> {
     let mut by_name_category: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, d) in devices.iter().enumerate() {
         if !d.id.trim().is_empty() {
-            by_id.entry(d.id.clone()).or_default().push(i);
+            // Cap map-key size: a crafted mega-id groups by
+            // length+hash, never cloned whole into the key.
+            let key = if d.id.len() > 2048 {
+                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                for b in d.id.bytes() {
+                    h ^= u64::from(b);
+                    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+                format!("\u{0}long-id-{}-{h:016x}", d.id.len())
+            } else {
+                d.id.clone()
+            };
+            by_id.entry(key).or_default().push(i);
         }
         if let Some(path) = &d.sysfs_path {
             let path = normalize_path(path);
@@ -2116,7 +2232,7 @@ pub fn find_duplicates(devices: &[Device]) -> Vec<DuplicateGroup> {
             }
         }
         let location = normalize_key(&d.location);
-        if !d.bus.trim().is_empty()
+        if !normalize_key(&d.bus).is_empty()
             && !location.is_empty()
             && !matches!(
                 location.as_str(),
@@ -2251,33 +2367,45 @@ fn kind_for_assessment(a: &ProblemAssessment) -> Option<RemediationKind> {
 /// Build an ordered, deduplicated remediation plan. Pure planning:
 /// executing any step is the caller's (and the OS's) business.
 pub fn remediation_plan(devices: &[Device]) -> RemediationPlan {
-    let mut steps: Vec<PlanStep> = Vec::new();
-    for d in devices {
+    // Dedup/affected counting uses raw identity (two win devices
+    // differing only in serial are two devices), while the
+    // displayed step ids stay redacted.
+    let mut steps: Vec<(PlanStep, String, Vec<String>)> = Vec::new();
+    for (di, d) in devices.iter().enumerate() {
+        let raw_id = if d.id.is_empty() {
+            format!("\u{0}empty-{di}")
+        } else {
+            d.id.clone()
+        };
         let a = assess_device(d);
         if let Some(kind) = kind_for_assessment(&a) {
-            steps.push(PlanStep {
-                kind,
-                device_id: Some(clean_id(d)),
-                device_name: Some(clean_name(d)),
-                severity: a.severity,
-                title: format!("{}: {}", kind.label(), clean_name(d)),
-                detail: format!(
-                    "{} {}",
-                    a.headline,
-                    a.remediation.first().cloned().unwrap_or_default()
-                )
-                .trim()
-                .to_string(),
-                code: a.code,
-                source: a.source,
-            });
+            steps.push((
+                PlanStep {
+                    kind,
+                    device_id: Some(clean_id(d)),
+                    device_name: Some(clean_name(d)),
+                    severity: a.severity,
+                    title: format!("{}: {}", kind.label(), clean_name(d)),
+                    detail: format!(
+                        "{} {}",
+                        a.headline,
+                        a.remediation.first().cloned().unwrap_or_default()
+                    )
+                    .trim()
+                    .to_string(),
+                    code: a.code,
+                    source: a.source,
+                },
+                raw_id.clone(),
+                vec![raw_id.clone()],
+            ));
         }
         // A restart-required flag on an otherwise-handled device is
         // its own step (e.g. driver installed, reboot pending);
         // dedup below merges it when it is already the main step.
         if restart_required(d) && kind_for_assessment(&a) != Some(RemediationKind::RestartRequired)
         {
-            steps.push(PlanStep {
+            steps.push((PlanStep {
                 kind: RemediationKind::RestartRequired,
                 device_id: Some(clean_id(d)),
                 device_name: Some(clean_name(d)),
@@ -2286,50 +2414,63 @@ pub fn remediation_plan(devices: &[Device]) -> RemediationPlan {
                 detail: "Device properties say a restart is required before it can work properly (code-14-like, inferred).".into(),
                 code: Some(14),
                 source: AssessmentSource::Inferred,
-            });
+            }, raw_id.clone(), vec![raw_id.clone()]));
         }
     }
 
     let duplicates = find_duplicates(devices);
     for g in &duplicates {
-        steps.push(PlanStep {
-            kind: RemediationKind::Investigate,
-            device_id: g.device_ids.first().cloned(),
-            device_name: g.device_names.first().cloned(),
-            severity: g.severity,
-            title: format!("Check duplicate records: {}", g.reason.label()),
-            detail: g.explanation.clone(),
-            code: None,
-            source: AssessmentSource::Inferred,
-        });
+        steps.push((
+            PlanStep {
+                kind: RemediationKind::Investigate,
+                device_id: g.device_ids.first().cloned(),
+                device_name: g.device_names.first().cloned(),
+                severity: g.severity,
+                title: format!("Check duplicate records: {}", g.reason.label()),
+                detail: g.explanation.clone(),
+                code: None,
+                source: AssessmentSource::Inferred,
+            },
+            format!("\u{0}dup-{:?}-{:?}", g.reason, g.device_indices),
+            g.device_indices
+                .iter()
+                .map(|&i| {
+                    if devices[i].id.is_empty() {
+                        format!("\u{0}empty-{i}")
+                    } else {
+                        devices[i].id.clone()
+                    }
+                })
+                .collect(),
+        ));
     }
 
     // Deduplicate by (device id, kind, title), keeping the worst severity
     // (and, on a tie, the first detail seen).
-    let mut deduped: Vec<PlanStep> = Vec::new();
-    let mut index: std::collections::HashMap<(Option<String>, RemediationKind, String), usize> =
+    let mut deduped: Vec<(PlanStep, Vec<String>)> = Vec::new();
+    let mut index: std::collections::HashMap<(String, RemediationKind, String), usize> =
         std::collections::HashMap::new();
-    for s in steps {
-        let key = (s.device_id.clone(), s.kind, s.title.clone());
+    for (s, raw_id, affected_keys) in steps {
+        let key = (raw_id, s.kind, s.title.clone());
         match index.get(&key) {
             Some(&i) => {
-                if s.severity > deduped[i].severity {
-                    deduped[i] = s;
+                if s.severity > deduped[i].0.severity {
+                    deduped[i].0 = s;
                 }
             }
             None => {
                 index.insert(key, deduped.len());
-                deduped.push(s);
+                deduped.push((s, affected_keys));
             }
         }
     }
     // Worst first; kind order breaks ties; title keeps it stable
     // and deterministic for identical inputs.
     deduped.sort_by(|a, b| {
-        b.severity
-            .cmp(&a.severity)
-            .then_with(|| a.kind.cmp(&b.kind))
-            .then_with(|| a.title.cmp(&b.title))
+        b.0.severity
+            .cmp(&a.0.severity)
+            .then_with(|| a.0.kind.cmp(&b.0.kind))
+            .then_with(|| a.0.title.cmp(&b.0.title))
     });
 
     let mut counts = RemediationCounts {
@@ -2338,15 +2479,15 @@ pub fn remediation_plan(devices: &[Device]) -> RemediationPlan {
         ..Default::default()
     };
     let mut affected: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for s in &deduped {
+    for (s, affected_keys) in &deduped {
         match s.kind {
             RemediationKind::EnableDevice => counts.enable += 1,
             RemediationKind::InstallDriver => counts.install_driver += 1,
             RemediationKind::RestartRequired => counts.restart_required += 1,
             RemediationKind::Investigate => counts.investigate += 1,
         }
-        if let Some(id) = &s.device_id {
-            affected.insert(id.clone());
+        for k in affected_keys {
+            affected.insert(k.clone());
         }
     }
     counts.affected_devices = affected.len();
@@ -2358,7 +2499,11 @@ pub fn remediation_plan(devices: &[Device]) -> RemediationPlan {
         RemediationKind::RestartRequired,
         RemediationKind::Investigate,
     ] {
-        let in_kind: Vec<&PlanStep> = deduped.iter().filter(|s| s.kind == kind).collect();
+        let in_kind: Vec<&PlanStep> = deduped
+            .iter()
+            .map(|(s, _)| s)
+            .filter(|s| s.kind == kind)
+            .collect();
         if in_kind.is_empty() {
             continue;
         }
@@ -2381,7 +2526,7 @@ pub fn remediation_plan(devices: &[Device]) -> RemediationPlan {
 
     let worst_severity = deduped
         .iter()
-        .map(|s| s.severity)
+        .map(|(s, _)| s.severity)
         .max()
         .unwrap_or(Severity::Ok);
     let headline = if devices.is_empty() {
@@ -2399,7 +2544,7 @@ pub fn remediation_plan(devices: &[Device]) -> RemediationPlan {
     };
 
     RemediationPlan {
-        steps: deduped,
+        steps: deduped.into_iter().map(|(s, _)| s).collect(),
         groups,
         counts,
         worst_severity,

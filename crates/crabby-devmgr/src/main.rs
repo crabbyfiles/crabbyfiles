@@ -53,7 +53,8 @@ const CONFIRM_DEBOUNCE: Duration = Duration::from_millis(400);
 /// instead of executing.
 const UNDO_ARM_TTL: Duration = Duration::from_secs(30);
 /// GUI search caps (mirrors the library matcher bound).
-const SEARCH_MAX_BYTES: usize = 512;
+const SEARCH_MAX_BYTES: usize = 2048;
+const SEARCH_MAX_CHARS: usize = 512;
 const SEARCH_MAX_TOKENS: usize = 16;
 /// Smallest window in which the 480x260 confirmation dialog (plus
 /// margin) is fully visible; confirming below this is refused.
@@ -87,7 +88,9 @@ fn sanitize_terminal(text: &str, max_chars: usize) -> String {
 
 /// Whether `query` is inside the GUI search caps.
 fn search_within_caps(query: &str) -> bool {
-    query.len() <= SEARCH_MAX_BYTES && query.split_whitespace().count() <= SEARCH_MAX_TOKENS
+    query.len() <= SEARCH_MAX_BYTES
+        && query.chars().count() <= SEARCH_MAX_CHARS
+        && query.split_whitespace().count() <= SEARCH_MAX_TOKENS
 }
 
 /// Candidate query after appending typed text (control/invisible
@@ -95,7 +98,12 @@ fn search_within_caps(query: &str) -> bool {
 /// caps -- the caller refuses the input and says so, rather than
 /// silently truncating the search.
 fn search_candidate(query: &str, add: &str) -> Result<String, ()> {
-    let add = sanitize_terminal(add, SEARCH_MAX_BYTES);
+    // Control/format chars become spaces, never join tokens.
+    let add: String = add
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let add = sanitize_terminal(&add, SEARCH_MAX_CHARS);
     if add.is_empty() {
         return Ok(query.to_string());
     }
@@ -193,6 +201,7 @@ impl DeviceSnapshot {
 struct ConfirmState {
     action: Action,
     snapshot: DeviceSnapshot,
+    global: bool,
     opened_at: Instant,
     deadline: Instant,
 }
@@ -229,9 +238,11 @@ fn confirm_decision(
     if w < DIALOG_MIN_W || h < DIALOG_MIN_H {
         return ConfirmDecision::RefuseTooSmall;
     }
-    match current {
-        Some(d) if state.snapshot.matches(d) => {}
-        _ => return ConfirmDecision::CancelMismatch,
+    if !state.global {
+        match current {
+            Some(d) if state.snapshot.matches(d) => {}
+            _ => return ConfirmDecision::CancelMismatch,
+        }
     }
     if blocked {
         return ConfirmDecision::CancelBlocked;
@@ -308,11 +319,6 @@ fn action_block_reason_with(
     permission: Permission,
     platform_block: Option<String>,
 ) -> Option<String> {
-    if action != Action::Rescan {
-        if let Err(reason) = can_perform(dev, action) {
-            return Some(sanitize_terminal(&reason, 256));
-        }
-    }
     if let Some(reason) = platform_block {
         return Some(reason);
     }
@@ -324,6 +330,11 @@ fn action_block_reason_with(
             needed.label(),
             permission.label()
         ));
+    }
+    if action != Action::Rescan {
+        if let Err(reason) = can_perform(dev, action) {
+            return Some(sanitize_terminal(&reason, 256));
+        }
     }
     None
 }
@@ -484,12 +495,19 @@ struct Text {
 }
 impl Text {
     fn load() -> Self {
-        // Shared density/scale/text settings (Shell/Explorer
-        // Settings) drive this app's text, buttons and rows.
-        static DENSITY_ONCE: std::sync::Once = std::sync::Once::new();
-        DENSITY_ONCE.call_once(|| {
-            crabby_suite_ui::load_and_publish_density();
-        });
+        Self::load_inner(true)
+    }
+    fn load_hermetic() -> Self {
+        // Render: no operator density/text settings.
+        Self::load_inner(false)
+    }
+    fn load_inner(shared_density: bool) -> Self {
+        if shared_density {
+            static DENSITY_ONCE: std::sync::Once = std::sync::Once::new();
+            DENSITY_ONCE.call_once(|| {
+                crabby_suite_ui::load_and_publish_density();
+            });
+        }
         Self {
             font: crabby_text::load_ui_font(),
             cache: RefCell::new(HashMap::new()),
@@ -511,6 +529,9 @@ impl Text {
         for ch in s.chars() {
             let key = (ch, (ds * 16.0).round() as u32);
             let mut cache = self.cache.borrow_mut();
+            if cache.len() >= 4096 && !cache.contains_key(&key) {
+                cache.clear();
+            }
             if !cache.contains_key(&key) {
                 let gid = font.glyph_id(ch);
                 let adv = font.advance(gid) * size / font.units_per_em() as f32;
@@ -652,13 +673,18 @@ impl App {
         let (permission, permission_note) = local_permission();
         // An over-cap initial query (CLI/prefs) is refused whole,
         // not silently truncated into a different search.
+        let query: String = query
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let query = sanitize_terminal(&query, SEARCH_MAX_CHARS + 1);
         let (query, status) = if search_within_caps(&query) {
             (query, platform_note().to_string())
         } else {
             (
                 String::new(),
                 format!(
-                    "Search refused: over {SEARCH_MAX_BYTES} bytes or {SEARCH_MAX_TOKENS} words."
+                    "Search refused: over {SEARCH_MAX_CHARS} characters or {SEARCH_MAX_TOKENS} words."
                 ),
             )
         };
@@ -915,7 +941,7 @@ impl App {
             // intervening keystroke for an armed undo.
             Ok(_) => self.disarm_undo(),
             Err(()) => self.set_status(format!(
-                "Search refused: limit is {SEARCH_MAX_BYTES} bytes / {SEARCH_MAX_TOKENS} words."
+                "Search refused: limit is {SEARCH_MAX_CHARS} characters / {SEARCH_MAX_TOKENS} words."
             )),
         }
     }
@@ -968,6 +994,39 @@ impl App {
                 self.set_status(reason);
                 return;
             }
+            if self.mgr.rescan_needs_confirmation() {
+                if self.permission < Permission::Admin {
+                    self.set_status(
+                        "Scan for hardware changes would reverse a recorded uninstall and needs administrator permission.".into(),
+                    );
+                    return;
+                }
+                let now = Instant::now();
+                self.confirm = Some(ConfirmState {
+                    action,
+                    global: true,
+                    snapshot: DeviceSnapshot {
+                        id: "global".into(),
+                        name: "all devices (reverses a recorded uninstall)".into(),
+                        location: "global".into(),
+                        bus: String::new(),
+                        status: Status::Unknown,
+                        driver: None,
+                        category: Category::Other,
+                        manufacturer: None,
+                        sysfs_path: None,
+                        serial: None,
+                    },
+                    opened_at: now,
+                    deadline: now + CONFIRM_TTL,
+                });
+                self.set_status(format!(
+                    "Confirm {} within {} seconds.",
+                    action.label(),
+                    CONFIRM_TTL.as_secs()
+                ));
+                return;
+            }
             self.run_action(None, action);
             return;
         }
@@ -983,6 +1042,7 @@ impl App {
             let now = Instant::now();
             self.confirm = Some(ConfirmState {
                 action,
+                global: false,
                 snapshot: DeviceSnapshot::of(&dev),
                 opened_at: now,
                 deadline: now + CONFIRM_TTL,
@@ -1006,14 +1066,24 @@ impl App {
         let Some(state) = self.confirm.clone() else {
             return;
         };
+        // Re-enumerate before executing: the snapshot must match
+        // current hardware, not the stale cache from dialog open.
+        if !state.global {
+            self.mgr.refresh();
+        }
         let current = self.mgr.get_device(&state.snapshot.id).cloned();
-        let blocked = current
-            .as_ref()
-            .is_some_and(|d| action_block_reason(d, state.action, self.permission).is_some());
+        let blocked = !state.global
+            && current
+                .as_ref()
+                .is_some_and(|d| action_block_reason(d, state.action, self.permission).is_some());
         match confirm_decision(&state, now, w, h, current.as_ref(), blocked) {
             ConfirmDecision::Execute => {
                 self.confirm = None;
-                self.run_action(Some(state.snapshot.id.clone()), state.action);
+                if state.global {
+                    self.run_action(None, state.action);
+                } else {
+                    self.run_action(Some(state.snapshot.id.clone()), state.action);
+                }
             }
             ConfirmDecision::IgnoreDebounce => {
                 self.set_status("Confirmation ignored: too soon after the dialog opened.".into());
@@ -1130,8 +1200,8 @@ impl App {
                             .inverse
                             .map(|a| a.label())
                             .unwrap_or("the inverse action"),
-                        target.name,
-                        target.id.as_deref().unwrap_or("global"),
+                        sanitize_terminal(&target.name, 80),
+                        sanitize_terminal(target.id.as_deref().unwrap_or("global"), 96),
                         UNDO_ARM_TTL.as_secs()
                     ),
                     512,
@@ -1228,7 +1298,7 @@ fn page_size(l: &Layout) -> usize {
 }
 
 fn dialog_rect(w: f32, h: f32) -> Rect {
-    Rect::new(w / 2.0 - 240.0, h / 2.0 - 130.0, 480.0, 260.0)
+    Rect::new(w / 2.0 - 240.0, h / 2.0 - 150.0, 480.0, 300.0)
 }
 fn dialog_buttons(d: Rect) -> (Rect, Rect) {
     let cancel = Rect::new(
@@ -1587,7 +1657,25 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     let rescan_ok = devices
         .first()
         .map(|d| action_block_reason(d, Action::Rescan, app.permission).is_none())
-        .unwrap_or(app.permission >= Action::Rescan.required_permission());
+        .unwrap_or_else(|| {
+            app.permission >= Action::Rescan.required_permission()
+                && platform_block_reason(
+                    &Device {
+                        id: String::new(),
+                        name: String::new(),
+                        category: Category::Other,
+                        status: Status::Unknown,
+                        manufacturer: None,
+                        driver: None,
+                        bus: String::new(),
+                        location: String::new(),
+                        sysfs_path: None,
+                        properties: Vec::new(),
+                    },
+                    Action::Rescan,
+                )
+                .is_none()
+        });
     button(
         app,
         text,
@@ -1890,16 +1978,28 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         rows_bottom - rows_top + 16.0,
     ));
     let mut y = rows_top;
+    let mut shown_rows = 0usize;
     for (k, v) in &rows {
         if y > rows_bottom {
             break;
         }
+        shown_rows += 1;
         text.draw(p, &text.fit(k, 12.5, 118.0), x, y, 12.5, t.text_muted);
         let vlines = text.wrap(v, 12.5, inner_w - 128.0, 2);
         for (i, line) in vlines.iter().enumerate() {
             text.draw(p, line, x + 128.0, y + i as f32 * 16.0, 12.5, t.text);
         }
         y += 22.0 + (vlines.len().saturating_sub(1) as f32) * 16.0;
+    }
+    if shown_rows < rows.len() {
+        text.draw(
+            p,
+            &format!("+{} more properties not shown", rows.len() - shown_rows),
+            x,
+            rows_bottom,
+            12.5,
+            t.text_muted,
+        );
     }
     p.pop_clip();
 
@@ -2068,33 +2168,47 @@ fn draw_confirm(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, state: 
             t.text_muted,
         );
     }
-    let id_line = format!("ID: {}", sanitize_terminal(&state.snapshot.id, 96));
-    text.draw(
-        p,
-        &text.fit(&id_line, 12.5, d.width() - 48.0),
-        d.x() + 24.0,
-        d.y() + 148.0,
-        12.5,
-        t.text_muted,
-    );
+    // Identity lines wrap (never fit-truncate the distinguishing
+    // serial suffix out of view).
+    let id_line = format!("ID: {}", sanitize_terminal(&state.snapshot.id, 256));
+    for (i, line) in text
+        .wrap(&id_line, 12.5, d.width() - 48.0, 2)
+        .iter()
+        .enumerate()
+    {
+        text.draw(
+            p,
+            line,
+            d.x() + 24.0,
+            d.y() + 148.0 + i as f32 * 16.0,
+            12.5,
+            t.text_muted,
+        );
+    }
     let loc_line = format!(
         "Location: {}",
-        sanitize_terminal(&state.snapshot.location, 96)
+        sanitize_terminal(&state.snapshot.location, 256)
     );
-    text.draw(
-        p,
-        &text.fit(&loc_line, 12.5, d.width() - 48.0),
-        d.x() + 24.0,
-        d.y() + 170.0,
-        12.5,
-        t.text_muted,
-    );
+    for (i, line) in text
+        .wrap(&loc_line, 12.5, d.width() - 48.0, 2)
+        .iter()
+        .enumerate()
+    {
+        text.draw(
+            p,
+            line,
+            d.x() + 24.0,
+            d.y() + 182.0 + i as f32 * 16.0,
+            12.5,
+            t.text_muted,
+        );
+    }
     if w < DIALOG_MIN_W || h < DIALOG_MIN_H {
         text.draw(
             p,
             "Window too small: enlarge it to confirm.",
             d.x() + 24.0,
-            d.y() + 192.0,
+            d.y() + 222.0,
             12.5,
             t.danger,
         );
@@ -2165,7 +2279,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         let mut cats: Vec<Option<Category>> = vec![None];
         cats.extend(counts.iter().map(|(c, _)| Some(*c)));
         let idx = ((y - l.sidebar.y() - 42.0) / cat_row_h()).floor();
-        if idx >= 0.0 {
+        // Only rows actually drawn are clickable.
+        let row_bottom = l.sidebar.y() + 42.0 + (idx + 1.0) * cat_row_h() - 4.0;
+        if idx >= 0.0 && row_bottom <= l.sidebar.bottom() - 8.0 {
             if let Some(cat) = cats.get(idx as usize) {
                 if app.category != *cat {
                     app.category = *cat;
@@ -2223,14 +2339,24 @@ fn theme_from(choice: ThemeChoice) -> Theme {
     }
 }
 
-fn print_stdout(text: &str) {
+/// Write to stdout; broken pipe is a quiet success, any other
+/// failure (e.g. /dev/full) is reported so the caller exits
+/// nonzero instead of claiming output was produced.
+fn print_stdout(text: &str) -> bool {
     use std::io::Write as _;
     let mut out = std::io::stdout().lock();
-    // Broken pipe (head -1) is a quiet exit, not a panic.
-    let _ = out.write_all(text.as_bytes());
+    match out.write_all(text.as_bytes()).and_then(|_| out.flush()) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => true,
+        Err(_) => false,
+    }
+}
+fn print_stderr(text: &str) {
+    use std::io::Write as _;
+    let _ = std::io::stderr().lock().write_all(text.as_bytes());
 }
 
-fn print_once(args: &Args) {
+fn print_once(args: &Args) -> bool {
     let mgr = DeviceManager::system();
     let filter = DeviceFilter {
         category: args.category,
@@ -2244,16 +2370,14 @@ fn print_once(args: &Args) {
         .collect();
     if let Some(kind) = &args.export {
         let owned: Vec<Device> = vis.iter().map(|d| (*d).clone()).collect();
-        print_stdout(&if kind == "csv" {
+        return print_stdout(&if kind == "csv" {
             export_csv(&owned)
         } else {
             export_text(&owned)
         });
-        return;
     }
     if args.json {
-        print_stdout(&format!("{}\n", devices_to_json(&vis)));
-        return;
+        return print_stdout(&format!("{}\n", devices_to_json(&vis)));
     }
     let mut out = format!(
         "Crabby Device Manager — {} devices ({} shown). {}\n",
@@ -2270,7 +2394,7 @@ fn print_once(args: &Args) {
         out.push_str(&once_line(dev));
         out.push('\n');
     }
-    print_stdout(&out);
+    print_stdout(&out)
 }
 
 fn render_png(app: &App, text: &Text, path: &str) {
@@ -2282,10 +2406,12 @@ fn render_png(app: &App, text: &Text, path: &str) {
         // The library error may embed the destination path; sanitize
         // the whole line so a hostile path cannot inject terminal
         // escapes or extra lines into stderr.
-        eprintln!("crabby-devmgr: {}", sanitize_terminal(&e, 512));
+        print_stderr(&format!("crabby-devmgr: {}\n", sanitize_terminal(&e, 512)));
         std::process::exit(1);
     }
-    println!("{}", render_success_line(path, w, h));
+    if !print_stdout(&format!("{}\n", render_success_line(path, w, h))) {
+        std::process::exit(1);
+    }
 }
 
 fn env_var(name: &str) -> Option<Result<String, ()>> {
@@ -2296,14 +2422,14 @@ fn main() {
     let argv = match utf8_args(std::env::args_os().skip(1)) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("crabby-devmgr: {}", sanitize_terminal(&e, 512));
+            print_stderr(&format!("crabby-devmgr: {}\n", sanitize_terminal(&e, 512)));
             std::process::exit(2);
         }
     };
     let args = match parse_args(argv.into_iter()) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("crabby-devmgr: {}", sanitize_terminal(&e, 512));
+            print_stderr(&format!("crabby-devmgr: {}\n", sanitize_terminal(&e, 512)));
             std::process::exit(2);
         }
     };
@@ -2316,17 +2442,21 @@ fn main() {
     ) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("crabby-devmgr: {e}");
+            print_stderr(&format!("crabby-devmgr: {}\n", sanitize_terminal(&e, 512)));
             std::process::exit(2);
         }
     };
     match &resolved.mode {
         Mode::Help => {
-            print_stdout(HELP);
+            if !print_stdout(HELP) {
+                std::process::exit(1);
+            }
             return;
         }
         Mode::Once => {
-            print_once(&args);
+            if !print_once(&args) {
+                std::process::exit(1);
+            }
             return;
         }
         Mode::Render(_) | Mode::Gui => {}
@@ -2351,7 +2481,11 @@ fn main() {
         locale,
         args.problems_only || prefs.problems_only,
     );
-    let text = Text::load();
+    let text = if rendering {
+        Text::load_hermetic()
+    } else {
+        Text::load()
+    };
 
     if let Mode::Render(path) = &resolved.mode {
         render_png(&app, &text, path);
@@ -2366,7 +2500,10 @@ fn main() {
     let mut window = match create_window(&config) {
         Ok(w) => w,
         Err(e) => {
-            eprintln!("crabby-devmgr: {}", sanitize_terminal(&e.to_string(), 512));
+            print_stderr(&format!(
+                "crabby-devmgr: {}\n",
+                sanitize_terminal(&e.to_string(), 512)
+            ));
             std::process::exit(1);
         }
     };
@@ -2376,7 +2513,11 @@ fn main() {
         let mut dirty = true;
         app.page = page_size(&layout(w as f32, h as f32));
         app.expire_pending(Instant::now());
-        match window.next_event(Duration::from_millis(200)) {
+        let event = window.next_event(Duration::from_millis(200));
+        if event.is_none() {
+            dirty = false;
+        }
+        match event {
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {
                 w = width;
@@ -2680,6 +2821,7 @@ mod resume1_tests {
     fn confirm_state(opened: Instant) -> ConfirmState {
         ConfirmState {
             action: Action::Disable,
+            global: false,
             snapshot: DeviceSnapshot::of(&dev("pci:1", Status::Working)),
             opened_at: opened,
             deadline: opened + CONFIRM_TTL,
@@ -2809,17 +2951,22 @@ mod resume1_tests {
     #[test]
     fn search_caps_refuse_over_byte_and_token_limits() {
         assert!(search_candidate("", "eth").is_ok());
-        let full = "a".repeat(SEARCH_MAX_BYTES);
+        let full = "a".repeat(SEARCH_MAX_CHARS);
         assert!(search_candidate(&full, "b").is_err());
         assert!(search_candidate("", &full).is_ok());
+        // Multibyte query within the char cap is accepted.
+        assert!(search_within_caps(&"é".repeat(SEARCH_MAX_CHARS)));
         let tokens = (0..SEARCH_MAX_TOKENS)
             .map(|i| format!("t{i}"))
             .collect::<Vec<_>>()
             .join(" ");
         assert!(search_candidate(&tokens, " extra").is_err());
         // control chars are dropped, not searched or displayed
-        assert_eq!(search_candidate("ab", "\u{1b}[31m\nc").unwrap(), "ab[31mc");
-        assert!(!search_within_caps(&"x".repeat(SEARCH_MAX_BYTES + 1)));
+        assert_eq!(
+            search_candidate("ab", "\u{1b}[31m\nc").unwrap(),
+            "ab [31m c"
+        );
+        assert!(!search_within_caps(&"x".repeat(SEARCH_MAX_CHARS + 1)));
     }
 
     #[test]

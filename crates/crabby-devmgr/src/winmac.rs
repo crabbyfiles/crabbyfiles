@@ -138,6 +138,9 @@ fn slug_or_hash(s: &str) -> String {
 /// while "MAC Address", "Serial Number", "Hardware UUID",
 /// "Provisioning UDID", "IMEI", "ESN" are redacted.
 fn sensitive_key(key: &str) -> bool {
+    if crate::is_sensitive_property(key) {
+        return true;
+    }
     let flat: String = key
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
@@ -145,13 +148,17 @@ fn sensitive_key(key: &str) -> bool {
         .collect();
     flat.contains("serial")
         || flat.contains("macaddress")
+        || flat.contains("bluetoothmac")
+        || flat.contains("devicemac")
         || flat.contains("uuid")
         || flat.contains("guid")
         || flat.contains("udid")
         || flat.contains("imei")
+        || flat.contains("meid")
         || flat.contains("esn")
+        || flat.contains("uniqueid")
         || flat.ends_with("address")
-        || matches!(flat.as_str(), "mac" | "bssid" | "wwn")
+        || matches!(flat.as_str(), "mac" | "sn" | "bssid" | "wwn")
 }
 
 /// Sanitize + cap a Windows registry field; empty becomes `None`.
@@ -234,6 +241,21 @@ fn profiler_status(props: &[(String, String)], truncated: bool) -> Status {
             return Status::Unknown;
         }
     }
+    // Negative presence rows are not Working evidence.
+    for key in ["Mounted", "Enabled", "Present"] {
+        let vals: Vec<&str> = props
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.trim())
+            .collect();
+        if vals.len() > 1
+            || vals
+                .first()
+                .is_some_and(|v| v.eq_ignore_ascii_case("no") || v.eq_ignore_ascii_case("false"))
+        {
+            return Status::Unknown;
+        }
+    }
     if let Some(v) = statuses.first() {
         let ok = [
             "connected",
@@ -307,11 +329,39 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
         // blocked frame so following properties are dropped, not
         // attached to the previous device.
         if raw.len() > 4096 || raw.contains('\r') || line.starts_with('\t') {
-            if entry_shaped && category.is_some() && (indent >= 4 || line.starts_with('\t')) {
-                push_blocked(&mut stack, indent.max(4));
-            } else if indent < 4 && !line.starts_with('\t') {
+            // A malformed status row poisons its parent entry.
+            let status_key = trimmed
+                .split(':')
+                .next()
+                .map(|k| k.trim())
+                .is_some_and(|k| {
+                    ["Connected", "Status", "Mounted", "Enabled", "Present"]
+                        .iter()
+                        .any(|w| k.eq_ignore_ascii_case(w))
+                });
+            if status_key {
+                if let Some(frame) = stack
+                    .iter()
+                    .rev()
+                    .find(|f| f.entry.is_some() && f.indent < indent.max(4))
+                {
+                    if let Some(idx) = frame.entry {
+                        entries[idx].truncated = true;
+                    }
+                }
+            }
+            let malformed_section = indent < 4
+                && (!line.starts_with('\t')
+                    || trimmed
+                        .strip_suffix(':')
+                        .map(|h| h.trim())
+                        .is_some_and(|h| profiler_section(h).is_some()));
+            if malformed_section {
+                // Malformed section header invalidates the section.
                 category = None;
                 stack.clear();
+            } else if entry_shaped && category.is_some() {
+                push_blocked(&mut stack, indent.max(4));
             }
             continue;
         }
@@ -331,12 +381,48 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
             continue;
         };
         if indent % 2 != 0 || line.starts_with(|c: char| c.is_whitespace()) {
+            let status_key = trimmed
+                .split(':')
+                .next()
+                .map(|k| k.trim())
+                .is_some_and(|k| {
+                    ["Connected", "Status", "Mounted", "Enabled", "Present"]
+                        .iter()
+                        .any(|w| k.eq_ignore_ascii_case(w))
+                });
+            if status_key {
+                if let Some(frame) = stack
+                    .iter()
+                    .rev()
+                    .find(|f| f.entry.is_some() && f.indent < indent)
+                {
+                    if let Some(idx) = frame.entry {
+                        entries[idx].truncated = true;
+                    }
+                }
+            }
             if entry_shaped {
                 push_blocked(&mut stack, indent);
             }
             continue;
         }
         if let Some(name) = line.strip_suffix(':') {
+            if ["Connected", "Status", "Mounted", "Enabled", "Present"]
+                .iter()
+                .any(|w| name.trim().eq_ignore_ascii_case(w))
+            {
+                if let Some(frame) = stack
+                    .iter()
+                    .rev()
+                    .find(|f| f.entry.is_some() && f.indent < indent)
+                {
+                    if let Some(idx) = frame.entry {
+                        entries[idx].truncated = true;
+                    }
+                }
+                push_blocked(&mut stack, indent);
+                continue;
+            }
             // A sibling/ancestor entry closes the open subtree.
             while stack.last().is_some_and(|f| f.indent >= indent) {
                 stack.pop();
@@ -374,19 +460,32 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
             }
             continue;
         }
-        if let Some((key, value)) = line.split_once(": ") {
-            if !(clean(key) && !key.contains(':') && clean(value))
-                && (key.trim().eq_ignore_ascii_case("Connected")
-                    || key.trim().eq_ignore_ascii_case("Status"))
+        // Status rows in any spelling (`Connected:No`,
+        // `Connected:\tNo`) that are not canonical poison the
+        // parent entry instead of dropping into Working.
+        {
+            let raw_key = line.split(':').next().unwrap_or("").trim();
+            let canonical = line
+                .split_once(": ")
+                .is_some_and(|(k, v)| clean(k) && clean(v));
+            if !canonical
+                && ["Connected", "Status", "Mounted", "Enabled", "Present"]
+                    .iter()
+                    .any(|w| raw_key.eq_ignore_ascii_case(w))
             {
-                // A malformed status row must poison the entry,
-                // not be dropped into a confident Working.
-                if let Some(frame) = stack.last() {
+                if let Some(frame) = stack
+                    .iter()
+                    .rev()
+                    .find(|f| f.entry.is_some() && f.indent < indent)
+                {
                     if let Some(idx) = frame.entry {
                         entries[idx].truncated = true;
                     }
                 }
+                continue;
             }
+        }
+        if let Some((key, value)) = line.split_once(": ") {
             if clean(key) && !key.contains(':') && clean(value) {
                 // A property closes entries at or below its own
                 // indent, then binds only to the open entry
@@ -417,20 +516,35 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
         // (e.g. "USB Device Tree:") are structure, not devices.
         let generic = matches!(
             entry.name.as_str(),
-            "USB Device Tree" | "Device Tree" | "Volumes" | "Controllers"
+            "USB Device Tree"
+                | "Device Tree"
+                | "Volumes"
+                | "Controllers"
+                | "Devices"
+                | "Hubs"
+                | "Ports"
+                | "Interfaces"
         );
         if generic && entry.props.is_empty() {
             continue;
         }
         // Duplicate keys poison the key: neither copy is identity.
         let get = |k: &str| {
-            let mut hits = entry.props.iter().filter(|(key, _)| key == k);
+            let mut hits = entry
+                .props
+                .iter()
+                .filter(|(key, _)| key.eq_ignore_ascii_case(k));
             match (hits.next(), hits.next()) {
                 (Some((_, v)), None) => Some(v.clone()),
                 _ => None,
             }
         };
-        let present = |k: &str| entry.props.iter().any(|(key, _)| key == k);
+        let present = |k: &str| {
+            entry
+                .props
+                .iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case(k))
+        };
         // Sensitive values must not leak back through derived
         // name/location/manufacturer/driver fields.
         let sensitive_values: Vec<String> = entry
@@ -440,9 +554,18 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
             .map(|(_, v)| v.clone())
             .collect();
         let leaks = |s: &str| {
+            // Separator-transformed respellings leak too:
+            // compare alphanumeric-normalized forms.
+            let norm = |t: &str| -> String {
+                t.chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect()
+            };
+            let ns = norm(s);
             sensitive_values.iter().any(|v| {
-                s.eq_ignore_ascii_case(v)
-                    || (v.len() >= 4 && s.to_ascii_lowercase().contains(&v.to_ascii_lowercase()))
+                let nv = norm(v);
+                s.eq_ignore_ascii_case(v) || (nv.len() >= 4 && ns.contains(&nv))
             })
         };
         let status = profiler_status(&entry.props, entry.truncated || truncated);
@@ -608,13 +731,25 @@ pub(crate) fn enumerate_macos() -> Vec<Device> {
             "SPCameraDataType",
             "SPThunderboltDataType",
             "SPPrintersDataType",
+            "SPEthernetDataType",
+            "SPAirPortDataType",
+            "SPDiscBurningDataType",
+            "SPPciDataType",
+            "SPMemoryDataType",
         ],
         std::time::Duration::from_secs(30),
         8 * 1024 * 1024,
     );
     match out {
         Ok(o) if o.success() && !o.truncated => match std::str::from_utf8(&o.stdout) {
-            Ok(text) => parse_system_profiler(text),
+            Ok(text) => {
+                let devices = parse_system_profiler(text);
+                if devices.is_empty() {
+                    vec![enumeration_failed_device()]
+                } else {
+                    devices
+                }
+            }
             Err(_) => vec![enumeration_failed_device()],
         },
         // Failure/partial output is an Unknown placeholder, never
@@ -795,52 +930,69 @@ fn device_property(
     data: &mut ffi::SpDevInfoData,
     property: u32,
 ) -> Option<String> {
-    let mut required: u32 = 0;
-    unsafe {
-        ffi::SetupDiGetDeviceRegistryPropertyW(
-            set.0,
-            data,
-            property,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            0,
-            &mut required,
-        );
+    // Retry once when the property grows between sizing and read;
+    // validate the registry type and decode exactly (a binary or
+    // unpaired-surrogate value is absence, not a spoofed field).
+    for _ in 0..2 {
+        let mut required: u32 = 0;
+        let mut reg_type: u32 = 0;
+        unsafe {
+            ffi::SetupDiGetDeviceRegistryPropertyW(
+                set.0,
+                data,
+                property,
+                &mut reg_type,
+                std::ptr::null_mut(),
+                0,
+                &mut required,
+            );
+        }
+        if required == 0 || required > 65_536 || required % 2 != 0 {
+            return None;
+        }
+        // REG_SZ / REG_EXPAND_SZ / REG_MULTI_SZ only.
+        if !matches!(reg_type, 1 | 2 | 7) {
+            return None;
+        }
+        let mut buf = vec![0u8; required as usize];
+        let mut got = required;
+        let ok = unsafe {
+            ffi::SetupDiGetDeviceRegistryPropertyW(
+                set.0,
+                data,
+                property,
+                &mut reg_type,
+                buf.as_mut_ptr(),
+                required,
+                &mut got,
+            )
+        };
+        if ok == 0 {
+            if last_error() == 122 {
+                continue; // ERROR_INSUFFICIENT_BUFFER: grew, retry
+            }
+            return None;
+        }
+        if !matches!(reg_type, 1 | 2 | 7) || got % 2 != 0 || got as usize > buf.len() {
+            return None;
+        }
+        buf.truncate(got as usize);
+        let wide: Vec<u16> = buf
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let mut parts: Vec<String> = Vec::new();
+        for p in wide.split(|&c| c == 0).filter(|p| !p.is_empty()) {
+            parts.push(String::from_utf16(p).ok()?);
+        }
+        return if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("; "))
+        };
     }
-    if required == 0 || required > 65_536 {
-        return None;
-    }
-    let mut buf = vec![0u8; required as usize];
-    let ok = unsafe {
-        ffi::SetupDiGetDeviceRegistryPropertyW(
-            set.0,
-            data,
-            property,
-            std::ptr::null_mut(),
-            buf.as_mut_ptr(),
-            required,
-            &mut required,
-        )
-    };
-    if ok == 0 {
-        return None;
-    }
-    let wide: Vec<u16> = buf
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .collect();
-    let parts: Vec<String> = wide
-        .split(|&c| c == 0)
-        .filter(|p| !p.is_empty())
-        .map(|p| String::from_utf16_lossy(p))
-        .collect();
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("; "))
-    }
+    None
 }
-
 #[cfg(windows)]
 fn device_instance_id(set: &DevInfoSet, data: &mut ffi::SpDevInfoData) -> Option<String> {
     let mut required: u32 = 0;
@@ -865,19 +1017,49 @@ fn device_instance_id(set: &DevInfoSet, data: &mut ffi::SpDevInfoData) -> Option
 
 #[cfg(windows)]
 pub(crate) fn enumerate_windows() -> Vec<Device> {
-    let Ok(set) = open_dev_info_set() else {
-        return Vec::new();
+    fn incomplete(reason: &str) -> Device {
+        Device {
+            id: "win:enumeration-incomplete".into(),
+            name: "Enumeration incomplete".into(),
+            category: Category::System,
+            status: Status::Unknown,
+            manufacturer: None,
+            driver: None,
+            bus: "windows".into(),
+            location: "SetupAPI".into(),
+            sysfs_path: None,
+            properties: vec![("Error".into(), reason.into())],
+        }
+    }
+    let set = match open_dev_info_set() {
+        Ok(s) => s,
+        Err(e) => return vec![incomplete(&e)],
     };
     let mut devices = Vec::new();
-    // Cap: a pathological driver store should not hang the UI.
+    let mut incomplete_reason: Option<String> = None;
+    // Cap: a pathological driver store should not hang the UI;
+    // hitting it (or any failure/skip) is surfaced, never a
+    // confident complete inventory.
     for index in 0..4096u32 {
         let mut data = ffi::SpDevInfoData::new();
         if unsafe { ffi::SetupDiEnumDeviceInfo(set.0, index, &mut data) } == 0 {
-            break; // ERROR_NO_MORE_ITEMS or a real failure: stop either way
+            let err = last_error();
+            if err != 259 {
+                // ERROR_NO_MORE_ITEMS is the only clean end.
+                incomplete_reason = Some(format!(
+                    "SetupDiEnumDeviceInfo failed at index {index} (Win32 error {err})"
+                ));
+            }
+            break;
+        }
+        if index == 4095 {
+            incomplete_reason = Some("device enumeration capped at 4096 devices".into());
         }
         let Some(instance) = device_instance_id(&set, &mut data).filter(|i| valid_instance_id(i))
         else {
-            continue; // no round-trippable identity: never mint an actionable fallback id
+            incomplete_reason =
+                Some("some devices had no round-trippable instance id and were skipped".into());
+            continue;
         };
         // Registry strings are untrusted: sanitize + cap every
         // field before it reaches a Device.
@@ -946,6 +1128,9 @@ pub(crate) fn enumerate_windows() -> Vec<Device> {
             properties,
         });
     }
+    if let Some(reason) = incomplete_reason {
+        devices.push(incomplete(&reason));
+    }
     devices
 }
 
@@ -981,9 +1166,17 @@ pub(crate) fn execute_windows(
     let set = open_dev_info_set().map_err(ActionError::Failed)?;
     // Re-find the devnode by instance id in a fresh device info set.
     let mut found: Option<ffi::SpDevInfoData> = None;
-    for index in 0..4096u32 {
+    let mut scanned_all = false;
+    for index in 0..65_536u32 {
         let mut data = ffi::SpDevInfoData::new();
         if unsafe { ffi::SetupDiEnumDeviceInfo(set.0, index, &mut data) } == 0 {
+            let err = last_error();
+            if err != 259 {
+                return Err(ActionError::Failed(format!(
+                    "SetupDiEnumDeviceInfo failed at index {index} (Win32 error {err}); refusing to act on a partial scan"
+                )));
+            }
+            scanned_all = true;
             break;
         }
         if device_instance_id(&set, &mut data).as_deref() == Some(instance) {
@@ -994,7 +1187,35 @@ pub(crate) fn execute_windows(
             found = Some(data);
         }
     }
+    if !scanned_all {
+        return Err(ActionError::Failed(
+            "device scan capped before proving the instance id unique; refusing to act".into(),
+        ));
+    }
     let mut data = found.ok_or_else(|| ActionError::NotFound(instance.to_string()))?;
+    // Re-verify identity fields against the confirmed record: a
+    // replacement reusing the instance id must not receive it.
+    {
+        let class = device_property(&set, &mut data, ffi::SPDRP_CLASS)
+            .and_then(|v| win_field(&v, 128))
+            .unwrap_or_default();
+        let friendly = device_property(&set, &mut data, ffi::SPDRP_FRIENDLYNAME)
+            .and_then(|v| win_field(&v, 256));
+        let desc = device_property(&set, &mut data, ffi::SPDRP_DEVICEDESC)
+            .and_then(|v| win_field(&v, 256));
+        let name = friendly.or(desc).unwrap_or_else(|| "Unknown device".into());
+        let location = device_property(&set, &mut data, ffi::SPDRP_LOCATION_INFORMATION)
+            .and_then(|v| win_field(&v, 256))
+            .unwrap_or_default();
+        if name != device.name
+            || windows_class_to_category(&class) != device.category
+            || location != device.location
+        {
+            return Err(ActionError::NotApplicable(
+                "device identity changed since enumeration; refresh and confirm again".into(),
+            ));
+        }
+    }
     let (function, params_ok) = match action {
         Action::Enable | Action::Disable => {
             let params = ffi::SpPropChangeParams {

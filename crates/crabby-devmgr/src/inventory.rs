@@ -48,17 +48,31 @@ fn clean(s: &str) -> String {
     crate::sanitize_untrusted(s, 256)
 }
 
-fn opt_label(v: &Option<String>) -> String {
-    v.as_deref().map(clean).unwrap_or_else(|| "(none)".into())
-}
-
 /// Field-by-field changes between two copies of one device,
 /// including bus/location/sysfs_path and the full property set.
 /// Interpolated values are sanitized + capped.
 fn device_changes(prev: &Device, d: &Device) -> Vec<String> {
+    // Every interpolated value is serial-redacted against both
+    // records' ids (a name/location quoting the instance serial
+    // must not leak through the diff).
+    let clean_r = |s: &str| {
+        clean(&redact_win_field(
+            &d.id,
+            &redact_win_field(&prev.id, &clean(s)),
+        ))
+    };
+    let opt_r = |v: &Option<String>| {
+        v.as_deref()
+            .map(|s| clean_r(s))
+            .unwrap_or_else(|| "(none)".into())
+    };
     let mut changes = Vec::new();
     if prev.name != d.name {
-        changes.push(format!("name: {} -> {}", clean(&prev.name), clean(&d.name)));
+        changes.push(format!(
+            "name: {} -> {}",
+            clean_r(&prev.name),
+            clean_r(&d.name)
+        ));
     }
     if prev.status != d.status {
         changes.push(format!(
@@ -70,15 +84,15 @@ fn device_changes(prev: &Device, d: &Device) -> Vec<String> {
     if prev.driver != d.driver {
         changes.push(format!(
             "driver: {} -> {}",
-            opt_label(&prev.driver),
-            opt_label(&d.driver)
+            opt_r(&prev.driver),
+            opt_r(&d.driver)
         ));
     }
     if prev.manufacturer != d.manufacturer {
         changes.push(format!(
             "manufacturer: {} -> {}",
-            opt_label(&prev.manufacturer),
-            opt_label(&d.manufacturer)
+            opt_r(&prev.manufacturer),
+            opt_r(&d.manufacturer)
         ));
     }
     if prev.category != d.category {
@@ -89,20 +103,24 @@ fn device_changes(prev: &Device, d: &Device) -> Vec<String> {
         ));
     }
     if prev.bus != d.bus {
-        changes.push(format!("bus: {} -> {}", clean(&prev.bus), clean(&d.bus)));
+        changes.push(format!(
+            "bus: {} -> {}",
+            clean_r(&prev.bus),
+            clean_r(&d.bus)
+        ));
     }
     if prev.location != d.location {
         changes.push(format!(
             "location: {} -> {}",
-            clean(&prev.location),
-            clean(&d.location)
+            clean_r(&prev.location),
+            clean_r(&d.location)
         ));
     }
     if prev.sysfs_path != d.sysfs_path {
         changes.push(format!(
             "sysfs_path: {} -> {}",
-            opt_label(&prev.sysfs_path),
-            opt_label(&d.sysfs_path)
+            opt_r(&prev.sysfs_path),
+            opt_r(&d.sysfs_path)
         ));
     }
     // Full property comparison as key -> sorted values (duplicate
@@ -126,14 +144,15 @@ fn device_changes(prev: &Device, d: &Device) -> Vec<String> {
     let mut keys: Vec<&str> = pm.keys().chain(nm.keys()).copied().collect();
     keys.sort();
     keys.dedup();
-    for key in keys {
+    let key_count = keys.len();
+    for (ki, key) in keys.into_iter().enumerate() {
         let (a, b) = (pm.get(key), nm.get(key));
         if a != b {
             let show = |vs: Option<&Vec<&str>>| match vs {
                 None => "(none)".to_string(),
                 Some(_) if crate::is_sensitive_property(key) => "[redacted]".to_string(),
                 Some(vs) => {
-                    let mut shown: Vec<String> = vs.iter().take(4).map(|v| clean(v)).collect();
+                    let mut shown: Vec<String> = vs.iter().take(4).map(|v| clean_r(v)).collect();
                     if vs.len() > 4 {
                         shown.push(format!("(+{} more)", vs.len() - 4));
                     }
@@ -142,12 +161,12 @@ fn device_changes(prev: &Device, d: &Device) -> Vec<String> {
             };
             changes.push(format!(
                 "property {}: {} -> {}",
-                clean(key),
+                clean_r(key),
                 show(a),
                 show(b)
             ));
         }
-        if changes.len() >= 64 {
+        if changes.len() >= 64 && ki + 1 < key_count {
             changes.push("[further changes truncated]".into());
             break;
         }
@@ -160,13 +179,25 @@ fn device_changes(prev: &Device, d: &Device) -> Vec<String> {
 /// entries and a `copies: X -> Y` change, and copies are compared
 /// pairwise so a changed second copy is not invisible.
 pub fn diff_inventories(before: &[Device], after: &[Device]) -> InventoryDiff {
-    let mut old: BTreeMap<&str, Vec<&Device>> = BTreeMap::new();
-    for d in before {
-        old.entry(d.id.as_str()).or_default().push(d);
+    // Empty ids carry no identity: each such record is its own
+    // added/removed entry, never grouped as copies of one device.
+    let mut old: BTreeMap<String, Vec<&Device>> = BTreeMap::new();
+    for (i, d) in before.iter().enumerate() {
+        let key = if d.id.is_empty() {
+            format!("\u{0}empty-old-{i}")
+        } else {
+            d.id.clone()
+        };
+        old.entry(key).or_default().push(d);
     }
-    let mut new: BTreeMap<&str, Vec<&Device>> = BTreeMap::new();
-    for d in after {
-        new.entry(d.id.as_str()).or_default().push(d);
+    let mut new: BTreeMap<String, Vec<&Device>> = BTreeMap::new();
+    for (i, d) in after.iter().enumerate() {
+        let key = if d.id.is_empty() {
+            format!("\u{0}empty-new-{i}")
+        } else {
+            d.id.clone()
+        };
+        new.entry(key).or_default().push(d);
     }
     let label = |d: &Device| {
         format!(
@@ -256,7 +287,13 @@ fn normalize_path(s: &str) -> String {
         match comp {
             "" | "." => {}
             ".." => {
-                parts.pop();
+                // Relative paths keep leading `..`: `../shared`
+                // is not `shared`.
+                if parts.last().is_some_and(|p| *p != "..") {
+                    parts.pop();
+                } else if !absolute {
+                    parts.push("..");
+                }
             }
             c => parts.push(c),
         }
@@ -289,69 +326,79 @@ pub fn find_duplicates(devices: &[Device]) -> Vec<DuplicateGroup> {
     for (id, n) in by_id {
         if n > 1 {
             out.push(DuplicateGroup {
-                reason: format!("device id {} enumerated {n} times", clean(id)),
+                reason: format!(
+                    "device id {} enumerated {n} times",
+                    clean(&redact_win_field(id, id))
+                ),
                 device_ids: vec![clean(&redact_win_field(id, id))],
             });
         }
     }
-    let mut by_path: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // Uniqueness is judged on raw ids: two win devices differing
+    // only in serial redact to the same display id but are still
+    // two claimants.
+    let mut by_path: BTreeMap<String, Vec<&Device>> = BTreeMap::new();
     for d in devices {
         if let Some(p) = d.sysfs_path.as_deref() {
             let p = normalize_path(p);
             if !p.is_empty() {
-                by_path
-                    .entry(p)
-                    .or_default()
-                    .push(clean(&redact_win_field(&d.id, &d.id)));
+                by_path.entry(p).or_default().push(d);
             }
         }
     }
-    for (path, ids) in by_path {
-        let mut unique = ids;
-        unique.sort();
-        unique.dedup();
-        if unique.len() > 1 {
+    for (path, claimants) in by_path {
+        let mut raw: Vec<&str> = claimants.iter().map(|d| d.id.as_str()).collect();
+        raw.sort();
+        raw.dedup();
+        if raw.len() > 1 {
             out.push(DuplicateGroup {
                 reason: format!(
-                    "same sysfs path {} claimed by multiple devices",
-                    clean(&path)
+                    "same sysfs path {} claimed by {} devices",
+                    clean(&path),
+                    raw.len()
                 ),
-                device_ids: unique,
+                device_ids: claimants
+                    .iter()
+                    .map(|d| clean(&redact_win_field(&d.id, &d.id)))
+                    .collect(),
             });
         }
     }
     // (name, category, bus, location, sysfs_path), all normalized.
-    let mut by_name: BTreeMap<(String, Category, String, String, String), Vec<String>> =
+    let mut by_name: BTreeMap<(String, Category, String, String, String), Vec<&Device>> =
         BTreeMap::new();
     for d in devices {
         let name = normalize(&d.name);
         let bus = normalize(&d.bus);
-        if name.is_empty() || bus.is_empty() {
+        let location = normalize(&d.location);
+        let path = d
+            .sysfs_path
+            .as_deref()
+            .map(normalize_path)
+            .unwrap_or_default();
+        // Unknown location+path carries no identity: identical
+        // keyboards with no location are not duplicates.
+        if name.is_empty() || bus.is_empty() || (location.is_empty() && path.is_empty()) {
             continue;
         }
         by_name
-            .entry((
-                name,
-                d.category,
-                bus,
-                normalize(&d.location),
-                d.sysfs_path
-                    .as_deref()
-                    .map(normalize_path)
-                    .unwrap_or_default(),
-            ))
+            .entry((name, d.category, bus, location, path))
             .or_default()
-            .push(clean(&redact_win_field(&d.id, &d.id)));
+            .push(d);
     }
-    for ((name, category, bus, location, _path), ids) in by_name {
-        let mut unique = ids;
-        unique.sort();
-        unique.dedup();
-        if unique.len() > 1 {
+    for ((name, category, bus, location, _path), claimants) in by_name {
+        let mut raw: Vec<&str> = claimants.iter().map(|d| d.id.as_str()).collect();
+        raw.sort();
+        raw.dedup();
+        let unique: Vec<String> = claimants
+            .iter()
+            .map(|d| clean(&redact_win_field(&d.id, &d.id)))
+            .collect();
+        if raw.len() > 1 {
             out.push(DuplicateGroup {
                 reason: format!(
                     "{} devices named {:?} in {} on bus {}{}",
-                    unique.len(),
+                    raw.len(),
                     clean(&name),
                     category.label(),
                     clean(&bus),
@@ -538,7 +585,8 @@ pub fn stale_drivers(
                 let values: Vec<&str> = d
                     .properties
                     .iter()
-                    .filter(|(k, _)| k == key)
+                    .take(1024)
+                    .filter(|(k, _)| k.eq_ignore_ascii_case(key))
                     .map(|(_, v)| v.as_str())
                     .collect();
                 if values.len() > 1 {
@@ -824,33 +872,24 @@ pub(crate) fn export_field(s: &str) -> String {
 /// The instance-serial segment of a `win:` id (after the last
 /// backslash; the whole remainder when there is none).
 pub(crate) fn win_serial_segment(id: &str) -> Option<&str> {
-    let rest = id.strip_prefix("win:")?;
+    let rest = if id.len() >= 4 && id.is_char_boundary(4) && id[..4].eq_ignore_ascii_case("win:") {
+        &id[4..]
+    } else {
+        return None;
+    };
     // Last non-empty segment: a trailing backslash must not make
     // the serial invisible to redaction.
     rest.rsplit('\\').find(|seg| !seg.is_empty())
 }
 
-/// Case-insensitive substring replacement (ASCII fold; serials are
-/// ASCII in practice, and a case variant must not leak).
-fn replace_ci(field: &str, needle: &str) -> String {
-    let (hay, ndl) = (field.to_ascii_lowercase(), needle.to_ascii_lowercase());
-    let mut out = String::with_capacity(field.len());
-    let mut rest = field;
-    let mut rest_lower = hay.as_str();
-    while let Some(pos) = rest_lower.find(&ndl) {
-        out.push_str(&rest[..pos]);
-        out.push_str("[redacted]");
-        rest = &rest[pos + needle.len()..];
-        rest_lower = &rest_lower[pos + needle.len()..];
-    }
-    out.push_str(rest);
-    out
-}
-
 /// Redact the win: instance serial from an exported id/name/field:
 /// the id's last segment becomes `[redacted]`, and any occurrence
 /// of that segment in other fields (a name that fell back to the
-/// instance id, a location quoting it) is replaced too.
+/// instance id, a location quoting it) is replaced too. Matching
+/// is alphanumeric-normalized, so format chars or separator
+/// respellings (`SECRET\u{200b}123`, `SECRET 123`, `AA-BB-..` for
+/// `aa:bb:..`) cannot slip the serial past, and a partial serial
+/// left at a truncation boundary is redacted too.
 pub(crate) fn redact_win_field(device_id: &str, field: &str) -> String {
     let Some(seg) = win_serial_segment(device_id) else {
         return field.to_string();
@@ -862,36 +901,93 @@ pub(crate) fn redact_win_field(device_id: &str, field: &str) -> String {
             None => "win:[redacted]".into(),
         };
     }
-    if field.eq_ignore_ascii_case(seg) {
-        return "[redacted]".into();
+    // Normalized (alphanumeric, lowercase) needle + field, with a
+    // map back to original byte spans.
+    let needle: Vec<char> = seg
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if needle.is_empty() {
+        return field.to_string();
     }
-    if seg.len() >= 4 {
-        return replace_ci(field, seg);
-    }
-    // Short serials: redact only as a standalone token, so a
-    // 2-3 char segment does not mangle unrelated words.
-    let mut out = String::with_capacity(field.len());
-    let mut token = String::new();
-    let flush = |token: &mut String, out: &mut String| {
-        if token.eq_ignore_ascii_case(seg) {
-            out.push_str("[redacted]");
+    if needle.len() > 512 {
+        // A crafted mega-serial: never scan/copy it per field.
+        return if field.is_empty() {
+            String::new()
         } else {
-            out.push_str(token);
-        }
-        token.clear();
-    };
-    for c in field.chars() {
+            "[redacted]".into()
+        };
+    }
+    let mut norm: Vec<char> = Vec::new();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for (i, c) in field.char_indices() {
         if c.is_ascii_alphanumeric() {
-            token.push(c);
-        } else {
-            flush(&mut token, &mut out);
-            out.push(c);
+            norm.push(c.to_ascii_lowercase());
+            spans.push((i, i + c.len_utf8()));
         }
     }
-    flush(&mut token, &mut out);
+    // Collect normalized match ranges (full, plus partial at the
+    // field boundaries from truncation).
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    if norm.len() >= needle.len() {
+        let mut i = 0;
+        while i + needle.len() <= norm.len() {
+            if norm[i..i + needle.len()] == needle[..] {
+                // Short serials only as a standalone token in the
+                // original text, so they do not mangle words.
+                let standalone = needle.len() >= 4 || {
+                    let (s, e) = (spans[i].0, spans[i + needle.len() - 1].1);
+                    let before_ok = field[..s]
+                        .chars()
+                        .next_back()
+                        .is_none_or(|c| !c.is_ascii_alphanumeric());
+                    let after_ok = field[e..]
+                        .chars()
+                        .next()
+                        .is_none_or(|c| !c.is_ascii_alphanumeric());
+                    before_ok && after_ok
+                };
+                if standalone {
+                    ranges.push((i, i + needle.len()));
+                    i += needle.len();
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+    if ranges.is_empty() && needle.len() >= 4 {
+        // Truncation straddle: field ends with a >=4-char prefix of
+        // the serial, or starts with a >=4-char suffix of it.
+        let max_partial = needle.len().saturating_sub(1).min(norm.len());
+        for k in (4..=max_partial).rev() {
+            if norm[norm.len() - k..] == needle[..k] {
+                ranges.push((norm.len() - k, norm.len()));
+                break;
+            }
+            if norm[..k] == needle[needle.len() - k..] {
+                ranges.push((0, k));
+                break;
+            }
+        }
+    }
+    if ranges.is_empty() {
+        return field.to_string();
+    }
+    let mut out = String::with_capacity(field.len());
+    let mut cursor = 0usize;
+    for (a, b) in ranges {
+        let (s, e) = (spans[a].0, spans[b - 1].1);
+        if s > cursor {
+            out.push_str(&field[cursor..s]);
+        }
+        out.push_str("[redacted]");
+        cursor = e;
+    }
+    out.push_str(&field[cursor..]);
     out
 }
-
 fn csv_cell(s: &str) -> String {
     // Strip control/bidi/format chars first: they spoof identity
     // in a spreadsheet and importers strip them before deciding a
