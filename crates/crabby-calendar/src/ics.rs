@@ -1711,7 +1711,13 @@ fn valid_mailto_address(addr: &str) -> bool {
 
 fn strip_mailto(value: &str) -> &str {
     let value = value.trim();
-    if value.len() >= 7 && value[..7].eq_ignore_ascii_case("mailto:") {
+    // `get(..7)`, not `value[..7]`: a non-ASCII value (e.g. an
+    // ATTENDEE of `éééé`, 8 bytes) has no char boundary at byte
+    // 7 and slicing there panics on untrusted input.
+    if value
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("mailto:"))
+    {
         value[7..].trim()
     } else {
         value
@@ -1765,7 +1771,46 @@ fn build_event(
     let start = decode_time_prop(start_prop, definitions, warnings)?;
 
     let end = if let Some(end_prop) = get("DTEND") {
-        decode_time_prop(end_prop, definitions, warnings)?.wall
+        let decoded = decode_time_prop(end_prop, definitions, warnings)?;
+        if decoded.date_only != start.date_only {
+            // RFC 5545: DTEND's value type must match DTSTART's.
+            // The model keeps one frame (all-day date or zoned
+            // date-time), so the mismatched half — a time of day
+            // on an all-day event, or a bare date's implied
+            // midnight — cannot round-trip; say so instead of
+            // silently dropping it on export.
+            warnings.push(format!(
+                "line {}: DTEND type does not match DTSTART type ({} DTSTART, {} DTEND); imported as written, the mismatched part will not round-trip",
+                end_prop.line,
+                if start.date_only { "DATE" } else { "DATE-TIME" },
+                if decoded.date_only { "DATE" } else { "DATE-TIME" },
+            ));
+            decoded.wall
+        } else if start.date_only || decoded.zone.kind == TzKind::Floating {
+            // All-day dates are floating calendar days, and a
+            // floating DTEND is already read as wall time in the
+            // event's frame (the EXDATE/RDATE convention).
+            decoded.wall
+        } else {
+            // A zoned DTEND names an instant, but the model
+            // stores `end` as wall time in the DTSTART zone:
+            // convert into that frame (DTSTART;TZID=America/
+            // New_York:...T090000 with DTEND:...T150000Z ends
+            // 10:00 New York, not 15:00). When the frames cannot
+            // be related (floating/unresolved DTSTART, or an
+            // unresolved DTEND zone) keep the wall time as
+            // written and warn, never silently shift it.
+            match absolute_trigger_wall(decoded.wall, &decoded.zone, &start.zone) {
+                Some(wall) => wall,
+                None => {
+                    warnings.push(format!(
+                        "line {}: DTEND zone {:?} cannot be related to DTSTART zone {:?}; end imported as written wall time",
+                        end_prop.line, decoded.zone.id, start.zone.id
+                    ));
+                    decoded.wall
+                }
+            }
+        }
     } else if let Some(dur_prop) = get("DURATION") {
         let secs = parse_ics_duration(&dur_prop.value)
             .ok_or_else(|| err(dur_prop.line, format!("bad DURATION {:?}", dur_prop.value)))?;
@@ -1884,10 +1929,14 @@ fn build_event(
     }
     if let Some(p) = get("URL") {
         let url = p.value.trim();
+        // Boundary-safe prefix check: `url[..prefix.len()]`
+        // panics when a non-ASCII URL (e.g. `éééé`) has no char
+        // boundary at the prefix length.
         let scheme_ok = ["https://", "http://", "webcal://", "mailto:"]
             .iter()
             .any(|prefix| {
-                url.len() >= prefix.len() && url[..prefix.len()].eq_ignore_ascii_case(prefix)
+                url.get(..prefix.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
             });
         if scheme_ok
             && !url
@@ -2049,27 +2098,44 @@ fn build_event(
                 }
                 // RDATE can carry PERIOD values (start/end or
                 // start/duration); validate the whole period
-                // instead of silently taking the start.
+                // instead of silently taking the start. The model
+                // stores only the occurrence start (its length is
+                // the event's duration), so a period whose length
+                // differs from the event's loses its end/duration
+                // half — warn rather than drop it silently. A
+                // period exactly as long as the event loses
+                // nothing and needs no warning.
                 let item = match item.split_once('/') {
                     Some((period_start, period_rest)) => {
-                        let start_ok = parse_ics_datetime(period_start).is_some();
-                        let rest_ok = if period_rest.starts_with(['P', '-', '+']) {
-                            parse_ics_duration(period_rest).is_some_and(|secs| secs > 0)
+                        let start_parsed = parse_ics_datetime(period_start);
+                        let (rest_ok, period_seconds) = if period_rest.starts_with(['P', '-', '+'])
+                        {
+                            let secs = parse_ics_duration(period_rest);
+                            (secs.is_some_and(|s| s > 0), secs)
                         } else {
-                            match (
-                                parse_ics_datetime(period_start),
-                                parse_ics_datetime(period_rest),
-                            ) {
-                                (Some((start_dt, _, _)), Some((end_dt, _, _))) => end_dt > start_dt,
-                                _ => false,
+                            match (start_parsed, parse_ics_datetime(period_rest)) {
+                                (Some((start_dt, _, start_utc)), Some((end_dt, _, end_utc))) => (
+                                    end_dt > start_dt,
+                                    // Mixed UTC/floating ends have
+                                    // no honest wall length; leave
+                                    // it unknown so it warns below.
+                                    (start_utc == end_utc).then(|| start_dt.seconds_until(end_dt)),
+                                ),
+                                _ => (false, None),
                             }
                         };
-                        if name != "RDATE" || !start_ok || !rest_ok {
+                        if name != "RDATE" || start_parsed.is_none() || !rest_ok {
                             warnings.push(format!(
                                 "line {}: malformed {name} period {item:?}; skipped",
                                 p.line
                             ));
                             continue;
+                        }
+                        if period_seconds != Some(event.duration_seconds()) {
+                            warnings.push(format!(
+                                "line {}: RDATE period {item:?} end/duration is not represented; occurrence imported at its start with the event's duration",
+                                p.line
+                            ));
                         }
                         period_start
                     }
@@ -2298,15 +2364,16 @@ fn parse_trigger(
                     return None;
                 }
             };
-            let minutes_before = if related_end {
-                // Fire time = end + secs = start + duration + secs,
-                // so minutes_before = -(duration + secs) / 60.
-                // (TRIGGER;RELATED=END:-PT15M on a 1h event fires
-                // 45 min after start: minutes_before = -45.)
-                -(event.duration_seconds() + secs) / 60
+            // Fire time = start + offset_secs (for RELATED=END,
+            // end + secs = start + duration + secs, so
+            // TRIGGER;RELATED=END:-PT15M on a 1h event fires
+            // 45 min after start: minutes_before = -45).
+            let offset_secs = if related_end {
+                event.duration_seconds() + secs
             } else {
-                -secs / 60
+                secs
             };
+            let minutes_before = -offset_secs / 60;
             if minutes_before.abs() > crate::model::MAX_REMINDER_LEAD_MINUTES {
                 warnings.push(format!(
                     "line {}: TRIGGER lead of {minutes_before} minutes exceeds the {}-minute bound; reminder skipped",
@@ -2314,6 +2381,16 @@ fn parse_trigger(
                     crate::model::MAX_REMINDER_LEAD_MINUTES
                 ));
                 return None;
+            }
+            if offset_secs % 60 != 0 {
+                // The model stores whole minutes only, so a
+                // sub-minute trigger (-PT90S) truncates toward
+                // the start; warn instead of silently moving
+                // the firing time.
+                warnings.push(format!(
+                    "line {}: TRIGGER {:?} has sub-minute precision the model cannot represent; truncated to {minutes_before} minutes before start",
+                    trigger.line, trigger.value
+                ));
             }
             return Some(ReminderTrigger::Relative { minutes_before });
         }
@@ -2731,10 +2808,16 @@ fn write_ics_method(
     );
     // VTIMEZONE for every definition-carrying zone the exported
     // events (or their absolute reminders) reference, once per
-    // TZID, before the events that use them.
+    // TZID, before the events that use them. The RECURRENCE-ID
+    // zone counts too: an override whose series zone is UTC but
+    // whose RECURRENCE-ID carries a VTIMEZONE definition would
+    // otherwise export a TZID with no definition.
     let mut emitted: Vec<&str> = Vec::new();
     for event in events.iter().filter(|e| e.calendar_id == calendar.id) {
         let mut zones = vec![&event.timezone];
+        if event.recurrence_id.is_some() {
+            zones.push(&event.recurrence_id_timezone);
+        }
         for reminder in &event.reminders {
             if let ReminderTrigger::Absolute { timezone, .. } = &reminder.trigger {
                 zones.push(timezone);
@@ -6172,5 +6255,229 @@ mod hostile_reference_tests {
             )
             .iter()
             .all(|o| o.start.date.day == 22));
+    }
+
+    #[test]
+    fn non_ascii_attendee_organizer_and_url_do_not_panic() {
+        // `éééé` is 8 bytes with no char boundary at byte 7:
+        // the old `value[..7]` / `url[..prefix.len()]` prefix
+        // checks panicked on it.
+        let doc = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:u1\n\
+                   DTSTART:20261215T090000Z\nDTEND:20261215T100000Z\n\
+                   SUMMARY:X\nORGANIZER:éééé\nATTENDEE:éééé\n\
+                   ATTENDEE:MAILTO:a@example.com\nURL:éééé\n\
+                   END:VEVENT\nEND:VCALENDAR\n";
+        let imp = parse_ics(doc, "c", "Cal", "#000000").unwrap();
+        let event = &imp.events[0];
+        assert_eq!(event.organizer, "éééé");
+        assert!(event.attendees.contains(&"éééé".to_string()));
+        // The real mailto: prefix still strips, any case.
+        assert!(event.attendees.contains(&"a@example.com".to_string()));
+        assert!(event.url.is_empty());
+        assert!(
+            imp.warnings.iter().any(|w| w.contains("URL")),
+            "{:?}",
+            imp.warnings
+        );
+    }
+
+    #[test]
+    fn dtend_in_other_zone_converts_into_dtstart_zone() {
+        // 15:00Z is 10:00 in New York (EST in December): the
+        // stored end is wall time in the DTSTART zone.
+        let doc = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:u1\n\
+                   DTSTART;TZID=America/New_York:20261214T090000\n\
+                   DTEND:20261214T150000Z\nSUMMARY:X\n\
+                   END:VEVENT\nEND:VCALENDAR\n";
+        let imp = parse_ics(doc, "c", "Cal", "#000000").unwrap();
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+        assert_eq!(imp.events[0].end.iso(), "2026-12-14 10:00");
+        assert_eq!(imp.events[0].timezone.id, "America/New_York");
+
+        // Foreign TZID likewise: 15:00 London (GMT in December)
+        // is 10:00 New York.
+        let doc = doc.replace(
+            "DTEND:20261214T150000Z",
+            "DTEND;TZID=Europe/London:20261214T150000",
+        );
+        let imp = parse_ics(&doc, "c", "Cal", "#000000").unwrap();
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+        assert_eq!(imp.events[0].end.iso(), "2026-12-14 10:00");
+
+        // And the reverse: a UTC DTSTART stores the end as UTC
+        // wall time (10:00 New York = 15:00Z).
+        let doc = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:u1\n\
+                   DTSTART:20261214T140000Z\n\
+                   DTEND;TZID=America/New_York:20261214T100000\n\
+                   SUMMARY:X\nEND:VEVENT\nEND:VCALENDAR\n";
+        let imp = parse_ics(doc, "c", "Cal", "#000000").unwrap();
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+        assert_eq!(imp.events[0].end.iso(), "2026-12-14 15:00");
+    }
+
+    #[test]
+    fn dtend_unrelatable_zone_warns_and_keeps_wall_time() {
+        // Floating DTSTART + UTC DTEND: no honest conversion, so
+        // the end stays as written and the import says so.
+        let doc = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:u1\n\
+                   DTSTART:20261214T090000\nDTEND:20261214T150000Z\n\
+                   SUMMARY:X\nEND:VEVENT\nEND:VCALENDAR\n";
+        let imp = parse_ics(doc, "c", "Cal", "#000000").unwrap();
+        assert_eq!(imp.events[0].end.iso(), "2026-12-14 15:00");
+        assert!(
+            imp.warnings
+                .iter()
+                .any(|w| w.contains("DTEND zone") && w.contains("cannot be related")),
+            "{:?}",
+            imp.warnings
+        );
+
+        // Unresolved DTEND zone against a resolved DTSTART.
+        let doc = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:u1\n\
+                   DTSTART;TZID=America/New_York:20261214T090000\n\
+                   DTEND;TZID=Custom/Zone:20261214T150000\n\
+                   SUMMARY:X\nEND:VEVENT\nEND:VCALENDAR\n";
+        let imp = parse_ics(doc, "c", "Cal", "#000000").unwrap();
+        assert_eq!(imp.events[0].end.iso(), "2026-12-14 15:00");
+        assert!(
+            imp.warnings
+                .iter()
+                .any(|w| w.contains("DTEND zone") && w.contains("cannot be related")),
+            "{:?}",
+            imp.warnings
+        );
+    }
+
+    #[test]
+    fn dtend_type_mismatch_warns() {
+        // DATE DTSTART + DATE-TIME DTEND: the time of day cannot
+        // round-trip on an all-day event; warn, don't drop it
+        // silently.
+        let doc = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:u1\n\
+                   DTSTART;VALUE=DATE:20261225\n\
+                   DTEND:20261226T120000\nSUMMARY:X\n\
+                   END:VEVENT\nEND:VCALENDAR\n";
+        let imp = parse_ics(doc, "c", "Cal", "#000000").unwrap();
+        assert!(imp.events[0].all_day);
+        assert_eq!(imp.events[0].end.iso(), "2026-12-26 12:00");
+        assert!(
+            imp.warnings
+                .iter()
+                .any(|w| w.contains("DTEND type does not match DTSTART type")),
+            "{:?}",
+            imp.warnings
+        );
+
+        // DATE-TIME DTSTART + DATE DTEND, the mirror image.
+        let doc = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:u1\n\
+                   DTSTART:20261225T090000Z\n\
+                   DTEND;VALUE=DATE:20261226\nSUMMARY:X\n\
+                   END:VEVENT\nEND:VCALENDAR\n";
+        let imp = parse_ics(doc, "c", "Cal", "#000000").unwrap();
+        assert!(
+            imp.warnings
+                .iter()
+                .any(|w| w.contains("DTEND type does not match DTSTART type")),
+            "{:?}",
+            imp.warnings
+        );
+    }
+
+    #[test]
+    fn recurrence_id_vtimezone_definition_is_exported() {
+        // Only the RECURRENCE-ID zone carries the definition
+        // (series zone is UTC): export must still emit the
+        // VTIMEZONE, or the exported TZID is undefined.
+        let doc = "BEGIN:VCALENDAR\nBEGIN:VTIMEZONE\nTZID:Custom/Zone\n\
+                   BEGIN:STANDARD\nDTSTART:19700101T000000\n\
+                   TZOFFSETFROM:-0500\nTZOFFSETTO:-0500\nEND:STANDARD\n\
+                   END:VTIMEZONE\nBEGIN:VEVENT\nUID:u1\n\
+                   DTSTART:20261221T140000Z\nDTEND:20261221T150000Z\n\
+                   RECURRENCE-ID;TZID=Custom/Zone:20261221T090000\n\
+                   SUMMARY:X\nEND:VEVENT\nEND:VCALENDAR\n";
+        let imp = parse_ics(doc, "c", "Cal", "#2563EB").unwrap();
+        assert_eq!(
+            imp.events[0].recurrence_id_timezone.kind,
+            TzKind::VTimeZoneDefined
+        );
+        let text = write_ics(
+            &imp.calendar,
+            &imp.events,
+            DateTime::at(Date::new(2026, 12, 15).unwrap(), 12, 0),
+        );
+        assert_eq!(text.matches("BEGIN:VTIMEZONE").count(), 1, "{text}");
+        assert!(text.contains("TZID:Custom/Zone"), "{text}");
+        assert!(
+            text.contains("RECURRENCE-ID;TZID=Custom/Zone:20261221T090000"),
+            "{text}"
+        );
+        let imp2 = parse_ics(&text, "c", "Cal", "#2563EB").unwrap();
+        assert!(
+            !imp2.warnings.iter().any(|w| w.contains("unresolved")),
+            "{:?}",
+            imp2.warnings
+        );
+        assert_eq!(
+            imp2.events[0].recurrence_id_timezone,
+            imp.events[0].recurrence_id_timezone
+        );
+    }
+
+    #[test]
+    fn rdate_period_longer_than_event_warns() {
+        // The model stores only the RDATE start; a 3h period on
+        // a 1h event loses its end, and that must be said.
+        let doc = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:u1\n\
+                   DTSTART:20261214T090000Z\nDTEND:20261214T100000Z\n\
+                   SUMMARY:X\n\
+                   RDATE;VALUE=PERIOD:20261221T090000Z/20261221T120000Z\n\
+                   RDATE;VALUE=PERIOD:20261228T090000Z/PT3H\n\
+                   END:VEVENT\nEND:VCALENDAR\n";
+        let imp = parse_ics(doc, "c", "Cal", "#000000").unwrap();
+        assert_eq!(imp.events[0].rdates.len(), 2);
+        assert_eq!(imp.events[0].rdates[0].iso(), "2026-12-21 09:00");
+        assert_eq!(
+            imp.warnings
+                .iter()
+                .filter(|w| w.contains("RDATE period"))
+                .count(),
+            2,
+            "{:?}",
+            imp.warnings
+        );
+
+        // A period exactly as long as the event loses nothing.
+        let doc = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:u1\n\
+                   DTSTART:20261214T090000Z\nDTEND:20261214T100000Z\n\
+                   SUMMARY:X\n\
+                   RDATE;VALUE=PERIOD:20261221T090000Z/20261221T100000Z\n\
+                   END:VEVENT\nEND:VCALENDAR\n";
+        let imp = parse_ics(doc, "c", "Cal", "#000000").unwrap();
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+        assert_eq!(imp.events[0].rdates.len(), 1);
+    }
+
+    #[test]
+    fn subminute_trigger_warns_instead_of_silent_truncation() {
+        // -PT90S truncates to 1 minute before in the
+        // whole-minutes model; the import must say so.
+        let doc = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:u1\n\
+                   DTSTART:20261214T090000Z\nDTEND:20261214T100000Z\n\
+                   SUMMARY:X\nBEGIN:VALARM\nACTION:DISPLAY\n\
+                   TRIGGER:-PT90S\nEND:VALARM\n\
+                   END:VEVENT\nEND:VCALENDAR\n";
+        let imp = parse_ics(doc, "c", "Cal", "#000000").unwrap();
+        assert_eq!(imp.events[0].reminders[0].minutes_before(), Some(1));
+        assert!(
+            imp.warnings.iter().any(|w| w.contains("sub-minute")),
+            "{:?}",
+            imp.warnings
+        );
+
+        // Whole-minute triggers stay warning-free.
+        let doc = doc.replace("TRIGGER:-PT90S", "TRIGGER:-PT15M");
+        let imp = parse_ics(&doc, "c", "Cal", "#000000").unwrap();
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+        assert_eq!(imp.events[0].reminders[0].minutes_before(), Some(15));
     }
 }
