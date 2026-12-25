@@ -41863,4 +41863,196 @@ mod proof223b_tests {
             "PNG eXIf ReferenceBlackWhite component cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof302_heif_icc_v2_ciis_tag() {
+        // ciis (colorimetricIntentImageStateTag) is
+        // rig0/rig2's kin (proof300/301): a sig
+        // element naming the colorimetric intent
+        // image state (scoe/sape/fpce/rhoc/rpoc), a
+        // version 4 construction absent from the
+        // version 2 tag list, although the sig
+        // element type states there under other
+        // tags. A version 2 profile states no ciis,
+        // as it states no rig0/rig2; version 4
+        // states it as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let desc = |text: &[u8]| {
+            let mut e = b"desc".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&((text.len() + 1) as u32).to_be_bytes());
+            e.extend_from_slice(text);
+            e.push(0);
+            e
+        };
+        let v2_base: Vec<(&[u8; 4], Vec<u8>)> = vec![
+            (b"desc", desc(b"test")),
+            (b"cprt", desc(b"test")),
+            (b"wtpt", p234_d50()),
+        ];
+        let ciis = |value: &[u8; 4]| {
+            let mut e = b"sig ".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(value);
+            e
+        };
+        let with_ciis = |value: &[u8; 4]| {
+            let mut tags = p236_joined(&[v2_base.clone(), p236_matrix()]);
+            tags.push((b"ciis", ciis(value)));
+            p234_icc(&tags)
+        };
+        let v2 = |profile: &[u8]| {
+            let mut p = profile.to_vec();
+            p[8] = 2;
+            p[9] = 0x10;
+            p
+        };
+        add(
+            &v2(&p234_icc(&p236_joined(&[v2_base.clone(), p236_matrix()]))),
+            true,
+            "pin: v2 matrix base",
+        );
+        for (value, pin_label, label) in [
+            (b"scoe" as &[u8; 4], "pin: v4 ciis scoe", "v2 ciis scoe"),
+            (b"rpoc", "pin: v4 ciis rpoc", "v2 ciis rpoc"),
+        ] {
+            let profile = with_ciis(value);
+            add(&profile, true, pin_label);
+            add(&v2(&profile), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "HEIF ICC v2 ciis tag cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof302_png_exif_ycbcr_components() {
+        // The YCbCr tags state a YCbCr image: three
+        // components (Y, Cb, Cr), as
+        // ReferenceBlackWhite states its three
+        // component pairs (proof301); their
+        // photometric axis already states YCbCr
+        // only, but beside a stated SamplesPerPixel
+        // below three (and no photometric to deny
+        // it first) they state components the sample
+        // count denies. Alone, and beside at least
+        // three samples, they state as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let sh = |value: u16| {
+            let mut field = [0u8; 4];
+            field[..2].copy_from_slice(&value.to_le_bytes());
+            field
+        };
+        // Entries in tag order: Photometric-
+        // Interpretation, SamplesPerPixel, then the
+        // YCbCr tag, the coefficients' three
+        // rationals after the IFD.
+        let case = |photometric: Option<u16>, spp: Option<u16>, tag: u16| {
+            let mut entries = Vec::new();
+            if let Some(value) = photometric {
+                entries.push(entry(0x0106, 3, 1, sh(value)));
+            }
+            if let Some(value) = spp {
+                entries.push(entry(0x0115, 3, 1, sh(value)));
+            }
+            let at = 8 + 2 + 12 * (entries.len() + 1) + 4;
+            entries.push(match tag {
+                0x0211 => entry(tag, 5, 3, (at as u32).to_le_bytes()),
+                0x0212 => entry(tag, 3, 2, [2, 0, 1, 0]),
+                _ => entry(tag, 3, 1, sh(1)),
+            });
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for e in &entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            if tag == 0x0211 {
+                for (num, den) in [(299u32, 1000u32), (587, 1000), (114, 1000)] {
+                    d.extend_from_slice(&num.to_le_bytes());
+                    d.extend_from_slice(&den.to_le_bytes());
+                }
+            }
+            rgb(d)
+        };
+        for (tag, name) in [
+            (0x0211u16, "YCbCrCoefficients"),
+            (0x0212, "YCbCrSubSampling"),
+            (0x0213, "YCbCrPositioning"),
+        ] {
+            for (photometric, spp, label) in [
+                (None, None, "alone"),
+                (Some(6), Some(3), "YCbCr SPP3"),
+                (None, Some(3), "SPP3"),
+                (None, Some(4), "SPP4"),
+            ] {
+                let label: &'static str =
+                    Box::leak(format!("pin: {name} {label}").into_boxed_str());
+                add(&case(photometric, spp, tag), true, label);
+            }
+            for spp in [1u16, 2] {
+                let label: &'static str = Box::leak(format!("{name} SPP{spp}").into_boxed_str());
+                add(&case(None, Some(spp), tag), false, label);
+            }
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf YCbCr component cases wrong: {bad:?}"
+        );
+    }
 }
