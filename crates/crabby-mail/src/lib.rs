@@ -12256,4 +12256,103 @@ mod address_list_corpus_912_tests {
             assert_eq!(emails(&raw), expected, "input {raw:?}");
         }
     }
+
+    /// Issue #912 follow-up: a closed trailing display tag
+    /// whose quoted, escaped, or parenthesised content
+    /// contains a bracket character is still closed trailing
+    /// material after a complete bare mailbox, so an
+    /// unterminated comment/quote opened after it must resync
+    /// and keep its neighbours, exactly as after a plain tag.
+    /// The broken entry keeps its closed reading (refused);
+    /// with no complete mailbox before the tag, the
+    /// unterminated tail stays untrusted.
+    #[test]
+    fn issue912_trailing_tag_with_bracket_content_resyncs() {
+        let cases: &[(&str, &[&str])] = &[
+            // ']' inside quotes / parens / an escape in the tag.
+            (
+                "maya@example.com [Ops \"x]y\"] (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@example.com [Ops (x]y)] (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                r"maya@example.com [Ops \] Team] (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // Same tag, then an unterminated quote instead.
+            (
+                "maya@example.com [Ops \"x]y\"] \"tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // Bracket content in a tag after other trailing
+            // material, and before other trailing material.
+            (
+                "maya@example.com \"tag\" [Ops \"x]y\"] (note, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@example.com [Ops \"x]y\"] \"tag\" (note, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // '[' inside quotes in the tag: already resyncs
+            // via the tag path, pinned so it stays that way.
+            (
+                "maya@example.com [Ops \"x[y\"] (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // An unbalanced quote in the tag still counts as
+            // closed trailing material, as before.
+            (
+                "maya@example.com [Ops \"x] (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // No complete mailbox before the tag: untrusted.
+            ("Maya [Ops \"x]y\"] (tag, sam@example.com", &[]),
+            ("[Ops \"x]y\"] (tag, sam@example.com", &[]),
+            // Closed comment data after such a tag is never
+            // extracted.
+            (
+                "maya@example.com [Ops \"x]y\"] (see sam@example.com, lee@example.com), bob@example.com",
+                &["bob@example.com"],
+            ),
+            // No separator inside the unterminated tail:
+            // dropped whole.
+            ("maya@example.com [Ops \"x]y\"] (tag", &[]),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(emails(raw), *expected, "input {raw:?}");
+        }
+        // Seeded placement: whichever bracket-bearing tag
+        // follows the mailbox, the entries after the
+        // separator inside the unterminated comment survive
+        // and the broken entry stays refused.
+        let trailing = ["[Ops \"x]y\"]", "[Ops (x]y)]", r"[Ops \] Team]"];
+        let mut state: u64 = 0x9120_2026_1911;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..64 {
+            let before = (next() % 5) as usize;
+            let after = 1 + (next() % 5) as usize;
+            let tag = trailing[(next() % trailing.len() as u64) as usize];
+            let mut raw = String::new();
+            let mut expected: Vec<String> = Vec::new();
+            for i in 0..before {
+                raw.push_str(&format!("pre{i}@example.com, "));
+                expected.push(format!("pre{i}@example.com"));
+            }
+            raw.push_str(&format!("maya@example.com {tag} (note"));
+            for i in 0..after {
+                raw.push_str(&format!(", post{i}@example.com"));
+                expected.push(format!("post{i}@example.com"));
+            }
+            assert_eq!(emails(&raw), expected, "input {raw:?}");
+        }
+    }
 }
