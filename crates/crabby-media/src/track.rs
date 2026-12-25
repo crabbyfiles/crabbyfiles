@@ -1364,15 +1364,20 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// the ColorMap although the photometric is not
 /// palette, so a ColorMap beside a non-palette
 /// photometric states through it), OPIProxy one
-/// SHORT stating 0 or 1, SampleFormat states an
+/// SHORT stating 0 or 1, ExtraSamples states
+/// each extra sample (0 unspecified, 1 associated
+/// alpha, 2 unassociated alpha, at most one alpha
+/// of either kind), SampleFormat states an
 /// assigned format per sample (a floating-point
 /// sample stating 16 or 32 bits, a complex-integer
 /// sample an even depth, a complex-floating-point
 /// sample 32 bits), Min/MaxSampleValue
 /// SHORT and SMin/SMaxSampleValue DOUBLE bounds per
-/// sample (minimum not above maximum, a SHORT bound
-/// fitting the sample depth, a DOUBLE bound not
-/// NaN), those per-sample counts agreeing with each
+/// sample (minimum not above maximum, the SHORT
+/// and DOUBLE forms of a bound naming the same
+/// value per sample, a SHORT bound fitting the
+/// sample depth, a DOUBLE bound not NaN), those
+/// per-sample counts agreeing with each
 /// other, SamplesPerPixel, and the BitsPerSample
 /// count when they state, and ColorMap three SHORT
 /// planes of 2^BitsPerSample entries when both state
@@ -1703,6 +1708,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
             (None::<u64>, None::<u64>, None::<u64>, None::<u16>);
         let (mut photometric, mut extra_count, mut transfer_count) =
             (None::<u16>, None::<u64>, None::<u64>);
+        let mut extra_values: Option<Vec<u16>> = None;
         let mut sample_format_values: Option<Vec<u16>> = None;
         let mut predictor_value: Option<u16> = None;
         let (mut min_values, mut max_values) = (None::<Vec<u16>>, None::<Vec<u16>>);
@@ -2593,8 +2599,14 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 // printing environment the image is
                 // targeted for, one ASCII string.
                 0x0151 => ty == 2,
+                // ExtraSamples: one SHORT per extra
+                // sample (0 unspecified, 1 associated
+                // alpha, 2 unassociated alpha); the
+                // one-alpha agreement is checked
+                // below.
                 0x0152 => {
                     extra_count = Some(n);
+                    extra_values = (ty == 3).then(|| shorts(value));
                     ty == 3 && shorts(value).iter().all(|v| *v <= 2)
                 }
                 // SampleFormat: one SHORT per sample
@@ -4308,6 +4320,27 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 return false;
             }
         }
+        // MinSampleValue and SMinSampleValue state
+        // the one minimum sample value per sample
+        // (the SHORT and DOUBLE forms of it), and
+        // MaxSampleValue and SMaxSampleValue the one
+        // maximum, so a stated pair naming different
+        // values for a sample states two minima (or
+        // maxima) for it. Either form alone, equal
+        // forms, and a minimum beside the other
+        // form's maximum state as before. (Counts
+        // already agree above, so the zip is whole;
+        // a SHORT bound is exact as a DOUBLE.)
+        if let (Some(min), Some(smin)) = (&min_values, &smin_values) {
+            if min.iter().zip(smin).any(|(lo, slo)| f64::from(*lo) != *slo) {
+                return false;
+            }
+        }
+        if let (Some(max), Some(smax)) = (&max_values, &smax_values) {
+            if max.iter().zip(smax).any(|(hi, shi)| f64::from(*hi) != *shi) {
+                return false;
+            }
+        }
         if let Some(bps) = &bps_values {
             let fits = |values: &Option<Vec<u16>>| {
                 values.as_ref().is_none_or(|values| {
@@ -4414,6 +4447,23 @@ fn png_exif_exact(data: &[u8]) -> bool {
             if u64::from(spp) < components {
                 return false;
             }
+        }
+        // ExtraSamples states each extra sample's
+        // kind: 0 unspecified, 1 associated
+        // (premultiplied) alpha, or 2 unassociated
+        // alpha. A pixel states one alpha sample,
+        // of one of those kinds, so two alpha
+        // values -- the same kind twice, or
+        // associated beside unassociated -- state a
+        // second alpha the image does not hold. One
+        // alpha beside unspecified extra samples,
+        // and unspecified samples alone, state as
+        // before.
+        if extra_values
+            .as_ref()
+            .is_some_and(|extra| extra.iter().filter(|v| matches!(v, 1 | 2)).count() > 1)
+        {
+            return false;
         }
         if let Some(extra) = extra_count {
             if spp_value.is_some_and(|spp| extra >= u64::from(spp)) {
