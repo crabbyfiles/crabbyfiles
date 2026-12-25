@@ -672,13 +672,23 @@ fn path_under(path: &str, prefix: &str) -> bool {
             Root::Relative
         }
     }
-    fn normalize(s: &str) -> Vec<String> {
+    fn normalize(s: &str, root: &Root) -> Vec<String> {
+        // `..` may not pop past the floor: UNC server/share
+        // are identity, and a relative path's leading `..`
+        // is preserved so `../etc` never collapses to `etc`
+        // and escapes its prefix. POSIX/drive roots floor
+        // at the root itself, as the OS resolves them.
+        let floor = if *root == Root::Unc { 2 } else { 0 };
         let mut parts: Vec<String> = Vec::new();
         for part in s.replace('\\', "/").split('/') {
             match part {
                 "" | "." => {}
                 ".." => {
-                    parts.pop();
+                    if parts.len() > floor && parts.last().is_some_and(|p| p != "..") {
+                        parts.pop();
+                    } else if *root == Root::Relative {
+                        parts.push("..".to_string());
+                    }
                 }
                 _ => parts.push(part.to_ascii_lowercase()),
             }
@@ -688,7 +698,8 @@ fn path_under(path: &str, prefix: &str) -> bool {
     if classify(path) != classify(prefix) {
         return false;
     }
-    let (path_parts, prefix_parts) = (normalize(path), normalize(prefix));
+    let root = classify(path);
+    let (path_parts, prefix_parts) = (normalize(path, &root), normalize(prefix, &root));
     // An empty prefix under an absolute/UNC root is that
     // root itself: everything under the same root kind is
     // under it. A relative prefix with no components
@@ -1504,6 +1515,13 @@ mod chief0025_lane5_tests {
             ("/", "/a/b.txt", true),
             ("//", "//server/share/a.txt", true),
             ("//", "/server/share/a.txt", false),
+            // `..` must not escape the prefix by collapsing.
+            ("etc", "../etc/passwd", false),
+            ("etc", "a/../../etc/passwd", false),
+            ("../etc", "etc/passwd", false),
+            ("../etc", "../etc/passwd", true),
+            ("//server/etc", "//server/share/../etc/passwd", false),
+            ("/home/u/docs", "/home/u/docs/../docs/a.txt", true),
         ];
         for (prefix, path, want) in cases {
             let folder = SmartFolder::new("x", vec![Criterion::PathUnder(prefix.to_string())]);

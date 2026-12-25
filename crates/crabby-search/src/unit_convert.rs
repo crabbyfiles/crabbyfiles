@@ -405,6 +405,11 @@ fn normalize_unit(raw: &str) -> String {
 /// Resolve a unit spelling (symbol or alias, any case, optional
 /// degree sign / spaces) to its table entry.
 pub fn lookup_unit(raw: &str) -> Option<&'static Unit> {
+    // No unit spelling is anywhere near this long; reject
+    // before normalize copies the whole input several times.
+    if raw.chars().take(65).count() > 64 {
+        return None;
+    }
     let key = normalize_unit(raw);
     // The degree sign belongs to Celsius/Fahrenheit only:
     // "°K" and "°km" are not spellings of kelvin/kilometres.
@@ -454,7 +459,9 @@ pub fn convert(value: f64, from: &Unit, to: &Unit) -> Option<f64> {
         // absolute zero, never a negative-kelvin answer.
         from_celsius(celsius.max(-273.15), to)
     } else {
-        value * from.to_base / to.to_base
+        // Ratio first: value * to_base overflows to infinity
+        // for large finite inputs whose result is finite.
+        value * (from.to_base / to.to_base)
     };
     if out.is_finite() {
         Some(out)
@@ -545,6 +552,9 @@ fn valid_grouped(text: &str) -> bool {
 }
 
 pub fn parse_number(raw: &str) -> Option<f64> {
+    if raw.chars().take(129).count() > 128 {
+        return None;
+    }
     let raw = raw.trim_matches([' ', '\t']);
     // Each side of a fraction is grouped independently.
     if raw.split('/').any(|side| !valid_grouped(side.trim())) {
@@ -1443,5 +1453,18 @@ mod chief1641_lane5_tests {
         assert!((conv("3 / 4 cup in ml").result - 177.441177375).abs() < 1e-9);
         assert!(parse_conversion("1 / 0 inch in mm").is_none());
         assert!(parse_conversion("1 / 2 / 3 inch in mm").is_none());
+    }
+}
+
+#[cfg(test)]
+mod resume1_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn huge_helpers_and_large_conversion() {
+        assert!(lookup_unit(&"x".repeat(100_000)).is_none());
+        assert!(parse_number(&"1".repeat(100_000)).is_none());
+        let c = parse_conversion("1e308 km in mi").expect("finite result");
+        assert!(c.result.is_finite() && c.result > 6.0e304);
     }
 }
