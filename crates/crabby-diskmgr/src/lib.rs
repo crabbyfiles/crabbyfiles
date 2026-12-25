@@ -216,12 +216,132 @@ pub(crate) fn clean_mapper_name(s: &str) -> bool {
 /// traversal, no option-shaped tail.
 pub(crate) fn clean_block_source(source: &str) -> bool {
     if let Some(rest) = source.strip_prefix("/dev/mapper/") {
-        return clean_mapper_name(rest);
+        // `control` is the device-mapper control node, not a volume.
+        return clean_mapper_name(rest) && rest != "control";
     }
     match source.strip_prefix("/dev/") {
-        Some(rest) => clean_device_name(rest) && !rest.starts_with('-'),
+        Some(rest) => {
+            clean_device_name(rest)
+                && !rest.starts_with('-')
+                && !matches!(
+                    rest,
+                    "mapper"
+                        | "null"
+                        | "zero"
+                        | "full"
+                        | "random"
+                        | "urandom"
+                        | "loop-control"
+                        | "ptmx"
+                        | "tty"
+                        | "console"
+                )
+        }
         None => false,
     }
+}
+
+/// Option keys whose values are credential material. Broad on
+/// purpose: mount options are retained in public structs/Debug
+/// and printed by CLI modes, so a missed key leaks a secret.
+pub(crate) fn secret_option_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    [
+        "password",
+        "passwd",
+        "passphrase",
+        "pass",
+        "pwd",
+        "secret",
+        "token",
+        "credential",
+        "api_key",
+        "apikey",
+        "access_key",
+        "private_key",
+        "auth",
+        "key",
+        "username",
+        "user",
+    ]
+    .iter()
+    .any(|needle| k.contains(needle))
+}
+
+/// Redact secret-looking `key=value` / `key:value` mount options.
+/// A value containing a comma splits into fragments in the raw
+/// record; the fragment after a secret value is also redacted
+/// when it is not itself a recognisable `key=` token, since it
+/// may be the tail of the secret.
+pub(crate) fn redact_mount_options(s: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut prev_secret = false;
+    for t in s.split(',') {
+        let kv = t.split_once('=').or_else(|| t.split_once(':'));
+        match kv {
+            Some((k, _)) if secret_option_key(k) => {
+                let sep = if t.contains('=') { '=' } else { ':' };
+                out.push(format!("{k}{sep}***"));
+                prev_secret = true;
+            }
+            Some(_) => {
+                out.push(t.to_string());
+                prev_secret = false;
+            }
+            None => {
+                if prev_secret && !t.is_empty() {
+                    out.push("***".to_string());
+                } else {
+                    out.push(t.to_string());
+                }
+                // Only the first fragment can be the secret tail;
+                // later bare flags are ordinary options again.
+                prev_secret = false;
+            }
+        }
+    }
+    out.join(",")
+}
+
+/// Redact userinfo and secret query/fragment parameters from a
+/// mount source (`//user:pass@host/share?token=...`).
+pub(crate) fn redact_mount_source(source: &str) -> String {
+    let mut s = source.to_string();
+    let authority_start = if let Some(i) = s.find("://") {
+        Some(i + 3)
+    } else if s.starts_with("//") {
+        Some(2)
+    } else {
+        None
+    };
+    if let Some(start) = authority_start {
+        let rest = s[start..].to_string();
+        let authority_end = rest.find('/').unwrap_or(rest.len());
+        if let Some(at) = rest[..authority_end].rfind('@') {
+            s = format!("{}***{}", &s[..start], &rest[at..]);
+        }
+    } else if !s.starts_with('/') {
+        if let Some(at) = s.rfind('@') {
+            if !s[..at].contains('/') {
+                s = format!("***{}", &s[at..]);
+            }
+        }
+    }
+    // Query/fragment parameters with secret keys.
+    for sep in ['?', '#'] {
+        if let Some(i) = s.find(sep) {
+            let (head, tail) = s.split_at(i + 1);
+            let redacted: Vec<String> = tail
+                .split('&')
+                .map(|p| match p.split_once('=') {
+                    Some((k, _)) if secret_option_key(k) => format!("{k}=***"),
+                    _ => p.to_string(),
+                })
+                .collect();
+            s = format!("{head}{}", redacted.join("&"));
+        }
+    }
+    s
 }
 
 pub fn parse_block_stat(text: &str) -> Option<(u64, u64, u64)> {
@@ -678,6 +798,12 @@ pub fn display_mounts(mounts: &[String]) -> String {
 /// just as much as the parent mount. Removable-media locations
 /// are the exception and are never system mounts.
 pub fn is_system_mount(path: &str) -> bool {
+    // Dot components can spell a system path through a removable
+    // prefix (`/media/../etc`); fail closed rather than normalise
+    // a hand-built spelling into trust.
+    if path.split('/').any(|c| c == "." || c == "..") {
+        return true;
+    }
     // Removable exceptions first: /run/media is under /run.
     for removable in ["/run/media", "/media", "/mnt"] {
         if path == removable
@@ -947,13 +1073,20 @@ pub fn parse_proc_mounts_checked(text: &str) -> (Vec<Volume>, bool) {
         // mount is still a mount of its device (it reappears when
         // the top layer unmounts, and it may be a system mount).
         out.push(Volume {
-            source,
+            // Options/source can carry credentials; never retain
+            // them verbatim in a public struct.
+            source: redact_mount_source(&source),
             mount_point,
             filesystem: f[2].to_string(),
-            options,
+            options: redact_mount_options(&options),
             read_only,
             usage: None,
         });
+    }
+    // An empty/blank table is a failed read, not proof nothing
+    // is mounted: a running system always has mounts.
+    if seen == 0 {
+        complete = false;
     }
     (out, complete)
 }
@@ -3577,7 +3710,11 @@ pub fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
                     ));
                 }
             }
-            Err(_) => break,
+            // Missing component: keep walking up. Breaking here
+            // let `link/newdir/out.png` (link -> victim) create
+            // victim/newdir via create_dir_all before the second
+            // check refused the file.
+            Err(_) => {}
         }
         cur = dir.parent();
     }
@@ -3591,6 +3728,12 @@ pub fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
 /// so a failed or raced write leaves no partial destination and
 /// never overwrites an existing file.
 pub fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
+    if png.len() > 64 * 1024 * 1024 {
+        return Err(format!(
+            "refusing oversized render PNG ({} bytes)",
+            png.len()
+        ));
+    }
     let dest = std::path::Path::new(path);
     check_render_destination(dest)?;
     let parent = match dest.parent() {
@@ -5963,5 +6106,51 @@ mod audit_disk3_lib_tests {
         ])
         .unwrap();
         assert!(out.contains("truncated"), "{:.120}", out);
+    }
+}
+
+#[cfg(test)]
+mod disk4_lib_tests {
+    use super::*;
+    #[test]
+    fn empty_mount_table_is_incomplete_and_secrets_redacted() {
+        assert!(!parse_proc_mounts_checked("").1);
+        assert!(!parse_proc_mounts_checked("\n\n").1);
+        let (vols, complete) = parse_proc_mounts_checked(
+            "//alice:hunter2@server/share?token=abc123 /mnt/share cifs rw,username=alice,password=pw,def,uid=1000 0 0\n",
+        );
+        assert!(complete);
+        let v = &vols[0];
+        for secret in ["hunter2", "abc123", "alice", "pw", "def"] {
+            assert!(!v.source.contains(secret), "source {}", v.source);
+            assert!(!v.options.contains(secret), "options {}", v.options);
+        }
+        assert!(v.options.contains("uid=1000"));
+    }
+    #[test]
+    fn system_mount_dot_spelling_and_reserved_sources() {
+        assert!(is_system_mount("/media/../etc"));
+        assert!(is_system_mount("/mnt/../home"));
+        assert!(!is_system_mount("/media/alice/stick"));
+        assert!(!clean_block_source("/dev/mapper/control"));
+        assert!(!clean_block_source("/dev/null"));
+        assert!(!clean_block_source("/dev/mapper"));
+        assert!(clean_block_source("/dev/sda1"));
+        assert!(clean_block_source("/dev/mapper/vg-root"));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn render_refuses_symlinked_ancestor_above_missing_dir() {
+        let base = std::env::temp_dir().join(format!("disk4-render-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("victim")).unwrap();
+        std::os::unix::fs::symlink(base.join("victim"), base.join("link")).unwrap();
+        let dest = base.join("link/newdir/out.png");
+        assert!(write_render_png(dest.to_str().unwrap(), b"png").is_err());
+        assert!(
+            !base.join("victim/newdir").exists(),
+            "must not create through symlink"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

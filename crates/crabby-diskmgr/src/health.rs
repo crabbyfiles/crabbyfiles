@@ -175,7 +175,17 @@ impl NvmeHealth {
         for r in self.critical_warning_reasons() {
             reasons.push((HealthVerdict::Critical, format!("critical warning: {r}")));
         }
-        if self.available_spare_pct <= self.available_spare_threshold_pct {
+        if self.available_spare_threshold_pct == 0 {
+            reasons.push((
+                HealthVerdict::Warning,
+                "available-spare threshold is 0; log may be fabricated or uninitialised".into(),
+            ));
+        }
+        // Implausible spare values are corrupt evidence: they must
+        // not mint a precise Critical (or a clean pass) below.
+        let spare_plausible =
+            self.available_spare_pct <= 100 && self.available_spare_threshold_pct <= 100;
+        if spare_plausible && self.available_spare_pct <= self.available_spare_threshold_pct {
             reasons.push((
                 HealthVerdict::Critical,
                 format!(
@@ -183,7 +193,8 @@ impl NvmeHealth {
                     self.available_spare_pct, self.available_spare_threshold_pct
                 ),
             ));
-        } else if self.available_spare_pct <= self.available_spare_threshold_pct.saturating_add(10)
+        } else if spare_plausible
+            && self.available_spare_pct <= self.available_spare_threshold_pct.saturating_add(10)
         {
             reasons.push((
                 HealthVerdict::Warning,
@@ -309,6 +320,11 @@ pub struct AtaSmart {
     pub attributes: Vec<SmartAttribute>,
     pub checksum_ok: bool,
     pub revision: u16,
+    /// Self-test execution status byte (offset 363): high nibble
+    /// is the last self-test result (0 ok/never, 1 aborted,
+    /// 2 interrupted, 3 fatal, 4 unknown failure, 5 electrical,
+    /// 6 servo, 7 read, 8 handling damage, 15 in progress).
+    pub self_test_status: u8,
     /// Structural problems (duplicate ids, bad threshold table)
     /// that keep the assessment from ever reading as a clean OK.
     pub warnings: Vec<String>,
@@ -471,6 +487,18 @@ pub fn parse_ata_smart(data: &[u8], thresholds: Option<&[u8]>) -> Result<AtaSmar
                 e[3], e[4]
             ));
         }
+        if e[3] >= 254 || e[4] >= 254 {
+            warnings.push(format!(
+                "SMART attribute {id} normalized value/worst is reserved ({} / {})",
+                e[3], e[4]
+            ));
+        }
+        if e[4] > e[3] {
+            warnings.push(format!(
+                "SMART attribute {id} worst {} exceeds current value {}; worst is the historical low",
+                e[4], e[3]
+            ));
+        }
         let flags = u16::from_le_bytes([e[1], e[2]]);
         let mut raw = 0u64;
         for (j, byte) in e[5..11].iter().enumerate() {
@@ -497,10 +525,14 @@ pub fn parse_ata_smart(data: &[u8], thresholds: Option<&[u8]>) -> Result<AtaSmar
             }
         }
     }
+    if u16::from_le_bytes([d[0], d[1]]) == 0 {
+        warnings.push("SMART data revision is 0; table may be fabricated".into());
+    }
     Ok(AtaSmart {
         attributes,
         checksum_ok,
         revision: u16::from_le_bytes([d[0], d[1]]),
+        self_test_status: d[363],
         warnings,
     })
 }
@@ -528,6 +560,40 @@ impl AtaSmart {
                 HealthVerdict::Warning,
                 "SMART data checksum mismatch; table may be corrupt or truncated".into(),
             ));
+        }
+        // A failed self-test is direct evidence even when every
+        // attribute looks clean; ignoring the status tail minted
+        // OK for drives that failed their own diagnostics.
+        match self.self_test_status >> 4 {
+            0 | 15 => {}
+            1..=3 => reasons.push((
+                HealthVerdict::Warning,
+                format!(
+                    "last SMART self-test did not complete cleanly (status {:#04x})",
+                    self.self_test_status
+                ),
+            )),
+            4..=8 => reasons.push((
+                HealthVerdict::Critical,
+                format!(
+                    "last SMART self-test failed (status {:#04x}: {})",
+                    self.self_test_status,
+                    match self.self_test_status >> 4 {
+                        5 => "electrical failure",
+                        6 => "servo failure",
+                        7 => "read failure",
+                        8 => "handling damage",
+                        _ => "unknown failure",
+                    }
+                ),
+            )),
+            _ => reasons.push((
+                HealthVerdict::Warning,
+                format!(
+                    "reserved SMART self-test status {:#04x}; table may be corrupt",
+                    self.self_test_status
+                ),
+            )),
         }
         for a in &self.attributes {
             // A pre-failure attribute with no usable threshold
@@ -766,6 +832,23 @@ fn gpt_entry_structural_problems(
 /// damaged primary is `ManualReview`, never `UseBackup`: the backup
 /// may belong to a different disk.
 pub fn assess_gpt_image(image: &[u8], sector_size: usize) -> GptAssessment {
+    // Local precondition: header indexing/division below assumes
+    // a real sector size and a full primary header present. A
+    // caller error must yield ManualReview, never a panic.
+    if !matches!(sector_size, 512 | 4096) || image.len() < sector_size + 92 {
+        return GptAssessment {
+            recovery: GptRecovery::ManualReview,
+            primary: None,
+            backup_header_ok: false,
+            backup_entries_crc_ok: None,
+            hybrid_mbr: false,
+            sector_size,
+            notes: vec![format!(
+                "cannot assess GPT image: sector size {sector_size} or image length {} is implausible",
+                image.len()
+            )],
+        };
+    }
     let mut notes: Vec<String> = Vec::new();
     let primary = parse_partition_table(image, sector_size);
     let Some(table) = primary.clone() else {
@@ -1575,6 +1658,7 @@ mod proof143_tests {
         // ATA: one good attribute plus ghost/reserved junk must warn.
         let mk = |mutate: &dyn Fn(&mut Vec<u8>)| {
             let mut a = vec![0u8; 512];
+            a[0] = 0x10; // nonzero SMART revision
             a[2] = 9;
             a[3] = 0x02; // online, old-age (not pre-failure)
             a[5] = 100;
@@ -1662,6 +1746,7 @@ mod audit_disk3_tests {
 
     fn ata_one(id: u8, flags: u8, value: u8, raw: u64) -> Vec<u8> {
         let mut d = vec![0u8; 512];
+        d[0] = 0x10; // nonzero SMART revision
         d[2] = id;
         d[3] = flags;
         d[5] = value;
@@ -1945,6 +2030,64 @@ mod audit_disk3_tests {
             }
             .bytes(512),
             0
+        );
+    }
+}
+
+#[cfg(test)]
+mod disk4_health_tests {
+    use super::*;
+    fn ata_clean() -> [u8; 512] {
+        let mut d = [0u8; 512];
+        d[0] = 0x10;
+        // One old-age attribute, value/worst 100, no raw defects.
+        d[2] = 9;
+        d[5] = 100;
+        d[6] = 100;
+        d[363] = 0x00;
+        let sum: u8 = d.iter().fold(0u8, |a, b| a.wrapping_add(*b));
+        d[511] = 0u8.wrapping_sub(sum);
+        d
+    }
+    #[test]
+    fn failed_self_test_is_critical_not_ok() {
+        let mut d = ata_clean();
+        d[363] = 0x70; // read failure
+        let sum: u8 = d[..511].iter().fold(0u8, |a, b| a.wrapping_add(*b));
+        d[511] = 0u8.wrapping_sub(sum);
+        let s = parse_ata_smart(&d, None).unwrap();
+        assert_eq!(s.assessment().verdict, HealthVerdict::Critical);
+        assert!(s
+            .assessment()
+            .reasons
+            .iter()
+            .any(|r| r.contains("self-test")));
+    }
+    #[test]
+    fn nvme_implausible_spare_not_critical_and_zero_threshold_warns() {
+        let mut d = [0u8; 512];
+        d[1] = 0x2c;
+        d[2] = 0x01; // ~27 C
+        d[3] = 200;
+        d[4] = 255;
+        let h = parse_nvme_health_log(&d).unwrap();
+        assert_ne!(h.assessment().verdict, HealthVerdict::Critical);
+        d[3] = 100;
+        d[4] = 0;
+        let h = parse_nvme_health_log(&d).unwrap();
+        assert_eq!(h.assessment().verdict, HealthVerdict::Warning);
+    }
+    #[test]
+    fn gpt_image_bad_sector_size_no_panic() {
+        for ss in [0usize, 1, 100, 8192] {
+            assert_eq!(
+                assess_gpt_image(&[0u8; 1024], ss).recovery,
+                GptRecovery::ManualReview
+            );
+        }
+        assert_eq!(
+            assess_gpt_image(&[0u8; 100], 512).recovery,
+            GptRecovery::ManualReview
         );
     }
 }
