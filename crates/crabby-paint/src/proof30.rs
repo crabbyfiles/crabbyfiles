@@ -36,14 +36,14 @@
 mod tests {
     use crate::canvas::Canvas;
     use crate::codecs::parse_png_metadata;
-    use crate::color_mgmt::{list_jpeg_segments, parse_exif_tiff, parse_icc};
+    use crate::color_mgmt::{icc_test_element, list_jpeg_segments, parse_exif_tiff, parse_icc};
     use crate::palette::{color_distance, extract_palette, Palette};
 
     // --- ICC required-tag sets ---
 
     fn icc(class: &[u8; 4], space: &[u8; 4], tags: &[&[u8; 4]]) -> Vec<u8> {
         let table_end = 132 + tags.len() * 12;
-        let mut b = vec![0u8; table_end + tags.len() * 16];
+        let mut b = vec![0u8; table_end + tags.len() * 1664];
         let size = b.len() as u32;
         b[0..4].copy_from_slice(&size.to_be_bytes());
         b[8..12].copy_from_slice(&0x0430_0000u32.to_be_bytes());
@@ -61,11 +61,11 @@ mod tests {
         b[128..132].copy_from_slice(&(tags.len() as u32).to_be_bytes());
         for (i, sig) in tags.iter().enumerate() {
             let at = 132 + i * 12;
-            let off = table_end + i * 16;
+            let off = table_end + i * 1664;
             b[at..at + 4].copy_from_slice(*sig);
             b[at + 4..at + 8].copy_from_slice(&(off as u32).to_be_bytes());
-            b[at + 8..at + 12].copy_from_slice(&16u32.to_be_bytes());
-            // Element type the tag carries (proof31).
+            // Element type the tag carries (proof31), whole
+            // element (proof32).
             let ty: &[u8; 4] = match *sig {
                 b"desc" => b"desc",
                 b"cprt" => b"text",
@@ -75,7 +75,9 @@ mod tests {
                 b"ncl2" => b"ncl2",
                 _ => b"desc",
             };
-            b[off..off + 4].copy_from_slice(ty);
+            let element = icc_test_element(ty);
+            b[at + 8..at + 12].copy_from_slice(&(element.len() as u32).to_be_bytes());
+            b[off..off + element.len()].copy_from_slice(&element);
         }
         b
     }

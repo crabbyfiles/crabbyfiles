@@ -219,6 +219,380 @@ fn md5(data: &[u8]) -> [u8; 16] {
     out
 }
 
+/// Internal structure of a known ICC tag element type
+/// (proof32): the type signature alone certifies nothing
+/// — an XYZ element with no whole XYZNumber, a curv whose
+/// count runs past the element, an mluc record pointing
+/// outside, or an mft2 whose grid cannot fit are corrupt
+/// however well they frame. Private types pass (forward
+/// compat); a private tag carrying a standard type must
+/// still carry that type whole.
+fn icc_element_ok(element: &[u8]) -> bool {
+    let ty = &element[..4];
+    let u32_at = |at: usize| -> Option<u32> {
+        element
+            .get(at..at + 4)
+            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let u16_at = |at: usize| -> Option<u16> {
+        element
+            .get(at..at + 2)
+            .map(|b| u16::from_be_bytes([b[0], b[1]]))
+    };
+    // Exact size, allowing zero padding to a 4-byte edge.
+    let exact = |want: usize| {
+        element.len() >= want && element.len() < want + 4 && element[want..].iter().all(|&b| b == 0)
+    };
+    let xyz_ok = |at: usize| -> bool {
+        // One XYZNumber: non-negative s15Fixed16
+        // components, not all zero.
+        let parts: Vec<i32> = (0..3)
+            .filter_map(|i| u32_at(at + i * 4).map(|v| v as i32))
+            .collect();
+        parts.len() == 3 && parts.iter().all(|&v| v >= 0) && parts.iter().any(|&v| v > 0)
+    };
+    match ty {
+        b"XYZ " => {
+            element.len() >= 20
+                && (element.len() - 8) % 12 == 0
+                && (0..(element.len() - 8) / 12).all(|i| xyz_ok(8 + i * 12))
+        }
+        b"curv" => {
+            let Some(count) = u32_at(8) else { return false };
+            let count = count as usize;
+            if !exact(12 + 2 * count) {
+                return false;
+            }
+            match count {
+                0 => true, // identity
+                1 => u16_at(12).is_some_and(|gamma| gamma > 0),
+                _ => (0..count - 1)
+                    .all(|i| u16_at(12 + 2 * i).unwrap_or(0) <= u16_at(14 + 2 * i).unwrap_or(0)),
+            }
+        }
+        b"para" => {
+            let (Some(func), Some(reserved)) = (u16_at(8), u16_at(10)) else {
+                return false;
+            };
+            let params = match func {
+                0 => 1,
+                1 => 3,
+                2 => 4,
+                3 => 5,
+                4 => 7,
+                _ => return false,
+            };
+            reserved == 0
+                && exact(12 + 4 * params)
+                && u32_at(12).is_some_and(|gamma| gamma as i32 > 0)
+        }
+        b"text" => {
+            // Non-empty printable ASCII, one NUL, then only
+            // zero padding.
+            let body = &element[8..];
+            match body.iter().position(|&b| b == 0) {
+                Some(nul) => {
+                    nul > 0
+                        && body[..nul].iter().all(|&b| (0x20..=0x7e).contains(&b))
+                        && body[nul..].iter().all(|&b| b == 0)
+                }
+                None => false,
+            }
+        }
+        b"desc" => {
+            // textDescriptionType: ASCII count+string,
+            // Unicode code+count+string, Mac code+count+
+            // 67-byte name. Every count must fit.
+            let Some(ascii_count) = u32_at(8).map(|v| v as usize) else {
+                return false;
+            };
+            if ascii_count == 0 {
+                return false;
+            }
+            let ascii_end = 12usize.saturating_add(ascii_count);
+            let Some(ascii) = element.get(12..ascii_end) else {
+                return false;
+            };
+            if ascii.last() != Some(&0)
+                || ascii[..ascii.len() - 1]
+                    .iter()
+                    .any(|&b| !(0x20..=0x7e).contains(&b))
+            {
+                return false;
+            }
+            let Some(unicode_count) = u32_at(ascii_end + 4).map(|v| v as usize) else {
+                return false;
+            };
+            let mac_at = ascii_end + 8 + 2 * unicode_count;
+            let Some(&mac_count) = element.get(mac_at + 2) else {
+                return false;
+            };
+            mac_count <= 67 && exact(mac_at + 3 + 67)
+        }
+        b"mluc" => {
+            let (Some(count), Some(record_size)) = (u32_at(8), u32_at(12)) else {
+                return false;
+            };
+            if count == 0 || count > 256 || record_size != 12 {
+                return false;
+            }
+            let records_end = 16 + 12 * count as usize;
+            if records_end > element.len() {
+                return false;
+            }
+            let mut seen: Vec<&[u8]> = Vec::new();
+            for i in 0..count as usize {
+                let at = 16 + i * 12;
+                let lang_country = &element[at..at + 4];
+                if seen.contains(&lang_country) {
+                    return false;
+                }
+                seen.push(lang_country);
+                let (Some(len), Some(off)) = (u32_at(at + 4), u32_at(at + 8)) else {
+                    return false;
+                };
+                let (len, off) = (len as usize, off as usize);
+                if !lang_country.iter().all(|&b| b.is_ascii_alphabetic())
+                    || len == 0
+                    || len % 2 != 0
+                    || off < records_end
+                    || off.checked_add(len).is_none_or(|end| end > element.len())
+                {
+                    return false;
+                }
+                // UTF-16BE, no lone surrogates or NULs.
+                let units: Vec<u16> = element[off..off + len]
+                    .chunks_exact(2)
+                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                    .collect();
+                if units.contains(&0) || char::decode_utf16(units).any(|r| r.is_err()) {
+                    return false;
+                }
+            }
+            true
+        }
+        b"sf32" => exact(44),
+        b"sig " => exact(12) && element[8..12].iter().all(|&b| (0x20..=0x7e).contains(&b)),
+        b"meas" => {
+            // Observer, XYZ, geometry, flare (u16Fixed16
+            // <= 1), illuminant type.
+            exact(36)
+                && u32_at(8).is_some_and(|v| v <= 2)
+                && xyz_ok(12)
+                && u32_at(24).is_some_and(|v| v <= 2)
+                && u32_at(28).is_some_and(|v| v <= 0x0001_0000)
+                && u32_at(32).is_some_and(|v| v <= 8)
+        }
+        b"view" => exact(36) && xyz_ok(8) && xyz_ok(20) && u32_at(32).is_some_and(|v| v <= 8),
+        b"mft1" | b"mft2" => {
+            if element.len() < 48 {
+                return false;
+            }
+            let (input, output, grid) = (
+                element[8] as usize,
+                element[9] as usize,
+                element[10] as usize,
+            );
+            if input == 0
+                || input > 15
+                || output == 0
+                || output > 15
+                || grid < 2
+                || element[11] != 0
+            {
+                return false;
+            }
+            let Some(clut) = grid
+                .checked_pow(input as u32)
+                .and_then(|cells| cells.checked_mul(output))
+            else {
+                return false;
+            };
+            let want = if ty == b"mft1" {
+                48usize
+                    .checked_add(input * 256)
+                    .and_then(|v| v.checked_add(clut))
+                    .and_then(|v| v.checked_add(output * 256))
+            } else {
+                let (Some(in_entries), Some(out_entries)) = (u16_at(48), u16_at(50)) else {
+                    return false;
+                };
+                if in_entries < 2 || out_entries < 2 {
+                    return false;
+                }
+                52usize
+                    .checked_add(input * in_entries as usize * 2)
+                    .and_then(|v| v.checked_add(clut * 2))
+                    .and_then(|v| v.checked_add(output * out_entries as usize * 2))
+            };
+            want.is_some_and(|want| exact(want))
+        }
+        b"mAB " | b"mBA " => {
+            // Header: channels, reserved, offsets to B
+            // curves / matrix / M curves / CLUT / A curves.
+            // At least one element, offsets aligned, inside
+            // the element, distinct, and curve offsets
+            // point at curve elements.
+            if element.len() < 32
+                || element[8] == 0
+                || element[8] > 15
+                || element[9] == 0
+                || element[9] > 15
+            {
+                return false;
+            }
+            if u16_at(10) != Some(0) {
+                return false;
+            }
+            let mut offsets: Vec<usize> = Vec::new();
+            for i in 0..5 {
+                let Some(off) = u32_at(12 + i * 4).map(|v| v as usize) else {
+                    return false;
+                };
+                if off == 0 {
+                    continue;
+                }
+                if off < 32 || off % 4 != 0 || off + 8 > element.len() || offsets.contains(&off) {
+                    return false;
+                }
+                offsets.push(off);
+                // Curve slots (0, 2, 4) hold curv/para;
+                // the CLUT slot (3) holds grid+precision.
+                let sub = &element[off..off + 4];
+                let slot_ok = match i {
+                    0 | 2 | 4 => matches!(sub, b"curv" | b"para"),
+                    3 => {
+                        element.get(off + 16).is_some_and(|&p| p == 1 || p == 2)
+                            && element[off..off + element[8] as usize]
+                                .iter()
+                                .all(|&g| g >= 2)
+                    }
+                    _ => off + 48 <= element.len(), // matrix: 12 s15Fixed16
+                };
+                if !slot_ok {
+                    return false;
+                }
+            }
+            !offsets.is_empty()
+        }
+        b"ncl2" => {
+            // Vendor flag, colour count, 32-byte prefix
+            // and suffix (printable ASCII, NUL-padded).
+            if element.len() < 80 {
+                return false;
+            }
+            let name_ok = |name: &[u8]| {
+                let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+                name[..end].iter().all(|&b| (0x20..=0x7e).contains(&b))
+                    && name[end..].iter().all(|&b| b == 0)
+            };
+            u32_at(8).is_some_and(|v| v <= 1)
+                && u32_at(12).is_some_and(|v| v >= 1)
+                && name_ok(&element[16..48])
+                && name_ok(&element[48..80])
+        }
+        _ => true,
+    }
+}
+
+/// Honest element bytes for a tag type, for test
+/// fixtures across the proof rounds (proof32): profiles
+/// in tests must carry whole elements, not type
+/// signatures over zero bytes.
+#[cfg(test)]
+pub(crate) fn icc_test_element(ty: &[u8; 4]) -> Vec<u8> {
+    let mut b = ty.to_vec();
+    b.extend_from_slice(&[0; 4]);
+    match ty {
+        b"desc" => {
+            b.extend_from_slice(&5u32.to_be_bytes());
+            b.extend_from_slice(b"Crab\0");
+            b.extend_from_slice(&[0; 8]); // Unicode code + count
+            b.extend_from_slice(&[0; 3]); // Mac code + count
+            b.extend_from_slice(&[0u8; 67]);
+        }
+        b"text" => b.extend_from_slice(b"Crab\0"),
+        b"XYZ " => {
+            for v in [0x0000_f6d6u32, 0x0001_0000, 0x0000_d32d] {
+                b.extend_from_slice(&v.to_be_bytes());
+            }
+        }
+        b"curv" => {
+            b.extend_from_slice(&1u32.to_be_bytes());
+            b.extend_from_slice(&0x0233u16.to_be_bytes());
+        }
+        b"mft2" => {
+            b.extend_from_slice(&[3, 3, 2, 0]);
+            for i in 0..9 {
+                let v: u32 = if i % 4 == 0 { 0x0001_0000 } else { 0 };
+                b.extend_from_slice(&v.to_be_bytes());
+            }
+            b.extend_from_slice(&2u16.to_be_bytes());
+            b.extend_from_slice(&2u16.to_be_bytes());
+            b.extend_from_slice(&vec![0u8; (3 * 2 + 8 * 3 + 3 * 2) * 2]);
+        }
+        b"ncl2" => {
+            b.extend_from_slice(&[0; 4]); // vendor flag
+            b.extend_from_slice(&1u32.to_be_bytes());
+            b.extend_from_slice(&[0u8; 64]); // prefix + suffix
+        }
+        b"para" => {
+            b.extend_from_slice(&[0; 4]); // function 0, reserved
+            b.extend_from_slice(&0x0002_3333u32.to_be_bytes());
+        }
+        b"mluc" => {
+            b.extend_from_slice(&1u32.to_be_bytes());
+            b.extend_from_slice(&12u32.to_be_bytes());
+            b.extend_from_slice(b"enUS");
+            b.extend_from_slice(&8u32.to_be_bytes());
+            b.extend_from_slice(&28u32.to_be_bytes());
+            for u in "Crab".encode_utf16() {
+                b.extend_from_slice(&u.to_be_bytes());
+            }
+        }
+        b"sf32" => {
+            for i in 0..9 {
+                let v: u32 = if i % 4 == 0 { 0x0001_0000 } else { 0 };
+                b.extend_from_slice(&v.to_be_bytes());
+            }
+        }
+        b"sig " => b.extend_from_slice(b"CRT "),
+        b"meas" => {
+            b.extend_from_slice(&1u32.to_be_bytes());
+            for v in [0x0000_f6d6u32, 0x0001_0000, 0x0000_d32d] {
+                b.extend_from_slice(&v.to_be_bytes());
+            }
+            b.extend_from_slice(&1u32.to_be_bytes());
+            b.extend_from_slice(&[0; 4]);
+            b.extend_from_slice(&1u32.to_be_bytes());
+        }
+        b"view" => {
+            for _ in 0..2 {
+                for v in [0x0000_f6d6u32, 0x0001_0000, 0x0000_d32d] {
+                    b.extend_from_slice(&v.to_be_bytes());
+                }
+            }
+            b.extend_from_slice(&1u32.to_be_bytes());
+        }
+        b"mft1" => {
+            b.extend_from_slice(&[3, 3, 2, 0]);
+            b.extend_from_slice(&[0u8; 36]);
+            b.extend_from_slice(&vec![0u8; 3 * 256 + 8 * 3 + 3 * 256]);
+        }
+        b"mAB " | b"mBA " => {
+            b.extend_from_slice(&[3, 3, 0, 0]);
+            b.extend_from_slice(&32u32.to_be_bytes());
+            b.extend_from_slice(&[0; 16]);
+            b.extend_from_slice(&icc_test_element(b"curv"));
+        }
+        _ => b.extend_from_slice(&[0; 8]),
+    }
+    while b.len() % 4 != 0 {
+        b.push(0);
+    }
+    b
+}
+
 /// Parse an ICC profile summary. Requires the 128-byte header
 /// and the `acsp` signature at offset 36; the tag table (when
 /// present) must fit inside the buffer and every tag's data
@@ -448,6 +822,11 @@ pub fn parse_icc(bytes: &[u8]) -> Result<IccSummary, String> {
                 return Err(format!(
                     "ICC tag {sig:?} element type does not match the tag"
                 ));
+            }
+            // The element's internal structure must be
+            // whole for its type (proof32).
+            if !icc_element_ok(&bytes[offset as usize..(offset + size) as usize]) {
+                return Err(format!("ICC tag {sig:?} element structure is invalid"));
             }
             // Distinct tags may share one identical element,
             // but a partial overlap (or containment at a
@@ -800,6 +1179,9 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
     // ids, one JFIF header, one Exif/XMP APP1.
     let mut seen_sof = false;
     let mut sof_marker = 0u8;
+    let mut sof_height = 0u16;
+    let mut sof_precision = 0u8;
+    let mut seen_dnl = false;
     let mut sof_ids: Vec<u8> = Vec::new();
     let mut seen_jfif = false;
     let mut seen_jfxx = false;
@@ -852,8 +1234,27 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
             {
                 return Err("JPEG progressive frame is incomplete".into());
             }
+            if seen_sof && sof_height == 0 && !seen_dnl {
+                return Err("JPEG zero-height frame has no DNL".into());
+            }
             segments.push(JpegSegment { marker, length: 0 });
             return Ok(segments);
+        }
+        // Arithmetic conditioning (DAC), hierarchical
+        // DHP/EXP, JPG/JPGn and reserved markers have no
+        // Huffman-frame semantics this reader can certify
+        // (proof32); DNL only follows the first scan.
+        if marker == 0xCC
+            || marker == 0xDE
+            || marker == 0xDF
+            || marker == 0xC8
+            || (0xF0..=0xFD).contains(&marker)
+            || (0x02..=0xBF).contains(&marker)
+        {
+            return Err(format!("unsupported JPEG marker FF{marker:02X}"));
+        }
+        if marker == 0xDC {
+            return Err("JPEG DNL segment does not follow the first scan".into());
         }
         if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
             // Restart/TEM markers only occur inside scan
@@ -878,10 +1279,13 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
         // disagrees with its own header is not a segment
         // a decoder could use, however well it frames.
         let payload = &bytes[at + 4..next];
-        let is_sof = matches!(
-            marker,
-            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
-        );
+        // Differential/hierarchical (SOF5/6/7) and
+        // arithmetic (SOF9/10/11/13/14/15) frames are not
+        // Huffman frames this reader can certify (proof32).
+        if matches!(marker, 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) {
+            return Err(format!("unsupported JPEG frame marker FF{marker:02X}"));
+        }
+        let is_sof = matches!(marker, 0xC0..=0xC3);
         if is_sof {
             if seen_sof {
                 return Err("JPEG has more than one frame (SOF)".into());
@@ -901,10 +1305,14 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
             let precision_ok = match marker {
                 0xC0 => precision == 8,
                 0xC1 | 0xC2 => matches!(precision, 8 | 12),
-                _ => (8..=12).contains(&precision),
+                // Lossless precision is 2..=16 (proof32).
+                _ => (2..=16).contains(&precision),
             };
+            sof_height = height;
+            sof_precision = precision;
+            // Height 0 is defined later by DNL (proof32);
+            // width has no such escape.
             if !precision_ok
-                || height == 0
                 || width == 0
                 || !(1..=4).contains(&components)
                 || payload.len() != 6 + 3 * components
@@ -1049,6 +1457,9 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
                         || !sof_ids.contains(&id)
                         || tables >> 4 > 3
                         || tables & 0x0f > 3
+                        // Lossless scans use only the DC
+                        // table selector (proof32).
+                        || (sof_marker == 0xC3 && tables & 0x0f != 0)
                     {
                         return Err("JPEG SOS component spec is inconsistent".into());
                     }
@@ -1066,7 +1477,12 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
                     payload[3 + 2 * components],
                 );
                 let (ah, al) = (ah_al >> 4, ah_al & 0x0f);
-                let params_ok = if sof_marker == 0xC2 {
+                let params_ok = if sof_marker == 0xC3 {
+                    // Lossless (proof32): Ss is the
+                    // predictor 1..=7, Se=0, Ah=0, Al the
+                    // point transform under the precision.
+                    (1..=7).contains(&ss) && se == 0 && ah == 0 && al < sof_precision
+                } else if sof_marker == 0xC2 {
                     ah <= 13
                         && al <= 13
                         && (ah == 0 || al + 1 == ah)
@@ -1254,11 +1670,15 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
             let mut i = at;
             let mut entropy = 0usize;
             let mut restarts = 0usize;
+            let mut after_dnl = false;
             loop {
                 let Some(&b) = bytes.get(i) else {
                     return Err("JPEG scan is truncated (no EOI)".into());
                 };
                 if b != 0xFF {
+                    if after_dnl {
+                        return Err("JPEG entropy data after DNL".into());
+                    }
                     entropy += 1;
                     i += 1;
                     continue;
@@ -1285,9 +1705,47 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
                         restarts += 1;
                         i += 2;
                     }
+                    0xDC => {
+                        // DNL (proof32): immediately after
+                        // the first scan, once, only for a
+                        // zero-height frame, defining a
+                        // nonzero line count.
+                        if sof_height != 0 || seen_dnl || scan_count != 1 || entropy == 0 {
+                            return Err("JPEG DNL segment is out of place".into());
+                        }
+                        let len = match (bytes.get(i + 2), bytes.get(i + 3)) {
+                            (Some(&hi), Some(&lo)) => ((hi as usize) << 8) | lo as usize,
+                            _ => return Err("JPEG DNL segment is truncated".into()),
+                        };
+                        if len != 4 || i + 2 + len > bytes.len() {
+                            return Err("JPEG DNL segment is not one line count".into());
+                        }
+                        let lines = u16::from_be_bytes([bytes[i + 4], bytes[i + 5]]);
+                        if lines == 0 {
+                            return Err("JPEG DNL line count is zero".into());
+                        }
+                        seen_dnl = true;
+                        segments.push(JpegSegment {
+                            marker: 0xDC,
+                            length: 4,
+                        });
+                        i += 2 + len;
+                        if sof_marker == 0xC2 {
+                            // More progressive scans follow.
+                            at = i;
+                            dqt_ids.clear();
+                            dht_ids.clear();
+                            dri_since_scan = false;
+                            break;
+                        }
+                        after_dnl = true;
+                    }
                     0xD9 => {
                         if entropy == 0 {
                             return Err("JPEG scan has no entropy data".into());
+                        }
+                        if sof_height == 0 && !seen_dnl {
+                            return Err("JPEG zero-height frame has no DNL".into());
                         }
                         if i + 2 != bytes.len() {
                             return Err("trailing bytes after JPEG EOI".into());
@@ -1403,6 +1861,7 @@ enum ExifIfdKind {
     Next,
     Exif,
     Gps,
+    Interop,
 }
 
 /// Known Exif/GPS sub-IFD tags carry fixed types, counts
@@ -1538,6 +1997,103 @@ fn validate_exif_sub_tag(
                     return err("is not one SHORT");
                 }
             }
+            // MakerNote: UNDEFINED, non-empty (proof32;
+            // its proprietary interior is the maker's).
+            0x927c => {
+                if ty != 7 || count == 0 {
+                    return err("is not non-empty UNDEFINED");
+                }
+            }
+            // UserComment: UNDEFINED with an 8-byte charset
+            // prefix (proof32).
+            0x9286 => {
+                if ty != 7
+                    || count < 8
+                    || !matches!(
+                        &raw[..8],
+                        b"ASCII\0\0\0" | b"JIS\0\0\0\0\0" | b"UNICODE\0" | b"\0\0\0\0\0\0\0\0"
+                    )
+                {
+                    return err("has no known charset prefix");
+                }
+            }
+            // ColorSpace: SHORT 1 (sRGB) or 0xFFFF
+            // (uncalibrated) (proof32).
+            0xa001 => {
+                if ty != 3 || count != 1 || !matches!(short(raw), 1 | 0xffff) {
+                    return err("is not a ColorSpace value");
+                }
+            }
+            // FileSource / SceneType: UNDEFINED 1, the DSC
+            // / directly-photographed values (proof32).
+            0xa300 | 0xa301 => {
+                let want = if tag == 0xa300 { 3 } else { 1 };
+                if ty != 7 || count != 1 || raw[0] != want {
+                    return err("is not its fixed UNDEFINED value");
+                }
+            }
+            // CFAPattern: repeat dims (SHORTs) then that
+            // many pattern bytes, colours 0..=6 (proof32).
+            0xa302 => {
+                if ty != 7 || count < 4 {
+                    return err("is not a CFA pattern");
+                }
+                let (h, v) = (short(raw) as usize, short(&raw[2..]) as usize);
+                if h == 0
+                    || v == 0
+                    || count as usize != 4 + h * v
+                    || raw[4..].iter().any(|&c| c > 6)
+                {
+                    return err("CFA dims do not match its bytes");
+                }
+            }
+            // Interoperability pointer: one LONG offset;
+            // the target IFD is validated by the caller
+            // (proof32).
+            0xa005 => {
+                if ty != 4 || count != 1 {
+                    return err("is not one LONG offset");
+                }
+            }
+            // Fixed-range SHORT enumerations (proof32):
+            // metering, light source, sensing method,
+            // custom rendered, exposure mode, white
+            // balance, scene capture, gain control,
+            // contrast/saturation/sharpness, subject
+            // distance range.
+            0x9207 | 0x9208 | 0xa217 | 0xa401 | 0xa402 | 0xa403 | 0xa406 | 0xa407 | 0xa408
+            | 0xa409 | 0xa40a | 0xa40c => {
+                let ok = match tag {
+                    0x9207 => short(raw) <= 6 || short(raw) == 255,
+                    0x9208 => short(raw) <= 24 || short(raw) == 255,
+                    0xa217 => matches!(short(raw), 1..=5 | 7 | 8),
+                    0xa401 | 0xa403 => short(raw) <= 1,
+                    0xa402 | 0xa408 | 0xa409 | 0xa40a => short(raw) <= 2,
+                    0xa406 | 0xa40c => short(raw) <= 3,
+                    _ => short(raw) <= 4, // gain control
+                };
+                if ty != 3 || count != 1 || !ok {
+                    return err("SHORT value is out of range");
+                }
+            }
+            // FocalLength: one positive RATIONAL (proof32).
+            0x920a => {
+                if ty != 5 || count != 1 {
+                    return err("is not one RATIONAL");
+                }
+                let (num, den) = rational(raw, 0);
+                if num == 0 || den == 0 {
+                    return err("rational is not positive");
+                }
+            }
+            // Signed rationals (shutter/aperture/brightness/
+            // exposure bias/max aperture is unsigned):
+            // SRATIONAL with a nonzero denominator.
+            0x9201 | 0x9202 | 0x9203 | 0x9204 => {
+                if ty != 10 || count != 1 || rational(raw, 0).1 == 0 {
+                    return err("is not one SRATIONAL");
+                }
+            }
             _ => {}
         },
         ExifIfdKind::Gps => match tag {
@@ -1614,6 +2170,92 @@ fn validate_exif_sub_tag(
                     return err("timestamp is out of range");
                 }
             }
+            // Status / MeasureMode: ASCII 2 (proof32).
+            0x0009 | 0x000a => {
+                let ok = if tag == 0x0009 {
+                    matches!(raw, b"A\0" | b"V\0")
+                } else {
+                    matches!(raw, b"2\0" | b"3\0")
+                };
+                if ty != 2 || count != 2 || !ok {
+                    return err("is not its ASCII value");
+                }
+            }
+            // DOP / positioning error: one RATIONAL with a
+            // nonzero denominator (proof32).
+            0x000b | 0x001f => {
+                if ty != 5 || count != 1 || rational(raw, 0).1 == 0 {
+                    return err("is not one RATIONAL");
+                }
+            }
+            // Speed/track/direction/bearing/distance refs
+            // (proof32): K/M/N for speed and distance,
+            // T/M for bearings.
+            0x000c | 0x001b => {
+                if ty != 2 || count != 2 || !matches!(raw, b"K\0" | b"M\0" | b"N\0") {
+                    return err("is not a K/M/N reference");
+                }
+            }
+            0x000e | 0x0010 | 0x0019 => {
+                if ty != 2 || count != 2 || !matches!(raw, b"T\0" | b"M\0") {
+                    return err("is not a T/M reference");
+                }
+            }
+            // Speed / destination distance: one RATIONAL.
+            0x000d | 0x001c => {
+                if ty != 5 || count != 1 || rational(raw, 0).1 == 0 {
+                    return err("is not one RATIONAL");
+                }
+            }
+            // Track / image direction / destination
+            // bearing: one RATIONAL under 360 degrees.
+            0x000f | 0x0011 | 0x001a => {
+                if ty != 5 || count != 1 {
+                    return err("is not one RATIONAL");
+                }
+                let (num, den) = rational(raw, 0);
+                if den == 0 || num as u64 >= 360 * den as u64 {
+                    return err("bearing is out of range");
+                }
+            }
+            // Destination latitude/longitude refs and
+            // coordinates follow the position rules.
+            0x0013 | 0x0015 => {
+                let ok = if tag == 0x0013 {
+                    matches!(raw, b"N\0" | b"S\0")
+                } else {
+                    matches!(raw, b"E\0" | b"W\0")
+                };
+                if ty != 2 || count != 2 || !ok {
+                    return err("is not a hemisphere reference");
+                }
+            }
+            0x0014 | 0x0016 => {
+                if ty != 5 || count != 3 {
+                    return err("is not 3 RATIONALs");
+                }
+                let max_deg: u64 = if tag == 0x0014 { 90 } else { 180 };
+                let parts: Vec<(u64, u64)> = (0..3)
+                    .map(|i| {
+                        let (num, den) = rational(raw, i);
+                        (num as u64, den as u64)
+                    })
+                    .collect();
+                if parts.iter().any(|&(_, den)| den == 0)
+                    || parts[0].0 > max_deg * parts[0].1
+                    || (parts[0].0 == max_deg * parts[0].1 && (parts[1].0 != 0 || parts[2].0 != 0))
+                    || parts[1].0 >= 60 * parts[1].1
+                    || parts[2].0 >= 60 * parts[2].1
+                {
+                    return err("coordinate is out of range");
+                }
+            }
+            // Differential: SHORT 0/1 (proof32).
+            0x001e => {
+                if ty != 3 || count != 1 || short(raw) > 1 {
+                    return err("is not a SHORT 0/1");
+                }
+            }
             // DateStamp: ASCII 11, YYYY:MM:DD + NUL, a
             // real calendar date.
             0x001d => {
@@ -1624,6 +2266,39 @@ fn validate_exif_sub_tag(
                 let stamp = format!("{text} 00:00:00");
                 if !valid_exif_datetime(&stamp) {
                     return err("is not a valid date");
+                }
+            }
+            _ => {}
+        },
+        ExifIfdKind::Interop => match tag {
+            // InteroperabilityIndex: ASCII 4 (proof32).
+            0x0001 => {
+                if ty != 2 || count != 4 || !matches!(raw, b"R98\0" | b"THM\0" | b"R03\0") {
+                    return err("is not an InteroperabilityIndex");
+                }
+            }
+            // InteroperabilityVersion: UNDEFINED 4, "0100".
+            0x0002 => {
+                if ty != 7 || count != 4 || raw != b"0100" {
+                    return err("is not InteroperabilityVersion 0100");
+                }
+            }
+            // RelatedImageWidth/Length: SHORT or LONG,
+            // nonzero.
+            0x1001 | 0x1002 => {
+                let value = match (ty, count) {
+                    (3, 1) => short(raw) as u32,
+                    (4, 1) => {
+                        if little {
+                            u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])
+                        } else {
+                            u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]])
+                        }
+                    }
+                    _ => return err("is not one SHORT/LONG dimension"),
+                };
+                if value == 0 {
+                    return err("dimension is zero");
                 }
             }
             _ => {}
@@ -1729,15 +2404,44 @@ fn validate_exif_ifd(
                 &bytes[offset..offset + total]
             };
             validate_exif_sub_tag(kind, tag, ty, n as u32, raw, little)?;
+            // The Interoperability pointer (proof32) must
+            // frame a real IFD outside the header, IFD0
+            // and this IFD, with validated entries and no
+            // onward chain — like the Exif/GPS pointers.
+            if kind == ExifIfdKind::Exif && tag == 0xa005 {
+                let target = u32_at(entry + 8).ok_or("truncated EXIF entry")? as usize;
+                if target < 8
+                    || target % 2 != 0
+                    || (ifd0.0..ifd0.1).contains(&target)
+                    || (frame.0..frame.1).contains(&target)
+                {
+                    return Err("EXIF Interoperability IFD does not frame a complete IFD".into());
+                }
+                let interop_next =
+                    validate_exif_ifd(bytes, little, ifd0, target, ExifIfdKind::Interop)?;
+                if interop_next != 0 {
+                    return Err("EXIF Interoperability IFD chains onward".into());
+                }
+            }
         }
     }
     // A GPS coordinate without its hemisphere ref (or a
     // ref without its coordinate) is half a position
     // (proof31).
     if kind == ExifIfdKind::Gps {
-        for (ref_tag, coord_tag) in [(0x0001u16, 0x0002u16), (0x0003, 0x0004)] {
+        for (ref_tag, coord_tag) in [
+            (0x0001u16, 0x0002u16),
+            (0x0003, 0x0004),
+            (0x000c, 0x000d),
+            (0x000e, 0x000f),
+            (0x0010, 0x0011),
+            (0x0013, 0x0014),
+            (0x0015, 0x0016),
+            (0x0019, 0x001a),
+            (0x001b, 0x001c),
+        ] {
             if seen_tags.contains(&ref_tag) != seen_tags.contains(&coord_tag) {
-                return Err("GPS coordinate and hemisphere ref are not paired".into());
+                return Err("GPS value and its reference are not paired".into());
             }
         }
     }
@@ -2126,7 +2830,7 @@ mod tests {
     use super::*;
 
     fn fake_icc() -> Vec<u8> {
-        let mut b = vec![0u8; 132 + 9 * 12 + 9 * 16];
+        let mut b = vec![0u8; 132 + 9 * 12 + 9 * 1664];
         let size = b.len() as u32;
         b[0..4].copy_from_slice(&size.to_be_bytes());
         b[8..12].copy_from_slice(&0x0430_0000u32.to_be_bytes()); // v4.3
@@ -2162,11 +2866,12 @@ mod tests {
         .enumerate()
         {
             let at = 132 + i * 12;
-            let off = 240 + i * 16;
+            let off = 240 + i * 1664;
             b[at..at + 4].copy_from_slice(*sig);
             b[at + 4..at + 8].copy_from_slice(&(off as u32).to_be_bytes());
-            b[at + 8..at + 12].copy_from_slice(&16u32.to_be_bytes());
-            b[off..off + 4].copy_from_slice(*ty);
+            let element = crate::color_mgmt::icc_test_element(ty);
+            b[at + 8..at + 12].copy_from_slice(&(element.len() as u32).to_be_bytes());
+            b[off..off + element.len()].copy_from_slice(&element);
         }
         b
     }
