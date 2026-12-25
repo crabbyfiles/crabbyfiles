@@ -51,6 +51,12 @@ fn family_gate_from_env() -> (Option<FamilyGate>, Option<String>) {
     family_gate_from_path(std::env::var_os("CRABBY_FAMILY_GATE_FILE"))
 }
 
+/// Refresh-time reload without re-printing the warning
+/// every feed cycle.
+fn family_gate_from_env_quiet() -> (Option<FamilyGate>, Option<String>) {
+    family_gate_from_path_quiet(std::env::var_os("CRABBY_FAMILY_GATE_FILE"), false)
+}
+
 /// Pure core: an explicitly configured gate path is honoured
 /// even when it is not valid UTF-8 (`env::var` would error
 /// and silently disable the gate -- fail-open). Only an unset
@@ -58,17 +64,37 @@ fn family_gate_from_env() -> (Option<FamilyGate>, Option<String>) {
 fn family_gate_from_path(
     configured: Option<std::ffi::OsString>,
 ) -> (Option<FamilyGate>, Option<String>) {
+    family_gate_from_path_quiet(configured, true)
+}
+
+fn family_gate_from_path_quiet(
+    configured: Option<std::ffi::OsString>,
+    warn: bool,
+) -> (Option<FamilyGate>, Option<String>) {
     let Some(path) = configured.filter(|p| !p.is_empty()) else {
         return (None, None);
     };
     let path = std::path::PathBuf::from(path);
+    if !path.is_absolute() {
+        // Relative env path resolves against cwd (lock4):
+        // a planted gate in an attacker-influenced cwd must
+        // not load; fail closed like a corrupt file.
+        if warn {
+            eprintln!(
+                "crabby-lock: warning: family gate path {path:?} is not absolute; failing closed"
+            );
+        }
+        return (None, Some("family gate path is not absolute".into()));
+    }
     match load_family_gate(&path) {
         Ok(gate) => (Some(gate), None),
         Err(e) => {
-            eprintln!(
-                "crabby-lock: warning: family gate file {path:?} failed to load: {e}; \
-                 failing closed"
-            );
+            if warn {
+                eprintln!(
+                    "crabby-lock: warning: family gate file {path:?} failed to load: {e}; \
+                     failing closed"
+                );
+            }
             (None, Some(e.to_string()))
         }
     }
@@ -301,7 +327,14 @@ impl App {
         // different policies, and configured_methods was
         // never applied at all — the PIN pad/password toggle
         // was offered whatever Settings had configured.
-        let enforced = crabby_auth::lock_policy::load_enforced();
+        // Demo/render is labelled sample data only (lock4):
+        // real enforced policy must not leak into (or be
+        // disclosed by) a shared render.
+        let enforced = if demo {
+            crabby_auth::lock_policy::EnforcedLockPolicy::default()
+        } else {
+            crabby_auth::lock_policy::load_enforced()
+        };
         let methods =
             ConfiguredMethods::from_tokens(enforced.configured_methods.iter().map(String::as_str));
         let mut controller = LockController::new(
@@ -323,6 +356,14 @@ impl App {
         }
         if auth_chkpwd && !demo {
             controller.enable_secure_entry();
+            // Preselect the only verifiable user (lock4):
+            // typing for someone else only to be refused at
+            // submit wastes the secret and misleads status.
+            if let Some(current) = &current_user {
+                if let Some(i) = controller.users.iter().position(|u| &u.id == current) {
+                    controller.select_user(i);
+                }
+            }
         }
         let status = if demo {
             "Demo auth stub: any entry is accepted. This does not lock your session.".into()
@@ -333,8 +374,17 @@ impl App {
             format!("{reason} This window did not lock your session.")
         } else if auth_chkpwd {
             match &current_user {
+                Some(user)
+                    if controller
+                        .current_user()
+                        .is_some_and(|u| &u.id == user) =>
+                {
+                    format!(
+                        "unix_chkpwd auth for current user {user} only. This window did not lock your session."
+                    )
+                }
                 Some(user) => format!(
-                    "unix_chkpwd auth for current user {user} only. This window did not lock your session."
+                    "unix_chkpwd auth requested but current user {user} is not selectable; entry is refused and unlock fails closed."
                 ),
                 None => "unix_chkpwd auth requested but the current user is unknown; unlock fails closed.".into(),
             }
@@ -371,7 +421,9 @@ impl App {
             last_media_refresh: Instant::now(),
             battery,
             network,
-            policy: {
+            policy: if demo {
+                AutoLockPolicy::default()
+            } else {
                 // Enforce the shell lock policy file (Settings):
                 // idle/lock-on-sleep/preview/media come from the
                 // same file shell.lock_policy_* writes; missing
@@ -404,12 +456,17 @@ impl App {
             app.refresh_media();
         }
         app.apply_prefs();
-        let (family_gate, family_gate_error) = family_gate_from_env();
-        match family_gate_error {
-            Some(error) => app
-                .controller
-                .set_family_gate_load_error(Some(error), offset_min),
-            None => app.controller.set_family_gate(family_gate, offset_min),
+        if !app.demo {
+            // Demo/render never loads the real family gate
+            // (lock4): its reason must not leak into sample
+            // surfaces or block a demo unlock.
+            let (family_gate, family_gate_error) = family_gate_from_env();
+            match family_gate_error {
+                Some(error) => app
+                    .controller
+                    .set_family_gate_load_error(Some(error), offset_min),
+                None => app.controller.set_family_gate(family_gate, offset_min),
+            }
         }
         // Lockout backoff from the enforced policy file. When a
         // Settings policy file is actually present it also wins
@@ -565,7 +622,51 @@ impl App {
         self.last_feed_refresh = Instant::now();
         let (users, users_source, current_user) = discover_users();
         self.users_source = users_source;
+        if self.current_user != current_user {
+            // Auth identity changed under a typed secret
+            // (lock4): wipe it; submit would refuse anyway.
+            self.controller.entry_clear();
+        }
         self.current_user = current_user;
+        // Enforced policy / family gate / methods are not
+        // startup snapshots (lock4): a Settings change
+        // while the window is open must take effect.
+        // Unchanged values are no-ops (no entry wipe).
+        let enforced = crabby_auth::lock_policy::load_enforced();
+        let methods =
+            ConfiguredMethods::from_tokens(enforced.configured_methods.iter().map(String::as_str));
+        if self.controller.configured_methods() != Some(methods) {
+            self.controller.set_configured_methods(methods);
+        }
+        self.controller.policy = enforced.lockout_policy();
+        if enforced.from_file {
+            self.policy.idle_minutes = if enforced.idle_timeout_secs == 0 {
+                None
+            } else {
+                Some(((enforced.idle_timeout_secs + 59) / 60) as u32)
+            };
+            self.policy.lock_on_suspend = enforced.lock_on_sleep;
+            self.policy.privacy = enforced.preview_mode.notification_privacy();
+            self.policy.show_media_controls = enforced.media_controls_on_lock;
+        }
+        let (family_gate, family_gate_error) = family_gate_from_env_quiet();
+        let gate_changed = match &family_gate_error {
+            Some(error) => self.controller.family_gate_error() != Some(error.as_str()),
+            None => {
+                self.controller.family_gate_error().is_some()
+                    || self.controller.family_gate() != family_gate.as_ref()
+            }
+        };
+        if gate_changed {
+            match family_gate_error {
+                Some(error) => self
+                    .controller
+                    .set_family_gate_load_error(Some(error), self.offset_min),
+                None => self
+                    .controller
+                    .set_family_gate(family_gate, self.offset_min),
+            }
+        }
         // Always reconcile full rows; if the selected
         // identity vanished, the controller clears the
         // typed secret and relocks instead of transferring
@@ -691,10 +792,58 @@ impl App {
             // The unlocked dialog is modal: hits registered
             // for the panels beneath it must not activate
             // (policy toggles behind it would persist).
-            if self.controller.phase != LockPhase::Locked && id != "relock" {
+            // Post-unlock settings must be reachable (lock4):
+            // policy/a11y/theme/lock-request hits are the
+            // settings surface the unlocked state exists for;
+            // entry/user/unlock hits stay modal-blocked.
+            let settings_id = matches!(
+                id.as_str(),
+                "relock"
+                    | "lock-request"
+                    | "privacy-cycle"
+                    | "idle-prev"
+                    | "idle-next"
+                    | "toggle-suspend"
+                    | "toggle-lid"
+                    | "grace-cycle"
+                    | "toggle-media"
+                    | "toggle-switching"
+                    | "a11y-large"
+                    | "a11y-contrast"
+                    | "a11y-motion"
+                    | "a11y-announce"
+            ) || id.starts_with("theme:");
+            if self.controller.phase != LockPhase::Locked && !settings_id {
                 return;
             }
             self.activate(&id);
+        }
+    }
+
+    /// Route a text/paste event (lock4): an overlong paste
+    /// must never truncate into a different credential
+    /// that then submits and burns a lockout attempt.
+    fn handle_text(&mut self, text: &str) {
+        if self.controller.phase != LockPhase::Locked {
+            return;
+        }
+        if self.auth_chkpwd {
+            let selected = self.controller.current_user().map(|u| u.id.as_str());
+            if selected != self.current_user.as_deref() {
+                self.status = "Entry refused: unix_chkpwd can only verify the current user.".into();
+                return;
+            }
+        }
+        let count = text.chars().take(1024).count();
+        let max = self.controller.entry.kind().max_len();
+        if count > 1 && self.controller.entry.len() + count > max {
+            self.controller.entry_clear();
+            self.status =
+                format!("Entry too long (max {max} characters); entry cleared, nothing submitted.");
+            return;
+        }
+        for c in text.chars().take(256) {
+            self.controller.entry_push(c);
         }
     }
 
@@ -766,7 +915,7 @@ impl App {
             }
             SubmitResult::EntryTooShort => format!(
                 "Enter at least {} characters first.",
-                self.controller.entry.kind.min_len()
+                self.controller.entry.kind().min_len()
             ),
             SubmitResult::NoUserSelected => "No user selected.".into(),
             SubmitResult::AlreadyUnlockedDemo => {
@@ -863,7 +1012,7 @@ impl App {
             // must not type digits into a password field
             // (secure buffer included).
             if self.controller.phase != LockPhase::Locked
-                || self.controller.entry.kind != CredentialKind::Pin
+                || self.controller.entry.kind() != CredentialKind::Pin
             {
                 return;
             }
@@ -925,7 +1074,7 @@ impl App {
                 };
             }
             "kind-toggle" => {
-                let next = self.controller.entry.kind.other();
+                let next = self.controller.entry.kind().other();
                 if self.controller.method_allowed(next) {
                     self.controller.entry_set_kind(next);
                     self.controller.announcement =
@@ -1274,7 +1423,7 @@ fn draw_lock_panel(
             &if app.controller.method_refusal().is_some() {
                 "Sign-in unavailable".to_string()
             } else {
-                format!("Enter {}", entry.kind.label())
+                format!("Enter {}", entry.kind().label())
             },
             cx + 14.0,
             field.y() + 31.0,
@@ -1304,12 +1453,12 @@ fn draw_lock_panel(
     // the configured method instead of inviting entry the
     // policy would refuse.
     let kind_btn = Rect::new(cx - 180.0, y + 318.0, 176.0, 34.0);
-    if app.controller.method_allowed(entry.kind.other()) && !app.auth_chkpwd {
+    if app.controller.method_allowed(entry.kind().other()) && !app.auth_chkpwd {
         chrome::button(
             text,
             p,
             kind_btn,
-            &format!("Use {} instead", entry.kind.other().label()),
+            &format!("Use {} instead", entry.kind().other().label()),
             Btn::Normal,
             pal,
             kind_btn.contains(app.hover),
@@ -1320,7 +1469,7 @@ fn draw_lock_panel(
         let label = match app.controller.configured_methods() {
             Some(m) if !m.any_collectable() => "No sign-in method configured".to_string(),
             _ if app.auth_chkpwd => "Password entry only (unix_chkpwd)".to_string(),
-            _ => format!("Sign-in method: {} only", entry.kind.label()),
+            _ => format!("Sign-in method: {} only", entry.kind().label()),
         };
         text.draw_center(
             p,
@@ -1369,7 +1518,7 @@ fn draw_lock_panel(
     }
     // Announcement line (screen-reader text, shown when enabled).
     if app.a11y.announcements {
-        let announcement = match caps_lock_hint(app.caps_lock, entry.kind) {
+        let announcement = match caps_lock_hint(app.caps_lock, entry.kind()) {
             Some(hint) => format!("{} · {hint}.", app.controller.announcement),
             None => app.controller.announcement.clone(),
         };
@@ -1383,7 +1532,7 @@ fn draw_lock_panel(
 
     // PIN pad or password keyboard hint.
     let pad_y = y + 380.0;
-    if entry.kind == CredentialKind::Pin {
+    if entry.kind() == CredentialKind::Pin {
         let labels = [
             "1", "2", "3", "4", "5", "6", "7", "8", "9", "Clear", "0", "Back",
         ];
@@ -2512,6 +2661,15 @@ fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err("refusing symlinked/non-regular render destination".into());
         }
+        // Hardlink alias (lock4): truncating/renaming over
+        // one name must not clobber the other.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() > 1 {
+                return Err("refusing hardlinked render destination".into());
+            }
+        }
     }
     let mut cur = path.parent();
     while let Some(dir) = cur {
@@ -2547,48 +2705,91 @@ fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
 
 fn write_render_png(dest: &std::path::Path, png: &[u8]) -> Result<(), String> {
     check_render_destination(dest)?;
-    if let Some(parent) = dest.parent() {
-        if !parent.as_os_str().is_empty() {
+    let parent = match dest.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
             std::fs::create_dir_all(parent).map_err(|e| format!("create render parent: {e}"))?;
             check_render_destination(dest)?;
+            parent.to_path_buf()
+        }
+        _ => std::path::PathBuf::from("."),
+    };
+    // Atomic temp+rename (lock4): a failed write must not
+    // destroy the previous render, and the destination is
+    // never truncated through a swapped link. Temp is
+    // create_new in the destination directory.
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut last_err = String::new();
+    for attempt in 0..16u32 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(
+            ".crabby-lock-render.tmp-{}-{seq}-{attempt}",
+            std::process::id()
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o644);
+        }
+        match options.open(&tmp) {
+            Ok(mut file) => {
+                let result = file
+                    .write_all(png)
+                    .and_then(|()| file.sync_all())
+                    .map_err(|e| format!("write screenshot png: {e}"));
+                drop(file);
+                if let Err(e) = result {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
+                check_render_destination(dest)?;
+                if let Err(e) = std::fs::rename(&tmp, dest) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(format!("write screenshot png: {e}"));
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = format!("write screenshot png: {e}");
+                continue;
+            }
+            Err(e) => return Err(format!("write screenshot png: {e}")),
         }
     }
-    // Open with O_NOFOLLOW on Unix so a destination swapped
-    // for a symlink after the check above is refused at open
-    // instead of written through.
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        let flags = 0o400000;
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let flags = 0x0100;
-        options.custom_flags(flags);
-    }
-    use std::io::Write;
-    let mut file = options
-        .open(dest)
-        .map_err(|e| format!("write screenshot png: {e}"))?;
-    file.write_all(png)
-        .map_err(|e| format!("write screenshot png: {e}"))
+    Err(last_err)
 }
 
 /// `CRABBY_LOCK_RENDER` as a path: a non-UTF-8 value is a
 /// real destination, not an unset variable (`env::var`
 /// would error and silently drop the render request).
 /// Only unset/empty means no render, as before.
-fn render_path_from_env(v: Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
-    v.filter(|v| !v.is_empty()).map(std::path::PathBuf::from)
+fn render_path_from_env(
+    v: Option<std::ffi::OsString>,
+) -> Result<Option<std::path::PathBuf>, String> {
+    // Relative env path = cwd-relative truncation target
+    // (lock4); explicit CLI --render may stay relative.
+    match v.filter(|v| !v.is_empty()).map(std::path::PathBuf::from) {
+        Some(p) if !p.is_absolute() => Err("CRABBY_LOCK_RENDER must be an absolute path".into()),
+        other => Ok(other),
+    }
 }
 
 /// `CRABBY_LOCK_PREFS` as a path, same non-UTF-8 rule.
 /// Whitespace-only UTF-8 stays unset, as before; a
 /// non-UTF-8 value is a path, never whitespace-trimmed.
-fn prefs_path_from_env(v: Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
-    v.filter(|v| !v.is_empty() && v.to_str().map_or(true, |s| !s.trim().is_empty()))
+fn prefs_path_from_env(
+    v: Option<std::ffi::OsString>,
+) -> Result<Option<std::path::PathBuf>, String> {
+    match v
+        .filter(|v| !v.is_empty() && v.to_str().map_or(true, |s| !s.trim().is_empty()))
         .map(std::path::PathBuf::from)
+    {
+        Some(p) if !p.is_absolute() => Err("CRABBY_LOCK_PREFS must be an absolute path".into()),
+        other => Ok(other),
+    }
 }
 
 /// Whether the offset env override must be refused:
@@ -2656,10 +2857,16 @@ fn main() {
                 .and_then(|v| chrome::theme_from_str(&v))
         })
         .unwrap_or(ThemeKind::Light);
-    let render = args
-        .render
-        .clone()
-        .or_else(|| render_path_from_env(std::env::var_os("CRABBY_LOCK_RENDER")));
+    let render = match args.render.clone() {
+        Some(p) => Some(p),
+        None => match render_path_from_env(std::env::var_os("CRABBY_LOCK_RENDER")) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("crabby-lock: {e}");
+                std::process::exit(2);
+            }
+        },
+    };
     let demo = args.demo || render.is_some();
     if args.auth_chkpwd && demo {
         eprintln!("crabby-lock: --auth=unix-chkpwd cannot be combined with --demo/--render");
@@ -2684,7 +2891,15 @@ fn main() {
             .clone()
             .filter(|v| !v.trim().is_empty())
             .map(std::path::PathBuf::from)
-            .or_else(|| prefs_path_from_env(std::env::var_os("CRABBY_LOCK_PREFS")))
+            .or_else(
+                || match prefs_path_from_env(std::env::var_os("CRABBY_LOCK_PREFS")) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("crabby-lock: {e}");
+                        std::process::exit(2);
+                    }
+                },
+            )
             .or_else(default_path)
     };
     let mut app = App::new(
@@ -2708,7 +2923,7 @@ fn main() {
             eprintln!("crabby-lock: {e}");
             std::process::exit(2);
         }
-        println!("rendered {} ({w}x{h})", path.display());
+        println!("rendered {path:?} ({w}x{h})");
         return;
     }
 
@@ -2751,13 +2966,7 @@ fn main() {
                 app.click(Point::new(x as f32, y as f32));
             }
             Some(Event::Text(s)) => {
-                // Counted for the masked dots; stored only in the
-                // secure buffer in --auth=unix-chkpwd mode.
-                if app.controller.phase == LockPhase::Locked {
-                    for c in s.chars().take(256) {
-                        app.controller.entry_push(c);
-                    }
-                }
+                app.handle_text(&s);
             }
             Some(Event::Key {
                 key, pressed: true, ..
@@ -2968,9 +3177,9 @@ mod args_tests {
         // Simulate the live enforced policy: password only.
         app.controller
             .set_configured_methods(ConfiguredMethods::from_tokens(["password"]));
-        assert_eq!(app.controller.entry.kind, CredentialKind::Password);
+        assert_eq!(app.controller.entry.kind(), CredentialKind::Password);
         app.activate("kind-toggle");
-        assert_eq!(app.controller.entry.kind, CredentialKind::Password);
+        assert_eq!(app.controller.entry.kind(), CredentialKind::Password);
         assert!(app.status.contains("PIN entry is not configured"));
         app.activate("pin:1");
         assert_eq!(app.controller.entry.len(), 0);
@@ -3214,17 +3423,19 @@ mod audit_fix_tests {
         let render = std::ffi::OsString::from_vec(b"/tmp/out-\xff.png".to_vec());
         assert_eq!(
             super::render_path_from_env(Some(render.clone())),
-            Some(std::path::PathBuf::from(render))
+            Ok(Some(std::path::PathBuf::from(render)))
         );
-        assert_eq!(super::render_path_from_env(Some("".into())), None);
-        assert_eq!(super::render_path_from_env(None), None);
+        assert_eq!(super::render_path_from_env(Some("".into())), Ok(None));
+        assert_eq!(super::render_path_from_env(None), Ok(None));
+        assert!(super::render_path_from_env(Some("rel.png".into())).is_err());
         let prefs = std::ffi::OsString::from_vec(b"/tmp/prefs-\xff.txt".to_vec());
         assert_eq!(
             super::prefs_path_from_env(Some(prefs.clone())),
-            Some(std::path::PathBuf::from(prefs))
+            Ok(Some(std::path::PathBuf::from(prefs)))
         );
-        assert_eq!(super::prefs_path_from_env(Some("  ".into())), None);
-        assert_eq!(super::prefs_path_from_env(None), None);
+        assert_eq!(super::prefs_path_from_env(Some("  ".into())), Ok(None));
+        assert_eq!(super::prefs_path_from_env(None), Ok(None));
+        assert!(super::prefs_path_from_env(Some("rel.txt".into())).is_err());
     }
 
     #[test]
@@ -3310,6 +3521,48 @@ mod audit_fix_tests {
         let before_close = std::fs::read(&path).unwrap();
         app.persist_prefs();
         assert_eq!(std::fs::read(&path).unwrap(), before_close);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod lock4_tests {
+    #[test]
+    fn overlong_paste_clears_never_truncates() {
+        use super::{App, SeedState};
+        use crabby_lock::time::OffsetSource;
+        let mut app = App::new(
+            ui::ThemeKind::Light,
+            true,
+            false,
+            -300,
+            OffsetSource::Explicit,
+            None,
+            SeedState::Password,
+            None,
+        );
+        app.handle_text(&"x".repeat(200));
+        assert_eq!(app.controller.entry.len(), 0);
+        assert!(app.status.contains("too long"));
+        app.handle_text("hunter2");
+        assert_eq!(app.controller.entry.len(), 7);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn render_refuses_hardlink_and_writes_atomically() {
+        let dir = std::env::temp_dir().join(format!("crabby-lock-render4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"keep").unwrap();
+        let dest = dir.join("out.png");
+        std::fs::hard_link(&victim, &dest).unwrap();
+        assert!(super::write_render_png(&dest, b"png").is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        std::fs::remove_file(&dest).unwrap();
+        super::write_render_png(&dest, b"png").unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"png");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
