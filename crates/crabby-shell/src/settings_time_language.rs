@@ -771,7 +771,14 @@ impl SyncStatus {
         }
         match self.last_sync_unix {
             None => true,
-            Some(t) => now_unix - t > i64::from(interval_min.max(1)) * 60 * 4,
+            // A last-sync stamp in the future (beyond a small
+            // clock-skew allowance) is bogus and must not suppress
+            // the stale warning forever; saturating so a forged
+            // i64::MAX stamp cannot overflow the subtraction.
+            Some(t) => {
+                let age = now_unix.saturating_sub(t);
+                age < -300 || age > i64::from(interval_min.max(1)) * 60 * 4
+            }
         }
     }
 }
@@ -3464,12 +3471,24 @@ pub fn apply(
 
     let gate = gating_action(id);
     if actor == Actor::Agent {
-        let decision = match gate {
+        let mut decision = match gate {
             // Permission/audit rows and unknown rows: agents may not
             // edit their own permissions or audit configuration.
             None => Decision::Denied,
             Some(a) => s.agent.authorize(a, confirmed),
         };
+        // Turning offline-only dictation OFF lets audio leave the
+        // machine (proof26): high-risk whatever the row's generic
+        // speech-settings permission says, so it always needs a
+        // fresh confirmation. Turning it back on stays low-risk.
+        if decision == Decision::Allowed
+            && id == "speech.offline_only"
+            && action == Action::Toggle
+            && s.speech.offline_only
+            && !confirmed
+        {
+            decision = Decision::NeedsConfirmation;
+        }
         if decision != Decision::Allowed {
             if s.agent.audit.include_denied {
                 audit.append(
@@ -4866,5 +4885,64 @@ mod executor_tests {
 
         let out = apply_time_language_with(&MockRunner::new(), OsKind::Other, &s);
         assert_eq!(out.status, HostStatus::Refused);
+    }
+}
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_future_last_sync_needs_attention() {
+        let status = SyncStatus {
+            last_sync_unix: Some(2_000_000_000),
+            drift_secs: 0,
+            consecutive_failures: 0,
+        };
+        assert!(
+            status.needs_attention(1_700_000_000, ClockSync::Automatic, 60),
+            "a last-sync stamp years in the future suppresses the stale-clock warning forever"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_agent_cannot_silently_disable_offline_only_dictation() {
+        let mut s = TimeLanguageSettings::default();
+        assert!(s.speech.offline_only);
+        let mut audit = AuditLog::new();
+        let out = apply(
+            &mut s,
+            "speech.offline_only",
+            Action::Toggle,
+            Actor::Agent,
+            false,
+            1000,
+            &mut audit,
+        );
+        assert_eq!(
+            out.decision,
+            Decision::NeedsConfirmation,
+            "agent turned off offline-only dictation as low risk"
+        );
+        assert!(
+            s.speech.offline_only,
+            "offline_only flipped without confirmation"
+        );
+        // With confirmation the same toggle is allowed (not bricked).
+        let out = apply(
+            &mut s,
+            "speech.offline_only",
+            Action::Toggle,
+            Actor::Agent,
+            true,
+            1001,
+            &mut audit,
+        );
+        assert_eq!(out.decision, Decision::Allowed);
+        assert!(!s.speech.offline_only);
     }
 }
