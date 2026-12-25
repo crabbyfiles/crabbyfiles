@@ -337,7 +337,7 @@ fn is_compose_prefix(seq: &[char]) -> bool {
     matches!(seq, ['(']) // (c) (r) (p) are the 3-char forms
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum State {
     Idle,
     Dead(DeadKey),
@@ -345,11 +345,17 @@ enum State {
 }
 
 /// Result of feeding one input event.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ComposeOutcome {
     /// Text to send to the PTY (may be several chars when a
     /// failed composition falls back to literal text).
     Emit(String),
+    /// Text to send, and a new composition is already
+    /// pending (dead key pressed over a dead key / compose
+    /// sequence). Carries the pending hint so a UI trusting
+    /// the outcome does not miss the armed state
+    /// (proof14 late audit; new variant — chief-call).
+    EmitPending { emit: String, hint: String },
     /// Composition is pending; nothing to send yet. Carries a
     /// display hint (the accent / partial sequence).
     Pending(String),
@@ -357,7 +363,7 @@ pub enum ComposeOutcome {
     Cancelled,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Composer {
     state: State,
 }
@@ -382,7 +388,12 @@ impl Composer {
         match &self.state {
             State::Idle => None,
             State::Dead(key) => Some(key.accent().to_string()),
-            State::Compose(seq) => Some(seq.iter().collect()),
+            // Display text only: never raw controls/spoof.
+            State::Compose(seq) => Some(
+                seq.iter()
+                    .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(**c))
+                    .collect(),
+            ),
         }
     }
 
@@ -398,11 +409,17 @@ impl Composer {
             State::Dead(prev) if prev == key => ComposeOutcome::Emit(key.accent().to_string()),
             State::Dead(prev) => {
                 self.state = State::Dead(key);
-                ComposeOutcome::Emit(prev.accent().to_string())
+                ComposeOutcome::EmitPending {
+                    emit: prev.accent().to_string(),
+                    hint: key.accent().to_string(),
+                }
             }
             State::Compose(seq) => {
                 self.state = State::Dead(key);
-                ComposeOutcome::Emit(seq.iter().collect())
+                ComposeOutcome::EmitPending {
+                    emit: seq.iter().collect(),
+                    hint: key.accent().to_string(),
+                }
             }
         }
     }
@@ -411,13 +428,55 @@ impl Composer {
     pub fn start_compose(&mut self) -> ComposeOutcome {
         match std::mem::replace(&mut self.state, State::Compose(Vec::new())) {
             State::Idle => ComposeOutcome::Pending(String::new()),
-            State::Dead(key) => ComposeOutcome::Emit(key.accent().to_string()),
-            State::Compose(seq) => ComposeOutcome::Emit(seq.iter().collect()),
+            State::Dead(key) => ComposeOutcome::EmitPending {
+                emit: key.accent().to_string(),
+                hint: String::new(),
+            },
+            State::Compose(seq) => ComposeOutcome::EmitPending {
+                emit: seq.iter().collect(),
+                hint: String::new(),
+            },
         }
     }
 
     /// A regular character was typed.
     pub fn feed_char(&mut self, c: char) -> ComposeOutcome {
+        // Controls/spoof-format in a pending state cancel
+        // (Escape cancels per module contract); they are
+        // never composed, hinted, or emitted raw.
+        // Typed whitespace keys flush a pending dead key
+        // (accent + key) instead of vanishing with it:
+        // nothing typed is ever swallowed (proof 19).
+        if self.is_pending()
+            && ((c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+                || crate::proof3::is_spoof_format(c))
+        {
+            self.state = State::Idle;
+            return ComposeOutcome::Cancelled;
+        }
+        // Idle is not a raw-control channel either
+        // (proof15): ESC/DEL/C1/spoof-format fed as a
+        // "character" cancels instead of emitting to the
+        // PTY. Typed whitespace keys (tab/enter) still
+        // emit; dedicated paths own ESC/backspace.
+        if !self.is_pending()
+            && ((c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+                || crate::proof3::is_spoof_format(c))
+        {
+            return ComposeOutcome::Cancelled;
+        }
+        // Enter/Tab/CR are keys, not compose-sequence
+        // characters (proof22): accumulating them emitted
+        // them later glued to the next char. Flush any
+        // pending accent/sequence literally, then the key.
+        if matches!(c, '\t' | '\r' | '\n') && self.is_pending() {
+            let prefix = match std::mem::replace(&mut self.state, State::Idle) {
+                State::Idle => String::new(),
+                State::Dead(key) => key.accent().to_string(),
+                State::Compose(seq) => seq.iter().collect(),
+            };
+            return ComposeOutcome::Emit(format!("{prefix}{c}"));
+        }
         match std::mem::replace(&mut self.state, State::Idle) {
             State::Idle => ComposeOutcome::Emit(c.to_string()),
             State::Dead(key) => {
@@ -501,6 +560,42 @@ impl Composer {
     }
 }
 
+// Debug carries lengths only: composed text is what the
+// user is typing (proof27).
+impl std::fmt::Debug for ComposeOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ComposeOutcome::Emit(text) => f.debug_struct("Emit").field("len", &text.len()).finish(),
+            ComposeOutcome::EmitPending { emit, hint } => f
+                .debug_struct("EmitPending")
+                .field("emit_len", &emit.len())
+                .field("hint_len", &hint.len())
+                .finish(),
+            ComposeOutcome::Pending(hint) => f
+                .debug_struct("Pending")
+                .field("hint_len", &hint.len())
+                .finish(),
+            ComposeOutcome::Cancelled => f.write_str("Cancelled"),
+        }
+    }
+}
+impl std::fmt::Debug for State {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            State::Idle => f.write_str("Idle"),
+            State::Dead(key) => f.debug_tuple("Dead").field(key).finish(),
+            State::Compose(seq) => f.debug_struct("Compose").field("len", &seq.len()).finish(),
+        }
+    }
+}
+impl std::fmt::Debug for Composer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Composer")
+            .field("state", &self.state)
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -508,6 +603,7 @@ mod tests {
     fn emit(outcome: ComposeOutcome) -> String {
         match outcome {
             ComposeOutcome::Emit(s) => s,
+            ComposeOutcome::EmitPending { emit, .. } => emit,
             other => panic!("expected Emit, got {other:?}"),
         }
     }
