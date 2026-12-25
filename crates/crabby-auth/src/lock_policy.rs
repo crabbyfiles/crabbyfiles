@@ -293,6 +293,11 @@ impl EnforcedLockPolicy {
                 _ => {}
             }
         }
+        // Writer emits all nine keys; a partial file is a
+        // truncation/forgery, never honour its weakened rows.
+        if seen.len() != 9 {
+            return EnforcedLockPolicy::default();
+        }
         p
     }
 
@@ -626,7 +631,7 @@ mod proof57_tests {
             assert_eq!(p.preview_mode, PreviewMode::HideAll);
         }
         // Writer empty method set means no method, not default password.
-        let p = EnforcedLockPolicy::from_text("crabby-lock-policy\t1\nmethods\t\n");
+        let p = EnforcedLockPolicy::from_text("crabby-lock-policy\t1\nidle\t300\nlock_on_sleep\t1\nrequire\tif-away\ndynamic\t1\t-80\t30\nattempts\t3\t10\nmethods\t\npreview\tsender\nmedia\t0\nwidgets\t1\n");
         assert!(p.configured_methods.is_empty());
         assert!(!p.method_allowed("password"));
         // Sender-only redaction must not leak escapes/invisibles.
@@ -691,7 +696,7 @@ mod proof70_tests {
         assert_eq!((p.max_attempts, p.base_lockout_secs), (5, 30));
         // In-range writer values still honoured, boundaries included.
         let p = EnforcedLockPolicy::from_text(
-            "crabby-lock-policy\t1\nidle\t86400\nattempts\t20\t3600\n",
+            "crabby-lock-policy\t1\nidle\t86400\nlock_on_sleep\t1\nrequire\talways\ndynamic\t0\t-80\t30\nattempts\t20\t3600\nmethods\tpassword\npreview\thide\nmedia\t0\nwidgets\t0\n",
         );
         assert_eq!(
             (p.idle_timeout_secs, p.max_attempts, p.base_lockout_secs),
@@ -724,7 +729,7 @@ mod proof173_tests {
         }
         // Identical duplicates carry no splice ambiguity.
         let p = EnforcedLockPolicy::from_text(
-            "crabby-lock-policy\t1\nidle\t300\nidle\t300\npreview\thide\n",
+            "crabby-lock-policy\t1\nidle\t300\nidle\t300\nlock_on_sleep\t1\nrequire\talways\ndynamic\t0\t-80\t30\nattempts\t3\t10\nmethods\tpassword\npreview\thide\nmedia\t0\nwidgets\t0\n",
         );
         assert!(p.from_file);
         assert_eq!(p.idle_timeout_secs, 300);
@@ -743,5 +748,20 @@ mod proof173_tests {
         );
         assert_eq!(p.redact("Mail", "  ", "body").0, "Notification");
         assert_eq!(p.redact("Mail", "Hi", "body").0, "Hi");
+    }
+}
+
+#[cfg(test)]
+mod auth_resume1_tests {
+    use super::*;
+    #[test]
+    fn partial_policy_never_honoured() {
+        for t in [
+            "crabby-lock-policy\t1\nidle\t0\n",
+            "crabby-lock-policy\t1\nrequire\tnever\npreview\tshow\n",
+        ] {
+            let p = EnforcedLockPolicy::from_text(t);
+            assert!(!p.from_file && p.idle_timeout_secs == 900);
+        }
     }
 }
