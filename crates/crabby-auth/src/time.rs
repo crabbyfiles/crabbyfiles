@@ -52,7 +52,17 @@ pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     // print (its clamp is ~1M years), still overflow-safe.
     let y = y.clamp(-10_000_000, 10_000_000);
     let m = m.clamp(1, 12);
-    let d = d.clamp(1, 31);
+    // Clamp the day to the real month length (as
+    // format_date_long does): 31 February rolling over to
+    // 3 March makes the two paths disagree on invalid dates.
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let month_len = match m {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    let d = d.clamp(1, month_len);
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400);
@@ -145,7 +155,11 @@ pub fn format_date_long(c: &Civil) -> String {
     // Clamp to the real month length: 31 February is not a date
     // a lock screen may print, however the Civil was built.
     let month = c.month.clamp(1, 12);
-    let leap = c.year % 4 == 0 && (c.year % 100 != 0 || c.year % 400 == 0);
+    // Print the clamped year the weekday is computed for:
+    // a hand-built year past the supported range must not
+    // print one year with another year's weekday.
+    let year = c.year.clamp(-10_000_000, 10_000_000);
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
     let month_len = match month {
         2 if leap => 29,
         2 => 28,
@@ -155,13 +169,13 @@ pub fn format_date_long(c: &Civil) -> String {
     // Recompute the weekday from the clamped date actually
     // printed; a hand-built Civil's weekday field may disagree.
     let day = c.day.clamp(1, month_len);
-    let weekday = weekday_from_days(days_from_civil(c.year, month, day));
+    let weekday = weekday_from_days(days_from_civil(year, month, day));
     format!(
         "{}, {} {} {}",
         WEEKDAYS[weekday as usize],
         day,
         MONTHS[(month - 1) as usize],
-        c.year
+        year
     )
 }
 
@@ -234,10 +248,59 @@ pub fn parse_env_offset_secs(v: &str) -> Option<i32> {
     Some((secs / 60) as i32)
 }
 
+/// `/bin/date +%z` with a deadline and a bounded read: a
+/// broken/hostile date binary must not hang the lock path or
+/// make it buffer unbounded output before the size check.
+/// Absolute path only (no PATH lookup).
+#[cfg(unix)]
+fn system_date_offset_min() -> Option<i32> {
+    use std::io::Read;
+    let mut child = std::process::Command::new("/bin/date")
+        .arg("+%z")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.by_ref().take(17).read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    let buf = rx.recv_timeout(std::time::Duration::from_secs(1)).ok()?;
+    if buf.len() > 16 {
+        return None;
+    }
+    parse_offset_hhmm(&String::from_utf8(buf).ok()?)
+}
+
 /// Discover the local fixed offset; the returned source lets the
 /// UI label it honestly.
 pub fn discover_offset_min() -> (i32, OffsetSource) {
-    if let Ok(v) = std::env::var("CRABBY_TZ_OFFSET_SECS") {
+    // Present-but-non-UTF8 is invalid explicit config, not
+    // absence: it must not fall through to system date.
+    if let Some(v) = std::env::var_os("CRABBY_TZ_OFFSET_SECS") {
+        let Some(v) = v.to_str() else {
+            return (0, OffsetSource::UtcFallback);
+        };
         // Present-but-invalid explicit config must not silently
         // fall through to a different offset source.
         return match parse_env_offset_secs(&v) {
@@ -247,16 +310,8 @@ pub fn discover_offset_min() -> (i32, OffsetSource) {
     }
     #[cfg(unix)]
     {
-        if let Ok(out) = std::process::Command::new("/bin/date").arg("+%z").output() {
-            // A failed date process printing a plausible offset
-            // is not a system offset; oversized stdout neither.
-            if out.status.success() && out.stdout.len() <= 16 {
-                if let Ok(s) = String::from_utf8(out.stdout) {
-                    if let Some(min) = parse_offset_hhmm(&s) {
-                        return (min, OffsetSource::SystemDate);
-                    }
-                }
-            }
+        if let Some(min) = system_date_offset_min() {
+            return (min, OffsetSource::SystemDate);
         }
     }
     (0, OffsetSource::UtcFallback)
@@ -267,8 +322,20 @@ pub fn format_countdown(secs: i64) -> String {
     if secs <= 0 {
         return "0 s".into();
     }
-    let (m, s) = (secs / 60, secs % 60);
-    if m > 0 {
+    // Bounded, layout-safe rollup: a hand-built
+    // locked_until of i64::MAX must not print a 19-digit
+    // minute count on the lock surface.
+    if secs > 7 * 86_400 {
+        return "more than 7 days".into();
+    }
+    let (d, rem) = (secs / 86_400, secs % 86_400);
+    let (h, rem) = (rem / 3600, rem % 3600);
+    let (m, s) = (rem / 60, rem % 60);
+    if d > 0 {
+        format!("{d} d {h} h")
+    } else if h > 0 {
+        format!("{h} h {m} min")
+    } else if m > 0 {
         if s > 0 {
             format!("{m} min {s} s")
         } else {
@@ -465,5 +532,28 @@ mod auth3_tests {
             weekday: 0,
         };
         assert_eq!(format_date_long(&c), "Tuesday, 15 December 2026");
+    }
+}
+
+#[cfg(test)]
+mod auth4_tests {
+    use super::*;
+    #[test]
+    fn auth4_coherence_and_countdown_bounds() {
+        assert_eq!(days_from_civil(2026, 2, 31), days_from_civil(2026, 2, 28));
+        let c = Civil {
+            year: i64::MAX,
+            month: 12,
+            day: 15,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            weekday: 0,
+        };
+        let printed = format_date_long(&c);
+        assert!(printed.ends_with("10000000"), "{printed}");
+        assert_eq!(format_countdown(i64::MAX), "more than 7 days");
+        assert_eq!(format_countdown(3661), "1 h 1 min");
+        assert_eq!(format_countdown(125), "2 min 5 s");
     }
 }

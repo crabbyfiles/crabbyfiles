@@ -110,6 +110,16 @@ pub struct SessionLockMachine {
     /// Compositor sent `locked`: only then may a lock be claimed,
     /// even if a failure moved us to FailedLocked before it.
     compositor_confirmed: bool,
+    /// Lock epoch: bumped only when a lock starts/ends, so a
+    /// compositor event can be bound to the lock object it
+    /// belongs to (see `on_compositor_locked_for`).
+    lock_epoch: u64,
+    /// Freshness window for the timed verify path
+    /// (`begin_verify_at`): (issued_unix, deadline_unix).
+    /// `None` on the legacy untimed path.
+    verify_window: Option<(i64, i64)>,
+    /// Deadline for sending the unlock after a timed verify.
+    unlock_deadline: Option<i64>,
 }
 
 impl SessionLockMachine {
@@ -127,6 +137,9 @@ impl SessionLockMachine {
             generation: 0,
             overflow_untracked: false,
             compositor_confirmed: false,
+            lock_epoch: 0,
+            verify_window: None,
+            unlock_deadline: None,
         }
     }
 
@@ -151,6 +164,23 @@ impl SessionLockMachine {
     /// compositor to unlock.
     pub fn may_unlock(&self) -> bool {
         self.state == LockState::Unlocking
+    }
+    /// Timed unlock check: a verification that succeeded
+    /// through `begin_verify_at`/`on_verify_result_at` only
+    /// authorizes sending the unlock until its deadline; a
+    /// stale `Unlocking` (suspended greeter, hung caller)
+    /// must not unlock hours later. Untimed-path unlocks have
+    /// no deadline recorded and report `may_unlock()`.
+    pub fn may_unlock_at(&self, now_unix: i64) -> bool {
+        self.may_unlock()
+            && self
+                .unlock_deadline
+                .is_none_or(|deadline| now_unix <= deadline)
+    }
+    /// Current lock epoch, for binding compositor events to
+    /// this lock (capture it after `request_lock`).
+    pub fn lock_epoch(&self) -> u64 {
+        self.lock_epoch
     }
     pub fn uncovered_outputs(&self) -> Vec<u32> {
         self.outputs.difference(&self.covered).copied().collect()
@@ -191,6 +221,9 @@ impl SessionLockMachine {
         self.covered.clear();
         self.overflow_untracked = false;
         self.compositor_confirmed = false;
+        self.verify_window = None;
+        self.unlock_deadline = None;
+        self.lock_epoch = self.lock_epoch.wrapping_add(1);
         self.generation = self.generation.wrapping_add(1);
         self.state = LockState::Locking;
         true
@@ -210,6 +243,13 @@ impl SessionLockMachine {
         true
     }
 
+    /// `locked` event bound to a lock epoch: a stale event
+    /// from a previous lock object must not confirm a new
+    /// lock the compositor has not confirmed yet.
+    pub fn on_compositor_locked_for(&mut self, epoch: u64) -> bool {
+        epoch == self.lock_epoch && self.on_compositor_locked()
+    }
+
     /// Compositor `finished` event: the lock is over (denied
     /// before confirmation, or the compositor unlocked). Caller
     /// destroys lock surfaces/objects; UI must stop claiming a
@@ -220,25 +260,59 @@ impl SessionLockMachine {
         self.covered.clear();
         self.overflow_untracked = false;
         self.compositor_confirmed = false;
+        self.verify_window = None;
+        self.unlock_deadline = None;
+        self.lock_epoch = self.lock_epoch.wrapping_add(1);
         self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// `finished` bound to a lock epoch: a stale `finished`
+    /// from a previous lock must not tear down a relock.
+    /// Returns false (no state change) on epoch mismatch.
+    pub fn on_compositor_finished_for(&mut self, epoch: u64) -> bool {
+        if epoch != self.lock_epoch {
+            return false;
+        }
+        self.on_compositor_finished();
+        true
     }
 
     /// A lock surface for `output` is configured and committed.
     pub fn mark_output_covered(&mut self, output: u32) -> bool {
-        if !matches!(
-            self.state,
-            LockState::Locking | LockState::Locked | LockState::FailedLocked
-        ) {
+        if self.state == LockState::Unlocked {
             return false;
         }
         if !self.outputs.contains(&output) {
             // A covered surface for an output we never tracked
-            // means our topology omitted a real output: latch
-            // failed and require re-covering everything tracked
-            // before verification may proceed.
+            // means our topology omitted a real output — in
+            // ANY active state, including Verifying/Unlocking,
+            // where ignoring it would let an unlock proceed
+            // over a mis-modelled topology. Adopt the output
+            // (so its later failure/removal is tracked) when
+            // under the cap, latch failed, and require
+            // re-covering everything before verification may
+            // proceed; at the cap it stays untracked and the
+            // failure latches until the lock ends, like the
+            // hotplug-overflow case.
             self.generation = self.generation.wrapping_add(1);
             self.covered.clear();
+            self.unlock_deadline = None;
+            if self.outputs.len() < MAX_OUTPUTS {
+                self.outputs.insert(output);
+                self.covered.insert(output);
+            } else {
+                self.overflow_untracked = true;
+            }
             self.state = LockState::FailedLocked;
+            return false;
+        }
+        if !matches!(
+            self.state,
+            LockState::Locking | LockState::Locked | LockState::FailedLocked
+        ) {
+            // Known output, already covered (begin_verify
+            // required full coverage): a duplicate configure
+            // event changes nothing.
             return false;
         }
         self.covered.insert(output);
@@ -337,9 +411,17 @@ impl SessionLockMachine {
     /// Surface/protocol failure while the compositor holds (or
     /// is taking) the lock: stay locked, surface the failure.
     pub fn on_surface_failure(&mut self) {
+        // FailedLocked included: a second surface failure
+        // during recovery must clear the re-covered set, or
+        // re-marking the remaining outputs recovers to Locked
+        // over a surface that just failed again.
         if matches!(
             self.state,
-            LockState::Locking | LockState::Locked | LockState::Verifying | LockState::Unlocking
+            LockState::Locking
+                | LockState::Locked
+                | LockState::Verifying
+                | LockState::Unlocking
+                | LockState::FailedLocked
         ) {
             self.generation = self.generation.wrapping_add(1);
             // The retained covered set is exactly what a surface
@@ -361,13 +443,58 @@ impl SessionLockMachine {
         // replayed from a previous (rejected/unavailable)
         // attempt must not unlock this one.
         self.generation = self.generation.wrapping_add(1);
+        self.verify_window = None;
+        self.unlock_deadline = None;
         self.state = LockState::Verifying;
         Some(VerifyToken(self.instance, self.generation))
+    }
+
+    /// Timed verification: the result must arrive within
+    /// `ttl_secs` (clamped 1..=300) of `now_unix`, and the
+    /// unlock it authorizes must be sent within the same
+    /// window (`may_unlock_at`). A backend hang or suspended
+    /// greeter cannot turn an old success into a fresh
+    /// unlock. Prefer this over the untimed path.
+    pub fn begin_verify_at(&mut self, now_unix: i64, ttl_secs: i64) -> Option<VerifyToken> {
+        let token = self.begin_verify()?;
+        let deadline = now_unix.saturating_add(ttl_secs.clamp(1, 300));
+        self.verify_window = Some((now_unix, deadline));
+        Some(token)
     }
 
     /// Verification outcome. Success unlocks only with the
     /// current token, still verifying, still fully covered.
     /// Anything else leaves the session locked.
+    /// Timed result: refuses (staying locked) when the
+    /// verify window has passed or the clock moved backwards
+    /// past issuance. On success the unlock deadline is the
+    /// verify deadline.
+    pub fn on_verify_result_at(
+        &mut self,
+        token: VerifyToken,
+        outcome: super::AuthOutcome,
+        now_unix: i64,
+    ) -> bool {
+        if let Some((issued, deadline)) = self.verify_window {
+            if now_unix < issued || now_unix > deadline {
+                if self.state == LockState::Verifying
+                    && token.0 == self.instance
+                    && token.1 == self.generation
+                {
+                    self.state = LockState::Locked;
+                    self.verify_window = None;
+                }
+                return false;
+            }
+        }
+        let ok = self.on_verify_result(token, outcome);
+        if ok {
+            self.unlock_deadline = self.verify_window.map(|(_, deadline)| deadline);
+        }
+        self.verify_window = None;
+        ok
+    }
+
     pub fn on_verify_result(&mut self, token: VerifyToken, outcome: super::AuthOutcome) -> bool {
         if self.state != LockState::Verifying
             || token.0 != self.instance
@@ -399,6 +526,9 @@ impl SessionLockMachine {
             self.covered.clear();
             self.overflow_untracked = false;
             self.compositor_confirmed = false;
+            self.verify_window = None;
+            self.unlock_deadline = None;
+            self.lock_epoch = self.lock_epoch.wrapping_add(1);
             self.generation = self.generation.wrapping_add(1);
         }
     }
@@ -661,7 +791,15 @@ mod auth3_tests {
         assert!(m.mark_output_covered(1));
         assert!(m.mark_output_covered(2));
         assert_eq!(m.state(), LockState::Locked);
+        // 99 was adopted when its surface appeared, so its
+        // removal is now a tracked topology change, and the
+        // remaining outputs are still covered.
+        assert!(m.all_outputs_covered());
         m.on_output_removed(99);
+        assert_eq!(m.state(), LockState::Locked);
+        assert!(m.all_outputs_covered());
+        // A genuinely unknown removal still latches failed.
+        m.on_output_removed(77);
         assert_eq!(m.state(), LockState::FailedLocked);
         assert!(m.begin_verify().is_none());
     }
@@ -677,5 +815,72 @@ mod auth3_tests {
         assert!(!b.may_unlock());
         assert!(b.on_verify_result(token_b, AuthOutcome::Accepted));
         assert!(b.may_unlock());
+    }
+}
+
+#[cfg(test)]
+mod auth4_tests {
+    use super::*;
+    use crate::AuthOutcome;
+    fn locked() -> SessionLockMachine {
+        let mut m = SessionLockMachine::new(LockBackend::ExtSessionLock);
+        assert!(m.request_lock([1, 2]));
+        assert!(m.on_compositor_locked());
+        assert!(m.mark_output_covered(1));
+        assert!(m.mark_output_covered(2));
+        m
+    }
+    #[test]
+    fn auth4_unknown_covered_revokes_verify_and_unlock() {
+        let mut m = locked();
+        let token = m.begin_verify().unwrap();
+        assert!(!m.mark_output_covered(99));
+        assert_eq!(m.state(), LockState::FailedLocked);
+        assert!(!m.on_verify_result(token, AuthOutcome::Accepted));
+        assert!(!m.may_unlock());
+        // 99 adopted: re-covering tracked outputs recovers.
+        assert!(m.mark_output_covered(1));
+        assert!(m.mark_output_covered(2));
+        assert_eq!(m.state(), LockState::Locked);
+        assert!(m.all_outputs_covered());
+        let token = m.begin_verify().unwrap();
+        assert!(m.on_verify_result(token, AuthOutcome::Accepted));
+        assert!(m.may_unlock());
+        assert!(!m.mark_output_covered(55));
+        assert!(!m.may_unlock(), "unknown covered revokes Unlocking");
+    }
+    #[test]
+    fn auth4_second_surface_failure_during_recovery_clears() {
+        let mut m = locked();
+        m.on_surface_failure();
+        assert_eq!(m.state(), LockState::FailedLocked);
+        assert!(m.mark_output_covered(1));
+        m.on_surface_failure();
+        assert!(m.mark_output_covered(2));
+        assert_eq!(
+            m.state(),
+            LockState::FailedLocked,
+            "1 failed again mid-recovery"
+        );
+        assert!(m.mark_output_covered(1));
+        assert_eq!(m.state(), LockState::Locked);
+    }
+    #[test]
+    fn auth4_timed_verify_and_epoch_binding() {
+        let mut m = SessionLockMachine::new(LockBackend::ExtSessionLock);
+        assert!(m.request_lock([1]));
+        let epoch = m.lock_epoch();
+        assert!(!m.on_compositor_locked_for(epoch + 1));
+        assert!(m.on_compositor_locked_for(epoch));
+        assert!(m.mark_output_covered(1));
+        let token = m.begin_verify_at(1_000, 60).unwrap();
+        assert!(!m.on_verify_result_at(token, AuthOutcome::Accepted, 1_061));
+        assert!(!m.may_unlock());
+        let token = m.begin_verify_at(2_000, 60).unwrap();
+        assert!(m.on_verify_result_at(token, AuthOutcome::Accepted, 2_030));
+        assert!(m.may_unlock_at(2_060));
+        assert!(!m.may_unlock_at(2_061), "stale unlock authorization");
+        assert!(!m.on_compositor_finished_for(epoch + 9));
+        assert!(m.on_compositor_finished_for(epoch));
     }
 }

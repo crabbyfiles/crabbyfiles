@@ -68,7 +68,8 @@ pub fn is_format_spoof(c: char) -> bool {
         | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
         | '\u{fff9}'..='\u{fffc}' | '\u{ffa0}'
         | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
-        | '\u{e0000}'..='\u{e0fff}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
+        | '\u{e0000}'..='\u{e0fff}' | '\u{13430}'..='\u{1343f}' | '\u{13441}' | '\u{13442}'
+        | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
 }
 
 pub fn initials_for(display_name: &str, fallback: &str) -> String {
@@ -78,9 +79,12 @@ pub fn initials_for(display_name: &str, fallback: &str) -> String {
     // scalar so initials stay at most two characters wide.
     let mut out = String::new();
     // Bounded scan: a hostile display name must not make the
-    // avatar path walk megabytes looking for an initial.
+    // avatar path walk megabytes looking for an initial. The
+    // bound applies before split_whitespace, which would
+    // otherwise walk a megabyte of leading whitespace whole.
+    let bounded: String = display_name.chars().take(4096).collect();
     let mut budget = 512usize;
-    for word in display_name.split_whitespace().take(64) {
+    for word in bounded.split_whitespace().take(64) {
         if out.chars().count() >= 2 || budget == 0 {
             break;
         }
@@ -130,11 +134,16 @@ impl NotificationPrivacy {
     pub fn safe_default() -> Self {
         NotificationPrivacy::HideBody
     }
+    /// Cycle toward *more* privacy, never wrapping from the
+    /// most private setting to the most exposing: one extra
+    /// tap on a cycle button must not publish notification
+    /// bodies. `ShowAll` is opt-in through settings, not a
+    /// cycle step.
     pub fn next(self) -> Self {
         match self {
             NotificationPrivacy::ShowAll => NotificationPrivacy::HideBody,
             NotificationPrivacy::HideBody => NotificationPrivacy::HideAll,
-            NotificationPrivacy::HideAll => NotificationPrivacy::ShowAll,
+            NotificationPrivacy::HideAll => NotificationPrivacy::HideBody,
         }
     }
 }
@@ -185,13 +194,19 @@ impl CredentialKind {
 /// `docs/LOCK_SCREEN.md`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CredentialEntry {
-    pub kind: CredentialKind,
+    // Private: direct assignment would bypass set_kind's
+    // clearing and reinterpret a PIN entry as a password (or
+    // leave a 128-char password length in a PIN entry).
+    kind: CredentialKind,
     len: usize,
 }
 
 impl CredentialEntry {
     pub fn new(kind: CredentialKind) -> Self {
         Self { kind, len: 0 }
+    }
+    pub fn kind(&self) -> CredentialKind {
+        self.kind
     }
     pub fn len(&self) -> usize {
         self.len
@@ -269,17 +284,23 @@ impl LockoutPolicy {
     pub fn delay_after(&self, failures: u32) -> i64 {
         // An absurd free allowance is a hostile/buggy policy
         // too: clamp it (as base/max are clamped below) so it
-        // cannot disable lockout entirely.
-        let free_attempts = self.free_attempts.min(100);
+        // cannot disable lockout entirely. 20 matches the
+        // lock-policy writer's max attempts; 100 unthrottled
+        // guesses is 1% of a 4-digit PIN space per cycle.
+        let free_attempts = self.free_attempts.min(20);
         if failures <= free_attempts {
             return 0;
         }
         // A hostile/buggy policy (non-positive or inverted bounds)
         // must fail closed with a real delay, never with zero or a
         // negative "lockout" that lets guessing continue.
-        let cap = self.max_secs.clamp(1, 86_400);
+        // Floor the cap too: a 1s cap is ~86k guesses/day, a
+        // nonzero delay that throttles nothing meaningful.
+        let cap = self.max_secs.clamp(5, 86_400);
         let n = failures - free_attempts - 1;
-        let mut delay = self.base_secs.clamp(1, cap);
+        // Base floor matches cap floor: first lockout is at
+        // least 5s however the policy was hand-built.
+        let mut delay = self.base_secs.clamp(5.min(cap), cap);
         for _ in 0..n.min(30) {
             delay = delay.saturating_mul(2);
             if delay >= cap {
@@ -413,6 +434,7 @@ impl Authenticator for DemoAuthenticator {
         // trim into acceptance on a login surface.
         let identity_ok = |s: &str| {
             !s.is_empty()
+                && s.len() <= 256
                 && !s
                     .chars()
                     .any(|c| c.is_whitespace() || c.is_control() || is_format_spoof(c))
@@ -757,5 +779,36 @@ mod auth3_tests {
             assert!(is_format_spoof(c), "{c:?} must be refused");
         }
         assert!(!is_format_spoof('a'));
+    }
+}
+
+#[cfg(test)]
+mod auth4_tests {
+    use super::*;
+    #[test]
+    fn auth4_entry_kind_sealed_and_privacy_never_wraps_to_showall() {
+        let mut e = CredentialEntry::new(CredentialKind::Pin);
+        for c in "1234".chars() {
+            assert!(e.push(c));
+        }
+        assert_eq!(e.kind(), CredentialKind::Pin);
+        e.set_kind(CredentialKind::Password);
+        assert!(e.is_empty() && e.kind() == CredentialKind::Password);
+        assert_eq!(
+            NotificationPrivacy::HideAll.next(),
+            NotificationPrivacy::HideBody
+        );
+        assert!(is_format_spoof('\u{13441}') && is_format_spoof('\u{13442}'));
+        // Hostile policy floors are meaningful, not just nonzero.
+        let p = LockoutPolicy {
+            free_attempts: u32::MAX,
+            base_secs: 1,
+            max_secs: 1,
+        };
+        assert_eq!(p.delay_after(20), 0);
+        assert!(p.delay_after(21) >= 5);
+        // Bounded initials scan over whitespace flood.
+        let flood = " ".repeat(1_000_000);
+        assert_eq!(initials_for(&flood, "roshan"), "R");
     }
 }

@@ -66,6 +66,12 @@ pub struct EnforcedLockPolicy {
     pub lock_on_sleep: bool,
     pub require_sign_in_after_sleep: RequireSignIn,
     pub dynamic_lock: bool,
+    /// Dynamic-lock RSSI threshold (dBm) from the policy
+    /// file, when configured. Parsed-and-discarded before:
+    /// no caller could enforce a threshold it never saw.
+    pub dynamic_rssi_dbm: Option<i64>,
+    /// Dynamic-lock grace seconds from the policy file.
+    pub dynamic_grace_secs: Option<u64>,
     pub max_attempts: u32,
     pub base_lockout_secs: i64,
     /// Configured method tokens (password/pin/biometric/
@@ -85,11 +91,13 @@ impl Default for EnforcedLockPolicy {
             lock_on_sleep: true,
             require_sign_in_after_sleep: RequireSignIn::Always,
             dynamic_lock: false,
+            dynamic_rssi_dbm: None,
+            dynamic_grace_secs: None,
             max_attempts: 5,
             base_lockout_secs: 30,
             configured_methods: ["password".to_string()].into_iter().collect(),
             preview_mode: PreviewMode::HideAll,
-            media_controls_on_lock: true,
+            media_controls_on_lock: false,
             widgets_on_lock: false,
             from_file: false,
         }
@@ -131,6 +139,38 @@ fn parse_flag(s: &str) -> Option<bool> {
     }
 }
 
+/// Bounded readout cleaning for lock-surface text: scans at
+/// most 8192 chars (a megabyte of filtered characters must
+/// not be walked whole), strips control/format-spoof, caps
+/// output, and limits combining-mark stacking (Zalgo) to two
+/// per base character.
+fn clean_readout(s: &str, cap: usize) -> String {
+    let mut out = String::new();
+    let mut combining_run = 0usize;
+    for c in s.chars().take(8192) {
+        if out.chars().count() >= cap {
+            break;
+        }
+        if c.is_control() || crate::is_format_spoof(c) {
+            continue;
+        }
+        let combining = matches!(c,
+            '\u{0300}'..='\u{036f}' | '\u{1ab0}'..='\u{1aff}'
+            | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}'
+            | '\u{fe20}'..='\u{fe2f}');
+        if combining {
+            combining_run += 1;
+            if combining_run > 2 {
+                continue;
+            }
+        } else {
+            combining_run = 0;
+        }
+        out.push(c);
+    }
+    out
+}
+
 impl EnforcedLockPolicy {
     pub fn from_text(text: &str) -> EnforcedLockPolicy {
         // Same 64 KiB cap as the file loader, before any
@@ -165,7 +205,10 @@ impl EnforcedLockPolicy {
         // Identical duplicates carry no ambiguity.
         let mut seen: Vec<(&str, Vec<&str>)> = Vec::new();
         for line in lines.take(256) {
-            let parts: Vec<&str> = line.split('\t').collect();
+            // Bounded arity scan: a line of tabs must not
+            // allocate a vector per tab before rejection.
+            // Five fields prove any row over-arity (max is 4).
+            let parts: Vec<&str> = line.split('\t').take(5).collect();
             let Some(key) = parts.first().copied() else {
                 continue;
             };
@@ -237,8 +280,9 @@ impl EnforcedLockPolicy {
                     ) else {
                         return EnforcedLockPolicy::default();
                     };
-                    let _ = (rssi, grace);
                     p.dynamic_lock = on;
+                    p.dynamic_rssi_dbm = Some(rssi);
+                    p.dynamic_grace_secs = Some(grace);
                 }
                 ["attempts", max, base] => {
                     // Whole row in writer range or defaults whole:
@@ -327,6 +371,25 @@ impl EnforcedLockPolicy {
         // cap+1 bytes so oversize is proven, never truncated
         // into a parseable prefix or slurped unbounded.
         use std::io::Read;
+        // The parent directory is part of the trust decision:
+        // a symlinked parent redirects the policy, and a
+        // group/world-writable parent lets another user
+        // replace (not just edit) the file with a weaker
+        // policy the mode check on the file itself cannot
+        // see. (Owner is not pinned: the greeter reads a
+        // user-owned policy as a different uid.)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            match std::fs::symlink_metadata(parent) {
+                Ok(pmd) if pmd.is_dir() && pmd.permissions().mode() & 0o022 == 0 => {}
+                _ => return EnforcedLockPolicy::default(),
+            }
+        }
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
@@ -366,8 +429,9 @@ impl EnforcedLockPolicy {
     /// Idle auto-lock decision (seconds since last input).
     fn effective_idle_timeout(&self) -> i64 {
         // Hand-built out-of-range timeouts must not disable
-        // idle lock by magnitude; only explicit 0 is off.
-        if self.idle_timeout_secs > MAX_IDLE_TIMEOUT_SECS {
+        // idle lock by magnitude or sign; only explicit 0
+        // (writer shape) is off.
+        if self.idle_timeout_secs < 0 || self.idle_timeout_secs > MAX_IDLE_TIMEOUT_SECS {
             900
         } else {
             self.idle_timeout_secs
@@ -385,8 +449,14 @@ impl EnforcedLockPolicy {
             && match self.require_sign_in_after_sleep {
                 RequireSignIn::Always => true,
                 RequireSignIn::IfAway => {
-                    let timeout = self.effective_idle_timeout();
-                    timeout > 0 && away_secs >= timeout
+                    // Idle-off (0) must not silently disable
+                    // wake locking when lock-on-sleep is on:
+                    // fall back to the default away threshold.
+                    let timeout = match self.effective_idle_timeout() {
+                        0 => 900,
+                        t => t,
+                    };
+                    away_secs >= timeout
                 }
                 RequireSignIn::Never => false,
             }
@@ -424,11 +494,7 @@ impl EnforcedLockPolicy {
             PreviewMode::ShowSenderOnly => {
                 // Sender is readout text: escapes/invisibles must
                 // not reach the lock surface through redaction.
-                let clean: String = sender
-                    .chars()
-                    .filter(|c| !c.is_control() && !crate::is_format_spoof(*c))
-                    .take(80)
-                    .collect();
+                let clean: String = clean_readout(sender, 80);
                 let clean = clean.trim().to_string();
                 (
                     if clean.is_empty() {
@@ -443,14 +509,7 @@ impl EnforcedLockPolicy {
                 // Opt-in content is still readout text: escapes
                 // and invisibles must not reach the lock surface,
                 // and length is capped like the sender path.
-                let clean = |s: &str, cap: usize| {
-                    s.chars()
-                        .filter(|c| !c.is_control() && !crate::is_format_spoof(*c))
-                        .take(cap)
-                        .collect::<String>()
-                        .trim()
-                        .to_string()
-                };
+                let clean = |s: &str, cap: usize| clean_readout(s, cap).trim().to_string();
                 let title = clean(title, 80);
                 (
                     if title.is_empty() {
@@ -473,10 +532,10 @@ impl EnforcedLockPolicy {
             } else {
                 "defaults (no valid policy file)"
             },
-            if self.idle_timeout_secs <= 0 {
+            if self.effective_idle_timeout() == 0 {
                 "off".to_string()
             } else {
-                format!("{}s", self.idle_timeout_secs)
+                format!("{}s", self.effective_idle_timeout())
             },
             if self.lock_on_sleep { "on" } else { "off" },
             match self.preview_mode {
@@ -503,11 +562,29 @@ impl EnforcedLockPolicy {
 /// `$CRABBY_SHELL_DATA_DIR/lock-policy.txt`, else the shell
 /// data dir under XDG/HOME (mirrors crabby-shell::data_dir).
 pub fn lock_policy_path() -> PathBuf {
+    // Present-but-non-UTF8 explicit config is invalid, not
+    // unset: it must not fall through to a different policy
+    // source (the rule lock_policy_path_from enforces for
+    // invalid UTF-8 values).
+    fn env_string(name: &str) -> Option<Option<String>> {
+        match std::env::var_os(name) {
+            None => Some(None),
+            Some(v) => v.into_string().ok().map(Some),
+        }
+    }
+    let (Some(file), Some(data), Some(home), Some(xdg)) = (
+        env_string("CRABBY_LOCK_POLICY_FILE"),
+        env_string("CRABBY_SHELL_DATA_DIR"),
+        env_string("HOME"),
+        env_string("XDG_DATA_HOME"),
+    ) else {
+        return PathBuf::from("/nonexistent/lock-policy.txt");
+    };
     lock_policy_path_from(
-        std::env::var("CRABBY_LOCK_POLICY_FILE").ok().as_deref(),
-        std::env::var("CRABBY_SHELL_DATA_DIR").ok().as_deref(),
-        std::env::var("HOME").ok().as_deref(),
-        std::env::var("XDG_DATA_HOME").ok().as_deref(),
+        file.as_deref(),
+        data.as_deref(),
+        home.as_deref(),
+        xdg.as_deref(),
     )
 }
 
@@ -641,7 +718,7 @@ mod tests {
             "crabby-lock-policy\t1\nattempts\t-1\t-5\nlock_on_sleep\tbanana\nmedia\tbanana\ndynamic\t1\tbanana\t30\nmethods\tpassword,,pin\n",
         );
         assert_eq!((p.max_attempts, p.base_lockout_secs), (5, 30));
-        assert!(p.lock_on_sleep && p.media_controls_on_lock);
+        assert!(p.lock_on_sleep && !p.media_controls_on_lock);
         assert!(!p.dynamic_lock, "garbage rssi row is not dynamic lock");
         assert!(p.method_allowed("password") && !p.method_allowed("pin"));
         // Relative env/XDG/HOME never resolve into the cwd.
@@ -725,7 +802,10 @@ mod proof70_tests {
         }
         let mut p = EnforcedLockPolicy::default();
         p.idle_timeout_secs = -5;
-        assert!(p.summary().contains("idle off"), "{}", p.summary());
+        // Negative is not writer shape for "off" (only 0 is):
+        // enforcement and summary both use the 900s default.
+        assert!(p.summary().contains("idle 900s"), "{}", p.summary());
+        assert!(p.should_lock_idle(900));
     }
     #[test]
     fn proof140_out_of_range_rows_keep_restrictive_defaults_not_clamps() {
@@ -845,5 +925,34 @@ mod auth3_tests {
         let path =
             lock_policy_path_from(Some("/tmp/../etc/policy.txt"), None, Some("/home/u"), None);
         assert_eq!(path, PathBuf::from("/nonexistent/lock-policy.txt"));
+    }
+}
+
+#[cfg(test)]
+mod auth4_tests {
+    use super::*;
+    #[test]
+    fn auth4_dynamic_params_and_fail_open_combinations() {
+        let text = "crabby-lock-policy\t1\nidle\t0\nlock_on_sleep\t1\nrequire\tif-away\ndynamic\t1\t-80\t30\nattempts\t3\t10\nmethods\tpassword\npreview\thide\nmedia\t0\nwidgets\t0\n";
+        let p = EnforcedLockPolicy::from_text(text);
+        assert!(p.from_file);
+        assert_eq!(p.dynamic_rssi_dbm, Some(-80));
+        assert_eq!(p.dynamic_grace_secs, Some(30));
+        assert!(!p.should_lock_idle(100_000), "explicit idle off honoured");
+        assert!(
+            p.must_lock_on_wake(900),
+            "idle-off must not disable wake lock"
+        );
+        assert!(!p.must_lock_on_wake(60));
+        let mut neg = EnforcedLockPolicy::default();
+        neg.idle_timeout_secs = -1;
+        assert!(neg.should_lock_idle(900));
+        assert!(!EnforcedLockPolicy::default().media_controls_on_lock);
+        // Redact scan/combining bounds.
+        let mut show = EnforcedLockPolicy::default();
+        show.preview_mode = PreviewMode::ShowSenderOnly;
+        let zalgo = format!("a{}", "\u{0301}".repeat(500));
+        let (title, _) = show.redact(&zalgo, "", "");
+        assert!(title.chars().count() <= 3, "{title:?}");
     }
 }
