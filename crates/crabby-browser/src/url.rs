@@ -368,8 +368,12 @@ fn mathematical_alphanumeric_ascii(c: char) -> Option<char> {
 /// and the Roman numerals (U+2160..=U+217F, capital and
 /// small, expanding to one-to-four ASCII letters; the
 /// archaic U+2180.. forms map to non-ASCII and stay
-/// unmapped), so such a spelling is the same host as
-/// the plain form (enclosed/script loopback included),
+/// unmapped), and the Latin ligatures (U+FB00..=U+FB06,
+/// expanding to two-to-three ASCII letters; the
+/// Armenian/Hebrew presentation forms after them map to
+/// non-ASCII and stay unmapped), so such a spelling is
+/// the same host as the plain form (enclosed/script
+/// loopback included),
 /// never a distinct origin. Forms UTS46 maps to
 /// non-alphanumeric ASCII (parenthesized letters to
 /// `(a)`, superscript plus to `+`) are not mapped here
@@ -467,6 +471,12 @@ fn decode_host_spelling(host: &str) -> Option<String> {
                 } else {
                     mapped.push_str(&expansion.to_ascii_lowercase());
                 }
+            }
+            // Latin ligatures: each expands to its ASCII
+            // letter sequence (both st forms to "st").
+            '\u{fb00}'..='\u{fb06}' => {
+                const LIGATURES: [&str; 7] = ["ff", "fi", "fl", "ffi", "ffl", "st", "st"];
+                mapped.push_str(LIGATURES[(c as u32 - 0xfb00) as usize]);
             }
             c => match mathematical_alphanumeric_ascii(c) {
                 Some(ascii) => mapped.push(ascii),
