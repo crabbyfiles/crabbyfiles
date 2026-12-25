@@ -314,9 +314,12 @@ impl FamilyGate {
         valid_name(&self.child)
             && valid_date(&self.date)
             && self.hour <= 23
-            && self.remaining_mins.is_none_or(|n| n <= 1440)
+            && self.remaining_mins.is_none_or(|n| (1..=1440).contains(&n))
             && (self.decision == GateDecision::Allowed || self.remaining_mins.is_none())
-            && self.category.as_deref().is_none_or(valid_name)
+            && self
+                .category
+                .as_deref()
+                .is_none_or(|c| c != "none" && valid_name(c))
             && (self.decision != GateDecision::CategoryBlocked || self.category.is_some())
             && self
                 .app
@@ -328,16 +331,31 @@ impl FamilyGate {
     }
 
     pub fn evaluate(&self, child: &str, date: &str, hour: u8) -> GateVerdict {
+        // A malformed reader identity/clock (padded or spoofed
+        // child name, impossible date, hour past 23) is a
+        // broken reader, not "a different child" or "stale but
+        // harmless": fail closed instead of passing as
+        // NoProfile / stale-allowed.
+        if !valid_name(child) {
+            return GateVerdict::Stale { was_blocking: true };
+        }
         if child != self.child {
             return GateVerdict::NoProfile;
+        }
+        if !valid_date(date) || hour > 23 {
+            return GateVerdict::Stale { was_blocking: true };
         }
         if !self.coherent() {
             return GateVerdict::Stale { was_blocking: true };
         }
-        if self.decision == GateDecision::NoProfile {
-            return GateVerdict::NoProfile;
-        }
         if date != self.date || hour != self.hour {
+            // A no-profile verdict for another date/hour says
+            // nothing about now (a profile may have been created
+            // since): stale no-profile fails closed, like the
+            // unrefreshed-stamp rule in `evaluate_at`.
+            if self.decision == GateDecision::NoProfile {
+                return GateVerdict::Stale { was_blocking: true };
+            }
             return GateVerdict::Stale {
                 was_blocking: self.decision.is_blocking(),
             };
@@ -349,6 +367,9 @@ impl FamilyGate {
             // App-scoped refusal: surfaced, but sign-in itself
             // is not refused (see `blocks_login`).
             GateDecision::AppNotAllowed => GateVerdict::AppNotAllowed,
+            // Fresh (date/hour-matching) no-profile only; the
+            // stale case returned above.
+            GateDecision::NoProfile => GateVerdict::NoProfile,
             decision => GateVerdict::Blocked(decision),
         }
     }
@@ -365,14 +386,17 @@ impl FamilyGate {
     /// (bedtime, screen time, category, corrupt state) refuse
     /// every app; another child's verdict never refuses.
     pub fn evaluate_launch(&self, child: &str, date: &str, hour: u8, app: &str) -> GateVerdict {
+        if !valid_name(child) {
+            return GateVerdict::Stale { was_blocking: true };
+        }
         if child != self.child {
             return GateVerdict::NoProfile;
         }
-        if !self.coherent() {
+        if !valid_date(date) || hour > 23 {
             return GateVerdict::Stale { was_blocking: true };
         }
-        if self.decision == GateDecision::NoProfile {
-            return GateVerdict::NoProfile;
+        if !self.coherent() {
+            return GateVerdict::Stale { was_blocking: true };
         }
         let checked_this_app = self.app.as_deref() == Some(app) && !app.is_empty() && app != "none";
         if date != self.date || hour != self.hour {
@@ -382,6 +406,8 @@ impl FamilyGate {
             // stale exact-app `allowed` does not block (the
             // date/hour rule `evaluate` already applies).
             let was_blocking = match self.decision {
+                // Stale no-profile: a profile may exist now.
+                GateDecision::NoProfile => true,
                 // An unchecked app (different, none, or legacy)
                 // was UnknownApp when fresh; going stale must
                 // not turn that refusal into a pass. Only a
@@ -399,6 +425,7 @@ impl FamilyGate {
             GateDecision::Allowed => GateVerdict::UnknownApp,
             GateDecision::AppNotAllowed if checked_this_app => GateVerdict::AppNotAllowed,
             GateDecision::AppNotAllowed => GateVerdict::UnknownApp,
+            GateDecision::NoProfile => GateVerdict::NoProfile,
             decision => GateVerdict::Blocked(decision),
         }
     }
@@ -480,8 +507,13 @@ impl FamilyGate {
             // been created since it was stamped.
             return verdict;
         }
+        // `None` must not disable the staleness guard on the
+        // enforcement path: it means the default cap.
         if self
-            .freshness_at(now_epoch_secs, max_age_secs)
+            .freshness_at(
+                now_epoch_secs,
+                Some(max_age_secs.unwrap_or(MAX_FAMILY_GATE_AGE_SECS)),
+            )
             .unrefreshed()
         {
             return GateVerdict::Stale { was_blocking: true };
@@ -506,7 +538,10 @@ impl FamilyGate {
             return verdict;
         }
         if self
-            .freshness_at(now_epoch_secs, max_age_secs)
+            .freshness_at(
+                now_epoch_secs,
+                Some(max_age_secs.unwrap_or(MAX_FAMILY_GATE_AGE_SECS)),
+            )
             .unrefreshed()
         {
             return GateVerdict::Stale { was_blocking: true };
@@ -742,7 +777,9 @@ pub fn parse_family_gate(text: &str) -> Result<FamilyGate, FamilyGateError> {
     } else {
         Some(
             parse_canonical_u32(remaining)
-                .filter(|n| *n <= 1440)
+                // 0 remaining is screen-time-exhausted, never an
+                // `allowed` verdict a reader may pass on.
+                .filter(|n| (1..=1440).contains(n))
                 .ok_or(FamilyGateError::BadRemainingMins)?,
         )
     };
@@ -908,12 +945,10 @@ mod tests {
         // Allowed + none = unlimited.
         let g = parse_family_gate(&valid("allowed", "none", "none")).unwrap();
         assert_eq!(g.remaining_mins, None);
-        // Allowed + 0 is a number like any other.
+        // Allowed + 0 remaining is exhausted, not allowed.
         assert_eq!(
-            parse_family_gate(&valid("allowed", "0", "none"))
-                .unwrap()
-                .remaining_mins,
-            Some(0)
+            parse_family_gate(&valid("allowed", "0", "none")),
+            Err(FamilyGateError::BadRemainingMins)
         );
         for (token, decision) in [
             ("bedtime", GateDecision::Bedtime),
@@ -1203,12 +1238,24 @@ mod tests {
         }
 
         let no_profile = parse_family_gate(&valid("no-profile", "none", "none")).unwrap();
-        for (date, hour) in [("2026-12-18", 21), ("2020-01-01", 0)] {
+        // Fresh no-profile passes; a stale one (another
+        // date/hour) fails closed: a profile may exist now.
+        let v = no_profile.evaluate("roshan", "2026-12-18", 21);
+        assert_eq!(v, GateVerdict::NoProfile);
+        assert!(!v.blocks_login());
+        assert_eq!(v.reason(), None);
+        for (date, hour) in [("2020-01-01", 0), ("2026-12-18", 22)] {
             let v = no_profile.evaluate("roshan", date, hour);
-            assert_eq!(v, GateVerdict::NoProfile);
-            assert!(!v.blocks_login());
-            assert_eq!(v.reason(), None);
+            assert_eq!(v, GateVerdict::Stale { was_blocking: true });
+            assert!(v.blocks_login());
+            assert!(v.reason().is_some());
+            let v = no_profile.evaluate_launch("roshan", date, hour, "Paint");
+            assert!(v.blocks_launch(), "{v:?}");
         }
+        assert_eq!(
+            no_profile.evaluate_launch("roshan", "2026-12-18", 21, "Paint"),
+            GateVerdict::NoProfile
+        );
         assert!(!GateVerdict::Allowed {
             remaining_mins: None
         }
@@ -1751,5 +1798,67 @@ mod proof157_tests {
         assert!(!gate
             .freshness_at_with(1100, Some(600), |_| true)
             .unrefreshed());
+    }
+}
+
+#[cfg(test)]
+mod auth2_family_fail_open_tests {
+    use super::*;
+
+    #[test]
+    fn auth2_invalid_reader_and_none_max_age_fail_closed() {
+        let allowed = parse_family_gate(&format!(
+            "crabby-family-gate 3\nchild\troshan\ndate\t2026-12-18\nhour\t21\n\
+             decision\tallowed\nremaining-mins\t45\ncategory\tnone\napp\tPaint\n\
+             writer-pid\t4242\nupdated-epoch-secs\t1000000\n"
+        ))
+        .unwrap();
+        // Padded/spoofed child, impossible date, hour past 23:
+        // a broken reader, never NoProfile/stale-allowed.
+        for (child, date, hour) in [
+            (" roshan", "2026-12-18", 21),
+            ("roshan\u{202e}", "2026-12-18", 21),
+            ("", "2026-12-18", 21),
+            ("roshan", "2026-02-31", 21),
+            ("roshan", "not-a-date", 21),
+            ("roshan", "2026-12-18", 24),
+        ] {
+            assert!(
+                allowed.evaluate(child, date, hour).blocks_login(),
+                "{child:?} {date} {hour}"
+            );
+            assert!(
+                allowed
+                    .evaluate_launch(child, date, hour, "Paint")
+                    .blocks_launch(),
+                "{child:?} {date} {hour}"
+            );
+        }
+        // A genuinely different, well-formed child still passes.
+        assert_eq!(
+            allowed.evaluate("family", "2026-12-18", 21),
+            GateVerdict::NoProfile
+        );
+        // max_age None means the default cap on the enforcement
+        // path, not "never stale".
+        assert!(allowed
+            .evaluate_at("roshan", "2026-12-18", 21, 1_000_601, None)
+            .blocks_login());
+        assert!(allowed
+            .evaluate_launch_at("roshan", "2026-12-18", 21, "Paint", 1_000_601, None)
+            .blocks_launch());
+        assert!(!allowed
+            .evaluate_at("roshan", "2026-12-18", 21, 1_000_100, None)
+            .blocks_login());
+        // Hand-built allowed with 0 remaining / reserved
+        // category name is incoherent, not a pass.
+        let mut g = allowed.clone();
+        g.remaining_mins = Some(0);
+        assert!(g.evaluate("roshan", "2026-12-18", 21).blocks_login());
+        let mut g = allowed;
+        g.category = Some("none".into());
+        g.decision = GateDecision::CategoryBlocked;
+        g.remaining_mins = None;
+        assert!(g.evaluate("roshan", "2026-12-18", 21).blocks_login());
     }
 }
