@@ -280,6 +280,12 @@ fn proof34_tangent_cusp_root() {
     assert_eq!(hits.len(), 1, "sqrt|x-0.3| intersections: {hits:?}");
     abs_close(hits[0].x, 0.3, 1e-12, "intersection x");
 
+    // Cusp root at an irrational point: closest f64 x to
+    // pi leaves gap sqrt(ulp) ~ 1.5e-8.
+    let roots = find_roots("sqrt(abs(sin(x)))", 0.0, 4.0);
+    assert_eq!(roots.len(), 1, "sqrt|sin x| roots: {roots:?}");
+    abs_close(roots[0], std::f64::consts::PI, 1e-12, "sqrt|sin x| root");
+
     // Guards: near misses are not roots/touches.
     assert!(find_roots("sqrt(abs(x-0.3))+0.001", -1.0, 1.0).is_empty());
     assert!(find_roots("(x-0.3)^2+1e-6", -1.0, 1.0).is_empty());
