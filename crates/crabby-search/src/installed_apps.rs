@@ -526,16 +526,59 @@ fn decode_xml_entities(raw: &str) -> String {
     out
 }
 
-fn plist_bool_true(text: &str, key: &str) -> bool {
+/// Is `key` (LSUIElement / LSBackgroundOnly) set truthily,
+/// or present in a form we cannot prove false? Fail
+/// closed: a hidden bundle must never be resurrected by a
+/// parse failure. XML values that are clearly false
+/// (`<false/>`, `<string>NO</string>`, `<integer>0</integer>`)
+/// are honoured; truthy spellings macOS accepts
+/// (`<true/>`, `YES`/`true`/`1` strings, nonzero integers),
+/// malformed values, duplicate true-after-false, and any
+/// textual occurrence in a non-XML (binary) plist — where
+/// the value lives in the object table and cannot be read
+/// from the key's neighbourhood — all count as hidden.
+fn plist_hidden(text: &str, key: &str) -> bool {
+    let xml = text.contains("<plist") || text.contains("<dict") || text.contains("<?xml");
+    if !xml {
+        // Binary plist (or garbage): the key string is
+        // stored in the clear, its boolean is not. Presence
+        // is enough to fail closed.
+        return text.contains(key);
+    }
     let needle = format!("<key>{key}</key>");
-    // Any occurrence with an exact true value counts: a duplicate
-    // false-then-true must not show a background bundle.
     let mut rest = text;
     while let Some(pos) = rest.find(&needle) {
         let after = &rest[pos + needle.len()..];
-        // The value element directly follows (modulo XML whitespace).
         let after = after.trim_start_matches([' ', '\t', '\n', '\r']);
-        if after.starts_with("<true/>") || after.starts_with("<true />") {
+        let clearly_false = if after.starts_with("<false/>") || after.starts_with("<false />") {
+            true
+        } else if let Some(raw) = after.strip_prefix("<string>") {
+            match raw.find("</string>") {
+                Some(end) => {
+                    let v = decode_xml_entities(&raw[..end]);
+                    let v = v.trim().to_ascii_lowercase();
+                    if matches!(v.as_str(), "yes" | "true" | "1") {
+                        return true;
+                    }
+                    matches!(v.as_str(), "no" | "false" | "0" | "")
+                }
+                None => false,
+            }
+        } else if let Some(raw) = after.strip_prefix("<integer>") {
+            match raw.find("</integer>") {
+                Some(end) => match raw[..end].trim().parse::<i64>() {
+                    Ok(0) => true,
+                    Ok(_) => return true,
+                    Err(_) => false,
+                },
+                None => false,
+            }
+        } else {
+            // <true/>, <true />, or anything unrecognised:
+            // not provably false.
+            false
+        };
+        if !clearly_false {
             return true;
         }
         rest = &rest[pos + needle.len()..];
@@ -546,7 +589,7 @@ fn plist_bool_true(text: &str, key: &str) -> bool {
 /// Parse a macOS bundle's `Info.plist` text into an app row.
 /// `bundle_path` supplies the fallback name/id.
 pub fn parse_info_plist(text: &str, bundle_path: &Path) -> Option<InstalledApp> {
-    if plist_bool_true(text, "LSUIElement") || plist_bool_true(text, "LSBackgroundOnly") {
+    if plist_hidden(text, "LSUIElement") || plist_hidden(text, "LSBackgroundOnly") {
         return None;
     }
     let stem = bundle_path
@@ -576,27 +619,136 @@ pub fn parse_info_plist(text: &str, bundle_path: &Path) -> Option<InstalledApp> 
     })
 }
 
-fn read_capped(path: &Path) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
+/// Outcome of reading an entry file, distinguishing a
+/// genuinely missing file (a bundle without Info.plist may
+/// fall back to its directory name) from a present but
+/// unreadable/oversized/non-regular one (fail closed: it
+/// may be a hidden bundle we cannot prove visible).
+enum EntryRead {
+    Missing,
+    Present(String),
+    Unreadable,
+}
+
+fn read_capped_file(file: std::fs::File) -> EntryRead {
+    let Ok(meta) = file.metadata() else {
+        return EntryRead::Unreadable;
+    };
     if !meta.is_file() || meta.len() > MAX_ENTRY_FILE_BYTES {
-        return None;
+        return EntryRead::Unreadable;
     }
     let mut buf = Vec::with_capacity(meta.len() as usize);
-    // Read one byte past the cap: a file that grew after the
-    // metadata check must be refused, not parsed truncated as
-    // if it were the whole entry.
-    // Non-blocking regular-file open: the metadata check
-    // above and this open are not atomic, and a FIFO
-    // swapped in between must not hang the app scan.
-    crate::store_paths::open_regular_file(path)
-        .ok()?
+    // Read one byte past the cap: a file that grew after
+    // the metadata check must be refused, not parsed
+    // truncated as if it were the whole entry.
+    if file
         .take(MAX_ENTRY_FILE_BYTES + 1)
         .read_to_end(&mut buf)
-        .ok()?;
-    if buf.len() as u64 > MAX_ENTRY_FILE_BYTES {
+        .is_err()
+        || buf.len() as u64 > MAX_ENTRY_FILE_BYTES
+    {
+        return EntryRead::Unreadable;
+    }
+    EntryRead::Present(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn read_capped_state(path: &Path) -> EntryRead {
+    // Non-blocking regular-file open: a FIFO swapped in
+    // between any metadata check and this open must not
+    // hang the app scan.
+    match crate::store_paths::open_regular_file(path) {
+        Ok(file) => read_capped_file(file),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => EntryRead::Missing,
+        Err(_) => EntryRead::Unreadable,
+    }
+}
+
+fn read_capped(path: &Path) -> Option<String> {
+    match read_capped_state(path) {
+        EntryRead::Present(text) => Some(text),
+        _ => None,
+    }
+}
+
+/// Resolve a `.app` bundle to an app row, or `None` when
+/// it is hidden/unparseable. The name-only fallback is
+/// used *only* when `Contents/Info.plist` is genuinely
+/// missing: a present plist that is unreadable, oversized,
+/// a non-regular file, behind a symlinked `Contents`, or
+/// parses to a hidden bundle (`LSUIElement` /
+/// `LSBackgroundOnly`, including binary plists where the
+/// key is only textually detectable) never resurrects as
+/// a visible app. Directory traversal is pinned
+/// (`VerifiedDir`): a subdirectory or `Contents` swapped
+/// for a symlink after listing is refused, not followed.
+/// A bundle that is itself a symlink is host/user-chosen
+/// and is resolved once, then pinned like a scan root.
+fn bundle_app(
+    parent: &crate::store_paths::VerifiedDir,
+    name: &std::ffi::OsStr,
+    display: &Path,
+    meta: &std::fs::Metadata,
+) -> Option<InstalledApp> {
+    use crate::store_paths::{fs_identity, VerifiedDir};
+    let bundle = if meta.file_type().is_symlink() {
+        VerifiedDir::open_root(&parent.path().join(name)).ok()?
+    } else if meta.is_dir() {
+        VerifiedDir::open(&parent.path().join(name), fs_identity(meta)).ok()?
+    } else {
+        return None;
+    };
+    let fallback = |display: &Path| {
+        let stem = display
+            .file_stem()
+            .map(|s| sanitize(&s.to_string_lossy(), 128))
+            .unwrap_or_default();
+        (!stem.is_empty()).then(|| InstalledApp {
+            id: stem.clone(),
+            name: stem,
+            generic_name: String::new(),
+            comment: String::new(),
+            keywords: Vec::new(),
+            categories: Vec::new(),
+            program: None,
+            source_path: display.to_path_buf(),
+            source_kind: "macos-bundle",
+        })
+    };
+    let contents_meta = match bundle.child_metadata(std::ffi::OsStr::new("Contents")) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return fallback(display),
+        Err(_) => return None,
+    };
+    if contents_meta.file_type().is_symlink() || !contents_meta.is_dir() {
         return None;
     }
-    Some(String::from_utf8_lossy(&buf).into_owned())
+    let contents =
+        VerifiedDir::open(&bundle.path().join("Contents"), fs_identity(&contents_meta)).ok()?;
+    let plist_meta = match contents.child_metadata(std::ffi::OsStr::new("Info.plist")) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return fallback(display),
+        Err(_) => return None,
+    };
+    let read = if plist_meta.file_type().is_symlink() {
+        // A symlinked Info.plist is followed (bounded,
+        // regular-file only) but its text still has to
+        // prove the bundle visible below.
+        read_capped_state(&contents.path().join("Info.plist"))
+    } else if plist_meta.is_file() {
+        match contents
+            .child_open_regular(std::ffi::OsStr::new("Info.plist"), fs_identity(&plist_meta))
+        {
+            Ok(file) => read_capped_file(file),
+            Err(_) => EntryRead::Unreadable,
+        }
+    } else {
+        EntryRead::Unreadable
+    };
+    match read {
+        EntryRead::Present(text) => parse_info_plist(&text, display),
+        EntryRead::Missing => fallback(display),
+        EntryRead::Unreadable => None,
+    }
 }
 
 struct Scanner {
@@ -626,7 +778,20 @@ impl Scanner {
     }
 
     /// Returns true when the directory itself was read.
-    fn scan_dir(&mut self, dir: &Path, depth: usize) -> bool {
+    /// `dir` is the pinned directory (opened `O_NOFOLLOW`
+    /// and identity-verified by the caller); `display` is
+    /// the path shown to the user, which may spell the
+    /// same tree through a host-chosen root symlink.
+    /// Children are `lstat`ed through the pinned parent
+    /// and subdirectories are opened without following
+    /// symlinks, so a directory swapped for a symlink
+    /// after listing cannot widen the scan.
+    fn scan_dir(
+        &mut self,
+        display: &Path,
+        dir: &crate::store_paths::VerifiedDir,
+        depth: usize,
+    ) -> bool {
         if depth > MAX_APP_SCAN_DEPTH || self.report.apps.len() >= MAX_INSTALLED_APPS {
             if self.report.apps.len() >= MAX_INSTALLED_APPS {
                 self.report.truncated = true;
@@ -638,75 +803,79 @@ impl Scanner {
             return false;
         }
         self.dirs_visited += 1;
-        let Ok(read) = std::fs::read_dir(dir) else {
-            // Unreadable is incomplete, never a clean empty scan.
-            self.report.truncated = true;
-            return false;
-        };
         // Bound entries collected per directory: one hostile
         // directory with millions of names must not allocate
         // unboundedly before the app/dir caps ever engage.
         const MAX_DIR_ENTRIES: usize = 8192;
-        let mut children: Vec<PathBuf> = Vec::new();
-        for entry in read {
-            match entry {
-                Ok(e) => {
-                    if children.len() >= MAX_DIR_ENTRIES {
-                        self.report.truncated = true;
-                        break;
-                    }
-                    children.push(e.path());
-                }
-                Err(_) => self.report.truncated = true,
+        let listing = match dir.entries(MAX_DIR_ENTRIES) {
+            Ok(l) => l,
+            Err(_) => {
+                // Unreadable is incomplete, never a clean
+                // empty scan.
+                self.report.truncated = true;
+                return false;
             }
+        };
+        if listing.overflow || listing.had_error {
+            self.report.truncated = true;
         }
-        children.sort();
-        for path in children {
+        let mut names: Vec<std::ffi::OsString> =
+            listing.entries.into_iter().map(|(n, _)| n).collect();
+        names.sort();
+        for name_os in names {
             if self.report.apps.len() >= MAX_INSTALLED_APPS {
                 self.report.truncated = true;
                 return true;
             }
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
+            let name = name_os.to_string_lossy().into_owned();
             if name.starts_with('.') {
                 continue;
             }
             let lower = name.to_lowercase();
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            let path = display.join(&name_os);
+            let Ok(meta) = dir.child_metadata(&name_os) else {
+                // Vanished or swapped between listing and
+                // lstat: incomplete, say so.
+                self.report.truncated = true;
                 continue;
             };
             if lower.ends_with(".app") && (meta.is_dir() || meta.file_type().is_symlink()) {
-                let plist = path.join("Contents").join("Info.plist");
-                let app = read_capped(&plist)
-                    .and_then(|text| parse_info_plist(&text, &path))
-                    .or_else(|| {
-                        // Binary plist / unreadable: the bundle
-                        // name alone is still a real installed app.
-                        let stem = path
-                            .file_stem()
-                            .map(|s| sanitize(&s.to_string_lossy(), 128))
-                            .unwrap_or_default();
-                        (!stem.is_empty()).then(|| InstalledApp {
-                            id: stem.clone(),
-                            name: stem,
-                            generic_name: String::new(),
-                            comment: String::new(),
-                            keywords: Vec::new(),
-                            categories: Vec::new(),
-                            program: None,
-                            source_path: path.clone(),
-                            source_kind: "macos-bundle",
-                        })
-                    });
+                let app = bundle_app(dir, &name_os, &path, &meta);
                 self.push(app);
             } else if meta.is_dir() {
-                // Never descend a symlinked directory below the
-                // root: it could widen the scan arbitrarily.
-                self.scan_dir(&path, depth + 1);
+                // Never descend a symlinked directory below
+                // the root: `child_metadata` lstats, so a
+                // symlink reaches here only if it is a real
+                // directory, and the open re-verifies
+                // identity without following links.
+                match crate::store_paths::VerifiedDir::open(
+                    &dir.path().join(&name_os),
+                    crate::store_paths::fs_identity(&meta),
+                ) {
+                    Ok(child) => {
+                        self.scan_dir(&path, &child, depth + 1);
+                    }
+                    Err(_) => self.report.truncated = true,
+                }
             } else if lower.ends_with(".desktop") {
-                let app = read_capped(&path).and_then(|text| {
+                let text = if meta.is_file() {
+                    // Open through the pinned parent without
+                    // following a swapped-in symlink.
+                    dir.child_open_regular(&name_os, crate::store_paths::fs_identity(&meta))
+                        .ok()
+                        .and_then(|f| match read_capped_file(f) {
+                            EntryRead::Present(t) => Some(t),
+                            _ => None,
+                        })
+                } else if meta.file_type().is_symlink() {
+                    // A symlinked desktop entry (common under
+                    // Nix-style profiles) is followed,
+                    // bounded and regular-file only.
+                    read_capped(&dir.path().join(&name_os))
+                } else {
+                    None
+                };
+                let app = text.and_then(|text| {
                     parse_desktop_entry(&text, &path, self.desktop_env.as_deref())
                 });
                 self.push(app);
@@ -761,8 +930,17 @@ pub fn scan_installed_apps_with_env(
         desktop_env: desktop_env.map(str::to_string),
     };
     for dir in dirs {
-        if dir.is_dir() && scanner.scan_dir(dir, 0) {
-            scanner.report.roots_read += 1;
+        // Roots are host-chosen and may be symlinks; pin
+        // the resolved directory before walking it.
+        if dir.is_dir() {
+            match crate::store_paths::VerifiedDir::open_root(dir) {
+                Ok(pinned) => {
+                    if scanner.scan_dir(dir, &pinned, 0) {
+                        scanner.report.roots_read += 1;
+                    }
+                }
+                Err(_) => scanner.report.truncated = true,
+            }
         }
     }
     scanner
@@ -1237,5 +1415,124 @@ mod proof150_tests {
         assert_eq!(exec_program_name("env --chdir= run"), None);
         assert_eq!(exec_program_name("env 1FOO=bar run"), None);
         assert_eq!(exec_program_name("env FOO=bar run").as_deref(), Some("run"));
+    }
+}
+
+#[cfg(test)]
+mod hidden_bundle_tests {
+    use super::*;
+
+    fn bundle(root: &Path, name: &str, plist: Option<&[u8]>) {
+        let contents = root.join(format!("{name}.app")).join("Contents");
+        std::fs::create_dir_all(&contents).unwrap();
+        if let Some(bytes) = plist {
+            std::fs::write(contents.join("Info.plist"), bytes).unwrap();
+        }
+    }
+
+    #[test]
+    fn hidden_bundles_never_resurrect_on_parse_failure() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-installed-hidden-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        // XML hidden, both keys and truthy spellings.
+        bundle(&base, "Agent", Some(b"<plist><dict><key>LSUIElement</key><true/><key>CFBundleName</key><string>Agent</string></dict></plist>"));
+        bundle(
+            &base,
+            "Daemon",
+            Some(b"<plist><dict><key>LSBackgroundOnly</key><string>YES</string></dict></plist>"),
+        );
+        bundle(
+            &base,
+            "Numeric",
+            Some(b"<plist><dict><key>LSUIElement</key><integer>1</integer></dict></plist>"),
+        );
+        // Binary plist: key textually present, value in the
+        // object table — must fail closed, not fall back to
+        // the bundle name.
+        let mut binary = b"bplist00\xd1\x01\x02\x03\x04".to_vec();
+        binary.extend_from_slice(b"LSUIElement\x08\x00");
+        bundle(&base, "BinaryAgent", Some(&binary));
+        // Present but unreadable-as-plist garbage mentioning
+        // the key, and an oversized plist.
+        bundle(&base, "Garbage", Some(b"not a plist LSBackgroundOnly ???"));
+        bundle(
+            &base,
+            "Oversized",
+            Some(&vec![b'x'; (MAX_ENTRY_FILE_BYTES + 1) as usize]),
+        );
+        // Clearly-false hidden keys stay visible; missing
+        // plist keeps the name-only fallback.
+        bundle(&base, "Visible", Some(b"<plist><dict><key>LSUIElement</key><false/><key>CFBundleName</key><string>Visible</string></dict></plist>"));
+        bundle(&base, "NoPlist", None);
+        let report = scan_installed_apps_with_env(&[base.clone()], None);
+        let names: Vec<&str> = report.apps.iter().map(|a| a.name.as_str()).collect();
+        assert!(names.contains(&"Visible"), "{names:?}");
+        assert!(names.contains(&"NoPlist"), "{names:?}");
+        for hidden in [
+            "Agent",
+            "Daemon",
+            "Numeric",
+            "BinaryAgent",
+            "Garbage",
+            "Oversized",
+        ] {
+            assert!(!names.contains(&hidden), "{hidden} resurrected: {names:?}");
+        }
+        // Direct parser checks for the textual forms.
+        let p = Path::new("/Applications/X.app");
+        assert!(parse_info_plist("bplist00....LSUIElement..", p).is_none());
+        assert!(parse_info_plist(
+            "<plist><dict><key>LSUIElement</key><string>maybe</string></dict></plist>",
+            p
+        )
+        .is_none());
+        assert!(parse_info_plist(
+            "<plist><dict><key>LSUIElement</key><string>NO</string><key>CFBundleName</key><string>X</string></dict></plist>",
+            p
+        )
+        .is_some());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_subdir_and_contents_not_descended() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-installed-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("apps");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            outside.join("evil.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Evil\nExec=evil\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("linked")).unwrap();
+        // Bundle whose Contents is a symlink to a visible
+        // plist elsewhere: refused, not followed.
+        let sneaky = root.join("Sneaky.app");
+        std::fs::create_dir_all(&sneaky).unwrap();
+        let real_contents = outside.join("Contents");
+        std::fs::create_dir_all(&real_contents).unwrap();
+        std::fs::write(
+            real_contents.join("Info.plist"),
+            "<plist><dict><key>CFBundleName</key><string>Sneaky</string></dict></plist>",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&real_contents, sneaky.join("Contents")).unwrap();
+        let report = scan_installed_apps_with_env(&[root], None);
+        assert!(
+            report
+                .apps
+                .iter()
+                .all(|a| a.name != "Evil" && a.name != "Sneaky"),
+            "{:?}",
+            report.apps
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

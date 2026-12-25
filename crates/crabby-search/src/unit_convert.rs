@@ -673,7 +673,7 @@ pub fn format_number(value: f64) -> String {
     }
     let abs = value.abs();
     if !(0.000_001..1e15).contains(&abs) {
-        let s = format!("{value:.6e}");
+        let s = format!("{value:.5e}");
         // Trim trailing zeros in the mantissa.
         if let Some((mantissa, exp)) = s.split_once('e') {
             let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
@@ -681,15 +681,14 @@ pub fn format_number(value: f64) -> String {
         }
         return s;
     }
-    // Choose decimals so ~6 significant figures survive.
+    // Choose decimals so ~6 significant figures survive at
+    // any magnitude: a fixed 6 decimals below 1 collapsed
+    // 0.0000015 to 0.000002 (one figure, rounded up).
     let decimals = if abs >= 1000.0 {
         2
-    } else if abs >= 100.0 {
-        3
-    } else if abs >= 1.0 {
-        5
     } else {
-        6
+        let exponent = abs.log10().floor() as i32;
+        (5 - exponent).clamp(0, 20) as usize
     };
     let raw = format!("{value:.decimals$}");
     let raw = raw.trim_end_matches('0').trim_end_matches('.').to_string();
@@ -1040,7 +1039,7 @@ mod tests {
         approx(conv("0 c in f").result, 32.0);
         approx(conv("-40 c to f").result, -40.0);
         approx(conv("273.15 k in c").result, 0.0);
-        assert_eq!(conv("100 °F in °C").answer_line(), "100 °F = 37.77778 °C");
+        assert_eq!(conv("100 °F in °C").answer_line(), "100 °F = 37.7778 °C");
     }
 
     #[test]
@@ -1130,7 +1129,7 @@ mod tests {
         assert_eq!(format_number(3.106_855_96), "3.10686");
         assert_eq!(format_number(1073.741_824), "1,073.74");
         assert_eq!(format_number(-1234567.5), "-1,234,567.5");
-        assert_eq!(format_number(0.000_001_5), "0.000002");
+        assert_eq!(format_number(0.000_001_5), "0.0000015");
         assert_eq!(format_number(1.5e-9), "1.5e-9");
         assert_eq!(format_number(f64::INFINITY), "unknown");
     }
@@ -1466,5 +1465,20 @@ mod resume1_hardening_tests {
         assert!(parse_number(&"1".repeat(100_000)).is_none());
         let c = parse_conversion("1e308 km in mi").expect("finite result");
         assert!(c.result.is_finite() && c.result > 6.0e304);
+    }
+}
+
+#[cfg(test)]
+mod resume2_tests {
+    use super::*;
+
+    #[test]
+    fn small_values_keep_significant_figures() {
+        assert_eq!(format_number(1.234_567e-6), "0.00000123457");
+        assert_eq!(format_number(0.000_012_345_6), "0.0000123456");
+        assert_eq!(format_number(0.001_234_567), "0.00123457");
+        assert_eq!(format_number(9.876_54e-7), "9.87654e-7");
+        assert_eq!(format_number(-1.5e-9), "-1.5e-9");
+        assert_ne!(format_number(4.9e-7), "0");
     }
 }

@@ -352,8 +352,11 @@ pub fn suggest_corrections(raw_query: &str, candidate_titles: &[&str]) -> Vec<Su
                 "\\"
             } else {
                 match explanation.scope {
-                    Some(cat) if cat != Category::Calculator => cat.prefix(),
-                    _ => "",
+                    // Calculator scope keeps its `=` marker:
+                    // dropping it silently un-scopes the
+                    // corrected query into a plain search.
+                    Some(cat) => cat.prefix(),
+                    None => "",
                 }
             };
             let quote = |text: &str| -> String {
@@ -597,5 +600,17 @@ mod chief1541_lane5_tests {
         assert!(explain_query("5 km in miles").conversion.is_some());
         assert!(explain_query("file:5 km in miles").conversion.is_none());
         assert!(explain_query("app:5 km in miles").conversion.is_none());
+    }
+}
+
+#[cfg(test)]
+mod resume2_tests {
+    use super::*;
+
+    #[test]
+    fn typo_suggestion_preserves_calculator_scope() {
+        let s = suggest_corrections("=terminl", &["Terminal"]);
+        assert_eq!(s.len(), 1, "{s:?}");
+        assert_eq!(s[0].query, "=Terminal");
     }
 }

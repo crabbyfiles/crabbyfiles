@@ -222,14 +222,34 @@ impl Default for MaintenancePolicy {
 // ---------------------------------------------------------------- exclusions
 
 /// Privacy exclusion matching over a root-relative label.
-/// Supported forms, deliberately small and auditable:
-/// - `name/` or `name` — any path component equal to `name`
-///   (case-insensitive), e.g. `.git`, `node_modules`.
-/// - `*.ext` — file-name suffix, e.g. `*.key`, `*.pem`.
-/// - `prefix/**` — everything under a directory prefix.
-/// - otherwise exact label match (case-insensitive).
-/// No other glob syntax: a pattern the user cannot predict
-/// is a privacy bug waiting to happen.
+/// Component-glob grammar, deliberately small and auditable:
+/// - A single-component pattern (`name`, `*.key`, `key*`,
+///   `a*b`) matches any path component it glob-matches
+///   (case-insensitive), so an excluded directory name or
+///   suffix prunes the whole subtree under it. A bare `*`
+///   is refused (it matches everything and is almost
+///   certainly a mistake); a bare `**` is the explicit
+///   match-everything form.
+/// - A multi-component pattern is anchored at the label
+///   root and matches a prefix of the label: everything
+///   under a matched directory is excluded. `*` inside a
+///   component matches any run of characters within that
+///   one component (`private/*`, `private/*.key`); a whole
+///   `**` component matches zero or more components
+///   (`**/*.key` at any depth, `*.key/**` a root-level key
+///   directory and its subtree, `private/**` the directory
+///   itself and everything under it).
+/// - `prefix/**` additionally matches at any depth (the
+///   prefix directory wherever it sits), preserving the
+///   long-standing form: `private/**` covers
+///   `home/private/notes.txt`.
+/// No other glob syntax (`?`, `[...]`, `{...}` are literal):
+/// a pattern the user cannot predict is a privacy bug
+/// waiting to happen. Callers checking a root itself (or
+/// entries under a root whose own path completes a
+/// multi-component pattern, e.g. root `.../private` with
+/// `private/*.key`) must supply root-context labels; see
+/// `index_executor`'s root-context matching.
 pub fn pattern_matches(pattern: &str, label: &str) -> bool {
     // Component grammar, not string grammar: redundant
     // separators, `.` components and a trailing slash spell
@@ -256,6 +276,75 @@ pub fn pattern_matches(pattern: &str, label: &str) -> bool {
             .map(fold)
             .collect()
     }
+    /// `*` glob within one component (both sides folded).
+    fn component_matches(pattern: &str, component: &str) -> bool {
+        if !pattern.contains('*') {
+            return pattern == component;
+        }
+        // Classic two-pointer wildcard match over chars;
+        // linear-ish, no recursion, bounded by component
+        // length (labels and patterns are both capped by
+        // callers before this is reached in bulk).
+        let p: Vec<char> = pattern.chars().collect();
+        let c: Vec<char> = component.chars().collect();
+        let (mut pi, mut ci) = (0usize, 0usize);
+        let (mut star, mut retry) = (usize::MAX, 0usize);
+        while ci < c.len() {
+            if pi < p.len() && p[pi] == c[ci] {
+                pi += 1;
+                ci += 1;
+            } else if pi < p.len() && p[pi] == '*' {
+                star = pi;
+                retry = ci;
+                pi += 1;
+            } else if star != usize::MAX {
+                pi = star + 1;
+                retry += 1;
+                ci = retry;
+            } else {
+                return false;
+            }
+        }
+        while pi < p.len() && p[pi] == '*' {
+            pi += 1;
+        }
+        pi == p.len()
+    }
+    /// Anchored match of `pattern` against a prefix of
+    /// `label` (a matched ancestor excludes its subtree).
+    /// `**` consumes zero or more components. Memoised on
+    /// (pattern, label) indices so multiple `**` cannot
+    /// blow up combinatorially on a hostile pattern.
+    fn anchored_matches(pattern: &[String], label: &[String]) -> bool {
+        fn go(
+            pattern: &[String],
+            label: &[String],
+            pi: usize,
+            li: usize,
+            memo: &mut std::collections::HashMap<(usize, usize), bool>,
+        ) -> bool {
+            if pi == pattern.len() {
+                // Pattern matched a prefix: the label is
+                // the excluded path or under it.
+                return true;
+            }
+            if let Some(hit) = memo.get(&(pi, li)) {
+                return *hit;
+            }
+            let result = if pattern[pi] == "**" {
+                // Zero components, or consume one and stay.
+                go(pattern, label, pi + 1, li, memo)
+                    || (li < label.len() && go(pattern, label, pi, li + 1, memo))
+            } else {
+                li < label.len()
+                    && component_matches(&pattern[pi], &label[li])
+                    && go(pattern, label, pi + 1, li + 1, memo)
+            };
+            memo.insert((pi, li), result);
+            result
+        }
+        go(pattern, label, 0, 0, &mut Default::default())
+    }
     let pattern = pattern.trim().replace('\\', "/");
     let pattern = pattern.trim_matches('/');
     if pattern.is_empty() || label.is_empty() {
@@ -265,40 +354,40 @@ pub fn pattern_matches(pattern: &str, label: &str) -> bool {
     if label_parts.is_empty() {
         return false;
     }
-    if let Some(prefix) = pattern.strip_suffix("/**") {
-        let prefix_parts = components(prefix);
-        if prefix_parts.is_empty() {
-            return false;
-        }
-        // The prefix directory itself (at any depth, with or
-        // without trailing slash) and everything under it.
-        return label_parts
-            .windows(prefix_parts.len())
-            .any(|w| w == prefix_parts.as_slice());
-    }
-    if let Some(suffix) = pattern.strip_prefix('*') {
-        // "*.key" style only; a bare "*" matches everything
-        // and is almost certainly a mistake, so refuse it.
-        if suffix.is_empty() || !suffix.starts_with('.') {
-            return false;
-        }
-        let suffix = fold(suffix);
-        // Last real component: `x.key/` and `x.key/.` are the
-        // excluded directory itself. `*.key` also covers the
-        // dotfile literally named `.key`.
-        let file_name = label_parts.last().unwrap();
-        return file_name.ends_with(&suffix);
-    }
     let pattern_parts = components(pattern);
     if pattern_parts.is_empty() {
         return false;
     }
-    if pattern_parts.len() > 1 {
-        // Anchored at the label root, component-wise.
-        return label_parts.len() >= pattern_parts.len()
-            && label_parts[..pattern_parts.len()] == pattern_parts[..];
+    if pattern_parts.len() == 1 {
+        let only = &pattern_parts[0];
+        if only == "*" {
+            return false;
+        }
+        if only == "**" {
+            return true;
+        }
+        // Any component: `*.key` covers the dotfile named
+        // `.key`, a `x.key` directory and everything under
+        // it, not only a final file name.
+        return label_parts.iter().any(|c| component_matches(only, c));
     }
-    label_parts.iter().any(|c| c == &pattern_parts[0])
+    if anchored_matches(&pattern_parts, &label_parts) {
+        return true;
+    }
+    // Legacy any-depth form: `prefix/**` (literal prefix,
+    // no other glob) matches the prefix directory wherever
+    // it sits in the label.
+    if pattern_parts.last().is_some_and(|c| c == "**")
+        && pattern_parts[..pattern_parts.len() - 1]
+            .iter()
+            .all(|c| !c.contains('*'))
+    {
+        let prefix = &pattern_parts[..pattern_parts.len() - 1];
+        if !prefix.is_empty() {
+            return label_parts.windows(prefix.len()).any(|w| w == prefix);
+        }
+    }
+    false
 }
 /// First exclusion pattern covering `label`, if any.
 /// Every supplied pattern is honoured: silently dropping
@@ -1130,5 +1219,48 @@ mod search2_tests {
         assert_eq!(exclusion_for(&patterns, "certs/server.key"), Some("*.key"));
         let long = format!("{}/**", "a".repeat(300));
         assert!(exclusion_for(&[long], &format!("{}/file", "a".repeat(300))).is_some());
+    }
+}
+
+#[cfg(test)]
+mod exclusion_glob_tests {
+    use super::*;
+
+    #[test]
+    fn component_globs_star_and_double_star() {
+        // `**/*.key`: key files/dirs at any depth, and
+        // everything under a key directory.
+        assert!(pattern_matches("**/*.key", "server.key"));
+        assert!(pattern_matches("**/*.key", "a/b/server.key"));
+        assert!(pattern_matches("**/*.key", "a/b.key/inner.txt"));
+        assert!(!pattern_matches("**/*.key", "a/server.key.bak"));
+        assert!(!pattern_matches("**/*.key", "a/key"));
+        // `*.key/**`: root-level key directory itself and
+        // its subtree; anchored, so a nested key dir is
+        // the `**/*.key` form's job, not this one's.
+        assert!(pattern_matches("*.key/**", "server.key"));
+        assert!(pattern_matches("*.key/**", "server.key/inner.txt"));
+        assert!(!pattern_matches("*.key/**", "a/server.key/inner.txt"));
+        assert!(!pattern_matches("*.key/**", "server.keyx/inner.txt"));
+        // `private/*`: exactly one component under private,
+        // plus everything below that component.
+        assert!(pattern_matches("private/*", "private/notes"));
+        assert!(pattern_matches("private/*", "private/notes/todo.txt"));
+        assert!(!pattern_matches("private/*", "private"));
+        assert!(!pattern_matches("private/*", "x/private/notes"));
+        assert!(!pattern_matches("private/*", "privateer/notes"));
+        // `*` inside a component, and mid-pattern `**`.
+        assert!(pattern_matches("private/*.key", "private/server.key"));
+        assert!(!pattern_matches("private/*.key", "private/server.txt"));
+        assert!(pattern_matches("a/**/secret", "a/secret"));
+        assert!(pattern_matches("a/**/secret", "a/b/c/secret/file"));
+        assert!(!pattern_matches("a/**/secret", "a/b/public/file"));
+        assert!(pattern_matches("backup-*", "x/backup-2024/f.txt"));
+        assert!(pattern_matches("**", "anything/at/all"));
+        // Anchoring pin: multi-component literal patterns
+        // do not float to any depth (root-context handling
+        // in the executor is what protects a root itself).
+        assert!(!pattern_matches("home/secret", "x/home/secret"));
+        assert!(pattern_matches("home/secret", "home/secret"));
     }
 }

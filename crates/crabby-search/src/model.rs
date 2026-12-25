@@ -15,6 +15,9 @@ pub const MAX_CANDIDATES: usize = 20_000;
 pub const MAX_ITEM_ID_CHARS: usize = 2_048;
 pub const MAX_ITEM_TITLE_CHARS: usize = 512;
 pub const MAX_HISTORY_ENTRIES: usize = 10_000;
+/// Copy payloads are targets too: an oversized one rejects
+/// the item instead of being truncated into different text.
+pub const MAX_COPY_TEXT_CHARS: usize = 262_144;
 const MAX_FUZZY_QUERY_CHARS: usize = 512;
 const MAX_FUZZY_TEXT_CHARS: usize = 8_192;
 const MAX_KEYWORDS_SCORED: usize = 32;
@@ -1049,10 +1052,34 @@ fn bound_item_fields(mut item: SearchItem) -> SearchItem {
     }
     item.preview.meta.truncate(32);
     for (k, v) in &mut item.preview.meta {
+        // Target-bearing meta (launch entry/program, saved
+        // query) is preserved up to the action-payload bound;
+        // candidates() rejects anything longer, so bounding
+        // here can never silently retarget an item.
+        let target = matches!(k.as_str(), "Entry" | "Program" | "Query" | "Kind");
         cap(k, 128);
-        cap(v, 1_024);
+        cap(v, if target { 4_096 } else { 1_024 });
     }
     item
+}
+
+/// Target-bearing preview meta must survive bounding intact
+/// and unambiguous, or the item is rejected: a truncated or
+/// shadowed Entry/Program/Query would silently retarget
+/// launch/apply to something other than what was displayed.
+fn target_meta_invalid(item: &SearchItem) -> bool {
+    for (i, (k, v)) in item.preview.meta.iter().enumerate() {
+        if !matches!(k.as_str(), "Entry" | "Program" | "Query" | "Kind") {
+            continue;
+        }
+        if i >= 32 || v.chars().take(4_097).count() > 4_096 {
+            return true;
+        }
+        if item.preview.meta.iter().any(|(k2, v2)| k2 == k && v2 != v) {
+            return true;
+        }
+    }
+    false
 }
 
 impl Engine {
@@ -1082,7 +1109,29 @@ impl Engine {
     /// the requested scope or with unusable id/title are
     /// dropped, and the total is capped. Other providers'
     /// results are unaffected.
+    /// Candidates with permission filtering applied *before*
+    /// scoring, counting, dedup or limiting, so a withheld
+    /// item cannot influence result presence, order, scores
+    /// or counts (no match oracle). A clipboard provider is
+    /// not even queried when clipboard is withheld, and
+    /// federation mode never queries clipboard/calculator/
+    /// saved-search providers (they have no federation
+    /// source). Saved-search items whose name/query/id look
+    /// sensitive count as sensitive even if a provider forgot
+    /// to flag them.
+    #[cfg(test)]
     fn candidates(&self, query: &str, scope: Option<Category>) -> Vec<SearchItem> {
+        self.candidates_filtered(query, scope, false, false, false)
+    }
+
+    pub(crate) fn candidates_filtered(
+        &self,
+        query: &str,
+        scope: Option<Category>,
+        exclude_clipboard: bool,
+        exclude_sensitive: bool,
+        federation_only: bool,
+    ) -> Vec<SearchItem> {
         let mut out = Vec::new();
         for p in &self.providers {
             if out.len() >= MAX_CANDIDATES {
@@ -1090,7 +1139,19 @@ impl Engine {
             }
             let category = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.category()));
             match category {
-                Ok(cat) if scope.is_none_or(|s| s == cat) => {}
+                Ok(cat) if scope.is_none_or(|s| s == cat) => {
+                    if exclude_clipboard && cat == Category::Clipboard {
+                        continue;
+                    }
+                    if federation_only
+                        && matches!(
+                            cat,
+                            Category::Clipboard | Category::Calculator | Category::SavedSearch
+                        )
+                    {
+                        continue;
+                    }
+                }
                 _ => continue,
             }
             let items = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.items(query)));
@@ -1104,6 +1165,26 @@ impl Engine {
                 if out.len() >= MAX_CANDIDATES {
                     break;
                 }
+                if exclude_clipboard && item.category == Category::Clipboard {
+                    continue;
+                }
+                if federation_only
+                    && matches!(
+                        item.category,
+                        Category::Clipboard | Category::Calculator | Category::SavedSearch
+                    )
+                {
+                    continue;
+                }
+                if exclude_sensitive
+                    && (item.sensitive
+                        || (item.category == Category::SavedSearch
+                            && (crate::providers::looks_sensitive(&item.title)
+                                || crate::providers::looks_sensitive(&item.subtitle)
+                                || crate::providers::looks_sensitive(&item.id))))
+                {
+                    continue;
+                }
                 if scope.is_some_and(|s| s != item.category)
                     || !valid_history_id(&item.id)
                     || item.title.chars().take(MAX_ITEM_TITLE_CHARS + 1).count()
@@ -1114,10 +1195,11 @@ impl Engine {
                         .any(|c| !c.is_whitespace() && !c.is_control() && !is_format_char(c))
                     // Action payloads are targets, never
                     // truncated into a different target; an
-                    // oversized one rejects the item. CopyText
-                    // is exempt: Enter copies the full entry.
+                    // oversized one rejects the item.
                     || match &item.action {
-                        ItemAction::CopyText(_) => false,
+                        ItemAction::CopyText(v) => {
+                            v.chars().take(MAX_COPY_TEXT_CHARS + 1).count() > MAX_COPY_TEXT_CHARS
+                        }
                         ItemAction::LaunchApp(v)
                         | ItemAction::OpenPath(v)
                         | ItemAction::OpenSetting(v)
@@ -1127,6 +1209,13 @@ impl Engine {
                         }
                         ItemAction::Info => false,
                     }
+                    // Target-bearing preview meta likewise:
+                    // oversized, duplicated-with-different
+                    // values, or positioned past the meta bound
+                    // (where bounding would drop it and a
+                    // fallback target would silently take over)
+                    // rejects the item.
+                    || target_meta_invalid(&item)
                 {
                     continue;
                 }
@@ -1152,6 +1241,22 @@ impl Engine {
         limit: usize,
         now: i64,
     ) -> Vec<ScoredItem> {
+        self.search_filtered(raw_query, filter, limit, now, false, false)
+    }
+
+    /// [`Engine::search`] with withheld clipboard/sensitive
+    /// items excluded before scoring/counting/limiting (the
+    /// agent facade's permission view; see
+    /// `candidates_filtered`).
+    pub(crate) fn search_filtered(
+        &self,
+        raw_query: &str,
+        filter: Option<Category>,
+        limit: usize,
+        now: i64,
+        exclude_clipboard: bool,
+        exclude_sensitive: bool,
+    ) -> Vec<ScoredItem> {
         if limit == 0 {
             return Vec::new();
         }
@@ -1163,7 +1268,13 @@ impl Engine {
             }
         }
         let scope = parsed.scope.or(filter);
-        let items = self.candidates(&parsed.text, scope);
+        let items = self.candidates_filtered(
+            &parsed.text,
+            scope,
+            exclude_clipboard,
+            exclude_sensitive,
+            false,
+        );
         let mut scored: Vec<ScoredItem> = Vec::new();
         if parsed.text.is_empty() {
             // Recents first (in recency order), then the rest
@@ -1288,13 +1399,14 @@ impl Engine {
         deduped
     }
 
-    /// Every candidate item in `scope` (empty query), with the
-    /// same provider isolation and item validation as search.
-    /// Crate-internal: the agent facade uses titles as the
-    /// typo-suggestion vocabulary after its own permission
-    /// filtering; raw candidates must not bypass that gate.
-    pub(crate) fn candidate_items(&self, scope: Option<Category>) -> Vec<SearchItem> {
-        self.candidates("", scope)
+    /// Permission-filtered candidate items (empty query).
+    pub(crate) fn candidate_items_filtered(
+        &self,
+        scope: Option<Category>,
+        exclude_clipboard: bool,
+        exclude_sensitive: bool,
+    ) -> Vec<SearchItem> {
+        self.candidates_filtered("", scope, exclude_clipboard, exclude_sensitive, false)
     }
 
     /// Typo-suggestion vocabulary for the overlay: candidate
@@ -1304,25 +1416,83 @@ impl Engine {
     /// surface outside the crate; raw candidates stay behind
     /// the agent facade's permission gate above.
     pub fn suggestion_titles(&self, scope: Option<Category>) -> Vec<String> {
-        self.candidate_items(scope)
+        self.candidate_items_filtered(scope, true, true)
             .into_iter()
-            .filter(|item| item.category != Category::Clipboard && !item.sensitive)
             .map(|item| item.title)
             .collect()
     }
 
-    pub fn find(&self, id: &str) -> Option<SearchItem> {
+    /// Find the item execute should act on for `id`, in the
+    /// caller's permission view. Duplicate ids whose copies
+    /// materially differ (action, category, sensitivity or
+    /// target meta) are ambiguous: search may have displayed
+    /// either copy depending on the query, so acting on an
+    /// arbitrary one could act on a different target than
+    /// the one shown. `Err(())` = ambiguous, refuse.
+    /// Equivalent duplicates collapse to the most-live copy,
+    /// matching search dedup's tie preference.
+    pub(crate) fn find_filtered(
+        &self,
+        id: &str,
+        exclude_clipboard: bool,
+        exclude_sensitive: bool,
+    ) -> Result<Option<SearchItem>, ()> {
         if id.is_empty() || id.chars().count() > MAX_ITEM_ID_CHARS {
-            return None;
+            return Ok(None);
         }
-        self.candidates("", None)
+        let mut copies: Vec<SearchItem> = self
+            .candidates_filtered("", None, exclude_clipboard, exclude_sensitive, false)
             .into_iter()
-            .find(|i| i.id == id)
-            // Calculator items are query-shaped; their id encodes
-            // the expression so execute can rebuild them.
-            .or_else(|| crate::providers::calculator_item_from_id(id))
-            .or_else(|| crate::providers::conversion_item_from_id(id))
+            .filter(|i| i.id == id)
+            .collect();
+        // Calculator/conversion items are query-shaped; their
+        // id encodes the expression so execute can rebuild
+        // them. They join the duplicate set: a provider item
+        // squatting on a calculator id with a different action
+        // is ambiguous, not a silent override.
+        if let Some(item) = crate::providers::calculator_item_from_id(id) {
+            copies.push(item);
+        }
+        if let Some(item) = crate::providers::conversion_item_from_id(id) {
+            copies.push(item);
+        }
+        let Some(first) = copies.first() else {
+            return Ok(None);
+        };
+        let equivalent = |a: &SearchItem, b: &SearchItem| {
+            a.action == b.action
+                && a.category == b.category
+                && a.sensitive == b.sensitive
+                && target_meta(a) == target_meta(b)
+        };
+        if copies.iter().any(|c| !equivalent(c, first)) {
+            return Err(());
+        }
+        copies.sort_by_key(|c| std::cmp::Reverse(status_rank(c.status)));
+        Ok(copies.into_iter().next())
     }
+
+    /// Find an item by id. Ambiguous duplicate ids (copies
+    /// that would act differently) return `None` rather than
+    /// an arbitrary copy; see `find_filtered`.
+    pub fn find(&self, id: &str) -> Option<SearchItem> {
+        self.find_filtered(id, false, false).ok().flatten()
+    }
+}
+
+/// The target-bearing preview meta of an item, sorted, for
+/// duplicate-equivalence comparison.
+fn target_meta(item: &SearchItem) -> Vec<(String, String)> {
+    let mut meta: Vec<(String, String)> = item
+        .preview
+        .meta
+        .iter()
+        .filter(|(k, _)| matches!(k.as_str(), "Entry" | "Program" | "Query" | "Kind"))
+        .cloned()
+        .collect();
+    meta.sort();
+    meta.dedup();
+    meta
 }
 
 pub fn relative_time(now: i64, then: i64) -> String {
@@ -1976,5 +2146,126 @@ mod resume1_hardening_tests {
         assert!(History::deserialize(&text).entries.is_empty());
         let ok = History::deserialize("# crabby-search history v1\napps:x\t1\t123\n");
         assert_eq!(ok.entries.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    struct Fixed(Vec<SearchItem>);
+    impl Provider for Fixed {
+        fn id(&self) -> &'static str {
+            "fixed"
+        }
+        fn label(&self) -> &'static str {
+            "Fixed"
+        }
+        fn category(&self) -> Category {
+            Category::File
+        }
+        fn status(&self) -> SourceStatus {
+            SourceStatus::Live
+        }
+        fn note(&self) -> String {
+            String::new()
+        }
+        fn items(&self, _q: &str) -> Vec<SearchItem> {
+            self.0.clone()
+        }
+    }
+
+    fn mk(id: &str, title: &str, sensitive: bool, action: ItemAction) -> SearchItem {
+        SearchItem {
+            id: id.into(),
+            title: title.into(),
+            subtitle: String::new(),
+            category: Category::File,
+            keywords: Vec::new(),
+            provider: "Fixed".into(),
+            status: SourceStatus::Live,
+            action,
+            preview: Preview {
+                heading: title.into(),
+                body: Vec::new(),
+                meta: Vec::new(),
+            },
+            sensitive,
+            rank_hint: None,
+        }
+    }
+
+    #[test]
+    fn filtered_search_excludes_sensitive_before_scoring_and_limit() {
+        let secret = mk("files:vault", "zebra vault", true, ItemAction::Info);
+        let visible = mk("files:zebra", "zebra report", false, ItemAction::Info);
+        let engine = Engine::new(vec![Box::new(Fixed(vec![secret, visible]))]);
+        // Limit 1: the sensitive copy must not consume it.
+        let results = engine.search_filtered("zebra", None, 1, 0, false, true);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].item.id, "files:zebra");
+        // Unfiltered owner search still sees both.
+        assert_eq!(engine.search("zebra", None, 10, 0).len(), 2);
+    }
+
+    #[test]
+    fn find_refuses_ambiguous_duplicates_and_accepts_long_ids() {
+        let a = mk("files:dup", "Dup", false, ItemAction::CopyText("a".into()));
+        let mut b = a.clone();
+        b.action = ItemAction::CopyText("b".into());
+        let engine = Engine::new(vec![Box::new(Fixed(vec![a.clone(), b]))]);
+        assert!(engine.find("files:dup").is_none());
+        assert!(engine.find_filtered("files:dup", false, false).is_err());
+        // Equivalent duplicates collapse to the live copy.
+        let mut demo = a.clone();
+        demo.status = SourceStatus::Demo;
+        let engine = Engine::new(vec![Box::new(Fixed(vec![demo, a]))]);
+        assert_eq!(engine.find("files:dup").unwrap().status, SourceStatus::Live);
+        // Id at the item cap is findable.
+        let long_id = format!("files:{}", "a".repeat(MAX_ITEM_ID_CHARS - 6));
+        let engine = Engine::new(vec![Box::new(Fixed(vec![mk(
+            &long_id,
+            "Long",
+            false,
+            ItemAction::Info,
+        )]))]);
+        assert!(engine.find(&long_id).is_some());
+    }
+
+    #[test]
+    fn target_meta_and_copy_payload_bounds_reject_items() {
+        // Oversized Entry meta: rejected, never truncated
+        // into a different launch target.
+        let mut item = mk("apps:x", "Xray", false, ItemAction::LaunchApp("x".into()));
+        item.category = Category::App;
+        item.preview.meta = vec![(
+            "Entry".into(),
+            format!("/usr/share/applications/{}.desktop", "a".repeat(5_000)),
+        )];
+        let engine = Engine::new(vec![Box::new(Fixed(vec![item]))]);
+        assert!(engine.search("xray", None, 10, 0).is_empty());
+        // Duplicated differing Query meta: rejected.
+        let mut item = mk(
+            "saved:X",
+            "Xray saved",
+            false,
+            ItemAction::ApplySavedSearch("X".into()),
+        );
+        item.category = Category::SavedSearch;
+        item.preview.meta = vec![
+            ("Query".into(), "file:a".into()),
+            ("Query".into(), "file:b".into()),
+        ];
+        let engine = Engine::new(vec![Box::new(Fixed(vec![item]))]);
+        assert!(engine.search("xray", None, 10, 0).is_empty());
+        // Oversized copy payload: rejected whole.
+        let item = mk(
+            "clip:big",
+            "bigcopy",
+            false,
+            ItemAction::CopyText("x".repeat(MAX_COPY_TEXT_CHARS + 1)),
+        );
+        let engine = Engine::new(vec![Box::new(Fixed(vec![item]))]);
+        assert!(engine.search("bigcopy", None, 10, 0).is_empty());
     }
 }
