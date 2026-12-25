@@ -304,33 +304,43 @@ pub(crate) fn normalized_absolute(path: &Path) -> PathBuf {
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(path)
     };
-    // Canonicalize the longest existing ancestor, keep the tail.
-    let mut ancestor = abs.as_path();
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let base = loop {
-        if let Ok(canon) = fs::canonicalize(ancestor) {
-            break canon;
-        }
-        match ancestor.file_name() {
-            Some(name) => {
-                tail.push(name.to_os_string());
-                match ancestor.parent() {
-                    Some(parent) => ancestor = parent,
-                    None => break PathBuf::from(std::path::MAIN_SEPARATOR.to_string()),
+    // Canonicalize the longest existing ancestor, then apply the
+    // remaining tail lexically. The tail is taken by components,
+    // not `file_name()`: `file_name` is `None` for a trailing
+    // `..`, so a path like `ghost/../src/inner` (where `ghost`
+    // does not exist and nothing past it canonicalizes) used to
+    // keep its `..` unresolved and slip past the self-copy
+    // guard. Lexical cancellation can also expose a symlink
+    // that the un-cancelled spelling could not reach
+    // (`ghost/../link/x`), so re-resolve until stable.
+    let mut current = abs;
+    for _ in 0..8 {
+        let mut resolved = None;
+        for ancestor in current.ancestors() {
+            if let Ok(canon) = fs::canonicalize(ancestor) {
+                let mut out = canon;
+                if let Ok(tail) = current.strip_prefix(ancestor) {
+                    for part in tail.components() {
+                        match part {
+                            std::path::Component::ParentDir => {
+                                out.pop();
+                            }
+                            std::path::Component::Normal(name) => out.push(name),
+                            _ => {}
+                        }
+                    }
                 }
+                resolved = Some(out);
+                break;
             }
-            None => break ancestor.to_path_buf(),
         }
-    };
-    let mut out = base;
-    for part in tail.iter().rev() {
-        if part == ".." {
-            out.pop();
-        } else if part != "." {
-            out.push(part);
+        match resolved {
+            Some(out) if out != current => current = out,
+            Some(out) => return out,
+            None => return current,
         }
     }
-    out
+    current
 }
 
 /// Refuse copy/move of an item onto itself or into its own
@@ -3000,6 +3010,43 @@ mod tests {
             Some(file.clone())
         );
         assert_eq!(fs::read(&file).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn chief1341_copy_into_own_subtree_via_missing_dotdot_refused() {
+        // `ghost` does not exist, so `ghost/../src/inner` cannot be
+        // canonicalized as written; the `..` must still cancel
+        // lexically. Otherwise the destination does not compare as
+        // inside `src`, the self-copy guard is bypassed, and the
+        // copy recurses into the tree it is creating.
+        let dir = TempDir::new("selfcopy-ghost-dotdot");
+        dir.write("src/one.txt", b"1");
+        let src = dir.path().join("src");
+        let dest = dir.path().join("ghost/../src/inner");
+        assert_eq!(
+            normalized_absolute(&dest),
+            normalized_absolute(&src.join("inner")),
+            "missing-component `..` must resolve lexically"
+        );
+        assert!(
+            matches!(
+                copy_path(
+                    &src,
+                    &dest,
+                    ConflictPolicy::Overwrite,
+                    &no_cancel(),
+                    &mut |_| {}
+                ),
+                Err(OpError::InvalidInput(_))
+            ),
+            "copy into own subtree via ghost/../ must be refused"
+        );
+        assert_eq!(fs::read(src.join("one.txt")).unwrap(), b"1");
+        assert!(!src.join("inner").exists(), "no nested copy created");
+        assert!(
+            !dir.path().join("ghost").exists(),
+            "refused copy created nothing"
+        );
     }
 
     #[test]
