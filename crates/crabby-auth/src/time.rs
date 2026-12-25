@@ -77,8 +77,9 @@ pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
 }
 
 pub fn weekday_from_days(days: i64) -> u32 {
-    // 1970-01-01 was a Thursday (4).
-    days.saturating_add(4).rem_euclid(7) as u32
+    // 1970-01-01 was a Thursday (4). Reduce before adding so
+    // extreme inputs do not saturate into a wrong weekday.
+    ((days.rem_euclid(7) + 4) % 7) as u32
 }
 
 /// Civil time at a fixed offset (minutes east of UTC).
@@ -88,7 +89,12 @@ pub fn civil_from_unix(unix_secs: i64, offset_min: i32) -> Civil {
     // overflowing the conversion or honouring a -14:00 zone
     // that does not exist.
     let offset_min = offset_min.clamp(-12 * 60, 14 * 60);
-    let local = unix_secs.saturating_add(offset_min as i64 * 60);
+    // Clamp the instant to the supported day range first, so
+    // date, time and weekday describe one coherent instant
+    // even at i64 extremes.
+    let local = unix_secs
+        .saturating_add(offset_min as i64 * 60)
+        .clamp(-365_000_000 * 86_400, 365_000_000 * 86_400 + 86_399);
     let days = local.div_euclid(86_400);
     let secs = local.rem_euclid(86_400);
     let (year, month, day) = civil_from_days(days);
@@ -101,7 +107,7 @@ pub fn civil_from_unix(unix_secs: i64, offset_min: i32) -> Civil {
         second: (secs % 60) as u32,
         // Weekday of the clamped date actually printed, so an
         // extreme timestamp cannot print a mismatched weekday.
-        weekday: weekday_from_days(days.clamp(-365_000_000, 365_000_000)),
+        weekday: weekday_from_days(days),
     }
 }
 
@@ -146,11 +152,15 @@ pub fn format_date_long(c: &Civil) -> String {
         4 | 6 | 9 | 11 => 30,
         _ => 31,
     };
+    // Recompute the weekday from the clamped date actually
+    // printed; a hand-built Civil's weekday field may disagree.
+    let day = c.day.clamp(1, month_len);
+    let weekday = weekday_from_days(days_from_civil(c.year, month, day));
     format!(
         "{}, {} {} {}",
-        WEEKDAYS[(c.weekday % 7) as usize],
-        c.day.clamp(1, month_len),
-        MONTHS[(c.month.clamp(1, 12) - 1) as usize],
+        WEEKDAYS[weekday as usize],
+        day,
+        MONTHS[(month - 1) as usize],
         c.year
     )
 }
@@ -228,16 +238,23 @@ pub fn parse_env_offset_secs(v: &str) -> Option<i32> {
 /// UI label it honestly.
 pub fn discover_offset_min() -> (i32, OffsetSource) {
     if let Ok(v) = std::env::var("CRABBY_TZ_OFFSET_SECS") {
-        if let Some(min) = parse_env_offset_secs(&v) {
-            return (min, OffsetSource::Env);
-        }
+        // Present-but-invalid explicit config must not silently
+        // fall through to a different offset source.
+        return match parse_env_offset_secs(&v) {
+            Some(min) => (min, OffsetSource::Env),
+            None => (0, OffsetSource::UtcFallback),
+        };
     }
     #[cfg(unix)]
     {
         if let Ok(out) = std::process::Command::new("/bin/date").arg("+%z").output() {
-            if let Ok(s) = String::from_utf8(out.stdout) {
-                if let Some(min) = parse_offset_hhmm(&s) {
-                    return (min, OffsetSource::SystemDate);
+            // A failed date process printing a plausible offset
+            // is not a system offset; oversized stdout neither.
+            if out.status.success() && out.stdout.len() <= 16 {
+                if let Ok(s) = String::from_utf8(out.stdout) {
+                    if let Some(min) = parse_offset_hhmm(&s) {
+                        return (min, OffsetSource::SystemDate);
+                    }
                 }
             }
         }
@@ -422,5 +439,31 @@ mod proof173_tests {
         assert_eq!(civil_from_unix(0, -721), civil_from_unix(0, -720));
         assert_eq!(civil_from_unix(0, 900), civil_from_unix(0, 840));
         assert_ne!(civil_from_unix(0, -720), civil_from_unix(0, 840));
+    }
+}
+
+#[cfg(test)]
+mod auth3_tests {
+    use super::*;
+
+    #[test]
+    fn auth3_extreme_civil_coherence() {
+        assert_eq!(weekday_from_days(i64::MAX), 4);
+        let c = civil_from_unix(i64::MAX, 0);
+        assert_eq!(
+            c.weekday,
+            weekday_from_days(days_from_civil(c.year, c.month, c.day))
+        );
+        // Hand-built weekday disagreement is recomputed.
+        let c = Civil {
+            year: 2026,
+            month: 12,
+            day: 15,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            weekday: 0,
+        };
+        assert_eq!(format_date_long(&c), "Tuesday, 15 December 2026");
     }
 }

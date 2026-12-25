@@ -13,7 +13,7 @@
 //! boundary. There is no password buffer, hash, file or log in
 //! the default build.
 //!
-//! Two design-implementation subsets sit beside that model,
+//! Three design-implementation subsets sit beside that model,
 //! neither wired into the preview binaries:
 //! - [`session_lock`]: the fail-closed ext-session-lock policy
 //!   machine (when a lock may be claimed / unlock may be sent).
@@ -57,6 +57,9 @@ pub fn is_format_spoof(c: char) -> bool {
     (c as u32 & 0xffff) >= 0xfffe
         || matches!(c,
         '\u{00a0}' | '\u{00ad}' | '\u{1680}' | '\u{034f}' | '\u{061c}'
+        | '\u{0600}'..='\u{0605}' | '\u{06dd}' | '\u{070f}'
+        | '\u{0890}' | '\u{0891}' | '\u{08e2}'
+        | '\u{110bd}' | '\u{110cd}'
         | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
         | '\u{180b}'..='\u{180f}' | '\u{2000}'..='\u{200f}'
         | '\u{2028}' | '\u{2029}'
@@ -65,8 +68,7 @@ pub fn is_format_spoof(c: char) -> bool {
         | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
         | '\u{fff9}'..='\u{fffc}' | '\u{ffa0}'
         | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
-        | '\u{e0000}'..='\u{e007f}'
-        | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
+        | '\u{e0000}'..='\u{e0fff}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
 }
 
 pub fn initials_for(display_name: &str, fallback: &str) -> String {
@@ -75,18 +77,25 @@ pub fn initials_for(display_name: &str, fallback: &str) -> String {
     // into the avatar, and uppercase expansion is capped at one
     // scalar so initials stay at most two characters wide.
     let mut out = String::new();
+    // Bounded scan: a hostile display name must not make the
+    // avatar path walk megabytes looking for an initial.
+    let mut budget = 512usize;
     for word in display_name.split_whitespace().take(64) {
-        if out.chars().count() >= 2 {
+        if out.chars().count() >= 2 || budget == 0 {
             break;
         }
-        if let Some(c) = word.chars().find(|c| c.is_alphanumeric()) {
+        let found = word.chars().take(budget).find(|c| {
+            budget -= 1;
+            c.is_alphanumeric()
+        });
+        if let Some(c) = found {
             if let Some(up) = c.to_uppercase().next() {
                 out.push(up);
             }
         }
     }
     if out.is_empty() {
-        if let Some(c) = fallback.chars().find(|c| c.is_alphanumeric()) {
+        if let Some(c) = fallback.chars().take(512).find(|c| c.is_alphanumeric()) {
             if let Some(up) = c.to_uppercase().next() {
                 out.push(up);
             }
@@ -723,5 +732,30 @@ mod proof106_tests {
                 "{session_id:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod auth3_tests {
+    use super::*;
+
+    #[test]
+    fn auth3_remaining_format_spoof_set() {
+        for c in [
+            '\u{600}',
+            '\u{605}',
+            '\u{6dd}',
+            '\u{70f}',
+            '\u{890}',
+            '\u{891}',
+            '\u{8e2}',
+            '\u{110bd}',
+            '\u{110cd}',
+            '\u{e0080}',
+            '\u{e01f0}',
+        ] {
+            assert!(is_format_spoof(c), "{c:?} must be refused");
+        }
+        assert!(!is_format_spoof('a'));
     }
 }

@@ -169,6 +169,14 @@ pub enum PasskeyError {
     NotImplemented(&'static str),
     /// Signature did not verify against the COSE public key.
     SignatureInvalid,
+    /// Sign counter regressed after a *valid* signature:
+    /// possible cloned authenticator. Distinct so callers can
+    /// trigger clone response without string matching; safe to
+    /// distinguish because it only follows signature proof.
+    PossibleClone {
+        previous: u32,
+        presented: u32,
+    },
     Expired,
     WrongCeremonyState(String),
 }
@@ -183,6 +191,9 @@ impl std::fmt::Display for PasskeyError {
             }
             PasskeyError::NotImplemented(what) => write!(f, "not implemented: {what}"),
             PasskeyError::SignatureInvalid => write!(f, "passkey signature did not verify"),
+            PasskeyError::PossibleClone { .. } => {
+                write!(f, "sign counter regressed; possible cloned authenticator")
+            }
             PasskeyError::Expired => write!(f, "passkey ceremony challenge expired"),
             PasskeyError::WrongCeremonyState(m) => write!(f, "ceremony state error: {m}"),
         }
@@ -493,12 +504,18 @@ fn validate_challenge(challenge: &[u8]) -> PasskeyResult<()> {
 }
 
 fn validate_display_name(name: &str, what: &str) -> PasskeyResult<()> {
+    // Cap first: trim/contains scans over a hostile-sized name
+    // are work the cap exists to prevent.
+    if name.len() > MAX_NAME_LEN {
+        return Err(PasskeyError::Validation(format!(
+            "{what} must be 1..={MAX_NAME_LEN} bytes without control/format characters"
+        )));
+    }
     // Canonical spacing: padded or double-spaced names are
     // not the identity the user registered.
     if name.trim() != name
         || name.contains("  ")
         || name.trim().is_empty()
-        || name.len() > MAX_NAME_LEN
         || name
             .chars()
             .any(|c| c.is_control() || crate::is_format_spoof(c))
@@ -792,7 +809,7 @@ impl<'a> CborReader<'a> {
             2 | 3 => {
                 let len = usize::try_from(arg)
                     .map_err(|_| PasskeyError::Malformed("CBOR string too long".into()))?;
-                if len > 16_384
+                if len > 65_536
                     || self
                         .pos
                         .checked_add(len)
@@ -842,7 +859,9 @@ impl<'a> CborReader<'a> {
                 }
                 Ok(())
             }
-            7 if arg <= 22 => Ok(()), // false/true/null/undefined/simple
+            // Only false/true/null/undefined; unassigned simple
+            // values are not authenticator output.
+            7 if (20..=23).contains(&arg) => Ok(()),
             _ => Err(PasskeyError::Malformed("CBOR type not allowed here".into())),
         }
     }
@@ -853,7 +872,10 @@ impl<'a> CborReader<'a> {
 /// Unknown map entries are skipped strictly; required entries
 /// must appear exactly once with exact shapes.
 pub fn parse_cose_public_key(bytes: &[u8]) -> PasskeyResult<(CosePublicKey, usize)> {
-    if bytes.is_empty() || bytes.len() > 4096 {
+    // The cap is on the consumed key, not the input slice:
+    // attested data passes key+extensions, and a large (but
+    // in-cap) extension map must not reject a small key.
+    if bytes.is_empty() {
         return Err(PasskeyError::Malformed(
             "COSE key size out of bounds".into(),
         ));
@@ -899,6 +921,25 @@ pub fn parse_cose_public_key(bytes: &[u8]) -> PasskeyResult<(CosePublicKey, usiz
         }
     }
     let consumed = r.pos;
+    if consumed > 4096 {
+        return Err(PasskeyError::Malformed(
+            "COSE key size out of bounds".into(),
+        ));
+    }
+    // Label allowlist per key type: unknown entries (kid,
+    // key_ops, x5c, and above all private parameters EC2/OKP
+    // -4 `d`, RSA -4..-8 `p`/`q`/`dP`/`dQ`/`qInv`) must never
+    // be accepted into a stored "public" key.
+    let allowed: &[i64] = match kty {
+        Some(2) => &[1, 3, -1, -2, -3],
+        Some(1) | Some(3) => &[1, 3, -1, -2],
+        _ => &[],
+    };
+    if seen.iter().any(|k| !allowed.contains(k)) {
+        return Err(PasskeyError::Malformed(
+            "COSE key carries a non-public-key parameter".into(),
+        ));
+    }
     let fixed32 = |v: Option<Vec<u8>>, what: &str| -> PasskeyResult<[u8; 32]> {
         v.and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
             .ok_or_else(|| PasskeyError::Malformed(format!("COSE {what} missing or not 32 bytes")))
@@ -910,10 +951,21 @@ pub fn parse_cose_public_key(bytes: &[u8]) -> PasskeyResult<(CosePublicKey, usiz
                     "COSE EC2 curve is not P-256".into(),
                 ));
             }
-            CosePublicKey::Ec2 {
-                x: fixed32(neg2, "EC2 x")?,
-                y: fixed32(neg3, "EC2 y")?,
+            let x = fixed32(neg2, "EC2 x")?;
+            let y = fixed32(neg3, "EC2 y")?;
+            // On-curve now, not at first assertion: an off-curve
+            // point registers a credential that can never
+            // authenticate and squats its credential id.
+            let mut uncompressed = [0u8; 65];
+            uncompressed[0] = 0x04;
+            uncompressed[1..33].copy_from_slice(&x);
+            uncompressed[33..65].copy_from_slice(&y);
+            if foundation::verify::P256PublicKey::from_uncompressed(&uncompressed).is_none() {
+                return Err(PasskeyError::Malformed(
+                    "COSE EC2 point is not on P-256".into(),
+                ));
             }
+            CosePublicKey::Ec2 { x, y }
         }
         Some(1) => {
             if neg3.is_some() {
@@ -1005,6 +1057,54 @@ pub struct AttestedCredentialData {
     pub cose_public_key: Vec<u8>,
 }
 
+/// Extensions must be one non-empty CBOR map with non-empty
+/// text keys (WebAuthn extension identifiers), exactly
+/// consuming `tail`. An empty map or integer keys are not
+/// authenticator extension output.
+fn validate_extensions(tail: &[u8]) -> PasskeyResult<()> {
+    let mut r = CborReader {
+        bytes: tail,
+        pos: 0,
+    };
+    let (major, count) = r.head()?;
+    if major != 5 || count == 0 || count > 256 {
+        return Err(PasskeyError::Malformed(
+            "authenticator extensions are not a non-empty CBOR map".into(),
+        ));
+    }
+    let mut keys: Vec<&[u8]> = Vec::new();
+    for _ in 0..count {
+        let (major, len) = r.head()?;
+        let len = usize::try_from(len)
+            .map_err(|_| PasskeyError::Malformed("CBOR string too long".into()))?;
+        if major != 3
+            || len == 0
+            || len > 256
+            || r.pos.checked_add(len).is_none_or(|end| end > tail.len())
+            || std::str::from_utf8(&tail[r.pos..r.pos + len]).is_err()
+        {
+            return Err(PasskeyError::Malformed(
+                "authenticator extension key is not a short text identifier".into(),
+            ));
+        }
+        let key = &tail[r.pos..r.pos + len];
+        if keys.contains(&key) {
+            return Err(PasskeyError::Malformed(
+                "authenticator extensions have duplicate key".into(),
+            ));
+        }
+        keys.push(key);
+        r.pos += len;
+        r.skip(1)?;
+    }
+    if r.pos != tail.len() {
+        return Err(PasskeyError::Malformed(
+            "trailing bytes after authenticator extensions".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn parse_authenticator_data(bytes: &[u8]) -> PasskeyResult<AuthenticatorData> {
     if bytes.len() > MAX_AUTHENTICATOR_DATA_LEN {
         return Err(PasskeyError::Malformed(
@@ -1084,24 +1184,7 @@ pub fn parse_authenticator_data(bytes: &[u8]) -> PasskeyResult<AuthenticatorData
                     "extension flag set but no extension bytes present".into(),
                 ));
             }
-            // Extensions must be one well-formed CBOR map.
-            let mut r = CborReader {
-                bytes: tail,
-                pos: 0,
-            };
-            let (major, _) = r.head()?;
-            if major != 5 {
-                return Err(PasskeyError::Malformed(
-                    "authenticator extensions are not a CBOR map".into(),
-                ));
-            }
-            r.pos = 0;
-            r.skip(0)?;
-            if r.pos != tail.len() {
-                return Err(PasskeyError::Malformed(
-                    "trailing bytes after authenticator extensions".into(),
-                ));
-            }
+            validate_extensions(tail)?;
             extensions = tail.to_vec();
         } else if !tail.is_empty() {
             return Err(PasskeyError::Malformed(
@@ -1120,23 +1203,7 @@ pub fn parse_authenticator_data(bytes: &[u8]) -> PasskeyResult<AuthenticatorData
             ));
         }
         let tail = &bytes[37..];
-        let mut r = CborReader {
-            bytes: tail,
-            pos: 0,
-        };
-        let (major, _) = r.head()?;
-        if major != 5 {
-            return Err(PasskeyError::Malformed(
-                "authenticator extensions are not a CBOR map".into(),
-            ));
-        }
-        r.pos = 0;
-        r.skip(0)?;
-        if r.pos != tail.len() {
-            return Err(PasskeyError::Malformed(
-                "trailing bytes after authenticator extensions".into(),
-            ));
-        }
+        validate_extensions(tail)?;
         extensions = tail.to_vec();
     }
     Ok(AuthenticatorData {
@@ -1684,12 +1751,22 @@ impl PasskeyRegistry {
         if self.credentials.len() >= MAX_CREDENTIALS {
             return Err(PasskeyError::Validation("passkey registry is full".into()));
         }
+        if credential.rp_id.len() > 253 {
+            return Err(PasskeyError::Validation("RP id length".into()));
+        }
         RelyingParty {
             id: credential.rp_id.clone(),
             name: "x".into(),
         }
         .validate()?;
         validate_display_name(&credential.user_name, "user name")?;
+        if credential.sign_count == u32::MAX {
+            // Every later counter would read as a clone
+            // regression: a credential bricked at registration.
+            return Err(PasskeyError::Validation(
+                "initial sign counter is exhausted".into(),
+            ));
+        }
         if credential.user_id.is_empty() || credential.user_id.len() > 64 {
             return Err(PasskeyError::Validation(
                 "credential user id must be 1..=64 bytes".into(),
@@ -1743,6 +1820,35 @@ impl PasskeyRegistry {
             return Err(PasskeyError::Validation(
                 "credential already registered".into(),
             ));
+        }
+        // Identity ambiguity: credential_id/user_handle are not
+        // signed, so the same key under two ids/users would let
+        // one signature authenticate as either identity (and
+        // split clone-counter tracking). Same for a user id
+        // with two names, a name with two user ids, and a
+        // short-id display collision in settings UI.
+        for existing in &self.credentials {
+            let (existing_key, _) = parse_cose_public_key(&existing.cose_public_key)?;
+            if existing_key == key {
+                return Err(PasskeyError::Validation(
+                    "public key already registered under another credential".into(),
+                ));
+            }
+            if existing.rp_id == credential.rp_id
+                && ((existing.user_id == credential.user_id
+                    && existing.user_name != credential.user_name)
+                    || (existing.user_name == credential.user_name
+                        && existing.user_id != credential.user_id))
+            {
+                return Err(PasskeyError::Validation(
+                    "user id/name mapping conflicts with a registered credential".into(),
+                ));
+            }
+            if existing.short_id() == credential.short_id() {
+                return Err(PasskeyError::Validation(
+                    "credential short id collides with a registered credential".into(),
+                ));
+            }
         }
         self.credentials.push(credential);
         Ok(())
@@ -1855,6 +1961,7 @@ pub struct RegistrationResponse {
 /// identity the signature actually authenticated.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedAssertion {
+    pub rp_id: String,
     pub credential_id: Vec<u8>,
     pub user_id: Vec<u8>,
     pub user_name: String,
@@ -1889,6 +1996,8 @@ pub struct Ceremony {
     user_name: String,
     algorithms: Vec<CoseAlgorithm>,
     exclude_credentials: Vec<CredentialDescriptor>,
+    attachment: Option<AuthenticatorAttachment>,
+    discoverable: bool,
 }
 
 impl std::fmt::Debug for Ceremony {
@@ -1909,6 +2018,15 @@ impl Ceremony {
     /// not be on the exclude list.
     pub fn issue_for_creation(options: &CreationOptions, now_unix: i64) -> PasskeyResult<Self> {
         options.validate()?;
+        // Attestation verification is unimplemented: issuing a
+        // ceremony that asked for direct/indirect/enterprise
+        // attestation and then accepting `none` would silently
+        // downgrade the policy the caller requested.
+        if options.attestation != AttestationPreference::None {
+            return Err(PasskeyError::NotImplemented(
+                "attestation statement verification",
+            ));
+        }
         if now_unix < 0 {
             return Err(PasskeyError::Validation(
                 "ceremony issue time is negative".into(),
@@ -1928,6 +2046,8 @@ impl Ceremony {
             user_name: options.user_name.clone(),
             algorithms: options.algorithms.clone(),
             exclude_credentials: options.exclude_credentials.clone(),
+            attachment: options.attachment,
+            discoverable: options.discoverable,
         })
     }
 
@@ -1974,6 +2094,8 @@ impl Ceremony {
             user_name: String::new(),
             algorithms: Vec::new(),
             exclude_credentials: Vec::new(),
+            attachment: None,
+            discoverable: false,
         })
     }
 
@@ -2114,15 +2236,20 @@ impl Ceremony {
                 "assertion carries attested credential data".into(),
             ));
         }
+        // One indistinguishable refusal for every binding
+        // failure below (allow list, unknown credential, RP,
+        // expected user, user handle, discoverability, backup
+        // eligibility, signature): distinguishing them before
+        // proof of possession is an oracle for credential
+        // existence and credential-to-user binding.
+        let refused = || PasskeyError::Validation("assertion refused".into());
         if !self.allow_credentials.is_empty()
             && !self
                 .allow_credentials
                 .iter()
                 .any(|d| d.id == assertion.credential_id)
         {
-            return Err(PasskeyError::Validation(
-                "assertion credential is not on the allow list".into(),
-            ));
+            return Err(refused());
         }
         // Bind to the registered credential: RP, user and
         // key material all come from the registry entry,
@@ -2131,39 +2258,35 @@ impl Ceremony {
             .list()
             .iter()
             .find(|c| c.credential_id == assertion.credential_id)
-            .ok_or_else(|| PasskeyError::Validation("unknown credential".into()))?
+            .ok_or_else(refused)?
             .clone();
         if credential.rp_id != self.rp.id {
-            return Err(PasskeyError::Validation(
-                "credential is registered for a different RP".into(),
-            ));
+            return Err(refused());
+        }
+        if self.allow_credentials.is_empty() && !credential.discoverable {
+            // Usernameless flow requires a discoverable
+            // credential; a non-discoverable one presented here
+            // was not created for it.
+            return Err(refused());
         }
         if let Some(expected) = &self.expected_user_id {
             if &credential.user_id != expected {
-                return Err(PasskeyError::Validation(
-                    "credential belongs to a different user".into(),
-                ));
+                return Err(refused());
             }
         }
         match &assertion.user_handle {
             Some(handle) => {
                 if handle.is_empty() || handle.len() > 64 || handle != &credential.user_id {
-                    return Err(PasskeyError::Validation(
-                        "assertion user handle does not match the credential".into(),
-                    ));
+                    return Err(refused());
                 }
             }
             None if self.allow_credentials.is_empty() => {
-                return Err(PasskeyError::Validation(
-                    "discoverable assertion carries no user handle".into(),
-                ));
+                return Err(refused());
             }
             None => {}
         }
         if auth_data.backup_eligible != credential.backup_eligible {
-            return Err(PasskeyError::Validation(
-                "backup eligibility changed since registration".into(),
-            ));
+            return Err(refused());
         }
         verify_assertion_signature(
             credential.algorithm,
@@ -2171,19 +2294,26 @@ impl Ceremony {
             &assertion.authenticator_data,
             &client_data_hash(&assertion.client_data_json),
             &assertion.signature,
-        )?;
+        )
+        .map_err(|_| refused())?;
         let verdict = registry.record_assertion(
             &assertion.credential_id,
             auth_data.sign_count,
             auth_data.backed_up,
             now_unix,
         )?;
-        if let SignCountVerdict::PossibleClone { .. } = verdict {
-            return Err(PasskeyError::Validation(
-                "sign counter regressed; possible cloned authenticator".into(),
-            ));
+        if let SignCountVerdict::PossibleClone {
+            previous,
+            presented,
+        } = verdict
+        {
+            return Err(PasskeyError::PossibleClone {
+                previous,
+                presented,
+            });
         }
         Ok(VerifiedAssertion {
+            rp_id: credential.rp_id.clone(),
             credential_id: credential.credential_id,
             user_id: credential.user_id,
             user_name: credential.user_name,
@@ -2225,10 +2355,55 @@ impl Ceremony {
         response: &RegistrationResponse,
         now_unix: i64,
     ) -> PasskeyResult<RegisteredPasskey> {
-        if response.attestation_format != "none" {
-            return Err(PasskeyError::NotImplemented(
-                "attestation statement verification",
+        if response.transports.len() > 5 {
+            return Err(PasskeyError::Validation(
+                "too many authenticator transports".into(),
             ));
+        }
+        match response.attestation_format.as_str() {
+            "none" => {}
+            // Recognized formats whose statements we cannot
+            // verify yet; anything else is malformed, not
+            // "not implemented".
+            "packed" | "fido-u2f" | "android-key" | "android-safetynet" | "tpm" | "apple" => {
+                return Err(PasskeyError::NotImplemented(
+                    "attestation statement verification",
+                ));
+            }
+            _ => {
+                return Err(PasskeyError::Malformed("unknown attestation format".into()));
+            }
+        }
+        // Issued policy must not silently downgrade: a
+        // discoverable request answered with a non-discoverable
+        // credential, or an attachment request the reported
+        // transports contradict, is refused whole.
+        if self.discoverable && !response.discoverable {
+            return Err(PasskeyError::Validation(
+                "discoverable credential was requested but not created".into(),
+            ));
+        }
+        match self.attachment {
+            Some(AuthenticatorAttachment::Platform)
+                if !response
+                    .transports
+                    .contains(&AuthenticatorTransport::Internal) =>
+            {
+                return Err(PasskeyError::Validation(
+                    "platform authenticator was requested but not reported".into(),
+                ));
+            }
+            Some(AuthenticatorAttachment::CrossPlatform)
+                if response.transports.is_empty()
+                    || response
+                        .transports
+                        .contains(&AuthenticatorTransport::Internal) =>
+            {
+                return Err(PasskeyError::Validation(
+                    "cross-platform authenticator was requested but not reported".into(),
+                ));
+            }
+            _ => {}
         }
         let client_data = parse_client_data_json(&response.client_data_json)?;
         check_client_data(
@@ -3286,7 +3461,8 @@ mod auth2_binding_tests {
         let mut ceremony = get_ceremony(true, Some(&[9, 9]));
         assert_eq!(
             ceremony.complete_assertion(&mut registry, &bad, 2_002),
-            Err(PasskeyError::SignatureInvalid)
+            Err(PasskeyError::Validation("assertion refused".into())),
+            "binding/signature failures are indistinguishable pre-proof"
         );
         // Unknown credential id: no caller-supplied key path.
         let mut bad = assertion();
@@ -3379,5 +3555,119 @@ mod auth2_binding_tests {
         bad.credential_id = b"another-cred".to_vec();
         bad.backup_eligible = false;
         assert!(PasskeyRegistry::new().register(bad).is_err());
+    }
+}
+
+#[cfg(test)]
+mod auth3_tests {
+    use super::*;
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+    fn cose_okp() -> Vec<u8> {
+        hex("a401010327200621582052388b5da7a9e8c79e7924edfdc09adf3ee707cf2390fb8a89487caee6baf0fb")
+    }
+    fn registered(id: &[u8], user_id: &[u8], name: &str) -> RegisteredPasskey {
+        RegisteredPasskey {
+            credential_id: id.to_vec(),
+            rp_id: "example.com".into(),
+            user_id: user_id.to_vec(),
+            user_name: name.into(),
+            algorithm: CoseAlgorithm::EdDsa,
+            cose_public_key: cose_okp(),
+            transports: vec![AuthenticatorTransport::Internal],
+            discoverable: true,
+            backup_eligible: true,
+            backed_up: false,
+            sign_count: 0,
+            created_unix: 1,
+            last_used_unix: None,
+        }
+    }
+
+    #[test]
+    fn auth3_cose_private_params_and_off_curve_refused() {
+        // OKP with private -4 (d) appended: a6 map, 23 5820 <32B>.
+        let mut okp = cose_okp();
+        okp[0] = 0xa5;
+        okp.extend_from_slice(&[0x23, 0x58, 0x20]);
+        okp.extend_from_slice(&[9u8; 32]);
+        assert!(parse_cose_public_key(&okp).is_err(), "private d stored");
+        // key_ops sign-only entry also refused.
+        let mut okp = cose_okp();
+        okp[0] = 0xa5;
+        okp.extend_from_slice(&[0x04, 0x81, 0x01]);
+        assert!(parse_cose_public_key(&okp).is_err(), "key_ops skipped");
+        // EC2 (0,0) is not on P-256.
+        let mut ec2 = vec![0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20];
+        ec2.extend_from_slice(&[0u8; 32]);
+        ec2.extend_from_slice(&[0x22, 0x58, 0x20]);
+        ec2.extend_from_slice(&[0u8; 32]);
+        assert!(parse_cose_public_key(&ec2).is_err(), "off-curve EC2");
+    }
+
+    #[test]
+    fn auth3_extensions_shape_and_large_value() {
+        let mut auth = vec![0u8; 32];
+        auth.push(0x81);
+        auth.extend_from_slice(&[0, 0, 0, 1]);
+        for tail in [
+            vec![0xa0],                   // empty map
+            vec![0xa1, 0x01, 0x02],       // integer key
+            vec![0xa1, 0x61, b'a', 0xf0], // unassigned simple
+            vec![0xa1, 0x60, 0x01],       // empty text key
+        ] {
+            let mut bytes = auth.clone();
+            bytes.extend_from_slice(&tail);
+            assert!(parse_authenticator_data(&bytes).is_err(), "{tail:02x?}");
+        }
+        // 5 KiB extension value within the 64 KiB auth-data cap
+        // parses; the COSE consumed cap no longer rejects it.
+        let mut bytes = auth.clone();
+        bytes.extend_from_slice(&[0xa1, 0x61, b'x', 0x59, 0x13, 0x88]);
+        bytes.extend_from_slice(&vec![7u8; 5000]);
+        assert!(parse_authenticator_data(&bytes).is_ok());
+    }
+
+    #[test]
+    fn auth3_registry_identity_ambiguity_refused() {
+        let mut registry = PasskeyRegistry::new();
+        registry
+            .register(registered(b"cred-a", &[9, 9], "alice"))
+            .unwrap();
+        // Same key, different credential/user: one signature
+        // must not authenticate as either identity.
+        assert!(registry
+            .register(registered(b"cred-b", &[1], "bob"))
+            .is_err());
+        // Exhausted initial counter bricks the credential.
+        let mut bad = registered(b"cred-c", &[9, 9], "alice");
+        bad.sign_count = u32::MAX;
+        assert!(PasskeyRegistry::new().register(bad).is_err());
+    }
+
+    #[test]
+    fn auth3_creation_policy_not_silently_downgraded() {
+        let mut opts = CreationOptions::new(
+            RelyingParty {
+                id: "example.com".into(),
+                name: "Example".into(),
+            },
+            vec![9, 9],
+            "roshan",
+            (0..32u8).collect(),
+        )
+        .unwrap();
+        opts.attestation = AttestationPreference::Direct;
+        assert_eq!(
+            Ceremony::issue_for_creation(&opts, 1_000).err(),
+            Some(PasskeyError::NotImplemented(
+                "attestation statement verification"
+            ))
+        );
     }
 }
