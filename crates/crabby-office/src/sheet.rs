@@ -12353,7 +12353,9 @@ impl Sheet {
                     _ => {
                         // WEEKDAY(serial[, type]): type 1 (default)
                         // Sunday=1..Saturday=7; type 2 Monday=1..
-                        // Sunday=7; type 3 Monday=0..Sunday=6.
+                        // Sunday=7; type 3 Monday=0..Sunday=6;
+                        // types 11..=17 number 1..=7 from
+                        // Monday..Sunday respectively.
                         let ty = values
                             .get(1)
                             .map(|v| v.as_number())
@@ -12365,11 +12367,20 @@ impl Sheet {
                         // before 1900-03-01 are off by one in
                         // Excel itself (the fictitious leap day);
                         // matching Excel keeps files consistent.
-                        let dow_sun1 = ((serial.floor() as i64 - 1) % 7) + 1;
+                        // rem_euclid keeps serial 0 (1900-01-00, a
+                        // Saturday) at 7 instead of wrapping to 0.
+                        let dow_sun1 = (serial.floor() as i64 - 1).rem_euclid(7) + 1;
                         match ty {
                             1 => dow_sun1 as f64,
                             2 => ((dow_sun1 + 5) % 7 + 1) as f64,
                             3 => ((dow_sun1 + 5) % 7) as f64,
+                            11..=17 => {
+                                // Week-start day in Sunday=1 terms:
+                                // 11 Monday=2 .. 16 Saturday=7,
+                                // 17 Sunday=1.
+                                let start = (ty - 10).rem_euclid(7) + 1;
+                                ((dow_sun1 - start).rem_euclid(7) + 1) as f64
+                            }
                             _ => return Err("#NUM!".into()),
                         }
                     }
@@ -16449,6 +16460,52 @@ mod tests {
         // Year 1800 reads as 3800 in Excel (0..=1899 add 1900),
         // so this is a valid far-future serial, not an error.
         assert!(num(&s, "A8") > 44927.0);
+    }
+
+    #[test]
+    fn weekday_return_types_11_to_17_and_serial_zero() {
+        // Excel WEEKDAY return types 11..=17 number the week
+        // from Monday..Sunday respectively (each 1..=7), on
+        // top of types 1..=3. 2023-01-01 is a Sunday and
+        // 2024-01-01 a Monday, so the two rows pin every
+        // start day. Serial 0 is 1900-01-00, a Saturday.
+        let mut s = Sheet::new("t");
+        let cases: &[(&str, &str, f64)] = &[
+            ("A1", "=WEEKDAY(DATE(2023,1,1),11)", 7.0),
+            ("A2", "=WEEKDAY(DATE(2023,1,1),12)", 6.0),
+            ("A3", "=WEEKDAY(DATE(2023,1,1),13)", 5.0),
+            ("A4", "=WEEKDAY(DATE(2023,1,1),14)", 4.0),
+            ("A5", "=WEEKDAY(DATE(2023,1,1),15)", 3.0),
+            ("A6", "=WEEKDAY(DATE(2023,1,1),16)", 2.0),
+            ("A7", "=WEEKDAY(DATE(2023,1,1),17)", 1.0),
+            ("B1", "=WEEKDAY(DATE(2024,1,1),11)", 1.0),
+            ("B2", "=WEEKDAY(DATE(2024,1,1),12)", 7.0),
+            ("B3", "=WEEKDAY(DATE(2024,1,1),13)", 6.0),
+            ("B4", "=WEEKDAY(DATE(2024,1,1),14)", 5.0),
+            ("B5", "=WEEKDAY(DATE(2024,1,1),15)", 4.0),
+            ("B6", "=WEEKDAY(DATE(2024,1,1),16)", 3.0),
+            ("B7", "=WEEKDAY(DATE(2024,1,1),17)", 2.0),
+            ("C1", "=WEEKDAY(0)", 7.0),
+            ("C2", "=WEEKDAY(0,2)", 6.0),
+            ("C3", "=WEEKDAY(0,3)", 5.0),
+            ("C4", "=WEEKDAY(0,16)", 1.0),
+        ];
+        for (addr, f, _) in cases {
+            s.set(CellAddr::parse(addr).unwrap(), *f);
+        }
+        for (addr, f, want) in cases {
+            assert_eq!(num(&s, addr), *want, "{f}");
+        }
+        // Types outside 1..=3 and 11..=17 stay #NUM!.
+        for (addr, f) in [
+            ("D1", "=WEEKDAY(DATE(2023,1,1),0)"),
+            ("D2", "=WEEKDAY(DATE(2023,1,1),4)"),
+            ("D3", "=WEEKDAY(DATE(2023,1,1),10)"),
+            ("D4", "=WEEKDAY(DATE(2023,1,1),18)"),
+        ] {
+            s.set(CellAddr::parse(addr).unwrap(), f);
+            assert_eq!(val(&s, addr), CellValue::Error("#NUM!".into()), "{f}");
+        }
     }
 
     #[test]
