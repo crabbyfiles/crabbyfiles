@@ -370,10 +370,9 @@ mod tests {
 
     #[test]
     fn proof32_icalendar_event_virtual_location_warns() {
-        let e = crate::cards::parse_icalendar(&ics(
-            "VIRTUAL-LOCATION:https://example.com/room\r\n",
-        ))
-        .unwrap();
+        let e =
+            crate::cards::parse_icalendar(&ics("VIRTUAL-LOCATION:https://example.com/room\r\n"))
+                .unwrap();
         assert!(
             e.warnings.iter().any(|w| w.contains("VIRTUAL-LOCATION")),
             "{:?}",
