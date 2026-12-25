@@ -361,7 +361,16 @@ fn initialize_throttle(account: &TotpAccount, entry_id: u64, path: &Path) -> Res
         &encode_throttle(account, entry_id, &Throttle::default()),
     )?;
     let linked = std::fs::hard_link(&tmp, path);
-    let _ = std::fs::remove_file(&tmp);
+    if linked.is_ok() {
+        if let Err(e) = std::fs::remove_file(&tmp) {
+            let _ = std::fs::remove_file(path);
+            return Err(format!(
+                "cannot remove staged throttle-state temp ({e}); enrollment rolled back"
+            ));
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
     linked.map_err(|e| format!("cannot create throttle state: {e}"))?;
     crate::sync_parent_dir(path)
 }
@@ -385,7 +394,13 @@ impl VerifyLock {
         lock_os.push(".verify.lock");
         let dir = PathBuf::from(lock_os);
         for _ in 0..100 {
-            match std::fs::create_dir(&dir) {
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
                 Ok(()) => {
                     // Owner token: drop must not delete a lock
                     // directory another verifier re-acquired
@@ -517,6 +532,17 @@ pub fn verify_entry(
     let _lock = VerifyLock::acquire(&replay_path)?;
     let throttle = load_throttle(&account, entry.id, &throttle_path)?;
     let remaining = throttle.remaining_secs(now_unix);
+    if remaining > MAX_LOCKOUT_SECS {
+        // The writer never sets a deadline past MAX_LOCKOUT_SECS
+        // from its own clock: a longer remaining time means the
+        // clock jumped forward then back (or state is foreign).
+        // Ordinary LockedOut would lock the entry out for the
+        // whole jump; fail closed distinctly instead.
+        return Err(
+            "TOTP throttle state is dated far in the future (clock rollback?); refusing to verify — re-enroll the entry"
+                .to_string(),
+        );
+    }
     if remaining > 0 {
         // Refused before checking: the code is not consumed,
         // the attempt does not count, and the lockout is not
@@ -597,17 +623,60 @@ fn unlock_entry(
     master_password: &[u8],
     entry_id: u64,
     now_unix: u64,
-) -> Result<VaultEntry, String> {
+) -> Result<(VaultEntry, vault::VaultLock), String> {
     let vault_path = state_dir.join("vault.crabvault");
+    // Hold the vault session lock across unlock -> enroll/
+    // verify: without it an entry rotated/deleted/renamed by
+    // another process between unlock and verify would still
+    // verify against the stale snapshot.
+    let lock = vault::acquire_vault_lock(&vault_path).map_err(|e| e.to_string())?;
     let sealed = vault::load_sealed(&vault_path).map_err(|e| e.to_string())?;
     let unlocked =
         UnlockedVault::unlock(&sealed, master_password, now_unix).map_err(|e| e.to_string())?;
-    // Clone the one entry out; the unlocked vault (and every
-    // other entry's secrets) is dropped and wiped here.
-    unlocked
+    let entry = unlocked
         .get(entry_id)
         .cloned()
-        .ok_or_else(|| format!("no vault entry {entry_id}"))
+        .ok_or_else(|| format!("no vault entry {entry_id}"))?;
+    // A second entry carrying the same TOTP secret (legacy or
+    // crafted payload; add/update refuse creating one) would
+    // accept the same code once per entry id, since replay
+    // state is per-entry. Refuse to enroll/verify either.
+    if let Some(secret) = entry
+        .totp_secret_base32
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let normalize = |s: &str| {
+            s.trim()
+                .trim_end_matches('=')
+                .chars()
+                .filter(|c| !matches!(c, ' ' | '-' | '\t'))
+                .map(|c| c.to_ascii_uppercase())
+                .collect::<String>()
+        };
+        let mut mine = normalize(secret);
+        let duplicate = unlocked.entries().iter().any(|other| {
+            other.id != entry_id
+                && other
+                    .totp_secret_base32
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .is_some_and(|s| {
+                        let mut theirs = normalize(s);
+                        let eq = crate::totp::constant_time_eq(mine.as_bytes(), theirs.as_bytes());
+                        wipe_string(&mut theirs);
+                        eq
+                    })
+        });
+        wipe_string(&mut mine);
+        if duplicate {
+            return Err(
+                "another vault entry carries the same TOTP secret; refusing to enroll or verify a duplicate second factor"
+                    .to_string(),
+            );
+        }
+    }
+    Ok((entry, lock))
 }
 
 /// `--totp-enroll`: unlock the vault in `state_dir` and enroll
@@ -619,7 +688,7 @@ pub fn enroll_from_vault(
     entry_id: u64,
     now_unix: u64,
 ) -> Result<(), String> {
-    let entry = unlock_entry(state_dir, master_password, entry_id, now_unix)?;
+    let (entry, _vault_lock) = unlock_entry(state_dir, master_password, entry_id, now_unix)?;
     enroll_entry(state_dir, &entry)
 }
 
@@ -632,7 +701,7 @@ pub fn verify_from_vault(
     code: &str,
     now_unix: u64,
 ) -> Result<TotpVerifyOutcome, String> {
-    let entry = unlock_entry(state_dir, master_password, entry_id, now_unix)?;
+    let (entry, _vault_lock) = unlock_entry(state_dir, master_password, entry_id, now_unix)?;
     verify_entry(state_dir, &entry, code, now_unix)
 }
 

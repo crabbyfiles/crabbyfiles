@@ -697,7 +697,17 @@ impl TotpAccount {
             ),
             None => (None, percent_decode_plus(label, false)?),
         };
-        let mut secret_b32: Option<String> = None;
+        // Wiped on every exit, including early parse errors
+        // after the secret parameter was seen.
+        struct SecretGuard(Option<String>);
+        impl Drop for SecretGuard {
+            fn drop(&mut self) {
+                if let Some(secret) = &mut self.0 {
+                    wipe_string(secret);
+                }
+            }
+        }
+        let mut secret_guard = SecretGuard(None);
         let mut seen_keys: Vec<String> = Vec::new();
         let mut issuer: Option<String> = None;
         // Key URI Format default is SHA1 when `algorithm` is
@@ -732,7 +742,7 @@ impl TotpAccount {
             seen_keys.push(key.clone());
             let value = percent_decode(value)?;
             match key.as_str() {
-                "secret" => secret_b32 = Some(value),
+                "secret" => secret_guard.0 = Some(value),
                 "issuer" => issuer = Some(value),
                 "algorithm" => {
                     algorithm = match value.to_ascii_uppercase().as_str() {
@@ -779,8 +789,10 @@ impl TotpAccount {
                 ));
             }
         }
-        let mut secret_b32 =
-            secret_b32.ok_or_else(|| TotpError::InvalidUri("missing secret parameter".into()))?;
+        let mut secret_b32 = secret_guard
+            .0
+            .take()
+            .ok_or_else(|| TotpError::InvalidUri("missing secret parameter".into()))?;
         let secret = base32_decode(&secret_b32);
         // Best-effort wipe of the printed-secret copy,
         // spare capacity included.
@@ -817,13 +829,22 @@ impl TotpAccount {
         } else {
             format!("&issuer={}", percent_encode(&self.issuer))
         };
-        format!(
-            "otpauth://totp/{label}?secret={}{issuer_param}&algorithm={}&digits={}&period={}",
-            base32_encode(&self.secret).trim_end_matches('='),
-            self.algorithm.otpauth_name(),
-            self.digits,
-            self.period_secs,
-        )
+        let mut encoded = base32_encode(&self.secret);
+        let encoded_len = encoded.trim_end_matches('=').len();
+        let mut uri = String::with_capacity(label.len() + encoded_len + issuer_param.len() + 64);
+        uri.push_str("otpauth://totp/");
+        uri.push_str(&label);
+        uri.push_str("?secret=");
+        uri.push_str(&encoded[..encoded_len]);
+        wipe_string(&mut encoded);
+        uri.push_str(&issuer_param);
+        uri.push_str("&algorithm=");
+        uri.push_str(self.algorithm.otpauth_name());
+        uri.push_str(&format!(
+            "&digits={}&period={}",
+            self.digits, self.period_secs
+        ));
+        uri
     }
 
     /// Base32 secret for vault storage. Sensitive: store only
@@ -960,7 +981,19 @@ impl TotpAccount {
         let tmp = crate::stage_private_temp(path, &self.encode_replay_state())
             .map_err(TotpError::ReplayState)?;
         let linked = std::fs::hard_link(&tmp, path);
-        let _ = std::fs::remove_file(&tmp);
+        if linked.is_ok() {
+            if let Err(e) = std::fs::remove_file(&tmp) {
+                // State file would keep nlink=2 and later reads
+                // refuse it: roll the link back and say so,
+                // rather than report a half-enrollment as done.
+                let _ = std::fs::remove_file(path);
+                return Err(TotpError::ReplayState(format!(
+                    "cannot remove staged replay-state temp ({e}); enrollment rolled back"
+                )));
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
         linked.map_err(|e| TotpError::ReplayState(format!("cannot create replay state: {e}")))?;
         crate::sync_parent_dir(path).map_err(TotpError::ReplayState)
     }
@@ -999,6 +1032,20 @@ impl TotpAccount {
                 )
             })?;
         let persisted = self.decode_replay_state(&bytes)?;
+        // A persisted counter far ahead of the current step
+        // (clock jumped forward, then corrected) would report
+        // every real code as Replay for the jump duration.
+        // That is corrupt/future state, not a replay: fail
+        // closed with a distinct error so the operator
+        // re-enrolls instead of waiting out years.
+        let current = counter_at(unix_secs, self.period_secs);
+        if persisted
+            .is_some_and(|last| last > current.saturating_add(window).saturating_add(10_000))
+        {
+            return Err(TotpError::ReplayState(
+                "replay state is dated far in the future (clock rollback?); refusing to verify — re-enroll the entry".into(),
+            ));
+        }
         // Merge, never rewind: another process (or an earlier
         // run) may have accepted a later counter than this
         // in-memory account knows about.
@@ -1210,7 +1257,27 @@ pub(crate) fn release_lock_dir(dir: &std::path::Path, token: &str) {
     use std::io::Read;
     let owner_path = dir.join(LOCK_OWNER_FILE);
     let mut buf = Vec::new();
-    let read = std::fs::File::open(&owner_path).and_then(|file| {
+    // O_NONBLOCK + regular-file check: a FIFO planted as the
+    // owner file must not hang Drop forever.
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0o400_000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0100 | 0x0004);
+    }
+    let read = opts.open(&owner_path).and_then(|file| {
+        if !file.metadata().is_ok_and(|m| m.is_file()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "lock owner is not a regular file",
+            ));
+        }
         // Bounded: a replaced owner file must not make drop
         // read an unbounded file; one byte past our token
         // already proves it is not ours.
@@ -1241,7 +1308,13 @@ impl ReplayLock {
         lock_os.push(".lock");
         let dir = std::path::PathBuf::from(lock_os);
         for _ in 0..100 {
-            match std::fs::create_dir(&dir) {
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
                 Ok(()) => {
                     let token = claim_lock_dir(&dir).map_err(TotpError::ReplayState)?;
                     return Ok(Self { dir, token });

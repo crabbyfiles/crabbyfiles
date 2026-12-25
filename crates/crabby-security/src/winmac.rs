@@ -550,6 +550,14 @@ pub fn check_from_bitlocker_status(text: &str) -> Check {
     }
     let mut volumes: Vec<Volume> = Vec::new();
     for line in bounded(text).lines() {
+        if volumes.len() > 256 {
+            return oversized_unknown(
+                "disk-encryption",
+                Category::DiskEncryption,
+                "Disk encryption (BitLocker)",
+                "manage-bde -status",
+            );
+        }
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("Volume ") {
             if let Some((id, _)) = rest.split_once(':') {
@@ -677,7 +685,25 @@ pub fn check_from_bitlocker_status(text: &str) -> Check {
             bad.push(id);
             continue;
         }
+        // A recognized encryption method is required: Fully
+        // Encrypted + Protection On + 100% with method
+        // "Banana" (or no method line) is not verified.
+        let method_ok = matches!(
+            volume.method.as_deref(),
+            Some(v) if [
+                "XTS-AES 128",
+                "XTS-AES 256",
+                "AES 128",
+                "AES 256",
+                "AES 128 with Diffuser",
+                "AES 256 with Diffuser",
+                "Hardware Encryption",
+            ]
+            .iter()
+            .any(|m| v.eq_ignore_ascii_case(m))
+        );
         let verified = !volume.conflict
+            && method_ok
             && matches!(volume.conversion.as_deref(), Some(v) if v.eq_ignore_ascii_case("Fully Encrypted"))
             && matches!(volume.protection.as_deref(), Some(v) if v.eq_ignore_ascii_case("Protection On"))
             && matches!(pct, Some(Pct::Complete));
@@ -706,7 +732,7 @@ pub fn check_from_bitlocker_status(text: &str) -> Check {
             Status::Attention,
             format!(
                 "BitLocker protection is off, partial, or still converting on volume(s): {}; a removed disk can be read elsewhere.",
-                bad.join(", ")
+                bad.iter().take(16).cloned().collect::<Vec<_>>().join(", ")
             ),
             "manage-bde -status",
             Some("Turn on BitLocker for the system drive, let encryption finish, and back up the recovery key.".into()),
@@ -723,7 +749,7 @@ pub fn check_from_bitlocker_status(text: &str) -> Check {
             } else {
                 format!(
                     "BitLocker state is not verified: volume(s) {} did not each report exact Fully Encrypted, Protection On, and Percentage Encrypted 100%.",
-                    incomplete.join(", ")
+                    incomplete.iter().take(16).cloned().collect::<Vec<_>>().join(", ")
                 )
             },
             "manage-bde -status",
@@ -1389,7 +1415,29 @@ fn validated_system_root(value: Option<&str>) -> Option<String> {
 /// validated `SystemRoot`, or `None` (probe reports Unknown).
 #[cfg(windows)]
 fn windows_tool_path(relative: &str) -> Option<String> {
-    let root = validated_system_root(std::env::var("SystemRoot").ok().as_deref())?;
+    // Never trust the SystemRoot environment variable: a
+    // planted `SystemRoot=C:\\Users\\me\\fake` would make
+    // probes execute planted netsh/powershell/manage-bde.
+    // Ask the OS for the system directory instead.
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+    }
+    let mut buffer = [0u16; 260];
+    // SAFETY: buffer is valid for 260 u16; the API writes at
+    // most `size` u16 including the NUL and returns the length
+    // written (0 on failure, >size if too small).
+    let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
+    if len == 0 || len as usize >= buffer.len() {
+        return None;
+    }
+    let system_dir = String::from_utf16(&buffer[..len as usize]).ok()?;
+    // system_dir is e.g. C:\\Windows\\System32; tools are
+    // addressed relative to the Windows root.
+    let root = system_dir
+        .strip_suffix("\\System32")
+        .or_else(|| system_dir.strip_suffix("\\system32"))?;
+    let root = validated_system_root(Some(root))?;
     Some(format!("{}\\{relative}", root.trim_end_matches('\\')))
 }
 
@@ -1399,7 +1447,7 @@ fn windows_tool_unknown(id: &'static str, cat: Category, title: &str, evidence: 
         id,
         cat,
         title,
-        "SystemRoot is absent or not a valid absolute drive path, so the system tool path is not verified (refusing to guess C:\\Windows)".into(),
+        "The Windows system directory could not be obtained from the OS, so the system tool path is not verified (refusing to guess C:\\Windows or trust the SystemRoot environment variable)".into(),
         evidence,
     )
 }
@@ -1682,7 +1730,7 @@ QuickScanAge                  : 3
 
     #[test]
     fn bitlocker_fixture() {
-        let on = "Volume C: [Windows]\n    Conversion Status:    Fully Encrypted\n    Percentage Encrypted: 100.0%\n    Protection Status:    Protection On\n";
+        let on = "Volume C: [Windows]\n    Conversion Status:    Fully Encrypted\n    Percentage Encrypted: 100.0%\n    Encryption Method:    XTS-AES 256\n    Protection Status:    Protection On\n";
         assert_eq!(check_from_bitlocker_status(on).status, Status::Protected);
         let off =
             "    Conversion Status:    Fully Decrypted\n    Protection Status:    Protection Off\n";
@@ -2103,7 +2151,7 @@ QuickScanAge : 3
 
     #[test]
     fn bitlocker_per_volume_exact_fields() {
-        let good = "Volume C: [Windows]\n    Conversion Status:    Fully Encrypted\n    Percentage Encrypted: 100.0%\n    Protection Status:    Protection On\nVolume D: [Data]\n    Conversion Status:    Fully Encrypted\n    Percentage Encrypted: 100%\n    Protection Status:    Protection On\n";
+        let good = "Volume C: [Windows]\n    Conversion Status:    Fully Encrypted\n    Percentage Encrypted: 100.0%\n    Encryption Method:    XTS-AES 256\n    Protection Status:    Protection On\nVolume D: [Data]\n    Conversion Status:    Fully Encrypted\n    Percentage Encrypted: 100%\n    Encryption Method:    XTS-AES 128\n    Protection Status:    Protection On\n";
         assert_eq!(check_from_bitlocker_status(good).status, Status::Protected);
         for text in [
             // Missing percentage on one volume.
@@ -2218,5 +2266,20 @@ QuickScanAge : 3
             check_from_fdesetup("FileVault is On.\nEncryption in progress: Percent completed = 42");
         assert_eq!(c.status, Status::Attention, "{}", c.detail);
         assert!(c.detail.contains("incomplete"), "{}", c.detail);
+    }
+}
+
+#[cfg(test)]
+mod security4_tests {
+    use super::*;
+
+    #[test]
+    fn bitlocker_requires_recognized_method() {
+        let text = "Volume D: [Data]\n    Conversion Status:    Fully Encrypted\n    Percentage Encrypted: 100.0%\n    Encryption Method:    Banana\n    Protection Status:    Protection On\n";
+        let c = check_from_bitlocker_status(text);
+        assert_eq!(c.status, Status::Unknown, "{}", c.detail);
+        let text = text.replace("Banana", "XTS-AES 256");
+        let c = check_from_bitlocker_status(&text);
+        assert_eq!(c.status, Status::Protected, "{}", c.detail);
     }
 }

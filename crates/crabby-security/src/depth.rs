@@ -1014,6 +1014,61 @@ fn dangerous_defaults(line: &str, dangerous: &mut Vec<String>) {
     }
 }
 
+/// Apply one flushed sudoers spec: NOPASSWD records a grant,
+/// PASSWD removes the grant it covers (last-match), no tag is
+/// ordinary passworded sudo and records nothing.
+fn apply_sudo_spec(
+    grants: &mut Vec<SudoGrant>,
+    principal: &str,
+    host: &str,
+    tag: Option<bool>,
+    commands: Vec<String>,
+) {
+    if commands.is_empty() {
+        return;
+    }
+    match tag {
+        Some(true) => {
+            let all = commands.iter().any(|c| c == "ALL");
+            match grants
+                .iter_mut()
+                .find(|g| g.principal == principal && g.host == host)
+            {
+                Some(grant) => {
+                    grant.all |= all;
+                    for command in commands {
+                        if !grant.commands.contains(&command) {
+                            grant.commands.push(command);
+                        }
+                    }
+                }
+                None => grants.push(SudoGrant {
+                    principal: principal.to_string(),
+                    host: host.to_string(),
+                    commands,
+                    all,
+                }),
+            }
+        }
+        Some(false) => {
+            if let Some(pos) = grants
+                .iter()
+                .position(|g| g.principal == principal && g.host == host)
+            {
+                if commands.iter().any(|c| c == "ALL") {
+                    grants.remove(pos);
+                } else if !grants[pos].all {
+                    grants[pos].commands.retain(|c| !commands.contains(c));
+                    if grants[pos].commands.is_empty() {
+                        grants.remove(pos);
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+}
+
 /// Judge sudoers text for passwordless grants. Comments and
 /// quoted arguments do not count as tags; `Defaults` lines are
 /// judged for dangerous options. Unreadable sudoers is the
@@ -1127,97 +1182,168 @@ fn check_from_sudoers_multi(texts: &[&str], evidence: &str, includedir_resolved:
                 continue;
             }
             let host = left_tokens.collect::<Vec<_>>().join(" ");
+            // Colon-separated specs (`alice ALL = NOPASSWD: /bin/ls
+            // : ALL = PASSWD: /bin/cat`) are separate host/command
+            // specs: flush pending commands under the current
+            // host/tag before a host change or tag change, or the
+            // later PASSWD would hide the earlier NOPASSWD grant.
             let mut tag: Option<bool> = None;
+            let mut cur_host = host;
+            let mut pending: Vec<String> = Vec::new();
+            let mut collecting_host: Option<Vec<String>> = None;
+            let mut bare_tag: Option<bool> = None;
             for segment in right.split(',') {
-                let tokens: Vec<&str> = segment.split_whitespace().collect();
-                let mut commands: Vec<String> = Vec::new();
-                let mut i = 0;
-                while i < tokens.len() {
-                    let token = tokens[i];
-                    if token == "NOPASSWD:" {
-                        tag = Some(true);
-                    } else if token == "PASSWD:" {
-                        tag = Some(false);
-                    } else if (token == "NOPASSWD" || token == "PASSWD")
-                        && tokens.get(i + 1).is_some_and(|next| next.starts_with(':'))
-                    {
-                        tag = Some(token == "NOPASSWD");
-                        let attached = tokens[i + 1].trim_start_matches(':');
-                        if !attached.is_empty() {
-                            commands.push(attached.to_string());
+                for raw_token in segment.split_whitespace() {
+                    // Split `host=cmd`, `=cmd`, `host=` shapes at
+                    // the spec boundary '=' (command arguments were
+                    // already stripped of quotes; a bare '=' inside
+                    // a command path is not valid sudoers).
+                    let mut pieces: Vec<&str> = vec![raw_token];
+                    if collecting_host.is_some() {
+                        if let Some((a, b)) = raw_token.split_once('=') {
+                            pieces = vec![a, "=", b];
                         }
-                        i += 1;
-                    } else if let Some(command) = token.strip_prefix("NOPASSWD:") {
-                        tag = Some(true);
-                        if !command.is_empty() {
-                            commands.push(command.to_string());
-                        }
-                    } else if let Some(command) = token.strip_prefix("PASSWD:") {
-                        tag = Some(false);
-                        if !command.is_empty() {
-                            commands.push(command.to_string());
-                        }
-                    } else if token.starts_with('(') {
-                        // Runas list, not a command.
-                    } else if token.len() > 1
-                        && token.ends_with(':')
-                        && token[..token.len() - 1]
-                            .chars()
-                            .all(|c| c.is_ascii_uppercase() || c == '_')
-                    {
-                        // Another tag (NOEXEC:, MAIL:, ...): it
-                        // does not change the auth tag.
-                    } else {
-                        commands.push(token.to_string());
                     }
-                    i += 1;
-                }
-                if commands.is_empty() {
-                    continue;
-                }
-                match tag {
-                    Some(true) => {
-                        let all = commands.iter().any(|c| c == "ALL");
-                        match grants
-                            .iter_mut()
-                            .find(|g| g.principal == principal && g.host == host)
-                        {
-                            Some(grant) => {
-                                grant.all |= all;
-                                for command in commands {
-                                    if !grant.commands.contains(&command) {
-                                        grant.commands.push(command);
-                                    }
-                                }
+                    for token in pieces {
+                        if token.is_empty() {
+                            continue;
+                        }
+                        if let Some(host_tokens) = &mut collecting_host {
+                            if token == "=" {
+                                cur_host = host_tokens.join(" ");
+                                collecting_host = None;
+                            } else {
+                                host_tokens.push(token.to_string());
                             }
-                            None => grants.push(SudoGrant {
-                                principal: principal.to_string(),
-                                host: host.clone(),
-                                commands,
-                                all,
-                            }),
+                            continue;
                         }
-                    }
-                    Some(false) => {
-                        // Last-match override: a later PASSWD
-                        // spec removes the NOPASSWD grant it
-                        // covers for the same user/host.
-                        if let Some(pos) = grants
-                            .iter()
-                            .position(|g| g.principal == principal && g.host == host)
-                        {
-                            if commands.iter().any(|c| c == "ALL") {
-                                grants.remove(pos);
-                            } else if !grants[pos].all {
-                                grants[pos].commands.retain(|c| !commands.contains(c));
-                                if grants[pos].commands.is_empty() {
-                                    grants.remove(pos);
+                        if token == ":" {
+                            if let Some(new_tag) = bare_tag.take() {
+                                if Some(new_tag) != tag {
+                                    apply_sudo_spec(
+                                        &mut grants,
+                                        principal,
+                                        &cur_host,
+                                        tag,
+                                        std::mem::take(&mut pending),
+                                    );
+                                    tag = Some(new_tag);
                                 }
+                            } else {
+                                apply_sudo_spec(
+                                    &mut grants,
+                                    principal,
+                                    &cur_host,
+                                    tag,
+                                    std::mem::take(&mut pending),
+                                );
+                                collecting_host = Some(Vec::new());
                             }
+                            continue;
+                        }
+                        // Attached spec separator: `/bin/ls:` ends
+                        // a spec, `:ALL` begins the next host list.
+                        if let Some(command) = token.strip_suffix(':').filter(|c| c.contains('/')) {
+                            pending.push(command.to_string());
+                            apply_sudo_spec(
+                                &mut grants,
+                                principal,
+                                &cur_host,
+                                tag,
+                                std::mem::take(&mut pending),
+                            );
+                            collecting_host = Some(Vec::new());
+                            continue;
+                        }
+                        if let Some(host_start) = token
+                            .strip_prefix(':')
+                            .filter(|h| !h.is_empty() && !h.contains('/'))
+                        {
+                            apply_sudo_spec(
+                                &mut grants,
+                                principal,
+                                &cur_host,
+                                tag,
+                                std::mem::take(&mut pending),
+                            );
+                            if let Some(host) = host_start.strip_suffix('=') {
+                                cur_host = host.to_string();
+                            } else {
+                                collecting_host = Some(vec![host_start.to_string()]);
+                            }
+                            continue;
+                        }
+                        let (new_tag, command): (Option<Option<bool>>, Option<&str>) =
+                            if token == "NOPASSWD:" {
+                                (Some(Some(true)), None)
+                            } else if token == "PASSWD:" {
+                                (Some(Some(false)), None)
+                            } else if let Some(c) = token.strip_prefix("NOPASSWD:") {
+                                (Some(Some(true)), (!c.is_empty()).then_some(c))
+                            } else if let Some(c) = token.strip_prefix("PASSWD:") {
+                                (Some(Some(false)), (!c.is_empty()).then_some(c))
+                            } else {
+                                (None, None)
+                            };
+                        if let Some(new_tag) = new_tag {
+                            if new_tag != tag {
+                                apply_sudo_spec(
+                                    &mut grants,
+                                    principal,
+                                    &cur_host,
+                                    tag,
+                                    std::mem::take(&mut pending),
+                                );
+                                tag = new_tag;
+                            }
+                            if let Some(command) = command {
+                                pending.push(command.to_string());
+                            }
+                            continue;
+                        }
+                        if token == "NOPASSWD" || token == "PASSWD" {
+                            // Tag whose ':' is a separate token:
+                            // the ':' branch applies it.
+                            bare_tag = Some(token == "NOPASSWD");
+                            continue;
+                        }
+                        if token.starts_with('(') {
+                            continue; // runas list
+                        }
+                        if token.len() > 1
+                            && token.ends_with(':')
+                            && token[..token.len() - 1]
+                                .chars()
+                                .all(|c| c.is_ascii_uppercase() || c == '_')
+                        {
+                            continue; // other tag (NOEXEC:, ...)
+                        }
+                        if token == "=" {
+                            incomplete = true;
+                            continue;
+                        }
+                        pending.push(token.to_string());
+                        if pending.len() > 4096 {
+                            // Hostile command flood: bounded work,
+                            // and past-cap grants are unverified.
+                            incomplete = true;
+                            pending.truncate(4096);
                         }
                     }
-                    None => {}
                 }
+                // Comma ends a command list but the tag carries to
+                // the next segment; flush so a later tag/host in
+                // the next segment cannot relabel these commands.
+                apply_sudo_spec(
+                    &mut grants,
+                    principal,
+                    &cur_host,
+                    tag,
+                    std::mem::take(&mut pending),
+                );
+            }
+            if collecting_host.is_some() {
+                incomplete = true;
             }
         }
     }
@@ -1390,15 +1516,43 @@ fn cap_for_authority(check: Check, problem: Option<String>) -> Check {
     }
 }
 
+/// Read a config file with identity binding: stat identity
+/// (dev/ino/size/mtime) before and after the read must match,
+/// and authority is checked on the same generation, so a
+/// swap-in-attacker-text / swap-back-root-owned race cannot
+/// pair attacker contents with authoritative metadata.
+fn read_config_text(path: &Path, authority: &mut Option<String>) -> Option<String> {
+    #[cfg(unix)]
+    let identity = |path: &Path| {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path)
+            .ok()
+            .map(|m| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec()))
+    };
+    #[cfg(unix)]
+    let before = identity(path);
+    let text = crate::read_probe_text(path)?;
+    #[cfg(unix)]
+    {
+        if before.is_none() || identity(path) != before {
+            *authority = authority.take().or_else(|| {
+                Some(format!(
+                    "{} changed while it was being read, so its contents are not verified",
+                    sanitize_path_display(path)
+                ))
+            });
+        }
+    }
+    *authority = authority.take().or_else(|| config_authority_problem(path));
+    Some(text)
+}
+
 fn probe_sudo() -> Check {
     let mut texts: Vec<String> = Vec::new();
     let mut complete = true;
     let mut authority: Option<String> = None;
-    match crate::read_probe_text(Path::new("/etc/sudoers")) {
-        Some(t) => {
-            authority = authority.or_else(|| config_authority_problem(Path::new("/etc/sudoers")));
-            texts.push(t);
-        }
+    match read_config_text(Path::new("/etc/sudoers"), &mut authority) {
+        Some(t) => texts.push(t),
         None => complete = false,
     }
     // The drop-in directory itself must be authoritative: a
@@ -1443,11 +1597,8 @@ fn probe_sudo() -> Check {
             // last-match wins, so merge in that order.
             paths.sort();
             for path in paths {
-                match crate::read_probe_text(&path) {
-                    Some(t) => {
-                        authority = authority.or_else(|| config_authority_problem(&path));
-                        texts.push(t);
-                    }
+                match read_config_text(&path, &mut authority) {
+                    Some(t) => texts.push(t),
                     None => complete = false,
                 }
             }
@@ -1598,6 +1749,21 @@ fn probe_path() -> Check {
     let mut extra_bad: Vec<String> = Vec::new();
     for entry in path.split(':').take(257) {
         let shown = crate::sanitize_display(entry, 128);
+        // Judge the PATH entry itself, not only its canonical
+        // target: a symlink entry other-owned or under a
+        // writable parent can be repointed away from the
+        // trusted target it resolves to today.
+        if let Ok(link_meta) = std::fs::symlink_metadata(entry) {
+            if link_meta.file_type().is_symlink() && !trusted_owner(link_meta.uid()) {
+                extra_bad.push(format!(
+                    "{shown} (symlink owned by uid {}, not root or you, so it can be repointed)",
+                    link_meta.uid()
+                ));
+            }
+            if let Some(problem) = ancestor_problem(Path::new(entry)) {
+                extra_bad.push(format!("{shown} ({problem})"));
+            }
+        }
         // Ownership keys off the effective uid, never $HOME:
         // HOME unset therefore cannot manufacture an AtRisk.
         let mode = match std::fs::canonicalize(entry) {
@@ -1636,15 +1802,15 @@ fn probe_path() -> Check {
 /// claimed there.
 pub fn extra_checks_linux() -> Vec<Check> {
     let sshd_path = Path::new("/etc/ssh/sshd_config");
-    let sshd = crate::read_probe_text(sshd_path);
+    let mut sshd_authority: Option<String> = None;
+    let sshd = read_config_text(sshd_path, &mut sshd_authority);
     // Contents only vouch when the file is authoritative
     // (root-owned, not group/other-writable, symlink target and
     // ancestors checked). An Include still bars Protected in
     // the parser itself, since drop-ins are not merged here.
     let sshd_check = cap_for_authority(
         check_from_sshd_config(sshd.as_deref(), "/etc/ssh/sshd_config (global section)"),
-        sshd.as_ref()
-            .and_then(|_| config_authority_problem(sshd_path)),
+        sshd.as_ref().and(sshd_authority),
     );
     vec![
         sshd_check,
@@ -1961,6 +2127,13 @@ fn verify_state_dir_ancestors(dir: &Path) -> Result<(), String> {
                     return Err(format!(
                         "state directory ancestor {} is not a directory; refusing to load or write security state there",
                         sanitize_path_display(ancestor)
+                    ));
+                }
+                if meta.uid() != 0 && meta.uid() != effective_uid() {
+                    return Err(format!(
+                        "state directory ancestor {} is owned by uid {} (not root or you), so that user can substitute the state directory; refusing to load or write security state there",
+                        sanitize_path_display(ancestor),
+                        meta.uid()
                     ));
                 }
                 let mode = meta.permissions().mode();
@@ -2433,9 +2606,20 @@ impl PersistedState {
                 }
                 next
             }
-            // Fresh state carries no loaded claim; the counter
-            // still advances from whatever generation is on disk.
+            // Fresh state carries no loaded claim: it may only
+            // create state where none exists. Overwriting an
+            // existing generation (counter past zero, or legacy
+            // files present) without having loaded it would roll
+            // back privacy/policy/quarantine the audit-prefix
+            // check cannot see.
             None => {
+                let empty_fingerprint = manifest_text(0, &[None, None, None, None, None]);
+                if disk_fingerprint != empty_fingerprint {
+                    return Err(
+                        "security state already exists on disk and this writer did not load it; refusing to overwrite it (reload and retry)"
+                            .into(),
+                    );
+                }
                 let disk_counter = parse_manifest(&disk_fingerprint)
                     .map(|(counter, _)| counter)
                     .unwrap_or(0);
@@ -3729,5 +3913,49 @@ mod security3_tests {
             assert!(!err.contains('\u{202e}'), "{err:?}");
             let _ = std::fs::remove_dir_all(&base);
         }
+    }
+}
+
+#[cfg(test)]
+mod security4_tests {
+    use super::*;
+
+    #[test]
+    fn sudoers_colon_specs_do_not_hide_nopasswd() {
+        // Two host/command specs on one line: the later PASSWD
+        // spec must not relabel the earlier NOPASSWD grant.
+        let c = check_from_sudoers(
+            "alice ALL = NOPASSWD: /bin/ls : ALL = PASSWD: /bin/cat\n",
+            "test",
+        );
+        assert_eq!(c.status, Status::Attention, "{}", c.detail);
+        // Reverse order: PASSWD first, NOPASSWD second host.
+        let c = check_from_sudoers(
+            "alice ALL = PASSWD: /bin/cat : otherhost = NOPASSWD: /bin/ls\n",
+            "test",
+        );
+        assert_eq!(c.status, Status::Attention, "{}", c.detail);
+        // PASSWD override for the same host still removes it.
+        let c = check_from_sudoers(
+            "alice ALL = NOPASSWD: /bin/ls\nalice ALL = PASSWD: /bin/ls\n",
+            "test",
+        );
+        assert_eq!(c.status, Status::Protected, "{}", c.detail);
+    }
+
+    #[test]
+    fn fresh_state_cannot_overwrite_existing_generation() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-security4-fresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut first = PersistedState::default();
+        first.privacy.set("agent-api", true).unwrap();
+        first.save(&dir).unwrap();
+        // Fresh (never-loaded) state must not roll the
+        // privacy-only generation back.
+        assert!(PersistedState::default().save(&dir).is_err());
+        let loaded = PersistedState::load(&dir).unwrap();
+        assert!(loaded.privacy.get("agent-api").unwrap().enabled);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
