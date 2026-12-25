@@ -11833,6 +11833,16 @@ impl NetworkState {
                 _ => return Err(format!("network state refused: unknown key surface.{k}")),
             }
         }
+        // The extra mobile-data field is outside model
+        // validation; apply the same airplane rule the model
+        // applies to Wi-Fi/hotspot so a hand-edited file cannot
+        // load cellular stored on under airplane mode.
+        if state.settings.airplane_mode && state.mobile_data_enabled {
+            return Err(
+                "network state refused: mobile data cannot be on while airplane mode is on"
+                    .into(),
+            );
+        }
         Ok(state)
     }
 }
@@ -12190,6 +12200,19 @@ impl NetworkSurface {
             NetworkAction::SetMobileData { on } => {
                 if *on && !allow_loosen {
                     return Err(refuse_loosen("network", "mobile data enable"));
+                }
+                // Cellular is a radio airplane mode suppresses
+                // (turning airplane mode on clears it above, and
+                // Wi-Fi/hotspot stored on under it fail model
+                // validation). This extra field bypasses that
+                // validation, so refuse here like Bluetooth in
+                // core Settings instead of storing a preference
+                // that resurrects when airplane mode ends.
+                // Wi-Fi remains the documented airplane exit.
+                if *on && next.settings.airplane_mode {
+                    return Err(SurfaceOutcome::refused(
+                        "mobile data refused: suppressed by airplane mode; turn airplane mode off first",
+                    ));
                 }
                 next.mobile_data_enabled = *on;
                 Ok(format!("mobile data stored: {on} (modem host leg owed)"))
@@ -20837,6 +20860,61 @@ mod proof6_tests {
         // Tightening ask -> deny stays agent-allowed.
         assert!(set(&mut s, "location", "ask", true).is_applied());
         assert!(set(&mut s, "location", "deny", false).is_applied());
+    }
+
+    #[test]
+    fn mobile_data_follows_airplane_suppression() {
+        // Turning airplane mode on clears mobile data (cellular
+        // is a radio it suppresses, like Wi-Fi/hotspot), but
+        // turning mobile data back on under airplane mode was
+        // stored anyway: the extra surface field bypasses the
+        // model validation that refuses Wi-Fi/hotspot under
+        // airplane mode, so state rows showed airplane+cellular
+        // on together and ending airplane mode resurrected
+        // cellular. Bluetooth is refused the same way in core
+        // Settings; mobile data must refuse too, and a
+        // hand-edited file holding both must not load.
+        let mut n = NetworkSurface::in_memory();
+        assert!(n
+            .apply(NetworkAction::SetMobileData { on: true }, true)
+            .is_applied());
+        assert!(n
+            .apply(NetworkAction::SetAirplane { on: true }, true)
+            .is_applied());
+        assert!(!n.state.mobile_data_enabled);
+        let out = n.apply(NetworkAction::SetMobileData { on: true }, true);
+        assert!(refused(&out), "{}", out.message);
+        assert!(
+            out.message.contains("airplane"),
+            "refusal names airplane mode: {}",
+            out.message
+        );
+        assert!(!n.state.mobile_data_enabled);
+        assert!(n.state.settings.airplane_mode);
+        // Explicit off under airplane mode stays allowed, and
+        // mobile data toggles normally once airplane mode ends
+        // (without resurrecting from the refused set).
+        assert!(n
+            .apply(NetworkAction::SetMobileData { on: false }, false)
+            .is_applied());
+        assert!(n
+            .apply(NetworkAction::SetAirplane { on: false }, true)
+            .is_applied());
+        assert!(!n.state.mobile_data_enabled);
+        assert!(n
+            .apply(NetworkAction::SetMobileData { on: true }, true)
+            .is_applied());
+        assert!(n.state.mobile_data_enabled);
+        // Contradictory persisted state refuses to load, like
+        // Wi-Fi/hotspot stored on under airplane mode.
+        let mut bad = NetworkState::default();
+        bad.settings.airplane_mode = true;
+        bad.settings.wifi_enabled = false;
+        bad.mobile_data_enabled = true;
+        assert!(
+            NetworkState::parse_checked(&bad.to_text()).is_err(),
+            "airplane+mobile data must not round-trip"
+        );
     }
 
     #[test]
