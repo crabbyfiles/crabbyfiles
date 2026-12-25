@@ -9,12 +9,16 @@
 //! belongs), a GIF with no trailer, BMP header size fields
 //! that disagree with the file, a PNG with no IEND, a JPEG
 //! with no EOI, and a WebP whose RIFF size / chunk tiling
-//! does not account for the file. PNG/JPEG bytes after
-//! IEND/EOI stay tolerated (audit warning only, proof29).
-//! Inverse direction: a PNM width token with many leading
-//! zeros audited as a bad header, and a comment directly
-//! after the PNM magic audited as unknown-format, while
-//! both decode clean.
+//! does not account for the file. Landing merge note: main's
+//! later canonical render rules (proof42/91) supersede the
+//! original proof30 tolerances -- bytes after PNG IEND /
+//! JPEG EOI now refuse in the render decoder, a JFIF APP0
+//! must be the first JPEG segment, and PNM header numbers
+//! are canonical decimal (no leading zeros, whitespace after
+//! the magic). The audit-side proof30 fixes stand (leading
+//! zeros and a comment after the PNM magic audit clean, not
+//! unknown-format / bad-header), so those shapes now audit
+//! clean but refuse to decode; flagged as a chief-call.
 
 #[cfg(test)]
 mod tests {
@@ -73,20 +77,29 @@ mod tests {
     #[test]
     fn pnm_audit_false_errors() {
         // Leading zeros are legal decimal tokens; the audit
-        // token cap rejected the width outright.
+        // token cap rejected the width outright. Main's
+        // canonical render parser (proof42) refuses leading
+        // zeros, so this audits clean but does not decode.
         let zeros = b"P6\n00000000001 1\n255\n\xff\x00\x00";
-        assert_decodes("ppm leading zeros", zeros);
+        assert!(
+            crate::decode_still(zeros).is_err(),
+            "ppm leading zeros: canonical render must refuse"
+        );
         assert!(
             !crate::hostile::audit_image(zeros).has_errors(),
             "leading-zero width must audit clean: {}",
             crate::hostile::audit_image(zeros).summary()
         );
-        // A comment directly after the magic: the decoder
-        // and audit_pnm both accept it, but audit_image
-        // dispatch demanded whitespace and reported
-        // unknown-format.
+        // A comment directly after the magic: audit_pnm
+        // accepts it, but audit_image dispatch demanded
+        // whitespace and reported unknown-format. Main's
+        // render parser likewise demands whitespace after
+        // the magic, so this audits clean but does not decode.
         let comment = b"P6# c\n1 1\n255\n\xff\x00\x00";
-        assert_decodes("ppm comment after magic", comment);
+        assert!(
+            crate::decode_still(comment).is_err(),
+            "ppm comment after magic: canonical render must refuse"
+        );
         assert!(
             !crate::hostile::audit_image(comment).has_errors(),
             "comment-after-magic must audit clean: {}",
@@ -150,25 +163,39 @@ mod tests {
         let mut partial = png[..png.len() - 12].to_vec();
         partial.extend([0u8; 5]);
         assert_refused("png partial chunk after idat", &partial);
-        // Bytes after IEND stay tolerated (audit warning).
+        // Bytes after IEND: audit warning only, but main's
+        // canonical render decoder (proof42) refuses trailing
+        // data, superseding the original proof30 tolerance.
         let mut trailing = png.clone();
         trailing.extend(b"JUNKJUNK");
-        assert_decodes("png trailing after iend tolerated", &trailing);
+        assert!(
+            crate::decode_still(&trailing).is_err(),
+            "png trailing after iend: canonical render must refuse"
+        );
     }
 
     // ------------------------------------------------ seeded: JPEG EOI
     #[test]
     fn jpeg_missing_eoi_refused() {
-        let jpg = crate::hostile::seed_jpeg_with_exif();
+        // Clean control is the plain encoder output (JFIF
+        // APP0 first): seed_jpeg_with_exif puts EXIF APP1
+        // before APP0, which main's canonical render decoder
+        // (proof91) refuses outright.
+        let jpg = crate::encode_jpeg(&crate::synthetic_photo(3, 16, 12), 85);
         assert_decodes("jpeg clean", &jpg);
         assert_refused("jpeg no eoi", &jpg[..jpg.len() - 2]);
         let mut lone_ff = jpg[..jpg.len() - 2].to_vec();
         lone_ff.push(0xFF);
         assert_refused("jpeg lone ff at end", &lone_ff);
-        // Bytes after EOI stay tolerated (audit warning).
+        // Bytes after EOI: audit warning only, but main's
+        // canonical render decoder refuses garbage after EOI,
+        // superseding the original proof30 tolerance.
         let mut trailing = jpg.clone();
         trailing.extend(b"JUNKJUNK");
-        assert_decodes("jpeg trailing after eoi tolerated", &trailing);
+        assert!(
+            crate::decode_still(&trailing).is_err(),
+            "jpeg trailing after eoi: canonical render must refuse"
+        );
     }
 
     // ------------------------------------------------ seeded: WebP RIFF accounting
