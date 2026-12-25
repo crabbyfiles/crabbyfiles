@@ -282,6 +282,16 @@ impl SlideAnimationBook {
     /// Record one animation, or
     /// `retime:<slide>:<object>:<start-ms>:<duration-ms>`.
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
+        // Transactional: run on a candidate clone and swap
+        // in only on success, so a record or step refused by
+        // book-level validation leaves the book unchanged
+        // instead of sticking the pushed/updated entry.
+        let mut candidate = self.clone();
+        let lines = candidate.apply_record_candidate(spec)?;
+        *self = candidate;
+        Ok(lines)
+    }
+    fn apply_record_candidate(&mut self, spec: &str) -> Result<Vec<String>, String> {
         let spec = spec.trim();
         if let Some(rest) = spec.strip_prefix("retime:") {
             let parts: Vec<&str> = rest.split(':').collect();
