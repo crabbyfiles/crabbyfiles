@@ -172,6 +172,7 @@ impl StepOutcome {
             self,
             StepOutcome::StoredOnly { .. }
                 | StepOutcome::VerifyFailed { .. }
+                | StepOutcome::Partial { .. }
                 | StepOutcome::RollbackFailed { .. }
         )
     }
@@ -306,7 +307,7 @@ impl BatchReport {
         if rolled > 0 {
             parts.push(format!("{rolled} rolled back"));
         }
-        let failed = self.failure_count() - stored;
+        let failed = self.failure_count() - stored - partial;
         if failed > 0 {
             parts.push(format!("{failed} failed"));
         }
@@ -411,7 +412,12 @@ pub fn confirmation_needed(steps: &[ApplyStep], confirmed: bool) -> Vec<&'static
     }
     steps
         .iter()
-        .filter(|s| s.plan.confirmation_required)
+        .filter(|s| {
+            s.plan.confirmation_required
+                || s.inverse
+                    .as_ref()
+                    .is_some_and(|inv| inv.confirmation_required)
+        })
         .map(|s| s.id())
         .collect()
 }
@@ -465,6 +471,12 @@ pub fn run_batch(
         }
         let outcome = match execute_plan(runner, &step.plan, options.confirmed) {
             ApplyOutcome::Applied { via } => {
+                // The command ran: record it for rollback
+                // before verification, so a verify mismatch
+                // (applied, but read-back disagrees) is rolled
+                // back like any other failure instead of being
+                // left in place while earlier steps revert.
+                applied_stack.push(i);
                 let verified = match &step.verify_key {
                     Some(key) => match verifier(key) {
                         Ok(()) => true,
@@ -488,7 +500,6 @@ pub fn run_batch(
                         }
                     },
                 };
-                applied_stack.push(i);
                 StepOutcome::Applied { via, verified }
             }
             ApplyOutcome::StoredOnly { reason } => StepOutcome::StoredOnly { reason },
@@ -524,7 +535,7 @@ pub fn run_batch(
             let Some(inverse) = &steps[i].inverse else {
                 continue; // no inverse known: leave, report stays Applied
             };
-            match execute_plan(runner, inverse, true) {
+            match execute_plan(runner, inverse, options.confirmed) {
                 ApplyOutcome::Applied { via } => {
                     outcomes[i] = Some(StepOutcome::RolledBack { via });
                 }
@@ -636,11 +647,17 @@ impl VolumeTool {
 /// an absolute claim and derives no check.
 fn parse_written_pct(text: &str) -> Option<u8> {
     if let Some(pct) = text.strip_suffix('%') {
-        return pct.parse::<i64>().ok().map(|v| v.clamp(0, 100) as u8);
+        // Out-of-range claims derive no check: clamping 150%
+        // to 100 would verify a write that never claimed 100.
+        return pct
+            .parse::<i64>()
+            .ok()
+            .filter(|v| (0..=100).contains(v))
+            .map(|v| v as u8);
     }
     let frac: f64 = text.parse().ok()?;
-    if (0.0..=1.5).contains(&frac) {
-        Some(((frac * 100.0).round()).clamp(0.0, 100.0) as u8)
+    if (0.0..=1.0).contains(&frac) {
+        Some((frac * 100.0).round() as u8)
     } else {
         None
     }
@@ -663,22 +680,35 @@ fn volume_matches(tool: VolumeTool, pct: Option<u8>, muted: Option<bool>, stdout
             Some((p, m)) => (Some(p), Some(m)),
             None => (None, None),
         },
-        VolumeTool::PactlVolume => (
-            stdout.split_whitespace().find_map(|t| {
-                t.strip_suffix('%')
-                    .and_then(|v| v.parse::<i64>().ok())
-                    .map(|v| v.clamp(0, 100) as u8)
-            }),
-            None,
-        ),
+        VolumeTool::PactlVolume => {
+            // Every channel must agree (proof31): the first
+            // in-range % must not hide a contradictory channel,
+            // and a malformed/out-of-range % poisons the read.
+            let mut pct: Option<u8> = None;
+            let mut bad = false;
+            for t in stdout.split_whitespace() {
+                let Some(v) = t.strip_suffix('%') else {
+                    continue;
+                };
+                match v.parse::<i64>() {
+                    Ok(n) if (0..=100).contains(&n) => match pct {
+                        None => pct = Some(n as u8),
+                        Some(prev) if prev == n as u8 => {}
+                        Some(_) => bad = true,
+                    },
+                    _ => bad = true,
+                }
+            }
+            (if bad { None } else { pct }, None)
+        }
         VolumeTool::PactlMute => {
             let lower = stdout.to_ascii_lowercase();
-            let m = if lower.contains("mute: yes") {
-                Some(true)
-            } else if lower.contains("mute: no") {
-                Some(false)
-            } else {
-                None
+            // Contradictory mute lines are unknown (proof31),
+            // never resolved in favour of "yes".
+            let m = match (lower.contains("mute: yes"), lower.contains("mute: no")) {
+                (true, false) => Some(true),
+                (false, true) => Some(false),
+                _ => None,
             };
             (None, m)
         }
@@ -809,7 +839,11 @@ fn osascript_volume_check(a: &[&str]) -> Option<ReadBackCheck> {
         }
         let script = a.get(i + 1)?.trim();
         if let Some(v) = script.strip_prefix("set volume output volume ") {
-            pct = Some(v.trim().parse::<i64>().ok()?.clamp(0, 100) as u8);
+            pct = Some(
+                u8::try_from(v.trim().parse::<i64>().ok()?)
+                    .ok()
+                    .filter(|p| *p <= 100)?,
+            );
         } else if let Some(v) = script.strip_prefix("set volume output muted ") {
             muted = Some(parse_written_mute(v.trim())?);
         } else {
@@ -868,6 +902,29 @@ pub fn normalize_scalar(text: &str) -> String {
     t.trim().to_string()
 }
 
+/// Substring match on token boundaries (proof31): a numeric
+/// or identifier prefix collision ("sleep 1" inside
+/// "sleep 10", "Off: 6" inside "Off: 60") never verifies.
+/// A boundary is only required on a side where the needle
+/// itself ends in an identifier character.
+fn contains_bounded(hay: &str, want: &str) -> bool {
+    if want.is_empty() {
+        return false;
+    }
+    let ident = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-');
+    let need_before = want.chars().next().is_some_and(ident);
+    let need_after = want.chars().last().is_some_and(ident);
+    hay.match_indices(want).any(|(i, _)| {
+        let before_ok = !need_before || hay[..i].chars().last().is_none_or(|c| !ident(c));
+        let after_ok = !need_after
+            || hay[i + want.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| !ident(c));
+        before_ok && after_ok
+    })
+}
+
 fn collapse_ws(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -885,30 +942,67 @@ fn nmcli_radio_matches(field: &str, on: bool, stdout: &str) -> bool {
 
 fn rfkill_matches(kind: &str, blocked: bool, stdout: &str) -> bool {
     // Parse every block: `all` must hold for each device,
-    // a named kind for its first device of that kind.
-    let mut cur = "";
-    let mut seen = false;
+    // a named kind for its first device of that kind. Only
+    // exact yes/no are definite (proof31): garbage or
+    // contradictory Soft/Hard lines never verify, and a
+    // hard-blocked device never verifies an unblock.
+    // State codes: 0 missing, 1 yes, 2 no, 3 invalid/contra.
+    let mut blocks: Vec<(&str, u8, u8)> = Vec::new();
+    let mut cur: Option<(&str, u8, u8)> = None;
+    let note = |state: &mut u8, v: &str| {
+        let code = match v.trim() {
+            "yes" => 1,
+            "no" => 2,
+            _ => 3,
+        };
+        *state = if *state == 0 || *state == code {
+            code
+        } else {
+            3
+        };
+    };
     for line in stdout.lines() {
         let l = line.trim();
-        if l.contains(": wlan") || l.ends_with("Wireless LAN") {
-            cur = "wlan";
+        let header = if l.contains(": wlan") || l.ends_with("Wireless LAN") {
+            Some("wlan")
         } else if l.contains(": bluetooth") || l.ends_with("Bluetooth") {
-            cur = "bluetooth";
+            Some("bluetooth")
         } else if l.contains(':') && !l.starts_with("Soft") && !l.starts_with("Hard") {
-            cur = "other";
+            Some("other")
+        } else {
+            None
+        };
+        if let Some(h) = header {
+            if let Some(b) = cur.take() {
+                blocks.push(b);
+            }
+            cur = Some((h, 0, 0));
         } else if let Some(v) = l.strip_prefix("Soft blocked:") {
-            if kind == "all" || cur == kind {
-                seen = true;
-                if (v.trim() == "yes") != blocked {
-                    return false;
-                }
-                if kind != "all" {
-                    return true;
-                }
+            if let Some((_, soft, _)) = &mut cur {
+                note(soft, v);
+            }
+        } else if let Some(v) = l.strip_prefix("Hard blocked:") {
+            if let Some((_, _, hard)) = &mut cur {
+                note(hard, v);
             }
         }
     }
-    seen
+    if let Some(b) = cur.take() {
+        blocks.push(b);
+    }
+    let ok = |soft: u8, hard: u8| {
+        // Soft must be definite and match; hard must not be
+        // garbage, and must be "no"/absent to verify unblock.
+        soft == if blocked { 1 } else { 2 } && hard != 3 && (blocked || hard != 1)
+    };
+    if kind == "all" {
+        !blocks.is_empty() && blocks.iter().all(|(_, s, h)| ok(*s, *h))
+    } else {
+        blocks
+            .iter()
+            .find(|(k, _, _)| *k == kind)
+            .is_some_and(|(_, s, h)| ok(*s, *h))
+    }
 }
 
 /// Current mode of `output` in `xrandr --query`: the mode
@@ -954,7 +1048,7 @@ fn powershell_check(a: &[&str]) -> Option<ReadBackCheck> {
             argv: pb::win_volume_get_argv(),
             expect: ReadBackExpect::Volume {
                 tool: VolumeTool::WinPowerShell,
-                pct: Some(pct.clamp(0, 100) as u8),
+                pct: Some(u8::try_from(pct).ok().filter(|p| *p <= 100)?),
                 muted: Some(muted),
             },
             label: "powershell CoreAudio volume".into(),
@@ -969,7 +1063,9 @@ fn powershell_check(a: &[&str]) -> Option<ReadBackCheck> {
             .ok()?;
         return Some(ReadBackCheck {
             argv: pb::win_brightness_get_argv(),
-            expect: ReadBackExpect::Exact(pct.clamp(0, 100).to_string()),
+            expect: ReadBackExpect::Exact(
+                u8::try_from(pct).ok().filter(|p| *p <= 100)?.to_string(),
+            ),
             label: "powershell WMI brightness".into(),
         });
     }
@@ -1276,10 +1372,15 @@ pub fn read_back_checks(plan: &BackendPlan, via: &str) -> Vec<ReadBackCheck> {
                     "monitor-timeout-ac" | "monitor-timeout-dc" => Some(("SUB_VIDEO", "VIDEOIDLE")),
                     _ => None,
                 };
-                match (mapped, minutes.parse::<u32>()) {
-                    (Some((sub, setting)), Ok(mins)) => Some(ReadBackCheck {
+                // Checked (proof31): overflowing minutes derive
+                // no check instead of a wrapped-seconds one.
+                match (
+                    mapped,
+                    minutes.parse::<u32>().ok().and_then(|m| m.checked_mul(60)),
+                ) {
+                    (Some((sub, setting)), Some(secs)) => Some(ReadBackCheck {
                         argv: argv(&["powercfg", "/QUERY", "SCHEME_CURRENT", sub, setting]),
-                        expect: ReadBackExpect::Contains(format!("0x{:08x}", mins * 60)),
+                        expect: ReadBackExpect::Contains(format!("0x{secs:08x}")),
                         label: format!(
                             "powercfg {}",
                             kind.trim_end_matches("-ac").trim_end_matches("-dc")
@@ -1341,7 +1442,7 @@ pub fn verify_plan(runner: &dyn CommandRunner, plan: &BackendPlan, via: &str) ->
         };
         let matched = match &check.expect {
             ReadBackExpect::Exact(want) => normalize_scalar(&out.stdout) == *want,
-            ReadBackExpect::Contains(want) => collapse_ws(&out.stdout).contains(want.as_str()),
+            ReadBackExpect::Contains(want) => contains_bounded(&collapse_ws(&out.stdout), want),
             ReadBackExpect::Token(want) => {
                 out.stdout.split_whitespace().any(|t| t == want.as_str())
             }
@@ -1390,10 +1491,18 @@ pub struct ApplyJournal {
 
 impl ApplyJournal {
     pub fn record(&mut self, report: &BatchReport, at_unix: i64) {
-        if report.dry_run {
-            return; // dry runs are not history
+        if report.dry_run || at_unix < 0 {
+            return; // dry runs are not history; epochs are non-negative
         }
+        // Only the newest MAX entries survive; a forged huge
+        // report must not be copied whole first.
+        let skip = (self.entries.len() + report.steps.len()).saturating_sub(MAX_JOURNAL_ENTRIES);
+        let mut seen = 0usize;
         for s in &report.steps {
+            seen += 1;
+            if seen <= skip.saturating_sub(self.entries.len()) {
+                continue;
+            }
             self.entries.push(JournalEntry {
                 at_unix,
                 step_id: s.id.to_string(),
@@ -1407,35 +1516,75 @@ impl ApplyJournal {
     }
     /// `at\tid\tcode` lines, newest last.
     pub fn to_text(&self) -> String {
+        // Only entries the strict parser would accept are
+        // written: a forged id/code must not inject lines.
         self.entries
             .iter()
+            .filter(|e| {
+                e.at_unix >= 0
+                    && !e.step_id.is_empty()
+                    && e.step_id.chars().count() <= MAX_ID_CHARS
+                    && e.step_id
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                    && matches!(
+                        e.code,
+                        // No "dry-run" (proof25): dry runs are
+                        // never journaled.
+                        "applied"
+                            | "stored"
+                            | "partial"
+                            | "needs-confirmation"
+                            | "skipped-dependency"
+                            | "verify-failed"
+                            | "rolled-back"
+                            | "rollback-failed"
+                            | "not-run"
+                    )
+            })
             .map(|e| format!("{}\t{}\t{}\n", e.at_unix, e.step_id, e.code))
             .collect()
     }
     /// Tolerant reload: malformed lines skipped, bounded.
     pub fn from_text(text: &str) -> Self {
         let mut entries = Vec::new();
+        // Scan every line (callers bound the bytes): a junk
+        // prefix must not hide the newest real entries.
         for line in text.lines() {
-            let mut parts = line.split('\t');
-            let (Some(at), Some(id), Some(code)) = (parts.next(), parts.next(), parts.next())
-            else {
+            // Exactly `at\tid\tcode`: extra fields or padded
+            // ids are not our format and must not forge an
+            // outcome for a real step id.
+            let parts: Vec<&str> = line.split('\t').collect();
+            let [at, id, code] = parts.as_slice() else {
                 continue;
             };
-            let Ok(at_unix) = at.trim().parse::<i64>() else {
-                continue;
-            };
-            if id.is_empty() || id.chars().count() > MAX_ID_CHARS {
+            // Canonical non-negative epoch only (proof25).
+            let canonical = !at.is_empty()
+                && at.bytes().all(|b| b.is_ascii_digit())
+                && (at.len() == 1 || !at.starts_with('0'));
+            if !canonical {
                 continue;
             }
-            let code: &'static str = match code.trim() {
+            let Ok(at_unix) = at.parse::<i64>() else {
+                continue;
+            };
+            if id.is_empty()
+                || id.chars().count() > MAX_ID_CHARS
+                || !id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            {
+                continue;
+            }
+            let code: &'static str = match *code {
                 "applied" => "applied",
                 "stored" => "stored",
+                "partial" => "partial",
                 "needs-confirmation" => "needs-confirmation",
                 "skipped-dependency" => "skipped-dependency",
                 "verify-failed" => "verify-failed",
                 "rolled-back" => "rolled-back",
                 "rollback-failed" => "rollback-failed",
-                "dry-run" => "dry-run",
                 "not-run" => "not-run",
                 _ => continue,
             };
@@ -1444,6 +1593,9 @@ impl ApplyJournal {
                 step_id: id.to_string(),
                 code,
             });
+            if entries.len() > MAX_JOURNAL_ENTRIES * 2 {
+                entries.drain(..MAX_JOURNAL_ENTRIES);
+            }
         }
         if entries.len() > MAX_JOURNAL_ENTRIES {
             entries.drain(..entries.len() - MAX_JOURNAL_ENTRIES);
@@ -1743,17 +1895,71 @@ pub fn journal_path(data_dir: &std::path::Path) -> std::path::PathBuf {
 
 impl ApplyJournal {
     pub fn load_from(path: &std::path::Path) -> Self {
-        std::fs::read_to_string(path)
+        // Bounded, regular files only: a planted FIFO must
+        // not block the status read and an oversized file
+        // must not be slurped whole (512 capped lines fit
+        // well under this).
+        use std::io::Read;
+        const MAX_JOURNAL_BYTES: u64 = 512 * 1024;
+        match std::fs::metadata(path) {
+            Ok(m) if m.is_file() && m.len() <= MAX_JOURNAL_BYTES => {}
+            _ => return ApplyJournal::default(),
+        }
+        let Ok(mut f) = std::fs::File::open(path) else {
+            return ApplyJournal::default();
+        };
+        let mut buf = Vec::new();
+        if f.by_ref()
+            .take(MAX_JOURNAL_BYTES + 1)
+            .read_to_end(&mut buf)
+            .is_err()
+            || buf.len() as u64 > MAX_JOURNAL_BYTES
+        {
+            return ApplyJournal::default();
+        }
+        String::from_utf8(buf)
             .map(|t| ApplyJournal::from_text(&t))
             .unwrap_or_default()
     }
     pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::io::Write;
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
         }
-        let tmp = path.with_extension("txt.tmp");
-        std::fs::write(&tmp, self.to_text())?;
-        std::fs::rename(&tmp, path)
+        // Unique create_new temp + rename, owner-only on
+        // Unix: a predictable temp name would let a
+        // pre-planted symlink redirect the truncate onto
+        // another file.
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = path.with_extension(format!("txt.tmp-{}-{nonce}", std::process::id()));
+        let write_tmp = |tmp: &std::path::Path| -> std::io::Result<()> {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(tmp)?;
+            f.write_all(self.to_text().as_bytes())?;
+            f.sync_all()
+        };
+        if let Err(e) = write_tmp(&tmp) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(e)
+            }
+        }
     }
     /// Record a report and persist; returns the journal
     /// summary for the status line. A save failure is
@@ -1770,6 +1976,106 @@ impl ApplyJournal {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn proof8_volume_clamp_never_false_verifies() {
+        // A write claiming 150% (or -5%) must not verify
+        // against a clamped 100/0 read-back.
+        assert_eq!(parse_written_pct("150%"), None);
+        assert_eq!(parse_written_pct("-5%"), None);
+        assert_eq!(parse_written_pct("1.5"), None);
+        assert_eq!(parse_written_pct("100%"), Some(100));
+        assert!(!volume_matches(
+            VolumeTool::PactlVolume,
+            Some(100),
+            None,
+            "Volume: front-left: 98304 / 150% / 10.00 dB"
+        ));
+    }
+
+    #[test]
+    fn proof8_rollback_inverse_confirmation_not_auto_granted() {
+        let mut inverse = plan("a", &["tool", "a-off"]);
+        inverse.confirmation_required = true;
+        let steps = vec![
+            ApplyStep::new(plan("a", &["tool", "a-on"])).with_inverse(inverse),
+            ApplyStep::new(plan("b", &["tool", "b-on"])),
+        ];
+        // The gated inverse is part of what confirmation covers.
+        assert_eq!(confirmation_needed(&steps, false), vec!["a"]);
+        let r = runner_ok(&["tool a-on", "tool a-off"]);
+        let report = run_batch(&r, &steps, BatchOptions::default(), NO_VERIFY).unwrap();
+        assert!(
+            matches!(report.steps[0].outcome, StepOutcome::RollbackFailed { .. }),
+            "unconfirmed gated inverse ran: {:?}",
+            report.steps[0].outcome
+        );
+        assert!(!r.calls().iter().any(|c| c.join(" ") == "tool a-off"));
+        // With confirmation the same rollback proceeds.
+        let r = runner_ok(&["tool a-on", "tool a-off"]);
+        let report = run_batch(
+            &r,
+            &steps,
+            BatchOptions {
+                confirmed: true,
+                ..Default::default()
+            },
+            NO_VERIFY,
+        )
+        .unwrap();
+        assert!(matches!(
+            report.steps[0].outcome,
+            StepOutcome::RolledBack { .. }
+        ));
+    }
+
+    #[test]
+    fn proof8_journal_junk_prefix_and_text_injection() {
+        let mut text = "junk\n".repeat(MAX_JOURNAL_ENTRIES * 4 + 10);
+        text.push_str("100\tstep.a\tapplied\n");
+        let loaded = ApplyJournal::from_text(&text);
+        assert_eq!(loaded.last_outcome("step.a"), Some("applied"));
+        // Forged entries must not inject extra journal lines.
+        let forged = ApplyJournal {
+            entries: vec![
+                JournalEntry {
+                    at_unix: 1,
+                    step_id: "a\t999\tstep.b\tapplied".into(),
+                    code: "applied",
+                },
+                JournalEntry {
+                    at_unix: 2,
+                    step_id: "ok".into(),
+                    code: "applied",
+                },
+            ],
+        };
+        let back = ApplyJournal::from_text(&forged.to_text());
+        assert_eq!(back.entries.len(), 1);
+        assert_eq!(back.entries[0].step_id, "ok");
+        assert_eq!(back.last_outcome("step.b"), None);
+    }
+
+    #[test]
+    fn proof8_partial_is_a_failure() {
+        let outcome = StepOutcome::Partial {
+            detail: "1 of 2 legs".into(),
+        };
+        assert!(outcome.is_failure());
+        let report = BatchReport {
+            steps: vec![StepReport {
+                id: "a",
+                label: "a".into(),
+                outcome,
+            }],
+            dry_run: false,
+        };
+        assert_eq!(report.failure_count(), 1);
+        assert!(
+            report.summary().contains("1 partially applied"),
+            "{}",
+            report.summary()
+        );
+    }
     use super::*;
     use crate::settings_backends::{CommandOutput, MockRunner};
 
@@ -2843,5 +3149,203 @@ mod tests {
             );
         }
         assert!(report.summary().contains("stored only") || report.summary().contains("partially"));
+    }
+
+    #[test]
+    fn proof4_verify_failed_step_is_rolled_back() {
+        // The command applied, then read-back disagreed:
+        // rollback must still run the inverse for that step,
+        // not leave the unverified change in place.
+        let steps = vec![ApplyStep::new(plan("a", &["tool", "a-on"]))
+            .with_inverse(plan("a.off", &["tool", "a-off"]))
+            .verify("a=on")];
+        let r = runner_ok(&["tool a-on", "tool a-off"]);
+        let verifier = |_: &str| -> Result<(), String> { Err("read back a=off".into()) };
+        let report = run_batch(&r, &steps, BatchOptions::default(), &verifier).unwrap();
+        assert!(
+            matches!(report.steps[0].outcome, StepOutcome::RolledBack { .. }),
+            "got {:?}",
+            report.steps[0].outcome
+        );
+    }
+
+    #[test]
+    fn proof4_apply_journal_partial_and_hostile_lines() {
+        let mut journal = ApplyJournal::default();
+        journal.record(
+            &BatchReport {
+                steps: vec![StepReport {
+                    id: "host.display",
+                    label: "display".into(),
+                    outcome: StepOutcome::Partial {
+                        detail: "some legs".into(),
+                    },
+                }],
+                dry_run: false,
+            },
+            7,
+        );
+        let back = ApplyJournal::from_text(&journal.to_text());
+        assert_eq!(back.last_outcome("host.display"), Some("partial"));
+        // Extra fields / padded ids are not our format and
+        // must not forge an applied outcome.
+        let hostile = "7\thost.display\tapplied\textra\n8\t host.display\tapplied\n9\thost.display\tapplied\n";
+        let loaded = ApplyJournal::from_text(hostile);
+        assert_eq!(loaded.entries.len(), 1);
+        assert_eq!(loaded.entries[0].at_unix, 9);
+    }
+}
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    #[test]
+    fn proof25_journal_canonical_epochs_and_no_dry_run_code() {
+        let loaded = ApplyJournal::from_text(
+            "007\ta\tapplied\n-0\tb\tapplied\n-5\tc\tapplied\n5\td\tdry-run\n6\te\tapplied\n",
+        );
+        assert_eq!(loaded.entries.len(), 1);
+        assert_eq!(loaded.entries[0].step_id, "e");
+        let forged = ApplyJournal {
+            entries: vec![
+                JournalEntry {
+                    at_unix: -1,
+                    step_id: "a".into(),
+                    code: "applied",
+                },
+                JournalEntry {
+                    at_unix: 5,
+                    step_id: "b".into(),
+                    code: "dry-run",
+                },
+                JournalEntry {
+                    at_unix: 6,
+                    step_id: "c".into(),
+                    code: "applied",
+                },
+            ],
+        };
+        assert_eq!(forged.to_text(), "6\tc\tapplied\n");
+        // Recording at a negative epoch writes no history.
+        let report = BatchReport {
+            dry_run: false,
+            steps: vec![StepReport {
+                id: "a",
+                label: "A".into(),
+                outcome: StepOutcome::Applied {
+                    via: "x",
+                    verified: true,
+                },
+            }],
+        };
+        let mut journal = ApplyJournal::default();
+        journal.record(&report, -5);
+        assert!(journal.entries.is_empty());
+    }
+
+    fn plan_via(id: &'static str, via: &'static str, steps: &[&[&str]]) -> BackendPlan {
+        BackendPlan {
+            id,
+            label: id.to_string(),
+            alternatives: vec![(
+                via,
+                steps
+                    .iter()
+                    .map(|argv| argv.iter().map(|s| s.to_string()).collect())
+                    .collect(),
+            )],
+            confirmation_required: false,
+        }
+    }
+
+    #[test]
+    fn proof31_rfkill_garbage_hard_block_and_contradiction_never_verify_unblock() {
+        let garbage = "0: phy0: Wireless LAN\n\tSoft blocked: maybe\n\tHard blocked: no\n";
+        assert!(
+            !rfkill_matches("wlan", false, garbage),
+            "garbage soft state verified unblock"
+        );
+        let hard = "0: phy0: Wireless LAN\n\tSoft blocked: no\n\tHard blocked: yes\n";
+        assert!(
+            !rfkill_matches("wlan", false, hard),
+            "hard-blocked device verified unblock"
+        );
+        let contra =
+            "0: phy0: Wireless LAN\n\tSoft blocked: no\n\tSoft blocked: yes\n\tHard blocked: no\n";
+        assert!(
+            !rfkill_matches("wlan", false, contra),
+            "contradictory soft lines verified unblock"
+        );
+        let ok = "0: phy0: Wireless LAN\n\tSoft blocked: no\n\tHard blocked: no\n";
+        assert!(rfkill_matches("wlan", false, ok));
+    }
+
+    #[test]
+    fn proof31_pactl_contradictory_channels_and_mute_never_verify() {
+        assert!(
+            !volume_matches(
+                VolumeTool::PactlVolume,
+                Some(60),
+                None,
+                "Volume: front-left: 39321 / 60% / -13.29 dB, front-right: 0 / 0% / -inf dB"
+            ),
+            "first channel hid a 0% second channel"
+        );
+        assert!(
+            !volume_matches(
+                VolumeTool::PactlMute,
+                None,
+                Some(true),
+                "Mute: yes\nMute: no\n"
+            ),
+            "contradictory mute lines verified muted"
+        );
+        assert!(volume_matches(
+            VolumeTool::PactlVolume,
+            Some(60),
+            None,
+            "Volume: front-left: 39321 / 60% / -13.29 dB, front-right: 39321 / 60% / -13.29 dB"
+        ));
+    }
+
+    #[test]
+    fn proof31_powercfg_huge_minutes_derive_no_check() {
+        let p = plan_via(
+            "power.sleep_timeout",
+            "powercfg",
+            &[&["powercfg", "/change", "standby-timeout-ac", "71582789"]],
+        );
+        assert!(
+            read_back_checks(&p, "powercfg").is_empty(),
+            "overflowing minutes derived a wrapped-seconds check"
+        );
+    }
+
+    #[test]
+    fn proof31_contains_read_back_rejects_numeric_prefix_collisions() {
+        use crate::settings_backends::{CommandOutput, MockRunner};
+        let p = plan_via("power.sleep", "pmset", &[&["pmset", "-a", "sleep", "1"]]);
+        let r = MockRunner::new().on(&["pmset", "-g"], CommandOutput::ok(" sleep 10\n"));
+        assert!(
+            matches!(verify_plan(&r, &p, "pmset"), VerifyOutcome::Mismatch { .. }),
+            "sleep 10 verified a sleep 1 write"
+        );
+        let p = plan_via("display.dpms", "xset", &[&["xset", "dpms", "0", "0", "6"]]);
+        let r = MockRunner::new().on(
+            &["xset", "q"],
+            CommandOutput::ok("DPMS (Energy Star):\n  Standby: 0  Suspend: 0  Off: 60\n"),
+        );
+        assert!(
+            matches!(verify_plan(&r, &p, "xset"), VerifyOutcome::Mismatch { .. }),
+            "Off: 60 verified an Off: 6 write"
+        );
+        let r = MockRunner::new().on(
+            &["xset", "q"],
+            CommandOutput::ok("DPMS (Energy Star):\n  Standby: 0  Suspend: 0  Off: 6\n"),
+        );
+        assert!(matches!(
+            verify_plan(&r, &p, "xset"),
+            VerifyOutcome::Verified { .. }
+        ));
     }
 }

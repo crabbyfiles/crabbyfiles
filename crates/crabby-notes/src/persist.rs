@@ -64,10 +64,10 @@ const MAX_NOTEBOOKS: usize = 10_000;
 const MAX_NOTES: usize = 200_000;
 const MAX_REVISIONS: usize = 500_000;
 const MAX_ATTACHMENTS_TOTAL: usize = 200_000;
-const MAX_ATTACHMENTS_PER_NOTE: usize = 1_000;
-const MAX_TAGS_PER_RECORD: usize = 256;
-const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
-const MAX_SHORT_FIELD_BYTES: usize = 4_096;
+pub(crate) const MAX_ATTACHMENTS_PER_NOTE: usize = 1_000;
+pub(crate) const MAX_TAGS_PER_RECORD: usize = 256;
+pub(crate) const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_SHORT_FIELD_BYTES: usize = 4_096;
 const MAX_ATTACHMENT_SIZE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_IMPORT_FILES: usize = 10_000;
 const MAX_IMPORT_DIR_ENTRIES: usize = 50_000;
@@ -847,7 +847,52 @@ pub fn deserialize_store(text: &str) -> Result<Store> {
             return Err(fmt_err("next-id is not ahead of existing ids"));
         }
     }
+    validate_revision_attachment_ids(&store)?;
     Ok(store)
+}
+
+/// Revision attachment ids are the one id class that may repeat
+/// (the same file record snapshotted into many revisions of the
+/// *same* note), so they never claimed a global id on load. They
+/// must still be identities the allocator once issued to that
+/// note: below `next_id`, never equal to a notebook/note/revision
+/// id, never another note's attachment id, and never shared by
+/// revisions of two different notes. Anything else loads today
+/// and then bricks the store: restoring the revision copies the
+/// colliding id onto a live note, after which every save refuses
+/// a duplicate id. Reject at load, and mirror in save validation
+/// so an in-memory store is never written unloadable.
+fn validate_revision_attachment_ids(store: &Store) -> Result<()> {
+    let mut record_ids: HashSet<Id> = HashSet::new();
+    record_ids.extend(store.notebooks.iter().map(|n| n.id));
+    record_ids.extend(store.notes.iter().map(|n| n.id));
+    record_ids.extend(store.revisions.iter().map(|r| r.id));
+    let mut note_att_owner: HashMap<Id, Id> = HashMap::new();
+    for note in &store.notes {
+        for att in &note.attachments {
+            note_att_owner.insert(att.id, note.id);
+        }
+    }
+    let mut revision_att_owner: HashMap<Id, Id> = HashMap::new();
+    for revision in &store.revisions {
+        for att in &revision.attachments {
+            if att.id >= store.next_id
+                || record_ids.contains(&att.id)
+                || note_att_owner
+                    .get(&att.id)
+                    .is_some_and(|owner| *owner != revision.note_id)
+                || revision_att_owner
+                    .insert(att.id, revision.note_id)
+                    .is_some_and(|owner| owner != revision.note_id)
+            {
+                return Err(fmt_err(format!(
+                    "revision {} attachment id {} collides with another record",
+                    revision.id, att.id
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Refuse to write a store the loader would reject: in-memory
@@ -991,6 +1036,8 @@ fn validate_store_for_save(store: &Store) -> Result<()> {
             ));
         }
     }
+    validate_revision_attachment_ids(store)
+        .map_err(|e| fmt_err(format!("{e}; refusing to save")))?;
     Ok(())
 }
 
@@ -1001,6 +1048,19 @@ fn validate_store_for_save(store: &Store) -> Result<()> {
 /// parent directory. The predictable `<path>.tmp` name is never
 /// used, so a planted temp symlink cannot redirect the write.
 pub fn save_store(store: &Store, path: &Path) -> Result<()> {
+    validate_store_for_save(store)?;
+    let bytes = serialize_store(store);
+    if bytes.len() as u64 > MAX_STORE_BYTES {
+        return Err(fmt_err(format!(
+            "store exceeds {MAX_STORE_BYTES} bytes; refusing to save"
+        )));
+    }
+    atomic_write_private(path, bytes.as_bytes())
+}
+
+/// The atomic private write behind [`save_store`], shared with
+/// the prefs sidecar (`crate::prefs`).
+pub(crate) fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let parent = match path.parent() {
@@ -1014,13 +1074,6 @@ pub fn save_store(store: &Store, path: &Path) -> Result<()> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "store".into());
-    validate_store_for_save(store)?;
-    let bytes = serialize_store(store);
-    if bytes.len() as u64 > MAX_STORE_BYTES {
-        return Err(fmt_err(format!(
-            "store exceeds {MAX_STORE_BYTES} bytes; refusing to save"
-        )));
-    }
     let mut last_err = None;
     for _ in 0..64 {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -1034,7 +1087,7 @@ pub fn save_store(store: &Store, path: &Path) -> Result<()> {
         ));
         match create_new_private(&tmp) {
             Ok(mut f) => {
-                let result = f.write_all(bytes.as_bytes()).and_then(|()| f.sync_all());
+                let result = f.write_all(bytes).and_then(|()| f.sync_all());
                 drop(f);
                 if let Err(e) = result {
                     let _ = std::fs::remove_file(&tmp);
@@ -3299,5 +3352,45 @@ mod tests {
         let parsed = vec![parse_imported_markdown("# One more\n", "one")];
         assert!(check_import_fits(&store, &parsed).is_err());
         assert_eq!(store.notes.len(), MAX_NOTES);
+    }
+
+    #[test]
+    fn revision_attachment_id_collisions_are_rejected_not_bricked() {
+        // Legit history: attachment snapshotted, then removed
+        // from the note; the revision keeps the issued id and
+        // round-trips.
+        let mut s = Store::new();
+        let a = s.create_note("A", "body", None, 10);
+        let att = s
+            .add_attachment(a, "x.png", 3, None, "attachments/x.png", 10)
+            .unwrap();
+        s.snapshot_revision(a, 11).unwrap();
+        assert!(s.remove_attachment(a, att, 12));
+        let back = deserialize_store(&serialize_store(&s)).unwrap();
+        assert_eq!(back.revisions[0].attachments[0].id, att);
+
+        // Colliding variants must be refused at load (and save),
+        // not accepted and then brick every save after a restore.
+        let b = s.create_note("B", "other", None, 13);
+        let b_att = s
+            .add_attachment(b, "y.png", 3, None, "attachments/y.png", 13)
+            .unwrap();
+        for bad_id in [a, b, b_att, s.next_id, s.next_id + 100] {
+            let mut bad = s.clone();
+            bad.revisions[0].attachments[0].id = bad_id;
+            assert!(
+                deserialize_store(&serialize_store(&bad)).is_err(),
+                "revision attachment id {bad_id} accepted"
+            );
+        }
+        // Same revision-attachment id claimed by two notes'
+        // revisions is likewise a collision.
+        let mut bad = s.clone();
+        let mut other_rev = bad.revisions[0].clone();
+        other_rev.id = bad.next_id;
+        other_rev.note_id = b;
+        bad.next_id += 1;
+        bad.revisions.push(other_rev);
+        assert!(deserialize_store(&serialize_store(&bad)).is_err());
     }
 }
