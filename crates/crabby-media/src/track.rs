@@ -1405,7 +1405,13 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// LightSource 4, flash as the light source.
 /// FocalLength lies inside the focal range
 /// LensSpecification states (a zero bound is
-/// unknown). MakerNote is manufacturer-opaque
+/// unknown). ApertureValue and MaxApertureValue
+/// state APEX aperture values (a wider aperture
+/// a smaller value), so a stated ApertureValue
+/// never lies below a stated MaxApertureValue,
+/// the smallest F-number of the lens (a zero
+/// value is unknown). MakerNote is
+/// manufacturer-opaque
 /// UNDEFINED;
 /// no vendor internal form is stated here.
 fn png_exif_exact(data: &[u8]) -> bool {
@@ -1509,6 +1515,8 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let mut light_source_flash = false;
         let mut focal_length: Option<(u32, u32)> = None;
         let mut lens_focal_range: Option<((u32, u32), (u32, u32))> = None;
+        let mut aperture_value: Option<(u32, u32)> = None;
+        let mut max_aperture_value: Option<(u32, u32)> = None;
         let (mut cell_width, mut cell_length) = (false, false);
         let mut thresholding_value: Option<u16> = None;
         let (mut number_of_inks, mut dot_range_count) = (None::<u64>, None::<u64>);
@@ -2619,7 +2627,20 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     ty == 3 && n == 1 && short1(value) <= 7
                 }
                 0x9201 | 0x9203 | 0x9204 => ty == 10 && n == 1,
-                0x9202 | 0x9205 | 0x9206 => ty == 5 && n == 1,
+                0x9202 | 0x9205 => {
+                    // ApertureValue / MaxApertureValue:
+                    // APEX aperture values, checked
+                    // below against each other.
+                    if ty == 5 && n == 1 {
+                        if tag == 0x9202 {
+                            aperture_value = Some(rats(value)[0]);
+                        } else {
+                            max_aperture_value = Some(rats(value)[0]);
+                        }
+                    }
+                    ty == 5 && n == 1
+                }
+                0x9206 => ty == 5 && n == 1,
                 0x9208 => {
                     // LightSource 4 states flash as the
                     // kind of light source, checked
@@ -3204,6 +3225,26 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 && u128::from(focal.0) * u128::from(most.1)
                     > u128::from(most.0) * u128::from(focal.1);
             if below || above {
+                return false;
+            }
+        }
+        // MaxApertureValue states the smallest
+        // F-number of the lens and ApertureValue
+        // the aperture the image was shot at, both
+        // in APEX units where a wider aperture
+        // states a smaller value, so a stated
+        // ApertureValue below a stated
+        // MaxApertureValue states shooting wider
+        // than the lens the other tag describes can
+        // reach. Either alone, equal (wide open),
+        // above (stopped down), and beside a zero
+        // (unknown) value, they state as before.
+        if let (Some(aperture), Some(widest)) = (aperture_value, max_aperture_value) {
+            if aperture.0 > 0
+                && widest.0 > 0
+                && u128::from(aperture.0) * u128::from(widest.1)
+                    < u128::from(widest.0) * u128::from(aperture.1)
+            {
                 return false;
             }
         }
