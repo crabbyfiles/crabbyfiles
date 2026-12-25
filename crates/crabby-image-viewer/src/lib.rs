@@ -66,6 +66,7 @@
 //! - [`proof28`]: hostile/false-ready depth round 28.
 //! - [`proof29`]: hostile/false-ready depth round 29.
 //! - [`proof31`]: hostile/false-ready depth round 31.
+//! - [`proof32`]: hostile/false-ready depth round 32.
 //! - [`hostile`]: strict structural audit (false-ready /
 //!   hostile-input findings per container) plus the seeded
 //!   mutation/truncation corpus harness over every parser.
@@ -118,6 +119,7 @@ pub mod proof29;
 pub mod proof3;
 pub mod proof30;
 pub mod proof31;
+pub mod proof32;
 pub mod proof4;
 pub mod proof5;
 pub mod proof6;
@@ -274,7 +276,8 @@ pub fn unsupported_bmff_brand(data: &[u8]) -> Option<&'static str> {
 /// is left to the decoder's own verdict.
 ///
 /// GIF and BMP joined PNM under the full audit in
-/// proof31: like PNM they carry no EXIF/XMP payload to
+/// proof31, and SVG in proof32 (pixel-claim exempt):
+/// like PNM they carry no EXIF/XMP payload to
 /// spare (a GIF comment extension audits as info, a BMP
 /// V5 profile is a colour claim the colour reader
 /// already rejects when inexact), and the animation
@@ -318,6 +321,28 @@ fn still_gate_refusal(data: &[u8]) -> Option<String> {
         let report = hostile::audit_pnm(data);
         if report.has_errors() {
             return Some(format!("PNM: {}", report.summary()));
+        }
+        return None;
+    }
+    // SVG joined PNM/GIF/BMP under the audit in proof32:
+    // it carries no EXIF/XMP payload to spare, and its
+    // active/external content (script, foreignObject,
+    // event handlers, non-local references, entities,
+    // external DTD, SMIL href animation) rendered inertly
+    // as a clean still while the audit errors on it. The
+    // one exemption is the canvas pixel claim: a huge
+    // declared canvas is a vector claim the rasterizer
+    // scales to its cap, not a pixel allocation, so it
+    // keeps decoding while the audit names the claim.
+    if exif::is_svg(data) {
+        let report = hostile::audit_svg_static(data);
+        let refused = report.suppressed_errors > 0
+            || report.findings.iter().any(|finding| {
+                finding.severity == hostile::Severity::Error
+                    && finding.code != "pixel-claim-over-cap"
+            });
+        if refused {
+            return Some(format!("SVG: {}", report.summary()));
         }
         return None;
     }

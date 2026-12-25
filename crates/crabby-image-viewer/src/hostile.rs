@@ -592,96 +592,96 @@ pub fn audit_pnm(data: &[u8]) -> AuditReport {
 /// skips them. Valid SVG previously audited as
 /// "unknown-format".
 pub fn audit_svg(data: &[u8]) -> AuditReport {
+    let mut report = audit_svg_static(data);
+    if !report.has_errors() {
+        if let Err(e) = crate::decode_still(data) {
+            report.error("svg-decoder-rejects", e);
+        }
+    }
+    report
+}
+
+/// [`audit_svg`] without the decoder cross-check: the
+/// still-decoder gate in `lib.rs` judges SVG by this
+/// report, and a gate that called the full audit would
+/// recurse (audit -> decode -> gate -> audit) on every
+/// clean file.
+///
+/// The scan parses tags and attributes instead of
+/// needle-searching the whole text: mentions of active
+/// content in comments, CDATA/text/title/desc content,
+/// and other attributes' values are inert and must not
+/// audit as active (the decode gate would refuse inert
+/// files), while reference attributes the needle scan
+/// never looked at (object/@data, srcset, poster,
+/// form/@action, ping, cite, meta refresh) are
+/// references like any href. CSS is scanned where it
+/// lives: style element text (CDATA included) and
+/// style attributes.
+pub(crate) fn audit_svg_static(data: &[u8]) -> AuditReport {
     let mut report = AuditReport::new("SVG");
     if data.len() > 1024 * 1024 {
         report.error("svg-over-cap", "past the 1 MiB SVG decoder cap");
         return report;
     }
-    let text = String::from_utf8_lossy(data).to_ascii_lowercase();
+    let lower = String::from_utf8_lossy(data).to_ascii_lowercase();
+    // Comments are not markup: blank them (length
+    // preserved) before every scan below.
+    let text = {
+        let mut bytes = lower.into_bytes();
+        let mut i = 0usize;
+        while i + 4 <= bytes.len() {
+            if &bytes[i..i + 4] == b"<!--" {
+                let end = bytes[i + 4..]
+                    .windows(3)
+                    .position(|w| w == b"-->")
+                    .map(|at| i + 4 + at + 3)
+                    .unwrap_or(bytes.len());
+                for byte in &mut bytes[i..end] {
+                    if *byte != b'\n' {
+                        *byte = b' ';
+                    }
+                }
+                i = end;
+            } else {
+                i += 1;
+            }
+        }
+        // Blanking only replaced ASCII bytes with spaces.
+        String::from_utf8(bytes).unwrap_or_default()
+    };
     if text.contains("<!entity") {
         report.error("svg-entity", "active content: ENTITY declaration");
     }
-    // Element local names: a namespace prefix
-    // (<s:script>) is the same active element the
-    // needle search for "<script" missed. SMIL
-    // animate/set retargeting href to a non-local
-    // value is a reference like any href.
-    {
-        let bytes = text.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            if bytes[i] != b'<' {
-                i += 1;
-                continue;
+    if text.contains("<!doctype") && (text.contains("system") || text.contains("public")) {
+        // Only the doctype declaration itself: a text
+        // node saying "system" is not an external DTD.
+        if let Some(at) = text.find("<!doctype") {
+            let decl = &text[at..text[at..].find('>').map(|i| at + i).unwrap_or(text.len())];
+            if decl.contains("system") || decl.contains("public") {
+                report.error("svg-external-dtd", "external DTD reference");
             }
-            let mut j = i + 1;
-            if j < bytes.len() && bytes[j] == b'/' {
-                j += 1;
-            }
-            let name_start = j;
-            while j < bytes.len()
-                && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b':' | b'-' | b'_'))
-            {
-                j += 1;
-            }
-            let name = &text[name_start..j];
-            let local = name.rsplit(':').next().unwrap_or(name);
-            match local {
-                "script" => report.error("svg-script", "active content: script element"),
-                "foreignobject" => report.error(
-                    "svg-foreign-object",
-                    "active content: foreignObject element",
-                ),
-                "animate" | "set" => {
-                    let tag_end = text[j..].find('>').map(|k| j + k).unwrap_or(text.len());
-                    let tag = &text[j..tag_end];
-                    if tag.contains("attributename") && tag.contains("href") {
-                        for attr in ["values", "to", "from", "by"] {
-                            if let Some(at) = tag.find(attr) {
-                                let after = tag[at + attr.len()..].trim_start();
-                                if let Some(after) = after.strip_prefix('=') {
-                                    let value =
-                                        after.trim_start().trim_start_matches(['"', '\'']).trim();
-                                    if !value.is_empty()
-                                        && !value.starts_with('#')
-                                        && !value.starts_with("data:image/")
-                                    {
-                                        report.error(
-                                            "svg-external-reference",
-                                            "SMIL href animation is not a local fragment",
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-            i = j.max(i + 1);
         }
     }
-    if text.contains("@import") {
-        report.error(
-            "svg-external-reference",
-            "@import is an external stylesheet reference",
-        );
-    }
-    // Canvas pixel claim, like every raster audit: every
-    // svg element's width/height (root or nested, any
-    // namespace prefix) is declared geometry. The old
-    // first-"<svg" search was decoyed by a comment and
-    // missed prefixed/nested roots and exponent lengths.
-    {
-        // Comments are not elements.
-        let mut scrubbed = String::with_capacity(text.len());
-        let mut rest = text.as_str();
+    // A reference is local only as a fragment or a raster
+    // data:image (a nested data:image/svg+xml is active
+    // content, not a picture).
+    let ref_ok = |value: &str| -> bool {
+        let value = value.trim();
+        value.is_empty()
+            || value.starts_with('#')
+            || (value.starts_with("data:image/") && !value.starts_with("data:image/svg"))
+    };
+    let css_scan = |report: &mut AuditReport, css: &str| {
+        // CSS comments are not references either.
+        let mut scrubbed = String::with_capacity(css.len());
+        let mut rest = css;
         loop {
-            match rest.find("<!--") {
+            match rest.find("/*") {
                 Some(at) => {
                     scrubbed.push_str(&rest[..at]);
-                    match rest[at + 4..].find("-->") {
-                        Some(end) => rest = &rest[at + 4 + end + 3..],
+                    match rest[at + 2..].find("*/") {
+                        Some(end) => rest = &rest[at + 2 + end + 2..],
                         None => break,
                     }
                 }
@@ -691,6 +691,286 @@ pub fn audit_svg(data: &[u8]) -> AuditReport {
                 }
             }
         }
+        if scrubbed.contains("@import") {
+            report.error(
+                "svg-external-reference",
+                "@import is an external stylesheet reference",
+            );
+        }
+        let mut rest = scrubbed.as_str();
+        while let Some(at) = rest.find("url(") {
+            let value = rest[at + 4..]
+                .trim_start()
+                .trim_start_matches(['"', '\''])
+                .split([')', '"', '\''])
+                .next()
+                .unwrap_or("");
+            if !ref_ok(value) {
+                report.error("svg-external-reference", "url() is not a local fragment");
+                break;
+            }
+            rest = &rest[at + 4..];
+        }
+    };
+    // Tag/attribute walk.
+    {
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+        let mut style_depth = 0usize;
+        let mut handler_reported = false;
+        while i < bytes.len() {
+            if bytes[i] != b'<' {
+                // Text node: only style element text is CSS.
+                let end = text[i..].find('<').map(|at| i + at).unwrap_or(text.len());
+                if style_depth > 0 {
+                    css_scan(&mut report, &text[i..end]);
+                }
+                i = end;
+                continue;
+            }
+            if text[i..].starts_with("<![cdata[") {
+                let content_start = i + 9;
+                let (content_end, next) = match text[content_start..].find("]]>") {
+                    Some(at) => (content_start + at, content_start + at + 3),
+                    None => (text.len(), text.len()),
+                };
+                if style_depth > 0 {
+                    css_scan(&mut report, &text[content_start..content_end]);
+                }
+                i = next;
+                continue;
+            }
+            if text[i..].starts_with("<?") {
+                i = text[i..]
+                    .find("?>")
+                    .map(|at| i + at + 2)
+                    .unwrap_or(text.len());
+                continue;
+            }
+            if text[i..].starts_with("<!") {
+                // Declaration (doctype): an internal subset
+                // holds '>' bytes of its own; it ends at the
+                // first '>' outside brackets and quotes.
+                let mut depth = 0i32;
+                let mut quote: Option<u8> = None;
+                let mut j = i;
+                while j < bytes.len() {
+                    match quote {
+                        Some(q) => {
+                            if bytes[j] == q {
+                                quote = None;
+                            }
+                        }
+                        None => match bytes[j] {
+                            b'"' | b'\'' => quote = Some(bytes[j]),
+                            b'[' => depth += 1,
+                            b']' => depth -= 1,
+                            b'>' if depth <= 0 => break,
+                            _ => {}
+                        },
+                    }
+                    j += 1;
+                }
+                i = (j + 1).min(text.len());
+                continue;
+            }
+            // Element tag: name, then attributes to '>'
+            // (quoted values may hold '>' or mentions).
+            let mut j = i + 1;
+            let closing = j < bytes.len() && bytes[j] == b'/';
+            if closing {
+                j += 1;
+            }
+            let name_start = j;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b':' | b'-' | b'_'))
+            {
+                j += 1;
+            }
+            if name_start == j {
+                i += 1; // a stray '<' in text, not a tag
+                continue;
+            }
+            let element = text[name_start..j]
+                .rsplit(':')
+                .next()
+                .unwrap_or("")
+                .to_string();
+            let mut attrs: Vec<(String, String)> = Vec::new();
+            let mut self_closing = false;
+            while j < bytes.len() && bytes[j] != b'>' {
+                if bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                    continue;
+                }
+                if bytes[j] == b'/' {
+                    self_closing = true;
+                    j += 1;
+                    continue;
+                }
+                let attr_start = j;
+                while j < bytes.len()
+                    && (bytes[j].is_ascii_alphanumeric()
+                        || matches!(bytes[j], b':' | b'-' | b'_' | b'.'))
+                {
+                    j += 1;
+                }
+                if attr_start == j {
+                    j += 1;
+                    continue;
+                }
+                let attr = text[attr_start..j].to_string();
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let mut value = String::new();
+                if j < bytes.len() && bytes[j] == b'=' {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+                        let quote = bytes[j];
+                        j += 1;
+                        let value_start = j;
+                        while j < bytes.len() && bytes[j] != quote {
+                            j += 1;
+                        }
+                        value = text[value_start..j].to_string();
+                        j = (j + 1).min(bytes.len());
+                    } else {
+                        let value_start = j;
+                        while j < bytes.len() && !bytes[j].is_ascii_whitespace() && bytes[j] != b'>'
+                        {
+                            j += 1;
+                        }
+                        value = text[value_start..j].to_string();
+                    }
+                }
+                attrs.push((attr, value));
+            }
+            i = (j + 1).min(text.len());
+            if element == "style" {
+                if closing {
+                    style_depth = style_depth.saturating_sub(1);
+                } else if !self_closing {
+                    style_depth += 1;
+                }
+            }
+            if closing {
+                continue;
+            }
+            match element.as_str() {
+                "script" => report.error("svg-script", "active content: script element"),
+                "foreignobject" => report.error(
+                    "svg-foreign-object",
+                    "active content: foreignObject element",
+                ),
+                _ => {}
+            }
+            let attr_value = |name: &str| -> Option<&str> {
+                attrs
+                    .iter()
+                    .find(|(attr, _)| attr.rsplit(':').next() == Some(name))
+                    .map(|(_, value)| value.as_str())
+            };
+            // SMIL animate/set retargeting href to a
+            // non-local value is a reference like any href.
+            if matches!(element.as_str(), "animate" | "set")
+                && attr_value("attributename")
+                    .is_some_and(|v| v.trim().rsplit(':').next() == Some("href"))
+            {
+                for name in ["values", "to", "from", "by"] {
+                    if let Some(value) = attr_value(name) {
+                        if value.split(';').any(|part| !ref_ok(part)) {
+                            report.error(
+                                "svg-external-reference",
+                                "SMIL href animation is not a local fragment",
+                            );
+                        }
+                    }
+                }
+            }
+            if element == "meta" && attr_value("http-equiv").is_some_and(|v| v.trim() == "refresh")
+            {
+                if let Some(content) = attr_value("content") {
+                    if let Some(at) = content.find("url") {
+                        let target = content[at + 3..]
+                            .trim_start()
+                            .strip_prefix('=')
+                            .unwrap_or("")
+                            .trim()
+                            .trim_matches(['"', '\'']);
+                        if !target.is_empty() && !ref_ok(target) {
+                            report.error(
+                                "svg-external-reference",
+                                "meta refresh is not a local fragment",
+                            );
+                        }
+                    }
+                }
+            }
+            for (attr, value) in &attrs {
+                let local = attr.rsplit(':').next().unwrap_or(attr.as_str());
+                if local.len() > 2
+                    && local.starts_with("on")
+                    && local[2..].chars().all(|c| c.is_ascii_alphabetic())
+                    && !handler_reported
+                {
+                    report.error("svg-event-handler", "event-handler attribute");
+                    handler_reported = true;
+                }
+                match local {
+                    "href" | "src" | "poster" | "action" | "ping" | "cite" | "background"
+                    | "dynsrc" | "lowsrc" => {
+                        if !ref_ok(value) {
+                            report.error(
+                                "svg-external-reference",
+                                "reference attribute is not a local fragment or raster data:image",
+                            );
+                        }
+                    }
+                    "data" if element == "object" => {
+                        if !ref_ok(value) {
+                            report.error(
+                                "svg-external-reference",
+                                "object data is not a local fragment or raster data:image",
+                            );
+                        }
+                    }
+                    "srcset" => {
+                        // Candidate URLs separated by
+                        // whitespace/descriptors; a data URI
+                        // keeps its comma inside one token.
+                        for token in value.split_whitespace() {
+                            let token = token.trim_end_matches(',');
+                            let descriptor = token.len() > 1
+                                && matches!(token.as_bytes()[token.len() - 1], b'w' | b'x' | b'h')
+                                && token[..token.len() - 1]
+                                    .chars()
+                                    .all(|c| c.is_ascii_digit() || c == '.');
+                            if !token.is_empty() && !descriptor && !ref_ok(token) {
+                                report.error(
+                                    "svg-external-reference",
+                                    "srcset candidate is not a local fragment or raster data:image",
+                                );
+                                break;
+                            }
+                        }
+                    }
+                    "style" => css_scan(&mut report, value),
+                    _ => {}
+                }
+            }
+        }
+    }
+    // Canvas pixel claim, like every raster audit: every
+    // svg element's width/height (root or nested, any
+    // namespace prefix) is declared geometry. The old
+    // first-"<svg" search was decoyed by a comment and
+    // missed prefixed/nested roots and exponent lengths.
+    {
+        let scrubbed = &text;
         let dim = |tag: &str, attr: &str| -> Option<f64> {
             // Attribute name at a word boundary.
             let mut search = tag;
@@ -776,83 +1056,6 @@ pub fn audit_svg(data: &[u8]) -> AuditReport {
                 }
             }
             i = j.max(i + 1);
-        }
-    }
-    if text.contains("<!doctype") && (text.contains("system") || text.contains("public")) {
-        // Only the doctype declaration itself: a text
-        // node saying "system" is not an external DTD.
-        if let Some(at) = text.find("<!doctype") {
-            let decl = &text[at..text[at..].find('>').map(|i| at + i).unwrap_or(text.len())];
-            if decl.contains("system") || decl.contains("public") {
-                report.error("svg-external-dtd", "external DTD reference");
-            }
-        }
-    }
-    // Event-handler attributes: whitespace + on<name> + '='.
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i + 3 < bytes.len() {
-        if bytes[i].is_ascii_whitespace() && &bytes[i + 1..i + 3] == b"on" {
-            let mut j = i + 3;
-            while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
-                j += 1;
-            }
-            let mut k = j;
-            while k < bytes.len() && bytes[k].is_ascii_whitespace() {
-                k += 1;
-            }
-            if j > i + 3 && k < bytes.len() && bytes[k] == b'=' {
-                report.error("svg-event-handler", "event-handler attribute");
-                break;
-            }
-        }
-        i += 1;
-    }
-    // href/src values must be local fragments or
-    // raster data:image (a nested data:image/svg+xml
-    // is active content, not a picture).
-    for attr in ["href", "src"] {
-        let mut rest = text.as_str();
-        while let Some(at) = rest.find(attr) {
-            let after = &rest[at + attr.len()..];
-            let after = after.trim_start();
-            if let Some(after) = after.strip_prefix('=') {
-                let after = after.trim_start();
-                let value = after
-                    .strip_prefix('"')
-                    .and_then(|v| v.split('"').next())
-                    .or_else(|| after.strip_prefix('\'').and_then(|v| v.split('\'').next()))
-                    .unwrap_or("");
-                let value = value.trim();
-                if !value.is_empty()
-                    && !value.starts_with('#')
-                    && (!value.starts_with("data:image/") || value.starts_with("data:image/svg"))
-                {
-                    report.error(
-                        "svg-external-reference",
-                        "href/src is not a local fragment or raster data:image",
-                    );
-                    break;
-                }
-            }
-            rest = &rest[at + attr.len()..];
-        }
-    }
-    // CSS url(...) references likewise.
-    let mut rest = text.as_str();
-    while let Some(at) = rest.find("url(") {
-        let value = rest[at + 4..].trim_start().trim_start_matches(['"', '\'']);
-        if !value.starts_with('#')
-            && (!value.starts_with("data:image/") || value.starts_with("data:image/svg"))
-        {
-            report.error("svg-external-reference", "url() is not a local fragment");
-            break;
-        }
-        rest = &rest[at + 4..];
-    }
-    if !report.has_errors() {
-        if let Err(e) = crate::decode_still(data) {
-            report.error("svg-decoder-rejects", e);
         }
     }
     report
