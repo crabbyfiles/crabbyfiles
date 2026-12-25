@@ -79,10 +79,27 @@ pub const CLEAN_FIELD_MAX_CHARS: usize = 512;
 fn clean_field(v: &Option<String>) -> Option<&str> {
     v.as_deref().filter(|s| {
         !s.is_empty()
-            && s.chars().count() <= CLEAN_FIELD_MAX_CHARS
+            && s.len() <= CLEAN_FIELD_MAX_CHARS * 4
+            && s.chars().take(CLEAN_FIELD_MAX_CHARS + 1).count() <= CLEAN_FIELD_MAX_CHARS
             && s.trim() == *s
-            && crate::sanitize_untrusted(s, s.chars().count()) == *s
+            && crate::sanitize_untrusted(s, CLEAN_FIELD_MAX_CHARS + 1) == *s
     })
+}
+
+/// Bounded exact property lookup (duplicate differing values are
+/// ambiguous evidence, not first-wins).
+fn prop_exact<'a>(d: &'a Device, keys: &[&str]) -> Option<&'a str> {
+    let mut found: Option<&str> = None;
+    for (k, v) in d.properties.iter().take(1024) {
+        if keys.iter().any(|w| k.eq_ignore_ascii_case(w)) {
+            match found {
+                None => found = Some(v.as_str()),
+                Some(prev) if prev == v.as_str() => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    found
 }
 
 fn driver_plan(d: &Device) -> DriverUpdatePlan {
@@ -129,6 +146,23 @@ pub fn diagnose(d: &Device) -> Diagnosis {
     if let Some(mfr) = clean_field(&d.manufacturer) {
         evidence.push(format!("manufacturer: {mfr}"));
     }
+    let problem_code = crate::problem::reported_problem_code(d).filter(|c| *c != 0);
+    if let Some(code) = problem_code {
+        evidence.push(format!("problem code: {code}"));
+    }
+    let restart_required = prop_exact(d, &["Restart required", "Needs restart", "Reboot required"])
+        .is_some_and(|v| {
+            matches!(
+                v.to_ascii_lowercase().as_str(),
+                "yes" | "true" | "1" | "required"
+            )
+        });
+    let unsigned = prop_exact(d, &["Driver signed", "Signed", "Signature"]).is_some_and(|v| {
+        matches!(
+            v.to_ascii_lowercase().as_str(),
+            "no" | "false" | "0" | "unsigned"
+        )
+    });
     let plan = driver_plan(d);
     let (severity, headline, detail, next_steps): (Severity, String, String, Vec<String>) =
         match d.status {
@@ -207,7 +241,30 @@ pub fn diagnose(d: &Device) -> Diagnosis {
             missing.push("driver");
         }
     }
-    let (severity, headline, detail) = if severity == Severity::Ok && !missing.is_empty() {
+    let (severity, headline, detail) = if let Some(code) = problem_code {
+        // A reported non-zero problem code contradicts an
+        // unqualified Working verdict; never resolve it in the
+        // device's favour.
+        (
+            severity.max(Severity::Warning),
+            format!("Problem code {code} reported"),
+            format!(
+                "{detail} Enumeration also reported problem code {code}; the contradiction is not resolved in the device's favour."
+            ),
+        )
+    } else if restart_required && severity < Severity::Warning {
+        (
+            Severity::Warning,
+            "Restart required".into(),
+            format!("{detail} Its properties say a restart is required."),
+        )
+    } else if unsigned && severity < Severity::Warning {
+        (
+            Severity::Warning,
+            "Driver signature not verified".into(),
+            format!("{detail} Its properties say the driver is unsigned."),
+        )
+    } else if severity == Severity::Ok && !missing.is_empty() {
         (
             Severity::Info,
             format!("Working, but {} evidence is missing", missing.join(" and ")),
@@ -244,6 +301,9 @@ pub struct HealthSummary {
     /// Ids needing attention, problems first, then warnings.
     /// Sanitized, deduplicated and capped at [`ATTENTION_IDS_CAP`].
     pub attention_ids: Vec<String>,
+    /// True when attention ids were dropped (cap, empty-after-
+    /// sanitize, or sanitized collisions); counts stay exact.
+    pub attention_truncated: bool,
 }
 
 impl HealthSummary {
@@ -299,17 +359,21 @@ pub fn health_summary(devices: &[Device]) -> HealthSummary {
     // dedupe (keeping the highest-severity occurrence, which sorts
     // first) and cap the list. Counts above remain exact.
     let mut seen: Vec<String> = Vec::new();
+    let mut truncated = false;
     for (_, id) in attention {
-        let id = crate::sanitize_untrusted(&id, 256);
-        if id.is_empty() || seen.contains(&id) {
+        let clean = crate::sanitize_untrusted(&id, 256);
+        if clean.is_empty() || seen.contains(&clean) {
+            truncated = true;
             continue;
         }
-        seen.push(id);
         if seen.len() >= ATTENTION_IDS_CAP {
+            truncated = true;
             break;
         }
+        seen.push(clean);
     }
     s.attention_ids = seen;
+    s.attention_truncated = truncated;
     s
 }
 
@@ -570,5 +634,29 @@ mod resume1_tests {
         let s = health_summary(&many);
         assert_eq!(s.problem, ATTENTION_IDS_CAP + 50);
         assert_eq!(s.attention_ids.len(), ATTENTION_IDS_CAP);
+    }
+}
+
+#[cfg(test)]
+mod devmgr4_tests {
+    use super::*;
+    #[test]
+    fn problem_code_property_overrides_working_verdict() {
+        let mut d = Device {
+            id: "pci:1".into(),
+            name: "NIC".into(),
+            category: Category::Network,
+            status: Status::Working,
+            manufacturer: Some("Acme".into()),
+            driver: Some("e1000e".into()),
+            bus: "pci".into(),
+            location: "PCI".into(),
+            sysfs_path: None,
+            properties: vec![],
+        };
+        d.properties.push(("Problem code".into(), "43".into()));
+        let diag = diagnose(&d);
+        assert_eq!(diag.severity, Severity::Warning);
+        assert!(diag.headline.contains("43"));
     }
 }

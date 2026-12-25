@@ -138,12 +138,20 @@ fn slug_or_hash(s: &str) -> String {
 /// while "MAC Address", "Serial Number", "Hardware UUID",
 /// "Provisioning UDID", "IMEI", "ESN" are redacted.
 fn sensitive_key(key: &str) -> bool {
-    key.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| {
-        matches!(
-            t.to_ascii_lowercase().as_str(),
-            "address" | "uuid" | "udid" | "imei" | "esn" | "serial" | "mac"
-        )
-    })
+    let flat: String = key
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    flat.contains("serial")
+        || flat.contains("macaddress")
+        || flat.contains("uuid")
+        || flat.contains("guid")
+        || flat.contains("udid")
+        || flat.contains("imei")
+        || flat.contains("esn")
+        || flat.ends_with("address")
+        || matches!(flat.as_str(), "mac" | "bssid" | "wwn")
 }
 
 /// Sanitize + cap a Windows registry field; empty becomes `None`.
@@ -207,13 +215,13 @@ fn profiler_status(props: &[(String, String)], truncated: bool) -> Status {
     }
     let connected: Vec<&str> = props
         .iter()
-        .filter(|(k, _)| k == "Connected")
-        .map(|(_, v)| v.as_str())
+        .filter(|(k, _)| k.eq_ignore_ascii_case("Connected"))
+        .map(|(_, v)| v.trim())
         .collect();
     let statuses: Vec<&str> = props
         .iter()
-        .filter(|(k, _)| k == "Status")
-        .map(|(_, v)| v.as_str())
+        .filter(|(k, _)| k.eq_ignore_ascii_case("Status"))
+        .map(|(_, v)| v.trim())
         .collect();
     if connected.len() > 1 || statuses.len() > 1 {
         return Status::Unknown;
@@ -367,6 +375,18 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
             continue;
         }
         if let Some((key, value)) = line.split_once(": ") {
+            if !(clean(key) && !key.contains(':') && clean(value))
+                && (key.trim().eq_ignore_ascii_case("Connected")
+                    || key.trim().eq_ignore_ascii_case("Status"))
+            {
+                // A malformed status row must poison the entry,
+                // not be dropped into a confident Working.
+                if let Some(frame) = stack.last() {
+                    if let Some(idx) = frame.entry {
+                        entries[idx].truncated = true;
+                    }
+                }
+            }
             if clean(key) && !key.contains(':') && clean(value) {
                 // A property closes entries at or below its own
                 // indent, then binds only to the open entry
@@ -413,16 +433,17 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
         let present = |k: &str| entry.props.iter().any(|(key, _)| key == k);
         // Sensitive values must not leak back through derived
         // name/location/manufacturer/driver fields.
-        let sensitive_values: Vec<&str> = entry
+        let sensitive_values: Vec<String> = entry
             .props
             .iter()
             .filter(|(k, _)| sensitive_key(k))
-            .map(|(_, v)| v.as_str())
+            .map(|(_, v)| v.clone())
             .collect();
         let leaks = |s: &str| {
-            sensitive_values
-                .iter()
-                .any(|v| s == *v || (v.len() >= 4 && s.contains(v)))
+            sensitive_values.iter().any(|v| {
+                s.eq_ignore_ascii_case(v)
+                    || (v.len() >= 4 && s.to_ascii_lowercase().contains(&v.to_ascii_lowercase()))
+            })
         };
         let status = profiler_status(&entry.props, entry.truncated || truncated);
         let mut name = entry.name.clone();
@@ -525,7 +546,7 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
                 .props
                 .into_iter()
                 .map(|(k, v)| {
-                    if sensitive_key(&k) {
+                    if sensitive_key(&k) || leaks(&v) {
                         (k, "[redacted]".into())
                     } else {
                         (k, v)
@@ -549,6 +570,25 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
 // ---------- macOS execution ----------
 
 #[cfg(target_os = "macos")]
+fn enumeration_failed_device() -> Device {
+    Device {
+        id: "mac:enumeration-failed".into(),
+        name: "Enumeration failed".into(),
+        category: Category::System,
+        status: Status::Unknown,
+        manufacturer: None,
+        driver: None,
+        bus: "system_profiler".into(),
+        location: "system_profiler".into(),
+        sysfs_path: None,
+        properties: vec![(
+            "Error".into(),
+            "system_profiler failed, timed out, or returned partial output".into(),
+        )],
+    }
+}
+
+#[cfg(target_os = "macos")]
 pub(crate) fn enumerate_macos() -> Vec<Device> {
     // One invocation, several data types. If it fails entirely we
     // return empty and platform_note explains; never fabricated.
@@ -567,15 +607,19 @@ pub(crate) fn enumerate_macos() -> Vec<Device> {
             "SPBluetoothDataType",
             "SPCameraDataType",
             "SPThunderboltDataType",
+            "SPPrintersDataType",
         ],
         std::time::Duration::from_secs(30),
         8 * 1024 * 1024,
     );
     match out {
-        Ok(o) if o.success() && !o.truncated => {
-            parse_system_profiler(&String::from_utf8_lossy(&o.stdout))
-        }
-        _ => Vec::new(),
+        Ok(o) if o.success() && !o.truncated => match std::str::from_utf8(&o.stdout) {
+            Ok(text) => parse_system_profiler(text),
+            Err(_) => vec![enumeration_failed_device()],
+        },
+        // Failure/partial output is an Unknown placeholder, never
+        // a confident empty inventory.
+        _ => vec![enumeration_failed_device()],
     }
 }
 
@@ -814,7 +858,9 @@ fn device_instance_id(set: &DevInfoSet, data: &mut ffi::SpDevInfoData) -> Option
         return None;
     }
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    Some(String::from_utf16_lossy(&buf[..len]))
+    // Exact decode: a lossy U+FFFD repair could collide with a
+    // literal replacement-char id during action matching.
+    String::from_utf16(&buf[..len]).ok()
 }
 
 #[cfg(windows)]
@@ -842,7 +888,7 @@ pub(crate) fn enumerate_windows() -> Vec<Device> {
             .and_then(|v| win_field(&v, 256));
         let desc = device_property(&set, &mut data, ffi::SPDRP_DEVICEDESC)
             .and_then(|v| win_field(&v, 256));
-        let name = friendly.or(desc).unwrap_or_else(|| instance.clone());
+        let name = friendly.or(desc).unwrap_or_else(|| "Unknown device".into());
         let manufacturer =
             device_property(&set, &mut data, ffi::SPDRP_MFG).and_then(|v| win_field(&v, 256));
         let service =
@@ -877,7 +923,7 @@ pub(crate) fn enumerate_windows() -> Vec<Device> {
         {
             properties.push(("Driver key".into(), v));
         }
-        if problem != 0 {
+        if cr == ffi::CR_SUCCESS && dn_status & 0x0400 != 0 && problem != 0 {
             properties.push(("Problem code".into(), problem.to_string()));
         }
         // Bus = first component of the instance id (PCI\..., USB\...).

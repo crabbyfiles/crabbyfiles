@@ -220,9 +220,15 @@ impl Device {
             hay.push_str(&field[..end].to_ascii_lowercase());
         }
         let mut hay = String::new();
+        // Search must not be a secret-confirmation oracle: the win
+        // serial segment and sensitive property values (which JSON
+        // redacts) are excluded from the haystack.
+        let redacted_id = crate::inventory::redact_win_field(&self.id, &self.id);
+        let redacted_name =
+            crate::inventory::redact_win_field(&self.id, &sanitize_untrusted(&self.name, 512));
         for field in [
-            self.id.as_str(),
-            self.name.as_str(),
+            redacted_id.as_str(),
+            redacted_name.as_str(),
             self.category.label(),
             self.status.label(),
             self.manufacturer.as_deref().unwrap_or(""),
@@ -237,7 +243,9 @@ impl Device {
                 break;
             }
             push_capped(&mut hay, k);
-            push_capped(&mut hay, v);
+            if !is_sensitive_property(k) {
+                push_capped(&mut hay, v);
+            }
         }
         q.split_whitespace().all(|tok| hay.contains(tok))
     }
@@ -473,6 +481,7 @@ pub fn parse_cpuinfo(text: &str) -> Vec<CpuInfo> {
     let mut seen: HashSet<&str> = HashSet::new();
     let mut seen_index: HashSet<u32> = HashSet::new();
     let mut index_ok = true;
+    let mut index_seen = false;
     for line in text.lines().take(262_144).chain(std::iter::once("")) {
         let line = line.trim_matches(|c| c == ' ' || c == '\t');
         if line.is_empty() {
@@ -481,6 +490,7 @@ pub fn parse_cpuinfo(text: &str) -> Vec<CpuInfo> {
                 // or a duplicate index, is not a second CPU that
                 // silently shares cpu:0's identity.
                 if index_ok
+                    && index_seen
                     && !c.model.is_empty()
                     && cpus.len() < 8192
                     && seen_index.insert(c.index)
@@ -490,6 +500,7 @@ pub fn parse_cpuinfo(text: &str) -> Vec<CpuInfo> {
             }
             seen.clear();
             index_ok = true;
+            index_seen = false;
             continue;
         }
         let Some((k, v)) = line.split_once(':') else {
@@ -506,10 +517,13 @@ pub fn parse_cpuinfo(text: &str) -> Vec<CpuInfo> {
         }
         let c = cur.get_or_insert_with(CpuInfo::default);
         match k {
-            "processor" => match canonical_u32(v) {
-                Some(i) => c.index = i,
-                None => index_ok = false,
-            },
+            "processor" => {
+                index_seen = true;
+                match canonical_u32(v) {
+                    Some(i) => c.index = i,
+                    None => index_ok = false,
+                }
+            }
             "model name" | "Model" | "Hardware" => {
                 if c.model.is_empty() {
                     c.model = sanitize_untrusted(v, 256);
@@ -611,12 +625,7 @@ fn read_trim(root: &Path, path: &Path) -> Option<String> {
     // device directory) must not redirect the read outside the
     // enumeration root. Real sysfs device dirs are symlinks into
     // /sys/devices, which is still under the /sys root.
-    let root = std::fs::canonicalize(root).ok()?;
-    let canon = std::fs::canonicalize(path).ok()?;
-    if !canon.starts_with(&root) {
-        return None;
-    }
-    read_bounded_text(&canon, 64 * 1024)
+    read_contained_text(root, path, 64 * 1024)
         .map(|s| sanitize_untrusted(s.trim().trim_matches('\0').trim(), 512))
         .filter(|s| !s.is_empty())
 }
@@ -629,7 +638,7 @@ fn list_sorted(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .map(|rd| {
             rd.filter_map(|e| e.ok())
-                .take(8192)
+                .take(65_536)
                 .filter_map(|e| {
                     // Non-UTF8 names are refused outright: a lossy
                     // name reused as a path component/id would point
@@ -652,15 +661,18 @@ fn list_sorted(dir: &Path) -> Vec<String> {
         .unwrap_or_default();
     names.sort();
     names.dedup();
+    // Cap after sorting so the retained set is deterministic, not
+    // readdir-order dependent.
+    names.truncate(8192);
     names
 }
 
 fn driver_of(device_dir: &Path) -> Option<String> {
     let target = std::fs::read_link(device_dir.join("driver")).ok()?;
-    target
-        .file_name()
-        .map(|n| sanitize_untrusted(&n.to_string_lossy(), 256))
-        .filter(|s| !s.is_empty())
+    // Refuse non-UTF8 / sanitize-changing names: a lossy name
+    // reused as a module path attributes another module's version.
+    let name = target.file_name()?.to_str()?;
+    (!name.is_empty() && sanitize_untrusted(name, 257) == name).then(|| name.to_string())
 }
 
 fn driver_version(sys: &Path, driver: &Option<String>) -> Option<String> {
@@ -773,7 +785,7 @@ fn enumerate_bluetooth(sys: &Path, out: &mut Vec<Device>) {
     }
 }
 fn enumerate_cpus(proc_: &Path, out: &mut Vec<Device>) {
-    let Some(text) = read_bounded_text(&proc_.join("cpuinfo"), 4 * 1024 * 1024) else {
+    let Some(text) = read_contained_text(proc_, &proc_.join("cpuinfo"), 4 * 1024 * 1024) else {
         return;
     };
     let cpus = parse_cpuinfo(&text);
@@ -1140,7 +1152,7 @@ fn enumerate_drm(sys: &Path, out: &mut Vec<Device>) {
 }
 
 fn enumerate_sound(sys: &Path, proc_: &Path, out: &mut Vec<Device>) {
-    if let Some(text) = read_bounded_text(&proc_.join("asound/cards"), 256 * 1024) {
+    if let Some(text) = read_contained_text(proc_, &proc_.join("asound/cards"), 256 * 1024) {
         let cards = parse_asound_cards(&text);
         if !cards.is_empty() {
             for (idx, name, driver) in cards {
@@ -1370,12 +1382,14 @@ impl Action {
 /// and confirmation checks). Err carries the human reason.
 pub fn can_perform(device: &Device, action: Action) -> Result<(), String> {
     match action {
-        Action::Enable if device.status != Status::Disabled => {
-            Err(format!("{} is not disabled", device.name))
-        }
-        Action::Disable if device.status == Status::Disabled => {
-            Err(format!("{} is already disabled", device.name))
-        }
+        Action::Enable if device.status != Status::Disabled => Err(format!(
+            "{} is not disabled",
+            sanitize_untrusted(&device.name, 256)
+        )),
+        Action::Disable if device.status == Status::Disabled => Err(format!(
+            "{} is already disabled",
+            sanitize_untrusted(&device.name, 256)
+        )),
         Action::Disable
             if matches!(
                 device.category,
@@ -1400,7 +1414,7 @@ pub fn can_perform(device: &Device, action: Action) -> Result<(), String> {
         }
         Action::Uninstall if !matches!(device.bus.as_str(), "pci" | "usb") => Err(format!(
             "uninstall is only supported for PCI/USB devices, not {} devices",
-            device.bus
+            sanitize_untrusted(&device.bus, 64)
         )),
         Action::Rescan => Err("rescan is a global action, not a per-device action".into()),
         _ => Ok(()),
@@ -1480,8 +1494,10 @@ impl From<ActionError> for crabby_agent_types::AgentError {
     fn from(e: ActionError) -> Self {
         use crabby_agent_types::AgentError as E;
         match e {
-            ActionError::NotFound(id) => E::NotFound {
-                path: std::path::PathBuf::from(id),
+            // A device id is not a filesystem path; never hand it
+            // downstream as one.
+            ActionError::NotFound(_id) => E::NotFound {
+                path: std::path::PathBuf::new(),
             },
             ActionError::PermissionDenied { needed, have } => E::PermissionDenied {
                 reason: format!("needs {}, actor has {}", needed.label(), have.label()),
@@ -1696,6 +1712,15 @@ fn linux_execute(device: Option<&Device>, action: Action) -> Result<String, Acti
                     device.id
                 ))
             })?;
+            // Identical-model swap at the same port: when either
+            // side reports a serial, both must agree exactly.
+            let sysfs_serial = read_trim(&base, &base.join("serial"));
+            if device.property("Serial") != sysfs_serial.as_deref() {
+                return Err(ActionError::Failed(format!(
+                    "refusing sysfs control write for {}: serial identity does not match the device now at this port",
+                    device.id
+                )));
+            }
         }
         _ => {}
     }
@@ -1733,20 +1758,28 @@ struct UndoRecord {
     device_name: Option<String>,
 }
 fn device_identity(d: &Device) -> String {
-    // Both vendor-id spellings (PCI "Vendor / device ID" and USB
-    // "Vendor / product ID") plus the sysfs path: a same-address
-    // PCI swap with a different vendor/device must not match.
-    format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}",
-        d.name,
-        d.bus,
-        d.location,
-        d.manufacturer.as_deref().unwrap_or(""),
-        d.driver.as_deref().unwrap_or(""),
+    // Length-prefixed stable identity fields (delimiter-joined
+    // fields collided across boundaries). Volatile fields
+    // (name/driver/manufacturer) are excluded: a refresh after
+    // disable unbinds the driver and must not void undo. Serial /
+    // MAC / unique-id properties are included so an identical-
+    // model swap does not match.
+    let fields = [
+        d.bus.as_str(),
+        d.location.as_str(),
         d.property("Vendor / device ID").unwrap_or(""),
         d.property("Vendor / product ID").unwrap_or(""),
-        d.sysfs_path.as_deref().unwrap_or("")
-    )
+        d.sysfs_path.as_deref().unwrap_or(""),
+        d.property("Serial").unwrap_or(""),
+        d.property("MAC address").unwrap_or(""),
+        d.property("Address").unwrap_or(""),
+        d.property("Unique ID").unwrap_or(""),
+    ];
+    let mut out = String::new();
+    for f in fields {
+        out.push_str(&format!("{}:{f};", f.len()));
+    }
+    out
 }
 
 pub struct DeviceManager {
@@ -1801,7 +1834,13 @@ impl DeviceManager {
         filter_devices(&self.devices, filter)
     }
     pub fn get_device(&self, id: &str) -> Option<&Device> {
-        self.devices.iter().find(|d| d.id == id)
+        // Ambiguous duplicate ids resolve to None, never an
+        // arbitrary first copy (same refusal as perform_action).
+        let mut hits = self.devices.iter().filter(|d| d.id == id);
+        match (hits.next(), hits.next()) {
+            (Some(d), None) => Some(d),
+            _ => None,
+        }
     }
     pub fn search(&self, query: &str) -> Vec<&Device> {
         self.devices.iter().filter(|d| d.matches(query)).collect()
@@ -1869,8 +1908,14 @@ impl DeviceManager {
             actor: cap_audit_field(actor),
             permission,
             action,
-            device_id: device_id.map(cap_audit_field),
-            device_name: device_name.map(cap_audit_field),
+            device_id: device_id
+                .map(|id| cap_audit_field(&crate::inventory::redact_win_field(id, id))),
+            device_name: device_name.map(|n| {
+                cap_audit_field(&crate::inventory::redact_win_field(
+                    device_id.unwrap_or(""),
+                    &cap_audit_field(n),
+                ))
+            }),
             result: result
                 .clone()
                 .map(|m| cap_audit_field(&m))
@@ -2172,11 +2217,29 @@ fn json_opt(v: &Option<String>) -> String {
 /// cannot slip past, while "PCI address" (a public bus address)
 /// stays visible — only an exact "address" key is sensitive.
 pub fn is_sensitive_property(key: &str) -> bool {
-    let mut norm = String::with_capacity(key.len());
-    for c in key.chars() {
+    // Bounded scan; fold fullwidth and common Cyrillic/Greek
+    // homoglyphs so "Ｓｅｒｉａｌ" / "Serіal" cannot slip past.
+    let mut norm = String::new();
+    for c in key.chars().take(256) {
         if is_untrusted_format_char(c) {
             continue;
         }
+        let c = match c {
+            '\u{ff21}'..='\u{ff3a}' => char::from_u32(c as u32 - 0xff21 + 0x61).unwrap_or(c),
+            '\u{ff41}'..='\u{ff5a}' => char::from_u32(c as u32 - 0xff41 + 0x61).unwrap_or(c),
+            '\u{ff10}'..='\u{ff19}' => char::from_u32(c as u32 - 0xff10 + 0x30).unwrap_or(c),
+            '\u{0456}' | '\u{0454}' => 'i',
+            '\u{0430}' | '\u{03b1}' => 'a',
+            '\u{0435}' => 'e',
+            '\u{043e}' | '\u{03bf}' => 'o',
+            '\u{0440}' => 'p',
+            '\u{0441}' => 'c',
+            '\u{0445}' => 'x',
+            '\u{0443}' => 'y',
+            '\u{0455}' => 's',
+            '\u{03c9}' => 'w',
+            other => other,
+        };
         if c.is_ascii_alphanumeric() {
             norm.push(c.to_ascii_lowercase());
         } else if !norm.ends_with(' ') && !norm.is_empty() {
@@ -2184,19 +2247,38 @@ pub fn is_sensitive_property(key: &str) -> bool {
         }
     }
     let norm = norm.trim();
-    if matches!(norm, "address" | "physical path" | "instance id") {
+    if matches!(
+        norm,
+        "address"
+            | "physical path"
+            | "instance id"
+            | "mac"
+            | "uuid"
+            | "guid"
+            | "s n"
+            | "asset tag"
+            | "service tag"
+            | "wwn"
+            | "imei"
+            | "eui 64"
+            | "bssid"
+    ) {
         return true;
     }
-    // Spaceless form catches zero-width/camel joins
-    // ("bluetoothaddress", "macaddress") the spaced form misses.
     let flat: String = norm.chars().filter(|c| *c != ' ').collect();
     flat.contains("serial")
         || flat.contains("macaddress")
         || flat.contains("uniqueid")
-        || flat.contains("hardwareuuid")
+        || flat.contains("uuid")
+        || flat.contains("guid")
         || flat.contains("provisioningudid")
         || flat.contains("bluetoothaddress")
+        || flat.contains("assettag")
+        || flat.contains("servicetag")
+        || flat.contains("instancepath")
+        || flat.contains("hardwareid")
         || flat == "physicalpath"
+        || flat == "sn"
 }
 
 pub fn device_to_json(d: &Device) -> String {
@@ -2219,7 +2301,7 @@ pub fn device_to_json(d: &Device) -> String {
             let v = if sensitive {
                 "[redacted]".to_string()
             } else {
-                sanitize_untrusted(v, 512)
+                crate::inventory::redact_win_field(&d.id, &sanitize_untrusted(v, 512))
             };
             Some(format!("\"{}\":\"{}\"", json_escape(&k), json_escape(&v)))
         })
@@ -2228,20 +2310,47 @@ pub fn device_to_json(d: &Device) -> String {
         "{{\"id\":\"{}\",\"name\":\"{}\",\"category\":\"{}\",\"status\":\"{}\",\
          \"manufacturer\":{},\"driver\":{},\"bus\":\"{}\",\"location\":\"{}\",\
          \"properties\":{{{}}}}}",
-        json_escape(&sanitize_untrusted(&d.id, 512)),
-        json_escape(&sanitize_untrusted(&d.name, 512)),
+        json_escape(&crate::inventory::redact_win_field(
+            &d.id,
+            &sanitize_untrusted(&d.id, 512),
+        )),
+        json_escape(&crate::inventory::redact_win_field(
+            &d.id,
+            &sanitize_untrusted(&d.name, 512),
+        )),
         d.category.label(),
         d.status.label(),
-        json_opt(&d.manufacturer),
-        json_opt(&d.driver),
+        json_opt(
+            &d.manufacturer
+                .as_deref()
+                .map(|m| crate::inventory::redact_win_field(&d.id, &sanitize_untrusted(m, 512))),
+        ),
+        json_opt(
+            &d.driver
+                .as_deref()
+                .map(|m| crate::inventory::redact_win_field(&d.id, &sanitize_untrusted(m, 512))),
+        ),
         json_escape(&sanitize_untrusted(&d.bus, 64)),
-        json_escape(&sanitize_untrusted(&d.location, 512)),
+        json_escape(&crate::inventory::redact_win_field(
+            &d.id,
+            &sanitize_untrusted(&d.location, 512),
+        )),
         props.join(",")
     )
 }
 
 pub fn devices_to_json(devices: &[&Device]) -> String {
-    let items: Vec<String> = devices.iter().map(|d| device_to_json(d)).collect();
+    let mut items: Vec<String> = devices
+        .iter()
+        .take(crate::inventory::EXPORT_MAX_ROWS)
+        .map(|d| device_to_json(d))
+        .collect();
+    if devices.len() > crate::inventory::EXPORT_MAX_ROWS {
+        items.push(format!(
+            "{{\"truncated\":true,\"omitted\":{}}}",
+            devices.len() - crate::inventory::EXPORT_MAX_ROWS
+        ));
+    }
     format!("[{}]", items.join(","))
 }
 
@@ -2439,7 +2548,10 @@ pub(crate) fn is_untrusted_format_char(c: char) -> bool {
 
 #[allow(dead_code)]
 pub(crate) fn sanitize_untrusted(text: &str, max_chars: usize) -> String {
+    // Bounded scan: a field of millions of format chars must not
+    // be walked whole to produce a capped string.
     text.chars()
+        .take(max_chars.saturating_mul(8).saturating_add(1024))
         .filter(|c| !is_untrusted_format_char(*c))
         .take(max_chars)
         .collect()
@@ -2519,6 +2631,36 @@ pub fn read_bounded_bytes(path: &std::path::Path, cap: usize) -> Option<Vec<u8>>
 
 pub fn read_bounded_text(path: &std::path::Path, cap: usize) -> Option<String> {
     read_bounded_bytes(path, cap).map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+/// Bounded read confined to `root`: canonical containment checked,
+/// then the canonical path is opened no-follow so a symlink swap
+/// after the check cannot redirect the read outside the root.
+pub fn read_contained_text(
+    root: &std::path::Path,
+    path: &std::path::Path,
+    cap: usize,
+) -> Option<String> {
+    use std::io::Read as _;
+    let root = std::fs::canonicalize(root).ok()?;
+    let canon = std::fs::canonicalize(path).ok()?;
+    if !canon.starts_with(&root) {
+        return None;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc_o_nofollow() | libc_o_nonblock());
+    }
+    let mut f = opts.open(&canon).ok()?;
+    if !f.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    f.by_ref().take(cap as u64).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 /// Output of a bounded subprocess run.
@@ -4065,5 +4207,68 @@ mod devmgr3_tests {
             .collect::<Vec<_>>()
             .join(" ");
         assert!(parse_args(["--search".to_string(), ok].into_iter()).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod devmgr4_tests {
+    use super::*;
+    fn dev(id: &str, name: &str) -> Device {
+        Device {
+            id: id.into(),
+            name: name.into(),
+            category: Category::Usb,
+            status: Status::Working,
+            manufacturer: Some("Acme".into()),
+            driver: Some("drv".into()),
+            bus: "usb".into(),
+            location: "Port 1".into(),
+            sysfs_path: None,
+            properties: vec![
+                ("Serial".into(), "SECRET123".into()),
+                ("MAC".into(), "AA:BB:CC:DD:EE:FF".into()),
+                ("Ｓｅｒｉａｌ".into(), "FULLWIDTH".into()),
+            ],
+        }
+    }
+    #[test]
+    fn search_and_json_do_not_leak_serials() {
+        let d = dev("win:USB\\VID_1\\SECRET123", "SECRET\u{200b}123");
+        assert!(!d.matches("SECRET123"));
+        assert!(!d.matches("AA:BB:CC:DD:EE:FF"));
+        let j = device_to_json(&d);
+        assert!(!j.contains("SECRET123"), "{j}");
+        assert!(!j.contains("AA:BB"), "{j}");
+        assert!(!j.contains("FULLWIDTH"), "{j}");
+        assert!(is_sensitive_property("MAC"));
+        assert!(is_sensitive_property("Asset tag"));
+        assert!(is_sensitive_property("Ｓｅｒｉａｌ"));
+        assert!(!is_sensitive_property("PCI address"));
+    }
+    #[test]
+    fn ambiguous_get_device_is_none_and_identity_stable() {
+        struct Noop;
+        impl ActionExecutor for Noop {
+            fn execute(&mut self, _d: Option<&Device>, _a: Action) -> Result<String, ActionError> {
+                Ok("ok".into())
+            }
+        }
+        let a = dev("usb:1-1", "A");
+        let mut b = dev("usb:1-1", "B");
+        let mgr = DeviceManager::with_devices(vec![a.clone(), b.clone()], Box::new(Noop));
+        assert!(mgr.get_device("usb:1-1").is_none());
+        // Driver unbind after disable must not change identity;
+        // a serial swap must.
+        b.driver = None;
+        b.name = "renamed".into();
+        assert_eq!(device_identity(&a), device_identity(&b));
+        b.properties[0].1 = "OTHER999".into();
+        assert_ne!(device_identity(&a), device_identity(&b));
+    }
+    #[test]
+    fn cpuinfo_without_processor_index_fabricates_nothing() {
+        let cpus = parse_cpuinfo("model name: X\n\nprocessor: 0\nmodel name: Y\n");
+        assert_eq!(cpus.len(), 1);
+        assert_eq!(cpus[0].model, "Y");
     }
 }

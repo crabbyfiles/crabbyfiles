@@ -163,6 +163,10 @@ struct DeviceSnapshot {
     bus: String,
     status: Status,
     driver: Option<String>,
+    category: crabby_devmgr::Category,
+    manufacturer: Option<String>,
+    sysfs_path: Option<String>,
+    serial: Option<String>,
 }
 
 impl DeviceSnapshot {
@@ -174,6 +178,10 @@ impl DeviceSnapshot {
             bus: d.bus.clone(),
             status: d.status,
             driver: d.driver.clone(),
+            category: d.category,
+            manufacturer: d.manufacturer.clone(),
+            sysfs_path: d.sysfs_path.clone(),
+            serial: d.property("Serial").map(str::to_string),
         }
     }
     fn matches(&self, d: &Device) -> bool {
@@ -237,6 +245,7 @@ fn confirm_decision(
 struct UndoTarget {
     id: Option<String>,
     name: String,
+    inverse: Option<Action>,
 }
 
 #[derive(Clone, Debug)]
@@ -745,13 +754,27 @@ impl App {
         // (inventory carries device ids/locations), no symlink following.
         // Exports *all* devices, ignoring the current filter; the
         // status line says so.
-        let Some(dir) = std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .filter(|p| p.is_absolute())
-        else {
-            self.set_status("Export failed: HOME is not an absolute path".into());
+        let Some(home) = std::env::var_os("HOME") else {
+            self.set_status("Export failed: HOME is not set".into());
             return;
         };
+        let dir = std::path::PathBuf::from(home);
+        if !dir.is_absolute() {
+            self.set_status("Export failed: HOME is not an absolute path".into());
+            return;
+        }
+        // Refuse a symlinked HOME component: create_new protects
+        // the filename, not the directory it lands in.
+        {
+            let mut cur = std::path::PathBuf::new();
+            for comp in dir.components() {
+                cur.push(comp);
+                if std::fs::symlink_metadata(&cur).is_ok_and(|md| md.file_type().is_symlink()) {
+                    self.set_status("Export failed: HOME contains a symlink".into());
+                    return;
+                }
+            }
+        }
         let count = self.mgr.devices().len();
         let body = export_csv(self.mgr.devices());
         let mut result: Result<(std::path::PathBuf, Option<String>), std::io::Error> = Err(
@@ -1031,6 +1054,7 @@ impl App {
         // armed confirmation must not confirm it sight-unseen.
         self.disarm_undo();
         let target = UndoTarget {
+            inverse: action.inverse(),
             id: device_id.clone(),
             name: device_id
                 .as_deref()
@@ -1059,6 +1083,9 @@ impl App {
         if let Ok(outcome) = &result {
             if outcome.undoable {
                 self.undo_targets.push(target);
+                if self.undo_targets.len() > 512 {
+                    self.undo_targets.drain(..self.undo_targets.len() - 512);
+                }
             }
         }
         // Reflect the new hardware state honestly, then reconcile
@@ -1069,6 +1096,7 @@ impl App {
     }
     fn undo(&mut self) {
         let target = self.undo_targets.last().cloned().unwrap_or(UndoTarget {
+            inverse: None,
             id: self.selected.clone(),
             name: self
                 .selected_device()
@@ -1092,12 +1120,16 @@ impl App {
                 // this warning belongs to.
                 self.status = sanitize_terminal(
                     &format!(
-                        "{}Undo would disable {} ({}). Press Ctrl+Z again within {} seconds to confirm.",
+                        "{}Undo would perform {} on {} ({}). Press Ctrl+Z again within {} seconds to confirm.",
                         if expired {
                             "Undo confirmation expired or target changed. "
                         } else {
                             ""
                         },
+                        target
+                            .inverse
+                            .map(|a| a.label())
+                            .unwrap_or("the inverse action"),
                         target.name,
                         target.id.as_deref().unwrap_or("global"),
                         UNDO_ARM_TTL.as_secs()
@@ -2191,6 +2223,13 @@ fn theme_from(choice: ThemeChoice) -> Theme {
     }
 }
 
+fn print_stdout(text: &str) {
+    use std::io::Write as _;
+    let mut out = std::io::stdout().lock();
+    // Broken pipe (head -1) is a quiet exit, not a panic.
+    let _ = out.write_all(text.as_bytes());
+}
+
 fn print_once(args: &Args) {
     let mgr = DeviceManager::system();
     let filter = DeviceFilter {
@@ -2205,22 +2244,19 @@ fn print_once(args: &Args) {
         .collect();
     if let Some(kind) = &args.export {
         let owned: Vec<Device> = vis.iter().map(|d| (*d).clone()).collect();
-        print!(
-            "{}",
-            if kind == "csv" {
-                export_csv(&owned)
-            } else {
-                export_text(&owned)
-            }
-        );
+        print_stdout(&if kind == "csv" {
+            export_csv(&owned)
+        } else {
+            export_text(&owned)
+        });
         return;
     }
     if args.json {
-        println!("{}", devices_to_json(&vis));
+        print_stdout(&format!("{}\n", devices_to_json(&vis)));
         return;
     }
-    println!(
-        "Crabby Device Manager — {} devices ({} shown). {}",
+    let mut out = format!(
+        "Crabby Device Manager — {} devices ({} shown). {}\n",
         mgr.devices().len(),
         vis.len(),
         platform_note()
@@ -2229,10 +2265,12 @@ fn print_once(args: &Args) {
     for dev in &vis {
         if current != Some(dev.category) {
             current = Some(dev.category);
-            println!("\n{}", dev.category.label());
+            out.push_str(&format!("\n{}\n", dev.category.label()));
         }
-        println!("{}", once_line(dev));
+        out.push_str(&once_line(dev));
+        out.push('\n');
     }
+    print_stdout(&out);
 }
 
 fn render_png(app: &App, text: &Text, path: &str) {
@@ -2284,7 +2322,7 @@ fn main() {
     };
     match &resolved.mode {
         Mode::Help => {
-            print!("{HELP}");
+            print_stdout(HELP);
             return;
         }
         Mode::Once => {
@@ -2712,6 +2750,7 @@ mod resume1_tests {
     fn undo_decision_arm_rearm_execute() {
         let now = Instant::now();
         let target = UndoTarget {
+            inverse: Some(Action::Disable),
             id: Some("pci:1".into()),
             name: "NIC".into(),
         };
@@ -2731,6 +2770,7 @@ mod resume1_tests {
         );
         // arm aimed at another target re-arms
         let other = UndoTarget {
+            inverse: Some(Action::Disable),
             id: Some("pci:2".into()),
             name: "GPU".into(),
         };

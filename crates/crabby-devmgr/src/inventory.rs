@@ -112,6 +112,11 @@ fn device_changes(prev: &Device, d: &Device) -> Vec<String> {
         for (k, v) in d.properties.iter().take(1024) {
             m.entry(k.as_str()).or_default().push(v.as_str());
         }
+        if d.properties.len() > 1024 {
+            m.entry("\u{0}properties-truncated")
+                .or_default()
+                .push("yes");
+        }
         for vs in m.values_mut() {
             vs.sort();
         }
@@ -126,12 +131,14 @@ fn device_changes(prev: &Device, d: &Device) -> Vec<String> {
         if a != b {
             let show = |vs: Option<&Vec<&str>>| match vs {
                 None => "(none)".to_string(),
-                Some(vs) => vs
-                    .iter()
-                    .take(4)
-                    .map(|v| clean(v))
-                    .collect::<Vec<_>>()
-                    .join(", "),
+                Some(_) if crate::is_sensitive_property(key) => "[redacted]".to_string(),
+                Some(vs) => {
+                    let mut shown: Vec<String> = vs.iter().take(4).map(|v| clean(v)).collect();
+                    if vs.len() > 4 {
+                        shown.push(format!("(+{} more)", vs.len() - 4));
+                    }
+                    shown.join(", ")
+                }
             };
             changes.push(format!(
                 "property {}: {} -> {}",
@@ -161,7 +168,13 @@ pub fn diff_inventories(before: &[Device], after: &[Device]) -> InventoryDiff {
     for d in after {
         new.entry(d.id.as_str()).or_default().push(d);
     }
-    let label = |d: &Device| format!("{} ({})", clean(&d.name), clean(&d.id));
+    let label = |d: &Device| {
+        format!(
+            "{} ({})",
+            clean(&redact_win_field(&d.id, &clean(&d.name))),
+            clean(&redact_win_field(&d.id, &d.id))
+        )
+    };
     let mut diff = InventoryDiff::default();
     for (id, copies) in &new {
         match old.get(id) {
@@ -188,8 +201,8 @@ pub fn diff_inventories(before: &[Device], after: &[Device]) -> InventoryDiff {
                     diff.unchanged += copies.len();
                 } else {
                     diff.changed.push(DeviceChange {
-                        id: clean(&copies[0].id),
-                        name: clean(&copies[0].name),
+                        id: clean(&redact_win_field(&copies[0].id, &copies[0].id)),
+                        name: clean(&redact_win_field(&copies[0].id, &clean(&copies[0].name))),
                         changes,
                     });
                 }
@@ -230,12 +243,29 @@ fn normalize(s: &str) -> String {
 /// Normalize a sysfs path: trim + drop trailing slashes (case is
 /// significant on sysfs, so it is kept).
 fn normalize_path(s: &str) -> String {
-    let t = crate::sanitize_untrusted(s, 512);
-    let t = t.trim();
-    if t.len() > 1 {
-        t.trim_end_matches('/').to_string()
+    // Lexically resolve `.`/`..`/duplicate separators so alias
+    // spellings of one sysfs node group together; an overlong or
+    // sanitize-changing path carries no identity (empty).
+    if s.chars().count() > 1024 || crate::sanitize_untrusted(s, 1025) != s {
+        return String::new();
+    }
+    let t = s.trim();
+    let absolute = t.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in t.split('/') {
+        match comp {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            c => parts.push(c),
+        }
+    }
+    let joined = parts.join("/");
+    if absolute {
+        format!("/{joined}")
     } else {
-        t.to_string()
+        joined
     }
 }
 
@@ -247,18 +277,20 @@ fn normalize_path(s: &str) -> String {
 /// and empty name/bus rows carry no identity to compare.
 pub fn find_duplicates(devices: &[Device]) -> Vec<DuplicateGroup> {
     let mut out: Vec<DuplicateGroup> = Vec::new();
-    let mut by_id: BTreeMap<String, usize> = BTreeMap::new();
+    // Exact ids only: case/control/truncation variants are
+    // different identities to every action path, so grouping them
+    // here would flag distinct devices (and hide which records).
+    let mut by_id: BTreeMap<&str, usize> = BTreeMap::new();
     for d in devices {
-        let id = normalize(&d.id);
-        if !id.is_empty() {
-            *by_id.entry(id).or_default() += 1;
+        if !d.id.is_empty() {
+            *by_id.entry(d.id.as_str()).or_default() += 1;
         }
     }
     for (id, n) in by_id {
         if n > 1 {
             out.push(DuplicateGroup {
-                reason: format!("device id {} enumerated {n} times", clean(&id)),
-                device_ids: vec![id],
+                reason: format!("device id {} enumerated {n} times", clean(id)),
+                device_ids: vec![clean(&redact_win_field(id, id))],
             });
         }
     }
@@ -267,7 +299,10 @@ pub fn find_duplicates(devices: &[Device]) -> Vec<DuplicateGroup> {
         if let Some(p) = d.sysfs_path.as_deref() {
             let p = normalize_path(p);
             if !p.is_empty() {
-                by_path.entry(p).or_default().push(d.id.clone());
+                by_path
+                    .entry(p)
+                    .or_default()
+                    .push(clean(&redact_win_field(&d.id, &d.id)));
             }
         }
     }
@@ -306,7 +341,7 @@ pub fn find_duplicates(devices: &[Device]) -> Vec<DuplicateGroup> {
                     .unwrap_or_default(),
             ))
             .or_default()
-            .push(d.id.clone());
+            .push(clean(&redact_win_field(&d.id, &d.id)));
     }
     for ((name, category, bus, location, _path), ids) in by_name {
         let mut unique = ids;
@@ -521,8 +556,11 @@ pub fn stale_drivers(
             };
             let age = today_epoch_days.saturating_sub(days);
             Some(DriverAge {
-                device_id: d.id.clone(),
-                driver: d.driver.clone(),
+                device_id: clean(&redact_win_field(&d.id, &d.id)),
+                driver: d
+                    .driver
+                    .as_deref()
+                    .map(|v| clean(&redact_win_field(&d.id, v))),
                 age_days: age,
                 // A negative threshold is a broken policy, not
                 // "everything is stale": nothing is judged stale.
@@ -749,7 +787,13 @@ pub fn problem_code_devices(devices: &[Device]) -> Vec<(String, u32, Option<Prob
             // reported_problem_code refuses, and reject its
             // "Code 28"/hex spellings.
             let code = crate::problem::reported_problem_code(d)?;
-            (code != 0).then(|| (d.id.clone(), code, problem_code(code)))
+            (code != 0).then(|| {
+                (
+                    clean(&redact_win_field(&d.id, &d.id)),
+                    code,
+                    problem_code(code),
+                )
+            })
         })
         .collect();
     out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -781,8 +825,26 @@ pub(crate) fn export_field(s: &str) -> String {
 /// backslash; the whole remainder when there is none).
 pub(crate) fn win_serial_segment(id: &str) -> Option<&str> {
     let rest = id.strip_prefix("win:")?;
-    let seg = rest.rsplit('\\').next().unwrap_or(rest);
-    (!seg.is_empty()).then_some(seg)
+    // Last non-empty segment: a trailing backslash must not make
+    // the serial invisible to redaction.
+    rest.rsplit('\\').find(|seg| !seg.is_empty())
+}
+
+/// Case-insensitive substring replacement (ASCII fold; serials are
+/// ASCII in practice, and a case variant must not leak).
+fn replace_ci(field: &str, needle: &str) -> String {
+    let (hay, ndl) = (field.to_ascii_lowercase(), needle.to_ascii_lowercase());
+    let mut out = String::with_capacity(field.len());
+    let mut rest = field;
+    let mut rest_lower = hay.as_str();
+    while let Some(pos) = rest_lower.find(&ndl) {
+        out.push_str(&rest[..pos]);
+        out.push_str("[redacted]");
+        rest = &rest[pos + needle.len()..];
+        rest_lower = &rest_lower[pos + needle.len()..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Redact the win: instance serial from an exported id/name/field:
@@ -794,18 +856,40 @@ pub(crate) fn redact_win_field(device_id: &str, field: &str) -> String {
         return field.to_string();
     };
     if field == device_id {
-        return match field.rfind('\\') {
-            Some(i) => format!("{}\\[redacted]", &field[..i]),
+        let trimmed = field.trim_end_matches('\\');
+        return match trimmed.rfind('\\') {
+            Some(i) => format!("{}\\[redacted]", &trimmed[..i]),
             None => "win:[redacted]".into(),
         };
     }
-    if seg.len() >= 4 && field.contains(seg) {
-        field.replace(seg, "[redacted]")
-    } else if field == seg {
-        "[redacted]".into()
-    } else {
-        field.to_string()
+    if field.eq_ignore_ascii_case(seg) {
+        return "[redacted]".into();
     }
+    if seg.len() >= 4 {
+        return replace_ci(field, seg);
+    }
+    // Short serials: redact only as a standalone token, so a
+    // 2-3 char segment does not mangle unrelated words.
+    let mut out = String::with_capacity(field.len());
+    let mut token = String::new();
+    let flush = |token: &mut String, out: &mut String| {
+        if token.eq_ignore_ascii_case(seg) {
+            out.push_str("[redacted]");
+        } else {
+            out.push_str(token);
+        }
+        token.clear();
+    };
+    for c in field.chars() {
+        if c.is_ascii_alphanumeric() {
+            token.push(c);
+        } else {
+            flush(&mut token, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut token, &mut out);
+    out
 }
 
 fn csv_cell(s: &str) -> String {
@@ -877,7 +961,7 @@ fn json_escape(s: &str) -> String {
 pub fn export_inventory_csv(devices: &[Device]) -> String {
     let mut out = String::from("id,name,category,status,manufacturer,driver,bus,location\n");
     for d in devices.iter().take(EXPORT_MAX_ROWS) {
-        let f = |v: &str| csv_cell(&redact_win_field(&d.id, v));
+        let f = |v: &str| csv_cell(&redact_win_field(&d.id, &export_field(v)));
         out.push_str(&format!(
             "{},{},{},{},{},{},{},{}\n",
             f(&d.id),
@@ -904,7 +988,7 @@ pub fn export_inventory_json(devices: &[Device]) -> String {
     let capped: Vec<&Device> = devices.iter().take(EXPORT_MAX_ROWS).collect();
     let truncated = devices.len() > EXPORT_MAX_ROWS;
     for (i, d) in capped.iter().enumerate() {
-        let f = |v: &str| json_escape(&export_field(&redact_win_field(&d.id, v)));
+        let f = |v: &str| json_escape(&redact_win_field(&d.id, &export_field(v)));
         out.push_str(&format!(
             "  {{\"id\": \"{}\", \"name\": \"{}\", \"category\": \"{}\", \"status\": \"{}\", \"manufacturer\": {}, \"driver\": {}, \"bus\": \"{}\"}}{}\n",
             f(&d.id),
@@ -1419,5 +1503,45 @@ mod resume2_tests {
                 "code {code}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod devmgr4_tests {
+    use super::*;
+    fn dev(id: &str, name: &str) -> Device {
+        Device {
+            id: id.into(),
+            name: name.into(),
+            category: Category::Usb,
+            status: Status::Working,
+            manufacturer: None,
+            driver: None,
+            bus: "usb".into(),
+            location: "Port secret123".into(),
+            sysfs_path: None,
+            properties: vec![],
+        }
+    }
+    #[test]
+    fn redaction_survives_format_chars_case_and_trailing_slash() {
+        let d = dev("win:USB\\VID\\SECRET123\\", "SECRET\u{200b}123");
+        let csv = export_inventory_csv(&[d.clone()]);
+        assert!(!csv.contains("SECRET123"), "{csv}");
+        assert!(!csv.to_ascii_lowercase().contains("secret123"), "{csv}");
+        let json = export_inventory_json(&[d]);
+        assert!(!json.to_ascii_lowercase().contains("secret123"), "{json}");
+        assert_eq!(
+            redact_win_field("win:A\\B\\A1B", "Port A1B here"),
+            "Port [redacted] here"
+        );
+    }
+    #[test]
+    fn duplicate_ids_are_exact() {
+        let groups = find_duplicates(&[dev("pci:ABC", "x"), dev("pci:abc", "y")]);
+        assert!(
+            groups.iter().all(|g| !g.reason.contains("enumerated")),
+            "{groups:?}"
+        );
     }
 }

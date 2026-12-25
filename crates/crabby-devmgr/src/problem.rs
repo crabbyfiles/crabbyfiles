@@ -791,7 +791,7 @@ fn property_ci<'a>(d: &'a Device, keys: &[&str]) -> Option<&'a str> {
     // "Error code" must not be silently shadowed by "Problem
     // code", nor a conflicting Signature by Driver signed.
     let mut found: Option<&str> = None;
-    for (k, v) in &d.properties {
+    for (k, v) in d.properties.iter().take(1024) {
         if keys.iter().any(|want| k.eq_ignore_ascii_case(want)) {
             match found {
                 None => found = Some(v.as_str()),
@@ -803,7 +803,20 @@ fn property_ci<'a>(d: &'a Device, keys: &[&str]) -> Option<&'a str> {
     found
 }
 
+fn clean_id(d: &Device) -> String {
+    crate::sanitize_untrusted(
+        &crate::inventory::redact_win_field(&d.id, &crate::sanitize_untrusted(&d.id, 512)),
+        512,
+    )
+}
+fn clean_name(d: &Device) -> String {
+    crate::inventory::redact_win_field(&d.id, &crate::sanitize_untrusted(&d.name, 256))
+}
+
 fn truthy(s: &str) -> Option<bool> {
+    if s.len() > 64 {
+        return None;
+    }
     // Exact value only (case-insensitive): padded/NBSP/format
     // spellings are not enumeration's boolean (proof168).
     match s.to_ascii_lowercase().as_str() {
@@ -930,11 +943,14 @@ fn inferred_code_from_text(d: &Device) -> Option<u32> {
         Some(10)
     } else if hay.contains("reported problems") || hay.contains("stopped by") {
         Some(43)
-    } else if hay.contains("not connected") || hay.contains("phantom") {
+    } else if hay.contains("not connected") || hay.contains("phantom device") {
         Some(45)
     } else if hay.contains("blocked from starting") || hay.contains("driver blocked") {
         Some(48)
-    } else if hay.contains("signature") && (hay.contains("unsigned") || hay.contains("verify")) {
+    } else if hay
+        .lines()
+        .any(|l| l.contains("signature") && (l.contains("unsigned") || l.contains("verify")))
+    {
         Some(52)
     } else if hay.contains("disabled in firmware") || hay.contains("disabled in bios") {
         Some(29)
@@ -975,8 +991,8 @@ fn assessment_from_code(
         ),
     };
     ProblemAssessment {
-        device_id: d.id.clone(),
-        device_name: d.name.clone(),
+        device_id: clean_id(d),
+        device_name: clean_name(d),
         source,
         code: Some(code),
         severity: lookup.severity(),
@@ -1008,7 +1024,7 @@ fn problem_evidence_ambiguous(d: &Device) -> bool {
 pub fn assess_device(d: &Device) -> ProblemAssessment {
     if problem_evidence_ambiguous(d) {
         return ProblemAssessment {
-            device_id: d.id.clone(), device_name: d.name.clone(),
+            device_id: clean_id(d), device_name: clean_name(d),
             source: AssessmentSource::Reported, code: None,
             severity: Severity::Warning,
             headline: "Conflicting problem codes reported".into(),
@@ -1019,7 +1035,7 @@ pub fn assess_device(d: &Device) -> ProblemAssessment {
     if let Some(code) = reported_problem_code(d) {
         if code == 0 && d.status != Status::Working {
             return ProblemAssessment {
-                device_id: d.id.clone(), device_name: d.name.clone(),
+                device_id: clean_id(d), device_name: clean_name(d),
                 source: AssessmentSource::Reported, code: Some(0),
                 severity: Severity::Warning,
                 headline: "Problem code 0 conflicts with device status".into(),
@@ -1029,8 +1045,8 @@ pub fn assess_device(d: &Device) -> ProblemAssessment {
         }
         if code == 0 {
             return ProblemAssessment {
-                device_id: d.id.clone(),
-                device_name: d.name.clone(),
+                device_id: clean_id(d),
+                device_name: clean_name(d),
                 source: AssessmentSource::Reported,
                 code: Some(0),
                 severity: Severity::Ok,
@@ -1045,6 +1061,14 @@ pub fn assess_device(d: &Device) -> ProblemAssessment {
             code,
             "Enumeration reported this problem code.",
         );
+        if d.status == Status::NoDriver && a.severity < Severity::Warning {
+            a.severity = Severity::Warning;
+            a.explanation = format!(
+                "{} Status is also {}; the missing-driver state is not hidden by the code's lower severity.",
+                a.explanation,
+                d.status.label()
+            );
+        }
         if d.status == Status::Working {
             // A non-zero problem code on a working device is a
             // contradiction: neither "working properly" nor the
@@ -1066,9 +1090,19 @@ pub fn assess_device(d: &Device) -> ProblemAssessment {
             14,
             "Device is working but its properties say a restart is required.",
         ),
+        Status::Working if !driver_not_applicable(d) && d.driver.is_none() => ProblemAssessment {
+            device_id: clean_id(d),
+            device_name: clean_name(d),
+            source: AssessmentSource::None,
+            code: None,
+            severity: Severity::Info,
+            headline: "Working, but driver evidence is missing".into(),
+            explanation: "Working; no bound driver was reported, so this is not an unqualified working verdict.".into(),
+            remediation: vec!["Refresh enumeration and check the OS device properties.".into()],
+        },
         Status::Working => ProblemAssessment {
-            device_id: d.id.clone(),
-            device_name: d.name.clone(),
+            device_id: clean_id(d),
+            device_name: clean_name(d),
             source: AssessmentSource::None,
             code: None,
             severity: Severity::Ok,
@@ -1079,6 +1113,16 @@ pub fn assess_device(d: &Device) -> ProblemAssessment {
                 "Working; no problem code was reported or inferred. This says nothing about whether a newer driver exists.".into()
             },
             remediation: vec!["No action needed.".into()],
+        },
+        Status::NoDriver if driver_not_applicable(d) => ProblemAssessment {
+            device_id: clean_id(d),
+            device_name: clean_name(d),
+            source: AssessmentSource::None,
+            code: None,
+            severity: Severity::Info,
+            headline: "No driver needed; status is inconsistent".into(),
+            explanation: "This device class runs without a loadable driver, so the no-driver status is an enumeration artifact, not a driver-install prompt.".into(),
+            remediation: vec!["No driver action is needed.".into()],
         },
         Status::NoDriver => assessment_from_code(
             d,
@@ -1125,8 +1169,8 @@ pub fn assess_device(d: &Device) -> ProblemAssessment {
                 );
             }
             ProblemAssessment {
-                device_id: d.id.clone(),
-                device_name: d.name.clone(),
+                device_id: clean_id(d),
+                device_name: clean_name(d),
                 source: AssessmentSource::Inferred,
                 code: None,
                 severity: Severity::Warning,
@@ -1363,6 +1407,9 @@ impl DriverDate {
     /// driver-date spelling), or `D Mon YYYY` / `Mon D, YYYY`.
     /// Ambiguous or invalid dates are `None`.
     pub fn parse(raw: &str) -> Option<DriverDate> {
+        if raw.len() > 128 {
+            return None;
+        }
         // ASCII padding only: Unicode trim/split would silently
         // repair NBSP/format-padded spellings enumeration never
         // emits, and format chars anywhere refuse the value
@@ -1997,18 +2044,34 @@ pub struct DuplicateGroup {
 }
 
 fn normalize_key(s: &str) -> String {
-    s.split_whitespace()
+    crate::sanitize_untrusted(s, 512)
+        .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .to_ascii_lowercase()
 }
 
 fn normalize_path(s: &str) -> String {
+    if s.chars().count() > 1024 || crate::sanitize_untrusted(s, 1025) != s {
+        return String::new();
+    }
     let t = s.trim();
-    if t.len() > 1 {
-        t.trim_end_matches('/').to_string()
+    let absolute = t.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in t.split('/') {
+        match comp {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            c => parts.push(c),
+        }
+    }
+    let joined = parts.join("/");
+    if absolute {
+        format!("/{joined}")
     } else {
-        t.to_string()
+        joined
     }
 }
 
@@ -2028,9 +2091,9 @@ pub fn find_duplicates(devices: &[Device]) -> Vec<DuplicateGroup> {
         }
         groups.push(DuplicateGroup {
             reason,
-            key,
-            device_ids: indices.iter().map(|i| devices[*i].id.clone()).collect(),
-            device_names: indices.iter().map(|i| devices[*i].name.clone()).collect(),
+            key: crate::sanitize_untrusted(&key, 512),
+            device_ids: indices.iter().map(|i| clean_id(&devices[*i])).collect(),
+            device_names: indices.iter().map(|i| clean_name(&devices[*i])).collect(),
             statuses: indices.iter().map(|i| devices[*i].status).collect(),
             device_indices: indices,
             severity,
@@ -2053,7 +2116,13 @@ pub fn find_duplicates(devices: &[Device]) -> Vec<DuplicateGroup> {
             }
         }
         let location = normalize_key(&d.location);
-        if !d.bus.trim().is_empty() && !location.is_empty() && location != "unknown" {
+        if !d.bus.trim().is_empty()
+            && !location.is_empty()
+            && !matches!(
+                location.as_str(),
+                "unknown" | "unknown location" | "n/a" | "-" | "none"
+            )
+        {
             by_bus_location
                 .entry(format!("{}|{}", normalize_key(&d.bus), location))
                 .or_default()
@@ -2188,10 +2257,10 @@ pub fn remediation_plan(devices: &[Device]) -> RemediationPlan {
         if let Some(kind) = kind_for_assessment(&a) {
             steps.push(PlanStep {
                 kind,
-                device_id: Some(d.id.clone()),
-                device_name: Some(d.name.clone()),
+                device_id: Some(clean_id(d)),
+                device_name: Some(clean_name(d)),
                 severity: a.severity,
-                title: format!("{}: {}", kind.label(), d.name),
+                title: format!("{}: {}", kind.label(), clean_name(d)),
                 detail: format!(
                     "{} {}",
                     a.headline,
@@ -2210,10 +2279,10 @@ pub fn remediation_plan(devices: &[Device]) -> RemediationPlan {
         {
             steps.push(PlanStep {
                 kind: RemediationKind::RestartRequired,
-                device_id: Some(d.id.clone()),
-                device_name: Some(d.name.clone()),
+                device_id: Some(clean_id(d)),
+                device_name: Some(clean_name(d)),
                 severity: Severity::Warning,
-                title: format!("Restart required: {}", d.name),
+                title: format!("Restart required: {}", clean_name(d)),
                 detail: "Device properties say a restart is required before it can work properly (code-14-like, inferred).".into(),
                 code: Some(14),
                 source: AssessmentSource::Inferred,
