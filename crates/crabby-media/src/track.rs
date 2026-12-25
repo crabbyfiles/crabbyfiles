@@ -43296,4 +43296,158 @@ mod proof223b_tests {
             "PNG eXIf FocalLength lens specification agreement cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof310_png_exif_aperture_value_max_aperture_agreement() {
+        // ApertureValue states the lens aperture the
+        // image was shot at and MaxApertureValue the
+        // smallest F-number of the lens, both in APEX
+        // units (Av = 2*log2(F-number), so a wider
+        // aperture states a smaller value). A stated
+        // ApertureValue below a stated
+        // MaxApertureValue therefore states shooting
+        // wider than the widest aperture the lens the
+        // other tag describes can reach. Either
+        // alone, equal (wide open), above (stopped
+        // down), and beside a zero (unknown) value,
+        // they state as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let rats = |values: &[(u32, u32)]| {
+            let mut bytes = Vec::new();
+            for (num, den) in values {
+                bytes.extend_from_slice(&num.to_le_bytes());
+                bytes.extend_from_slice(&den.to_le_bytes());
+            }
+            bytes
+        };
+        // IFD0 states only the Exif pointer (at 26);
+        // the Exif entries state in tag order
+        // (ApertureValue, then MaxApertureValue),
+        // their rational values external after the
+        // Exif IFD.
+        let exif = |aperture: Option<(u32, u32)>, widest: Option<(u32, u32)>| {
+            let mut stated: Vec<(u16, Vec<u8>)> = Vec::new();
+            if let Some(aperture) = aperture {
+                stated.push((0x9202, rats(&[aperture])));
+            }
+            if let Some(widest) = widest {
+                stated.push((0x9205, rats(&[widest])));
+            }
+            let mut offset = 26 + 2 + 12 * stated.len() + 4;
+            let mut built = Vec::new();
+            let mut external = Vec::new();
+            for (tag, bytes) in &stated {
+                built.push(entry(*tag, 5, 1, (offset as u32).to_le_bytes()));
+                offset += bytes.len();
+                external.extend_from_slice(bytes);
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&1u16.to_le_bytes());
+            d.extend_from_slice(&entry(0x8769, 4, 1, 26u32.to_le_bytes()));
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&(built.len() as u16).to_le_bytes());
+            for e in &built {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&external);
+            rgb(d)
+        };
+        for (png, label) in [
+            (exif(Some((5, 1)), None), "pin: ApertureValue alone"),
+            (exif(None, Some((3, 1))), "pin: MaxApertureValue alone"),
+            (
+                exif(Some((3, 1)), Some((3, 1))),
+                "pin: ApertureValue wide open at maximum",
+            ),
+            (
+                exif(Some((6, 1)), Some((3, 1))),
+                "pin: ApertureValue stopped down from maximum",
+            ),
+            (
+                exif(Some((59, 10)), Some((29, 10))),
+                "pin: ApertureValue fractional above maximum",
+            ),
+            (
+                exif(Some((301, 100)), Some((3, 1))),
+                "pin: ApertureValue just above maximum",
+            ),
+            (
+                exif(Some((0, 1)), Some((3, 1))),
+                "pin: ApertureValue zero beside maximum",
+            ),
+            (
+                exif(Some((2, 1)), Some((0, 1))),
+                "pin: ApertureValue beside zero maximum",
+            ),
+            (
+                exif(Some((0, 1)), Some((0, 1))),
+                "pin: ApertureValue and maximum both zero",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (
+                exif(Some((2, 1)), Some((3, 1))),
+                "ApertureValue wider than maximum",
+            ),
+            (
+                exif(Some((299, 100)), Some((3, 1))),
+                "ApertureValue just wider than maximum",
+            ),
+            (
+                exif(Some((29, 10)), Some((3, 1))),
+                "ApertureValue fractional wider than maximum",
+            ),
+            (
+                exif(Some((1, 1)), Some((5, 1))),
+                "ApertureValue far wider than maximum",
+            ),
+            (
+                exif(Some((u32::MAX, u32::MAX)), Some((3, 1))),
+                "ApertureValue unit wider than maximum",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf ApertureValue max aperture agreement cases wrong: {bad:?}"
+        );
+    }
 }
