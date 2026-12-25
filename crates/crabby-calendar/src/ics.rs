@@ -724,6 +724,10 @@ pub fn parse_rrule(value: &str, line: usize) -> Result<RecurrenceRule, IcsError>
             }
         }
     }
+    // Dedup BYxxx lists: duplicates carry no semantics, and an
+    // uncapped duplicate list (BYMONTH=1,1,... from a 4 MiB
+    // line) makes expansion's linear contains scans quadratic.
+    // Domain sizes bound the deduped lists (<=366 entries).
     // RFC 5545 §3.3.10: BYYEARDAY MUST NOT be specified when
     // FREQ is not YEARLY. Reject rather than guessing an
     // expansion the RFC does not define.
@@ -920,9 +924,12 @@ struct DecodedTime {
 }
 
 /// `VTIMEZONE` definitions by TZID, from the document pre-scan.
-type TzDefinitions = HashMap<String, VTimeZone>;
+type TzDefinitions = HashMap<String, std::sync::Arc<VTimeZone>>;
 
-fn lookup_definition<'a>(definitions: &'a TzDefinitions, tzid: &str) -> Option<&'a VTimeZone> {
+fn lookup_definition<'a>(
+    definitions: &'a TzDefinitions,
+    tzid: &str,
+) -> Option<&'a std::sync::Arc<VTimeZone>> {
     // A leading '/' marks a globally-defined TZID (RFC 5545
     // §3.2.19); the definition itself usually omits it.
     definitions
@@ -940,7 +947,7 @@ fn zone_for_tzid(
     warnings: &mut Vec<String>,
 ) -> TimeZone {
     if let Some(definition) = lookup_definition(definitions, tzid) {
-        return TimeZone::vtimezone_defined(definition.clone());
+        return TimeZone::vtimezone_shared(definition.clone());
     }
     // A leading '/' is the RFC 5545 section 3.2.19 globally-defined
     // marker: `/America/New_York` names the same zone as the bare
@@ -1110,7 +1117,15 @@ fn build_observance(
     let mut observance = Observance::new(kind, dtstart, offsets[0], offsets[1]);
     for p in props.iter().filter(|p| p.name == "TZNAME") {
         let name = unescape_text(p.value.trim());
-        if !name.is_empty() && !observance.names.contains(&name) && observance.names.len() < 16 {
+        if name.len() > 256 {
+            warnings.push(format!(
+                "line {}: {label} TZNAME over 256 bytes; skipped",
+                p.line
+            ));
+        } else if !name.is_empty()
+            && !observance.names.contains(&name)
+            && observance.names.len() < 16
+        {
             observance.names.push(name);
         }
     }
@@ -1125,18 +1140,35 @@ fn build_observance(
     if let Some(rrule) = rrules.first() {
         match parse_rrule(&rrule.value, rrule.line) {
             Ok(rule) => {
-                if rrule.value.to_ascii_uppercase().contains("UNTIL=")
-                    && rrule
-                        .value
-                        .split(';')
-                        .any(|part| part.trim().to_ascii_uppercase().ends_with('Z'))
-                {
+                // Observance onsets are civil transitions (a few
+                // per year at most). A sub-daily RRULE would make
+                // every offset query expand up to the recurrence
+                // cap per observance, so refuse it by name and
+                // keep DTSTART/RDATE onsets only.
+                if matches!(
+                    rule.freq,
+                    crate::model::Frequency::Secondly
+                        | crate::model::Frequency::Minutely
+                        | crate::model::Frequency::Hourly
+                ) {
                     warnings.push(format!(
-                        "line {}: {label} RRULE UNTIL with Z read as local onset wall time",
+                        "line {}: {label} observance RRULE is sub-daily; observance keeps DTSTART/RDATE onsets only",
                         rrule.line
                     ));
+                } else {
+                    if rrule.value.to_ascii_uppercase().contains("UNTIL=")
+                        && rrule
+                            .value
+                            .split(';')
+                            .any(|part| part.trim().to_ascii_uppercase().ends_with('Z'))
+                    {
+                        warnings.push(format!(
+                            "line {}: {label} RRULE UNTIL with Z read as local onset wall time",
+                            rrule.line
+                        ));
+                    }
+                    observance.rrule = Some(rule);
                 }
-                observance.rrule = Some(rule);
             }
             Err(e) => warnings.push(format!(
                 "{e}; {label} observance keeps DTSTART/RDATE onsets only"
@@ -1218,7 +1250,7 @@ fn build_vtimezone(
         .iter()
         .find(|p| p.name == "TZID")
         .map(|p| unescape_text(p.value.trim()))
-        .filter(|id| !id.is_empty());
+        .filter(|id| !id.is_empty() && id.len() <= 512);
     let Some(tzid) = tzid else {
         warnings.push("VTIMEZONE without TZID skipped".into());
         return None;
@@ -1397,7 +1429,7 @@ pub fn parse_ics(
     let timezones = scan_vtimezones(&lines, &mut warnings)?;
     let definitions: TzDefinitions = timezones
         .iter()
-        .map(|def| (def.tzid.clone(), def.clone()))
+        .map(|def| (def.tzid.clone(), std::sync::Arc::new(def.clone())))
         .collect();
 
     // Component stack; we collect VEVENT and nested VALARM props.
@@ -2429,7 +2461,7 @@ fn parse_trigger(
         // No unresolved warning here: parse_trigger reports its
         // own, more specific skip reason below.
         match lookup_definition(definitions, tzid) {
-            Some(definition) => TimeZone::vtimezone_defined(definition.clone()),
+            Some(definition) => TimeZone::vtimezone_shared(definition.clone()),
             None => TimeZone::named(tzid),
         }
     } else {
@@ -4304,6 +4336,12 @@ END:VCALENDAR\n";
         );
         let weekly = &imp.events[0];
         assert_eq!(weekly.timezone.kind, TzKind::VTimeZoneDefined);
+        // Both events share one definition allocation (Arc),
+        // not a deep clone per event.
+        assert!(std::sync::Arc::ptr_eq(
+            weekly.timezone.vtimezone.as_ref().unwrap(),
+            imp.events[1].timezone.vtimezone.as_ref().unwrap()
+        ));
         assert!(weekly.timezone.offset_is_known());
         assert!(weekly.timezone.label().contains("EDT/EST"));
         assert!(weekly.timezone.label().contains("VTIMEZONE-defined"));
@@ -6479,5 +6517,23 @@ mod hostile_reference_tests {
         let imp = parse_ics(&doc, "c", "Cal", "#000000").unwrap();
         assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
         assert_eq!(imp.events[0].reminders[0].minutes_before(), Some(15));
+    }
+
+    #[test]
+    fn subdaily_observance_rrule_refused_by_name() {
+        let doc = "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VTIMEZONE\nTZID:Custom/Zone\nBEGIN:DAYLIGHT\nDTSTART:20260308T020000\nRRULE:FREQ=YEARLY;BYDAY=2SU;BYMONTH=3\nTZOFFSETFROM:-0500\nTZOFFSETTO:-0400\nEND:DAYLIGHT\nEND:VTIMEZONE\nBEGIN:VEVENT\nUID:e1\nDTSTART;TZID=Custom/Zone:20260302T090000\nDTEND;TZID=Custom/Zone:20260302T100000\nSUMMARY:T\nEND:VEVENT\nEND:VCALENDAR\n".replace(
+            "RRULE:FREQ=YEARLY;BYDAY=2SU;BYMONTH=3",
+            "RRULE:FREQ=SECONDLY",
+        );
+        let imp = parse_ics(&doc, "c", "Cal", "#2563EB").unwrap();
+        assert!(
+            imp.warnings.iter().any(|w| w.contains("sub-daily")),
+            "{:?}",
+            imp.warnings
+        );
+        // DTSTART onset kept, rule dropped.
+        assert!(imp.timezones[0].observances.iter().all(|o| {
+            o.kind != crate::vtimezone::ObservanceKind::Daylight || o.rrule.is_none()
+        }));
     }
 }

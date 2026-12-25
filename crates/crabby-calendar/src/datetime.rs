@@ -441,7 +441,10 @@ pub struct TimeZone {
     pub kind: TzKind,
     /// The `VTIMEZONE` definition, present exactly when
     /// `kind == TzKind::VTimeZoneDefined`.
-    pub vtimezone: Option<Box<crate::vtimezone::VTimeZone>>,
+    /// Shared (`Arc`) so every event referencing the same
+    /// definition holds one allocation, not a deep clone per
+    /// event (clone amplification on hostile imports).
+    pub vtimezone: Option<std::sync::Arc<crate::vtimezone::VTimeZone>>,
 }
 
 impl TimeZone {
@@ -519,6 +522,14 @@ impl TimeZone {
     /// CalDAV). The definition travels with the zone so recurrence
     /// expansion, export, and persistence keep resolving it.
     pub fn vtimezone_defined(definition: crate::vtimezone::VTimeZone) -> TimeZone {
+        TimeZone::vtimezone_shared(std::sync::Arc::new(definition))
+    }
+
+    /// Like [`TimeZone::vtimezone_defined`] but shares an
+    /// already-allocated definition: import/persistence build
+    /// one `Arc` per TZID and hand every referencing event a
+    /// clone of the pointer, never of the observances.
+    pub fn vtimezone_shared(definition: std::sync::Arc<crate::vtimezone::VTimeZone>) -> TimeZone {
         // Leap-29 canonicalization: a definition identical to
         // the one Crabby generates for a built-in zone collapses
         // back to the named zone, so export->import round-trips
@@ -535,7 +546,7 @@ impl TimeZone {
             id: definition.tzid.clone(),
             offset_minutes,
             kind: TzKind::VTimeZoneDefined,
-            vtimezone: Some(Box::new(definition)),
+            vtimezone: Some(definition),
         }
     }
 
