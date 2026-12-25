@@ -46897,4 +46897,280 @@ mod proof223b_tests {
             "PNG eXIf ColorSpace white point agreement cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof321_png_exif_pixel_width_image_width_agreement() {
+        // ImageWidth states the main image's stored
+        // width and PixelXDimension its valid width in
+        // pixels, so a stated valid width past the
+        // stated stored width states valid pixels
+        // the stored image does not hold. Either
+        // alone, equal, and a valid width below the
+        // stored width (padding or a cropped valid
+        // area) state as before, in SHORT and LONG
+        // forms alike.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let dim_entry = |tag: u16, value: u32, long: bool| {
+            if long {
+                entry(tag, 4, 1, value.to_le_bytes())
+            } else {
+                let mut field = [0u8; 4];
+                field[..2].copy_from_slice(&(value as u16).to_le_bytes());
+                entry(tag, 3, 1, field)
+            }
+        };
+        // IFD0 states the stored width and, when a
+        // valid width states, the Exif pointer; the
+        // Exif IFD states the valid width.
+        let exif = |image: Option<(u32, bool)>, pixel: Option<(u32, bool)>| {
+            let count0 = usize::from(image.is_some()) + usize::from(pixel.is_some());
+            let ifd0_end = 8 + 2 + 12 * count0 + 4;
+            let mut built = Vec::new();
+            if let Some((value, long)) = image {
+                built.push(dim_entry(0x0100, value, long));
+            }
+            if pixel.is_some() {
+                built.push(entry(0x8769, 4, 1, (ifd0_end as u32).to_le_bytes()));
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(built.len() as u16).to_le_bytes());
+            for e in &built {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            if let Some((value, long)) = pixel {
+                d.extend_from_slice(&1u16.to_le_bytes());
+                d.extend_from_slice(&dim_entry(0xA002, value, long));
+                d.extend_from_slice(&0u32.to_le_bytes());
+            }
+            rgb(d)
+        };
+        let b = 4000;
+        for (png, label) in [
+            (exif(Some((b, false)), None), "pin: stored width alone"),
+            (exif(None, Some((b, false))), "pin: valid width alone"),
+            (
+                exif(Some((b, false)), Some((b, false))),
+                "pin: valid width equals stored",
+            ),
+            (
+                exif(Some((b, false)), Some((b - 8, false))),
+                "pin: valid width below stored",
+            ),
+            (
+                exif(Some((b, false)), Some((1, false))),
+                "pin: valid width of one",
+            ),
+            (
+                exif(Some((70000, true)), Some((70000, true))),
+                "pin: LONG valid width equals LONG stored",
+            ),
+            (
+                exif(Some((b, false)), Some((b, true))),
+                "pin: LONG valid width equals SHORT stored",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (
+                exif(Some((b, false)), Some((b + 1, false))),
+                "valid width one past stored",
+            ),
+            (
+                exif(Some((b, false)), Some((2 * b, false))),
+                "valid width twice stored",
+            ),
+            (
+                exif(Some((1, false)), Some((2, false))),
+                "valid width two beside stored one",
+            ),
+            (
+                exif(Some((70000, true)), Some((70001, true))),
+                "LONG valid width one past LONG stored",
+            ),
+            (
+                exif(Some((b, false)), Some((70000, true))),
+                "LONG valid width past SHORT stored",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf PixelXDimension ImageWidth agreement cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof321_png_exif_pixel_height_image_height_agreement() {
+        // ImageLength states the main image's stored
+        // height and PixelYDimension its valid height in
+        // pixels, so a stated valid height past the
+        // stated stored height states valid pixels
+        // the stored image does not hold. Either
+        // alone, equal, and a valid height below the
+        // stored height (padding or a cropped valid
+        // area) state as before, in SHORT and LONG
+        // forms alike.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let dim_entry = |tag: u16, value: u32, long: bool| {
+            if long {
+                entry(tag, 4, 1, value.to_le_bytes())
+            } else {
+                let mut field = [0u8; 4];
+                field[..2].copy_from_slice(&(value as u16).to_le_bytes());
+                entry(tag, 3, 1, field)
+            }
+        };
+        // IFD0 states the stored height and, when a
+        // valid height states, the Exif pointer; the
+        // Exif IFD states the valid height.
+        let exif = |image: Option<(u32, bool)>, pixel: Option<(u32, bool)>| {
+            let count0 = usize::from(image.is_some()) + usize::from(pixel.is_some());
+            let ifd0_end = 8 + 2 + 12 * count0 + 4;
+            let mut built = Vec::new();
+            if let Some((value, long)) = image {
+                built.push(dim_entry(0x0101, value, long));
+            }
+            if pixel.is_some() {
+                built.push(entry(0x8769, 4, 1, (ifd0_end as u32).to_le_bytes()));
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(built.len() as u16).to_le_bytes());
+            for e in &built {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            if let Some((value, long)) = pixel {
+                d.extend_from_slice(&1u16.to_le_bytes());
+                d.extend_from_slice(&dim_entry(0xA003, value, long));
+                d.extend_from_slice(&0u32.to_le_bytes());
+            }
+            rgb(d)
+        };
+        let b = 3000;
+        for (png, label) in [
+            (exif(Some((b, false)), None), "pin: stored height alone"),
+            (exif(None, Some((b, false))), "pin: valid height alone"),
+            (
+                exif(Some((b, false)), Some((b, false))),
+                "pin: valid height equals stored",
+            ),
+            (
+                exif(Some((b, false)), Some((b - 8, false))),
+                "pin: valid height below stored",
+            ),
+            (
+                exif(Some((b, false)), Some((1, false))),
+                "pin: valid height of one",
+            ),
+            (
+                exif(Some((70000, true)), Some((70000, true))),
+                "pin: LONG valid height equals LONG stored",
+            ),
+            (
+                exif(Some((b, false)), Some((b, true))),
+                "pin: LONG valid height equals SHORT stored",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (
+                exif(Some((b, false)), Some((b + 1, false))),
+                "valid height one past stored",
+            ),
+            (
+                exif(Some((b, false)), Some((2 * b, false))),
+                "valid height twice stored",
+            ),
+            (
+                exif(Some((1, false)), Some((2, false))),
+                "valid height two beside stored one",
+            ),
+            (
+                exif(Some((70000, true)), Some((70001, true))),
+                "LONG valid height one past LONG stored",
+            ),
+            (
+                exif(Some((b, false)), Some((70000, true))),
+                "LONG valid height past SHORT stored",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf PixelYDimension ImageLength agreement cases wrong: {bad:?}"
+        );
+    }
 }
