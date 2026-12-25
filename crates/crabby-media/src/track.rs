@@ -46543,4 +46543,297 @@ mod proof223b_tests {
             "PNG eXIf MaxApertureValue LensSpecification agreement cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof320_png_exif_color_space_primaries_agreement() {
+        // ColorSpace 1 states the sRGB colour space
+        // and 2 Adobe RGB, each defining its red,
+        // green, and blue primaries (sRGB green
+        // 0.30/0.60, Adobe green 0.21/0.71, the red
+        // 0.64/0.33 and blue 0.15/0.06 shared), and
+        // PrimaryChromaticities states the image's
+        // primaries, so a stated primary more than
+        // 0.05 in either coordinate from the stated
+        // colour space's primary states primaries
+        // that colour space denies. Either alone,
+        // the agreeing primaries, primaries beside
+        // uncalibrated (0xFFFF), rounding near the
+        // defined primaries, and a coordinate
+        // exactly 0.05 away state as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let sh = |value: u16| {
+            let mut field = [0u8; 4];
+            field[..2].copy_from_slice(&value.to_le_bytes());
+            field
+        };
+        // IFD0 states the primaries (external
+        // rationals, coordinates in ten-thousandths)
+        // and, when a colour space states, the Exif
+        // pointer; the Exif IFD states ColorSpace.
+        let exif = |space: Option<u16>, primaries: Option<[(u32, u32); 3]>| {
+            let count0 = usize::from(primaries.is_some()) + usize::from(space.is_some());
+            let ifd0_end = 8 + 2 + 12 * count0 + 4;
+            let external = if space.is_some() {
+                ifd0_end + 2 + 12 + 4
+            } else {
+                ifd0_end
+            };
+            let mut built = Vec::new();
+            let mut rationals = Vec::new();
+            if let Some(pairs) = primaries {
+                built.push(entry(
+                    0x013F,
+                    5,
+                    6,
+                    ((external + rationals.len()) as u32).to_le_bytes(),
+                ));
+                for (x, y) in pairs {
+                    for coord in [x, y] {
+                        rationals.extend_from_slice(&coord.to_le_bytes());
+                        rationals.extend_from_slice(&10000u32.to_le_bytes());
+                    }
+                }
+            }
+            if space.is_some() {
+                built.push(entry(0x8769, 4, 1, (ifd0_end as u32).to_le_bytes()));
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(built.len() as u16).to_le_bytes());
+            for e in &built {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            if let Some(space) = space {
+                d.extend_from_slice(&1u16.to_le_bytes());
+                d.extend_from_slice(&entry(0xA001, 3, 1, sh(space)));
+                d.extend_from_slice(&0u32.to_le_bytes());
+            }
+            d.extend_from_slice(&rationals);
+            rgb(d)
+        };
+        let srgb = [(6400, 3300), (3000, 6000), (1500, 600)];
+        let adobe = [(6400, 3300), (2100, 7100), (1500, 600)];
+        let wide = [(7000, 3000), (2000, 7000), (1400, 500)];
+        for (png, label) in [
+            (exif(Some(1), None), "pin: sRGB ColorSpace alone"),
+            (exif(None, Some(srgb)), "pin: sRGB primaries alone"),
+            (exif(None, Some(adobe)), "pin: Adobe primaries alone"),
+            (exif(Some(1), Some(srgb)), "pin: sRGB beside its primaries"),
+            (
+                exif(Some(2), Some(adobe)),
+                "pin: Adobe RGB beside its primaries",
+            ),
+            (
+                exif(Some(0xFFFF), Some(adobe)),
+                "pin: uncalibrated beside Adobe primaries",
+            ),
+            (
+                exif(Some(0xFFFF), Some(srgb)),
+                "pin: uncalibrated beside sRGB primaries",
+            ),
+            (
+                exif(Some(1), Some([(6400, 3300), (3100, 5900), (1500, 600)])),
+                "pin: rounding near the sRGB primaries",
+            ),
+            (
+                exif(Some(1), Some([(6400, 3300), (3500, 6000), (1500, 600)])),
+                "pin: green x exactly 0.05 from sRGB",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (exif(Some(1), Some(adobe)), "sRGB beside Adobe primaries"),
+            (exif(Some(2), Some(srgb)), "Adobe RGB beside sRGB primaries"),
+            (exif(Some(1), Some(wide)), "sRGB beside wide primaries"),
+            (exif(Some(2), Some(wide)), "Adobe RGB beside wide primaries"),
+            (
+                exif(Some(1), Some([(6400, 3300), (3501, 6000), (1500, 600)])),
+                "green x just past 0.05 from sRGB",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf ColorSpace primaries agreement cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof320_png_exif_color_space_white_point_agreement() {
+        // ColorSpace 1 states the sRGB colour space
+        // and 2 Adobe RGB, both defining the D65
+        // white point (0.3127/0.3290), and WhitePoint
+        // states the image's white point, so a
+        // stated white more than 0.05 in either
+        // coordinate from D65 states a white those
+        // colour spaces deny. Either alone, D65
+        // beside either, a tungsten white beside
+        // uncalibrated (0xFFFF), a D50 white (inside
+        // the stated distance), and a coordinate
+        // exactly 0.05 away state as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let sh = |value: u16| {
+            let mut field = [0u8; 4];
+            field[..2].copy_from_slice(&value.to_le_bytes());
+            field
+        };
+        // IFD0 states the white point (external
+        // rationals, coordinates in ten-thousandths)
+        // and, when a colour space states, the Exif
+        // pointer; the Exif IFD states ColorSpace.
+        let exif = |space: Option<u16>, white: Option<(u32, u32)>| {
+            let count0 = usize::from(white.is_some()) + usize::from(space.is_some());
+            let ifd0_end = 8 + 2 + 12 * count0 + 4;
+            let external = if space.is_some() {
+                ifd0_end + 2 + 12 + 4
+            } else {
+                ifd0_end
+            };
+            let mut built = Vec::new();
+            let mut rationals = Vec::new();
+            if let Some((x, y)) = white {
+                built.push(entry(
+                    0x013E,
+                    5,
+                    2,
+                    ((external + rationals.len()) as u32).to_le_bytes(),
+                ));
+                for coord in [x, y] {
+                    rationals.extend_from_slice(&coord.to_le_bytes());
+                    rationals.extend_from_slice(&10000u32.to_le_bytes());
+                }
+            }
+            if space.is_some() {
+                built.push(entry(0x8769, 4, 1, (ifd0_end as u32).to_le_bytes()));
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(built.len() as u16).to_le_bytes());
+            for e in &built {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            if let Some(space) = space {
+                d.extend_from_slice(&1u16.to_le_bytes());
+                d.extend_from_slice(&entry(0xA001, 3, 1, sh(space)));
+                d.extend_from_slice(&0u32.to_le_bytes());
+            }
+            d.extend_from_slice(&rationals);
+            rgb(d)
+        };
+        let d65 = (3127, 3290);
+        let d50 = (3457, 3585);
+        let tungsten = (4476, 4074);
+        for (png, label) in [
+            (exif(Some(2), None), "pin: Adobe RGB ColorSpace alone"),
+            (exif(None, Some(d65)), "pin: D65 white alone"),
+            (exif(None, Some(tungsten)), "pin: tungsten white alone"),
+            (exif(Some(1), Some(d65)), "pin: sRGB beside D65"),
+            (exif(Some(2), Some(d65)), "pin: Adobe RGB beside D65"),
+            (
+                exif(Some(0xFFFF), Some(tungsten)),
+                "pin: uncalibrated beside tungsten white",
+            ),
+            (
+                exif(Some(1), Some(d50)),
+                "pin: D50 white inside the stated distance",
+            ),
+            (
+                exif(Some(1), Some((3627, 3290))),
+                "pin: white x exactly 0.05 from D65",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (exif(Some(1), Some(tungsten)), "sRGB beside tungsten white"),
+            (
+                exif(Some(2), Some(tungsten)),
+                "Adobe RGB beside tungsten white",
+            ),
+            (
+                exif(Some(1), Some((3628, 3290))),
+                "white x just past 0.05 from D65",
+            ),
+            (
+                exif(Some(2), Some((2000, 2000))),
+                "Adobe RGB beside a far white",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf ColorSpace white point agreement cases wrong: {bad:?}"
+        );
+    }
 }
