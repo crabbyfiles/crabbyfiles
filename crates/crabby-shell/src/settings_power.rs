@@ -6106,3 +6106,134 @@ mod proof26_tests {
         assert!(confirm_session_action(lock, None, true, None).is_err());
     }
 }
+
+#[cfg(test)]
+mod proof29_tests {
+    use super::*;
+
+    #[test]
+    fn proof29_duplicate_agent_keys_cannot_loosen() {
+        let s = PowerSettings::parse(
+            "agent.enabled=false\nagent.enabled=true\n\
+             agent.permission.set-profile=deny\nagent.permission.set-profile=allow\n\
+             agent.permission.request-shutdown=deny\n\
+             agent.permission.request-shutdown=allow\n\
+             agent.require_confirmation_for_sensitive=true\n\
+             agent.require_confirmation_for_sensitive=false\n",
+        );
+        assert!(!s.agent.enabled, "duplicate enabled the agent");
+        assert_eq!(
+            s.agent.permission(AgentAction::SetProfile),
+            Permission::Deny,
+            "duplicate upgraded set-profile to allow"
+        );
+        assert_eq!(
+            s.agent.permission(AgentAction::RequestShutdown),
+            Permission::Deny
+        );
+        assert!(s.agent.require_confirmation_for_sensitive);
+    }
+
+    #[test]
+    fn proof29_duplicate_audit_and_cap_keys_cannot_weaken() {
+        let s = PowerSettings::parse(
+            "agent.max_actions_per_session=1\nagent.max_actions_per_session=0\n\
+             agent.audit.enabled=true\nagent.audit.enabled=false\n\
+             agent.audit.redact_paths=true\nagent.audit.redact_paths=false\n\
+             agent.audit.require_for_mutations=true\n\
+             agent.audit.require_for_mutations=false\n\
+             agent.audit.max_entries=500\nagent.audit.max_entries=1\n\
+             agent.audit.retention_days=30\nagent.audit.retention_days=1\n",
+        );
+        assert_eq!(
+            s.agent.max_actions_per_session, 1,
+            "duplicate made the session cap unlimited"
+        );
+        assert!(s.agent.audit.enabled, "duplicate disabled audit");
+        assert!(s.agent.audit.redact_paths, "duplicate disabled redaction");
+        assert!(s.agent.audit.require_audit_for_mutations);
+        assert_eq!(s.agent.audit.max_entries, 500);
+        assert_eq!(s.agent.audit.retention_days, 30);
+    }
+
+    #[test]
+    fn proof29_duplicate_session_guard_keys_cannot_weaken() {
+        let s = PowerSettings::parse(
+            "timeouts.require_sign_in_on_wake=true\n\
+             timeouts.require_sign_in_on_wake=false\n\
+             timeouts.dynamic_lock=true\ntimeouts.dynamic_lock=false\n\
+             timeouts.ac.sleep=5\ntimeouts.ac.sleep=never\n\
+             timeouts.battery.lock=5\ntimeouts.battery.lock=never\n\
+             buttons.ignore_lid_when_docked=false\n\
+             buttons.ignore_lid_when_docked=true\n\
+             buttons.power=ask\nbuttons.power=shutdown\n\
+             saver.override=auto\nsaver.override=off\n",
+        );
+        assert!(
+            s.timeouts.require_sign_in_on_wake,
+            "duplicate dropped sign-in on wake"
+        );
+        assert!(s.timeouts.dynamic_lock);
+        assert_eq!(s.timeouts.on_ac.sleep_min, Some(5));
+        assert_eq!(s.timeouts.on_battery.lock_min, Some(5));
+        assert!(!s.buttons.ignore_lid_when_docked);
+        assert_eq!(s.buttons.power_button, ButtonAction::Ask);
+        assert_eq!(s.saver.manual_override, SaverOverride::Auto);
+    }
+
+    #[test]
+    fn proof29_duplicate_app_policy_first_wins_per_app() {
+        // app_policy is repeatable per app, but a second line for
+        // the same app must not loosen the first; other apps on
+        // later lines still register.
+        let s = PowerSettings::parse(
+            "app_policy=bank|restricted\napp_policy=bank|unrestricted\n\
+             app_policy=mail|optimized\n",
+        );
+        assert_eq!(
+            s.app_policy("bank"),
+            BackgroundPolicy::Restricted,
+            "duplicate app_policy loosened bank"
+        );
+        assert_eq!(s.app_policy("mail"), BackgroundPolicy::Optimized);
+        assert_eq!(s.app_policies.len(), 2);
+    }
+
+    #[test]
+    fn proof29_forged_twin_policies_and_timers_resolve_safely() {
+        // Forged in-memory twins: the restrictive policy wins,
+        // sanitized() dedupes, and validate() flags duplicates.
+        let mut s = PowerSettings::default();
+        s.app_policies = vec![
+            AppBatteryPolicy {
+                app_id: "bank".into(),
+                background: BackgroundPolicy::Unrestricted,
+            },
+            AppBatteryPolicy {
+                app_id: "bank".into(),
+                background: BackgroundPolicy::Restricted,
+            },
+        ];
+        let timer = |label: &str, enabled: bool| WakeTimer {
+            id: "wake-1".into(),
+            label: label.into(),
+            schedule: WakeSchedule::Daily { minute_of_day: 420 },
+            enabled,
+            wake_from: WakeFrom::Both,
+            action_label: "backup".into(),
+        };
+        s.wake_timers = vec![timer("first", false), timer("second", true)];
+        assert_eq!(
+            s.app_policy("bank"),
+            BackgroundPolicy::Restricted,
+            "forged twin resolved to unrestricted"
+        );
+        assert!(s.has_errors(), "duplicate ids not flagged by validate");
+        let s = s.sanitized();
+        assert_eq!(s.app_policies.len(), 1);
+        assert_eq!(s.app_policy("bank"), BackgroundPolicy::Restricted);
+        assert_eq!(s.wake_timers.len(), 1);
+        assert_eq!(s.wake_timers[0].label, "first");
+        assert!(!s.wake_timers[0].enabled);
+    }
+}

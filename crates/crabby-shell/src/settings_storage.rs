@@ -3074,3 +3074,113 @@ mod proof13_tests {
         assert_eq!(parse_smart_health(text), SmartStatus::Failed);
     }
 }
+
+#[cfg(test)]
+mod proof29_tests {
+    use super::*;
+
+    fn home() -> PathBuf {
+        PathBuf::from("/home/u")
+    }
+
+    #[test]
+    fn proof29_duplicate_agent_keys_cannot_loosen() {
+        let s = StorageSettings::parse(
+            "agent.delete_temp=deny\nagent.delete_temp=allow\n\
+             agent.empty_trash=deny\nagent.empty_trash=allow\n\
+             agent.require_audit=true\nagent.require_audit=false\n\
+             agent.max_auto_delete_bytes=0\nagent.max_auto_delete_bytes=999999999999\n",
+            &home(),
+        );
+        assert_eq!(
+            s.agent.permission(AgentAction::DeleteTempFiles),
+            Permission::Deny,
+            "duplicate upgraded delete_temp to allow"
+        );
+        assert_eq!(
+            s.agent.permission(AgentAction::EmptyTrash),
+            Permission::Deny
+        );
+        assert!(s.agent.require_audit, "duplicate dropped audit");
+        assert_eq!(s.agent.max_auto_delete_bytes, 0);
+        assert_eq!(
+            authorize(&s.agent, AgentAction::DeleteTempFiles, 1, false).outcome,
+            DecisionOutcome::Denied
+        );
+    }
+
+    #[test]
+    fn proof29_duplicate_sense_keys_cannot_enable_deletion() {
+        let s = StorageSettings::parse(
+            "storage_sense.enabled=false\nstorage_sense.enabled=true\n\
+             storage_sense.notify_before=true\nstorage_sense.notify_before=false\n\
+             storage_sense.temp_days=never\nstorage_sense.temp_days=1\n\
+             storage_sense.downloads_days=never\nstorage_sense.downloads_days=1\n\
+             storage_sense.package_cache=false\nstorage_sense.package_cache=true\n",
+            &home(),
+        );
+        assert!(!s.sense.enabled, "duplicate enabled Storage Sense");
+        assert!(s.sense.notify_before, "duplicate dropped notify");
+        assert_eq!(s.sense.delete_temp_after_days, None);
+        assert_eq!(s.sense.delete_downloads_after_days, None);
+        assert!(!s.sense.clean_package_cache);
+    }
+
+    #[test]
+    fn proof29_duplicate_save_and_scalar_keys_first_wins() {
+        let s = StorageSettings::parse(
+            "save.documents=/home/u/Documents\nsave.documents=/etc\n\
+             save.downloads=/home/u/Downloads\nsave.downloads=/home/u/.ssh\n\
+             ui.show_system_volumes=false\nui.show_system_volumes=true\n\
+             storage.low_space_warn_pct=10\nstorage.low_space_warn_pct=50\n",
+            &home(),
+        );
+        assert_eq!(
+            s.save_locations.get(SaveKind::Documents),
+            Some(Path::new("/home/u/Documents")),
+            "duplicate redirected Documents"
+        );
+        assert_eq!(
+            s.save_locations.get(SaveKind::Downloads),
+            Some(Path::new("/home/u/Downloads"))
+        );
+        assert!(!s.show_system_volumes);
+        assert_eq!(s.low_space_warn_pct, 10);
+    }
+
+    #[test]
+    fn proof29_temp_classification_refuses_parent_traversal() {
+        // A `..` segment must not launder a user file into a
+        // regenerable temp location.
+        let home = home();
+        for p in [
+            "/tmp/../home/u/Documents/report.txt",
+            "/var/tmp/../../home/u/Documents/report.txt",
+            "/home/u/.cache/../../Documents/report.txt",
+            "/home/u/.local/share/Trash/../../Documents/report.txt",
+        ] {
+            assert_eq!(
+                classify_temp_path(Path::new(p), Some(&home)),
+                None,
+                "traversal path classified as temp: {p}"
+            );
+            let entry = TempEntry {
+                path: PathBuf::from(p),
+                bytes: 10,
+                modified_unix: Some(0),
+                is_symlink: false,
+                is_dir: false,
+                kind: TempKind::SystemTemp,
+            };
+            assert!(
+                temp_eligible(&entry, 10_000_000, &TempPolicy::default(), Some(&home)).is_err(),
+                "traversal entry eligible for cleanup: {p}"
+            );
+        }
+        // Genuine temp paths still classify.
+        assert_eq!(
+            classify_temp_path(Path::new("/tmp/build/out.o"), Some(&home)),
+            Some(TempKind::SystemTemp)
+        );
+    }
+}

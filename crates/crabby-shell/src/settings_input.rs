@@ -2786,3 +2786,90 @@ mod proof26_tests {
         assert_eq!(a.authorize(&req).decision, Permission::Allow);
     }
 }
+
+#[cfg(test)]
+mod proof29_tests {
+    use super::*;
+
+    #[test]
+    fn proof29_duplicate_agent_keys_cannot_loosen() {
+        let (s, warnings) = InputSettings::from_config_text(
+            "agent.enabled=false\nagent.enabled=true\n\
+             agent.typing=deny\nagent.typing=allow\n\
+             agent.click=deny\nagent.click=allow\n\
+             agent.change_settings=deny\nagent.change_settings=allow\n",
+        );
+        assert!(!warnings.is_empty(), "duplicate keys produced no warning");
+        assert!(!s.agent.enabled, "duplicate enabled agent input");
+        assert_eq!(s.agent.typing, Permission::Deny);
+        assert_eq!(s.agent.click, Permission::Deny);
+        assert_eq!(s.agent.change_settings, Permission::Deny);
+    }
+
+    #[test]
+    fn proof29_duplicate_guard_keys_cannot_weaken() {
+        let (s, _) = InputSettings::from_config_text(
+            "agent.confirm_sensitive=true\nagent.confirm_sensitive=false\n\
+             agent.audit_enabled=true\nagent.audit_enabled=false\n\
+             agent.audit_redact_text=true\nagent.audit_redact_text=false\n\
+             agent.max_actions_per_minute=1\nagent.max_actions_per_minute=6000\n\
+             agent.session_timeout_secs=60\nagent.session_timeout_secs=86400\n\
+             agent.audit_retention_days=30\nagent.audit_retention_days=365\n",
+        );
+        assert!(s.agent.confirm_sensitive, "duplicate dropped confirmation");
+        assert!(s.agent.audit_enabled, "duplicate disabled audit");
+        assert!(s.agent.audit_redact_text, "duplicate disabled redaction");
+        assert_eq!(s.agent.max_actions_per_minute, 1);
+        assert_eq!(s.agent.session_timeout_secs, 60);
+        assert_eq!(s.agent.audit_retention_days, 30);
+    }
+
+    #[test]
+    fn proof29_duplicate_list_keys_cannot_clear_restrictions() {
+        let (s, _) = InputSettings::from_config_text(
+            "agent.allowed_apps=crabbyfiles\nagent.allowed_apps=\n\
+             agent.blocked_apps=bank\nagent.blocked_apps=\n\
+             agent.blocked_chords=Ctrl+Shift+Q\nagent.blocked_chords=\n\
+             keyboard.shortcuts=\n\
+             keyboard.shortcuts=evil|Ctrl+Shift+E|launch:evil|true\n",
+        );
+        assert_eq!(
+            s.agent.allowed_apps,
+            vec!["crabbyfiles".to_string()],
+            "duplicate cleared the allowlist"
+        );
+        assert_eq!(
+            s.agent.blocked_apps,
+            vec!["bank".to_string()],
+            "duplicate cleared the blocklist"
+        );
+        assert_eq!(s.agent.blocked_chords.len(), 1);
+        assert!(
+            s.keyboard.shortcuts.iter().all(|sc| sc.id != "evil"),
+            "duplicate installed a shortcut"
+        );
+    }
+
+    #[test]
+    fn proof29_unknown_chord_cannot_bypass_chord_checks() {
+        // A KeyChord request carrying no chord cannot be checked
+        // against reserved/blocked chords (proof26 unknown-app
+        // rule applied to chords).
+        let mut a = AgentSettings {
+            enabled: true,
+            shortcuts: Permission::Allow,
+            ..Default::default()
+        };
+        a.blocked_chords = vec![KeyChord::parse("Ctrl+Shift+Q").unwrap()];
+        assert_eq!(
+            a.authorize(&AgentRequest::new(AgentAction::KeyChord))
+                .decision,
+            Permission::Deny,
+            "chordless KeyChord request was allowed"
+        );
+        // A named, unblocked chord still works.
+        let mut req = AgentRequest::new(AgentAction::KeyChord);
+        req.chord = KeyChord::parse("Ctrl+Shift+T");
+        assert_eq!(a.authorize(&req).decision, Permission::Allow);
+    }
+}
