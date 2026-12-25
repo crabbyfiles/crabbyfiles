@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+  <channel>
+    <title>CrabbyFiles Updates</title>
+    <link>https://crabbyfiles.com/updates</link>
+    <description>Release notes and project updates for CrabbyFiles, the 19-app pure-Rust suite for Windows, Linux and macOS. Current release v0.2.0 is an unsigned pre-release.</description>
+    <language>en-us</language>
+    <atom:link href="https://crabbyfiles.com/feed.xml" rel="self" type="application/rss+xml"/>
+    <lastBuildDate>Fri, 25 Dec 2026 12:00:00 -0500</lastBuildDate>
+    <item>
+      <title>Day 1 app spotlight: Crabby Files</title>
+      <link>https://crabbyfiles.com/updates#2026-12-25-app-spotlight-files</link>
+      <guid isPermaLink="true">https://crabbyfiles.com/updates#2026-12-25-app-spotlight-files</guid>
+      <pubDate>Fri, 25 Dec 2026 12:00:00 -0500</pubDate>
+      <description>Daily app spotlight, day 1: Crabby Files, posted today on Bluesky, Mastodon and Discord; Crabby Archive is next. Directory listings for the suite and Crabby Files are submitted and pending approval, with no public links yet. As of December 25: more than 120 pull requests merged today, 18 stars, 11 forks, and 336 downloads of the v0.2.0 unsigned pre-release. Testers are invited to try v0.2.0, verify SHA-256 hashes, and file bugs on GitHub issues.</description>
+    </item>
+    <item>
+      <title>macOS builds added to v0.2.0 (unsigned, untested on real hardware)</title>
+      <link>https://crabbyfiles.com/updates#2026-12-24-macos-builds</link>
+      <guid isPermaLink="true">https://crabbyfiles.com/updates#2026-12-24-macos-builds</guid>
+      <pubDate>Thu, 24 Dec 2026 12:00:00 -0500</pubDate>
+      <description>The v0.2.0 pre-release now includes macOS per-app and full-suite zips for Apple Silicon (arm64) and Intel (x86_64), with SHA-256 checksum files. The builds are unsigned and not notarized, so Gatekeeper requires right-click, Open on first launch. They have not yet been run on a real Mac; real-hardware verification is still owed.</description>
+    </item>
+    <item>
+      <title>v0.2.0 unsigned pre-release published</title>
+      <link>https://crabbyfiles.com/updates#2026-12-19-v020-prerelease</link>
+      <guid isPermaLink="true">https://crabbyfiles.com/updates#2026-12-19-v020-prerelease</guid>
+      <pubDate>Sat, 19 Dec 2026 15:20:36 -0500</pubDate>
+      <description>CrabbyFiles v0.2.0 published as an unsigned pre-release: all 19 apps for Windows and Linux as per-app zips plus a full-suite zip, with SHA256SUMS.txt. Windows SmartScreen will warn because nothing is code-signed yet; verify hashes before running. macOS builds followed on December 24.</description>
+    </item>
+  </channel>
+</rss>
