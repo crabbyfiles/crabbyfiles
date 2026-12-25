@@ -862,8 +862,11 @@ fn plist_non_element_tail(rest: &str) -> Option<Option<&str>> {
 /// sections contribute their content literally (no entity
 /// decoding, and a `</string>` spelled inside one does not end
 /// the entry — some plist writers emit CDATA for filenames
-/// containing `&` or `<`); comments and processing
-/// instructions contribute nothing; other text is
+/// containing `&` or `<`); comments, processing
+/// instructions, and conditional sections spelled inside the
+/// entry (where conditional sections cannot legally appear)
+/// contribute nothing, so a `</string>` inside one does not
+/// end the entry either; other text is
 /// entity-unescaped, expanding the DOCTYPE internal entities
 /// in `entities` under the shared `expansion` budgets. An
 /// entry whose expansion exceeds its budget comes back empty
@@ -901,6 +904,16 @@ fn plist_string_content<'a>(
                 out.push_str(&cdata[..end]);
             }
             rest = &cdata[end + "]]>".len()..];
+            continue;
+        }
+        // A conditional section inside the entry is likewise
+        // not character data (see the top-array search): step
+        // over it whole, contributing nothing like a comment,
+        // so a `</string>` spelled inside one does not end the
+        // entry and the fake entry after it is not harvested.
+        if rest.starts_with("<![") {
+            let len = plist_bracket_section_len(rest)?;
+            rest = &rest[len..];
             continue;
         }
         match plist_non_element_tail(rest) {
@@ -2433,6 +2446,46 @@ mod tests {
         assert_eq!(
             parsed.paths,
             paths(&["/real.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+    }
+
+    #[test]
+    fn seeded_mac_plist_conditional_section_inside_string_is_not_markup() {
+        // The conditional-section step-over covers the prolog,
+        // the root, and the array level, but a section spelled
+        // inside a `<string>` entry is the same illegal position
+        // (conditional sections exist only in an external DTD
+        // subset, and an IGNORE section's contents are excluded
+        // even there): comments and processing instructions
+        // inside an entry already contribute nothing, so a
+        // conditional section must contribute nothing either.
+        // Scanning it as entry text lets a `</string>` spelled
+        // inside it end the entry early and harvests the fake
+        // `<string>` after it as a file the sender never listed,
+        // mangling the real entry around it.
+        let text = "<plist version=\"1.0\"><array>\
+                    <string>/tmp/<![IGNORE[</string>\
+                    <string>/evil.txt]]>a.txt</string>\
+                    <string>/real.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["/tmp/a.txt", "/real.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+        let text = "<plist version=\"1.0\"><array>\
+                    <string>/tmp/<![INCLUDE[</string>]]>b.txt</string>\
+                    <string>/tmp/<![IGNORE[ <![IGNORE[</string>]]> \
+                    </string>]]>c.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["/tmp/b.txt", "/tmp/c.txt"]),
             "got {:?}",
             parsed.paths
         );
