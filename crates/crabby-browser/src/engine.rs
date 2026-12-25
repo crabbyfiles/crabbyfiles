@@ -18268,6 +18268,59 @@ fn transfer_framing<'a>(values: impl Iterator<Item = &'a str>) -> TransferFramin
     }
 }
 
+/// Has a chunked body (RFC 9112 section 7.1) fully arrived?
+/// Walks the same framing `decode_chunked` accepts -- chunk
+/// sizes with optional extensions, data plus CRLF, a terminal
+/// zero chunk, then a trailer section ending in an empty
+/// line -- instead of substring-searching for a terminator:
+/// "\r\n0\r\n" inside chunk *data* is payload, and a terminal
+/// chunk spelled `00` or `0; ext`, or followed directly by
+/// trailers, is still terminal. Bytes that already contradict
+/// the framing count as complete so the parser can reject
+/// them promptly rather than the read waiting for EOF on a
+/// keep-alive connection; merely truncated framing waits.
+fn chunked_body_complete(data: &[u8]) -> bool {
+    let mut pos = 0;
+    loop {
+        let Some(line_end) = data[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return false;
+        };
+        let line = &data[pos..pos + line_end];
+        let size_text = line.split(|b| *b == b';').next().unwrap_or(b"");
+        let size_text = size_text.trim_ascii();
+        if size_text.is_empty() || !size_text.iter().all(|b| b.is_ascii_hexdigit()) {
+            return true;
+        }
+        let Ok(size) = usize::from_str_radix(
+            std::str::from_utf8(size_text).expect("hex digits are ASCII"),
+            16,
+        ) else {
+            return true;
+        };
+        pos += line_end + 2;
+        if size == 0 {
+            let rest = &data[pos..];
+            return rest.starts_with(b"\r\n") || rest.windows(4).any(|w| w == b"\r\n\r\n");
+        }
+        let Some(end) = pos.checked_add(size) else {
+            return true;
+        };
+        if data.len() <= end {
+            return false;
+        }
+        if data[end] != b'\r' {
+            return true;
+        }
+        if data.len() == end + 1 {
+            return false;
+        }
+        if data[end + 1] != b'\n' {
+            return true;
+        }
+        pos = end + 2;
+    }
+}
+
 /// Is `raw` a complete HTTP response (headers plus a body that
 /// satisfies Content-Length or the chunked terminator)?
 fn response_complete(raw: &[u8]) -> bool {
@@ -18319,11 +18372,7 @@ fn response_complete(raw: &[u8]) -> bool {
     }));
     match framing {
         TransferFraming::Chunked => {
-            // Terminal chunk, with or without trailers.
-            let body = &raw[split + 4..];
-            return body.ends_with(b"\r\n0\r\n\r\n")
-                || body.starts_with(b"0\r\n\r\n")
-                || body.windows(5).any(|w| w == b"\r\n0\r\n") && body.ends_with(b"\r\n\r\n");
+            return chunked_body_complete(&raw[split + 4..]);
         }
         // The head alone decides this response is rejected;
         // stop reading so the parser can say so instead of
@@ -19707,6 +19756,71 @@ mod tests {
         assert!(response_complete(
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: , chunked,\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
         ));
+    }
+
+    #[test]
+    fn response_complete_walks_chunk_framing_not_substrings() {
+        // Chunk completion is framing, not a substring search
+        // (RFC 9112 section 7.1): "\r\n0\r\n" inside chunk
+        // *data* is payload, not the terminal chunk. Stopping
+        // the read there hands the decoder a truncated body
+        // and rejects a valid response that is still arriving.
+        let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let mut raw = head.to_vec();
+        raw.extend_from_slice(b"8\r\nx\r\n0\r\n\r\n\r\n");
+        assert!(
+            !response_complete(&raw),
+            "terminal-looking bytes inside chunk data must not end the read"
+        );
+        raw.extend_from_slice(b"0\r\n\r\n");
+        assert!(response_complete(&raw));
+        assert_eq!(parse_http_response(&raw).unwrap().body, b"x\r\n0\r\n\r\n");
+        // The converse: terminal chunks the decoder accepts
+        // must also end the read, or a keep-alive connection
+        // hangs waiting for EOF -- leading zeros and chunk
+        // extensions on the last chunk, and an empty body
+        // whose trailer section follows the terminal chunk
+        // directly.
+        for body in [
+            &b"5\r\nhello\r\n00\r\n\r\n"[..],
+            b"5\r\nhello\r\n0; done\r\n\r\n",
+            b"0\r\nX-Trailer: 1\r\n\r\n",
+            b"5; ext=1\r\nhello\r\n0\r\nX-Trailer: 1\r\n\r\n",
+        ] {
+            let mut raw = head.to_vec();
+            raw.extend_from_slice(body);
+            assert!(
+                response_complete(&raw),
+                "{:?} is a complete chunked body",
+                String::from_utf8_lossy(body)
+            );
+            assert!(parse_http_response(&raw).is_ok());
+        }
+        // Genuinely incomplete framing still waits: partial
+        // data, a split CRLF, a terminal chunk whose trailer
+        // section has not reached its final empty line.
+        for body in [
+            &b"5\r\nhel"[..],
+            b"5\r\nhello\r",
+            b"5\r\nhello\r\n0",
+            b"5\r\nhello\r\n0\r\n",
+            b"5\r\nhello\r\n0\r\nX-Trailer: 1\r\n",
+        ] {
+            let mut raw = head.to_vec();
+            raw.extend_from_slice(body);
+            assert!(
+                !response_complete(&raw),
+                "{:?} is not complete yet",
+                String::from_utf8_lossy(body)
+            );
+        }
+        // Framing the bytes already contradict is decided:
+        // stop reading so the parser rejects it instead of
+        // waiting for EOF on a keep-alive connection.
+        let mut raw = head.to_vec();
+        raw.extend_from_slice(b"5\r\nhelloXX0\r\n\r\n");
+        assert!(response_complete(&raw));
+        assert!(parse_http_response(&raw).is_err());
     }
 
     #[test]
