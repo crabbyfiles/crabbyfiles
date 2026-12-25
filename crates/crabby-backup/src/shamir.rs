@@ -135,7 +135,7 @@ impl Gf {
 
 /// One share. `bytes` is secret material: handle like the
 /// recovery key itself (print once, never store/log).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Share {
     pub threshold: u8,
     pub count: u8,
@@ -144,6 +144,18 @@ pub struct Share {
     /// Random per-split id binding shares to one split.
     pub split_id: [u8; 4],
     pub bytes: Vec<u8>,
+}
+
+impl std::fmt::Debug for Share {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Share bytes are secret material.
+        f.debug_struct("Share")
+            .field("threshold", &self.threshold)
+            .field("count", &self.count)
+            .field("index", &self.index)
+            .field("bytes", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Non-secret share facts for inspect/report lines.
@@ -200,6 +212,11 @@ impl Share {
     /// (the usual transcription typo) all refuse. The share
     /// bytes are never echoed in an error.
     pub fn decode(text: &str) -> Result<Share> {
+        // Cap before any normalization/allocation: a valid
+        // share is well under this bound.
+        if text.len() > 512 {
+            return invalid("share text is too long; refusing");
+        }
         let trimmed = text.trim();
         let upper = trimmed.to_ascii_uppercase();
         let rest = upper
@@ -397,7 +414,7 @@ pub fn split_with_random(
             bytes: gf.eval(&coeffs, index),
         })
         .collect();
-    for coeff in coeffs.iter_mut().skip(1) {
+    for coeff in coeffs.iter_mut() {
         coeff.fill(0);
     }
     Ok(shares)
@@ -655,5 +672,22 @@ mod tests {
             bytes: vec![7; 65],
         };
         assert!(combine_shares(&[oversized]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod backup4_tests {
+    use super::*;
+    #[test]
+    fn oversized_share_text_and_debug_redaction() {
+        assert!(Share::decode(&"A".repeat(600)).is_err());
+        let share = Share {
+            threshold: 2,
+            count: 3,
+            index: 1,
+            split_id: [1; 4],
+            bytes: vec![0xAB; 32],
+        };
+        assert!(!format!("{share:?}").contains("171"));
     }
 }

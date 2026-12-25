@@ -709,10 +709,20 @@ pub fn is_envelope_file(path: &Path) -> bool {
 // ---------------------------------------------------------------- key wrapping
 
 /// A credential that can unwrap an envelope DEK.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub enum Credential<'a> {
     Password(&'a str),
     RecoveryKey(&'a str),
+}
+
+impl std::fmt::Debug for Credential<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Secret material: never print the value.
+        match self {
+            Credential::Password(_) => f.write_str("Credential::Password(<redacted>)"),
+            Credential::RecoveryKey(_) => f.write_str("Credential::RecoveryKey(<redacted>)"),
+        }
+    }
 }
 
 fn wrap_aad(core: &[u8], kind: u8, iterations: u32, salt: &[u8; 16]) -> Vec<u8> {
@@ -869,10 +879,22 @@ fn hash_file(path: &Path) -> Result<(u64, [u8; 32])> {
 /// Result of sealing: the envelope facts plus the recovery key
 /// when one was generated. The recovery key is returned exactly
 /// once and never stored; show it to the user and drop it.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SealReport {
     pub info: EnvelopeInfo,
     pub recovery_key: Option<String>,
+}
+
+impl std::fmt::Debug for SealReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SealReport")
+            .field("info", &self.info)
+            .field(
+                "recovery_key",
+                &self.recovery_key.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 /// Deterministic randomness for tests; production passes `None`.
@@ -2401,5 +2423,17 @@ mod tests {
         fs::write(&garbage, b"not encrypted at all").unwrap();
         assert!(inspect_envelope(&garbage).is_err());
         fs::remove_dir_all(&d).ok();
+    }
+}
+
+#[cfg(test)]
+mod backup4_tests {
+    use super::*;
+    #[test]
+    fn credential_debug_redacts() {
+        let text = format!("{:?}", Credential::Password("hunter2-secret"));
+        assert!(!text.contains("hunter2"));
+        let text = format!("{:?}", Credential::RecoveryKey("AAAA-BBBB"));
+        assert!(!text.contains("AAAA"));
     }
 }

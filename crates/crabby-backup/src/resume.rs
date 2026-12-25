@@ -559,14 +559,17 @@ pub fn find_resumable(job: &BackupJob, snapshots_dir: &Path) -> Option<Resumable
     // adopted this run (discard/list surfaces name them).
     let mut examined = 0usize;
     for entry in fs::read_dir(snapshots_dir).ok()?.flatten() {
-        examined += 1;
-        if examined > crate::retention_integrity::MAX_PARTIAL_SNAPSHOTS {
-            break;
-        }
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(id) = name.strip_prefix(".partial-") else {
             continue;
         };
+        // Only partial candidates count toward the cap: a job
+        // with many landed snapshots must still find its
+        // resumable partial.
+        examined += 1;
+        if examined > crate::retention_integrity::MAX_PARTIAL_SNAPSHOTS {
+            break;
+        }
         if id.is_empty() || id.starts_with("import-") {
             continue;
         }

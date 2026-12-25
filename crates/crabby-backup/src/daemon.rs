@@ -719,12 +719,14 @@ pub fn run_due_jobs_orchestrated(
                         scope.spawn(move || (job.id.clone(), run_candidate(job, now_unix, &state)))
                     })
                     .collect();
+                let runnable_ids: Vec<String> = runnable.iter().map(|j| j.id.clone()).collect();
                 handles
                     .into_iter()
-                    .map(|h| {
+                    .zip(runnable_ids)
+                    .map(|(h, id)| {
                         h.join().unwrap_or_else(|_| {
                             (
-                                String::new(),
+                                id,
                                 JobOutcome::Failed {
                                     error: "backup thread panicked".into(),
                                 },

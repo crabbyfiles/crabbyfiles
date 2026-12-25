@@ -1177,6 +1177,18 @@ pub fn append_drill_record(job_dir: &std::path::Path, record: &DrillRecord) -> R
     if !valid_id(&record.point_id) {
         return Err("drill record has an invalid point id".into());
     }
+    // Refuse a symlinked job dir before creating anything:
+    // create_dir_all through a symlink to a nonexistent
+    // target would create directories outside the named tree.
+    if std::fs::symlink_metadata(job_dir)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(format!(
+            "refusing to append drill history: {} is a symlink",
+            job_dir.display()
+        ));
+    }
     std::fs::create_dir_all(job_dir).map_err(|e| e.to_string())?;
     if std::fs::symlink_metadata(job_dir)
         .map(|m| m.file_type().is_symlink() || !m.is_dir())

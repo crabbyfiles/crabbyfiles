@@ -479,9 +479,13 @@ pub fn store_chunk_plain(store: &Path, chunk: &[u8], sha256_hex: &str) -> Result
     let path = chunk_path(store, sha256_hex)?;
     match fs::symlink_metadata(&path) {
         Ok(md) => {
-            if !chunk_present(store, sha256_hex, chunk.len() as u32) {
+            // Reuse only bytes that decode and hash-verify:
+            // a same-size corrupt chunk must fail ingest now,
+            // not land a snapshot referencing unrecoverable
+            // content (trust-by-size is for presence checks).
+            if read_chunk_plain(store, sha256_hex, chunk.len() as u32).is_none() {
                 return invalid(format!(
-                    "chunk store corrupt: {} exists ({} bytes) but is not a plain or compressed {}-byte chunk",
+                    "chunk store corrupt: {} exists ({} bytes) but does not decode to the named {}-byte chunk",
                     path.display(),
                     md.len(),
                     chunk.len()
@@ -522,7 +526,7 @@ pub fn store_chunk_plain(store: &Path, chunk: &[u8], sha256_hex: &str) -> Result
             let _ = fs::remove_file(&temp);
             // Lost a race with a concurrent ingest of the same
             // chunk: the winner's bytes are the same content.
-            if chunk_present(store, sha256_hex, chunk.len() as u32) {
+            if read_chunk_plain(store, sha256_hex, chunk.len() as u32).is_some() {
                 let len = fs::symlink_metadata(&path).map(|md| md.len()).unwrap_or(0);
                 Ok((false, len))
             } else {

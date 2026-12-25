@@ -155,8 +155,15 @@ pub fn assess_job(
             break;
         }
         if missed >= MAX_COUNTED_MISSED {
+            // Count is capped, but latest/overdue must stay
+            // honest: keep advancing to the most recent
+            // occurrence without storing them all. The loop
+            // is bounded by schedule density; hourly over a
+            // century is ~876k cheap iterations.
             capped = true;
-            break;
+            latest = Some(next);
+            cursor = next;
+            continue;
         }
         missed += 1;
         first.get_or_insert(next);
