@@ -23,7 +23,13 @@ impl Chord {
             alt: false,
             shift: false,
             sup: false,
-            key: canonical_key(key),
+            // A fabricated/hostile key name mints no chord
+            // identity; constructors share parse's key grammar.
+            key: if valid_key_name(key) {
+                canonical_key(key)
+            } else {
+                String::new()
+            },
         }
     }
     pub fn alt(key: &str) -> Chord {
@@ -46,58 +52,52 @@ impl Chord {
         }
     }
 
-    /// Parse "Super+Shift+1", "Alt+Tab", "Ctrl+Alt+T".
-    /// "Win"/"Meta"/"Cmd" are accepted aliases for Super.
+    /// Parse the exact `format()` grammar: "Super+Shift+1",
+    /// "Alt+Tab", "Ctrl+Alt+T" (proof170: no aliases/case).
     pub fn parse(s: &str) -> Result<Chord, String> {
         let mut chord = Chord::new("");
-        // Empty parts are malformed (`Super++`, `Alt+`), not
-        // silently dropped into a different chord.
-        let parts: Vec<&str> = s.split('+').map(|p| p.trim()).collect();
+        if s.len() > 64 {
+            return Err("chord too long".into());
+        }
+        // Empty segments ("Ctrl++T", "+T", "Ctrl+") are
+        // malformed, not silently dropped; padded segments
+        // ("Ctrl + T") are a second spelling, not repaired.
+        if s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err("padded chord segment".into());
+        }
+        let parts: Vec<&str> = s.split('+').collect();
         if parts.iter().any(|p| p.is_empty()) {
-            return Err("chord has an empty part".into());
+            return Err("empty chord segment".into());
         }
-        if parts.is_empty() {
-            return Err("empty chord".into());
-        }
+        let mut last_rank: Option<usize> = None;
         for part in &parts[..parts.len() - 1] {
-            // Duplicate modifiers (incl. alias spellings) are
-            // malformed, not silently the same chord.
-            let slot = match part.to_ascii_lowercase().as_str() {
-                "ctrl" | "control" => &mut chord.ctrl,
-                "alt" => &mut chord.alt,
-                "shift" => &mut chord.shift,
-                "super" | "win" | "meta" | "cmd" | "command" => &mut chord.sup,
-                other => return Err(format!("unknown modifier {other:?}")),
+            let (rank, slot) = match *part {
+                "Ctrl" => (0, &mut chord.ctrl),
+                "Alt" => (1, &mut chord.alt),
+                "Super" => (2, &mut chord.sup),
+                "Shift" => (3, &mut chord.shift),
+                _ => return Err("unknown modifier".into()),
             };
+            if last_rank.is_some_and(|r| rank <= r) {
+                return Err("modifier out of order".into());
+            }
+            last_rank = Some(rank);
             if *slot {
-                return Err(format!("duplicate modifier {part:?}"));
+                return Err("duplicate modifier".into());
             }
             *slot = true;
         }
         let raw_key = parts[parts.len() - 1];
-        // Bounded plain key name: no controls, spaces or
-        // absurd function-key numbers.
-        // ASCII key names only: slicing a multibyte key at
-        // byte 1 panicked, and a non-ASCII "key" is not a
-        // key name this registry can bind. F-keys are
-        // canonical (F1..F35, no leading zero).
-        let f_key_bad = raw_key.len() > 1
-            && raw_key.as_bytes()[0].eq_ignore_ascii_case(&b'f')
-            && raw_key[1..].bytes().all(|b| b.is_ascii_digit())
-            && (raw_key[1..].starts_with('0')
-                || raw_key[1..]
-                    .parse::<u32>()
-                    .map_or(true, |n| !(1..=35).contains(&n)));
-        if raw_key.len() > 16
-            || !raw_key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            || f_key_bad
+        // A modifier alone is not a key, and the key must be a
+        // plain name: no spaces, controls or format chars.
+        if matches!(raw_key, "Ctrl" | "Alt" | "Shift" | "Super")
+            || !valid_key_name(raw_key)
+            || canonical_key(raw_key) != raw_key
         {
-            return Err(format!("bad key {raw_key:?}"));
+            return Err("bad chord key".into());
         }
         chord.key = canonical_key(raw_key);
-        if chord.key.is_empty() || is_modifier_name(&chord.key) {
+        if chord.key.is_empty() {
             return Err("chord has no key".into());
         }
         Ok(chord)
@@ -117,8 +117,27 @@ impl Chord {
         if self.shift {
             out.push_str("Shift+");
         }
-        out.push_str(&self.key);
+        out.push_str(&clean_key_for_format(&self.key));
         out
+    }
+}
+
+/// A forged struct literal can carry ESC/control/format
+/// characters (or a `+` that forges a modifier) in `key`;
+/// `format()` is display/terminal-bound, so it never echoes
+/// them raw. Valid keys pass through unchanged.
+fn clean_key_for_format(key: &str) -> String {
+    if valid_key_name(key) {
+        return key.to_string();
+    }
+    let clean: String = crate::shell::sanitize_display_text(key, 16)
+        .chars()
+        .filter(|c| *c != '+')
+        .collect();
+    if clean.is_empty() {
+        "<invalid>".into()
+    } else {
+        clean
     }
 }
 
@@ -140,31 +159,69 @@ impl Chord {
         }
     }
     fn is_valid(&self) -> bool {
-        // Same key grammar as parse (proof20): registering a
-        // forged Chord must not install un-fireable keys
-        // (F99, spaces, controls, non-ASCII) parse refuses.
-        let key = &self.key;
-        if key.is_empty() || key.len() > 16 || is_modifier_name(key) {
-            return false;
-        }
-        if !key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            return false;
-        }
-        let f_key_bad = key.len() > 1
-            && key.as_bytes()[0].eq_ignore_ascii_case(&b'f')
-            && key[1..].bytes().all(|b| b.is_ascii_digit())
-            && (key[1..].starts_with('0')
-                || key[1..]
-                    .parse::<u32>()
-                    .map_or(true, |n| !(1..=35).contains(&n)));
-        !f_key_bad
+        // Canonicalised first (register/rebind/lookup all
+        // canonicalise), so a forged `tab` is valid and
+        // conflicts, while a fabricated name (`Banana`,
+        // `F25`, a modifier alone) never registers.
+        !self.key.trim().is_empty() && !is_modifier_name(&self.key) && valid_key_name(&self.key)
     }
 }
 
+/// The key grammar both constructors and parse accept: one
+/// plain character, a named key, or F1..=F24 spelled
+/// canonically. Unknown multi-letter names ("Banana",
+/// "F25", "01") fabricate a key that does not exist.
+fn valid_key_name(k: &str) -> bool {
+    if k.len() > 16 {
+        return false;
+    }
+    if k.len() == 1 {
+        return k.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(
+                    c,
+                    '-' | '_' | '[' | ']' | ';' | ',' | '.' | '/' | '\\' | '=' | '`' | '\''
+                )
+        });
+    }
+    let lower = k.to_ascii_lowercase();
+    if let Some(n) = lower.strip_prefix('f') {
+        if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) {
+            return !n.starts_with('0') && n.parse::<u32>().is_ok_and(|v| (1..=24).contains(&v));
+        }
+    }
+    matches!(
+        lower.as_str(),
+        "tab"
+            | "space"
+            | "enter"
+            | "return"
+            | "escape"
+            | "esc"
+            | "left"
+            | "right"
+            | "up"
+            | "down"
+            | "home"
+            | "end"
+            | "pageup"
+            | "pagedown"
+            | "printscreen"
+            | "capslock"
+            | "numlock"
+            | "scrolllock"
+            | "backspace"
+            | "delete"
+            | "insert"
+            | "pause"
+            | "menu"
+    )
+}
+
 fn canonical_key(k: &str) -> String {
+    if k.len() > 16 {
+        return String::new();
+    }
     match k.trim().to_ascii_lowercase().as_str() {
         "tab" => "Tab".into(),
         "space" => "Space".into(),
@@ -176,6 +233,17 @@ fn canonical_key(k: &str) -> String {
         "down" => "Down".into(),
         "home" => "Home".into(),
         "end" => "End".into(),
+        "pageup" => "PageUp".into(),
+        "pagedown" => "PageDown".into(),
+        "printscreen" => "PrintScreen".into(),
+        "capslock" => "CapsLock".into(),
+        "numlock" => "NumLock".into(),
+        "scrolllock" => "ScrollLock".into(),
+        "backspace" => "Backspace".into(),
+        "delete" => "Delete".into(),
+        "insert" => "Insert".into(),
+        "pause" => "Pause".into(),
+        "menu" => "Menu".into(),
         other if other.len() == 1 => other.to_ascii_uppercase(),
         other => {
             let mut c = other.chars();
@@ -253,7 +321,16 @@ impl ShortcutRegistry {
             }
         }
         if !chord.is_valid() {
-            return Err(format!("invalid chord {:?}", chord.format()));
+            // Shape only: never embed the raw (possibly
+            // secret/hostile) key in the error.
+            return Err(format!(
+                "invalid chord ({} modifier(s), key of {} char(s))",
+                [chord.ctrl, chord.alt, chord.sup, chord.shift]
+                    .iter()
+                    .filter(|b| **b)
+                    .count(),
+                chord.key.chars().take(65).count()
+            ));
         }
         if let Some((_, existing)) = self.entries.iter().find(|(c, _)| c.canonical() == chord) {
             return Err(format!(
@@ -268,20 +345,31 @@ impl ShortcutRegistry {
 
     /// Rebind: replace any existing binding for the chord.
     /// An invalid chord (empty / modifier-only, as `register`
-    /// refuses) is a no-op: rebind must not become the
-    /// back door that installs un-fireable bindings.
-    pub fn rebind(&mut self, chord: Chord, action: WmAction) {
+    /// refuses) or an uncreatable workspace action is refused
+    /// visibly with `Err` and the previous bindings are left
+    /// untouched: rebind must not become the back door that
+    /// installs un-fireable bindings, nor silently drop the
+    /// old binding while reporting nothing.
+    pub fn rebind(&mut self, chord: Chord, action: WmAction) -> Result<(), String> {
         let chord = chord.canonical();
         if let WmAction::SwitchWorkspace(i) | WmAction::MoveWindowToWorkspace(i) = action {
             if i >= crate::model::MAX_WORKSPACES {
-                return;
+                return Err(format!("workspace index {i} is uncreatable"));
             }
         }
         if !chord.is_valid() {
-            return;
+            return Err(format!(
+                "invalid chord ({} modifier(s), key of {} char(s))",
+                [chord.ctrl, chord.alt, chord.sup, chord.shift]
+                    .iter()
+                    .filter(|b| **b)
+                    .count(),
+                chord.key.chars().take(65).count()
+            ));
         }
         self.entries.retain(|(c, _)| c.canonical() != chord);
         self.entries.push((chord, action));
+        Ok(())
     }
 
     pub fn unregister(&mut self, chord: &Chord) -> bool {
@@ -413,8 +501,9 @@ mod tests {
         ] {
             assert_eq!(Chord::parse(s).unwrap().format(), s);
         }
-        assert_eq!(Chord::parse("win+left").unwrap(), Chord::sup("Left"));
-        assert_eq!(Chord::parse("meta+esc").unwrap().key, "Escape");
+        // Aliases/case are not the writer grammar (proof170).
+        assert!(Chord::parse("win+left").is_err());
+        assert!(Chord::parse("meta+esc").is_err());
         assert!(Chord::parse("Hyper+X").is_err());
         assert!(Chord::parse("").is_err());
     }
@@ -437,7 +526,8 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("Alt+Tab"), "{err}");
         // Rebind replaces; unregister removes.
-        r.rebind(Chord::alt("Tab"), WmAction::WorkspaceOverview);
+        r.rebind(Chord::alt("Tab"), WmAction::WorkspaceOverview)
+            .unwrap();
         assert_eq!(
             r.lookup(&Chord::alt("Tab")),
             Some(&WmAction::WorkspaceOverview)
@@ -451,6 +541,86 @@ mod tests {
             assert!(!a.describe().is_empty());
         }
     }
+    #[test]
+    fn proof62_chord_rejects_dup_empty_modifier_key_and_hostile_key() {
+        for bad in [
+            "Ctrl+Ctrl+T",
+            "Ctrl++T",
+            "+T",
+            "Ctrl+",
+            "Ctrl+Alt",
+            "Alt",
+            "Ctrl+\u{202e}evil",
+            "Ctrl+a b",
+            "Ctrl+\u{7}",
+            "Ctrl+Super",
+            "Win+Meta+T",
+            "Ctrl+Control+T",
+        ] {
+            assert!(Chord::parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(Chord::parse(&format!("Ctrl+{}", "x".repeat(100))).is_err());
+    }
+
+    #[test]
+    fn proof123_chord_no_padded_or_fabricated_keys() {
+        for bad in [
+            " Ctrl+T",
+            "Ctrl +T",
+            "Ctrl+ T",
+            "Ctrl+T ",
+            "Ctrl\t+T",
+            "Ctrl+Banana",
+            "Ctrl+F0",
+            "Ctrl+F25",
+            "Ctrl+F01",
+            "Ctrl+00",
+            "Ctrl+01",
+            "Ctrl+123",
+            "Ctrl+Ctrlx",
+            "Ctrl+PageupX",
+        ] {
+            assert!(Chord::parse(bad).is_err(), "{bad:?}");
+        }
+        // Real named/function keys canonicalize (pins).
+        assert_eq!(Chord::parse("Ctrl+PageUp").unwrap().key, "PageUp");
+        assert!(Chord::parse("ctrl+pagedown").is_err()); // proof170
+        assert_eq!(Chord::parse("Ctrl+F12").unwrap().key, "F12");
+        assert_eq!(Chord::parse("Ctrl+Delete").unwrap().key, "Delete");
+        assert_eq!(Chord::new("Banana").key, "");
+        assert_eq!(Chord::new("\u{202e}").key, "");
+    }
+}
+
+#[cfg(test)]
+mod proof170_tests {
+    use super::*;
+    #[test]
+    fn proof170_chord_exact_writer_grammar() {
+        for bad in [
+            "win+Left",
+            "Super+left",
+            "ctrl+T",
+            "Control+T",
+            "Shift+Super+1",
+            "Super+Shift+esc",
+            "Ctrl+return",
+            "Ctrl+f12",
+            "Ctrl+t",
+            "Alt+Shift+Tab ",
+        ] {
+            assert!(Chord::parse(bad).is_err(), "{bad:?}");
+        }
+        for ok in [
+            "Ctrl+Alt+Super+Shift+T",
+            "Alt+Shift+Tab",
+            "Super+Shift+1",
+            "Ctrl+F12",
+            "Ctrl+Escape",
+        ] {
+            assert_eq!(Chord::parse(ok).unwrap().format(), ok);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -459,14 +629,14 @@ mod proof9_tests {
     #[test]
     fn proof9_rebind_refuses_invalid_chords_and_describe_saturates() {
         let mut r = ShortcutRegistry::new();
-        r.rebind(Chord::new("Shift"), WmAction::Minimize);
-        r.rebind(Chord::new(""), WmAction::Minimize);
+        assert!(r.rebind(Chord::new("Shift"), WmAction::Minimize).is_err());
+        assert!(r.rebind(Chord::new(""), WmAction::Minimize).is_err());
         assert!(r.lookup(&Chord::new("Shift")).is_none());
         assert!(r.lookup(&Chord::new("")).is_none());
         assert!(r.entries().is_empty());
         // Valid rebind still replaces.
-        r.rebind(Chord::sup("1"), WmAction::Minimize);
-        r.rebind(Chord::sup("1"), WmAction::ToggleMaximize);
+        r.rebind(Chord::sup("1"), WmAction::Minimize).unwrap();
+        r.rebind(Chord::sup("1"), WmAction::ToggleMaximize).unwrap();
         assert_eq!(r.entries().len(), 1);
         assert!(!WmAction::SwitchWorkspace(usize::MAX).describe().is_empty());
         assert!(!WmAction::MoveWindowToWorkspace(usize::MAX)
@@ -519,7 +689,7 @@ mod proof20_tests {
         assert!(r.register(Chord::new("F99"), WmAction::Minimize).is_err());
         assert!(r.register(Chord::new("a b"), WmAction::Minimize).is_err());
         assert!(r.register(Chord::new("+"), WmAction::Minimize).is_err());
-        r.rebind(Chord::new("F99"), WmAction::Minimize);
+        assert!(r.rebind(Chord::new("F99"), WmAction::Minimize).is_err());
         assert!(r.entries().is_empty(), "invalid chords installed");
     }
 }
@@ -536,7 +706,9 @@ mod proof21_tests {
         assert!(r
             .register(Chord::sup("9"), WmAction::MoveWindowToWorkspace(usize::MAX))
             .is_err());
-        r.rebind(Chord::sup("8"), WmAction::SwitchWorkspace(usize::MAX));
+        assert!(r
+            .rebind(Chord::sup("8"), WmAction::SwitchWorkspace(usize::MAX))
+            .is_err());
         assert!(
             r.entries().is_empty(),
             "unfireable bindings installed: {:?}",
@@ -545,5 +717,61 @@ mod proof21_tests {
         assert!(r
             .register(Chord::sup("1"), WmAction::SwitchWorkspace(11))
             .is_ok());
+    }
+}
+
+#[cfg(test)]
+mod resume1_tests {
+    use super::*;
+    #[test]
+    fn huge_key_name_refused() {
+        assert!(Chord::sup(&"x".repeat(100_000)).key.is_empty());
+        assert_eq!(Chord::sup("Tab").key, "Tab");
+    }
+}
+
+#[cfg(test)]
+mod wm3_tests {
+    use super::*;
+    #[test]
+    fn wm3_rebind_invalid_is_visible_and_keeps_old_binding() {
+        let mut r = ShortcutRegistry::new();
+        r.register(Chord::sup("Q"), WmAction::CloseWindow).unwrap();
+        // Invalid chord / uncreatable action: Err, old state intact.
+        assert!(r.rebind(Chord::new("Shift"), WmAction::Minimize).is_err());
+        assert!(r
+            .rebind(Chord::sup("Q"), WmAction::SwitchWorkspace(usize::MAX))
+            .is_err());
+        assert_eq!(r.lookup(&Chord::sup("Q")), Some(&WmAction::CloseWindow));
+        assert_eq!(r.entries().len(), 1);
+        r.rebind(Chord::sup("Q"), WmAction::Minimize).unwrap();
+        assert_eq!(r.lookup(&Chord::sup("Q")), Some(&WmAction::Minimize));
+    }
+    #[test]
+    fn wm3_format_and_register_error_never_echo_hostile_key() {
+        let forged = Chord {
+            ctrl: true,
+            alt: false,
+            shift: false,
+            sup: false,
+            key: "\u{1b}[31msecret\u{202e}+Alt".into(),
+        };
+        let shown = forged.format();
+        assert!(
+            !shown.contains('\u{1b}') && !shown.contains('\u{202e}'),
+            "{shown:?}"
+        );
+        assert!(!shown.contains("+Alt"), "forged modifier in {shown:?}");
+        let mut r = ShortcutRegistry::new();
+        let err = r.register(forged, WmAction::Minimize).unwrap_err();
+        assert!(
+            !err.contains("secret") && !err.contains('\u{1b}'),
+            "{err:?}"
+        );
+        assert!(Chord::parse("Ctrl+\u{1b}secret").is_err());
+        let err = Chord::parse("Bogus+secretkey").unwrap_err();
+        assert!(!err.contains("secretkey"), "{err:?}");
+        // Valid chords still format exactly.
+        assert_eq!(Chord::alt("Tab").format(), "Alt+Tab");
     }
 }

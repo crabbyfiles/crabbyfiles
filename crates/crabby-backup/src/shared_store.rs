@@ -233,8 +233,10 @@ pub struct SharedStorePlan {
     pub legacy_bytes: u64,
     pub steps: Vec<SharedStoreStep>,
     pub blockers: Vec<String>,
-    /// Non-cryptographic FNV-1a fingerprint of the canonical
-    /// plan lines, binding a confirmation to this exact plan.
+    /// SHA-256 fingerprint of the canonical plan lines
+    /// (policy, every job, every chunk hash/length and its
+    /// holders; for job plans also the store path and job
+    /// folders), binding a confirmation to this exact plan.
     pub fingerprint: String,
 }
 
@@ -264,15 +266,27 @@ fn valid_hash(h: &str) -> bool {
     h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// SHA-256 over length-prefixed canonical lines. The old
+/// FNV-1a over aggregate lines bound neither chunk identity
+/// nor the store/job folders, so a confirmation could be
+/// replayed against a different inventory with the same
+/// totals; the lines fed here now name every chunk and
+/// holder (and, for job plans, the store and job folders).
 fn fingerprint(lines: &[String]) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut hash = foundation::crypto::Sha256::new();
+    hash.update(b"crabby-backup shared-store fingerprint v2");
     for line in lines {
-        for b in line.bytes().chain(std::iter::once(b'\n')) {
-            hash ^= b as u64;
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
+        hash.update(&(line.len() as u64).to_le_bytes());
+        hash.update(line.as_bytes());
     }
-    format!("{hash:016x}")
+    crate::hex(&hash.finalize())
+}
+
+fn policy_line(policy: &SharedStorePolicy) -> String {
+    format!(
+        "policy|{}|{}|{}",
+        policy.min_saving_bytes, policy.min_saving_basis_points, policy.verify_before_retire
+    )
 }
 
 /// Plan a cross-job shared chunk store. See module docs.
@@ -293,16 +307,18 @@ pub fn plan_shared_store(
             "{total_refs} chunk references exceeds the {MAX_SHARED_CHUNK_REFS} cap"
         ));
     }
-    let mut seen_jobs: BTreeSet<&str> = BTreeSet::new();
+    // Case-fold duplicates too: job folders collide on
+    // case-insensitive filesystems (proof100).
+    let mut seen_jobs: BTreeSet<String> = BTreeSet::new();
     for inv in inventories {
         if inv.job_id.is_empty() || inv.job_id.len() > MAX_SHARED_JOB_ID_LEN {
             blockers.push(format!("invalid job id {:?}", inv.job_id));
-        } else if !seen_jobs.insert(inv.job_id.as_str()) {
+        } else if !seen_jobs.insert(inv.job_id.to_ascii_lowercase()) {
             blockers.push(format!("duplicate job id {:?}", inv.job_id));
         }
-        if inv.job_id.chars().any(|c| c.is_control()) {
+        if inv.job_id.chars().any(|c| c.is_control()) || crate::has_invisible_format(&inv.job_id) {
             blockers.push(format!(
-                "job id {:?} contains control characters",
+                "job id {:?} contains control or invisible format characters",
                 inv.job_id
             ));
         }
@@ -443,15 +459,31 @@ pub fn plan_shared_store(
         }
     }
 
-    let mut lines: Vec<String> = jobs
-        .iter()
-        .map(|j| {
-            format!(
-                "job|{}|{}|{}|{}",
-                j.job_id, j.unique_chunks, j.stored_bytes, j.reclaimable_bytes
-            )
-        })
-        .collect();
+    let mut lines: Vec<String> = vec![policy_line(policy)];
+    for job in &jobs {
+        lines.push(format!(
+            "job|{}|{}|{}|{}|{}|{}|{}",
+            job.job_id,
+            job.snapshots,
+            job.unique_chunks,
+            job.stored_bytes,
+            job.reclaimable_bytes,
+            job.legacy_files,
+            job.legacy_bytes
+        ));
+    }
+    // Every chunk identity with its length and holder set:
+    // two inventories with equal totals but different chunks
+    // (or different holders) must not share a fingerprint.
+    for (hash, (len, holding)) in &holders {
+        lines.push(format!(
+            "chunk|{hash}|{len}|{}",
+            holding.iter().copied().collect::<Vec<_>>().join(",")
+        ));
+    }
+    for blocker in &blockers {
+        lines.push(format!("blocker|{blocker}"));
+    }
     lines.push(format!(
         "union|{}|{}|{}",
         holders.len(),
@@ -508,7 +540,9 @@ pub enum SharedStoreMarker {
 pub fn shared_store_marker(job_dir: &Path) -> SharedStoreMarker {
     let path = job_dir.join(SHARED_STORE_MARKER);
     let mut bytes = Vec::new();
-    match fs::File::open(&path) {
+    // No-follow: a copied-in job folder must not aim the
+    // marker read at a FIFO (hang) or another file.
+    match crate::open_regular_no_follow(&path) {
         Ok(f) => {
             if f.take(MAX_MARKER_BYTES + 1)
                 .read_to_end(&mut bytes)
@@ -575,8 +609,130 @@ pub fn shared_store_for_job_dir(job_dir: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Membership record inside the shared store itself,
+/// written at migration: every job (id + folder) known to
+/// use this store. Per-job markers alone cannot prove GC
+/// completeness — a job migrated in a separate batch is
+/// named by no supplied job's marker, so collecting against
+/// one batch would delete the other batch's chunks. GC
+/// therefore requires the supplied set to match this record
+/// exactly. Stores migrated before the record existed have
+/// none: GC refuses with guidance to re-run migration
+/// (which establishes it) rather than guessing completeness.
+pub const SHARED_STORE_MEMBERSHIP: &str = ".crabby-shared-store-members.txt";
+const MAX_MEMBERSHIP_BYTES: u64 = 4 * 1024 * 1024;
+
+fn read_membership(shared_store: &Path) -> Result<Option<Vec<(String, PathBuf)>>> {
+    let path = shared_store.join(SHARED_STORE_MEMBERSHIP);
+    let mut bytes = Vec::new();
+    match crate::open_regular_no_follow(&path) {
+        Ok(f) => {
+            if f.take(MAX_MEMBERSHIP_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .is_err()
+            {
+                return invalid(format!(
+                    "shared store membership record {} is unreadable; GC/migration refused",
+                    path.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return invalid(format!(
+                "shared store membership record {} is unreadable ({e}); GC/migration refused",
+                path.display()
+            ))
+        }
+    }
+    if bytes.len() as u64 > MAX_MEMBERSHIP_BYTES {
+        return invalid("shared store membership record is too large; refusing");
+    }
+    let text = String::from_utf8(bytes).map_err(|_| {
+        crate::BackupError::Invalid("shared store membership record is not UTF-8; refusing".into())
+    })?;
+    let mut lines = text.lines();
+    if lines.next() != Some("CRABBY-SHARED-STORE-MEMBERS 1") {
+        return invalid("shared store membership record has a bad header; refusing");
+    }
+    let mut members: Vec<(String, PathBuf)> = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("job|") else {
+            return invalid(format!(
+                "shared store membership record has a bad line {line:?}; refusing"
+            ));
+        };
+        let Some((id, dir)) = rest.split_once('|') else {
+            return invalid(format!(
+                "shared store membership record has a bad line {line:?}; refusing"
+            ));
+        };
+        if id.is_empty() || dir.is_empty() {
+            return invalid("shared store membership record has an empty job id/folder; refusing");
+        }
+        members.push((id.to_string(), PathBuf::from(dir)));
+    }
+    if members.is_empty() || members.len() > MAX_SHARED_JOBS {
+        return invalid("shared store membership record names no (or too many) jobs; refusing");
+    }
+    let mut sorted = members.clone();
+    sorted.sort();
+    sorted.dedup();
+    if sorted != members {
+        return invalid("shared store membership record is not in canonical sorted form; refusing");
+    }
+    Ok(Some(members))
+}
+
+fn write_membership(shared_store: &Path, members: &[(String, PathBuf)]) -> Result<()> {
+    let mut text = String::from("CRABBY-SHARED-STORE-MEMBERS 1\n");
+    for (id, dir) in members {
+        if id.contains(['|', ',', '\n', '\r'])
+            || dir.to_string_lossy().chars().any(|c| c.is_control())
+        {
+            return invalid(format!(
+                "job {id:?} / folder {} cannot be recorded in the shared-store membership record; refusing to migrate",
+                dir.display()
+            ));
+        }
+        text.push_str(&format!("job|{id}|{}\n", dir.display()));
+    }
+    let (temp, mut f) = create_unique_temp(shared_store, "tmp-shared-members")?;
+    let result = (|| -> Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        rename_replace(&temp, &shared_store.join(SHARED_STORE_MEMBERSHIP))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
 fn load_job_manifests(job_dir: &Path) -> Result<Vec<(PathBuf, SnapshotManifest)>> {
     let snapshots = job_dir.join("snapshots");
+    // A symlinked snapshots/ would feed GC/migration a
+    // foreign catalog (live chunks look unreferenced).
+    match fs::symlink_metadata(&snapshots) {
+        Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {}
+        Ok(_) => {
+            return invalid(format!(
+                "{} is not a real directory; refusing to read a foreign catalog",
+                snapshots.display()
+            ))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    }
     let mut out = Vec::new();
     let entries = match fs::read_dir(&snapshots) {
         Ok(entries) => entries,
@@ -683,6 +839,7 @@ fn check_job_set(jobs: &[BackupJob], shared_store: &Path) -> Result<()> {
         .to_string_lossy()
         .chars()
         .any(|c| c == '|' || c.is_control())
+        || crate::has_invisible_format(&shared_store.to_string_lossy())
     {
         return invalid(
             "shared store path cannot be recorded in the marker (contains | or control characters)",
@@ -709,7 +866,24 @@ pub fn plan_shared_store_for_jobs(
             .collect();
         inventories.push(inventory_from_manifests(job.id.clone(), &manifests));
     }
-    Ok(plan_shared_store(&inventories, policy))
+    let mut plan = plan_shared_store(&inventories, policy);
+    // The pure planner cannot see where anything lives, so
+    // bind the confirmation to the destination store path
+    // and each job's id + folder here: confirming a plan
+    // reviewed for one store/folder set must not execute
+    // against another with a coincidentally equal inventory.
+    let mut sorted: Vec<&BackupJob> = jobs.iter().collect();
+    sorted.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut lines = vec![
+        format!("store|{}", shared_store.display()),
+        policy_line(policy),
+    ];
+    for job in sorted {
+        lines.push(format!("job|{}|{}", job.id, job.job_dir().display()));
+    }
+    lines.push(format!("plan|{}", plan.fingerprint));
+    plan.fingerprint = fingerprint(&lines);
+    Ok(plan)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -929,7 +1103,35 @@ pub fn execute_shared_store_migration(
         }
     }
 
-    let job_ids: Vec<String> = sorted.iter().map(|j| j.id.clone()).collect();
+    // Store-side membership first (union with any existing
+    // record, so a second migration batch does not erase
+    // the first batch from GC's completeness proof), then
+    // per-job markers naming the full membership. A failure
+    // between the two leaves GC refusing (a recorded job
+    // has no marker yet) until migration is re-run — loud,
+    // never a silent partial collect.
+    let mut members: BTreeMap<String, PathBuf> = read_membership(shared_store)?
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    for job in jobs {
+        match members.get(&job.id) {
+            Some(dir) if *dir != job.job_dir() => {
+                return invalid(format!(
+                    "shared store membership record already names job {} at {}; refusing to also record it at {}",
+                    job.id,
+                    dir.display(),
+                    job.job_dir().display()
+                ));
+            }
+            _ => {
+                members.insert(job.id.clone(), job.job_dir());
+            }
+        }
+    }
+    let members: Vec<(String, PathBuf)> = members.into_iter().collect();
+    write_membership(shared_store, &members)?;
+    let job_ids: Vec<String> = members.iter().map(|(id, _)| id.clone()).collect();
     for job in jobs {
         write_marker(&job.job_dir(), shared_store, &plan.fingerprint, &job_ids)?;
     }
@@ -1117,10 +1319,13 @@ fn same_store(a: &Path, b: &Path) -> bool {
 
 /// Validate the job set for shared GC: every job must be
 /// repointed at exactly this store by a well-formed marker,
-/// and every job any marker names must be supplied — an
-/// omitted job's references are unknowable, so collecting
-/// without it could delete its chunks.
-fn check_gc_job_set(jobs: &[BackupJob], shared_store: &Path) -> Result<()> {
+/// every job any marker names must be supplied, and the
+/// supplied set must match the store-side membership record
+/// exactly — an omitted job's references are unknowable, so
+/// collecting without it could delete its chunks, and a
+/// marker-only check cannot see a job migrated in another
+/// batch. Returns the recorded membership.
+fn check_gc_job_set(jobs: &[BackupJob], shared_store: &Path) -> Result<Vec<(String, PathBuf)>> {
     if jobs.is_empty() {
         return invalid("shared-store GC needs at least one job");
     }
@@ -1200,7 +1405,33 @@ fn check_gc_job_set(jobs: &[BackupJob], shared_store: &Path) -> Result<()> {
             missing.iter().map(|id| id.as_str()).collect::<Vec<_>>().join(", ")
         ));
     }
-    Ok(())
+    // Store-side completeness proof: markers alone cannot
+    // name a job migrated in a separate batch.
+    let Some(members) = read_membership(shared_store)? else {
+        return invalid(format!(
+            "shared-store GC refused: {} has no membership record ({SHARED_STORE_MEMBERSHIP}); it was migrated before the record existed, so the full job set cannot be proven — re-run shared-store migration naming every job that uses this store to establish the record, then GC",
+            shared_store.display()
+        ));
+    };
+    let supplied: BTreeMap<String, PathBuf> =
+        jobs.iter().map(|j| (j.id.clone(), j.job_dir())).collect();
+    let recorded: BTreeMap<String, PathBuf> = members.iter().cloned().collect();
+    if supplied != recorded {
+        let not_supplied: Vec<&String> = recorded
+            .keys()
+            .filter(|id| supplied.get(*id) != recorded.get(*id))
+            .collect();
+        let not_recorded: Vec<&String> = supplied
+            .keys()
+            .filter(|id| recorded.get(*id) != supplied.get(*id))
+            .collect();
+        return invalid(format!(
+            "shared-store GC refused: supplied jobs do not match the store membership record exactly (recorded but not supplied as recorded: {}; supplied but not recorded as supplied: {}); collect only with every recorded job, at its recorded folder",
+            not_supplied.iter().map(|id| id.as_str()).collect::<Vec<_>>().join(", "),
+            not_recorded.iter().map(|id| id.as_str()).collect::<Vec<_>>().join(", ")
+        ));
+    }
+    Ok(members)
 }
 
 /// Plan shared-store garbage collection (Leap-21). Read-only.
@@ -1208,7 +1439,7 @@ fn check_gc_job_set(jobs: &[BackupJob], shared_store: &Path) -> Result<()> {
 /// a chunk recorded at two lengths, a malformed/absent/
 /// mismatched marker, or a marker-named job not supplied.
 pub fn plan_shared_store_gc(jobs: &[BackupJob], shared_store: &Path) -> Result<SharedGcPlan> {
-    check_gc_job_set(jobs, shared_store)?;
+    let members = check_gc_job_set(jobs, shared_store)?;
     let mut referenced: BTreeMap<String, u32> = BTreeMap::new();
     let mut snapshots_scanned = 0usize;
     let mut total_refs = 0usize;
@@ -1246,7 +1477,10 @@ pub fn plan_shared_store_gc(jobs: &[BackupJob], shared_store: &Path) -> Result<S
             }
         }
     }
-    let (on_disk, invalid_entries) = store_chunks(shared_store)?;
+    let (on_disk, mut invalid_entries) = store_chunks(shared_store)?;
+    // Our own membership record is expected store content,
+    // not an unrecognized entry.
+    invalid_entries.retain(|entry| entry != SHARED_STORE_MEMBERSHIP);
     let mut missing_referenced = Vec::new();
     let mut corrupt_referenced = Vec::new();
     for (hash, len) in &referenced {
@@ -1282,6 +1516,9 @@ pub fn plan_shared_store_gc(jobs: &[BackupJob], shared_store: &Path) -> Result<S
     ];
     for (id, dir) in job_ids.iter().zip(&job_dirs) {
         lines.push(format!("job|{id}|{}", dir.display()));
+    }
+    for (id, dir) in &members {
+        lines.push(format!("member|{id}|{}", dir.display()));
     }
     for (hash, len) in &referenced {
         lines.push(format!("ref|{hash}|{len}"));
@@ -1329,7 +1566,8 @@ pub fn execute_shared_store_gc(
     shared_store: &Path,
     confirm_fingerprint: &str,
 ) -> Result<SharedGcReport> {
-    check_gc_job_set(jobs, shared_store)?;
+    // Re-checked inside the re-plan below under the locks.
+    let _ = check_gc_job_set(jobs, shared_store)?;
     let mut sorted: Vec<&BackupJob> = jobs.iter().collect();
     sorted.sort_by(|a, b| a.id.cmp(&b.id));
     let mut locks = Vec::with_capacity(sorted.len());
@@ -1816,5 +2054,159 @@ mod tests {
         let err = execute_shared_store_gc(&jobs, &shared, &plan.fingerprint).unwrap_err();
         assert!(err.to_string().contains("changed since review"), "{err}");
         assert!(orphan.exists(), "stale plan deletes nothing");
+    }
+    #[test]
+    fn fingerprint_binds_chunk_identity_holders_and_policy() {
+        // Same totals, different chunk identity: the old
+        // aggregate fingerprint collided; SHA-256 over every
+        // (hash, len, holders) must not.
+        let a = plan_shared_store(
+            &[
+                inv("a", vec![chunk(1, 100), chunk(2, 50)]),
+                inv("b", vec![chunk(1, 100), chunk(3, 70)]),
+            ],
+            &SharedStorePolicy::default(),
+        );
+        let swapped = plan_shared_store(
+            &[
+                inv("a", vec![chunk(4, 100), chunk(2, 50)]),
+                inv("b", vec![chunk(4, 100), chunk(3, 70)]),
+            ],
+            &SharedStorePolicy::default(),
+        );
+        assert_eq!(a.stored_bytes, swapped.stored_bytes);
+        assert_ne!(a.fingerprint, swapped.fingerprint);
+        assert_eq!(a.fingerprint.len(), 64, "SHA-256 hex");
+        // Same chunks, different holders.
+        let reheld = plan_shared_store(
+            &[
+                inv("a", vec![chunk(1, 100), chunk(2, 50), chunk(3, 70)]),
+                inv("b", vec![chunk(1, 100)]),
+            ],
+            &SharedStorePolicy::default(),
+        );
+        assert_ne!(a.fingerprint, reheld.fingerprint);
+        // Same inventory, different policy.
+        let policy = SharedStorePolicy {
+            min_saving_bytes: 2,
+            ..Default::default()
+        };
+        let repolicied = plan_shared_store(
+            &[
+                inv("a", vec![chunk(1, 100), chunk(2, 50)]),
+                inv("b", vec![chunk(1, 100), chunk(3, 70)]),
+            ],
+            &policy,
+        );
+        assert_ne!(a.fingerprint, repolicied.fingerprint);
+        // Deterministic for identical input.
+        let again = plan_shared_store(
+            &[
+                inv("b", vec![chunk(3, 70), chunk(1, 100)]),
+                inv("a", vec![chunk(2, 50), chunk(1, 100)]),
+            ],
+            &SharedStorePolicy::default(),
+        );
+        assert_eq!(a.fingerprint, again.fingerprint);
+    }
+
+    #[test]
+    fn job_plan_fingerprint_binds_store_path_and_job_folders() {
+        let tmp = TempDir::new("fp-store");
+        let (alpha, beta) = two_jobs(&tmp.0);
+        let jobs = vec![alpha, beta];
+        let one = plan_shared_store_for_jobs(
+            &jobs,
+            &tmp.0.join("store-one"),
+            &SharedStorePolicy::default(),
+        )
+        .unwrap();
+        let two = plan_shared_store_for_jobs(
+            &jobs,
+            &tmp.0.join("store-two"),
+            &SharedStorePolicy::default(),
+        )
+        .unwrap();
+        assert_ne!(
+            one.fingerprint, two.fingerprint,
+            "same inventory, different destination store"
+        );
+        // Confirming store-one's plan against store-two refuses.
+        assert!(execute_shared_store_migration(
+            &jobs,
+            &tmp.0.join("store-two"),
+            &SharedStorePolicy::default(),
+            &one.fingerprint,
+            false,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn gc_refuses_legacy_store_without_membership_record() {
+        let tmp = TempDir::new("gc-legacy");
+        let (jobs, shared) = migrated(&tmp.0);
+        // Membership record written at migration, exact set GCs.
+        assert!(shared.join(SHARED_STORE_MEMBERSHIP).is_file());
+        assert!(plan_shared_store_gc(&jobs, &shared).is_ok());
+        // Simulate a pre-record store: GC refuses honestly
+        // with re-migration guidance instead of guessing.
+        fs::remove_file(shared.join(SHARED_STORE_MEMBERSHIP)).unwrap();
+        let err = plan_shared_store_gc(&jobs, &shared).unwrap_err();
+        assert!(err.to_string().contains("no membership record"), "{err}");
+        assert!(err.to_string().contains("re-run"), "{err}");
+        // Re-running migration re-establishes the record.
+        let plan =
+            plan_shared_store_for_jobs(&jobs, &shared, &SharedStorePolicy::default()).unwrap();
+        execute_shared_store_migration(
+            &jobs,
+            &shared,
+            &SharedStorePolicy::default(),
+            &plan.fingerprint,
+            false,
+        )
+        .unwrap();
+        assert!(plan_shared_store_gc(&jobs, &shared).is_ok());
+    }
+
+    #[test]
+    fn gc_membership_covers_second_migration_batch() {
+        // Batch 1 migrates alpha+beta; batch 2 migrates
+        // gamma+delta into the same store. Markers from
+        // batch 1 name only alpha+beta, so marker-only GC
+        // with batch 1 would collect gamma/delta chunks;
+        // the membership record must refuse it.
+        let tmp = TempDir::new("gc-batches");
+        let (jobs, shared) = migrated(&tmp.0);
+        let mut second = Vec::new();
+        for name in ["Gamma", "Delta"] {
+            let src = tmp.0.join(format!("src-{name}"));
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("shared.txt"), "shared content ".repeat(500)).unwrap();
+            fs::write(src.join("own.txt"), format!("{name}-only")).unwrap();
+            let job = BackupJob::new(name, vec![src], tmp.0.join("dest"));
+            crate::run_backup(&job, 1_700_000_000).unwrap();
+            second.push(job);
+        }
+        let plan =
+            plan_shared_store_for_jobs(&second, &shared, &SharedStorePolicy::default()).unwrap();
+        execute_shared_store_migration(
+            &second,
+            &shared,
+            &SharedStorePolicy::default(),
+            &plan.fingerprint,
+            true,
+        )
+        .unwrap();
+        // Either batch alone refuses; all four together pass.
+        assert!(plan_shared_store_gc(&jobs, &shared).is_err());
+        assert!(plan_shared_store_gc(&second, &shared).is_err());
+        let all: Vec<BackupJob> = jobs.iter().chain(second.iter()).cloned().collect();
+        let gc = plan_shared_store_gc(&all, &shared).unwrap();
+        assert!(gc.unreferenced.is_empty(), "{}", gc.summary());
+        for job in &all {
+            let snaps = crate::list_snapshots(job);
+            assert!(verify_snapshot(&snaps[0].dir).unwrap().is_healthy());
+        }
     }
 }

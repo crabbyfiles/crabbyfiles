@@ -1089,6 +1089,33 @@ mod tests {
     }
 
     #[test]
+    fn wifi_tile_under_airplane_with_stored_on_turns_on_not_off() {
+        // Contradictory stored state (imported/hand-edited
+        // file: airplane on, Wi-Fi stored on — the health
+        // check flags exactly this). The tile shows Wi-Fi
+        // off and promises turning it on exits airplane
+        // mode, so one tap must do that; flipping the stored
+        // preference instead turned Wi-Fi off and left
+        // airplane mode on, contradicting the tile.
+        let mut s = Settings::default();
+        s.airplane_mode = true;
+        s.wifi = true;
+        let view = tile_view(TileKind::Wifi, &s, &ctx());
+        assert!(!view.on, "tile must show effective off");
+        // The confirmation gate on the live path must agree
+        // on the direction before anything is applied.
+        let confirmation =
+            settings::confirmation_for("network.wifi", Action::Toggle, &s, &Snapshot::default())
+                .expect("wifi toggle is confirmation-gated");
+        assert_eq!(confirmation.title, "Turn Wi-Fi on?");
+        assert_eq!(confirmation.confirm_label, "Turn on");
+        let (_, status) = toggle_tile(TileKind::Wifi, &mut s, &ctx()).unwrap();
+        assert!(s.wifi && !s.airplane_mode, "status: {status}");
+        assert!(status.contains("on"), "status: {status}");
+        assert!(tile_view(TileKind::Wifi, &s, &ctx()).on);
+    }
+
+    #[test]
     fn wifi_on_without_interface_is_degraded_not_fake_connected() {
         let s = Settings::default();
         let mut c = ctx();

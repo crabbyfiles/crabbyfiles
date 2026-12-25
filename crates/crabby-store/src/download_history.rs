@@ -27,7 +27,10 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     if text.chars().count() > max {
         return Err(format!("{what} over {max} chars; refusing"));
     }
-    if text.chars().any(|c| c.is_control() || c == '|' || c == ';') {
+    if text
+        .chars()
+        .any(|c| c.is_control() || crate::is_format_char(c) || c == '|' || c == ';')
+    {
         return Err(format!("{what} holds control or separator characters"));
     }
     let lower = text.to_ascii_lowercase();
@@ -59,9 +62,8 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     Ok(())
 }
 fn num(text: &str, what: &str) -> Result<u64, String> {
-    text.trim()
-        .parse()
-        .map_err(|_| format!("{what} wants a number, got {text:?}"))
+    crate::parse_canonical_u64(text)
+        .ok_or_else(|| format!("{what} wants a canonical number, got {text:?}"))
 }
 fn esc(text: &str) -> String {
     text.replace('%', "%25")
@@ -70,26 +72,7 @@ fn esc(text: &str) -> String {
         .replace('\r', "%0D")
 }
 fn unesc(text: &str) -> Result<String, String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("bad escape at end of file".into());
-            }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| "bad escape in file".to_string())?;
-            out.push(
-                u8::from_str_radix(hex, 16).map_err(|_| format!("bad escape %{hex} in file"))?,
-            );
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|_| "file is not UTF-8".to_string())
+    crate::unesc_canonical(text, false)
 }
 fn one_of(value: &str, allowed: &[&str], what: &str) -> Result<(), String> {
     if allowed.contains(&value) {
@@ -160,12 +143,12 @@ impl DownloadRecord {
             return Err(format!("download_history spec {spec:?} wants app|version|day|size-mb|result|verified yes/no"));
         }
         let entry = DownloadRecord {
-            app: parts[0].trim().into(),
-            version: parts[1].trim().into(),
+            app: parts[0].into(),
+            version: parts[1].into(),
             day: num(parts[2], "download_history day")?,
             size_mb: num(parts[3], "download_history size-mb")?,
-            result: parts[4].trim().into(),
-            verified: yes_no(parts[5].trim(), "download_history verified")?,
+            result: parts[4].into(),
+            verified: yes_no(parts[5], "download_history verified")?,
         };
         entry.validate()?;
         Ok(entry)
@@ -268,9 +251,15 @@ impl DownloadHistoryBook {
                 entry.app, entry.version, entry.day
             ));
         }
+        // Validate the candidate book before committing: if
+        // this book is already invalid (bad account/retention,
+        // a pre-existing duplicate), the error must leave it
+        // exactly as it was, not with the new entry appended.
         let line = entry.line();
-        self.entries.push(entry);
-        self.validate()?;
+        let mut candidate = self.clone();
+        candidate.entries.push(entry);
+        candidate.validate()?;
+        *self = candidate;
         Ok(line)
     }
     /// Header: download-history retention days.
@@ -280,21 +269,22 @@ impl DownloadHistoryBook {
         entries: &str,
     ) -> Result<DownloadHistoryBook, String> {
         let mut book = DownloadHistoryBook {
-            account: owner.trim().into(),
+            account: owner.into(),
             ..Default::default()
         };
-        if !header.trim().is_empty() {
+        if !header.is_empty() {
             book.retention_days = num(header, "download-history retention days")?;
         }
-        for part in entries.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record_entry(part.trim())?;
+        if !entries.is_empty() {
+            for part in entries.split(';') {
+                book.record_entry(part)?;
+            }
         }
         book.validate()?;
         Ok(book)
     }
     /// Record one entry, or a step: `result:<app>:<version>:<day>:<result>` or `verify:<app>:<version>:<day>`.
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
-        let spec = spec.trim();
         if let Some(rest) = spec.strip_prefix("result:") {
             let parts: Vec<&str> = rest.split(':').collect();
             if parts.len() != 4 {
@@ -303,18 +293,19 @@ impl DownloadHistoryBook {
                 );
             }
             let day = num(parts[2], "download day")?;
-            let entry = self
+            let index = self
                 .entries
-                .iter_mut()
-                .find(|e| e.app == parts[0] && e.version == parts[1] && e.day == day)
+                .iter()
+                .position(|e| e.app == parts[0] && e.version == parts[1] && e.day == day)
                 .ok_or_else(|| {
                     format!(
                         "no download {} {} day {day} recorded; refusing",
                         parts[0], parts[1]
                     )
                 })?;
+            let entry = &self.entries[index];
             let mut candidate = entry.clone();
-            candidate.result = parts[3].trim().into();
+            candidate.result = parts[3].into();
             if candidate.result != "completed" {
                 candidate.verified = false;
             }
@@ -325,9 +316,13 @@ impl DownloadHistoryBook {
                     entry.app, entry.version, candidate.result
                 ));
             }
-            *entry = candidate;
-            let line = entry.line();
-            self.validate()?;
+            // Candidate book validated before committing, so a
+            // book-level error leaves this book unchanged.
+            let line = candidate.line();
+            let mut candidate_book = self.clone();
+            candidate_book.entries[index] = candidate;
+            candidate_book.validate()?;
+            *self = candidate_book;
             return Ok(vec![
                 format!("Updated {line}."),
                 "Recorded download history only: nothing was downloaded or deleted.".into(),
@@ -339,29 +334,34 @@ impl DownloadHistoryBook {
                 return Err("download verify step wants verify:<app>:<version>:<day>".into());
             }
             let day = num(parts[2], "download day")?;
-            let entry = self
+            let index = self
                 .entries
-                .iter_mut()
-                .find(|e| e.app == parts[0] && e.version == parts[1] && e.day == day)
+                .iter()
+                .position(|e| e.app == parts[0] && e.version == parts[1] && e.day == day)
                 .ok_or_else(|| {
                     format!(
                         "no download {} {} day {day} recorded; refusing",
                         parts[0], parts[1]
                     )
                 })?;
-            let mut candidate = entry.clone();
+            let mut candidate = self.entries[index].clone();
             candidate.verified = true;
             candidate.validate()?;
-            *entry = candidate;
-            let line = entry.line();
-            self.validate()?;
+            // Candidate book validated before committing, so a
+            // book-level error leaves this book unchanged.
+            let line = candidate.line();
+            let mut candidate_book = self.clone();
+            candidate_book.entries[index] = candidate;
+            candidate_book.validate()?;
+            *self = candidate_book;
             return Ok(vec![
                 format!("Updated {line}."),
                 "Recorded download history only: nothing was downloaded or deleted.".into(),
             ]);
         }
+        // record_entry already validated the candidate book
+        // before committing; no post-mutation validate here.
         let line = self.record_entry(spec)?;
-        self.validate()?;
         Ok(vec![
             format!("Recorded {line} in {:?}.", self.account),
             "Recorded download history only: nothing was downloaded or deleted.".into(),
@@ -617,6 +617,46 @@ mod tests {
             "duplicate"
         );
     }
+    #[test]
+    fn failed_record_and_steps_leave_book_unchanged() {
+        // A book that is already invalid at book level
+        // (retention 0): every mutating verb must error
+        // without committing its change.
+        let mut book = DownloadHistoryBook::demo();
+        book.retention_days = 0;
+        let before = book.clone();
+        assert!(book
+            .record_entry("crabby-new|1.0.0|21020|10|completed|yes")
+            .is_err());
+        assert_eq!(book, before, "record_entry committed on error");
+        assert!(book
+            .apply_record("crabby-new|1.0.0|21020|10|completed|yes")
+            .is_err());
+        assert_eq!(book, before, "apply_record committed on error");
+        assert!(book
+            .apply_record("result:crabby-paint:1.1.0:21012:completed")
+            .is_err());
+        assert_eq!(book, before, "result step committed on error");
+        assert!(book
+            .apply_record("verify:crabby-media:2.0.1:21010")
+            .is_err());
+        assert_eq!(book, before, "verify step committed on error");
+        // A pre-existing duplicate likewise blocks a new record
+        // without appending it.
+        let mut book = DownloadHistoryBook::demo();
+        book.entries.push(book.entries[0].clone());
+        let before = book.clone();
+        assert!(book
+            .record_entry("crabby-new|1.0.0|21020|10|completed|yes")
+            .is_err());
+        assert_eq!(book, before);
+        // And the valid path still commits.
+        let mut book = DownloadHistoryBook::demo();
+        book.record_entry("crabby-new|1.0.0|21020|10|completed|yes")
+            .unwrap();
+        assert!(book.entries.iter().any(|e| e.app == "crabby-new"));
+    }
+
     #[test]
     fn bounds_refuse() {
         assert!(DownloadHistoryBook::parse_spec("L", "90", "a|1|1|0|completed|yes").is_err());

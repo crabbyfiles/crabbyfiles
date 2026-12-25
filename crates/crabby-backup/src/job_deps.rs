@@ -29,7 +29,7 @@ fn valid_text(text: &str, what: &str) -> Result<(), String> {
     if text.chars().count() > 120 {
         return Err(format!("job deps {what} over 120 chars; refusing"));
     }
-    if text.chars().any(|c| c.is_control()) {
+    if text.chars().any(|c| c.is_control()) || crate::has_invisible_format(text) {
         return Err(format!("job deps {what} holds control characters"));
     }
     let lower = text.to_ascii_lowercase();
@@ -97,21 +97,22 @@ impl JobNode {
                 "job node spec {spec:?} wants name:deps:group:minutes:enabled"
             ));
         }
+        // Exact grammar (proof153): no trim repair, empty dep
+        // segments poison, and enabled is the writer/decode
+        // yes|no only (on/off aliases dropped).
         let node = JobNode {
-            name: parts[0].trim().to_string(),
-            depends_on: parts[1]
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect(),
-            group: parts[2].trim().to_string(),
-            est_minutes: parts[3]
-                .trim()
-                .parse()
-                .map_err(|_| format!("job node spec {spec:?} has a bad minute estimate"))?,
-            enabled: match parts[4].trim() {
-                "yes" | "on" => true,
-                "no" | "off" => false,
+            name: parts[0].to_string(),
+            depends_on: if parts[1].is_empty() {
+                Vec::new()
+            } else {
+                parts[1].split(',').map(str::to_string).collect()
+            },
+            group: parts[2].to_string(),
+            est_minutes: crate::parse_canonical_u64(parts[3])
+                .ok_or_else(|| format!("job node spec {spec:?} has a bad minute estimate"))?,
+            enabled: match parts[4] {
+                "yes" => true,
+                "no" => false,
                 other => return Err(format!("job node enabled wants yes or no, got {other:?}")),
             },
         };
@@ -144,14 +145,39 @@ pub struct JobDepsBook {
 }
 
 impl JobDepsBook {
+    /// Whole-book validation for save. Dependencies may name
+    /// jobs recorded later (as `record`/decode allow), so this
+    /// is not `validate_graph`; duplicates, invalid nodes and
+    /// cycles refuse.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.nodes.len() > MAX_NODES {
+            return Err(format!(
+                "job deps record {} jobs, over {MAX_NODES}; refusing",
+                self.nodes.len()
+            ));
+        }
+        let mut names: Vec<String> = Vec::new();
+        for node in &self.nodes {
+            node.validate()?;
+            let key = node.name.to_ascii_lowercase();
+            if names.contains(&key) {
+                return Err(format!("job deps repeat job {:?}; refusing", node.name));
+            }
+            names.push(key);
+        }
+        if let Some(cycle) = self.find_cycle() {
+            return Err(format!("dependency cycle {}; refusing", cycle.join(" -> ")));
+        }
+        Ok(())
+    }
     /// Nodes spec: `name:deps:group:minutes:enabled;...`.
     pub fn parse_spec(spec: &str) -> Result<JobDepsBook, String> {
-        if spec.trim().is_empty() {
+        if spec.is_empty() {
             return Err("job deps needs recorded jobs; refusing to invent a graph".into());
         }
         let mut book = JobDepsBook::default();
-        for part in spec.split(';').filter(|s| !s.trim().is_empty()) {
-            book.record(JobNode::parse_spec(part.trim())?)?;
+        for part in spec.split(';') {
+            book.record(JobNode::parse_spec(part)?)?;
         }
         book.validate_graph()?;
         Ok(book)
@@ -532,9 +558,8 @@ impl JobDepsBook {
                 name: unesc(parts[0])?,
                 depends_on,
                 group: unesc(parts[2])?,
-                est_minutes: parts[3]
-                    .parse()
-                    .map_err(|_| "job deps record has a bad minute estimate".to_string())?,
+                est_minutes: crate::parse_canonical(parts[3])
+                    .ok_or_else(|| "job deps record has a bad minute estimate".to_string())?,
                 enabled: match parts[4] {
                     "yes" => true,
                     "no" => false,
@@ -555,27 +580,30 @@ fn esc(text: &str) -> String {
 }
 
 fn unesc(text: &str) -> Result<String, String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("bad escape at end of job deps file".into());
-            }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| "bad escape in job deps file".to_string())?;
-            out.push(
-                u8::from_str_radix(hex, 16)
-                    .map_err(|_| format!("bad escape %{hex} in job deps file"))?,
-            );
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
+    // Strict inverse of esc(): only the canonical codes it
+    // emits (%25/%7C/%2C/%0A/%0D) decode. Any other %XX (e.g. %2F for a
+    // path separator, %00, lowercase spellings) is a forged
+    // second spelling of a stored identity/path, refused
+    // rather than silently rewritten.
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find('%') {
+        out.push_str(&rest[..idx]);
+        let code = rest[idx..]
+            .get(..3)
+            .ok_or_else(|| "bad escape at end of job_deps file".to_string())?;
+        out.push(match code {
+            "%25" => '%',
+            "%7C" => '|',
+            "%2C" => ',',
+            "%0A" => '\n',
+            "%0D" => '\r',
+            _ => return Err(format!("non-canonical escape {code:?} in job_deps file")),
+        });
+        rest = &rest[idx + 3..];
     }
-    String::from_utf8(out).map_err(|_| "job deps file is not UTF-8".to_string())
+    out.push_str(rest);
+    Ok(out)
 }
 
 pub fn job_deps_path(dir: &Path) -> PathBuf {
@@ -595,7 +623,8 @@ pub fn load_job_deps(dir: &Path) -> Result<Option<JobDepsBook>, String> {
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_no_follow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_JOB_DEPS_BYTES as u64 + 1)
         .read_to_end(&mut buf)
@@ -609,7 +638,42 @@ pub fn load_job_deps(dir: &Path) -> Result<Option<JobDepsBook>, String> {
 }
 
 pub fn save_job_deps(dir: &Path, book: &JobDepsBook) -> Result<PathBuf, String> {
+    // Validate + encode + prove the encoded form loads back,
+    // all before touching the destination: a save must never
+    // replace a readable book with an unreadable/oversize one.
+    book.validate()?;
+    let encoded = book.encode();
+    if encoded.len() > MAX_JOB_DEPS_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_JOB_DEPS_BYTES} load cap; refusing to save an unreadable book",
+            encoded.len()
+        ));
+    }
+    JobDepsBook::decode(&encoded)
+        .map_err(|e| format!("refusing to save a book that would not load back: {e}"))?;
+    // Refuse a symlinked destination directory: create_dir_all
+    // would happily follow it and write outside the named tree.
+    match fs::symlink_metadata(dir) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+            return Err(format!(
+                "destination directory {} is not a real directory; refusing to save through it",
+                dir.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    match fs::symlink_metadata(dir) {
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+        _ => {
+            return Err(format!(
+                "destination directory {} is not a real directory; refusing",
+                dir.display()
+            ));
+        }
+    }
     let path = job_deps_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
         if meta.file_type().is_symlink() || !meta.is_file() {
@@ -635,8 +699,7 @@ pub fn save_job_deps(dir: &Path, book: &JobDepsBook) -> Result<PathBuf, String> 
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(book.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -657,6 +720,27 @@ pub fn save_job_deps(dir: &Path, book: &JobDepsBook) -> Result<PathBuf, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn save_refuses_symlinked_destination_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-backup-save-symlink-job-deps-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let real = base.join("real");
+        fs::create_dir_all(&real).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(save_job_deps(&link, &JobDepsBook::demo()).is_err());
+        assert_eq!(
+            fs::read_dir(&real).unwrap().count(),
+            0,
+            "nothing written through the link"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn waves_critical_path_and_blocked_named() {
@@ -723,5 +807,25 @@ mod tests {
             assert!(save_job_deps(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof153_job_deps_spec_exact_no_trim_or_alias() {
+        for bad in [
+            " Documents::nightly:30:yes",
+            "Documents: Photos:nightly:30:yes",
+            "Documents:Photos,,Archive:nightly:30:yes",
+            "Documents::nightly: 30:yes",
+            "Documents::nightly:30: yes",
+            // Writer/decode grammar is yes|no; on/off are aliases.
+            "Documents::nightly:30:on",
+            "Documents::nightly:30:off",
+        ] {
+            assert!(JobNode::parse_spec(bad).is_err(), "spec {bad:?}");
+        }
+        assert!(JobDepsBook::parse_spec("A::g:1:yes;;B::g:1:yes").is_err());
+        assert!(JobDepsBook::parse_spec("A::g:1:yes; B::g:1:yes").is_err());
+        assert!(JobDepsBook::parse_spec(" A::g:1:yes").is_err());
+        assert!(JobNode::parse_spec("Documents::nightly:30:yes").is_ok());
     }
 }

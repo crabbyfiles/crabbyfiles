@@ -62,35 +62,14 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
         .chars()
         .take(max_chars.saturating_mul(32).saturating_add(1024))
     {
+        // Canonical extended set (proof105): the narrower list
+        // missed Mongolian separators, deprecated formats,
+        // braille blank and shorthand/musical format controls.
+        // Proof8's musical format tail U+1D17B..=U+1D182 is
+        // beyond the canonical set's U+1D17A end, so keep it.
         let hostile = c.is_control()
-            || matches!(
-                c,
-                // Bidi embedding/override/isolate controls and
-                // directional marks: classic name-spoofing kit.
-                '\u{202A}'..='\u{202E}'
-                    | '\u{2066}'..='\u{2069}'
-                    | '\u{200E}' | '\u{200F}' | '\u{061C}'
-                    // Zero-width space/joiners, word joiner,
-                    // soft hyphen, Mongolian vowel separator, BOM.
-                    | '\u{200B}'..='\u{200D}'
-                    | '\u{2060}'..='\u{2065}' | '\u{00AD}' | '\u{034F}'
-                    | '\u{180E}' | '\u{FEFF}'
-                    // Variation selectors, interlinear anchors,
-                    // object replacement, Hangul fillers and
-                    // Unicode tag characters (invisible payload).
-                    | '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}'
-                    | '\u{FFF9}'..='\u{FFFB}' | '\u{FFFC}'
-                    | '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}'
-                    | '\u{17B4}' | '\u{17B5}'
-                    // Deprecated format controls, Mongolian
-                    // free variation selectors, shorthand /
-                    // musical / Egyptian format controls and
-                    // interlinear annotation anchors.
-                    | '\u{206A}'..='\u{206F}' | '\u{180B}'..='\u{180D}'
-                    | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D182}'
-                    | '\u{13430}'..='\u{1343F}' | '\u{FFF0}'..='\u{FFF8}'
-                    | '\u{E0000}'..='\u{E00FF}'
-            );
+            || crate::rules::is_format_char(c)
+            || matches!(c, '\u{1D17B}'..='\u{1D182}' | '\u{E0080}'..='\u{E00FF}');
         if c.is_whitespace() {
             pending_space = !out.is_empty();
             continue;
@@ -131,8 +110,24 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
 /// most `max_chars` characters (diagnostics use this to flag
 /// names that had to be sanitised).
 pub fn is_clean_label(text: &str, max_chars: usize) -> bool {
-    text.chars().count() <= max_chars && sanitize_display_text(text, max_chars) == text
+    // Bounded scan: a char is at most 4 bytes, so a longer
+    // byte string is over the cap without walking it; the
+    // char count itself stops at max_chars + 1.
+    if text.len() > max_chars.saturating_mul(4) {
+        return false;
+    }
+    text.chars().take(max_chars.saturating_add(1)).count() <= max_chars
+        && sanitize_display_text(text, max_chars) == text
 }
+
+/// Cap on model entries any single shell read will scan.
+/// Forged/restored models are pub state and can carry far
+/// more than a real desktop (restore caps windows at 1024);
+/// reads cap their input *before* building output so node
+/// construction and diagnostics stay bounded work, and say
+/// so (truncation node / `model-too-large`) instead of
+/// silently presenting a prefix as the whole.
+pub(crate) const MAX_SHELL_SCAN: usize = 8192;
 
 impl Geo {
     /// Clamp hostile geometry into the plausible range:
@@ -267,12 +262,31 @@ fn workspace_label(wm: &Wm, index: usize, name: &str) -> String {
 /// [`MAX_ACCESS_NODES`]; overflow is reported by a final
 /// truncation status node rather than dropped silently.
 pub fn accessibility_tree(wm: &Wm) -> Vec<AccessNode> {
-    let shown: Vec<String> = wm
-        .monitors
+    // Bounded before building: cap every input slice first,
+    // index once, never scan the whole model per node.
+    let monitors = &wm.monitors[..wm.monitors.len().min(MAX_SHELL_SCAN)];
+    let workspaces = &wm.workspaces[..wm.workspaces.len().min(MAX_SHELL_SCAN)];
+    let windows = &wm.windows[..wm.windows.len().min(MAX_SHELL_SCAN)];
+    let ws_index: std::collections::HashMap<u64, usize> = workspaces
         .iter()
-        .filter_map(|m| wm.workspace(m.workspace))
         .enumerate()
-        .map(|(i, ws)| workspace_label(wm, i, &ws.name))
+        .map(|(i, ws)| (ws.id, i))
+        .collect();
+    let mut ws_counts: std::collections::HashMap<u64, (usize, usize)> =
+        std::collections::HashMap::new();
+    for w in windows {
+        let e = ws_counts.entry(w.workspace).or_default();
+        e.0 += 1;
+        if w.urgent {
+            e.1 += 1;
+        }
+    }
+    let shown_ws: std::collections::HashSet<u64> = monitors.iter().map(|m| m.workspace).collect();
+    let shown: Vec<String> = monitors
+        .iter()
+        .take(16)
+        .filter_map(|m| ws_index.get(&m.workspace))
+        .map(|&i| workspace_label(wm, i, &workspaces[i].name))
         .collect();
     let mut nodes = vec![node(
         "status:wm".into(),
@@ -297,15 +311,16 @@ pub fn accessibility_tree(wm: &Wm) -> Vec<AccessNode> {
     // The cap bounds every node kind, not just windows:
     // forged workspaces/monitors are pub state too. Reserve
     // the final slot for the truncation status node.
-    let mut truncated = false;
-    for (i, ws) in wm.workspaces.iter().enumerate() {
+    let mut truncated = wm.workspaces.len() > workspaces.len()
+        || wm.monitors.len() > monitors.len()
+        || wm.windows.len() > windows.len();
+    for (i, ws) in workspaces.iter().enumerate() {
         if nodes.len() + 1 >= MAX_ACCESS_NODES {
             truncated = true;
             break;
         }
-        let wins = wm.windows_on(ws.id);
-        let urgent = wins.iter().filter(|w| w.urgent).count();
-        let is_shown = wm.monitors.iter().any(|m| m.workspace == ws.id);
+        let (win_count, urgent) = ws_counts.get(&ws.id).copied().unwrap_or_default();
+        let is_shown = shown_ws.contains(&ws.id);
         nodes.push(node(
             format!("workspace:{i}"),
             AccessRole::WorkspaceTab,
@@ -314,7 +329,7 @@ pub fn accessibility_tree(wm: &Wm) -> Vec<AccessNode> {
             format!(
                 "{} layout, {} window(s){}",
                 ws.layout.label(),
-                wins.len(),
+                win_count,
                 if urgent > 0 {
                     format!(", {urgent} demanding attention")
                 } else {
@@ -327,16 +342,14 @@ pub fn accessibility_tree(wm: &Wm) -> Vec<AccessNode> {
             false,
         ));
     }
-    for (i, m) in wm.monitors.iter().enumerate() {
+    for (i, m) in monitors.iter().enumerate() {
         if nodes.len() + 1 >= MAX_ACCESS_NODES {
             truncated = true;
             break;
         }
-        let ws_name = wm
-            .workspaces
-            .iter()
-            .position(|ws| ws.id == m.workspace)
-            .map(|pos| workspace_label(wm, pos, &wm.workspaces[pos].name))
+        let ws_name = ws_index
+            .get(&m.workspace)
+            .map(|&pos| workspace_label(wm, pos, &workspaces[pos].name))
             .unwrap_or_else(|| "unknown workspace".into());
         nodes.push(node(
             format!("monitor:{i}"),
@@ -368,21 +381,35 @@ pub fn accessibility_tree(wm: &Wm) -> Vec<AccessNode> {
     }
     // Windows in MRU order, then any window the MRU forgot
     // (corrupt state) in model order, each at most once.
+    // Both inputs are capped before the walk and lookups go
+    // through an index, so this is linear in the cap, never
+    // quadratic in a forged model.
+    let win_by_id: std::collections::HashMap<u64, &crate::model::Window> =
+        windows.iter().map(|w| (w.id, w)).collect();
     let mut order: Vec<u64> = Vec::new();
     let mut seen_ids = std::collections::HashSet::new();
-    for id in wm.mru.iter().chain(wm.windows.iter().map(|w| &w.id)) {
+    for id in wm.mru[..wm.mru.len().min(MAX_SHELL_SCAN)]
+        .iter()
+        .chain(windows.iter().map(|w| &w.id))
+    {
         if seen_ids.insert(*id) {
             order.push(*id);
         }
     }
-    let total_windows = order.iter().filter(|id| wm.window(**id).is_some()).count();
+    let total_windows = if wm.windows.len() > windows.len() {
+        wm.windows.len()
+    } else {
+        order.iter().filter(|id| win_by_id.contains_key(id)).count()
+    };
     let mut emitted = 0usize;
     for id in &order {
-        let Some(w) = wm.window(*id) else { continue };
+        let Some(w) = win_by_id.get(id).copied() else {
+            continue;
+        };
         // Reserve the last slot for a truncation node when
         // more windows remain than fit.
         if nodes.len() >= MAX_ACCESS_NODES
-            || (nodes.len() + 1 >= MAX_ACCESS_NODES && emitted + 1 < total_windows)
+            || (nodes.len() + 1 >= MAX_ACCESS_NODES && (truncated || emitted + 1 < total_windows))
         {
             break;
         }
@@ -394,11 +421,9 @@ pub fn accessibility_tree(wm: &Wm) -> Vec<AccessNode> {
         } else {
             w.state.label().to_lowercase()
         };
-        let ws_name = wm
-            .workspaces
-            .iter()
-            .position(|ws| ws.id == w.workspace)
-            .map(|pos| workspace_label(wm, pos, &wm.workspaces[pos].name))
+        let ws_name = ws_index
+            .get(&w.workspace)
+            .map(|&pos| workspace_label(wm, pos, &workspaces[pos].name))
             .unwrap_or_else(|| "unknown workspace".into());
         let app = sanitize_display_text(&w.app, MAX_LABEL_CHARS);
         nodes.push(node(
@@ -452,8 +477,13 @@ pub fn task_switcher_tree(wm: &Wm, session: &AltTabSession) -> Vec<AccessNode> {
     let mut nodes = Vec::new();
     let mut missing = 0usize;
     let mut emitted = 0usize;
-    for (i, id) in session.order.iter().enumerate() {
-        let Some(w) = wm.window(*id) else {
+    // Cap both inputs before building; lookups via index.
+    let windows = &wm.windows[..wm.windows.len().min(MAX_SHELL_SCAN)];
+    let win_by_id: std::collections::HashMap<u64, &crate::model::Window> =
+        windows.iter().map(|w| (w.id, w)).collect();
+    let order = &session.order[..session.order.len().min(MAX_SHELL_SCAN)];
+    for (i, id) in order.iter().enumerate() {
+        let Some(w) = win_by_id.get(id).copied() else {
             missing += 1;
             continue;
         };
@@ -484,14 +514,14 @@ pub fn task_switcher_tree(wm: &Wm, session: &AltTabSession) -> Vec<AccessNode> {
         ));
         emitted += 1;
     }
-    let truncated = session.order.len() - missing > emitted;
+    let truncated = session.order.len() > order.len() || order.len() - missing > emitted;
     nodes.insert(
         0,
         node(
             "status:switcher".into(),
             AccessRole::Status,
             "Task switcher".into(),
-            format!("{} window(s)", session.order.len() - missing),
+            format!("{} window(s)", order.len() - missing),
             format!(
                 "{}{}",
                 if missing > 0 {
@@ -525,6 +555,7 @@ pub fn initial_focus(nodes: &[AccessNode]) -> Option<String> {
     // cursor (which differs from the still-focused window);
     // in the main tree the selected window *is* the focused
     // one, so this also covers the no-focus-move rule.
+    let nodes = &nodes[..nodes.len().min(MAX_SHELL_SCAN)];
     if let Some(n) = nodes
         .iter()
         .find(|n| n.focusable && n.enabled && n.selected && n.role == AccessRole::Window)
@@ -554,6 +585,7 @@ pub fn next_focus(nodes: &[AccessNode], current: Option<&str>, forward: bool) ->
     // Disabled nodes never take focus (proof21): a forged/
     // restored list must not park screen-reader focus on a
     // dead control announcement() calls "Unavailable".
+    let nodes = &nodes[..nodes.len().min(MAX_SHELL_SCAN)];
     let focusable: Vec<&AccessNode> = nodes.iter().filter(|n| n.focusable && n.enabled).collect();
     if focusable.is_empty() {
         return None;
@@ -623,7 +655,29 @@ fn duplicate_count(ids: &[u64]) -> usize {
 /// unsanitised names. Read-only; never mutates the model.
 pub fn diagnose(wm: &Wm) -> Vec<Diagnostic> {
     let mut out = Vec::new();
-    if wm.workspaces.is_empty() {
+    // Cap every input before scanning: counts below cover
+    // the scanned prefix, and an over-cap model is itself
+    // an error finding rather than unbounded work.
+    let windows = &wm.windows[..wm.windows.len().min(MAX_SHELL_SCAN)];
+    let workspaces = &wm.workspaces[..wm.workspaces.len().min(MAX_SHELL_SCAN)];
+    let monitors = &wm.monitors[..wm.monitors.len().min(MAX_SHELL_SCAN)];
+    let mru = &wm.mru[..wm.mru.len().min(MAX_SHELL_SCAN)];
+    let z_order = &wm.z_order[..wm.z_order.len().min(MAX_SHELL_SCAN)];
+    if windows.len() < wm.windows.len()
+        || workspaces.len() < wm.workspaces.len()
+        || monitors.len() < wm.monitors.len()
+        || mru.len() < wm.mru.len()
+        || z_order.len() < wm.z_order.len()
+    {
+        out.push(diag(
+            DiagnosticSeverity::Error,
+            "model-too-large",
+            format!(
+                "Model exceeds the {MAX_SHELL_SCAN}-entry diagnostic scan bound; counts cover a prefix"
+            ),
+        ));
+    }
+    if workspaces.is_empty() {
         out.push(diag(
             DiagnosticSeverity::Error,
             "no-workspaces",
@@ -640,14 +694,14 @@ pub fn diagnose(wm: &Wm) -> Vec<Diagnostic> {
             ),
         ));
     }
-    if wm.monitors.is_empty() {
+    if monitors.is_empty() {
         out.push(diag(
             DiagnosticSeverity::Error,
             "no-monitors",
             "No monitors exist".into(),
         ));
     }
-    if wm.windows.is_empty() {
+    if windows.is_empty() {
         out.push(diag(
             DiagnosticSeverity::Info,
             "no-windows",
@@ -655,9 +709,9 @@ pub fn diagnose(wm: &Wm) -> Vec<Diagnostic> {
         ));
     }
 
-    let win_ids: Vec<u64> = wm.windows.iter().map(|w| w.id).collect();
-    let ws_ids: Vec<u64> = wm.workspaces.iter().map(|w| w.id).collect();
-    let mon_ids: Vec<u64> = wm.monitors.iter().map(|m| m.id).collect();
+    let win_ids: Vec<u64> = windows.iter().map(|w| w.id).collect();
+    let ws_ids: Vec<u64> = workspaces.iter().map(|w| w.id).collect();
+    let mon_ids: Vec<u64> = monitors.iter().map(|m| m.id).collect();
     for (ids, code, what) in [
         (&win_ids, "duplicate-window-id", "window"),
         (&ws_ids, "duplicate-workspace-id", "workspace"),
@@ -690,10 +744,11 @@ pub fn diagnose(wm: &Wm) -> Vec<Diagnostic> {
         ));
     }
 
-    let orphan_ws = wm
-        .windows
+    let ws_set: std::collections::HashSet<u64> = ws_ids.iter().copied().collect();
+    let mon_set: std::collections::HashSet<u64> = mon_ids.iter().copied().collect();
+    let orphan_ws = windows
         .iter()
-        .filter(|w| !ws_ids.contains(&w.workspace))
+        .filter(|w| !ws_set.contains(&w.workspace))
         .count();
     if orphan_ws > 0 {
         out.push(diag(
@@ -702,10 +757,9 @@ pub fn diagnose(wm: &Wm) -> Vec<Diagnostic> {
             format!("{orphan_ws} window(s) reference a missing workspace"),
         ));
     }
-    let orphan_mon = wm
-        .windows
+    let orphan_mon = windows
         .iter()
-        .filter(|w| !mon_ids.contains(&w.monitor))
+        .filter(|w| !mon_set.contains(&w.monitor))
         .count();
     if orphan_mon > 0 {
         out.push(diag(
@@ -714,10 +768,9 @@ pub fn diagnose(wm: &Wm) -> Vec<Diagnostic> {
             format!("{orphan_mon} window(s) reference a missing monitor"),
         ));
     }
-    let mon_missing_ws = wm
-        .monitors
+    let mon_missing_ws = monitors
         .iter()
-        .filter(|m| !ws_ids.contains(&m.workspace))
+        .filter(|m| !ws_set.contains(&m.workspace))
         .count();
     if mon_missing_ws > 0 {
         out.push(diag(
@@ -726,7 +779,7 @@ pub fn diagnose(wm: &Wm) -> Vec<Diagnostic> {
             format!("{mon_missing_ws} monitor(s) show a missing workspace"),
         ));
     }
-    let shown: Vec<u64> = wm.monitors.iter().map(|m| m.workspace).collect();
+    let shown: Vec<u64> = monitors.iter().map(|m| m.workspace).collect();
     if duplicate_count(&shown) > 0 {
         out.push(diag(
             DiagnosticSeverity::Warning,
@@ -734,8 +787,8 @@ pub fn diagnose(wm: &Wm) -> Vec<Diagnostic> {
             "A workspace is shown on more than one monitor".into(),
         ));
     }
-    let primaries = wm.monitors.iter().filter(|m| m.primary).count();
-    if !wm.monitors.is_empty() && primaries == 0 {
+    let primaries = monitors.iter().filter(|m| m.primary).count();
+    if !monitors.is_empty() && primaries == 0 {
         out.push(diag(
             DiagnosticSeverity::Warning,
             "no-primary-monitor",
@@ -751,7 +804,7 @@ pub fn diagnose(wm: &Wm) -> Vec<Diagnostic> {
     }
 
     match wm.focused {
-        Some(id) => match wm.window(id) {
+        Some(id) => match windows.iter().find(|w| w.id == id) {
             None => out.push(diag(
                 DiagnosticSeverity::Error,
                 "focused-window-missing",
@@ -781,7 +834,7 @@ pub fn diagnose(wm: &Wm) -> Vec<Diagnostic> {
             }
         },
         None => {
-            if wm.windows.iter().any(|w| wm.is_visible(w)) {
+            if windows.iter().any(|w| wm.is_visible(w)) {
                 out.push(diag(
                     DiagnosticSeverity::Info,
                     "no-focused-window",
@@ -940,7 +993,7 @@ pub fn diagnose(wm: &Wm) -> Vec<Diagnostic> {
             "A workspace has an empty or invisible name".into(),
         ));
     }
-    let unsanitised = wm.windows.iter().any(|w| {
+    let unsanitised = windows.iter().any(|w| {
         !is_clean_label(&w.title, MAX_TITLE_CHARS) || !is_clean_label(&w.app, MAX_APP_CHARS)
     }) || wm
         .workspaces
@@ -969,7 +1022,7 @@ pub fn diagnose(wm: &Wm) -> Vec<Diagnostic> {
             format!("{untitled} window(s) have no title"),
         ));
     }
-    let urgent = wm.windows.iter().filter(|w| w.urgent).count();
+    let urgent = windows.iter().filter(|w| w.urgent).count();
     if urgent > 0 {
         out.push(diag(
             DiagnosticSeverity::Info,
@@ -1270,5 +1323,58 @@ mod proof23_tests {
     #[test]
     fn proof23_sanitise_tag_and_format_holes() {
         assert_eq!(sanitize_display_text("a\u{2065}b\u{e0080}c", 80), "abc");
+    }
+}
+
+#[cfg(test)]
+mod proof105_tests {
+    use super::*;
+    #[test]
+    fn proof105_sanitize_display_canonical_set() {
+        let out = sanitize_display_text("A\u{180b}B\u{206a}C\u{2800}D\u{1bca0}E\u{1d173}F", 64);
+        assert_eq!(out, "ABCDEF");
+    }
+}
+
+#[cfg(test)]
+mod wm3_tests {
+    use super::*;
+    #[test]
+    fn wm3_is_clean_label_bounded_scan() {
+        assert!(is_clean_label("Code", 64));
+        assert!(!is_clean_label(&"x".repeat(1_000_000), 64));
+        assert!(!is_clean_label(&"\u{1f600}".repeat(100), 64));
+        assert!(is_clean_label(&"\u{1f600}".repeat(64), 64));
+    }
+    #[test]
+    fn wm3_forged_huge_model_reads_stay_bounded_and_say_so() {
+        let mut wm = crate::model::demo_wm();
+        let base = wm.windows[0].clone();
+        for i in 0..30_000u64 {
+            let mut w = base.clone();
+            w.id = 2_000_000 + i;
+            wm.windows.push(w);
+            wm.mru.push(2_000_000 + i);
+        }
+        let started = std::time::Instant::now();
+        let nodes = accessibility_tree(&wm);
+        assert!(nodes.len() <= MAX_ACCESS_NODES, "{}", nodes.len());
+        assert_eq!(nodes.last().unwrap().id, "status:truncated");
+        let session = crate::model::AltTabSession {
+            order: wm.mru.clone(),
+            index: 0,
+        };
+        let switcher = task_switcher_tree(&wm, &session);
+        assert!(switcher.len() <= MAX_ACCESS_NODES);
+        let diags = diagnose(&wm);
+        assert!(
+            diags.iter().any(|d| d.code == "model-too-large"),
+            "{diags:?}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "bounded reads took {:?}",
+            started.elapsed()
+        );
     }
 }

@@ -1291,16 +1291,27 @@ impl AgentApi {
         }
     }
 
-    /// List tentative holds (Leap-9), expiring due ones first
-    /// against `now_utc`. Read-only; expiry is bookkeeping the
-    /// hold contract already promised, not a new decision.
+    /// List tentative holds (Leap-9) as of `now_utc`.
+    /// Read-only in fact: due holds are reported Expired in
+    /// the returned copy, but a caller-supplied far-future
+    /// clock cannot mutate/delete the stored book.
     pub fn list_tentative_holds(
         &mut self,
         now_utc: DateTime,
     ) -> Result<Vec<TentativeHold>, String> {
         self.read_gate()?;
-        self.holds.expire_due(now_utc);
-        Ok(self.holds.holds().to_vec())
+        Ok(self
+            .holds
+            .holds()
+            .iter()
+            .cloned()
+            .map(|mut hold| {
+                if hold.status == crate::scheduling::HoldStatus::Active && hold.expires <= now_utc {
+                    hold.status = crate::scheduling::HoldStatus::Expired;
+                }
+                hold
+            })
+            .collect())
     }
 
     /// Cross-calendar conflict audit (Leap-11) over the store's
@@ -5576,7 +5587,13 @@ impl AgentApi {
     }
 
     pub fn audit(&self) -> &[AuditEntry] {
-        &self.audit
+        // Audit details carry titles/queries/addresses:
+        // empty without can_read, like other crates.
+        if self.permissions.can_read {
+            &self.audit
+        } else {
+            &[]
+        }
     }
 }
 
@@ -6144,7 +6161,8 @@ mod tests {
         assert!(denied
             .upcoming_reminders(at(2026, 12, 16, 0, 0), None, now)
             .is_err());
-        assert!(denied.audit().iter().any(|e| !e.ok));
+        // Audit is empty without can_read (details leak).
+        assert!(denied.audit().is_empty());
     }
 
     #[test]

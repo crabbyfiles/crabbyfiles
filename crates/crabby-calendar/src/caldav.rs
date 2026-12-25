@@ -65,19 +65,39 @@ impl ServerUrl {
         if authority.contains('@') {
             return err("credentials must not be embedded in the server URL");
         }
-        if authority.is_empty() || authority.contains(char::is_whitespace) {
+        if authority.is_empty()
+            || authority
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+        {
             return err("server URL has no host");
         }
         let (host, port) = match authority.rsplit_once(':') {
-            Some((h, p)) if !h.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => (
-                h.to_string(),
-                Some(
-                    p.parse::<u16>()
-                        .map_err(|_| CalDavError("bad port".into()))?,
-                ),
-            ),
-            _ => (authority.to_string(), None),
+            Some((h, p)) if !h.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
+                let port = p
+                    .parse::<u16>()
+                    .map_err(|_| CalDavError("bad port".into()))?;
+                if port == 0 {
+                    return err("bad port");
+                }
+                (h.to_ascii_lowercase(), Some(port))
+            }
+            _ => (authority.to_ascii_lowercase(), None),
         };
+        // Host must be a plain reg-name / IP literal: anything
+        // else (userinfo remnants, percent tricks, underscores
+        // are tolerated for LAN names) is refused rather than
+        // canonicalised differently by another resolver.
+        let host_core = host.trim_start_matches('[').trim_end_matches(']');
+        if host_core.is_empty()
+            || !host_core
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | ':'))
+            || host_core.starts_with('.')
+            || host_core.contains("..")
+        {
+            return err("server URL host is not a plain host name");
+        }
         let loopback = matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]");
         if scheme == "http" && !loopback {
             return err("CalDAV requires HTTPS (plain HTTP only for loopback test servers)");
@@ -85,6 +105,15 @@ impl ServerUrl {
         let mut path = path.to_string();
         if path.contains(['?', '#']) {
             return err("server URL must not carry a query or fragment");
+        }
+        // The path is interpolated into the HTTP request line:
+        // controls, spaces and backslashes would inject headers
+        // or a pipelined request.
+        if path
+            .chars()
+            .any(|c| c.is_control() || c == ' ' || c == '\\')
+        {
+            return err("server URL path carries control or space characters");
         }
         if !path.ends_with('/') {
             path.push('/');
@@ -106,26 +135,77 @@ impl ServerUrl {
     pub fn collection_url(&self) -> String {
         format!("{}{}", self.origin(), self.path)
     }
+    /// Loopback / private / link-local host literal (or
+    /// localhost): a redirect or discovery move onto one of
+    /// these from a public base would bounce credentials at
+    /// an internal service.
+    pub fn is_private_or_loopback(&self) -> bool {
+        let host = self.host.trim_start_matches('[').trim_end_matches(']');
+        if host == "localhost" || host.ends_with(".localhost") || host == "::1" {
+            return true;
+        }
+        if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+            return ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || ip.is_unspecified();
+        }
+        let lower = host.to_ascii_lowercase();
+        lower.starts_with("fe80:")
+            || lower.starts_with("fc") && lower.contains(':')
+            || lower.starts_with("fd") && lower.contains(':')
+    }
+
     /// Resolve a server-returned href (absolute URL or absolute path)
     /// against this origin. Hrefs pointing at another origin are
     /// rejected: a hostile/compromised server must not redirect our
     /// authenticated requests elsewhere.
+    /// True when `url` is an absolute URL on exactly this
+    /// origin (scheme + host + port) with a clean path. The
+    /// last check before credentials ride a request.
+    pub fn is_same_origin_url(&self, url: &str) -> bool {
+        let origin = self.origin();
+        match url.strip_prefix(&origin) {
+            Some(rest) => {
+                (rest.is_empty() || rest.starts_with('/'))
+                    && !rest
+                        .chars()
+                        .any(|c| c.is_control() || c == ' ' || c == '\\' || c == '#')
+            }
+            None => false,
+        }
+    }
+
     pub fn resolve_href(&self, href: &str) -> Result<String> {
         let href = href.trim();
+        // Hrefs are server-controlled and end up in the request
+        // line (XML entities can decode to literal CRLF):
+        // refuse controls/spaces/backslashes, scheme-relative
+        // forms, and query/fragment carriers outright. Error
+        // text never echoes the href (it may carry userinfo or
+        // token query parameters).
+        if href.is_empty()
+            || href.starts_with("//")
+            || href
+                .chars()
+                .any(|c| c.is_control() || c == ' ' || c == '\\' || c == '?' || c == '#')
+        {
+            return err("href is empty or carries unsafe characters");
+        }
         if let Some(rest) = href.strip_prefix(&format!("{}://", self.scheme)) {
             let authority = rest.split('/').next().unwrap_or("");
             let mine = match self.port {
                 Some(p) => format!("{}:{}", self.host, p),
                 None => self.host.clone(),
             };
-            if authority != mine {
-                return err(format!("href points at another origin: {href}"));
+            if authority.to_ascii_lowercase() != mine {
+                return err("href points at another origin");
             }
             Ok(href.to_string())
         } else if href.starts_with('/') {
             Ok(format!("{}{}", self.origin(), href))
         } else if href.contains("://") {
-            err(format!("href points at another origin: {href}"))
+            err("href points at another origin")
         } else {
             Ok(format!("{}{}", self.collection_url(), href))
         }
@@ -682,6 +762,9 @@ pub fn parse_multistatus(xml: &str) -> Result<MultiStatus> {
         spans.push((offset + start, offset + start + end_rel));
         offset += start + end_rel;
     }
+    if chunks.len() > 20_000 {
+        return err("DAV multistatus carries too many resources");
+    }
     for chunk in &chunks {
         let href = element_texts(chunk, "href")
             .into_iter()
@@ -690,11 +773,15 @@ pub fn parse_multistatus(xml: &str) -> Result<MultiStatus> {
         if href.is_empty() {
             continue;
         }
-        let status = element_texts(chunk, "status")
-            .into_iter()
-            .next()
-            .unwrap_or_default();
-        let deleted = status.contains(" 404") || status.contains(" 410");
+        // A propstat 404 (one missing property) beside a 200
+        // propstat is a live resource, not a deletion: only a
+        // 404/410 with no successful status anywhere in the
+        // response counts as deleted.
+        let statuses = element_texts(chunk, "status");
+        let deleted = statuses
+            .iter()
+            .any(|s| s.contains(" 404") || s.contains(" 410"))
+            && !statuses.iter().any(|s| s.contains(" 200"));
         out.resources.push(RemoteResource {
             href,
             etag: element_texts(chunk, "getetag")
@@ -707,9 +794,11 @@ pub fn parse_multistatus(xml: &str) -> Result<MultiStatus> {
                 .into_iter()
                 .next()
                 .filter(|s| !s.is_empty()),
-            is_calendar: chunk.contains(":calendar") && chunk.contains("resourcetype")
-                || element_texts(chunk, "calendar").iter().any(|_| true)
-                    && chunk.contains("resourcetype"),
+            // Structural: a <calendar> element inside the
+            // resourcetype, not the substring ":calendar"
+            // (calendar-home-set etc. are not calendars).
+            is_calendar: chunk.contains("resourcetype")
+                && find_open_tag(chunk, "calendar").is_some(),
             sync_token: element_texts(chunk, "sync-token")
                 .into_iter()
                 .next()

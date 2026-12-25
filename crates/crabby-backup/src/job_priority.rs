@@ -25,7 +25,7 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     if text.chars().count() > max {
         return Err(format!("{what} over {max} chars; refusing"));
     }
-    if text.chars().any(|c| c.is_control()) {
+    if text.chars().any(|c| c.is_control()) || crate::has_invisible_format(text) {
         return Err(format!("{what} holds control characters"));
     }
     let lower = text.to_ascii_lowercase();
@@ -39,9 +39,7 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     Ok(())
 }
 fn num(text: &str, what: &str) -> Result<u64, String> {
-    text.trim()
-        .parse()
-        .map_err(|_| format!("{what} wants a number, got {text:?}"))
+    crate::parse_canonical_u64(text).ok_or_else(|| format!("{what} wants a number, got {text:?}"))
 }
 pub const JOB_PRIORITY_FILE: &str = "job-priority.txt";
 
@@ -108,12 +106,12 @@ impl PriorityJob {
             ));
         }
         let job = PriorityJob {
-            job: p[0].trim().into(),
-            priority: p[1].trim().into(),
+            job: p[0].into(),
+            priority: p[1].into(),
             weight: num(p[2], "job weight")?,
             queued_day: num(p[3], "job queued day")?,
             est_minutes: num(p[4], "job estimate")?,
-            state: p[5].trim().into(),
+            state: p[5].into(),
         };
         job.validate()?;
         Ok(job)
@@ -148,8 +146,10 @@ impl JobPriorityBook {
     }
     pub fn parse_spec(entries: &str) -> Result<JobPriorityBook, String> {
         let mut book = JobPriorityBook::default();
-        for part in entries.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record(PriorityJob::parse_spec(part.trim())?)?;
+        if !entries.is_empty() {
+            for part in entries.split(';') {
+                book.record(PriorityJob::parse_spec(part)?)?;
+            }
         }
         book.validate()?;
         Ok(book)
@@ -173,13 +173,11 @@ impl JobPriorityBook {
     /// transitions queued->running|paused, running->done|
     /// paused, paused->queued. Done is terminal.
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
-        let spec = spec.trim();
         let mut next = self.clone();
         let line = if let Some(rest) = spec.strip_prefix("state:") {
             let (job, state) = rest.split_once(':').ok_or_else(|| {
                 format!("priority state record {spec:?} wants state:<job>:<state>")
             })?;
-            let state = state.trim();
             if !STATES.contains(&state) {
                 return Err(format!(
                     "job queue state {state:?} wants {}; refusing",
@@ -189,7 +187,7 @@ impl JobPriorityBook {
             let entry = next
                 .jobs
                 .iter_mut()
-                .find(|j| j.job == job.trim())
+                .find(|j| j.job == job)
                 .ok_or_else(|| format!("priority job {job:?} is not recorded; refusing"))?;
             let legal = matches!(
                 (entry.state.as_str(), state),
@@ -361,15 +359,12 @@ impl JobPriorityBook {
             book.record(PriorityJob {
                 job: unesc(p[0])?,
                 priority: p[1].into(),
-                weight: p[2]
-                    .parse()
-                    .map_err(|_| "job weight is malformed".to_string())?,
-                queued_day: p[3]
-                    .parse()
-                    .map_err(|_| "job queued day is malformed".to_string())?,
-                est_minutes: p[4]
-                    .parse()
-                    .map_err(|_| "job estimate is malformed".to_string())?,
+                weight: crate::parse_canonical(p[2])
+                    .ok_or_else(|| "job weight is malformed".to_string())?,
+                queued_day: crate::parse_canonical(p[3])
+                    .ok_or_else(|| "job queued day is malformed".to_string())?,
+                est_minutes: crate::parse_canonical(p[4])
+                    .ok_or_else(|| "job estimate is malformed".to_string())?,
                 state: p[5].into(),
             })?;
         }
@@ -386,27 +381,34 @@ fn esc(text: &str) -> String {
         .replace('\r', "%0D")
 }
 fn unesc(text: &str) -> Result<String, String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("bad escape at end of job-priority file".into());
+    // Strict inverse of esc(): only the canonical codes it
+    // emits (%25/%7C/%2C/%0A/%0D) decode. Any other %XX (e.g. %2F for a
+    // path separator, %00, lowercase spellings) is a forged
+    // second spelling of a stored identity/path, refused
+    // rather than silently rewritten.
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find('%') {
+        out.push_str(&rest[..idx]);
+        let code = rest[idx..]
+            .get(..3)
+            .ok_or_else(|| "bad escape at end of job_priority file".to_string())?;
+        out.push(match code {
+            "%25" => '%',
+            "%7C" => '|',
+            "%2C" => ',',
+            "%0A" => '\n',
+            "%0D" => '\r',
+            _ => {
+                return Err(format!(
+                    "non-canonical escape {code:?} in job_priority file"
+                ))
             }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| "bad escape in job-priority file".to_string())?;
-            out.push(
-                u8::from_str_radix(hex, 16)
-                    .map_err(|_| format!("bad escape %{hex} in job-priority file"))?,
-            );
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
+        });
+        rest = &rest[idx + 3..];
     }
-    String::from_utf8(out).map_err(|_| "job-priority file is not UTF-8".to_string())
+    out.push_str(rest);
+    Ok(out)
 }
 pub fn job_priority_path(dir: &Path) -> PathBuf {
     dir.join(JOB_PRIORITY_FILE)
@@ -424,7 +426,8 @@ pub fn load_job_priority(dir: &Path) -> Result<Option<JobPriorityBook>, String> 
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_no_follow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_BYTES as u64 + 1)
         .read_to_end(&mut buf)
@@ -437,8 +440,42 @@ pub fn load_job_priority(dir: &Path) -> Result<Option<JobPriorityBook>, String> 
     JobPriorityBook::decode(&text).map(Some)
 }
 pub fn save_job_priority(dir: &Path, book: &JobPriorityBook) -> Result<PathBuf, String> {
+    // Validate + encode + prove the encoded form loads back,
+    // all before touching the destination: a save must never
+    // replace a readable book with an unreadable/oversize one.
     book.validate()?;
+    let encoded = book.encode();
+    if encoded.len() > MAX_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_BYTES} load cap; refusing to save an unreadable book",
+            encoded.len()
+        ));
+    }
+    JobPriorityBook::decode(&encoded)
+        .map_err(|e| format!("refusing to save a book that would not load back: {e}"))?;
+    // Refuse a symlinked destination directory: create_dir_all
+    // would happily follow it and write outside the named tree.
+    match fs::symlink_metadata(dir) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+            return Err(format!(
+                "destination directory {} is not a real directory; refusing to save through it",
+                dir.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    match fs::symlink_metadata(dir) {
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+        _ => {
+            return Err(format!(
+                "destination directory {} is not a real directory; refusing",
+                dir.display()
+            ));
+        }
+    }
     let path = job_priority_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
         if meta.file_type().is_symlink() || !meta.is_file() {
@@ -464,8 +501,7 @@ pub fn save_job_priority(dir: &Path, book: &JobPriorityBook) -> Result<PathBuf, 
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(book.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -486,6 +522,28 @@ pub fn save_job_priority(dir: &Path, book: &JobPriorityBook) -> Result<PathBuf, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn save_refuses_symlinked_destination_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-backup-save-symlink-job-priority-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let real = base.join("real");
+        fs::create_dir_all(&real).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(save_job_priority(&link, &JobPriorityBook::demo()).is_err());
+        assert_eq!(
+            fs::read_dir(&real).unwrap().count(),
+            0,
+            "nothing written through the link"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn queue_order_and_findings() {
         let book = JobPriorityBook::demo();
@@ -556,5 +614,24 @@ mod tests {
             assert!(save_job_priority(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof153_job_priority_spec_exact_no_trim_repair() {
+        for bad in [
+            " photos|high|80|480|95|queued",
+            "photos| high|80|480|95|queued",
+            "photos|high| 80|480|95|queued",
+            "photos|high|80|480|95| queued",
+        ] {
+            assert!(PriorityJob::parse_spec(bad).is_err(), "spec {bad:?}");
+        }
+        assert!(JobPriorityBook::parse_spec("a|high|1|1|1|queued;;b|low|1|1|1|queued").is_err());
+        assert!(JobPriorityBook::parse_spec("a|high|1|1|1|queued; b|low|1|1|1|queued").is_err());
+        let mut book = JobPriorityBook::demo();
+        assert!(book.apply_record(" state:photos:running").is_err());
+        assert!(book.apply_record("state: photos:running").is_err());
+        assert!(book.apply_record("state:photos: running").is_err());
+        assert!(PriorityJob::parse_spec("photos|high|80|480|95|queued").is_ok());
     }
 }

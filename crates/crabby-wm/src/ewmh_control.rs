@@ -51,30 +51,26 @@ impl ControlGate {
         if spec.is_empty() {
             return Ok(gate);
         }
-        // Canonical tokens only (proof13): case variants,
-        // padding (incl. NBSP), aliases, empty tokens and
-        // duplicates are refused, never repaired into a
-        // capability grant -- `close` above all.
-        let mut seen: Vec<&str> = Vec::new();
         for token in spec.split(',') {
-            if seen.contains(&token) {
-                return Err(format!(
-                    "duplicate EWMH control capability {token:?} \
-                     (focus|move|state|workspace|close|all)"
-                ));
-            }
-            seen.push(token);
-            match token {
-                "focus" => gate.focus = true,
-                "move" => gate.move_resize = true,
-                "state" => gate.state = true,
-                "workspace" => gate.workspace = true,
-                "close" => gate.close = true,
+            // Empty/duplicate tokens are malformed gate specs,
+            // not silently normalised away.
+            // Exact tokens only (proof170): no trim, case-fold
+            // or alias repair on a capability gate.
+            let slot = match token {
+                "focus" => &mut gate.focus,
+                "move" => &mut gate.move_resize,
+                "state" => &mut gate.state,
+                "workspace" => &mut gate.workspace,
+                "close" => &mut gate.close,
                 "all" => {
+                    if gate.focus || gate.move_resize || gate.state || gate.workspace {
+                        return Err("duplicate EWMH control capability \"all\"".into());
+                    }
                     gate.focus = true;
                     gate.move_resize = true;
                     gate.state = true;
                     gate.workspace = true;
+                    continue;
                 }
                 other => {
                     return Err(format!(
@@ -82,7 +78,11 @@ impl ControlGate {
                          (focus|move|state|workspace|close|all)"
                     ))
                 }
+            };
+            if *slot {
+                return Err(format!("duplicate EWMH control capability {token:?}"));
             }
+            *slot = true;
         }
         Ok(gate)
     }
@@ -139,9 +139,9 @@ impl StateAction {
         }
     }
     pub fn parse(s: &str) -> Option<StateAction> {
-        match s.to_ascii_lowercase().as_str() {
-            "remove" | "off" => Some(StateAction::Remove),
-            "add" | "on" => Some(StateAction::Add),
+        match s {
+            "remove" => Some(StateAction::Remove),
+            "add" => Some(StateAction::Add),
             "toggle" => Some(StateAction::Toggle),
             _ => None,
         }
@@ -175,13 +175,13 @@ impl WmState {
         }
     }
     pub fn parse(s: &str) -> Option<WmState> {
-        match s.to_ascii_lowercase().as_str() {
-            "maximized" | "maximize" => Some(WmState::Maximized),
+        match s {
+            "maximized" => Some(WmState::Maximized),
             "fullscreen" => Some(WmState::Fullscreen),
-            "above" | "always-on-top" => Some(WmState::Above),
+            "above" => Some(WmState::Above),
             "below" => Some(WmState::Below),
             "sticky" => Some(WmState::Sticky),
-            "urgent" | "demands-attention" => Some(WmState::DemandsAttention),
+            "demands-attention" => Some(WmState::DemandsAttention),
             _ => None,
         }
     }
@@ -283,13 +283,22 @@ pub fn plan(
         if window == 0 {
             return Err("window id 0 is not a window".into());
         }
-        // Xids are u32: a wider id truncates onto a different
-        // window on the wire (proof21, mirroring parse_window_id).
         if window > u64::from(u32::MAX) {
             return Err(format!(
-                "window 0x{window:x} exceeds the Xid range; refusing"
+                "window id 0x{window:x} exceeds the X11 32-bit id space"
             ));
         }
+    }
+    // Desktop indices are bounded well below overflow: a
+    // library caller passing usize::MAX must get an error,
+    // not a panic in `d + 1` description formatting.
+    let req_desktop = match req {
+        ControlRequest::MoveToDesktop { desktop, .. } => *desktop,
+        ControlRequest::SwitchDesktop { desktop } => Some(*desktop),
+        _ => None,
+    };
+    if req_desktop.is_some_and(|d| d >= 1024) {
+        return Err("desktop index implausibly large".into());
     }
     // Desktop bound holds even without a snapshot: an
     // extreme index overflowed `d + 1` in descriptions and
@@ -324,12 +333,24 @@ pub fn plan(
             _ => None,
         };
         if let Some(d) = desktop {
-            if d >= snap.desktop_count.max(1) {
-                return Err(format!(
-                    "desktop {} out of range ({} desktop(s))",
-                    d.saturating_add(1),
-                    snap.desktop_count
-                ));
+            // Unknown desktop count: a numbered-desktop
+            // request cannot be range-validated, so it is
+            // refused rather than sent on a guess. (Sticky
+            // moves carry no index and stay allowed.)
+            match snap.desktop_count {
+                Some(count) if d < count => {}
+                Some(count) => {
+                    return Err(format!(
+                        "desktop {} out of range ({count} desktop(s))",
+                        d.saturating_add(1)
+                    ));
+                }
+                None => {
+                    return Err(
+                        "desktop count is unknown (absent/corrupt                          _NET_NUMBER_OF_DESKTOPS); refusing a numbered-desktop request"
+                            .into(),
+                    );
+                }
             }
         }
     }
@@ -434,13 +455,79 @@ pub fn plan(
     Ok(planned)
 }
 
+/// Check a planned message against the WM's advertised
+/// `_NET_SUPPORTED` atom names, when that list is
+/// available. Close/state (and every other EWMH message
+/// type) must be advertised; a state request's state
+/// atoms must be advertised too. `WM_CHANGE_STATE` is
+/// ICCCM, not EWMH, and is exempt. No list available
+/// (`None`/empty) means no evidence either way: allowed,
+/// as before.
+pub fn check_supported_atoms(
+    supported_names: Option<&[String]>,
+    planned: &PlannedMessage,
+) -> Result<(), String> {
+    let Some(names) = supported_names.filter(|n| !n.is_empty()) else {
+        return Ok(());
+    };
+    let has = |atom: &str| names.iter().any(|n| n == atom);
+    if planned.message_type != "WM_CHANGE_STATE" && !has(planned.message_type) {
+        return Err(format!(
+            "window manager does not advertise {} in _NET_SUPPORTED; refusing",
+            planned.message_type
+        ));
+    }
+    for atom in planned.state_atoms.into_iter().flatten() {
+        if !has(atom) {
+            return Err(format!(
+                "window manager does not advertise {atom} in _NET_SUPPORTED; refusing"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Target-identity revalidation, pure part: the window
+/// id must still be in the fresh client list, and when
+/// the snapshot recorded a `WM_CLASS`/pid, the fresh
+/// reading must still match it — an id recycled by a
+/// different app between snapshot and send must not
+/// receive the request (close above all).
+pub fn check_target_identity(
+    window: u64,
+    fresh_client_ids: &[u64],
+    snapshot_app: &str,
+    fresh_app: &str,
+    snapshot_pid: Option<u32>,
+    fresh_pid: Option<u32>,
+) -> Result<(), String> {
+    if !fresh_client_ids.contains(&window) {
+        return Err(format!(
+            "window 0x{window:x} is no longer in the EWMH client list; refusing"
+        ));
+    }
+    if !snapshot_app.is_empty() && fresh_app != snapshot_app {
+        return Err(format!(
+            "window 0x{window:x} identity changed (WM_CLASS {snapshot_app:?} ->              {fresh_app:?}); refusing"
+        ));
+    }
+    if let Some(pid) = snapshot_pid {
+        if fresh_pid != Some(pid) {
+            return Err(format!(
+                "window 0x{window:x} identity changed (_NET_WM_PID {pid} ->                  {fresh_pid:?}); refusing"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn parse_window_id(s: &str) -> Result<u64, String> {
-    // Canonical XID: non-zero, fits u32 (a wider value would
-    // truncate onto a different window), no sign/leading
-    // zeros/padding in either spelling.
+    // Canonical only: no sign, leading zeros, whitespace, zero,
+    // or ids outside the X11 32-bit space.
     let bad = || format!("bad window id {s:?} (decimal or 0xHEX)");
-    let value = if let Some(hex) = s.strip_prefix("0x") {
+    let parsed = if let Some(hex) = s.strip_prefix("0x") {
         if hex.is_empty()
+            || hex.len() > 8
             || !hex.bytes().all(|b| b.is_ascii_hexdigit())
             || (hex.len() > 1 && hex.starts_with('0'))
         {
@@ -449,6 +536,7 @@ fn parse_window_id(s: &str) -> Result<u64, String> {
         u64::from_str_radix(hex, 16).map_err(|_| bad())?
     } else {
         if s.is_empty()
+            || s.len() > 10
             || !s.bytes().all(|b| b.is_ascii_digit())
             || (s.len() > 1 && s.starts_with('0'))
         {
@@ -456,13 +544,13 @@ fn parse_window_id(s: &str) -> Result<u64, String> {
         }
         s.parse::<u64>().map_err(|_| bad())?
     };
-    if value == 0 || value > u64::from(u32::MAX) {
+    if parsed == 0 || parsed > u64::from(u32::MAX) {
         return Err(bad());
     }
-    Ok(value)
+    Ok(parsed)
 }
 
-fn parse_canonical_i32(s: &str) -> Option<i32> {
+fn parse_canon_i32(s: &str) -> Option<i32> {
     let digits = s.strip_prefix('-').unwrap_or(s);
     if digits.is_empty()
         || !digits.bytes().all(|b| b.is_ascii_digit())
@@ -481,13 +569,21 @@ fn parse_canonical_i32(s: &str) -> Option<i32> {
 pub fn parse_cli_spec(spec: &str) -> Result<ControlRequest, String> {
     let parts: Vec<&str> = spec.split(':').collect();
     let desktop_1based = |s: &str| -> Result<usize, String> {
-        // Canonical and bounded: no sign/leading zeros, and a
-        // desktop count no WM reports is refused at parse
-        // time, not wrapped in plan data.
-        let n = parse_canonical_i32(s)
-            .filter(|n| (1..=1024).contains(n))
-            .ok_or_else(|| format!("bad desktop {s:?} (1-based number)"))?;
-        Ok((n - 1) as usize)
+        if s.is_empty()
+            || s.len() > 4
+            || !s.bytes().all(|b| b.is_ascii_digit())
+            || (s.len() > 1 && s.starts_with('0'))
+        {
+            return Err(format!("bad desktop {s:?} (1-based number)"));
+        }
+        let n: usize = s
+            .parse()
+            .map_err(|_| format!("bad desktop {s:?} (1-based number)"))?;
+        if n > 1024 {
+            return Err(format!("bad desktop {s:?} (1-based number)"));
+        }
+        n.checked_sub(1)
+            .ok_or_else(|| "desktops are 1-based; 0 is invalid".to_string())
     };
     match parts.as_slice() {
         ["activate", id] => Ok(ControlRequest::Activate {
@@ -504,7 +600,7 @@ pub fn parse_cli_spec(spec: &str) -> Result<ControlRequest, String> {
         }),
         ["desktop", id, d] => Ok(ControlRequest::MoveToDesktop {
             window: parse_window_id(id)?,
-            desktop: if d.eq_ignore_ascii_case("sticky") || d.eq_ignore_ascii_case("all") {
+            desktop: if *d == "sticky" {
                 None
             } else {
                 Some(desktop_1based(d)?)
@@ -515,17 +611,19 @@ pub fn parse_cli_spec(spec: &str) -> Result<ControlRequest, String> {
             action: StateAction::parse(action)
                 .ok_or_else(|| format!("bad state action {action:?} (add|remove|toggle)"))?,
             state: WmState::parse(state).ok_or_else(|| {
-                format!("bad state {state:?} (maximized|fullscreen|above|below|sticky|urgent)")
+                format!("bad state {state:?} (maximized|fullscreen|above|below|sticky|demands-attention)")
             })?,
         }),
         ["moveresize", id, rect] => {
             let nums: Vec<i32> = rect
                 .split(',')
-                .map(parse_canonical_i32)
+                .map(parse_canon_i32)
                 .collect::<Option<_>>()
                 .ok_or_else(|| format!("bad rect {rect:?} (x,y,w,h)"))?;
             match nums.as_slice() {
-                [x, y, w, h] if *w > 0 && *h > 0 && *w <= 32768 && *h <= 32768 => {
+                // Positive and bounded (proof11): a moveresize
+                // size no display reports is refused at parse.
+                [x, y, w, h] if *w >= 1 && *h >= 1 && *w <= 32768 && *h <= 32768 => {
                     Ok(ControlRequest::MoveResize {
                         window: parse_window_id(id)?,
                         rect: Geo::new(*x, *y, *w, *h),
@@ -554,9 +652,13 @@ pub fn execute(
     gate: &ControlGate,
     confirmed: bool,
 ) -> Result<String, String> {
-    let snap = crate::ewmh::list_windows(display)?;
+    // One resolved display, one connection: snapshot,
+    // plan, revalidate, and send all happen on it, so
+    // the window identity checked is the one messaged.
+    let (conn, display_name) = crate::ewmh::linux::open(display)?;
+    let snap = crate::ewmh::linux::snapshot(&conn, &display_name);
     let planned = plan(req, gate, confirmed, Some(&snap))?;
-    linux::send(display, &planned)?;
+    linux::send(&conn, &snap, req, &planned)?;
     Ok(planned.description)
 }
 
@@ -576,11 +678,11 @@ pub fn execute(
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::PlannedMessage;
-    use std::ffi::{c_char, c_int, c_long, c_ulong, c_void, CString};
-
-    type Display = c_void;
-    type Xid = c_ulong;
+    use super::{check_supported_atoms, check_target_identity, ControlRequest, PlannedMessage};
+    use crate::ewmh::linux::{set_error_handler, sync_display, Conn, Display, XErrorEvent, Xid};
+    use crate::ewmh::{merge_client_lists, EwmhSnapshot};
+    use std::ffi::{c_int, c_long, c_ulong};
+    use std::sync::atomic::{AtomicI32, Ordering};
 
     const CLIENT_MESSAGE: c_int = 33;
     const SUBSTRUCTURE_NOTIFY_MASK: c_long = 1 << 19;
@@ -602,11 +704,6 @@ mod linux {
 
     #[link(name = "X11")]
     extern "C" {
-        fn XOpenDisplay(name: *const c_char) -> *mut Display;
-        fn XCloseDisplay(dpy: *mut Display) -> c_int;
-        fn XDefaultScreen(dpy: *mut Display) -> c_int;
-        fn XRootWindow(dpy: *mut Display, screen: c_int) -> Xid;
-        fn XInternAtom(dpy: *mut Display, name: *const c_char, only_if_exists: c_int) -> Xid;
         fn XSendEvent(
             dpy: *mut Display,
             w: Xid,
@@ -614,71 +711,144 @@ mod linux {
             event_mask: c_long,
             event: *mut XClientMessageEvent,
         ) -> c_int;
-        fn XSync(dpy: *mut Display, discard: c_int) -> c_int;
     }
 
-    pub fn send(display: Option<&str>, planned: &PlannedMessage) -> Result<(), String> {
-        let display_name = display
-            .map(str::to_string)
-            .or_else(|| std::env::var("DISPLAY").ok())
-            .filter(|d| !d.is_empty())
-            .ok_or("no X11 display: $DISPLAY is unset")?;
-        let c_name = CString::new(display_name.clone()).map_err(|_| "display name contains NUL")?;
-        unsafe {
-            let dpy = XOpenDisplay(c_name.as_ptr());
-            if dpy.is_null() {
-                return Err(format!("cannot open X11 display {display_name:?}"));
-            }
-            let result = (|| -> Result<(), String> {
-                let root = XRootWindow(dpy, XDefaultScreen(dpy));
-                let intern = |name: &str| -> Result<Xid, String> {
-                    let c = CString::new(name).map_err(|_| "atom name contains NUL")?;
-                    // only_if_exists=0: the message type must exist
-                    // for the WM to recognise it; creating the atom
-                    // is harmless when no WM is listening (execute
-                    // already refused that case via the snapshot).
-                    let atom = XInternAtom(dpy, c.as_ptr(), 0);
-                    if atom == 0 {
-                        Err(format!("XInternAtom({name}) failed"))
-                    } else {
-                        Ok(atom)
-                    }
-                };
-                let mut data: [c_long; 5] = planned.data.map(|v| v as c_long);
-                for (slot, name) in planned.state_atoms.iter().enumerate() {
-                    if let Some(name) = name {
-                        data[1 + slot] = intern(name)? as c_long;
-                    }
-                }
-                let mut event = XClientMessageEvent {
-                    ty: CLIENT_MESSAGE,
-                    serial: 0,
-                    send_event: 1,
-                    display: dpy,
-                    window: planned.target_window.map(|w| w as Xid).unwrap_or(root),
-                    message_type: intern(planned.message_type)?,
-                    format: 32,
-                    data,
-                };
-                // EWMH: client messages go to the root window with
-                // SubstructureRedirect|SubstructureNotify so the WM
-                // (which selected redirect on root) receives them.
-                let ok = XSendEvent(
-                    dpy,
-                    root,
-                    0,
-                    SUBSTRUCTURE_REDIRECT_MASK | SUBSTRUCTURE_NOTIFY_MASK,
-                    &mut event,
-                );
-                XSync(dpy, 0);
-                if ok == 0 {
-                    return Err("XSendEvent failed".into());
-                }
-                Ok(())
-            })();
-            XCloseDisplay(dpy);
-            result
+    /// Last async X error code captured around send/sync
+    /// (0 = none). The default X error handler exits the
+    /// process; a target that vanished mid-send must be an
+    /// `Err`, not an exit. The handler is process-global
+    /// (Xlib has no per-display handler), so it is
+    /// installed only for the send+sync window and the
+    /// previous handler is restored immediately after —
+    /// the same pattern the listing path already uses.
+    static CAPTURED_ERROR: AtomicI32 = AtomicI32::new(0);
+
+    unsafe extern "C" fn capture_errors(_dpy: *mut Display, ev: *mut XErrorEvent) -> c_int {
+        let code = if ev.is_null() {
+            -1
+        } else {
+            i32::from(unsafe { (*ev).error_code })
+        };
+        CAPTURED_ERROR.store(if code == 0 { -1 } else { code }, Ordering::SeqCst);
+        0
+    }
+
+    /// Send on the snapshot's own connection, after
+    /// revalidating on that connection immediately before
+    /// `XSendEvent`: the target still exists with the
+    /// same identity, and the requested atoms are in
+    /// `_NET_SUPPORTED` when that list is available.
+    pub fn send(
+        conn: &Conn,
+        snap: &EwmhSnapshot,
+        req: &ControlRequest,
+        planned: &PlannedMessage,
+    ) -> Result<(), String> {
+        let dpy = conn.dpy();
+        let root = conn.root();
+        // _NET_SUPPORTED, when available as a format-32
+        // atom list, gates the requested atoms.
+        let supported_names: Option<Vec<String>> =
+            match conn.prop(root, conn.atom("_NET_SUPPORTED")) {
+                Some((32, _, values)) if !values.is_empty() => Some(
+                    values
+                        .iter()
+                        .take(256)
+                        .filter(|a| **a != 0 && **a <= u64::from(u32::MAX))
+                        .filter_map(|a| conn.atom_name(*a as Xid))
+                        .collect(),
+                ),
+                _ => None,
+            };
+        if supported_names.as_ref().is_some_and(|n| n.is_empty()) {
+            // _NET_SUPPORTED was present but no advertised
+            // atom resolved to a name: corrupt evidence,
+            // not an absence of evidence.
+            return Err(
+                "window manager advertised an unresolvable _NET_SUPPORTED list; refusing".into(),
+            );
         }
+        check_supported_atoms(supported_names.as_deref(), planned)?;
+        // Target revalidation on the sending connection.
+        if let Some(window) = req.window() {
+            let stacking = conn.cardinals_prop(root, "_NET_CLIENT_LIST_STACKING");
+            let plain = conn.cardinals_prop(root, "_NET_CLIENT_LIST");
+            let fresh_ids = merge_client_lists(stacking.as_deref(), plain.as_deref());
+            let snapshot_window = snap.windows.iter().find(|w| w.id == window);
+            let fresh_app = conn.wm_class(window as Xid);
+            let fresh_pid = conn
+                .cardinals_prop(window as Xid, "_NET_WM_PID")
+                .and_then(|v| v.first().copied())
+                .filter(|p| *p != 0);
+            check_target_identity(
+                window,
+                &fresh_ids,
+                snapshot_window.map(|w| w.app.as_str()).unwrap_or(""),
+                &fresh_app,
+                snapshot_window.and_then(|w| w.pid),
+                fresh_pid,
+            )?;
+        }
+        // Intern message/state atoms (creating them is
+        // harmless when no WM listens; execute already
+        // refused that case via the snapshot).
+        let intern = |name: &str| -> Result<Xid, String> {
+            let atom = conn.atom_create(name);
+            if atom == 0 {
+                Err(format!("XInternAtom({name}) failed"))
+            } else {
+                Ok(atom)
+            }
+        };
+        let mut data: [c_long; 5] = planned.data.map(|v| v as c_long);
+        for (slot, name) in planned.state_atoms.iter().enumerate() {
+            if let Some(name) = name {
+                data[1 + slot] = intern(name)? as c_long;
+            }
+        }
+        let mut event = XClientMessageEvent {
+            ty: CLIENT_MESSAGE,
+            serial: 0,
+            send_event: 1,
+            display: dpy,
+            window: planned.target_window.map(|w| w as Xid).unwrap_or(root),
+            message_type: intern(planned.message_type)?,
+            format: 32,
+            data,
+        };
+        // EWMH: client messages go to the root window with
+        // SubstructureRedirect|SubstructureNotify so the WM
+        // (which selected redirect on root) receives them.
+        // Capture async errors around send/sync so a
+        // vanished target returns Err instead of the
+        // default handler exiting the process.
+        unsafe {
+            let previous = set_error_handler(Some(capture_errors));
+            // Flush errors from the revalidation reads so
+            // only send/sync errors are attributed here.
+            sync_display(dpy);
+            CAPTURED_ERROR.store(0, Ordering::SeqCst);
+            let ok = XSendEvent(
+                dpy,
+                root,
+                0,
+                SUBSTRUCTURE_REDIRECT_MASK | SUBSTRUCTURE_NOTIFY_MASK,
+                &mut event,
+            );
+            sync_display(dpy);
+            let captured = CAPTURED_ERROR.swap(0, Ordering::SeqCst);
+            set_error_handler(previous);
+            if captured != 0 {
+                return Err(format!(
+                    "X error {captured} sending {} (target may have vanished)",
+                    planned.message_type
+                ));
+            }
+            if ok == 0 {
+                return Err("XSendEvent failed".into());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -713,7 +883,7 @@ mod tests {
             wm_name: Some("Openbox".into()),
             active_window: Some(0x200),
             current_desktop: Some(0),
-            desktop_count: 2,
+            desktop_count: Some(2),
             desktop_names: vec!["One".into(), "Two".into()],
             workareas: vec![Geo::new(0, 0, 1920, 1040); 2],
             windows: vec![EwmhWindow {
@@ -721,6 +891,7 @@ mod tests {
                 title: "Files".into(),
                 app: "CrabbyFiles".into(),
                 desktop: Some(0),
+                sticky: false,
                 pid: Some(42),
                 rect: Some(Geo::new(10, 10, 800, 600)),
                 minimized: false,
@@ -940,6 +1111,107 @@ mod tests {
         assert!(parse_cli_spec("switch:0").is_err());
         assert!(parse_cli_spec("activate:xyz").is_err());
     }
+    #[test]
+    fn proof62_control_canonical_ids_and_no_overflow() {
+        for bad in [
+            "activate:0",
+            "activate:+512",
+            "activate:0512",
+            "activate:0x0200",
+            "activate:0x+200",
+            "activate:4294967296",
+            "switch:+2",
+            "switch:02",
+            "switch:999999999",
+            "desktop:0x200:999999999",
+            "moveresize:0x200:+10,10,800,600",
+            "moveresize:0x200:010,10,800,600",
+            "moveresize:0x200:10,10,0,600",
+        ] {
+            assert!(parse_cli_spec(bad).is_err(), "{bad}");
+        }
+        // Library-constructed huge desktop must error, not overflow-panic.
+        let g = full_gate();
+        assert!(plan(
+            &ControlRequest::SwitchDesktop {
+                desktop: usize::MAX
+            },
+            &g,
+            false,
+            None
+        )
+        .is_err());
+        assert!(plan(
+            &ControlRequest::MoveToDesktop {
+                window: 0x200,
+                desktop: Some(usize::MAX)
+            },
+            &g,
+            false,
+            None
+        )
+        .is_err());
+        assert!(plan(
+            &ControlRequest::Activate {
+                window: 0x1_0000_0000
+            },
+            &g,
+            false,
+            None
+        )
+        .is_err());
+        assert!(ControlGate::parse("focus,,close").is_err());
+        assert!(ControlGate::parse("focus,focus").is_err());
+        assert!(ControlGate::parse(",focus").is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof170_tests {
+    use super::*;
+    #[test]
+    fn proof170_ewmh_gate_state_and_cli_exact_grammar() {
+        for bad in [
+            " focus",
+            "focus ",
+            "FOCUS",
+            "move_resize",
+            "moveresize",
+            "desktop",
+            "focus,all",
+            "all,focus",
+            "focus,\u{a0}close",
+            "focus, close",
+        ] {
+            assert!(ControlGate::parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(ControlGate::parse("focus,move,state,workspace,close").is_ok());
+        assert!(ControlGate::parse("all,close").is_ok());
+        for bad in ["on", "off", "Add", "ADD", " add"] {
+            assert_eq!(StateAction::parse(bad), None, "{bad:?}");
+        }
+        for bad in [
+            "maximize",
+            "always-on-top",
+            "urgent",
+            "Fullscreen",
+            "demands_attention",
+        ] {
+            assert_eq!(WmState::parse(bad), None, "{bad:?}");
+        }
+        assert_eq!(
+            WmState::parse("demands-attention"),
+            Some(WmState::DemandsAttention)
+        );
+        for bad in [
+            "desktop:512:all",
+            "desktop:512:STICKY",
+            "state:512:on:fullscreen",
+            "state:512:add:urgent",
+        ] {
+            assert!(parse_cli_spec(bad).is_err(), "{bad:?}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1042,5 +1314,160 @@ mod proof21_tests {
             plan(&req, &gate, false, None).is_err(),
             "wide window id planned; wire cast truncates to 0x1"
         );
+    }
+}
+
+#[cfg(test)]
+mod wm3_tests {
+    use super::*;
+    use crate::ewmh::EwmhWindow;
+
+    fn snap() -> EwmhSnapshot {
+        EwmhSnapshot {
+            display: ":99".into(),
+            supported: true,
+            wm_name: None,
+            active_window: Some(0x200),
+            current_desktop: Some(0),
+            desktop_count: Some(2),
+            desktop_names: vec![],
+            workareas: vec![],
+            windows: vec![EwmhWindow {
+                id: 0x200,
+                title: "Files".into(),
+                app: "CrabbyFiles".into(),
+                desktop: Some(0),
+                sticky: false,
+                pid: Some(42),
+                rect: None,
+                minimized: false,
+                maximized: false,
+                fullscreen: false,
+                always_on_top: false,
+                urgent: false,
+                state_atoms: vec![],
+            }],
+        }
+    }
+
+    #[test]
+    fn unknown_desktop_count_refuses_numbered_desktop() {
+        let gate = ControlGate::parse("workspace").unwrap();
+        let mut s = snap();
+        s.desktop_count = None;
+        assert!(plan(
+            &ControlRequest::SwitchDesktop { desktop: 0 },
+            &gate,
+            false,
+            Some(&s)
+        )
+        .is_err());
+        assert!(plan(
+            &ControlRequest::MoveToDesktop {
+                window: 0x200,
+                desktop: Some(0)
+            },
+            &gate,
+            false,
+            Some(&s)
+        )
+        .is_err());
+        // Sticky move carries no index and stays allowed.
+        assert!(plan(
+            &ControlRequest::MoveToDesktop {
+                window: 0x200,
+                desktop: None
+            },
+            &gate,
+            false,
+            Some(&s)
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn supported_atoms_gate_close_and_state() {
+        let gate = ControlGate::parse("all,close").unwrap();
+        let s = snap();
+        let close = plan(
+            &ControlRequest::Close { window: 0x200 },
+            &gate,
+            true,
+            Some(&s),
+        )
+        .unwrap();
+        // No list available: allowed. List without the
+        // atom: refused. List with it: allowed.
+        assert!(check_supported_atoms(None, &close).is_ok());
+        assert!(check_supported_atoms(Some(&[]), &close).is_ok());
+        let names = vec!["_NET_ACTIVE_WINDOW".to_string()];
+        assert!(check_supported_atoms(Some(&names), &close).is_err());
+        let names = vec!["_NET_CLOSE_WINDOW".to_string()];
+        assert!(check_supported_atoms(Some(&names), &close).is_ok());
+        // State atoms must be advertised too.
+        let state = plan(
+            &ControlRequest::SetState {
+                window: 0x200,
+                action: StateAction::Add,
+                state: WmState::Fullscreen,
+            },
+            &gate,
+            false,
+            Some(&s),
+        )
+        .unwrap();
+        let names = vec!["_NET_WM_STATE".to_string()];
+        assert!(check_supported_atoms(Some(&names), &state).is_err());
+        let names = vec![
+            "_NET_WM_STATE".to_string(),
+            "_NET_WM_STATE_FULLSCREEN".to_string(),
+        ];
+        assert!(check_supported_atoms(Some(&names), &state).is_ok());
+        // ICCCM minimize is exempt from _NET_SUPPORTED.
+        let minimize = plan(
+            &ControlRequest::Minimize { window: 0x200 },
+            &gate,
+            false,
+            Some(&s),
+        )
+        .unwrap();
+        assert!(check_supported_atoms(Some(&names), &minimize).is_ok());
+    }
+
+    #[test]
+    fn target_identity_revalidation() {
+        // Still present, same class and pid.
+        assert!(check_target_identity(
+            0x200,
+            &[0x200, 0x300],
+            "CrabbyFiles",
+            "CrabbyFiles",
+            Some(42),
+            Some(42)
+        )
+        .is_ok());
+        // Vanished from the client list.
+        assert!(check_target_identity(0x200, &[0x300], "CrabbyFiles", "", Some(42), None).is_err());
+        // Id recycled by another app / pid.
+        assert!(check_target_identity(
+            0x200,
+            &[0x200],
+            "CrabbyFiles",
+            "Firefox",
+            Some(42),
+            Some(42)
+        )
+        .is_err());
+        assert!(check_target_identity(
+            0x200,
+            &[0x200],
+            "CrabbyFiles",
+            "CrabbyFiles",
+            Some(42),
+            Some(99)
+        )
+        .is_err());
+        // No snapshot identity recorded: presence is enough.
+        assert!(check_target_identity(0x200, &[0x200], "", "Anything", None, None).is_ok());
     }
 }

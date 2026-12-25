@@ -148,11 +148,9 @@ pub struct DownloadQueue {
 }
 
 fn valid_version(version: &str) -> bool {
-    !version.is_empty()
-        && version.len() <= 32
-        && version
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+    // Canonical manifest version only: "..", "+", "01.0.0"
+    // are not versions a verified manifest can carry.
+    crate::Version::parse(version).is_some_and(|v| v.raw == version)
 }
 
 impl DownloadQueue {
@@ -174,6 +172,12 @@ impl DownloadQueue {
         if total_bytes == 0 {
             return Err("queued download needs a non-zero expected size".into());
         }
+        if total_bytes > crate::MAX_ARTIFACT_BYTES {
+            return Err(format!(
+                "queued download size {total_bytes} over the {} artifact limit; refusing, not clamping",
+                crate::MAX_ARTIFACT_BYTES
+            ));
+        }
         if max_attempts == 0 || max_attempts > MAX_ATTEMPTS_CAP {
             return Err(format!(
                 "max attempts {max_attempts} must be 1..={MAX_ATTEMPTS_CAP}; refusing, not clamping"
@@ -187,10 +191,14 @@ impl DownloadQueue {
                 "download queue is full ({MAX_QUEUE_ENTRIES} entries)"
             ));
         }
+        // App ids become directory names, so duplicates are
+        // case-insensitive (matching decode): `Com.Example.App`
+        // must not queue a second download beside
+        // `com.example.app`.
         if self
             .entries
             .iter()
-            .any(|e| e.app_id == app_id && !e.state.is_terminal())
+            .any(|e| e.app_id.eq_ignore_ascii_case(app_id) && !e.state.is_terminal())
         {
             return Err(format!(
                 "{app_id} already has a non-terminal queue entry; cancel or finish it first"
@@ -217,7 +225,7 @@ impl DownloadQueue {
         self.entries
             .iter_mut()
             .rev()
-            .find(|e| e.app_id == app_id && !e.state.is_terminal())
+            .find(|e| e.app_id.eq_ignore_ascii_case(app_id) && !e.state.is_terminal())
             .ok_or_else(|| format!("no active queue entry for {app_id:?}"))
     }
 
@@ -249,7 +257,9 @@ impl DownloadQueue {
         } else {
             self.entries
                 .iter()
-                .rposition(|e| e.app_id == app_id && e.state == QueueState::Queued)
+                .rposition(|e| {
+                    e.app_id.eq_ignore_ascii_case(app_id) && e.state == QueueState::Queued
+                })
                 .ok_or_else(|| format!("{app_id:?} is not queued"))?
         };
         let entry = &mut self.entries[index];
@@ -357,9 +367,27 @@ impl DownloadQueue {
     pub fn fail(&mut self, app_id: &str, reason: &str) -> Result<QueueEntry, String> {
         if reason.trim().is_empty()
             || reason.chars().count() > 200
-            || reason.chars().any(|c| c.is_control())
+            || reason
+                .chars()
+                .any(|c| c.is_control() || crate::is_format_char(c))
         {
             return Err("failure reason must be 1..=200 chars, no control characters".into());
+        }
+        // Persisted and echoed back: never store credential-
+        // shaped failure text.
+        let lower = reason.to_ascii_lowercase();
+        if [
+            "password=",
+            "token=",
+            "secret=",
+            "api_key=",
+            "private key",
+            "bearer ",
+        ]
+        .iter()
+        .any(|m| lower.contains(m))
+        {
+            return Err("failure reason carries credential-shaped material; refusing".into());
         }
         let entry = self.entry_mut(app_id)?;
         if !matches!(
@@ -385,6 +413,15 @@ impl DownloadQueue {
             return Err(format!(
                 "{app_id} is {}; integrity verification needs a complete download",
                 entry.state.token()
+            ));
+        }
+        if entry.downloaded_bytes != entry.total_bytes || entry.integrity != IntegrityState::SizeOk
+        {
+            return Err(format!(
+                "{app_id} is not size-complete ({}/{} bytes, integrity {}); refusing to verify",
+                entry.downloaded_bytes,
+                entry.total_bytes,
+                entry.integrity.token()
             ));
         }
         if hash_ok {
@@ -414,9 +451,8 @@ impl DownloadQueue {
                 if parts.len() != 3 {
                     return Err("enqueue needs enqueue:<app-id>:<version>:<bytes>".into());
                 }
-                let bytes: u64 = parts[2]
-                    .parse()
-                    .map_err(|_| format!("enqueue bytes {:?} is not a count", parts[2]))?;
+                let bytes: u64 = crate::parse_canonical_u64(parts[2])
+                    .ok_or_else(|| format!("enqueue bytes {:?} is not a count", parts[2]))?;
                 self.enqueue(parts[0], parts[1], bytes, 0, 3, at_unix)
             }
             "start" => self.start(rest, 2),
@@ -427,9 +463,8 @@ impl DownloadQueue {
                 let (app, bytes) = rest
                     .rsplit_once(':')
                     .ok_or("progress needs progress:<app-id>:<bytes>")?;
-                let bytes: u64 = bytes
-                    .parse()
-                    .map_err(|_| format!("progress bytes {bytes:?} is not a count"))?;
+                let bytes: u64 = crate::parse_canonical_u64(bytes)
+                    .ok_or_else(|| format!("progress bytes {bytes:?} is not a count"))?;
                 self.progress(app, bytes)
             }
             "fail" => {
@@ -452,7 +487,7 @@ impl DownloadQueue {
             .iter()
             .filter(|e| !e.state.is_terminal())
             .map(|e| e.remaining_bytes())
-            .sum();
+            .fold(0u64, u64::saturating_add);
         format!(
             "{} queue entr(ies), {} active, {} byte(s) remaining (state only; nothing downloads here)",
             self.entries.len(),
@@ -471,7 +506,7 @@ impl DownloadQueue {
             .iter()
             .filter(|e| !e.state.is_terminal() && e.state != QueueState::Failed)
             .map(|e| e.remaining_bytes())
-            .sum();
+            .fold(0u64, u64::saturating_add);
         Ok(remaining.div_ceil(bytes_per_sec))
     }
 
@@ -535,10 +570,18 @@ impl DownloadQueue {
                 return Err("download-queue file exceeds the entry bound".into());
             }
             let num = |i: usize| -> Result<u64, String> {
-                parts[i]
+                let value: u64 = parts[i]
                     .parse()
-                    .map_err(|_| format!("queue record {line:?} has a bad number"))
+                    .map_err(|_| format!("queue record {line:?} has a bad number"))?;
+                if value.to_string() != parts[i] {
+                    return Err(format!("queue record {line:?} has a bad number"));
+                }
+                Ok(value)
             };
+            let attempts = u32::try_from(num(6)?)
+                .map_err(|_| format!("queue record {line:?} has a bad number"))?;
+            let max_attempts = u32::try_from(num(7)?)
+                .map_err(|_| format!("queue record {line:?} has a bad number"))?;
             let entry = QueueEntry {
                 app_id: parts[0].to_string(),
                 version: parts[1].to_string(),
@@ -546,26 +589,91 @@ impl DownloadQueue {
                 downloaded_bytes: num(3)?,
                 state: QueueState::parse(parts[4])?,
                 integrity: IntegrityState::parse(parts[5])?,
-                attempts: num(6)? as u32,
-                max_attempts: num(7)? as u32,
+                attempts,
+                max_attempts,
                 priority: parts[8]
                     .parse()
                     .map_err(|_| format!("queue record {line:?} has a bad priority"))?,
                 enqueued_at: num(9)?,
                 last_error: parts[10].replace("%7C", "|").replace("%25", "%"),
             };
+            let complete = entry.downloaded_bytes == entry.total_bytes;
+            // State / integrity / progress combos the queue's
+            // own transitions can actually reach. Anything else
+            // is a hand-forged record: e.g. Queued/Active/Paused
+            // are never size-complete (progress to total flips
+            // to Verifying) and never carry an integrity verdict;
+            // SizeOk/HashMismatch only exist complete, on
+            // Verifying/Failed/Cancelled; a failure always names
+            // its error, and only Failed (or a Cancelled entry
+            // cancelled from Failed) may carry one; states past
+            // Queued have consumed an attempt.
+            let combo_ok = match entry.state {
+                QueueState::Queued => !complete && entry.integrity == IntegrityState::Unknown,
+                QueueState::Active | QueueState::Paused => {
+                    !complete && entry.integrity == IntegrityState::Unknown && entry.attempts >= 1
+                }
+                QueueState::Verifying => {
+                    complete && entry.integrity == IntegrityState::SizeOk && entry.attempts >= 1
+                }
+                QueueState::Ready => {
+                    complete && entry.integrity == IntegrityState::HashOk && entry.attempts >= 1
+                }
+                QueueState::Failed => {
+                    !entry.last_error.is_empty()
+                        && match entry.integrity {
+                            IntegrityState::Unknown => !complete,
+                            IntegrityState::SizeOk | IntegrityState::HashMismatch => complete,
+                            IntegrityState::HashOk => false,
+                        }
+                }
+                QueueState::Cancelled => match entry.integrity {
+                    IntegrityState::Unknown => !complete,
+                    IntegrityState::SizeOk | IntegrityState::HashMismatch => complete,
+                    IntegrityState::HashOk => false,
+                },
+            } && (entry.last_error.is_empty()
+                || matches!(entry.state, QueueState::Failed | QueueState::Cancelled));
             if !crate::state::valid_app_id(&entry.app_id)
                 || !valid_version(&entry.version)
                 || entry.total_bytes == 0
+                || entry.total_bytes > crate::MAX_ARTIFACT_BYTES
                 || entry.downloaded_bytes > entry.total_bytes
                 || entry.max_attempts == 0
                 || entry.max_attempts > MAX_ATTEMPTS_CAP
                 || entry.attempts > entry.max_attempts
-                || (entry.state == QueueState::Ready && entry.integrity != IntegrityState::HashOk)
+                || !(-100..=100).contains(&entry.priority)
+                || entry.priority.to_string() != parts[8]
+                || entry.last_error.chars().count() > 200
+                || entry
+                    .last_error
+                    .chars()
+                    .any(|c| c.is_control() || crate::is_format_char(c))
+                || !combo_ok
             {
                 return Err(format!("queue record {line:?} is invalid"));
             }
+            if !entry.state.is_terminal()
+                && queue
+                    .entries
+                    .iter()
+                    .any(|e| e.app_id.eq_ignore_ascii_case(&entry.app_id) && !e.state.is_terminal())
+            {
+                return Err(format!(
+                    "download-queue file repeats a non-terminal entry for {:?}",
+                    entry.app_id
+                ));
+            }
             queue.entries.push(entry);
+        }
+        // The concurrency bound `start` enforces must also hold
+        // for a persisted file: a forged queue may not resume
+        // with more downloads active/verifying than the cap.
+        if queue.active_count() > MAX_CONCURRENT_CAP {
+            return Err(format!(
+                "download-queue file has {} active/verifying entries over the {MAX_CONCURRENT_CAP} concurrency cap",
+                queue.active_count()
+            ));
         }
         Ok(queue)
     }
@@ -605,6 +713,12 @@ pub fn load_queue(home: &Path) -> Result<Option<DownloadQueue>, String> {
 }
 
 pub fn save_queue(home: &Path, queue: &DownloadQueue) -> Result<PathBuf, String> {
+    let encoded = queue.encode();
+    match DownloadQueue::decode(&encoded) {
+        Ok(round_trip) if round_trip == *queue => {}
+        Ok(_) => return Err("download queue does not round-trip; refusing to save".into()),
+        Err(e) => return Err(format!("download queue is invalid; refusing to save: {e}")),
+    }
     fs::create_dir_all(home).map_err(|e| e.to_string())?;
     let path = queue_path(home);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -631,8 +745,7 @@ pub fn save_queue(home: &Path, queue: &DownloadQueue) -> Result<PathBuf, String>
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(queue.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -691,6 +804,153 @@ mod tests {
     }
 
     #[test]
+    fn proof51_ready_requires_complete_and_decode_bounds_are_real() {
+        // Ready/Verifying with zero of 100 bytes is not ready:
+        // size and hash must both be recorded complete.
+        for state in ["ready|hash-ok", "verifying|size-ok", "verifying|unknown"] {
+            let text = format!(
+                "crabby-store-download-queue v1\nentry: com.example.app|1.0.0|100|0|{state}|1|3|0|0|\n"
+            );
+            assert!(DownloadQueue::decode(&text).is_err(), "{state}");
+        }
+        // Attempts must not wrap through u32, priority keeps
+        // the enqueue bound, duplicate non-terminal entries
+        // and junk versions refuse.
+        for bad in [
+            "entry: com.example.app|1.0.0|100|0|queued|unknown|4294967297|4294967297|0|0|",
+            "entry: com.example.app|1.0.0|100|0|queued|unknown|0|3|2147483647|0|",
+            "entry: com.example.app|..|100|0|queued|unknown|0|3|0|0|",
+            "entry: com.example.app|01.0.0|100|0|queued|unknown|0|3|0|0|",
+        ] {
+            let text = format!("crabby-store-download-queue v1\n{bad}\n");
+            assert!(DownloadQueue::decode(&text).is_err(), "{bad}");
+        }
+        let dup = "crabby-store-download-queue v1\n                   entry: com.example.app|1.0.0|100|0|queued|unknown|0|3|0|0|\n                   entry: com.example.app|1.0.0|100|0|active|unknown|1|3|0|0|\n";
+        assert!(DownloadQueue::decode(dup).is_err());
+    }
+
+    #[test]
+    fn enqueue_duplicate_is_case_insensitive_and_size_capped() {
+        let mut q = DownloadQueue::default();
+        q.enqueue("com.example.app", "1.0.0", 100, 0, 3, 1).unwrap();
+        assert!(
+            q.enqueue("Com.Example.App", "1.0.0", 100, 0, 3, 2).is_err(),
+            "case-variant duplicate queued beside the original"
+        );
+        assert_eq!(q.entries.len(), 1);
+        // Terminal entries do not block a fresh enqueue.
+        q.cancel("com.example.app").unwrap();
+        q.enqueue("COM.EXAMPLE.APP", "1.0.0", 100, 0, 3, 3).unwrap();
+        // Artifact size cap in enqueue and in decode; the cap
+        // itself is allowed.
+        let mut q = DownloadQueue::default();
+        assert!(q
+            .enqueue(
+                "com.example.big",
+                "1.0.0",
+                crate::MAX_ARTIFACT_BYTES + 1,
+                0,
+                3,
+                1
+            )
+            .is_err());
+        q.enqueue(
+            "com.example.big",
+            "1.0.0",
+            crate::MAX_ARTIFACT_BYTES,
+            0,
+            3,
+            1,
+        )
+        .unwrap();
+        assert_eq!(DownloadQueue::decode(&q.encode()).unwrap(), q);
+        let forged = q.encode().replace(
+            &crate::MAX_ARTIFACT_BYTES.to_string(),
+            &(crate::MAX_ARTIFACT_BYTES + 1).to_string(),
+        );
+        assert!(DownloadQueue::decode(&forged).is_err());
+    }
+
+    #[test]
+    fn decode_caps_active_and_refuses_unreachable_combos() {
+        let record =
+            |app: &str, downloaded: u64, state: &str, integrity: &str, attempts: u32, err: &str| {
+                format!(
+                "entry: {app}|1.0.0|100|{downloaded}|{state}|{integrity}|{attempts}|3|0|0|{err}\n"
+            )
+            };
+        // More active/verifying than MAX_CONCURRENT_CAP refuses;
+        // exactly the cap decodes.
+        let mut text = String::from("crabby-store-download-queue v1\n");
+        for n in 0..MAX_CONCURRENT_CAP {
+            text.push_str(&record(
+                &format!("com.example.app{n}"),
+                10,
+                "active",
+                "unknown",
+                1,
+                "",
+            ));
+        }
+        assert!(DownloadQueue::decode(&text).is_ok());
+        text.push_str(&record(
+            "com.example.extra",
+            100,
+            "verifying",
+            "size-ok",
+            1,
+            "",
+        ));
+        assert!(DownloadQueue::decode(&text).is_err(), "{text}");
+        // Forged state/integrity/progress combos no transition
+        // reaches.
+        for (downloaded, state, integrity, attempts, err) in [
+            (100, "queued", "unknown", 0, ""),      // complete but queued
+            (100, "active", "unknown", 1, ""),      // complete but active
+            (50, "paused", "size-ok", 1, ""),       // verdict before complete
+            (50, "queued", "hash-mismatch", 0, ""), // mismatch before complete
+            (100, "cancelled", "hash-ok", 1, ""),   // hash-ok is Ready only
+            (50, "failed", "unknown", 1, ""),       // failure without a reason
+            (50, "active", "unknown", 1, "boom"),   // error on a live entry
+            (50, "active", "unknown", 0, ""),       // active, no attempt spent
+            (50, "ready", "hash-ok", 1, ""),        // ready but incomplete
+            (100, "failed", "unknown", 1, "boom"),  // complete, no size verdict
+        ] {
+            let text = format!(
+                "crabby-store-download-queue v1\n{}",
+                record(
+                    "com.example.app",
+                    downloaded,
+                    state,
+                    integrity,
+                    attempts,
+                    err
+                )
+            );
+            assert!(
+                DownloadQueue::decode(&text).is_err(),
+                "{state}/{integrity}/{downloaded} decoded"
+            );
+        }
+        // Reachable combos still round-trip through the real
+        // transitions, including cancel-from-failed keeping its
+        // error and hash-mismatch failure.
+        let mut q = DownloadQueue::default();
+        q.enqueue("com.example.a", "1.0.0", 100, 0, 3, 1).unwrap();
+        q.enqueue("com.example.b", "1.0.0", 100, 0, 3, 1).unwrap();
+        q.enqueue("com.example.c", "1.0.0", 100, 0, 3, 1).unwrap();
+        q.start("com.example.a", 2).unwrap();
+        q.progress("com.example.a", 100).unwrap();
+        q.verify("com.example.a", false).unwrap(); // failed/hash-mismatch
+        q.cancel("com.example.a").unwrap(); // cancelled keeps error
+        q.start("com.example.b", 2).unwrap();
+        q.fail("com.example.b", "network gone").unwrap(); // failed/unknown partial
+        q.start("com.example.c", 2).unwrap();
+        q.pause("com.example.c").unwrap();
+        assert_eq!(DownloadQueue::decode(&q.encode()).unwrap(), q);
+    }
+
+    #[test]
     fn encode_decode_strict_and_persistence_refusals() {
         let mut q = DownloadQueue::default();
         q.enqueue("com.crabbyfiles.notes", "0.2.0", 100, 5, 3, 1)
@@ -723,5 +983,19 @@ mod tests {
             assert!(save_queue(&home, &q).is_err());
         }
         let _ = fs::remove_dir_all(&home);
+    }
+}
+
+#[cfg(test)]
+mod store3_tests {
+    use super::*;
+    #[test]
+    fn case_variant_lookup_and_secret_fail_reason() {
+        let mut q = DownloadQueue::default();
+        q.enqueue("Com.Example.App", "1.0.0", 100, 0, 3, 10)
+            .unwrap();
+        assert!(q.fail("com.example.app", "token=abc123").is_err());
+        let failed = q.fail("com.example.app", "network reset").unwrap();
+        assert_eq!(failed.state, QueueState::Failed);
     }
 }

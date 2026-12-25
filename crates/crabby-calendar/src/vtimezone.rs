@@ -130,6 +130,16 @@ impl Observance {
             .collect();
         onsets.sort();
         onsets.dedup();
+        // Aggregate bound: a hostile sub-daily rule (refused at
+        // ICS import, but constructible via the model API) must
+        // not make every offset query materialise the full
+        // 50k recurrence cap. Keep the *latest* onsets, which
+        // are the ones offset resolution in/after the window
+        // depends on.
+        const MAX_ONSETS_PER_QUERY: usize = 4_096;
+        if onsets.len() > MAX_ONSETS_PER_QUERY {
+            onsets.drain(..onsets.len() - MAX_ONSETS_PER_QUERY);
+        }
         onsets
     }
 }
@@ -268,6 +278,19 @@ impl VTimeZone {
                         obs.kind.ics_name(),
                         format_utc_offset(secs)
                     ));
+                } else if !(-12 * 3600..=14 * 3600).contains(&secs) {
+                    // Grammar-valid but absurd: no civil zone, past
+                    // or present (LMT included), sits outside
+                    // -12:00..=+14:00. Kept exactly as written —
+                    // never clamped — but named, so a hostile or
+                    // garbled definition cannot shift events
+                    // silently (#827).
+                    problems.push(format!(
+                        "VTIMEZONE {:?} {} {what} {} is outside the civil UTC-offset range (-12:00..=+14:00); kept as written",
+                        self.tzid,
+                        obs.kind.ics_name(),
+                        format_utc_offset(secs)
+                    ));
                 }
             }
         }
@@ -322,6 +345,11 @@ impl VTimeZone {
         let wall_start = utc_start.add_days(-2);
         let wall_end = utc_end.add_days(2);
         let mut out: Vec<(usize, VtzTransition)> = Vec::new();
+        // Aggregate bound across observances (import allows
+        // 512): stop collecting once the transition list is
+        // far beyond any civil definition, keeping the latest
+        // transitions by re-sorting/truncating below.
+        const MAX_TRANSITIONS_PER_QUERY: usize = 16_384;
         for (index, obs) in self.observances.iter().enumerate() {
             for onset in obs.onsets_between(wall_start, wall_end) {
                 let utc = onset.add_seconds(-(obs.offset_from_seconds as i64));
@@ -341,6 +369,9 @@ impl VTimeZone {
             }
         }
         out.sort_by_key(|(index, t)| (t.utc, *index));
+        if out.len() > MAX_TRANSITIONS_PER_QUERY {
+            out.drain(..out.len() - MAX_TRANSITIONS_PER_QUERY);
+        }
         // Same-instant duplicates: keep the last (highest observance
         // index, per the sort), drop the rest.
         let mut deduped: Vec<VtzTransition> = Vec::with_capacity(out.len());
@@ -356,11 +387,17 @@ impl VTimeZone {
         deduped
     }
 
-    /// Transitions whose UTC instant falls in `year`.
+    /// Transitions whose UTC instant falls in `year`. Years
+    /// outside the representable date range yield none rather
+    /// than panicking on a hostile or careless query.
     pub fn transitions_for_year(&self, year: i32) -> Vec<VtzTransition> {
-        let start = DateTime::midnight(crate::datetime::Date::new(year, 1, 1).expect("Jan 1"));
-        let end = DateTime::midnight(crate::datetime::Date::new(year + 1, 1, 1).expect("Jan 1"));
-        self.transitions_between(start, end)
+        let (Some(start), Some(end)) = (
+            crate::datetime::Date::new(year, 1, 1),
+            crate::datetime::Date::new(year.saturating_add(1), 1, 1),
+        ) else {
+            return Vec::new();
+        };
+        self.transitions_between(DateTime::midnight(start), DateTime::midnight(end))
     }
 
     /// Offset in force at UTC instant `utc`. Before the first onset

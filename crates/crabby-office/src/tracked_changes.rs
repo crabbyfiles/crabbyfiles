@@ -13,7 +13,10 @@
 //! never a silent no-op presented as done. The final block
 //! list is derived from the stored base blocks plus the
 //! accepted set, so rejecting everything reproduces the
-//! original exactly. Persistence is a strict atomic
+//! original exactly. Title and author are recorded labels
+//! and refuse credential/format-spoof spellings; document
+//! body text is content and is not label-scanned.
+//! Persistence is a strict atomic
 //! owner-only (0600) sidecar; symlink / corrupt / oversized
 //! files are refused and bounds refuse rather than clamp.
 
@@ -113,19 +116,146 @@ fn valid_text(text: &str, what: &str, allow_empty: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn valid_author(author: &str) -> Result<(), String> {
-    if author.trim().is_empty() || author.trim() != author {
-        return Err("tracked change author is empty or padded".into());
+fn is_format_char(c: char) -> bool {
+    // Canonical invisible/format set (incl. noncharacters):
+    // a recorded label must not visually impersonate another
+    // or hide credential material from review.
+    (c as u32 & 0xffff) >= 0xfffe
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}'
+            | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}' | '\u{13430}'..='\u{1343f}'
+            | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
+            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
+            | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+
+// Credential scan on a normalized copy: fullwidth ASCII
+// folded, percent-escapes decoded once, lowercased,
+// whitespace/control removed, backslashes folded to
+// slashes, so spaced, fullwidth, encoded, or
+// backslash-spelled secrets cannot slip into a recorded
+// label past the plain patterns. Bare "bearer" is not a
+// marker: it is ordinary finance/policy wording in a
+// title or subject; header-shaped "authorization:" is.
+fn credential_scan(text: &str) -> bool {
+    let folded: Vec<char> = text
+        .chars()
+        .map(|c| {
+            let u = c as u32;
+            if (0xff01..=0xff5e).contains(&u) {
+                char::from_u32(u - 0xfee0).unwrap_or(c)
+            } else {
+                c
+            }
+        })
+        .collect();
+    let mut lower = String::new();
+    let mut i = 0;
+    while i < folded.len() {
+        let decoded = if folded[i] == '%' && i + 2 < folded.len() {
+            let hex: String = folded[i + 1..i + 3].iter().collect();
+            u8::from_str_radix(&hex, 16)
+                .ok()
+                .filter(|b| *b < 0x80)
+                .map(|b| b as char)
+        } else {
+            None
+        };
+        match decoded {
+            Some(c) => {
+                lower.push(c);
+                i += 3;
+            }
+            None => {
+                lower.push(folded[i]);
+                i += 1;
+            }
+        }
     }
-    if author.chars().count() > MAX_AUTHOR_CHARS {
+    let lower: String = lower
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .map(|c| if c == '\\' { '/' } else { c })
+        .collect();
+    for marker in [
+        "password=",
+        "password:",
+        "passwd=",
+        "passwd:",
+        "pwd=",
+        "pwd:",
+        "token=",
+        "token:",
+        "secret=",
+        "secret:",
+        "api_key=",
+        "api_key:",
+        "apikey=",
+        "apikey:",
+        "api-key=",
+        "api-key:",
+        "access_key=",
+        "access_key:",
+        "access_token",
+        "refresh_token",
+        "client_secret",
+        "authorization:",
+        "cookie:",
+        "privatekey",
+        "private_key",
+        "-----begin",
+    ] {
+        if lower.contains(marker) {
+            return true;
+        }
+    }
+    // URL credentials in any authority, with or without a
+    // scheme (protocol-relative and nested redirect targets
+    // included): an authority carrying '@' before the path,
+    // query, or fragment. '@' in a path stays legitimate.
+    for (pos, _) in lower.match_indices("//") {
+        let authority = lower[pos + 2..].split(['/', '?', '#']).next().unwrap_or("");
+        if authority.contains('@') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Title and author are recorded labels (unlike document
+/// body text, which stays content): no padding, no
+/// control/format characters, no credential material.
+fn valid_label(text: &str, what: &str, max: usize) -> Result<(), String> {
+    if text.trim().is_empty() || text.trim() != text {
+        return Err(format!("tracked change {what} is empty or padded"));
+    }
+    if text.chars().count() > max {
+        return Err(format!("tracked change {what} over {max} chars; refusing"));
+    }
+    if text
+        .chars()
+        .any(|c| c.is_control() || is_format_char(c) || (c.is_whitespace() && c != ' '))
+    {
         return Err(format!(
-            "tracked change author over {MAX_AUTHOR_CHARS} chars; refusing"
+            "tracked change {what} holds control or format characters"
         ));
     }
-    if author.chars().any(|c| c.is_control()) {
-        return Err("tracked change author holds control characters".into());
+    if credential_scan(text) {
+        return Err(format!(
+            "tracked change {what} carries credential-shaped material; refusing to store secrets"
+        ));
     }
     Ok(())
+}
+
+fn valid_author(author: &str) -> Result<(), String> {
+    valid_label(author, "author", MAX_AUTHOR_CHARS)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -137,8 +267,103 @@ pub struct TrackedChanges {
 }
 
 impl TrackedChanges {
+    pub fn validate(&self) -> Result<(), String> {
+        valid_label(&self.title, "title", MAX_TEXT_CHARS)?;
+        if self.base.len() > MAX_BLOCKS {
+            return Err(format!(
+                "tracked changes base has {} blocks; {MAX_BLOCKS} max, refusing",
+                self.base.len()
+            ));
+        }
+        for block in &self.base {
+            valid_text(block, "base block", true)?;
+        }
+        if self.changes.len() > MAX_CHANGES {
+            return Err(format!(
+                "tracked changes already hold {MAX_CHANGES} changes; refusing"
+            ));
+        }
+        for (i, change) in self.changes.iter().enumerate() {
+            if change.id != format!("chg-{}", i + 1) {
+                return Err(format!(
+                    "tracked-change id {:?} out of sequence; refusing",
+                    change.id
+                ));
+            }
+            valid_author(&change.author)?;
+            valid_text(&change.before, "before text", true)?;
+            valid_text(&change.after, "after text", true)?;
+            valid_text(&change.note, "note", true)?;
+            match change.kind {
+                TrackedKind::Insert => {
+                    if !change.before.is_empty() || change.after.trim().is_empty() {
+                        return Err("insert change needs empty before and non-empty after".into());
+                    }
+                    if change.block > self.base.len() {
+                        return Err(format!(
+                            "insert anchor block {} past base end {}; refusing",
+                            change.block,
+                            self.base.len()
+                        ));
+                    }
+                }
+                TrackedKind::Delete | TrackedKind::Replace | TrackedKind::Format => {
+                    if change.block >= self.base.len() {
+                        return Err(format!(
+                            "{} anchor block {} outside base of {}; refusing",
+                            change.kind.token(),
+                            change.block,
+                            self.base.len()
+                        ));
+                    }
+                    if change.before != self.base[change.block] {
+                        return Err(format!(
+                            "{} before text does not match base block {}; refusing",
+                            change.kind.token(),
+                            change.block
+                        ));
+                    }
+                    match change.kind {
+                        TrackedKind::Delete if !change.after.is_empty() => {
+                            return Err("delete change needs empty after text".into());
+                        }
+                        TrackedKind::Replace
+                            if change.after.trim().is_empty() || change.after == change.before =>
+                        {
+                            return Err(
+                                "replace change needs different non-empty after text".into()
+                            );
+                        }
+                        TrackedKind::Format
+                            if change.after != change.before || change.note.trim().is_empty() =>
+                        {
+                            return Err(
+                                "format change keeps the text and needs a note naming the formatting"
+                                    .into(),
+                            );
+                        }
+                        _ => {}
+                    }
+                    if change.state == ChangeState::Pending
+                        && self.changes[..i].iter().any(|c| {
+                            c.state == ChangeState::Pending
+                                && c.kind != TrackedKind::Insert
+                                && c.block == change.block
+                        })
+                    {
+                        return Err(format!(
+                            "base block {} already has a pending structural change; refusing",
+                            change.block
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn new(title: &str, base: Vec<String>) -> Result<TrackedChanges, String> {
-        valid_text(title, "title", false)?;
+        valid_label(title, "title", MAX_TEXT_CHARS)?;
         if base.len() > MAX_BLOCKS {
             return Err(format!(
                 "tracked changes base has {} blocks; {MAX_BLOCKS} max, refusing",
@@ -263,6 +488,23 @@ impl TrackedChanges {
         note: &str,
         now: u64,
     ) -> Result<String, String> {
+        let mut candidate = self.clone();
+        let out = candidate.push_change_candidate(author, kind, block, before, after, note, now)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(out)
+    }
+
+    fn push_change_candidate(
+        &mut self,
+        author: &str,
+        kind: TrackedKind,
+        block: usize,
+        before: String,
+        after: String,
+        note: &str,
+        now: u64,
+    ) -> Result<String, String> {
         valid_author(author)?;
         valid_text(&before, "before text", true)?;
         valid_text(&after, "after text", true)?;
@@ -361,6 +603,14 @@ impl TrackedChanges {
     /// Accept/reject one change. Already-resolved or unknown
     /// ids refuse; the state is never silently re-decided.
     pub fn resolve(&mut self, id: &str, accept: bool) -> Result<String, String> {
+        let mut candidate = self.clone();
+        let out = candidate.resolve_candidate(id, accept)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(out)
+    }
+
+    fn resolve_candidate(&mut self, id: &str, accept: bool) -> Result<String, String> {
         let change = self
             .changes
             .iter_mut()
@@ -389,6 +639,18 @@ impl TrackedChanges {
     /// Accept/reject every pending change (optionally only
     /// one author's). Nothing pending in scope refuses.
     pub fn resolve_scope(&mut self, author: Option<&str>, accept: bool) -> Result<usize, String> {
+        let mut candidate = self.clone();
+        let out = candidate.resolve_scope_candidate(author, accept)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(out)
+    }
+
+    fn resolve_scope_candidate(
+        &mut self,
+        author: Option<&str>,
+        accept: bool,
+    ) -> Result<usize, String> {
         if let Some(author) = author {
             valid_author(author)?;
         }
@@ -615,6 +877,7 @@ impl TrackedChanges {
                 last.state = state;
             }
         }
+        doc.validate()?;
         Ok(doc)
     }
 }
@@ -684,6 +947,7 @@ pub fn load_tracked(dir: &Path) -> Result<Option<TrackedChanges>, String> {
 }
 
 pub fn save_tracked(dir: &Path, doc: &TrackedChanges) -> Result<PathBuf, String> {
+    doc.validate()?;
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = tracked_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -848,5 +1112,100 @@ mod tests {
             assert!(save_tracked(&dir, &doc()).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seed_invalid_book_refuses_mutation_and_save_unchanged() {
+        let mut doc = TrackedChanges::demo();
+        let mut rogue = doc.changes[0].clone();
+        rogue.id = "chg-99".into();
+        rogue.before = "not the base block".into();
+        doc.changes.push(rogue);
+        let snapshot = doc.clone();
+        assert!(doc.resolve("chg-1", true).is_err());
+        assert_eq!(doc, snapshot);
+        assert!(doc.resolve_scope(None, true).is_err());
+        assert_eq!(doc, snapshot);
+        let dir =
+            std::env::temp_dir().join(format!("crabby-office-tracked-seed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(save_tracked(&dir, &doc).is_err());
+        assert!(!tracked_path(&dir).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seed_credential_and_format_labels_refuse_mutation_and_save() {
+        // Title and author are recorded labels: spaced /
+        // fullwidth / percent-encoded credential spellings,
+        // URL credentials, and invisible format chars must
+        // refuse whole-book validation (the hardening the
+        // other manager books already carry), and a refused
+        // mutation must leave the book unchanged. Document
+        // body text is content, not a label, and stays
+        // recordable.
+        let bad_authors = [
+            "token = abc",
+            "password: hunter2",
+            "\u{ff54}\u{ff4f}\u{ff4b}\u{ff45}\u{ff4e}\u{ff1d}abc",
+            "//user:pass@example.invalid",
+            "Ada\u{202e}Lovelace",
+            "Ada\u{200b} Lovelace",
+        ];
+        for bad in bad_authors {
+            let mut doc = TrackedChanges::demo();
+            let snapshot = doc.clone();
+            assert!(
+                doc.push_change(bad, TrackedKind::Insert, 0, "".into(), "x".into(), "", 1)
+                    .is_err(),
+                "push_change author {bad:?} must refuse"
+            );
+            assert_eq!(doc, snapshot, "refused push must not stick");
+            assert!(
+                TrackedChanges::redline("T", bad, vec!["a".into()], &["b".to_string()], 1).is_err(),
+                "redline author {bad:?} must refuse"
+            );
+            let mut doc = TrackedChanges::demo();
+            doc.changes[0].author = bad.into();
+            assert!(doc.validate().is_err(), "author {bad:?} must refuse");
+            assert!(
+                TrackedChanges::decode(&doc.encode()).is_err(),
+                "decode author {bad:?} must refuse"
+            );
+            let dir = std::env::temp_dir()
+                .join(format!("crabby-office-tracked-cred-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            assert!(save_tracked(&dir, &doc).is_err());
+            assert!(!tracked_path(&dir).exists());
+            let _ = fs::remove_dir_all(&dir);
+        }
+        for bad in ["Report\u{202e}2026", "token%3Dabc", " Report"] {
+            assert!(
+                TrackedChanges::new(bad, vec!["a".into()]).is_err(),
+                "title {bad:?} must refuse"
+            );
+            let mut doc = TrackedChanges::demo();
+            doc.title = bad.into();
+            assert!(doc.validate().is_err(), "title {bad:?} must refuse");
+            assert!(TrackedChanges::decode(&doc.encode()).is_err());
+        }
+        // Body content and honest labels stay recordable.
+        let mut doc = TrackedChanges::new(
+            "Bearer bonds review",
+            vec!["The password: policy rotates quarterly.\u{200d}".into()],
+        )
+        .unwrap();
+        doc.push_change(
+            "Ada Lovelace",
+            TrackedKind::Insert,
+            1,
+            "".into(),
+            "See token policy, section 2.".into(),
+            "",
+            1,
+        )
+        .unwrap();
+        doc.validate().unwrap();
+        assert_eq!(TrackedChanges::decode(&doc.encode()).unwrap(), doc);
     }
 }

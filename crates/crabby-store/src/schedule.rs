@@ -274,6 +274,10 @@ pub struct QueuePlan {
     pub planned_download_bytes: u64,
     /// Seconds at the caller's throughput estimate, when given.
     pub estimated_seconds: Option<u64>,
+    /// Distinct apps dropped by the pending cap (security
+    /// updates are considered first, so these are never
+    /// security updates while non-security ones were kept).
+    pub truncated_count: usize,
 }
 
 /// Deterministic retry delay after `attempts` failures:
@@ -343,18 +347,42 @@ impl AutoUpdatePolicy {
         utc_offset_minutes: i32,
         throughput_bytes_per_sec: Option<u64>,
     ) -> QueuePlan {
-        // Dedupe by app, newest target wins.
-        let mut by_app: std::collections::BTreeMap<&str, &PendingUpdate> =
+        // Dedupe by app (case-insensitive), newest target
+        // wins; a duplicate marked security upgrades the kept
+        // entry. Security entries are considered before the
+        // cap so truncation never silently drops one behind
+        // a thousand non-security entries; dropped distinct
+        // apps are counted, not hidden.
+        let mut by_app: std::collections::BTreeMap<String, PendingUpdate> =
             std::collections::BTreeMap::new();
-        for u in pending.iter().take(MAX_PENDING_UPDATES) {
-            match by_app.get(u.app_id.as_str()) {
-                Some(existing) if existing.to_version >= u.to_version => {}
-                _ => {
-                    by_app.insert(u.app_id.as_str(), u);
+        let mut truncated_count = 0usize;
+        for u in pending
+            .iter()
+            .filter(|u| u.security)
+            .chain(pending.iter().filter(|u| !u.security))
+        {
+            let key = u.app_id.to_ascii_lowercase();
+            match by_app.get_mut(&key) {
+                Some(existing) => {
+                    if u.to_version > existing.to_version {
+                        let security = existing.security || u.security;
+                        *existing = u.clone();
+                        existing.security = security;
+                    } else if u.to_version == existing.to_version {
+                        existing.security = existing.security || u.security;
+                    }
+                }
+                None => {
+                    if by_app.len() >= MAX_PENDING_UPDATES {
+                        truncated_count += 1;
+                    } else {
+                        by_app.insert(key, u.clone());
+                    }
                 }
             }
         }
-        let mut queue: Vec<&PendingUpdate> = by_app.into_values().collect();
+        let queue_owned: Vec<PendingUpdate> = by_app.into_values().collect();
+        let mut queue: Vec<&PendingUpdate> = queue_owned.iter().collect();
         queue.sort_by(|a, b| {
             b.security
                 .cmp(&a.security)
@@ -369,6 +397,7 @@ impl AutoUpdatePolicy {
             deferred_count: 0,
             planned_download_bytes: 0,
             estimated_seconds: None,
+            truncated_count,
         };
         let mut session_bytes: u64 = 0;
         let mut security_taken = false;
@@ -423,8 +452,11 @@ impl AutoUpdatePolicy {
         // Disk space gates everything, deadline or not: an
         // install that cannot fit must not start.
         if let Some(free) = c.free_disk_bytes {
-            // Download + unpack headroom, saturating.
-            let needed = u.download_bytes.saturating_mul(2);
+            // Download + unpack headroom for this update plus
+            // everything already planned this session.
+            let needed = session_bytes
+                .saturating_add(u.download_bytes)
+                .saturating_mul(2);
             if free < needed {
                 return (UpdateAction::Defer(DeferReason::InsufficientDisk), None);
             }
@@ -529,6 +561,11 @@ impl AutoUpdatePolicy {
         if text.len() > 64 * 1024 {
             return Err("schedule policy text too large".into());
         }
+        // to_text always ends with a newline; a missing one is
+        // a torn write, not a policy to repair with defaults.
+        if !text.ends_with('\n') {
+            return Err("schedule policy text is truncated".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-schedule 1") {
             return Err("bad schedule policy header".into());
@@ -545,9 +582,14 @@ impl AutoUpdatePolicy {
             if key != "window" && !seen.insert(key) {
                 return Err(format!("duplicate schedule key {key:?}"));
             }
-            let parse_u64 = |v: &str| {
-                v.parse::<u64>()
-                    .map_err(|_| format!("bad number for {key}: {v:?}"))
+            let parse_u64 = |v: &str| -> Result<u64, String> {
+                let value: u64 = v
+                    .parse()
+                    .map_err(|_| format!("bad number for {key}: {v:?}"))?;
+                if value.to_string() != v {
+                    return Err(format!("bad number for {key}: {v:?}"));
+                }
+                Ok(value)
             };
             match key {
                 "mode" => {
@@ -569,8 +611,10 @@ impl AutoUpdatePolicy {
                     for (i, b) in parts[0].bytes().enumerate() {
                         days[i] = b == b'1';
                     }
-                    let start = parse_u64(parts[1])? as u16;
-                    let end = parse_u64(parts[2])? as u16;
+                    let start = u16::try_from(parse_u64(parts[1])?)
+                        .map_err(|_| format!("bad window {value:?}"))?;
+                    let end = u16::try_from(parse_u64(parts[2])?)
+                        .map_err(|_| format!("bad window {value:?}"))?;
                     policy.windows.push(
                         MaintenanceWindow::new(days, start, end)
                             .ok_or_else(|| format!("bad window {value:?}"))?,
@@ -594,13 +638,32 @@ impl AutoUpdatePolicy {
                     policy.security_defer_deadline_days = v as u32;
                 }
                 "snoozed-until" => {
-                    policy.snoozed_until_unix = Some(
-                        value
-                            .parse::<i64>()
-                            .map_err(|_| format!("bad snoozed-until {value:?}"))?,
-                    );
+                    let until: i64 = value
+                        .parse()
+                        .map_err(|_| format!("bad snoozed-until {value:?}"))?;
+                    if until.to_string() != value {
+                        return Err(format!("bad snoozed-until {value:?}"));
+                    }
+                    policy.snoozed_until_unix = Some(until);
                 }
                 _ => return Err(format!("unknown schedule key {key:?}")),
+            }
+        }
+        // Every field to_text emits (windows/snooze aside) must
+        // be present: a truncated file must not default the
+        // missing tail to permissive values.
+        for required in [
+            "mode",
+            "allow-metered",
+            "min-battery",
+            "defer-while-active",
+            "max-bytes-per-session",
+            "security-deadline-days",
+        ] {
+            if !seen.contains(required) {
+                return Err(format!(
+                    "schedule policy is missing {required}; refusing a truncated policy"
+                ));
             }
         }
         Ok(policy)
@@ -1460,6 +1523,21 @@ mod tests {
             UpdateAction::Defer(DeferReason::Backoff)
         );
         assert!(plan.decisions[0].retry_after_unix.unwrap() > now);
+    }
+
+    #[test]
+    fn proof51_truncated_policy_does_not_default_to_permissive() {
+        assert!(AutoUpdatePolicy::from_text("crabby-store-schedule 1\nmode: auto\n").is_err());
+        assert!(AutoUpdatePolicy::from_text("crabby-store-schedule 1\n").is_err());
+        let full = AutoUpdatePolicy::default().to_text();
+        assert!(AutoUpdatePolicy::from_text(&full[..full.len() - 1]).is_err());
+        let wrapped = full.replace(
+            "allow-metered:",
+            "window: 1111111 65596 65656\nallow-metered:",
+        );
+        assert!(AutoUpdatePolicy::from_text(&wrapped).is_err());
+        let plus = full.replace("min-battery: 30", "min-battery: +30");
+        assert!(AutoUpdatePolicy::from_text(&plus).is_err(), "{plus}");
     }
 
     #[test]

@@ -25,19 +25,75 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     if text.chars().count() > max {
         return Err(format!("{what} over {max} chars; refusing"));
     }
-    if text.chars().any(|c| c.is_control() || c == '|' || c == ';') {
-        return Err(format!("{what} holds control or separator characters"));
+    // Canonical invisible/format set (incl. noncharacters):
+    // a recorded identity must not visually impersonate
+    // another or hide credential material from review.
+    let format = |c: char| {
+        (c as u32 & 0xffff) >= 0xfffe
+            || matches!(c,
+                '\u{00ad}' | '\u{034f}' | '\u{061c}'
+                | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
+                | '\u{180b}'..='\u{180f}' | '\u{13430}'..='\u{1343f}'
+                | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
+                | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
+                | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+    };
+    if text.chars().any(|c| {
+        c.is_control() || c == '|' || c == ';' || format(c) || (c.is_whitespace() && c != ' ')
+    }) {
+        return Err(format!(
+            "{what} holds control or format characters"
+        ));
     }
-    let lower = text.to_ascii_lowercase();
+    // Credential scan on a normalized copy: fullwidth ASCII
+    // folded, lowercased, whitespace removed, so
+    // "password = x" and fullwidth spellings cannot slip a
+    // secret into a recorded model past the plain patterns.
+    let lower: String = text
+        .chars()
+        .map(|c| {
+            let u = c as u32;
+            if (0xff01..=0xff5e).contains(&u) {
+                char::from_u32(u - 0xfee0).unwrap_or(c)
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
     for marker in [
         "password=",
         "password:",
+        "passwd=",
+        "passwd:",
+        "pwd=",
+        "pwd:",
         "token=",
+        "token:",
         "secret=",
+        "secret:",
         "api_key=",
+        "api_key:",
         "apikey=",
-        "private key",
-        "bearer ",
+        "apikey:",
+        "api-key=",
+        "api-key:",
+        "access_token",
+        "refresh_token",
+        "client_secret",
+        "authorization:",
+        "cookie:",
+        "privatekey",
+        "private_key",
+        "-----begin",
+        "bearer",
     ] {
         if lower.contains(marker) {
             return Err(format!(
@@ -45,14 +101,16 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
             ));
         }
     }
-    // URL userinfo (scheme://user:pass@host) is credential-shaped.
-    if let Some(pos) = lower.find("://") {
-        let rest = &lower[pos + 3..];
-        let authority = rest.split('/').next().unwrap_or("");
-        if authority.contains('@') {
-            return Err(format!(
-                "{what} carries URL credentials; refusing to store secrets"
-            ));
+    // URL credentials, with or without a scheme: an authority
+    // carrying '@' (or an encoded separator) before the path.
+    for marker in ["://", "//"] {
+        if let Some(pos) = lower.find(marker) {
+            let authority = lower[pos + marker.len()..].split('/').next().unwrap_or("");
+            if authority.contains('@') || authority.contains("%40") {
+                return Err(format!(
+                    "{what} carries URL credentials; refusing to store secrets"
+                ));
+            }
         }
     }
     Ok(())
@@ -240,6 +298,17 @@ impl DataConnectionsBook {
         })
     }
     pub fn record_entry(&mut self, spec: &str) -> Result<String, String> {
+        // Clone-and-commit: a directly-constructed
+        // invalid/credential-bearing book refuses
+        // whole-book validation and stays unchanged.
+        let mut candidate = self.clone();
+        let out = candidate.record_entry_candidate(spec)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(out)
+    }
+
+    fn record_entry_candidate(&mut self, spec: &str) -> Result<String, String> {
         let entry = DataConnection::parse_spec(spec)?;
         if self.entries.len() >= MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} connections; refusing"));
@@ -268,7 +337,7 @@ impl DataConnectionsBook {
             book.as_of_day = num(header, "connections as-of day")?;
         }
         for part in entries.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record_entry(part.trim())?;
+            book.record_entry_candidate(part.trim())?;
         }
         book.validate()?;
         Ok(book)
@@ -277,7 +346,21 @@ impl DataConnectionsBook {
     /// (records a refresh; fetches nothing) or
     /// `state:<name>:<state>` with legal transitions only:
     /// broken must pass through stale before ok.
+    ///
+    /// Transactional: the record is applied to a candidate
+    /// clone and only swapped in on success, so a refused
+    /// record (for example a refresh or new entry dated
+    /// after the book's as-of day, caught by book-level
+    /// validation after the entry itself was mutated or
+    /// pushed) leaves the book exactly as it was.
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
+        let mut candidate = self.clone();
+        let lines = candidate.apply_record_candidate(spec)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(lines)
+    }
+    fn apply_record_candidate(&mut self, spec: &str) -> Result<Vec<String>, String> {
         let spec = spec.trim();
         if let Some(rest) = spec.strip_prefix("refresh:") {
             let (name, day) = rest
@@ -348,7 +431,7 @@ impl DataConnectionsBook {
                 "Recorded model only: nothing was fetched or contacted.".into(),
             ]);
         }
-        let line = self.record_entry(spec)?;
+        let line = self.record_entry_candidate(spec)?;
         self.validate()?;
         Ok(vec![
             format!("Recorded {line} on sheet {:?}.", self.sheet),
@@ -479,7 +562,7 @@ impl DataConnectionsBook {
                 let book = book
                     .as_mut()
                     .ok_or("data_connections entry before the book record")?;
-                book.record_entry(&unesc(rest)?)?;
+                book.record_entry_candidate(&unesc(rest)?)?;
             } else {
                 return Err(format!(
                     "data_connections file has an unknown record {line:?}"
@@ -659,4 +742,89 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn refused_future_refresh_leaves_book_unchanged() {
+        // Demo book is as of day 21010; notes is stale, last day 21009.
+        let mut book = DataConnectionsBook::demo();
+        let before = book.clone();
+        let err = book.apply_record("refresh:notes:21011").unwrap_err();
+        assert!(err.contains("after as-of"), "{err}");
+        assert_eq!(book, before, "refused refresh must not mutate the book");
+        assert_eq!(book.entries[2].state, "stale");
+        assert_eq!(book.entries[2].last_day, 21009);
+        book.validate().unwrap();
+    }
+
+    #[test]
+    fn refused_future_record_leaves_book_unchanged() {
+        let mut book = DataConnectionsBook::demo();
+        let before = book.clone();
+        let err = book
+            .apply_record("extra|csv|extra.csv|manual|ok|21011")
+            .unwrap_err();
+        assert!(err.contains("after as-of"), "{err}");
+        assert_eq!(book, before, "refused record must not mutate the book");
+        assert!(book.entries.iter().all(|e| e.name != "extra"));
+        book.validate().unwrap();
+    }
+
+    #[test]
+    fn refused_state_change_leaves_book_unchanged() {
+        // A book that is already invalid (future-dated entry pushed
+        // directly) refuses a state change at book validation; the
+        // refusal must still leave every entry as it was.
+        let mut book = DataConnectionsBook::demo();
+        book.entries.push(DataConnection {
+            name: "future".into(),
+            kind: "csv".into(),
+            source: "future.csv".into(),
+            refresh: "manual".into(),
+            state: "ok".into(),
+            last_day: 21011,
+        });
+        let before = book.clone();
+        assert!(book.apply_record("state:notes:ok").is_err());
+        assert_eq!(book, before, "refused state change must not mutate");
+    }
+    #[test]
+    fn seed_invalid_book_refuses_direct_record_and_save() {
+        // Directly-constructed invalid book (padded header):
+        // a fresh valid record must refuse whole-book and
+        // leave the book byte-identical, and save must refuse.
+        let mut book = DataConnectionsBook::demo();
+        book.sheet = " Budget ".into();
+        let snapshot = book.clone();
+        assert!(book
+            .record_entry("fresh|csv|fresh.csv|manual|ok|21009")
+            .is_err());
+        assert_eq!(book, snapshot);
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-office-data_connections-seed-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(save_data_connections(&dir, &book).is_err());
+        assert!(!data_connections_path(&dir).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn seed_spaced_fullwidth_credential_and_format_chars_refuse() {
+        // Spaced/fullwidth credential spellings and invisible
+        // format chars must refuse whole-book validation, not
+        // slip past the plain "password=" pattern into a
+        // recorded/saved book.
+        for bad in [
+            "password = hunter2",
+            "pass\u{200b}word=hunter2",
+            "\u{ff50}\u{ff41}\u{ff53}\u{ff53}\u{ff57}\u{ff4f}\u{ff52}\u{ff44}\u{ff1d}hunter2",
+            "Report\u{202e}2026",
+            "https://user:pass@example.invalid/x",
+        ] {
+            let mut book = DataConnectionsBook::demo();
+            book.sheet = bad.into();
+            assert!(book.validate().is_err(), "{bad:?} must refuse");
+        }
+    }
+
 }
