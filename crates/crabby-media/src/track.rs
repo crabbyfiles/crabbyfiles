@@ -1418,6 +1418,19 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// R98 states a DCF basic file, the sRGB rule,
 /// so beside it a stated ColorSpace states
 /// sRGB, never Adobe RGB or uncalibrated.
+/// ComponentsConfiguration states the primary
+/// image's component colour model (Y/Cb/Cr or
+/// R/G/B), so beside it a stated IFD0
+/// PhotometricInterpretation states that model
+/// (6 YCbCr, never 2 RGB, and the reverse; the
+/// grayscale/palette axis is not stated here).
+/// SubjectLocation and SubjectArea state the
+/// main subject's centre column and row in the
+/// image PixelXDimension/PixelYDimension state,
+/// so a centre past a stated dimension states
+/// a subject outside that image (at the
+/// dimension, at zero, and a stated extent
+/// reaching past an edge state as before).
 /// MakerNote is
 /// manufacturer-opaque
 /// UNDEFINED;
@@ -1466,6 +1479,10 @@ fn png_exif_exact(data: &[u8]) -> bool {
     // InteroperabilityIndex in its sub-IFD, so
     // their agreement is checked after every IFD.
     let (mut color_space, mut interop_r98) = (None::<u16>, false);
+    // PhotometricInterpretation states in IFD0 and
+    // ComponentsConfiguration in the Exif IFD, so
+    // their agreement is checked after every IFD.
+    let (mut main_photometric, mut components_ycbcr) = (None::<u16>, None::<bool>);
     while let Some((at, kind)) = work.pop() {
         if at < 8 || at % 2 != 0 || at + 2 > data.len() || visited.contains(&at) {
             return false;
@@ -1548,6 +1565,8 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let mut subfile_value: Option<u16> = None;
         let mut ink_tag = false;
         let mut transfer_range_stated = false;
+        let (mut pixel_width, mut pixel_height) = (None::<u64>, None::<u64>);
+        let mut subject_centres: Vec<(u16, u16)> = Vec::new();
         for i in 0..count {
             let entry = at + 2 + 12 * i;
             let tag = u16_at(entry);
@@ -1919,6 +1938,9 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 }
                 0x0106 => {
                     photometric = Some(short1(value));
+                    if kind == Ifd::Main0 && ty == 3 && n == 1 {
+                        main_photometric = photometric;
+                    }
                     ty == 3 && n == 1 && matches!(short1(value), 0 | 1 | 2 | 3 | 6)
                 }
                 // Thresholding: bilevel conversion, 1
@@ -2757,7 +2779,12 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     // SubjectArea: location (2), circle
                     // diameter (3), or rectangle width and
                     // height (4); an extent is positive.
+                    // Its centre is checked below
+                    // against stated pixel dimensions.
                     let v = shorts(value);
+                    if ty == 3 && v.len() >= 2 {
+                        subject_centres.push((v[0], v[1]));
+                    }
                     ty == 3 && (2..=4).contains(&n) && v[2..].iter().all(|e| *e > 0)
                 }
                 // ExifVersion: a defined Exif version
@@ -2790,6 +2817,12 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 // ends the sequence (no stated component
                 // follows it, and the first exists).
                 0x9101 => {
+                    // The component colour model is
+                    // checked below against a stated
+                    // IFD0 photometric.
+                    if ty == 7 && n == 4 {
+                        components_ycbcr = Some(value.iter().any(|b| (1..=3).contains(b)));
+                    }
                     ty == 7
                         && n == 4
                         && value.iter().all(|b| *b <= 6)
@@ -2831,7 +2864,24 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     color_space = (ty == 3 && n == 1).then(|| short1(value));
                     ty == 3 && n == 1 && matches!(short1(value), 1 | 2 | 0xFFFF)
                 }
-                0xA002 | 0xA003 => dim(ty, n, value),
+                0xA002 | 0xA003 => {
+                    // Pixel dimensions: the image size
+                    // a stated subject centre is
+                    // checked against below.
+                    if n == 1 {
+                        let stated = match ty {
+                            3 => Some(u64::from(short1(value))),
+                            4 => Some(u64::from(longs(value)[0])),
+                            _ => None,
+                        };
+                        if tag == 0xA002 {
+                            pixel_width = stated;
+                        } else {
+                            pixel_height = stated;
+                        }
+                    }
+                    dim(ty, n, value)
+                }
                 // FocalPlane resolutions and
                 // ExposureIndex are positive, as
                 // XResolution is; FlashEnergy and
@@ -2904,7 +2954,17 @@ fn png_exif_exact(data: &[u8]) -> bool {
                             })
                     }
                 }
-                0xA214 => ty == 3 && n == 2,
+                0xA214 => {
+                    // SubjectLocation: the main
+                    // subject's centre column and row,
+                    // checked below against stated
+                    // pixel dimensions.
+                    if ty == 3 && n == 2 {
+                        let v = shorts(value);
+                        subject_centres.push((v[0], v[1]));
+                    }
+                    ty == 3 && n == 2
+                }
                 0xA210 => {
                     // FocalPlaneResolutionUnit: none, inch,
                     // cm, mm, or um.
@@ -3308,6 +3368,21 @@ fn png_exif_exact(data: &[u8]) -> bool {
             {
                 return false;
             }
+        }
+        // SubjectLocation/SubjectArea state the main
+        // subject's centre column and row in the
+        // image PixelXDimension/PixelYDimension
+        // state, so a centre past a stated
+        // dimension states a subject outside that
+        // image. Either alone, inside, at the
+        // stated dimension, and at zero they state
+        // as before; a stated extent reaching past
+        // an edge stays unpinned.
+        if subject_centres.iter().any(|(x, y)| {
+            pixel_width.is_some_and(|width| u64::from(*x) > width)
+                || pixel_height.is_some_and(|height| u64::from(*y) > height)
+        }) {
+            return false;
         }
         // CellWidth/CellLength state one matrix.
         if cell_width != cell_length {
@@ -3990,6 +4065,21 @@ fn png_exif_exact(data: &[u8]) -> bool {
     // alone, R98 beside sRGB (1), and THM beside
     // sRGB state as before.
     if interop_r98 && color_space.is_some_and(|space| space != 1) {
+        return false;
+    }
+    // ComponentsConfiguration states the primary
+    // image's component colour model (1/2/3
+    // Y/Cb/Cr, 4/5/6 R/G/B), so beside it a stated
+    // IFD0 PhotometricInterpretation states that
+    // model: 2 (RGB) never beside Y/Cb/Cr
+    // components, 6 (YCbCr) never beside R/G/B
+    // components. Either alone and the agreeing
+    // pairs state as before; the grayscale/
+    // palette axis is not stated here.
+    if matches!(
+        (main_photometric, components_ycbcr),
+        (Some(2), Some(true)) | (Some(6), Some(false))
+    ) {
         return false;
     }
     // IFDs overlap neither each other nor external
