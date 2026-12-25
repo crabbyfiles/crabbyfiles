@@ -6,6 +6,49 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief cycle 2026-12-25 13:41 EST: correctness fixes
+
+- Core: a `..` after a missing path component
+  (`ghost/../src/inner`, where `ghost` does not exist)
+  now resolves lexically during path normalization
+  instead of surviving unresolved — previously that
+  spelling did not compare as inside `src`, so copying
+  a folder into its own subtree through it bypassed the
+  self/descendant guard and recursed into the tree it
+  was creating. Move-onto-self, trash, and opqueue
+  containment checks share the fix.
+- Browser: interim informational responses (100
+  Continue, 103 Early Hints) are skipped before the
+  final response instead of being delivered as it —
+  previously the real response's head arrived as the
+  body, interim headers reached final-response
+  processing, and the read loop stopped at the interim
+  head on keep-alive connections. Bodyless statuses
+  (101/204/304) now end at the head regardless of
+  framing headers, so a 304's would-be
+  `Content-Length` no longer stalls the read.
+- Mail (#912): hostile `[` runs no longer blow up
+  address-list parsing super-quadratically — a
+  2,000-bracket run that timed out past 30s now parses
+  in hundredths of a second, with identical readings
+  for legitimate and previously refused entries.
+  Interleaved bracket patterns remain quadratic with
+  the cubic factor removed; #912 stays open.
+- Office: repeated/shared spreadsheet cell text is
+  charged against a 64 MiB workbook byte budget before
+  cloning — previously an ODS cell repeated across
+  thousands of columns (or an XLSX shared string cloned
+  into many cells) could materialise gigabytes from a
+  small hostile file despite the cell-count cap. A
+  workbook genuinely over the budget now refuses by
+  name instead of importing.
+- Shell: VPN always-on requires a desired VPN —
+  storing always-on with no desired profile, clearing
+  or removing the desired profile under always-on, and
+  a hand-edited state file holding that contradiction
+  are all refused instead of claiming always-on
+  protection with nothing to keep up.
+
 ### Chief cycle 2026-12-25 13:11 EST: correctness fixes
 
 - Core: Windows-normalized parent and UNC paths in a
