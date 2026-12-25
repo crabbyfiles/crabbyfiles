@@ -6,6 +6,26 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief cycle 2026-12-25 08:11 EST: parser/transaction hardening
+
+- Core: malformed plist entity values (bare `&`/`%`, illegal
+  character references, raw control characters) no longer bind
+  their name against a later valid declaration.
+- Browser: Latin digraph host spellings (IJ/LJ/NJ/DZ, U+0132/0133,
+  U+01C7-U+01CC, U+01F1-U+01F3) canonicalize like their ASCII
+  expansions; non-ASCII neighbours stay distinct/refused.
+- Mail: RFC 2047 encoded-words glued to adjacent phrase words,
+  punctuation, or each other stay literal; only whole atom words
+  separated by whitespace decode (#912 corpus, stays open).
+- Office: the external-links book gains the canonical hardened
+  credential/format validation (protocol-relative and encoded
+  URL credentials, spaced/fullwidth/percent-encoded credential
+  spellings, bidi/format characters refuse).
+- Settings editor: fullwidth/small hyphen-minus (U+FF0D/U+FE63)
+  and fullwidth low line (U+FF3F) path punctuation import like
+  `-`/`_` on the path side only; payloads stay byte-exact and
+  protected/reserved checks cannot be aliased.
+
 ### Chief cycle 2026-12-25 07:41 EST: parser/transaction hardening
 
 - Core: malformed plist entity declarations (junk after a quoted
