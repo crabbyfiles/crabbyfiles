@@ -1110,6 +1110,12 @@ impl NotificationsSettings {
                     "show app name is on but lock-screen notifications are off",
                 ));
             }
+            if lock.show_badges {
+                errors.push(ConfigError::new(
+                    "lock_screen.show_badges",
+                    "show badges is on but lock-screen notifications are off",
+                ));
+            }
         }
 
         check_unique_ids(
@@ -5103,5 +5109,55 @@ mod proof26_tests {
             Some("work"),
             "disabled profile activated via session"
         );
+    }
+}
+
+#[cfg(test)]
+mod lock_badges_contradiction_tests {
+    use super::*;
+
+    fn lock_off_with_badges() -> NotificationsSettings {
+        let mut s = NotificationsSettings::default();
+        s.lock_screen.show_notifications = false;
+        s.lock_screen.preview = PreviewVisibility::WhenUnlocked;
+        s.lock_screen.wake_screen = false;
+        s.lock_screen.show_app_name = false;
+        // show_badges stays at its default `true`: badges claimed
+        // on a lock screen that shows no notifications at all.
+        assert!(s.lock_screen.show_badges);
+        s
+    }
+
+    #[test]
+    fn lock_badges_without_lock_notifications_refused_on_validate() {
+        let s = lock_off_with_badges();
+        let errors = s.validate();
+        assert!(
+            errors.iter().any(|e| e.field == "lock_screen.show_badges"),
+            "lock badges with lock notifications off accepted: {errors:?}"
+        );
+        // Turning badges off too is the consistent lock-off state.
+        let mut s = lock_off_with_badges();
+        s.lock_screen.show_badges = false;
+        assert!(s.is_valid(), "{:?}", s.validate());
+    }
+
+    #[test]
+    fn lock_badges_without_lock_notifications_refused_on_load() {
+        let text = "version=1\n\
+                    lock.show_notifications=false\n\
+                    lock.preview=when-unlocked\n\
+                    lock.wake_screen=false\n\
+                    lock.show_app_name=false\n\
+                    lock.show_badges=true\n";
+        let errors = NotificationsSettings::from_config_text(text)
+            .expect_err("contradictory lock state loaded");
+        assert!(
+            errors.iter().any(|e| e.field == "lock_screen.show_badges"),
+            "{errors:?}"
+        );
+        // The same file with badges off loads fine.
+        let ok = text.replace("lock.show_badges=true", "lock.show_badges=false");
+        assert!(NotificationsSettings::from_config_text(&ok).is_ok());
     }
 }
