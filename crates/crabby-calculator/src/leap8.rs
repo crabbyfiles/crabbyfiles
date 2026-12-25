@@ -251,7 +251,26 @@ pub fn black_scholes(
     // can still compensate a huge spot). Gated on
     // s * |d2| < 1, where the terms cancel and Simpson
     // resolves the pdf.
-    let cdf_diff = if s_vol < 0.25
+    // Direct CDF difference when it is a substantial
+    // fraction of the tail it is differenced from: the
+    // Simpson form's panel curvature put a deep-OTM put
+    // (s = 0.2, d ~ 3.7) 6.8e-10 relative off, while the
+    // differenced tails are each accurate to ~1 ulp
+    // (proof29). When the difference is a tiny fraction
+    // (at-the-money, small s) Simpson remains accurate
+    // because the pdf is then nearly flat over [d2, d1].
+    let direct_diff = if d2 >= 0.0 {
+        let diff = n_neg_d2 - n_neg_d1;
+        (diff > 0.01 * n_neg_d2).then_some(diff)
+    } else {
+        let diff = n_d1 - n_d2;
+        (diff > 0.01 * n_d1.max(n_neg_d2)).then_some(diff)
+    };
+    let cdf_diff = if let Some(diff) = direct_diff
+        .filter(|_| s_vol < 0.25 && d1.is_finite() && d2.is_finite() && disc_strike.is_finite())
+    {
+        Some(crate::numeric::ScaledFloat::from_f64(diff))
+    } else if s_vol < 0.25
         && d1.is_finite()
         && d2.is_finite()
         && s_vol * d2.abs() < 1.0
@@ -373,7 +392,9 @@ pub fn implied_volatility(
         }
         // Relative stopping rule: an absolute 1e-12 bracket
         // returned ~2.8e-13 for a true vol of 1e-15.
-        if hi - lo <= 1e-12 * hi {
+        // 1e-15, not 1e-12: the looser bracket returned
+        // vol 0.2 as 1.3e-12 relative off (proof29).
+        if hi - lo <= 1e-15 * hi {
             break;
         }
     }

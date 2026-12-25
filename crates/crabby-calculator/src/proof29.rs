@@ -104,8 +104,15 @@ fn proof29_black_scholes_otm_put_simpson() {
 #[test]
 fn proof29_implied_volatility_bracket() {
     rel_close(
-        implied_volatility(OptionKind::Call, 10.450_583_572_185_565, 100.0, 100.0, 0.05, 1.0)
-            .unwrap(),
+        implied_volatility(
+            OptionKind::Call,
+            10.450_583_572_185_565,
+            100.0,
+            100.0,
+            0.05,
+            1.0,
+        )
+        .unwrap(),
         0.2,
         2e-14,
         "implied vol",
@@ -137,12 +144,7 @@ fn proof29_bond_analytics_sum() {
         2e-15,
         "bond duration",
     );
-    rel_close(
-        b.convexity,
-        798.921_400_441_017_7,
-        2e-15,
-        "bond convexity",
-    );
+    rel_close(b.convexity, 798.921_400_441_017_7, 2e-15, "bond convexity");
 }
 
 // geometric_mean averaged f64 logs: ln(1e300) ~ 690.8 has

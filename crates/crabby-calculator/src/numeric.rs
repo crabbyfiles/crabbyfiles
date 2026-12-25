@@ -571,6 +571,83 @@ impl Dd {
         }
         self.hi.exp() * (1.0 + self.lo)
     }
+    /// `exp(self)` in DD: reduce `self = k ln 2 + r`,
+    /// Taylor-expand `exp(r)` for `|r| <= ln2/2`, and
+    /// scale by `2^k` exactly. The f64 `exp` above loses
+    /// the lo word entirely, which the Lambert-W branch
+    /// point and the loan/cagr expm1 forms cannot afford
+    /// (proof29). Underflow below -745 returns 0;
+    /// overflow returns a non-finite hi for callers to
+    /// refuse or fall back from.
+    pub(crate) fn exp_dd(self) -> Dd {
+        if self.hi < -745.0 {
+            return Dd::from(0.0);
+        }
+        if self.hi > 710.0 {
+            return Dd {
+                hi: f64::INFINITY,
+                lo: 0.0,
+            };
+        }
+        let ln2 = Dd {
+            hi: std::f64::consts::LN_2,
+            lo: 2.319_046_813_846_3e-17,
+        };
+        let k = (self.hi / std::f64::consts::LN_2).round();
+        let r = self.sub(ln2.mul_f64(k));
+        let mut sum = Dd::from(1.0);
+        let mut term = Dd::from(1.0);
+        for n in 1..40usize {
+            term = term.mul(r).div_f64(n as f64);
+            sum = sum.add(term);
+            if term.hi.abs() < 1e-36 {
+                break;
+            }
+        }
+        // Scale by 2^k in two exact halves so k near the
+        // f64 exponent limits does not overflow the factor.
+        let k = k as i32;
+        let half = k / 2;
+        let scale = |e: i32| f64::from_bits(((e + 1023) as u64) << 52);
+        Dd {
+            hi: sum.hi * scale(half) * scale(k - half),
+            lo: sum.lo * scale(half) * scale(k - half),
+        }
+    }
+    /// `exp(self) - 1` in DD: Taylor series for
+    /// `|self| < 1/2` (where the subtraction would cancel
+    /// the result away), `exp_dd - 1` otherwise.
+    pub(crate) fn expm1_dd(self) -> Dd {
+        if self.hi.abs() < 0.5 {
+            let mut sum = self;
+            let mut term = self;
+            for n in 2..40usize {
+                term = term.mul(self).div_f64(n as f64);
+                sum = sum.add(term);
+                if term.hi.abs() < 1e-36 {
+                    break;
+                }
+            }
+            sum
+        } else {
+            self.exp_dd().sub(Dd::from(1.0))
+        }
+    }
+    /// `sin`/`cos` of an f64 argument in DD by exact
+    /// reduction modulo `2 pi` (DD) plus the Taylor
+    /// series. Accurate for `|x| <= 1e6`; past that the
+    /// reduction multiplier amplifies the DD pi error
+    /// and callers should use libm. The f64 libm seeds
+    /// alone put spherical_bessel_j(10, 100) 1e-15
+    /// relative off after the recurrence (proof29).
+    pub(crate) fn sin_cos_reduced(x: f64) -> (Dd, Dd) {
+        let tau = Dd {
+            hi: std::f64::consts::TAU,
+            lo: 2.449_293_598_294_706_4e-16,
+        };
+        let k = (x / std::f64::consts::TAU).round();
+        Dd::from(x).sub(tau.mul_f64(k)).sin_cos()
+    }
     /// `sin`/`cos` for `|self| <= pi` by Taylor series in
     /// DD (the f64 argument/phase rounding alone cost
     /// ~1e-15 in spherical harmonics, proof28).
