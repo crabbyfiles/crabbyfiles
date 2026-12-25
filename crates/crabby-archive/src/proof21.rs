@@ -234,7 +234,7 @@ fn rar5_21(blocks: Vec<Vec<u8>>) -> Vec<u8> {
 
 #[test]
 fn proof21_rar5_header_crc_truncation_unknown_encryption() {
-    let main = rar5_block21(1, 0, &[0, 0, 0, 0, 0, 0, 0, 0, 0], false); // main, archive flags 0 + padding
+    let main = rar5_block21(1, 0, &[0], false); // main, archive flags 0
     let end = rar5_block21(5, 0, &[0], false); // end, end flags 0
     let good = rar5_21(vec![main.clone(), end.clone()]);
     assert!(
@@ -243,10 +243,7 @@ fn proof21_rar5_header_crc_truncation_unknown_encryption() {
         probe_archive("x.rar", &good).warnings
     );
     // Header CRC lie.
-    let data = rar5_21(vec![
-        rar5_block21(1, 0, &[0, 0, 0, 0, 0, 0, 0, 0, 0], true),
-        end.clone(),
-    ]);
+    let data = rar5_21(vec![rar5_block21(1, 0, &[0], true), end.clone()]);
     assert!(
         warn21("x.rar", &data, &["crc"]),
         "rar5 header CRC lie probed clean: {:?}",

@@ -26,13 +26,13 @@ pub struct SplitVolume {
     pub base_name: String,
 }
 
-const ARCHIVE_EXTS: [&str; 72] = [
+const ARCHIVE_EXTS: [&str; 75] = [
     "zip", "7z", "rar", "tar", "gz", "xz", "bz2", "zst", "zstd", "tgz", "cbz", "cbr", "iso", "deb",
     "cpio", "cab", "rpm", "lz4", "ar", "jar", "war", "ear", "apk", "epub", "txz", "tbz2", "tbz",
     "tlz", "dmg", "img", "whl", "nupkg", "crate", "gem", "msi", "xar", "wim", "ova", "br", "docx",
     "zipx", "ipa", "tzst", "tlz4", "zpaq", "ace", "arj", "lzh", "vhdx", "vmdk", "snupkg", "appx",
     "msix", "xapk", "egg", "conda", "snap", "pkg", "esd", "squashfs", "box", "lzma", "lzo", "apex",
-    "capex", "msu", "xbps", "pk3", "pk4", "vpk", "chm", "ddeb",
+    "capex", "msu", "xbps", "pk3", "pk4", "vpk", "chm", "ddeb", "mobi", "fb2", "lit",
 ];
 
 pub(crate) fn has_archive_ext(name: &str) -> bool {
@@ -88,6 +88,8 @@ pub fn detect_split_volume(file_name: &str) -> Option<SplitVolume> {
             '\u{2460}'..='\u{2468}' => char::from_u32(c as u32 - 0x2460 + '1' as u32).unwrap_or(c),
             '\u{2474}'..='\u{247c}' => char::from_u32(c as u32 - 0x2474 + '1' as u32).unwrap_or(c),
             '\u{24f5}'..='\u{24fd}' => char::from_u32(c as u32 - 0x24f5 + '1' as u32).unwrap_or(c),
+            '\u{2776}'..='\u{277f}' => char::from_u32(c as u32 - 0x2776 + '1' as u32).unwrap_or(c),
+            '\u{2780}'..='\u{2789}' => char::from_u32(c as u32 - 0x2780 + '1' as u32).unwrap_or(c),
             '\u{00a0}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}' => ' ',
             _ => c,
         })

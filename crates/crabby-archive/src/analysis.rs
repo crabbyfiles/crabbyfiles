@@ -1340,6 +1340,30 @@ pub(crate) fn compatibility_fold_char(c: char, out: &mut String) -> bool {
         '\u{33db}' => Some("sr"),
         '\u{33dc}' => Some("sv"),
         '\u{33dd}' => Some("wb"),
+        '\u{3391}' => Some("khz"),
+        '\u{3392}' => Some("mhz"),
+        '\u{3393}' => Some("ghz"),
+        '\u{338e}' => Some("mg"),
+        '\u{339f}' => Some("mm2"),
+        '\u{33a0}' => Some("cm2"),
+        '\u{33a9}' => Some("pa"),
+        '\u{33aa}' => Some("kpa"),
+        '\u{33b3}' => Some("ms"),
+        '\u{33b7}' => Some("mv"),
+        '\u{33b8}' => Some("kv"),
+        '\u{33be}' => Some("kw"),
+        '\u{33bf}' => Some("mw"),
+        '\u{33c3}' => Some("bq"),
+        '\u{33c9}' => Some("gy"),
+        '\u{33cf}' => Some("kt"),
+        '\u{33d0}' => Some("lm"),
+        '\u{33d5}' => Some("ppm"),
+        '\u{2155}' => Some("1/5"),
+        '\u{2156}' => Some("2/5"),
+        '\u{2157}' => Some("3/5"),
+        '\u{2158}' => Some("4/5"),
+        '\u{2159}' => Some("1/6"),
+        '\u{215a}' => Some("5/6"),
         '\u{00bc}' => Some("1/4"),
         '\u{00bd}' => Some("1/2"),
         '\u{00be}' => Some("3/4"),
@@ -2183,6 +2207,18 @@ pub fn looks_like_nested_archive(name: &str) -> bool {
         ".azw3",
         ".kfx",
         ".ibooks",
+        ".mobi",
+        ".fb2",
+        ".lit",
+        ".cia",
+        ".gcf",
+        ".big",
+        ".mix",
+        ".st",
+        ".msa",
+        ".woz",
+        ".2mg",
+        ".sna",
     ];
     if EXTS.iter().any(|e| lower.ends_with(e)) {
         return true;
@@ -2763,6 +2799,8 @@ pub(crate) fn windows_hostile_name(name: &str) -> bool {
                         | "ehthumbs_vista.db"
                         | ".ds_store"
                         | "ntuser.dat"
+                        | "ntuser.ini"
+                        | "iconcache.db"
                         | "ntuser.dat.log"
                         | "usrclass.dat"
                 )
@@ -2789,6 +2827,13 @@ pub(crate) fn windows_hostile_name(name: &str) -> bool {
                         | ".temporaryitems"
                         | ".appledouble"
                         | ".documentrevisions-v100"
+                    | ".appledb"
+                    | ".appledesktop"
+                    | ".applesetupdone"
+                    | "appdata"
+                    | "local settings"
+                    | "application data"
+                    | "start menu"
                 )
                 // NTFS metadata files and Windows setup
                 // planting directories at the root.
@@ -2839,6 +2884,7 @@ pub(crate) fn windows_hostile_name(name: &str) -> bool {
                             | "bootnxt"
                             | "dumpstack.log"
                             | "dumpstack.log.tmp"
+                        | "documents and settings"
                     ))
                 || mixed_homoglyph
                 || comp.len() > 255
