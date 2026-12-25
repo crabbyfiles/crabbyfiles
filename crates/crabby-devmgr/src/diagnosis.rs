@@ -61,8 +61,10 @@ pub struct Diagnosis {
 /// `driver: None` there is expected, not a fault.
 fn driver_not_applicable(d: &Device) -> bool {
     matches!(d.category, Category::Processors | Category::Firmware)
-        || d.bus == "cpu"
-        || d.bus == "dmi"
+        && matches!(
+            d.bus.as_str(),
+            "cpu" | "dmi" | "system_profiler" | "windows" | "acpi" | "platform"
+        )
 }
 
 /// A driver/manufacturer field is identity evidence only when it is
@@ -108,8 +110,8 @@ fn driver_plan(d: &Device) -> DriverUpdatePlan {
 pub fn diagnose(d: &Device) -> Diagnosis {
     let mut evidence = vec![
         format!("status: {}", d.status.label()),
-        format!("bus: {}", d.bus),
-        format!("location: {}", d.location),
+        format!("bus: {}", crate::sanitize_untrusted(&d.bus, 128)),
+        format!("location: {}", crate::sanitize_untrusted(&d.location, 256)),
     ];
     evidence.push(match clean_field(&d.driver) {
         Some(driver) => format!("driver: {driver}"),

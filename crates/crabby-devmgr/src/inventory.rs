@@ -604,7 +604,7 @@ fn csv_cell(s: &str) -> String {
     } else {
         s.to_string()
     };
-    if guarded.contains([',', '"', '\n', '\r'])
+    if guarded.contains([',', '"', '\n', '\r', '\t', ';'])
         || s.starts_with(char::is_whitespace)
         || s.ends_with(char::is_whitespace)
     {

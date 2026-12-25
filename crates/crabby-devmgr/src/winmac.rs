@@ -139,7 +139,7 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
     let mut entries: Vec<Entry> = Vec::new();
     let mut category: Option<Category> = None;
     let mut section_id = 0usize;
-    let mut blocked: Option<(usize, usize)> = None; // (indent, section) of rejected entry
+    let mut blocked: Vec<(usize, usize)> = Vec::new(); // stack of rejected entries
     for raw in text.lines().take(65_536) {
         if raw.is_empty() {
             continue;
@@ -171,9 +171,23 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
             continue;
         }
         if let Some(name) = line.strip_suffix(':') {
-            if clean(name) && !name.contains(':') && !slug(name).is_empty() && entries.len() < 4096
+            // A valid entry at/above a rejected indent ends that block;
+            // deeper valid entries inside it stay blocked (single-slot
+            // blocking let rejected props poison the previous device).
+            while blocked
+                .last()
+                .is_some_and(|(bi, bs)| *bs == section_id && indent <= *bi)
             {
-                blocked = None;
+                blocked.pop();
+            }
+            if !blocked.is_empty() && blocked.last().is_some_and(|(_, bs)| *bs == section_id) {
+                // nested inside a rejected entry: also rejected
+                blocked.push((indent, section_id));
+            } else if clean(name)
+                && !name.contains(':')
+                && !slug(name).is_empty()
+                && entries.len() < 4096
+            {
                 entries.push(Entry {
                     indent,
                     section: section_id,
@@ -184,7 +198,7 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
             } else {
                 // Rejected entry: its properties must not attach to
                 // the previous device.
-                blocked = Some((indent, section_id));
+                blocked.push((indent, section_id));
             }
             continue;
         }
@@ -192,7 +206,10 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
             if clean(key) && !key.contains(':') && clean(value) {
                 // Attach to the nearest preceding entry exactly one
                 // level up; deeper/shallower rows are another writer.
-                if blocked == Some((indent - 2, section_id)) {
+                if blocked
+                    .iter()
+                    .any(|(bi, bs)| *bs == section_id && *bi + 2 == indent)
+                {
                     // property of a rejected entry: drop
                 } else if let Some(entry) = entries
                     .iter_mut()
@@ -285,16 +302,17 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
             ),
             name,
             category: cat,
-            // system_profiler only lists present, working hardware;
-            // it does not report driver problems, so Working here
-            // means "enumerated by the OS", nothing stronger.
-            status: Status::Working,
+            status: if matches!(get("Connected").as_deref(), Some("No") | Some("no"))
+                || matches!(get("Status").as_deref(), Some(s) if s.to_ascii_lowercase().contains("disconnect"))
+            { Status::Unknown } else { Status::Working },
             manufacturer,
             driver,
             bus: "system_profiler".into(),
             location: entry.name.clone(),
             sysfs_path: None,
-            properties: entry.props,
+            properties: entry.props.into_iter()
+                .map(|(k, v)| if crate::is_sensitive_property(&k) { (k, "[redacted]".into()) } else { (k, v) })
+                .collect(),
         });
     }
     // De-duplicate ids (same model twice) with a suffix.
@@ -592,8 +610,9 @@ pub(crate) fn enumerate_windows() -> Vec<Device> {
         if unsafe { ffi::SetupDiEnumDeviceInfo(set.0, index, &mut data) } == 0 {
             break; // ERROR_NO_MORE_ITEMS or a real failure: stop either way
         }
-        let instance = device_instance_id(&set, &mut data)
-            .unwrap_or_else(|| format!("devnode-{}", data.dev_inst));
+        let Some(instance) = device_instance_id(&set, &mut data) else {
+            continue; // no round-trippable identity: never mint an actionable fallback id
+        };
         let class = device_property(&set, &mut data, ffi::SPDRP_CLASS).unwrap_or_default();
         let friendly = device_property(&set, &mut data, ffi::SPDRP_FRIENDLYNAME);
         let desc = device_property(&set, &mut data, ffi::SPDRP_DEVICEDESC);
@@ -681,8 +700,11 @@ pub(crate) fn execute_windows(
             break;
         }
         if device_instance_id(&set, &mut data).as_deref() == Some(instance) {
+            if found.is_some() {
+                return Err(ActionError::NotApplicable(format!(
+                    "ambiguous instance id {instance}: multiple devnodes; refusing to act on an arbitrary one")));
+            }
             found = Some(data);
-            break;
         }
     }
     let mut data = found.ok_or_else(|| ActionError::NotFound(instance.to_string()))?;
@@ -730,7 +752,12 @@ pub(crate) fn execute_windows(
             };
             (ffi::DIF_REMOVE, ok != 0)
         }
-        Action::UpdateDriver | Action::Rescan => unreachable!("handled above / by caller"),
+        Action::UpdateDriver | Action::Rescan => {
+            return Err(ActionError::NotImplemented(format!(
+                "{} via SetupAPI",
+                action.label()
+            )));
+        }
     };
     if !params_ok {
         return Err(ActionError::Failed(format!(

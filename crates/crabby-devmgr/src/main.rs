@@ -323,6 +323,7 @@ impl App {
         // A pending confirmation describes the pre-refresh device;
         // never let it survive into changed state.
         self.confirm = None;
+        self.undo_armed = false;
         let n = self.mgr.refresh();
         if let Some(id) = &self.selected {
             if self.mgr.get_device(id).is_none() {
@@ -349,6 +350,7 @@ impl App {
         let next = (cur + delta).clamp(0, vis.len() as i32 - 1) as usize;
         self.selected = Some(vis[next].id.clone());
         self.confirm = None;
+        self.undo_armed = false;
         if next < self.scroll {
             self.scroll = next;
         } else if next >= self.scroll + page {
@@ -377,6 +379,9 @@ impl App {
         }
     }
     fn run_action(&mut self, device_id: Option<String>, action: Action) {
+        // An intervening action pushes a new undo record; a stale
+        // armed confirmation must not confirm it sight-unseen.
+        self.undo_armed = false;
         let result = self.mgr.perform_action(
             "local user",
             self.permission,
@@ -410,7 +415,7 @@ impl App {
             return;
         }
         self.undo_armed = false;
-        self.status = match self.mgr.undo_last("local user", self.permission) {
+        self.status = match self.mgr.undo_last("local user", self.permission, true) {
             Ok(outcome) => outcome.message,
             Err(e) => e.to_string(),
         };
