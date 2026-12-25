@@ -2,9 +2,10 @@
 //! pf) backends.
 //!
 //! Both drive the platform's own tools with an argument vector (never
-//! a shell): `netsh advfirewall` on Windows,
-//! `/usr/libexec/ApplicationFirewall/socketfilterfw` and `pfctl` on
-//! macOS. Parsers are pure and fixture-tested on Linux; execution is
+//! a shell), always by absolute path: `netsh.exe` under a validated
+//! SystemRoot on Windows, `/usr/libexec/ApplicationFirewall/
+//! socketfilterfw` and `/sbin/pfctl` on macOS (never a PATH lookup a
+//! planted binary could win). Parsers are pure and fixture-tested on Linux; execution is
 //! cross-checked for `x86_64-pc-windows-gnu` / `aarch64-apple-darwin`
 //! but **not yet run on real Windows/macOS hardware**. Tool failures
 //! (missing admin rights for pfctl, localized netsh output, ...) are
@@ -19,6 +20,34 @@ use crate::{
     parse_netsh_rule, parse_pf_rules, Action, Backend, Direction, FirewallStatus, Profile,
     Protocol, Rule, Snapshot, MAX_BACKEND_LINE_BYTES, MAX_BACKEND_TEXT_BYTES, MAX_PARSE_RULES,
 };
+
+/// Bounded, escaped excerpt of untrusted tool/error text for a
+/// warning or error message: control/bidi/format characters are
+/// escaped and the result is capped, so hostile output cannot forge
+/// extra log lines or flood the UI.
+fn sanitize_excerpt(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    for c in chars.by_ref().take(max_chars) {
+        if c.is_control() || crate::has_identity_format_char(&c.to_string()) {
+            out.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    if chars.next().is_some() {
+        out.push_str("...");
+    }
+    out
+}
+
+/// Cap/sanitise every warning a snapshot carries, whoever produced it.
+fn bounded_warnings(warnings: Vec<String>) -> Vec<String> {
+    warnings
+        .into_iter()
+        .map(|w| sanitize_excerpt(&w, 300))
+        .collect()
+}
 
 // ---------- netsh parsers ----------
 
@@ -71,11 +100,44 @@ pub fn parse_netsh_profiles(text: &str) -> Vec<NetshProfile> {
     let mut policy_seen: Vec<usize> = Vec::new();
     for line in text.lines() {
         if line.len() > MAX_BACKEND_LINE_BYTES {
+            // An oversized heading-like line poisons its section,
+            // and an oversized State/Policy line still counts as
+            // that field's first (unreadable) occurrence: a later
+            // clean line must not mint the verdict it hid.
+            let lower = line.to_ascii_lowercase();
+            if lower.contains("profile settings") {
+                in_duplicate = true;
+            } else if !in_duplicate && !out.is_empty() {
+                let idx = out.len() - 1;
+                if line.starts_with("State") && !state_seen.contains(&idx) {
+                    state_seen.push(idx);
+                }
+                if line.starts_with("Firewall Policy") && !policy_seen.contains(&idx) {
+                    policy_seen.push(idx);
+                }
+            }
             continue;
         }
         // Exact netsh lines: no trim repair of a padded
         // heading/state line into a profile verdict.
         let lower = line.to_ascii_lowercase();
+        // Heading-like but not an exact heading (missing colon,
+        // padded, case variant, trailing junk, singular
+        // "Setting"): poison the section. Its State/Policy lines
+        // belong to no trusted profile and must not be attributed
+        // to the previous section either.
+        let heading_like = lower.contains("profile settings")
+            || lower.trim_start_matches(' ').starts_with("domain profile")
+            || lower.trim_start_matches(' ').starts_with("private profile")
+            || lower.trim_start_matches(' ').starts_with("public profile");
+        let exact_heading = matches!(
+            line,
+            "Public Profile Settings:" | "Private Profile Settings:" | "Domain Profile Settings:"
+        );
+        if heading_like && !exact_heading {
+            in_duplicate = true;
+            continue;
+        }
         if lower.ends_with("profile settings:") {
             // Exact headings only: a lookalike ("PublicEvil ..."),
             // a case variant, or an unknown section must not
@@ -176,83 +238,188 @@ pub fn parse_netsh_profiles(text: &str) -> Vec<NetshProfile> {
 
 /// Parse `netsh advfirewall firewall show rule name=all` (many record
 /// blocks separated by dashed lines). Duplicate rule names are common
-/// on Windows, so ids get a `#n` suffix to stay unique in a snapshot.
+/// on Windows, so every id carries its 1-based record index
+/// (`windows:{name}#{n}`): uniqueness never depends on the name, and
+/// a name containing `#` or differing only by case cannot collide
+/// with another record's id.
 pub fn parse_netsh_rules(text: &str) -> Vec<Rule> {
+    parse_netsh_rules_detailed(text).0
+}
+
+/// As [`parse_netsh_rules`], plus partial-list warnings (oversized
+/// text, a poisoned over-cap block, the rule cap) for snapshots:
+/// a truncated rule list must never present as complete.
+fn parse_netsh_rules_detailed(text: &str) -> (Vec<Rule>, Vec<String>) {
     if text.len() > MAX_BACKEND_TEXT_BYTES {
-        return Vec::new();
+        return (
+            Vec::new(),
+            vec![format!(
+                "netsh rule output exceeds the {MAX_BACKEND_TEXT_BYTES}-byte parse cap; rule list refused (partial)"
+            )],
+        );
     }
     let mut rules: Vec<Rule> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
     let mut block = String::new();
-    // Name counts in a map: counting by scanning all prior rules per
-    // record is quadratic on a large netsh dump.
-    let mut name_counts: std::collections::BTreeMap<String, usize> =
-        std::collections::BTreeMap::new();
-    let mut flush = |block: &str, rules: &mut Vec<Rule>| {
-        if rules.len() >= MAX_PARSE_RULES {
+    // A block that hit the size cap (or held an oversized line) is
+    // poisoned whole: parsing its truncated head could mint a rule
+    // whose restricting fields were in the discarded tail.
+    let mut block_poisoned = false;
+    let mut poisoned_blocks = 0usize;
+    let mut cap_warned = false;
+    let flush = |block: &str,
+                 poisoned: bool,
+                 rules: &mut Vec<Rule>,
+                 poisoned_blocks: &mut usize,
+                 cap_warned: &mut bool,
+                 warnings: &mut Vec<String>| {
+        if !block.contains("Rule Name:") {
             return;
         }
-        if block.contains("Rule Name:") {
-            if let Some(mut rule) = parse_netsh_rule(block) {
-                let dup = name_counts.get(&rule.name).copied().unwrap_or(0);
-                if dup > 0 {
-                    rule.id = format!("windows:{}#{}", rule.name, dup + 1);
-                }
-                *name_counts.entry(rule.name.clone()).or_insert(0) += 1;
-                rules.push(rule);
+        if poisoned {
+            *poisoned_blocks += 1;
+            return;
+        }
+        if rules.len() >= MAX_PARSE_RULES {
+            if !*cap_warned {
+                *cap_warned = true;
+                warnings.push(format!(
+                    "netsh rule list exceeds the {MAX_PARSE_RULES}-rule parse cap; list is partial"
+                ));
             }
+            return;
+        }
+        if let Some(mut rule) = parse_netsh_rule(block) {
+            rule.id = format!("windows:{}#{}", rule.name, rules.len() + 1);
+            rules.push(rule);
         }
     };
     for line in text.lines() {
-        // netsh prints "Rule Name: X" then a dashed separator, then
-        // the fields — so records split on Rule Name, not on dashes.
-        if line.trim_start().starts_with("Rule Name:") && block.contains("Rule Name:") {
-            flush(&block, &mut rules);
+        // netsh prints "Rule Name: X" at column 0, then a dashed
+        // separator, then the fields — records split on a
+        // column-0 Rule Name only. An indented lookalike inside a
+        // record is data (and rejected by the record parser), not
+        // a new record boundary.
+        if line.starts_with("Rule Name:") {
+            if block.contains("Rule Name:") {
+                flush(
+                    &block,
+                    block_poisoned,
+                    &mut rules,
+                    &mut poisoned_blocks,
+                    &mut cap_warned,
+                    &mut warnings,
+                );
+            }
+            // A fresh record also clears any poisoned preamble.
             block.clear();
+            block_poisoned = false;
+        }
+        if line.len() > MAX_BACKEND_LINE_BYTES {
+            block_poisoned = true;
+            continue;
         }
         // One record block is small; an unbounded block (no Rule
-        // Name separator) must not clone the whole input.
-        if block.len() + line.len() <= 64 * 1024 {
-            block.push_str(line);
-            block.push('\n');
+        // Name separator) must not clone the whole input, and a
+        // block that outgrows the cap is poisoned, not truncated
+        // into a parseable head.
+        if block.len() + line.len() + 1 <= 64 * 1024 {
+            if !block_poisoned {
+                block.push_str(line);
+                block.push('\n');
+            }
+        } else {
+            block_poisoned = true;
         }
     }
-    flush(&block, &mut rules);
-    rules
+    flush(
+        &block,
+        block_poisoned,
+        &mut rules,
+        &mut poisoned_blocks,
+        &mut cap_warned,
+        &mut warnings,
+    );
+    if poisoned_blocks > 0 {
+        warnings.push(format!(
+            "{poisoned_blocks} netsh rule record(s) exceeded the record size cap and were refused; rule list is partial"
+        ));
+    }
+    (rules, warnings)
 }
 
 /// Build a snapshot from netsh profile + rule text. Pure.
+///
+/// The enabled verdict requires all three profile sections
+/// (Domain, Private, Public) with known state: a partial dump is
+/// `enabled: None` plus a warning, never a guess from whichever
+/// section happened to parse. Domain and Private both map to
+/// [`Profile::Home`], so a complete dump has two Home entries; a
+/// Home rule is in effect only when both are ON (the model cannot
+/// tell a Domain-scoped rule from a Private-scoped one), a Public
+/// rule only when Public is ON, and an All-profiles rule only when
+/// every profile is ON. A rule whose profile is OFF or unknown is
+/// shown disabled (configured, not in effect). The snapshot's
+/// default policies are set only when all three profiles agree;
+/// `show allprofiles` does not say which profile is current, so no
+/// current profile is guessed (`Profile::All` = not determined).
 pub fn snapshot_from_netsh(profiles_text: &str, rules_text: Option<&str>) -> Snapshot {
     let profiles = parse_netsh_profiles(profiles_text);
-    let mut rules = rules_text.map(parse_netsh_rules).unwrap_or_default();
-    let any_on = profiles.iter().any(|p| p.state_on == Some(true));
-    let all_known_off = !profiles.is_empty() && profiles.iter().all(|p| p.state_on == Some(false));
-    let enabled = if any_on {
-        Some(true)
-    } else if all_known_off {
-        Some(false)
+    let (mut rules, mut warnings) = match rules_text {
+        Some(text) => parse_netsh_rules_detailed(text),
+        None => (Vec::new(), Vec::new()),
+    };
+    let home: Vec<&NetshProfile> = profiles
+        .iter()
+        .filter(|p| p.profile == Profile::Home)
+        .collect();
+    let public: Vec<&NetshProfile> = profiles
+        .iter()
+        .filter(|p| p.profile == Profile::Public)
+        .collect();
+    let complete =
+        home.len() == 2 && public.len() == 1 && profiles.iter().all(|p| p.state_on.is_some());
+    let enabled = if complete {
+        Some(profiles.iter().any(|p| p.state_on == Some(true)))
     } else {
         None
     };
-    // Rules in a firewall that is off (or whose state is
-    // unknown) are configured, not in effect.
-    if enabled != Some(true) {
-        for r in &mut rules {
-            r.enabled = false;
-        }
+    let home_on = home.len() == 2 && home.iter().all(|p| p.state_on == Some(true));
+    let public_on = public.len() == 1 && public[0].state_on == Some(true);
+    let all_on = complete && profiles.iter().all(|p| p.state_on == Some(true));
+    for r in &mut rules {
+        let profile_on = match r.profile {
+            Profile::Home => home_on,
+            Profile::Public => public_on,
+            Profile::All => all_on,
+        };
+        r.enabled = r.enabled && profile_on;
     }
-    let current = profiles
-        .iter()
-        .find(|p| p.state_on == Some(true))
-        .or_else(|| profiles.first());
-    let mut warnings = Vec::new();
+    // Defaults only on unanimous agreement across all three
+    // profiles; a single profile's policy is not the snapshot's.
+    let agreed = |pick: fn(&NetshProfile) -> Option<Action>| -> Option<Action> {
+        if !complete {
+            return None;
+        }
+        let first = pick(&profiles[0])?;
+        profiles
+            .iter()
+            .all(|p| pick(p) == Some(first))
+            .then_some(first)
+    };
     if profiles.is_empty() {
         warnings.push(
             "netsh answered but no profile sections were understood (localized Windows output is not parsed yet)"
                 .into(),
         );
+    } else if !complete {
+        warnings.push(
+            "netsh profile dump is partial (Domain, Private and Public with known state are required); firewall enabled state is unknown and rules on OFF/unknown profiles are shown disabled"
+                .into(),
+        );
     }
     if let Some(text) = rules_text {
-        if rules.is_empty() && text.contains("Rule Name") {
+        if rules.is_empty() && text.contains("Rule Name") && warnings.is_empty() {
             warnings.push("netsh listed rules but none could be parsed".into());
         }
     }
@@ -274,7 +441,7 @@ pub fn snapshot_from_netsh(profiles_text: &str, rules_text: Option<&str>) -> Sna
             })
             .collect();
         format!(
-            "Windows Defender Firewall via netsh advfirewall: {} (unverified on hardware)",
+            "Windows Defender Firewall via netsh advfirewall: {} (current profile not determined; unverified on hardware)",
             parts.join(", ")
         )
     };
@@ -286,14 +453,14 @@ pub fn snapshot_from_netsh(profiles_text: &str, rules_text: Option<&str>) -> Sna
             // snapshot with invented state.
             available: !profiles.is_empty() || !rules.is_empty(),
             enabled,
-            profile: current.map(|p| p.profile).unwrap_or(Profile::All),
-            default_inbound: current.and_then(|p| p.default_inbound),
-            default_outbound: current.and_then(|p| p.default_outbound),
+            profile: Profile::All,
+            default_inbound: agreed(|p| p.default_inbound),
+            default_outbound: agreed(|p| p.default_outbound),
             detail,
             privileged: crate::is_privileged(),
         },
         rules,
-        warnings,
+        warnings: bounded_warnings(warnings),
     }
 }
 
@@ -302,94 +469,21 @@ pub fn snapshot_from_netsh(profiles_text: &str, rules_text: Option<&str>) -> Sna
 /// `socketfilterfw --getglobalstate`:
 /// "Firewall is enabled. (State = 1)" / "Firewall is disabled. (State = 0)"
 /// State 2 = block all incoming.
+///
+/// Anchored to the whole output (one optional trailing newline):
+/// the tool prints exactly one line, so prose/state fragments
+/// embedded in other text, conflicting extra lines, case variants
+/// or padded spellings are foreign text, not a verdict.
 pub fn parse_socketfilterfw_state(text: &str) -> Option<bool> {
     if text.len() > MAX_BACKEND_LINE_BYTES {
         return None;
     }
-    // Exact tool grammar: "Firewall is enabled. (State = 1)".
-    // Case-folding, NBSP/tab padding, doubled spaces or format
-    // chars repair foreign text into an enabled verdict the
-    // tool never printed.
-    if text.chars().any(|c| {
-        (c.is_whitespace() && c != ' ' && c != '\n')
-            || crate::has_identity_format_char(&c.to_string())
-    }) {
-        return None;
-    }
-    let prose = |phrase: &str| {
-        text.match_indices(phrase).any(|(i, _)| {
-            text[..i]
-                .chars()
-                .next_back()
-                .is_none_or(|c| c == ' ' || c == '\n' || c == '(')
-                && text[i + phrase.len()..]
-                    .chars()
-                    .next()
-                    .is_none_or(|c| c == '.' || c == ' ' || c == '\n')
-        })
-    };
-    // A case-variant prose/state spelling is foreign text
-    // claiming the verdict; it poisons the whole reading
-    // rather than letting the exact half stand alone.
-    let lower = text.to_ascii_lowercase();
-    if (lower.contains("firewall is enabled") && !text.contains("Firewall is enabled"))
-        || (lower.contains("firewall is disabled") && !text.contains("Firewall is disabled"))
-        || lower.matches("state =").count() != text.matches("State =").count()
-    {
-        return None;
-    }
-    let prose_on = prose("Firewall is enabled");
-    let prose_off = prose("Firewall is disabled");
-    if prose_on && prose_off {
-        return None;
-    }
-    // Exact state tokens: "State = 1" with single ASCII spaces.
-    // Every occurrence must agree; an unrecognised state is
-    // unknown, never guessed from the prose around it.
-    let mut state: Option<Option<bool>> = None;
-    for (at, _) in text.match_indices("State =") {
-        let rest = &text[at + "State =".len()..];
-        let Some(rest) = rest.strip_prefix(' ') else {
-            return None;
-        };
-        if rest.starts_with(' ') {
-            return None;
-        }
-        let token: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        let boundary_ok = rest[token.len()..]
-            .chars()
-            .next()
-            .is_none_or(|c| c == ' ' || c == '\n' || c == ')');
-        let value = if !boundary_ok {
-            None
-        } else {
-            match token.as_str() {
-                "1" | "2" => Some(true),
-                "0" => Some(false),
-                _ => None,
-            }
-        };
-        match state {
-            None => state = Some(value),
-            Some(prev) if prev != value => return None,
-            _ => {}
-        }
-    }
-    // A lowercase/foreign "state =" spelling alongside no exact
-    // token is not evidence either way; prose alone below still
-    // requires the exact phrase.
-    if let Some(value) = state {
-        if (prose_on && value == Some(false)) || (prose_off && value == Some(true)) {
-            return None;
-        }
-        return value;
-    }
-    if prose_on {
-        Some(true)
-    } else if prose_off {
-        Some(false)
-    } else {
-        None
+    let line = text.strip_suffix('\n').unwrap_or(text);
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    match line {
+        "Firewall is enabled. (State = 1)" | "Firewall is enabled. (State = 2)" => Some(true),
+        "Firewall is disabled. (State = 0)" => Some(false),
+        _ => None,
     }
 }
 
@@ -403,130 +497,210 @@ pub fn parse_socketfilterfw_state(text: &str) -> Option<bool> {
 /// 2 :  /usr/libexec/sshd-keygen-wrapper
 ///      ( Block incoming connections )
 /// ```
+///
+/// Strict shape: the declared total is the first non-empty line,
+/// rows are numbered sequentially `1..=total`, each verdict binds
+/// to the app row directly above it (a blank, oversized or garbage
+/// line breaks the pairing), and the parsed count must equal the
+/// total. Anything else is partial output, reported as such by
+/// snapshots instead of presenting a truncated list as complete.
 pub fn parse_socketfilterfw_apps(text: &str) -> Vec<Rule> {
+    parse_socketfilterfw_apps_detailed(text).0
+}
+
+fn parse_socketfilterfw_apps_detailed(text: &str) -> (Vec<Rule>, Vec<String>) {
     if text.len() > MAX_BACKEND_TEXT_BYTES {
-        return Vec::new();
+        return (
+            Vec::new(),
+            vec![format!(
+                "socketfilterfw app list exceeds the {MAX_BACKEND_TEXT_BYTES}-byte parse cap; list refused (partial)"
+            )],
+        );
     }
-    let mut rules = Vec::new();
-    let mut pending_app: Option<String> = None;
-    // Declared total + row numbers seen: a duplicate number or a
-    // row beyond the total is spoofed output, not another app.
+    let mut rules: Vec<Rule> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut partial = false;
     let mut total: Option<u32> = None;
-    let mut seen_nums: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
-    for line in text.lines() {
-        if line.len() > MAX_BACKEND_LINE_BYTES || rules.len() >= MAX_PARSE_RULES {
+    let mut expected: u32 = 1;
+    let mut rows_seen: u32 = 0;
+    let mut pending_app: Option<String> = None;
+    let mut started = false; // first non-empty line seen
+    for raw_line in text.lines() {
+        if raw_line.len() > MAX_BACKEND_LINE_BYTES {
+            // Oversized line: breaks any pending pairing and makes
+            // the list partial; it is never skipped silently.
+            partial = true;
+            pending_app = None;
+            started = true;
             continue;
         }
         // Exact listapps grammar: ASCII spaces only. Tab/NBSP
         // padding is foreign text, never trim-repaired into a
         // total, row, path or verdict.
-        if line.chars().any(|c| c.is_whitespace() && c != ' ') {
-            // A malformed total line poisons the bound: rows
-            // after it must not mint under no bound at all.
-            if line.contains("ALF: total number of apps") {
-                total = Some(0);
-            }
+        if raw_line.chars().any(|c| c.is_whitespace() && c != ' ') {
+            partial = true;
             pending_app = None;
+            started = true;
             continue;
         }
-        let line = line.trim_end_matches(' ');
-        if let Some(rest) = line.strip_prefix("ALF: total number of apps =") {
-            let v = rest.strip_prefix(' ').unwrap_or("");
-            let parsed = if !v.is_empty()
-                && v.bytes().all(|b| b.is_ascii_digit())
-                && !(v.len() > 1 && v.starts_with('0'))
-            {
-                v.parse::<u32>().ok()
-            } else {
-                None
-            };
-            // Malformed or repeated/conflicting total poisons the
-            // bound: no later row may mint a rule under it.
-            total = match (total, parsed) {
-                (None, Some(n)) => Some(n),
-                _ => Some(0),
-            };
+        let line = raw_line.trim_end_matches(' ');
+        if line.is_empty() {
+            // A blank line breaks the app/verdict pairing.
+            if pending_app.take().is_some() {
+                partial = true;
+            }
+            continue;
+        }
+        if total.is_none() {
+            // The total must be the first non-empty line; rows or
+            // garbage before it mean this is not listapps output
+            // we can trust a count from.
+            let parsed = line
+                .strip_prefix("ALF: total number of apps = ")
+                .filter(|v| {
+                    !v.is_empty()
+                        && v.bytes().all(|b| b.is_ascii_digit())
+                        && !(v.len() > 1 && v.starts_with('0'))
+                })
+                .and_then(|v| v.parse::<u32>().ok());
+            match parsed {
+                Some(n) if !started => {
+                    total = Some(n);
+                    started = true;
+                    if n as usize > MAX_PARSE_RULES {
+                        partial = true;
+                    }
+                    continue;
+                }
+                _ => {
+                    return (
+                        Vec::new(),
+                        vec![
+                            "socketfilterfw app list did not start with a valid ALF total; list refused (partial)"
+                                .into(),
+                        ],
+                    );
+                }
+            }
+        }
+        started = true;
+        if line.starts_with("ALF: total number of apps") {
+            // A second total is spoofed/conflicting output.
+            partial = true;
             pending_app = None;
             continue;
         }
         if let Some((num, rest)) = line.split_once(" :  ") {
-            // Strict numbering: "+2" / "03" are not list rows,
-            // and the row shape is exactly `N :  /path`.
             let strict_num = !num.is_empty()
                 && num.bytes().all(|b| b.is_ascii_digit())
                 && !(num.len() > 1 && num.starts_with('0'))
                 && num.parse::<u32>().is_ok_and(|n| n > 0);
             if strict_num && rest.starts_with('/') {
                 let n: u32 = num.parse().unwrap_or(0);
-                if !seen_nums.insert(n) || total.is_some_and(|t| n > t) {
-                    pending_app = None;
+                if pending_app.take().is_some() {
+                    partial = true; // previous row never got a verdict
+                }
+                if n != expected || total.is_some_and(|t| n > t) {
+                    // Out-of-sequence / beyond-total row: refused,
+                    // and the list is partial. `expected` does not
+                    // advance, so the in-sequence remainder can
+                    // still parse.
+                    partial = true;
                     continue;
                 }
+                expected += 1;
+                rows_seen += 1;
                 let app = rest;
                 // Control/format chars in a path can disguise
                 // which app a rule belongs to; such a row is
                 // skipped, as is a path with no app name.
                 let name = app.rsplit('/').next().unwrap_or("");
-                pending_app = if name.is_empty()
+                if name.is_empty()
                     || app.ends_with(' ')
                     || app
                         .chars()
                         .any(|c| c.is_control() || (c.is_whitespace() && c != ' '))
                     || crate::has_identity_format_char(app)
                 {
-                    None
+                    partial = true;
+                    pending_app = None;
                 } else {
-                    Some(app.to_string())
-                };
+                    pending_app = Some(app.to_string());
+                }
                 continue;
             }
         }
         let verdict_line = line.trim_start_matches(' ');
-        if !line.is_empty() && !verdict_line.contains("incoming connections") {
-            // A verdict binds only to the app row directly above
-            // it; intervening output breaks the pairing.
-            pending_app = None;
-        }
         if verdict_line.contains("incoming connections") {
-            if let Some(app) = pending_app.take() {
-                // Exact verdict phrase only: substring matching
-                // read `Disallow`/`Not allowed` as Allow. Unknown
-                // or negated verdicts are skipped, never guessed.
-                // Exact parenthesised verdict only: doubled or
-                // missing parens are not the tool's verdict line.
-                let action = match verdict_line {
-                    "( Block incoming connections )" => Action::Block,
-                    "( Allow incoming connections )" => Action::Allow,
-                    _ => continue,
-                };
-                let name = app.rsplit('/').next().unwrap_or(&app).to_string();
-                rules.push(Rule {
-                    id: format!("macapp:{app}"),
-                    name,
-                    enabled: true,
-                    action,
-                    direction: Direction::Inbound,
-                    protocol: Protocol::Any,
-                    ports: None,
-                    app: Some(app),
-                    remote: None,
-                    profile: Profile::All,
-                    backend: Backend::MacPf,
-                    handle: None,
-                    number: None,
-                    raw: line.to_string(),
-                });
+            // Exact parenthesised verdict only: substring matching
+            // read `Disallow`/`Not allowed` as Allow, and doubled
+            // or missing parens are not the tool's verdict line.
+            let action = match verdict_line {
+                "( Block incoming connections )" => Some(Action::Block),
+                "( Allow incoming connections )" => Some(Action::Allow),
+                _ => None,
+            };
+            match (action, pending_app.take()) {
+                (Some(action), Some(app)) => {
+                    if rules.len() >= MAX_PARSE_RULES {
+                        partial = true;
+                        continue;
+                    }
+                    let name = app.rsplit('/').next().unwrap_or(&app).to_string();
+                    rules.push(Rule {
+                        id: format!("macapp:{app}"),
+                        name,
+                        enabled: true,
+                        action,
+                        direction: Direction::Inbound,
+                        protocol: Protocol::Any,
+                        ports: None,
+                        app: Some(app),
+                        remote: None,
+                        profile: Profile::All,
+                        backend: Backend::MacPf,
+                        handle: None,
+                        number: None,
+                        raw: line.to_string(),
+                    });
+                }
+                _ => partial = true,
             }
+            continue;
         }
+        // Any other non-empty line is garbage in this grammar: it
+        // breaks the pairing and makes the list partial.
+        partial = true;
+        pending_app = None;
+    }
+    let Some(total) = total else {
+        // Empty / blank-only output has no total to trust.
+        return (
+            Vec::new(),
+            vec![
+                "socketfilterfw app list did not start with a valid ALF total; list refused (partial)"
+                    .into(),
+            ],
+        );
+    };
+    if pending_app.is_some() {
+        partial = true;
     }
     // One app, one verdict: differing duplicate rows are
     // ambiguous evidence (neither copy stands); identical
     // copies collapse to the single rule they repeat.
     let mut ambiguous: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut verdict_by_app: std::collections::BTreeMap<&str, Action> =
+        std::collections::BTreeMap::new();
     for r in &rules {
-        if rules.iter().any(|o| o.app == r.app && o.action != r.action) {
-            if let Some(app) = &r.app {
-                ambiguous.insert(app.clone());
+        if let Some(app) = &r.app {
+            match verdict_by_app.get(app.as_str()) {
+                Some(prev) if *prev != r.action => {
+                    ambiguous.insert(app.clone());
+                }
+                _ => {
+                    verdict_by_app.insert(app.as_str(), r.action);
+                }
             }
         }
     }
@@ -536,67 +710,52 @@ pub fn parse_socketfilterfw_apps(text: &str) -> Vec<Rule> {
         Some(app) => seen_apps.insert(app.clone()),
         None => true,
     });
-    rules
+    if rows_seen != total || rules.len() as u64 != u64::from(total) {
+        partial = true;
+    }
+    if partial {
+        warnings.push(format!(
+            "socketfilterfw app list is partial: parsed {} of {total} declared app(s)",
+            rules.len()
+        ));
+    }
+    (rules, warnings)
 }
 
 /// `pfctl -s info` first line: "Status: Enabled for 3 days 04:12:33"
 /// or "Status: Disabled".
+///
+/// Only the first non-empty line is the verdict: a tabbed,
+/// oversized or otherwise malformed first line poisons the reading
+/// (unknown), and later lines — including a spoofed second
+/// `Status:` tail — are statistics, never a second verdict.
 pub fn parse_pfctl_info(text: &str) -> Option<bool> {
     if text.len() > MAX_BACKEND_TEXT_BYTES {
         return None;
     }
-    let mut verdict: Option<Option<bool>> = None;
-    for line in text.lines() {
-        if line.len() > MAX_BACKEND_LINE_BYTES {
-            continue;
-        }
-        if line.chars().any(|c| c.is_whitespace() && c != ' ') {
-            continue;
-        }
-        let line = line.trim_end_matches(' ');
-        if let Some(rest) = line.strip_prefix("Status:") {
-            // Word-bounded verdict (`EnabledEvil` is unknown), and
-            // a second Status line must agree with the first: a
-            // spoofed tail cannot flip a disabled verdict, and
-            // conflicting lines are unknown rather than first-wins.
-            // Exact `Status: Enabled` grammar: one ASCII space,
-            // exact case, and an ASCII-space/end boundary. A
-            // format/NBSP-glued tail is not the verdict word.
-            let Some(rest) = rest.strip_prefix(' ') else {
-                match verdict {
-                    None => verdict = Some(None),
-                    Some(prev) if prev.is_some() => return None,
-                    _ => {}
-                }
-                continue;
-            };
-            if rest.starts_with(' ') {
-                match verdict {
-                    None => verdict = Some(None),
-                    Some(prev) if prev.is_some() => return None,
-                    _ => {}
-                }
-                continue;
-            }
-            let word = |w: &str| {
-                rest.strip_prefix(w)
-                    .is_some_and(|tail| tail.is_empty() || tail.starts_with(' '))
-            };
-            let value = if word("Enabled") {
-                Some(true)
-            } else if word("Disabled") {
-                Some(false)
-            } else {
-                None
-            };
-            match verdict {
-                None => verdict = Some(value),
-                Some(prev) if prev != value => return None,
-                _ => {}
-            }
-        }
+    let line = text.lines().find(|l| !l.is_empty())?;
+    if line.len() > MAX_BACKEND_LINE_BYTES {
+        return None;
     }
-    verdict.flatten()
+    // Exact `Status: Enabled` grammar: one ASCII space, exact
+    // case, and an ASCII-space/end boundary after the verdict
+    // word. Tabs, NBSP or format chars glued to the word are not
+    // the tool's line.
+    let rest = line.strip_prefix("Status: ")?.trim_end_matches(' ');
+    if rest.starts_with(' ') || rest.chars().any(|c| c.is_whitespace() && c != ' ') {
+        return None;
+    }
+    let word = |w: &str| {
+        rest.strip_prefix(w)
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with(' '))
+    };
+    if word("Enabled") {
+        Some(true)
+    } else if word("Disabled") {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 /// Build a macOS snapshot from whatever could be read. Pure; the
@@ -610,14 +769,28 @@ pub fn snapshot_from_macos(
 ) -> Snapshot {
     let app_fw = global_state.and_then(parse_socketfilterfw_state);
     let pf_on = pf_info.and_then(parse_pfctl_info);
+    // Enabled only on positive evidence from a layer, disabled
+    // only when both layers are known off: one layer off with the
+    // other unknown (e.g. app firewall off, pf unreadable) is
+    // unknown, not off.
     let enabled = match (app_fw, pf_on) {
-        (Some(a), Some(p)) => Some(a || p),
-        (Some(a), None) => Some(a),
-        (None, Some(p)) => Some(p),
-        (None, None) => None,
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        _ => None,
     };
+    if global_state.is_some() && app_fw.is_none() {
+        warnings.push("socketfilterfw global state was not understood".into());
+    }
+    if pf_info.is_some() && pf_on.is_none() {
+        warnings.push("pfctl status was not understood".into());
+    }
     let mut pf_available = false;
-    let mut rules = listapps.map(parse_socketfilterfw_apps).unwrap_or_default();
+    let (mut rules, app_warnings) = match listapps {
+        Some(text) => parse_socketfilterfw_apps_detailed(text),
+        None => (Vec::new(), Vec::new()),
+    };
+    // Garbage/partial app lists warn; they never pass silently.
+    warnings.extend(app_warnings);
     // Rules from a layer that is off (or whose state is unknown)
     // are configured, not in effect — same rule as inactive ufw.
     if app_fw != Some(true) {
@@ -672,7 +845,7 @@ pub fn snapshot_from_macos(
             privileged: crate::is_privileged(),
         },
         rules,
-        warnings,
+        warnings: bounded_warnings(warnings),
     }
 }
 
@@ -695,30 +868,57 @@ fn run_capture(prog: &str, args: &[&str]) -> Result<String, String> {
             "{prog} output exceeded the capture cap; refusing a partial ruleset"
         ));
     }
-    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    // Strict UTF-8: lossy decoding would repair invalid bytes
+    // into replacement characters a parser might then read as a
+    // verdict the tool never printed.
+    let stdout = String::from_utf8(out.stdout)
+        .map_err(|_| format!("{prog} output was not valid UTF-8; refusing to parse it"))?;
     if out.status.success() {
         Ok(stdout)
     } else {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let msg = if stderr.is_empty() {
-            stdout.trim().to_string()
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let msg = if stderr.trim().is_empty() {
+            stdout.trim()
         } else {
-            stderr
+            stderr.trim()
         };
         Err(format!(
             "{prog} {} failed: {}",
             args.join(" "),
-            msg.lines().next().unwrap_or("").trim()
+            sanitize_excerpt(msg.lines().next().unwrap_or("").trim(), 200)
         ))
     }
 }
 
+/// `netsh.exe` pinned under a validated SystemRoot, mirroring the
+/// crate root's private `netsh_path` (not visible from here): the
+/// environment is attacker-influencable, so a SystemRoot of
+/// `C:\evil` must not redirect execution, and a bare `netsh`
+/// PATH lookup must never decide which binary runs.
+#[cfg(any(windows, test))]
+fn validated_netsh_path(system_root: Option<&str>) -> String {
+    let valid = system_root.is_some_and(|r| {
+        let b = r.as_bytes();
+        b.len() == 10
+            && b[0].is_ascii_alphabetic()
+            && &r[1..3] == ":\\"
+            && r[3..].eq_ignore_ascii_case("windows")
+    });
+    let root = if valid {
+        system_root.unwrap()
+    } else {
+        r"C:\Windows"
+    };
+    format!(r"{root}\System32\netsh.exe")
+}
+
 #[cfg(windows)]
 pub(crate) fn detect_windows() -> Snapshot {
-    match run_capture("netsh", &["advfirewall", "show", "allprofiles"]) {
+    let netsh = validated_netsh_path(std::env::var("SystemRoot").ok().as_deref());
+    match run_capture(&netsh, &["advfirewall", "show", "allprofiles"]) {
         Ok(profiles) => {
             let (rules, mut warnings) = match run_capture(
-                "netsh",
+                &netsh,
                 &["advfirewall", "firewall", "show", "rule", "name=all"],
             ) {
                 Ok(text) => (Some(text), Vec::new()),
@@ -769,8 +969,9 @@ pub(crate) fn detect_macos() -> Snapshot {
         &["--listapps"],
         "Application Firewall app list",
     );
-    let pf_info = grab("pfctl", &["-s", "info"], "pf status");
-    let pf_rules = grab("pfctl", &["-sr"], "pf rules");
+    // Absolute path, like socketfilterfw: never a PATH lookup.
+    let pf_info = grab("/sbin/pfctl", &["-s", "info"], "pf status");
+    let pf_rules = grab("/sbin/pfctl", &["-sr"], "pf rules");
     snapshot_from_macos(
         global.as_deref(),
         apps.as_deref(),
@@ -823,10 +1024,12 @@ pub(crate) fn is_privileged_windows() -> bool {
 #[cfg(target_os = "macos")]
 pub(crate) fn is_privileged_macos() -> bool {
     extern "C" {
-        fn getuid() -> u32;
+        fn geteuid() -> u32;
     }
-    // SAFETY: getuid is a plain libc getter with no preconditions.
-    unsafe { getuid() == 0 }
+    // Effective uid, not real uid: a setuid-root helper is
+    // privileged for pfctl even when launched by a normal user.
+    // SAFETY: geteuid is a plain libc getter with no preconditions.
+    unsafe { geteuid() == 0 }
 }
 
 #[cfg(test)]
@@ -911,8 +1114,10 @@ Ok.
         assert_eq!(rules[1].ports, Some((22, 22)));
         assert_eq!(rules[1].profile, Profile::Home);
         assert_eq!(rules[1].remote.as_deref(), Some("192.168.1.0/24"));
-        // Duplicate names get unique ids; disabled state is kept.
-        assert_ne!(rules[1].id, rules[2].id);
+        // Every id carries its record index; disabled state is kept.
+        assert_eq!(rules[0].id, "windows:Core Networking - DNS (UDP-Out)#1");
+        assert_eq!(rules[1].id, "windows:Crabby: SSH#2");
+        assert_eq!(rules[2].id, "windows:Crabby: SSH#3");
         assert!(!rules[2].enabled);
         assert_eq!(rules[2].action, Action::Block);
 
@@ -920,6 +1125,15 @@ Ok.
         assert!(snap.status.available);
         assert_eq!(snap.status.enabled, Some(true));
         assert_eq!(snap.rules.len(), 3);
+        // Public is OFF: the All-profiles rule is not in effect,
+        // the Private (Home) rule is. Defaults agree on all three
+        // profiles, so they are reported; no current profile is
+        // guessed.
+        assert!(!snap.rules[0].enabled);
+        assert!(snap.rules[1].enabled);
+        assert_eq!(snap.status.default_inbound, Some(Action::Block));
+        assert_eq!(snap.status.default_outbound, Some(Action::Allow));
+        assert_eq!(snap.status.profile, Profile::All);
     }
 
     #[test]
@@ -942,9 +1156,15 @@ Ok.
             Some(false)
         );
         assert_eq!(
-            parse_socketfilterfw_state("State = 2"),
+            parse_socketfilterfw_state("Firewall is enabled. (State = 2)"),
             Some(true),
             "block-all counts as on"
+        );
+        // Anchored to the whole output: fragments are not verdicts.
+        assert_eq!(parse_socketfilterfw_state("State = 2"), None);
+        assert_eq!(
+            parse_socketfilterfw_state("Firewall is enabled. (State = 1)\nextra"),
+            None
         );
         assert_eq!(parse_socketfilterfw_state("???"), None);
 
@@ -985,7 +1205,7 @@ ALF: total number of apps = 2
 
     #[test]
     fn hostile_socketfilterfw_unknown_action_and_duplicates() {
-        let apps = "1 :  /Applications/A.app\n     ( Frobnicate incoming connections )\n2 :  /Applications/B.app\n     ( Allow incoming connections )\n3 :  /Applications/B.app\n     ( Block incoming connections )\n";
+        let apps = "ALF: total number of apps = 3\n1 :  /Applications/A.app\n     ( Frobnicate incoming connections )\n2 :  /Applications/B.app\n     ( Allow incoming connections )\n3 :  /Applications/B.app\n     ( Block incoming connections )\n";
         let rules = parse_socketfilterfw_apps(apps);
         assert_eq!(
             rules.len(),
@@ -1017,7 +1237,11 @@ ALF: total number of apps = 2
         let profiles = parse_netsh_profiles(dup);
         assert_eq!(profiles.len(), 1, "{profiles:?}");
         assert_eq!(profiles[0].state_on, Some(false));
-        assert_eq!(snapshot_from_netsh(dup, None).status.enabled, Some(false));
+        // A single-profile dump is partial: enabled is unknown,
+        // never guessed from the one section that parsed.
+        let snap = snapshot_from_netsh(dup, None);
+        assert_eq!(snap.status.enabled, None);
+        assert!(!snap.warnings.is_empty());
         // Lookalike labels / policy tokens are not the real fields.
         let evil = "Public Profile Settings:\nStateON\nStateEvil ON\nFirewall PolicyEvil AllowInbound,AllowOutbound\nFirewall Policy AllowInboundEvil,BlockOutboundEvil\n";
         let p = parse_netsh_profiles(evil);
@@ -1050,9 +1274,16 @@ ALF: total number of apps = 2
         assert_eq!(parse_socketfilterfw_state("Firewall is enabledx"), None);
         assert_eq!(parse_pfctl_info("Status: EnabledEvil"), None);
         assert_eq!(parse_pfctl_info("Status: DisabledEvil"), None);
-        assert_eq!(parse_pfctl_info("Status: Disabled\nStatus: Enabled"), None);
+        // Only the first non-empty line is the verdict; a spoofed
+        // Status tail is statistics, not a second verdict.
+        assert_eq!(
+            parse_pfctl_info("Status: Disabled\nStatus: Enabled"),
+            Some(false)
+        );
+        assert_eq!(parse_pfctl_info("Status:\tEnabled"), None);
+        assert_eq!(parse_pfctl_info("garbage\nStatus: Enabled"), None);
         // A verdict naming both actions, and a bidi/control app path, are skipped.
-        let apps = "1 :  /Applications/A.app\n     ( Allow and Block incoming connections )\n2 :  /Applications/B\u{202e}gpj.app\n     ( Allow incoming connections )\n3 :  /Applications/C.app\n     ( Block incoming connections )\n";
+        let apps = "ALF: total number of apps = 3\n1 :  /Applications/A.app\n     ( Allow and Block incoming connections )\n2 :  /Applications/B\u{202e}gpj.app\n     ( Allow incoming connections )\n3 :  /Applications/C.app\n     ( Block incoming connections )\n";
         let rules = parse_socketfilterfw_apps(apps);
         assert_eq!(rules.len(), 1, "{rules:?}");
         assert_eq!(rules[0].name, "C.app");
@@ -1065,7 +1296,7 @@ mod proof29_tests {
 
     #[test]
     fn proof29_socketfilterfw_disallow_is_never_allow() {
-        let apps = "1 :  /Applications/A.app\n     ( Disallow incoming connections )\n2 :  /Applications/B.app\n     ( Not allowed incoming connections )\n3 :  /Applications/C.app\n     ( Allow incoming connections )\n";
+        let apps = "ALF: total number of apps = 3\n1 :  /Applications/A.app\n     ( Disallow incoming connections )\n2 :  /Applications/B.app\n     ( Not allowed incoming connections )\n3 :  /Applications/C.app\n     ( Allow incoming connections )\n";
         let rules = parse_socketfilterfw_apps(apps);
         assert!(
             rules.iter().all(|r| r.name == "C.app"),
@@ -1080,7 +1311,7 @@ mod proof29_tests {
         let pf = format!("pass in proto tcp from any to any port 22\n{long}\n");
         let snap = snapshot_from_macos(
             Some("Firewall is disabled. (State = 0)"),
-            Some("1 :  /Applications/A.app\n     ( Allow incoming connections )\n"),
+            Some("ALF: total number of apps = 1\n1 :  /Applications/A.app\n     ( Allow incoming connections )\n"),
             Some(&pf),
             Some("Status: Disabled"),
             vec![],
@@ -1157,7 +1388,7 @@ mod proof74_tests {
     #[test]
     fn proof74_netsh_rules_not_enabled_when_profiles_off() {
         let snap = snapshot_from_netsh(
-            "Public Profile Settings:\nState OFF\nPrivate Profile Settings:\nState OFF\n",
+            "Domain Profile Settings:\nState OFF\nPrivate Profile Settings:\nState OFF\nPublic Profile Settings:\nState OFF\n",
             Some(
                 "Rule Name: Web\nEnabled: Yes\nDirection: In\nProfiles: Public\nAction: Allow\nProtocol: TCP\nLocalPort: 80\n",
             ),
@@ -1184,7 +1415,7 @@ mod proof74_tests {
         );
         // Full identity-format set, strict numbering, exact
         // parenthesised verdict, and a real app name.
-        let apps = "1 :  /Applications/A\u{200b}.app\n     ( Allow incoming connections )\n+2 :  /Applications/B.app\n     ( Allow incoming connections )\n03 :  /Applications/C.app\n     ( Allow incoming connections )\n4 :  /Applications/D.app\n     Allow incoming connections\n5 :  /\n     ( Allow incoming connections )\n6 :  /Applications/E.app\n     ( Block incoming connections )\n";
+        let apps = "ALF: total number of apps = 2\n1 :  /Applications/A\u{200b}.app\n     ( Allow incoming connections )\n2 :  /Applications/E.app\n     ( Block incoming connections )\n";
         let rules = parse_socketfilterfw_apps(apps);
         assert_eq!(rules.len(), 1, "{rules:?}");
         assert_eq!(rules[0].name, "E.app");
@@ -1295,11 +1526,262 @@ mod proof177_tests {
         }
         // Same app with differing verdicts is ambiguous: neither
         // copy may stand. Identical copies collapse to one.
-        let conflict = "1 :  /Applications/B.app\n     ( Allow incoming connections )\n2 :  /Applications/B.app\n     ( Block incoming connections )\n3 :  /Applications/C.app\n     ( Allow incoming connections )\n";
+        let conflict = "ALF: total number of apps = 3\n1 :  /Applications/B.app\n     ( Allow incoming connections )\n2 :  /Applications/B.app\n     ( Block incoming connections )\n3 :  /Applications/C.app\n     ( Allow incoming connections )\n";
         let rules = parse_socketfilterfw_apps(conflict);
         assert_eq!(rules.len(), 1, "{rules:?}");
         assert_eq!(rules[0].name, "C.app");
-        let identical = "1 :  /Applications/B.app\n     ( Allow incoming connections )\n2 :  /Applications/B.app\n     ( Allow incoming connections )\n";
+        let identical = "ALF: total number of apps = 2\n1 :  /Applications/B.app\n     ( Allow incoming connections )\n2 :  /Applications/B.app\n     ( Allow incoming connections )\n";
         assert_eq!(parse_socketfilterfw_apps(identical).len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    const COMPLETE: &str = "\
+Domain Profile Settings:
+State                                 ON
+Firewall Policy                       BlockInbound,AllowOutbound
+Private Profile Settings:
+State                                 ON
+Firewall Policy                       BlockInbound,AllowOutbound
+Public Profile Settings:
+State                                 OFF
+Firewall Policy                       BlockInbound,AllowOutbound
+";
+
+    fn netsh_rule(name: &str, profiles: &str) -> String {
+        format!(
+            "Rule Name: {name}\nEnabled: Yes\nDirection: In\nProfiles: {profiles}\nProtocol: TCP\nLocalPort: 80\nAction: Allow\n"
+        )
+    }
+
+    #[test]
+    fn netsh_partial_dump_enabled_unknown_and_profile_rules() {
+        // Private ON, Public OFF, Domain present: the Public rule
+        // is configured but not in effect; the Private rule is.
+        let rules = format!(
+            "{}\n{}",
+            netsh_rule("Pub", "Public"),
+            netsh_rule("Priv", "Private")
+        );
+        let snap = snapshot_from_netsh(COMPLETE, Some(&rules));
+        assert_eq!(snap.status.enabled, Some(true));
+        assert!(!snap.rules[0].enabled, "public rule on OFF profile");
+        assert!(snap.rules[1].enabled, "private rule on ON profile");
+        // Partial dump (no Domain): enabled unknown + warning,
+        // defaults unknown, All/Home rules disabled.
+        let partial = "\
+Private Profile Settings:
+State ON
+Firewall Policy BlockInbound,AllowOutbound
+Public Profile Settings:
+State ON
+Firewall Policy BlockInbound,AllowOutbound
+";
+        let rules = format!(
+            "{}\n{}\n{}",
+            netsh_rule("All", "Domain,Private,Public"),
+            netsh_rule("Home", "Private"),
+            netsh_rule("Pub", "Public")
+        );
+        let snap = snapshot_from_netsh(partial, Some(&rules));
+        assert_eq!(snap.status.enabled, None);
+        assert!(
+            snap.warnings.iter().any(|w| w.contains("partial")),
+            "{:?}",
+            snap.warnings
+        );
+        assert_eq!(snap.status.default_inbound, None);
+        assert!(!snap.rules[0].enabled, "All needs every profile ON");
+        assert!(!snap.rules[1].enabled, "Home needs Domain+Private known ON");
+        assert!(snap.rules[2].enabled, "Public is known ON");
+        // Disagreeing defaults are unknown, not the first profile's.
+        let disagree = COMPLETE.replace(
+            "Public Profile Settings:\nState                                 OFF\nFirewall Policy                       BlockInbound,AllowOutbound",
+            "Public Profile Settings:\nState                                 OFF\nFirewall Policy                       AllowInbound,AllowOutbound",
+        );
+        let snap = snapshot_from_netsh(&disagree, None);
+        assert_eq!(snap.status.default_inbound, None);
+        assert_eq!(snap.status.default_outbound, Some(Action::Allow));
+    }
+
+    #[test]
+    fn netsh_heading_poisoning_and_id_uniqueness() {
+        // A malformed heading poisons its section: the State under
+        // it is not attributed to the previous (real) section.
+        let text = "\
+Private Profile Settings:
+State OFF
+Public Profile Settings
+State ON
+Domain Profile Settings:
+State ON
+";
+        let profiles = parse_netsh_profiles(text);
+        assert_eq!(profiles.len(), 2, "{profiles:?}");
+        assert_eq!(profiles[0].state_on, Some(false));
+        assert!(profiles.iter().all(|p| p.profile != Profile::Public));
+        assert_eq!(snapshot_from_netsh(text, None).status.enabled, None);
+        // Case-variant and padded headings poison too.
+        for bad in [
+            "public profile settings:\nState ON\n",
+            " Public Profile Settings:\nState ON\n",
+            "Public Profile Settings: extra\nState ON\n",
+        ] {
+            assert!(parse_netsh_profiles(bad).is_empty(), "{bad:?}");
+        }
+        // Ids: always indexed, unique even for #-names and
+        // case-only differences.
+        let rules = format!(
+            "{}\n{}\n{}\n{}",
+            netsh_rule("Web#2", "Public"),
+            netsh_rule("Web", "Public"),
+            netsh_rule("web", "Public"),
+            netsh_rule("Web", "Public")
+        );
+        let parsed = parse_netsh_rules(&rules);
+        let ids: std::collections::BTreeSet<&str> = parsed.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids.len(), parsed.len(), "{parsed:?}");
+        assert!(parsed.iter().all(|r| r.id.contains('#')));
+    }
+
+    #[test]
+    fn netsh_block_splitting_and_poisoned_block_partial() {
+        // Indented Rule Name is not a record boundary.
+        let text = format!(
+            "{}\n  Rule Name: Evil\nGrouping: Evil\n",
+            netsh_rule("Real", "Public")
+        );
+        let parsed = parse_netsh_rules(&text);
+        assert_eq!(parsed.len(), 1, "{parsed:?}");
+        assert_eq!(parsed[0].name, "Real");
+        // An over-cap block is poisoned whole (not parsed from its
+        // truncated head) and the snapshot warns the list is partial.
+        let filler = "Grouping: ".to_string() + &"x".repeat(1024) + "\n";
+        let big = format!(
+            "Rule Name: Big\nEnabled: Yes\nDirection: In\nProfiles: Public\nProtocol: TCP\nLocalPort: 80\nAction: Allow\n{}",
+            filler.repeat(80)
+        );
+        let text = format!("{big}\n{}", netsh_rule("Small", "Public"));
+        let snap = snapshot_from_netsh(COMPLETE, Some(&text));
+        assert_eq!(snap.rules.len(), 1, "{:?}", snap.rules);
+        assert_eq!(snap.rules[0].name, "Small");
+        assert!(
+            snap.warnings.iter().any(|w| w.contains("partial")),
+            "{:?}",
+            snap.warnings
+        );
+    }
+
+    #[test]
+    fn socketfilterfw_total_sequence_and_count() {
+        // No total first: refused with a warning, not parsed.
+        let snap = snapshot_from_macos(
+            Some("Firewall is enabled. (State = 1)"),
+            Some("1 :  /Applications/A.app\n     ( Allow incoming connections )\n"),
+            None,
+            Some("Status: Disabled"),
+            vec![],
+        );
+        assert!(snap.rules.is_empty());
+        assert!(
+            snap.warnings.iter().any(|w| w.contains("ALF total")),
+            "{:?}",
+            snap.warnings
+        );
+        // Out-of-sequence row and count != total: partial warning.
+        let apps = "ALF: total number of apps = 3\n1 :  /Applications/A.app\n     ( Allow incoming connections )\n3 :  /Applications/C.app\n     ( Block incoming connections )\n";
+        let (rules, warnings) = parse_socketfilterfw_apps_detailed(apps);
+        assert_eq!(rules.len(), 1);
+        assert!(
+            warnings.iter().any(|w| w.contains("partial")),
+            "{warnings:?}"
+        );
+        // Blank line between app and verdict breaks the pairing.
+        let apps = "ALF: total number of apps = 1\n1 :  /Applications/A.app\n\n     ( Allow incoming connections )\n";
+        assert!(parse_socketfilterfw_apps(apps).is_empty());
+        // Oversized line clears pending.
+        let long = "x".repeat(crate::MAX_BACKEND_LINE_BYTES + 1);
+        let apps = format!(
+            "ALF: total number of apps = 1\n1 :  /Applications/A.app\n{long}\n     ( Allow incoming connections )\n"
+        );
+        assert!(parse_socketfilterfw_apps(&apps).is_empty());
+        // Exact count: no warning.
+        let apps = "ALF: total number of apps = 1\n1 :  /Applications/A.app\n     ( Allow incoming connections )\n";
+        let (rules, warnings) = parse_socketfilterfw_apps_detailed(apps);
+        assert_eq!(rules.len(), 1);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn macos_enabled_unknown_and_garbage_listapps_warns() {
+        // App firewall off + pf unknown: unknown, not off.
+        let snap = snapshot_from_macos(
+            Some("Firewall is disabled. (State = 0)"),
+            Some("total garbage"),
+            None,
+            None,
+            vec![],
+        );
+        assert_eq!(snap.status.enabled, None);
+        assert!(
+            snap.warnings.iter().any(|w| w.contains("ALF total")),
+            "garbage listapps must warn: {:?}",
+            snap.warnings
+        );
+        // App on + pf unknown is on; both off is off.
+        let snap = snapshot_from_macos(
+            Some("Firewall is enabled. (State = 1)"),
+            None,
+            None,
+            None,
+            vec![],
+        );
+        assert_eq!(snap.status.enabled, Some(true));
+        let snap = snapshot_from_macos(
+            Some("Firewall is disabled. (State = 0)"),
+            None,
+            None,
+            Some("Status: Disabled"),
+            vec![],
+        );
+        assert_eq!(snap.status.enabled, Some(false));
+    }
+
+    #[test]
+    fn pfctl_first_line_poisoning() {
+        assert_eq!(
+            parse_pfctl_info("\n\nStatus: Enabled for 1 days"),
+            Some(true)
+        );
+        let long = format!(
+            "Status: Enabled {}",
+            "x".repeat(crate::MAX_BACKEND_LINE_BYTES)
+        );
+        assert_eq!(parse_pfctl_info(&long), None, "oversized first line");
+        assert_eq!(parse_pfctl_info("Status: Enabled\tDebug: Urgent"), None);
+        assert_eq!(parse_pfctl_info(" Status: Enabled"), None);
+    }
+
+    #[test]
+    fn excerpt_and_netsh_path_validation() {
+        let evil = format!("a\nb\u{202e}{}", "x".repeat(1000));
+        let out = sanitize_excerpt(&evil, 200);
+        assert!(!out.contains('\n') && !out.contains('\u{202e}'));
+        assert!(out.len() < 260, "{}", out.len());
+        assert_eq!(
+            validated_netsh_path(Some(r"D:\Windows")),
+            r"D:\Windows\System32\netsh.exe"
+        );
+        for bad in [r"C:\evil", "netsh", r"C:\Windows\..\evil", ""] {
+            assert_eq!(
+                validated_netsh_path(Some(bad)),
+                r"C:\Windows\System32\netsh.exe",
+                "{bad:?}"
+            );
+        }
+        assert_eq!(validated_netsh_path(None), r"C:\Windows\System32\netsh.exe");
     }
 }
