@@ -50,8 +50,8 @@ pub use correlation::{
 };
 pub use i18n::{tr, Locale, Msg};
 pub use saved_views::{
-    default_views_path, delete_view, load_views, parse_views, save_views, serialize_views,
-    upsert_view, SavedView,
+    default_views_path, default_views_path_checked, delete_view, load_views, parse_views,
+    save_views, serialize_views, upsert_view, SavedView, MAX_VIEWS,
 };
 pub use tail::{TailBatch, TailWatcher};
 
@@ -173,8 +173,20 @@ impl LevelSet {
 /// (plain log files, dmesg). Conservative: explicit severity words
 /// only, so ordinary chatter stays Info.
 pub fn infer_level(message: &str) -> Level {
-    let m = message.to_ascii_lowercase();
-    let has = |words: &[&str]| words.iter().any(|w| m.contains(w));
+    // Bounded scan; single severity words match on word
+    // boundaries so "terror"/"fatality" mint no Error/Critical.
+    let bounded: String = message.chars().take(8192).collect();
+    let m = bounded.to_ascii_lowercase();
+    let has = |words: &[&str]| {
+        words.iter().any(|w| {
+            if w.contains(' ') || w.ends_with(':') {
+                m.contains(w)
+            } else {
+                m.split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|tok| tok == *w)
+            }
+        })
+    };
     if has(&[
         "kernel panic",
         "fatal",
@@ -294,12 +306,17 @@ impl Source {
 /// Is `name` on PATH (or an absolute path that exists)?
 #[cfg(target_os = "linux")]
 fn on_path(name: &str) -> bool {
-    if name.contains('/') {
-        return Path::new(name).exists();
-    }
-    std::env::var_os("PATH")
-        .map(|paths| std::env::split_paths(&paths).any(|d| d.join(name).exists()))
-        .unwrap_or(false)
+    // Probe exactly where execution looks (pinned PATH in
+    // run_bounded_cmd), requiring an executable regular file:
+    // ambient-PATH/cwd/directory hits showed available but
+    // could never run.
+    use std::os::unix::fs::PermissionsExt as _;
+    ["/usr/sbin", "/usr/bin", "/sbin", "/bin"].iter().any(|d| {
+        let p = Path::new(d).join(name);
+        std::fs::metadata(&p)
+            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    })
 }
 
 /// Discover the log sources this machine actually offers.
@@ -505,18 +522,48 @@ pub fn validate_source(source: &Source) -> Result<(), String> {
         if path.is_empty() || !Path::new(path).is_absolute() || source.detail != path {
             return Err(bad("file id/detail mismatch or non-absolute path"));
         }
+        // Kernel pseudo-filesystems are not log files:
+        // file:/proc/self/environ presented secrets as a log.
+        let first = Path::new(path)
+            .components()
+            .nth(1)
+            .and_then(|c| c.as_os_str().to_str());
+        if matches!(first, Some("proc" | "dev" | "sys")) {
+            return Err(bad("file source under a kernel pseudo-filesystem"));
+        }
         Ok(())
     };
+    // Fixed kinds pin label+detail too: a journal source
+    // claiming detail=/var/log/auth.log is display spoofing.
     match source.kind {
-        SourceKind::Journal if source.id == "journal" => Ok(()),
-        SourceKind::Dmesg if source.id == "dmesg" => Ok(()),
-        SourceKind::Sample if source.id == "sample" => Ok(()),
-        SourceKind::MacUnifiedLog if source.id == "mac:unified" => Ok(()),
-        SourceKind::WindowsEventLog => match source.id.strip_prefix("win:") {
-            Some("Application" | "System" | "Security") => Ok(()),
-            // Malformed channel id refuses; never System fallback.
-            _ => Err(bad("unknown Windows event channel in id")),
-        },
+        SourceKind::Journal if source.id == "journal" && source.detail == "journalctl -o json" => {
+            Ok(())
+        }
+        SourceKind::Dmesg
+            if source.id == "dmesg" && source.detail == "dmesg (may need permission)" =>
+        {
+            Ok(())
+        }
+        SourceKind::Sample
+            if source.id == "sample" && source.detail == "preview only, not this machine" =>
+        {
+            Ok(())
+        }
+        SourceKind::MacUnifiedLog
+            if source.id == "mac:unified"
+                && source.detail == "log show --style ndjson --last 10m" =>
+        {
+            Ok(())
+        }
+        SourceKind::WindowsEventLog
+            if source.detail == "Windows Event Log channel (wevtapi EvtQuery)" =>
+        {
+            match source.id.strip_prefix("win:") {
+                Some("Application" | "System" | "Security") => Ok(()),
+                // Malformed channel id refuses; never System fallback.
+                _ => Err(bad("unknown Windows event channel in id")),
+            }
+        }
         SourceKind::LogFile => file_path("file:"),
         SourceKind::CrabbyLog => {
             if source.id == "crabby:none" {
@@ -561,7 +608,9 @@ pub fn load_source(source: &Source, limit: usize) -> Result<Vec<Event>, String> 
             sanitize_terminal_text(&source.note, 512)
         });
     }
-    let limit = limit.clamp(1, 20_000);
+    if limit == 0 || limit > 20_000 {
+        return Err(format!("invalid load limit {limit} (1..=20000)"));
+    }
     match source.kind {
         SourceKind::Journal => load_journal(limit),
         SourceKind::Dmesg => load_dmesg(limit),
@@ -569,10 +618,18 @@ pub fn load_source(source: &Source, limit: usize) -> Result<Vec<Event>, String> 
             let path = source.id.strip_prefix("file:").unwrap_or_default();
             load_log_file(Path::new(path), &source.id, limit)
         }
-        SourceKind::Sample => Ok(sample_events()),
+        SourceKind::Sample => {
+            let mut events = sample_events();
+            if events.len() > limit {
+                events.drain(..events.len() - limit);
+            }
+            Ok(events)
+        }
         SourceKind::CrabbyLog => {
             let path = source.id.strip_prefix("crabby:").unwrap_or_default();
-            load_log_file(Path::new(path), &source.id, limit)
+            // Crabby discovery legitimately lists symlinks to
+            // regular log files; plain file: sources do not.
+            load_log_file_inner(Path::new(path), &source.id, limit, true)
         }
         SourceKind::WindowsEventLog => {
             #[cfg(windows)]
@@ -641,7 +698,7 @@ fn load_journal(limit: usize) -> Result<Vec<Event>, String> {
         "journalctl",
         &["-o", "json", "-n", &n, "--no-pager", "--quiet"],
     )?;
-    Ok(parse_journal_json(&text, "journal"))
+    Ok(parse_journal_json_capped(&text, "journal", limit))
 }
 
 fn is_unknown_option_error(err: &str) -> bool {
@@ -662,15 +719,32 @@ fn load_dmesg(limit: usize) -> Result<Vec<Event>, String> {
         Err(e) if is_unknown_option_error(&e) => run_capture("dmesg", &[])?,
         Err(e) => return Err(e),
     };
-    let mut events = parse_dmesg(&text, "dmesg");
-    if events.len() > limit {
-        events.drain(..events.len() - limit);
-    }
-    Ok(events)
+    Ok(parse_dmesg_capped(&text, "dmesg", limit))
 }
 
 /// Read the tail of a log file (last ~2 MiB) and parse its lines.
 pub fn load_log_file(path: &Path, source_id: &str, limit: usize) -> Result<Vec<Event>, String> {
+    load_log_file_inner(path, source_id, limit, false)
+}
+
+fn load_log_file_inner(
+    path: &Path,
+    source_id: &str,
+    limit: usize,
+    allow_symlink: bool,
+) -> Result<Vec<Event>, String> {
+    if limit == 0 || limit > 20_000 {
+        return Err(format!("invalid load limit {limit} (1..=20000)"));
+    }
+    // Kernel pseudo-filesystems are never log files.
+    if matches!(
+        path.components()
+            .nth(1)
+            .and_then(|c| c.as_os_str().to_str()),
+        Some("proc" | "dev" | "sys")
+    ) {
+        return Err("refusing log file under a kernel pseudo-filesystem".into());
+    }
     use std::io::{Read, Seek, SeekFrom};
     let meta = std::fs::metadata(path).map_err(|e| {
         format!(
@@ -696,8 +770,20 @@ pub fn load_log_file(path: &Path, source_id: &str, limit: usize) -> Result<Vec<E
         let nonblock = 0o4000;
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let nonblock = 0x0004;
-        opts.custom_flags(nonblock);
+        // O_NOFOLLOW unless this is a Crabby-discovered symlink:
+        // a discovered regular log swapped for a symlink must
+        // not redirect the load to another file.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let nofollow = 0o400000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let nofollow = 0x0100;
+        opts.custom_flags(if allow_symlink {
+            nonblock
+        } else {
+            nonblock | nofollow
+        });
     }
+    let _ = allow_symlink;
     let mut f = opts.open(path).map_err(|e| {
         format!(
             "cannot open {}: {e}",
@@ -738,15 +824,13 @@ pub fn load_log_file(path: &Path, source_id: &str, limit: usize) -> Result<Vec<E
     let text = String::from_utf8_lossy(&buf);
     // If we seeked into the middle, drop the partial first line.
     let text: &str = if len > TAIL {
-        text.split_once('\n').map(|(_, rest)| rest).unwrap_or(&text)
+        // No newline in the tail: the whole tail is one partial
+        // line, not a complete event.
+        text.split_once('\n').map(|(_, rest)| rest).unwrap_or("")
     } else {
         &text
     };
-    let mut events = parse_log_text(text, source_id);
-    if events.len() > limit {
-        events.drain(..events.len() - limit);
-    }
-    Ok(events)
+    Ok(parse_log_text_capped(text, source_id, limit))
 }
 
 // ---------- time formatting (no date crate) ----------
@@ -833,6 +917,11 @@ pub(crate) fn canonical_pid(s: &str) -> Option<u32> {
 /// numbers, and byte-array values (journald encodes non-UTF-8
 /// MESSAGE fields as arrays of byte values).
 fn json_field<'a>(line: &'a str, key: &str) -> Option<JsonValue<'a>> {
+    // Caps before the O(keys^2) duplicate scan: one huge line
+    // with 500k tiny keys burned CPU/memory ~10x per record.
+    if line.len() > 1024 * 1024 {
+        return None;
+    }
     // Structural top-level scan: only real object keys count. A
     // `"key":` spelled inside a string value or a nested object
     // mints nothing, and a duplicate top-level key poisons the
@@ -919,6 +1008,9 @@ fn json_field<'a>(line: &'a str, key: &str) -> Option<JsonValue<'a>> {
         let (decoded_key, _) = parse_json_string(&key_body[..key_len - 1]);
         // Duplicate keys anywhere poison the record, not just a
         // duplicate of the field being read.
+        if seen_keys.len() >= 256 || decoded_key.len() > 256 {
+            return None;
+        }
         if seen_keys.contains(&decoded_key) {
             return None;
         }
@@ -1261,10 +1353,17 @@ pub(crate) fn sanitize_log_text(text: &str, max_chars: usize) -> String {
 
 /// Parse `journalctl -o json` output (one JSON object per line).
 pub fn parse_journal_json(text: &str, source_id: &str) -> Vec<Event> {
+    parse_journal_json_capped(text, source_id, 200_000)
+}
+
+/// Capped form retaining only the last `limit` events: tiny-line
+/// amplification minted ~1M Events before a post-parse drain.
+fn parse_journal_json_capped(text: &str, source_id: &str, limit: usize) -> Vec<Event> {
     // Epoch clamp shared by display time and sort_key so the two
     // can never disagree (9999-12-31 23:59:59 UTC).
     const MAX_EPOCH_SECS: i64 = 253_402_300_799;
-    let mut out = Vec::new();
+    let mut out: std::collections::VecDeque<Event> = std::collections::VecDeque::new();
+    let mut seq: u64 = 0;
     // split, not lines(): lines() would strip a CR and repair
     // CRLF into canonical ndjson.
     for line in text.split('\n') {
@@ -1326,9 +1425,10 @@ pub fn parse_journal_json(text: &str, source_id: &str) -> Vec<Event> {
             .or_else(|| json_numeric_field(line, "SYSLOG_PID"))
             .filter(|v| canonical_num(v, false))
             .and_then(|v| v.parse().ok());
-        let id = out.len() as u64;
+        let id = seq;
+        seq += 1;
         let epoch_secs = (micros / 1_000_000).clamp(0, MAX_EPOCH_SECS);
-        out.push(Event {
+        out.push_back(Event {
             id,
             time: if micros > 0 {
                 format_epoch_utc(epoch_secs)
@@ -1343,8 +1443,11 @@ pub fn parse_journal_json(text: &str, source_id: &str) -> Vec<Event> {
             message: sanitize_log_text(&format!("{markers}{message}"), MAX_EVENT_MESSAGE_CHARS),
             raw: sanitize_log_text(line, MAX_EVENT_RAW_CHARS),
         });
+        while out.len() > limit {
+            out.pop_front();
+        }
     }
-    out
+    out.into_iter().collect()
 }
 
 /// Parse one syslog-ish line. Recognises:
@@ -1568,23 +1671,36 @@ fn split_provider(rest: &str) -> (String, Option<u32>, String) {
 
 /// Parse a whole plain-text log (syslog lines and anything else).
 pub fn parse_log_text(text: &str, source_id: &str) -> Vec<Event> {
-    text.lines()
-        .filter(|l| !l.trim().is_empty())
-        .enumerate()
-        .map(|(i, l)| parse_syslog_line(l, source_id, i as u64))
-        .collect()
+    parse_log_text_capped(text, source_id, 200_000)
+}
+
+fn parse_log_text_capped(text: &str, source_id: &str, limit: usize) -> Vec<Event> {
+    let mut out: std::collections::VecDeque<Event> = std::collections::VecDeque::new();
+    for (i, l) in text.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+        out.push_back(parse_syslog_line(l, source_id, i as u64));
+        while out.len() > limit {
+            out.pop_front();
+        }
+    }
+    out.into_iter().collect()
 }
 
 /// Parse `dmesg` output: `[ 123.456789] message` (seconds since
 /// boot) or `dmesg -T` style `[Tue Dec 15 21:33:33 2026] message`.
 pub fn parse_dmesg(text: &str, source_id: &str) -> Vec<Event> {
-    let mut out = Vec::new();
+    parse_dmesg_capped(text, source_id, 200_000)
+}
+
+fn parse_dmesg_capped(text: &str, source_id: &str, limit: usize) -> Vec<Event> {
+    let mut out: std::collections::VecDeque<Event> = std::collections::VecDeque::new();
+    let mut seq: u64 = 0;
     for line in text.lines() {
         let line = line.trim_end();
         if line.trim().is_empty() {
             continue;
         }
-        let id = out.len() as u64;
+        let id = seq;
+        seq += 1;
         let (time, sort_key, message) = if let Some(rest) = line.strip_prefix('[') {
             match rest.split_once(']') {
                 Some((stamp, msg)) => {
@@ -1615,7 +1731,7 @@ pub fn parse_dmesg(text: &str, source_id: &str) -> Vec<Event> {
         } else {
             (String::new(), id as i64, line.trim().to_string())
         };
-        out.push(Event {
+        out.push_back(Event {
             id,
             time,
             sort_key,
@@ -1626,8 +1742,11 @@ pub fn parse_dmesg(text: &str, source_id: &str) -> Vec<Event> {
             message: sanitize_log_text(&message, MAX_EVENT_MESSAGE_CHARS),
             raw: sanitize_log_text(line, MAX_EVENT_RAW_CHARS),
         });
+        while out.len() > limit {
+            out.pop_front();
+        }
     }
-    out
+    out.into_iter().collect()
 }
 
 // ---------- filter / query ----------
@@ -1676,6 +1795,14 @@ impl Filter {
                 return false;
             }
         }
+        let terms: Vec<String> = self
+            .query
+            .split_whitespace()
+            .map(|t| t.to_ascii_lowercase())
+            .collect();
+        if terms.is_empty() {
+            return true;
+        }
         let hay = format!(
             "{} {} {} {}",
             e.message,
@@ -1684,9 +1811,7 @@ impl Filter {
             e.level.label()
         )
         .to_ascii_lowercase();
-        self.query
-            .split_whitespace()
-            .all(|term| hay.contains(&term.to_ascii_lowercase()))
+        terms.iter().all(|term| hay.contains(term))
     }
 }
 
@@ -1787,8 +1912,10 @@ fn csv_escape(s_in: &str) -> String {
 }
 
 fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    for c in s.chars() {
+    // Field cap like CSV/text: a hand-built 100MB message must
+    // not export to a 100MB+ JSON string.
+    let mut out = String::with_capacity(s.len().min(MAX_EVENT_MESSAGE_CHARS) + 2);
+    for c in s.chars().take(MAX_EVENT_MESSAGE_CHARS) {
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
@@ -1921,24 +2048,11 @@ pub fn request_clear_system_logs(source: &Source, confirmed: bool) -> Result<(),
 /// blocks is an error, not a partial list — otherwise the next
 /// save would silently drop those blocks from the file.
 pub fn load_views_strict(path: &Path) -> Result<Vec<SavedView>, String> {
-    let views = load_views(path)?;
-    if path.exists() {
-        let text = read_bounded_text(path, 256 * 1024).ok_or_else(|| {
-            format!(
-                "cannot read saved views {}",
-                sanitize_terminal_text(&path.display().to_string(), 512)
-            )
-        })?;
-        let (parsed, skipped) = parse_views(&text);
-        if skipped > 0 || parsed != views {
-            return Err(format!(
-                "saved views {} contains {skipped} malformed block(s); \
-                 refusing to list or overwrite it",
-                sanitize_terminal_text(&path.display().to_string(), 512)
-            ));
-        }
-    }
-    Ok(views)
+    // Single read: load_views already refuses malformed/foreign
+    // files whole. The old second read raced deletion (stale
+    // views returned as strict-OK) and silently truncated at
+    // the cap, hiding a malformed tail.
+    load_views(path)
 }
 
 /// Anti-clobber check before persisting views: the file on disk
@@ -2020,12 +2134,15 @@ pub struct AgentApi {
     events: Vec<Event>,
     views: Vec<SavedView>,
     views_binding: ViewsBinding,
+    /// Source the loaded events actually came from, so
+    /// describe/clear cannot be relabelled to another source.
+    loaded_source: Option<String>,
 }
 
 impl AgentApi {
     pub fn new(granted: Vec<Permission>) -> Self {
-        let (views, views_binding) = match default_views_path() {
-            Some(path) => match load_views_strict(&path) {
+        let (views, views_binding) = match default_views_path_checked() {
+            Ok(Some(path)) => match load_views_strict(&path) {
                 Ok(views) => (views, ViewsBinding::Bound(path)),
                 // Load failure is surfaced (list/save/delete/
                 // apply refuse with this error) and blocks any
@@ -2038,12 +2155,19 @@ impl AgentApi {
                     )),
                 ),
             },
-            None => (
+            Ok(None) => (
                 Vec::new(),
                 ViewsBinding::Unavailable(
                     "no saved-views config directory could be resolved;                      refusing to list or save views"
                         .into(),
                 ),
+            ),
+            Err(e) => (
+                Vec::new(),
+                ViewsBinding::Unavailable(format!(
+                    "{}; refusing to list or overwrite them",
+                    sanitize_terminal_text(&e, 512)
+                )),
             ),
         };
         let mut api = AgentApi {
@@ -2055,6 +2179,7 @@ impl AgentApi {
             events: Vec::new(),
             views,
             views_binding,
+            loaded_source: None,
         };
         if let ViewsBinding::Unavailable(e) = &api.views_binding {
             let detail = format!("saved views unavailable ({} chars)", e.len());
@@ -2076,6 +2201,7 @@ impl AgentApi {
             events,
             views: Vec::new(),
             views_binding: ViewsBinding::UnboundInjected,
+            loaded_source: None,
         }
     }
 
@@ -2103,8 +2229,33 @@ impl AgentApi {
     }
 
     fn check_filter(&mut self, action: &str, filter: &Filter) -> Result<(), String> {
-        if filter.query.len() > MAX_QUERY_LEN {
-            let msg = format!("query exceeds {MAX_QUERY_LEN} bytes");
+        let bad = if filter.query.len() > MAX_QUERY_LEN {
+            Some(format!("query exceeds {MAX_QUERY_LEN} bytes"))
+        } else if filter
+            .from_key
+            .zip(filter.to_key)
+            .is_some_and(|(from, to)| from > to)
+        {
+            Some("filter time window is inverted (from after to)".into())
+        } else if filter
+            .provider
+            .as_deref()
+            .is_some_and(|p| p.trim().is_empty())
+        {
+            Some("filter provider must not be empty".into())
+        } else if filter.source.as_deref().is_some_and(|src| {
+            !self.sources.iter().any(|s| s.id == src) && self.loaded_source.as_deref() != Some(src)
+        }) {
+            // Typo'd source silently returning zero events is a
+            // wrong-target answer, not an empty result.
+            Some(format!(
+                "unknown filter source (id_len={})",
+                filter.source.as_deref().map_or(0, str::len)
+            ))
+        } else {
+            None
+        };
+        if let Some(msg) = bad {
             self.record(action, msg.clone(), false);
             return Err(msg);
         }
@@ -2137,17 +2288,19 @@ impl AgentApi {
         // next_seq is stored separately so seq stays monotonic
         // after the retention cap drops older entries.
         let seq = self.next_seq;
-        self.next_seq += 1;
+        self.next_seq = self.next_seq.saturating_add(1);
         self.audit.push(AuditEntry {
             seq,
             action: cap_audit_field(action),
             detail: cap_audit_field(&detail),
             allowed,
         });
-        if self.audit.len() > AUDIT_CAP {
-            let excess = self.audit.len() - AUDIT_CAP;
-            self.audit.drain(..excess);
-            self.audit_dropped += excess as u64;
+        while self.audit.len() > AUDIT_CAP {
+            // Failure-first eviction: a denial flood must not
+            // evict the success evidence before it.
+            let idx = self.audit.iter().position(|a| a.allowed).unwrap_or(0);
+            self.audit.remove(idx);
+            self.audit_dropped = self.audit_dropped.saturating_add(1);
         }
     }
     /// Older audit entries dropped by the retention cap.
@@ -2175,6 +2328,14 @@ impl AgentApi {
         if let Err(e) = validate_source_ids(&self.sources) {
             self.record("list_sources", "duplicate source ids".into(), false);
             return Err(e);
+        }
+        // Injected sources are validated too: a control/secret-
+        // bearing id must not reach display/agent sinks raw.
+        for src in &self.sources {
+            if let Err(e) = validate_source(src) {
+                self.record("list_sources", "invalid source".into(), false);
+                return Err(e);
+            }
         }
         self.record(
             "list_sources",
@@ -2204,7 +2365,12 @@ impl AgentApi {
             Ok(events) => {
                 let n = events.len();
                 self.events = events;
-                self.record("load", format!("loaded {n} events"), true);
+                self.loaded_source = Some(source_id.to_string());
+                self.record(
+                    "load",
+                    format!("loaded {n} events source_len={}", source_id.len()),
+                    true,
+                );
                 Ok(n)
             }
             Err(e) => {
@@ -2217,10 +2383,15 @@ impl AgentApi {
 
     pub fn query(&mut self, filter: &Filter, limit: usize) -> Result<Vec<Event>, String> {
         self.require(Permission::ReadLogs, "query")?;
+        if limit == 0 || limit > 20_000 {
+            let msg = format!("invalid query limit {limit} (1..=20000)");
+            self.record("query", msg.clone(), false);
+            return Err(msg);
+        }
         self.check_filter("query", filter)?;
         let out: Vec<Event> = query_events(&self.events, filter)
             .into_iter()
-            .take(limit.clamp(1, 20_000))
+            .take(limit)
             .cloned()
             .collect();
         // Audit the shape, not the text: a query can itself contain
@@ -2271,6 +2442,7 @@ impl AgentApi {
         self.require(Permission::ClearView, "clear_view")?;
         match clear_view(&mut self.events, confirmed) {
             Ok(n) => {
+                self.loaded_source = None;
                 self.record("clear_view", format!("cleared {n} events from view"), true);
                 Ok(n)
             }
@@ -2376,7 +2548,18 @@ impl AgentApi {
     /// Unbound (`with_data`) and load-failed APIs refuse, so
     /// injected/empty state can never clobber the views file.
     pub fn save_view(&mut self, view: SavedView) -> Result<(), String> {
+        // Mutation also requires ReadLogs: a clear-only agent
+        // must not blindly overwrite persisted views.
+        self.require(Permission::ReadLogs, "save_view")?;
         self.require(Permission::ClearView, "save_view")?;
+        self.check_filter("save_view", &view.filter)?;
+        for src in [&view.source, &view.filter.source].into_iter().flatten() {
+            if !self.sources.iter().any(|s| &s.id == src) {
+                let msg = format!("saved view names unknown source (id_len={})", src.len());
+                self.record("save_view", msg.clone(), false);
+                return Err(msg);
+            }
+        }
         let path = self.bound_views_path("save_view")?;
         // View names can be query text (GUI names views after the
         // search, which may contain the secret searched for):
@@ -2410,6 +2593,7 @@ impl AgentApi {
     /// viewer-state mutation permission and binding rules as
     /// `save_view`.
     pub fn delete_view(&mut self, name: &str) -> Result<bool, String> {
+        self.require(Permission::ReadLogs, "delete_view")?;
         self.require(Permission::ClearView, "delete_view")?;
         let path = self.bound_views_path("delete_view")?;
         let prior = self.views.clone();
@@ -2443,19 +2627,39 @@ impl AgentApi {
             self.record("apply_view", "views unavailable".into(), false);
             return Err(e);
         }
-        let view = self
+        let mut matches = self
             .views
             .iter()
-            .find(|v| v.name.eq_ignore_ascii_case(name.trim()))
-            .cloned()
-            .ok_or_else(|| {
+            .filter(|v| v.name.eq_ignore_ascii_case(name.trim()));
+        let view = match (matches.next(), matches.next()) {
+            (Some(v), None) => v.clone(),
+            (Some(_), Some(_)) => {
+                let msg = format!(
+                    "ambiguous saved view name (name_len={}); refusing first-match",
+                    name.len()
+                );
+                self.record("apply_view", msg.clone(), false);
+                return Err(msg);
+            }
+            _ => {
                 let msg = format!("unknown saved view (name_len={})", name.len());
                 self.record("apply_view", msg.clone(), false);
-                msg
-            })?;
+                return Err(msg);
+            }
+        };
+        for src in [&view.source, &view.filter.source].into_iter().flatten() {
+            if !self.sources.iter().any(|s| &s.id == src) {
+                let msg = format!("saved view names unknown source (id_len={})", src.len());
+                self.record("apply_view", msg.clone(), false);
+                return Err(msg);
+            }
+        }
         if let Some(src) = &view.source {
             if self.sources.iter().any(|s| &s.id == src) {
-                self.load(src, limit)?;
+                if let Err(e) = self.load(src, limit) {
+                    self.record("apply_view", "source load failed".into(), false);
+                    return Err(e);
+                }
             } else {
                 // Never silently apply over the previous source's
                 // stale events and report success.
@@ -2480,6 +2684,16 @@ impl AgentApi {
             let msg = format!("unknown current source (id_len={})", current_source.len());
             self.record("describe", msg.clone(), false);
             return Err(msg);
+        }
+        // Binding: loaded events must not be described as a
+        // different source than the one they came from.
+        if let Some(loaded) = &self.loaded_source {
+            if !current_source.is_empty() && current_source != loaded {
+                let msg =
+                    "current source does not match loaded events; refusing to relabel".to_string();
+                self.record("describe", msg.clone(), false);
+                return Err(msg);
+            }
         }
         let visible = query_events(&self.events, filter);
         let counts = level_counts(&self.events);
@@ -2851,15 +3065,50 @@ fn validate_png_bytes(png: &[u8]) -> Result<(), String> {
     if png.is_empty() {
         return Err("refusing to write empty render PNG".into());
     }
+    if png.len() > 64 * 1024 * 1024 {
+        return Err("refusing oversized render PNG".into());
+    }
     if png.len() < 33 || png[..8] != [137, 80, 78, 71, 13, 10, 26, 10] || &png[12..16] != b"IHDR" {
         return Err("refusing to write non-PNG render output".into());
     }
     let width = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
     let height = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
-    if width == 0 || height == 0 {
-        return Err("refusing render PNG with zero dimensions".into());
+    if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
+        return Err("refusing render PNG with implausible dimensions".into());
     }
-    Ok(())
+    if width as u64 * height as u64 > 64 * 1024 * 1024 {
+        return Err("refusing render PNG with implausible pixel count".into());
+    }
+    // Walk chunks with CRC verification; require IDAT and an
+    // exact IEND terminator (no trailing decoder-bomb data).
+    let mut at = 8usize;
+    let mut seen_idat = false;
+    loop {
+        if at + 12 > png.len() {
+            return Err("refusing truncated render PNG".into());
+        }
+        let len = u32::from_be_bytes([png[at], png[at + 1], png[at + 2], png[at + 3]]) as usize;
+        let kind = &png[at + 4..at + 8];
+        let end = at
+            .checked_add(12)
+            .and_then(|v| v.checked_add(len))
+            .filter(|&v| v <= png.len())
+            .ok_or("refusing truncated render PNG")?;
+        let stored = u32::from_be_bytes([png[end - 4], png[end - 3], png[end - 2], png[end - 1]]);
+        if crc32(&png[at + 4..end - 4]) != stored {
+            return Err("refusing render PNG with bad chunk CRC".into());
+        }
+        if kind == b"IDAT" {
+            seen_idat = true;
+        }
+        at = end;
+        if kind == b"IEND" {
+            if at != png.len() || !seen_idat {
+                return Err("refusing render PNG with trailing data or no IDAT".into());
+            }
+            return Ok(());
+        }
+    }
 }
 
 /// Write a render PNG through the destination guard; errors,
@@ -3052,7 +3301,8 @@ fn drain_capped<R: std::io::Read + Send + 'static>(
     mut pipe: R,
     cap: usize,
     cap_exceeded: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
+) -> std::sync::mpsc::Receiver<(Vec<u8>, bool)> {
+    let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut kept = Vec::new();
         let mut truncated = false;
@@ -3079,8 +3329,9 @@ fn drain_capped<R: std::io::Read + Send + 'static>(
                 Err(_) => break,
             }
         }
-        (kept, truncated)
-    })
+        let _ = tx.send((kept, truncated));
+    });
+    rx
 }
 
 /// Run a tool with pinned PATH, cleared environment (small allowlist
@@ -3157,8 +3408,19 @@ pub(crate) fn run_bounded_cmd<S: AsRef<std::ffi::OsStr>>(
             }
         }
     };
-    let (stdout, t1) = out_thread.and_then(|t| t.join().ok()).unwrap_or_default();
-    let (stderr, t2) = err_thread.and_then(|t| t.join().ok()).unwrap_or_default();
+    // Join with a timeout: a pipe-holding grandchild keeps the
+    // pipes open after the child exits/is killed, and an
+    // unbounded join hung forever. On timeout the output is
+    // marked truncated (callers refuse partial output) and the
+    // drain thread is detached.
+    let collect = |rx: Option<std::sync::mpsc::Receiver<(Vec<u8>, bool)>>| match rx {
+        Some(rx) => rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap_or_else(|_| (Vec::new(), true)),
+        None => (Vec::new(), false),
+    };
+    let (stdout, t1) = collect(out_thread);
+    let (stderr, t2) = collect(err_thread);
     Ok(BoundedOutput {
         stdout,
         stderr,
@@ -3500,6 +3762,17 @@ pub fn parse_args<I: Iterator<Item = String>>(it: I) -> Result<Args, String> {
             }
         }
     }
+    if a.sample {
+        // Sample isolation: a saved view or explicit source
+        // would load real logs into a demo render/export.
+        for flag in ["--view", "--source"] {
+            if has(flag) {
+                return Err(format!(
+                    "{flag} cannot be combined with --sample (sample data only)"
+                ));
+            }
+        }
+    }
     if a.view.is_some() {
         // A saved view defines source+filter; combining it with
         // explicit overrides is ambiguous, never silently merged.
@@ -3591,10 +3864,19 @@ fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
     out.extend_from_slice(kind);
     out.extend_from_slice(data);
-    let mut crc_data = Vec::with_capacity(4 + data.len());
-    crc_data.extend_from_slice(kind);
-    crc_data.extend_from_slice(data);
-    out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+    // CRC over kind+data without copying the chunk.
+    let mut crc = 0xffff_ffffu32;
+    for &b in kind.iter().chain(data.iter()) {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    out.extend_from_slice(&(!crc).to_be_bytes());
 }
 
 /// Encode an ARGB framebuffer (`0xAARRGGBB`) as an RGB PNG using
@@ -3615,7 +3897,12 @@ pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
     ) else {
         return Vec::new();
     };
-    if raw_len > 256 * 1024 * 1024 {
+    // Exact pixel slice: short slices were silently padded
+    // with invented black pixels.
+    if pixels.len() != w.checked_mul(h).unwrap_or(usize::MAX) {
+        return Vec::new();
+    }
+    if raw_len > 64 * 1024 * 1024 {
         return Vec::new();
     }
     let mut raw = Vec::with_capacity(raw_len);
@@ -3952,7 +4239,7 @@ mod tests {
             "win:System",
             "System log",
             SourceKind::WindowsEventLog,
-            "channel",
+            "Windows Event Log channel (wevtapi EvtQuery)",
         );
         s.available = false;
         s.note = "Stub: needs wevtapi".into();
@@ -4675,5 +4962,223 @@ mod audit_resume1_tests {
         let out = sanitize_terminal_text("a\u{1b}[2Jb\r\nc\u{202e}d\u{85}e", 100);
         assert_eq!(out, "a[2Jbcde");
         assert_eq!(sanitize_terminal_text("abcdef", 3), "abc");
+    }
+}
+
+#[cfg(test)]
+mod event4_tests {
+    use super::*;
+
+    fn ev(id: u64, provider: &str, message: &str) -> Event {
+        Event {
+            id,
+            time: String::new(),
+            sort_key: 1_700_000_000,
+            level: Level::Error,
+            source: "sample".into(),
+            provider: provider.into(),
+            pid: None,
+            message: message.into(),
+            raw: message.into(),
+        }
+    }
+
+    #[test]
+    fn infer_level_word_boundaries() {
+        assert_eq!(infer_level("terror in the fatality report"), Level::Info);
+        assert_eq!(infer_level("disk error: failed"), Level::Error);
+        assert_eq!(infer_level("fatal crash"), Level::Critical);
+    }
+
+    #[test]
+    fn load_limit_and_sample_limit_are_honest() {
+        let src = sample_source();
+        assert!(load_source(&src, 0).is_err());
+        assert!(load_source(&src, 20_001).is_err());
+        assert_eq!(load_source(&src, 2).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn validate_source_rejects_proc_and_detail_spoof() {
+        let proc_src = Source::new(
+            "file:/proc/self/environ",
+            "x",
+            SourceKind::LogFile,
+            "/proc/self/environ",
+        );
+        assert!(validate_source(&proc_src).is_err());
+        let spoof = Source::new("journal", "x", SourceKind::Journal, "/var/log/auth.log");
+        assert!(validate_source(&spoof).is_err());
+        assert!(validate_source(&sample_source()).is_ok());
+    }
+
+    #[test]
+    fn sample_cannot_combine_with_view_or_source() {
+        let args = |v: &[&str]| parse_args(v.iter().map(|s| s.to_string()));
+        assert!(args(&["--sample", "--view", "v"]).is_err());
+        assert!(args(&["--sample", "--source", "journal"]).is_err());
+        assert!(args(&["--sample"]).is_ok());
+    }
+
+    #[test]
+    fn agent_describe_relabel_and_view_mutation_permissions() {
+        let other = Source::new(
+            "dmesg",
+            "Kernel",
+            SourceKind::Dmesg,
+            "dmesg (may need permission)",
+        );
+        let mut api = AgentApi::with_data(
+            vec![Permission::ReadLogs, Permission::ClearView],
+            vec![sample_source(), other],
+            Vec::new(),
+        );
+        api.load("sample", 5).unwrap();
+        assert!(api.describe(&Filter::default(), "dmesg").is_err());
+        assert!(api.describe(&Filter::default(), "sample").is_ok());
+        // ClearView alone cannot mutate persisted views.
+        let mut clear_only = AgentApi::with_data(
+            vec![Permission::ClearView],
+            vec![sample_source()],
+            Vec::new(),
+        );
+        let view = SavedView::new("v", None, Filter::default(), EventSort::Newest).unwrap();
+        assert!(clear_only.save_view(view.clone()).is_err());
+        assert!(clear_only.delete_view("v").is_err());
+        // Unknown filter source refused.
+        let mut f = Filter::default();
+        f.source = Some("nope".into());
+        assert!(api.query(&f, 10).is_err());
+        assert!(api.query(&Filter::default(), 0).is_err());
+    }
+
+    #[test]
+    fn png_exact_pixels_and_crc_walk() {
+        assert!(encode_png_argb(&[0xff00_0000], 2, 2).is_empty());
+        let png = encode_png_argb(&[0xff11_2233; 4], 2, 2);
+        assert!(validate_png_bytes(&png).is_ok());
+        let mut bad = png.clone();
+        let n = bad.len();
+        bad[n - 13] ^= 0xff; // inside IDAT data/CRC region
+        assert!(validate_png_bytes(&bad).is_err());
+        let mut trailing = png;
+        trailing.push(0);
+        assert!(validate_png_bytes(&trailing).is_err());
+    }
+
+    #[test]
+    fn fingerprint_redaction_leak_table() {
+        for (msg, secret) in [
+            ("{\n \"password\":\n \"hunter2secret\"}", "hunter2secret"),
+            (
+                "Cookie: session=aaa; other=defsecretvalue",
+                "defsecretvalue",
+            ),
+            (
+                "Authorization: Basic dXNlcjpwYXNzd29yZA==",
+                "dXNlcjpwYXNzd29yZA",
+            ),
+            ("login passcode=99887766 done", "99887766"),
+            ("callback sig=abcdef123456 done", "abcdef123456"),
+            (
+                "token abcdefghijklmnopqrstuvwxyzabcd end",
+                "abcdefghijklmnopqrstuvwxyzabcd",
+            ),
+        ] {
+            let fp = fingerprint(msg);
+            assert!(!fp.contains(secret), "{msg:?} -> {fp:?}");
+        }
+        // Lowercase prose is not a credential scheme.
+        assert!(fingerprint("basic authentication failed").contains("basic"));
+        let long = format!("ok{}more", " ".repeat(20_000));
+        assert!(fingerprint(&long).contains("<truncated>"));
+    }
+
+    #[test]
+    fn provider_identity_does_not_merge_distinct() {
+        let events = vec![
+            ev(1, "", "boom"),
+            ev(2, "(unknown)", "boom"),
+            ev(3, "(no provider)", "boom"),
+        ];
+        let rollup = provider_rollup(&events);
+        assert_eq!(rollup.len(), 3, "{rollup:?}");
+        // Long providers differing past the cap stay distinct.
+        let a = format!("{}a", "p".repeat(300));
+        let b = format!("{}b", "p".repeat(300));
+        let rollup = provider_rollup(&[ev(1, &a, "x"), ev(2, &b, "x")]);
+        assert_eq!(rollup.len(), 2, "{rollup:?}");
+    }
+
+    #[test]
+    fn import_floods_refused() {
+        let json = format!("[\n{}", "\n".repeat(200_000));
+        assert!(retention::import_events_json(&json).is_err());
+        let csv = format!(
+            "time,level,source,provider,pid,message\n{}",
+            ",".repeat(900_000)
+        );
+        assert!(retention::import_events_csv(&csv).is_err());
+    }
+
+    #[test]
+    fn foreign_views_file_load_and_save_refused() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-ev-event4-foreign-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let path = dir.join("views.txt");
+        std::fs::write(&path, "my notes, not views\n").unwrap();
+        assert!(load_views(&path).is_err());
+        assert!(save_views(&path, &[]).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "my notes, not views\n"
+        );
+        // Unicode edge-whitespace / empty optional refused at construction.
+        assert!(SavedView::new("\u{a0}v", None, Filter::default(), EventSort::Newest).is_err());
+        let mut f = Filter::default();
+        f.provider = Some(String::new());
+        assert!(SavedView::new("v", None, f, EventSort::Newest).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_xml_attr_flood_and_data_fields() {
+        let attrs = (0..100).map(|i| format!(" a{i}=\"x\"")).collect::<String>();
+        let xml = format!("<Event><System><Provider Name=\"P\"{attrs}/></System></Event>");
+        assert!(parse_windows_event_xml(&xml, "win:System", 0).is_none());
+        let dup = "<Event><System><Provider Name=\"P\" Name=\"Q\"/></System></Event>";
+        assert_eq!(
+            parse_windows_event_xml(dup, "win:System", 0)
+                .unwrap()
+                .provider,
+            "Windows (unknown provider)"
+        );
+        let data = (0..30)
+            .map(|i| format!("<Data Name=\"f{i}\">v{i}</Data>"))
+            .collect::<String>();
+        let xml = format!(
+            "<Event><System><Provider Name=\"P\"/><EventID>1</EventID></System><EventData>{data}</EventData></Event>"
+        );
+        let e = parse_windows_event_xml(&xml, "win:System", 0).unwrap();
+        assert!(e.message.contains("more fields"), "{}", e.message);
+    }
+
+    #[test]
+    fn mac_ndjson_oversized_line_skipped() {
+        let big = format!(
+            "{{\"eventMessage\":\"{}\",\"messageType\":\"Error\"}}",
+            "x".repeat(1_100_000)
+        );
+        let ok = "{\"eventMessage\":\"hello\",\"messageType\":\"Error\"}";
+        let events = parse_mac_log_ndjson(&format!("{big}\n{ok}"), "mac:unified");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].message, "hello");
     }
 }

@@ -32,6 +32,12 @@ pub struct TailWatcher {
     /// a recreated file cannot launder a new owner/symlink).
     missing: bool,
     next_id: u64,
+    /// (dev,ino) of the symlink itself when the followed path
+    /// was a symlink at open (legitimate, e.g. /var/log/syslog).
+    /// A later symlink with a different identity — or any
+    /// symlink where the path was a plain file — is a swap and
+    /// is refused BEFORE opening, so the target is never read.
+    link_identity: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Default)]
@@ -70,6 +76,22 @@ fn open_follow(path: &Path) -> std::io::Result<std::fs::File> {
     opts.open(path)
 }
 
+fn link_identity(path: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_symlink() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        Some((0, 0))
+    }
+}
+
 fn identity_owner(meta: &std::fs::Metadata) -> (Option<(u64, u64)>, Option<u32>) {
     #[cfg(unix)]
     {
@@ -87,6 +109,7 @@ impl TailWatcher {
     /// Start following at end-of-file (only new lines), or from the
     /// start when `from_start` is set.
     pub fn open(path: &Path, source_id: &str, from_start: bool) -> Result<Self, String> {
+        let link_identity = link_identity(path);
         let f = open_follow(path).map_err(|e| format!("cannot follow {}: {e}", path.display()))?;
         let meta = f
             .metadata()
@@ -107,6 +130,7 @@ impl TailWatcher {
             partial: Vec::new(),
             missing: false,
             next_id: 1,
+            link_identity,
         })
     }
 
@@ -121,6 +145,16 @@ impl TailWatcher {
     /// watcher exactly as it was, so the next poll retries the
     /// same input instead of skipping or duplicating it.
     pub fn poll(&mut self) -> Result<TailBatch, String> {
+        // Symlink-swap check BEFORE open: checking after open
+        // let a swap-to-symlink / swap-back race read the
+        // target while the post-open lstat saw a regular file.
+        let link_now = link_identity(&self.path);
+        if link_now.is_some() && link_now != self.link_identity {
+            return Err(format!(
+                "cannot follow {}: rotated to a symlink; refusing",
+                self.path.display()
+            ));
+        }
         let mut f = match open_follow(&self.path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -131,6 +165,12 @@ impl TailWatcher {
             }
             Err(e) => return Err(format!("cannot open {}: {e}", self.path.display())),
         };
+        if link_identity(&self.path) != link_now {
+            return Err(format!(
+                "cannot follow {}: path changed during open; refusing",
+                self.path.display()
+            ));
+        }
         let meta = f
             .metadata()
             .map_err(|e| format!("cannot stat {}: {e}", self.path.display()))?;

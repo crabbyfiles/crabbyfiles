@@ -34,6 +34,12 @@ impl SavedView {
         // inverted time window is refused, never truncated/masked
         // into a different view than the one requested.
         let name = name.trim_matches(|c| c == ' ' || c == '\t');
+        // Unicode edge whitespace (NBSP, U+2000, ...) survives the
+        // ASCII trim, serializes, then parse_views' Unicode trim
+        // check poisons the block: save-then-unloadable. Refuse.
+        if name.trim() != name {
+            return Err("view name has edge whitespace".into());
+        }
         if name.is_empty() || name.chars().count() > MAX_NAME {
             return Err(format!("view name must be 1..={MAX_NAME} characters"));
         }
@@ -48,6 +54,12 @@ impl SavedView {
             return Err("view name contains illegal characters".into());
         }
         let check_field = |v: &str| -> Result<String, String> {
+            if v.is_empty() {
+                // Empty optional (source=/provider=) round-trips
+                // into an unknown-source hard error at apply time
+                // instead of meaning "any". Refuse, don't repair.
+                return Err("view field must not be empty".into());
+            }
             if v.chars().count() > MAX_FIELD || bad_text(v) {
                 return Err(format!(
                     "view field must be at most {MAX_FIELD} clean characters"
@@ -64,7 +76,11 @@ impl SavedView {
             }
         }
         let mut filter = filter;
-        filter.query = check_field(&filter.query)?;
+        if filter.query.chars().count() > MAX_FIELD || bad_text(&filter.query) {
+            return Err(format!(
+                "view field must be at most {MAX_FIELD} clean characters"
+            ));
+        }
         filter.provider = filter.provider.as_deref().map(check_field).transpose()?;
         filter.source = filter.source.as_deref().map(check_field).transpose()?;
         Ok(SavedView {
@@ -97,8 +113,11 @@ impl SavedView {
             .filter(|l| self.filter.levels.contains(**l))
             .map(|l| l.label())
             .collect();
+        // Every free-text field Debug-quoted: an unquoted provider
+        // like `x sort=Severity` minted a second apparent sort=
+        // field in list/agent output.
         format!(
-            "{}: source={} filter_source={} levels={} query={:?} provider={} sort={}",
+            "{:?}: source={:?} filter_source={:?} levels={} query={:?} provider={:?} sort={}",
             clean(&self.name, MAX_NAME),
             clean(self.source.as_deref().unwrap_or("any"), MAX_FIELD),
             clean(self.filter.source.as_deref().unwrap_or("any"), MAX_FIELD),
@@ -216,10 +235,21 @@ pub fn parse_views(text: &str) -> (Vec<SavedView>, usize) {
         if line.contains('\r') {
             if let Some((.., bad)) = cur.as_mut() {
                 *bad = true;
+            } else if !line.is_empty() {
+                skipped += 1;
             }
             continue;
         }
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('#') {
+            // Only the writer's exact v1 header is a comment;
+            // any other #-line is foreign content a save would
+            // silently drop, so it counts as skipped/malformed.
+            if line != "# Crabby Event Viewer saved views v1" {
+                skipped += 1;
+            }
             continue;
         }
         if line == "[view]" {
@@ -235,14 +265,20 @@ pub fn parse_views(text: &str) -> (Vec<SavedView>, usize) {
             continue;
         }
         let Some((k, val)) = line.split_once('=') else {
-            // Junk line inside a block poisons it; before any
-            // block it mints nothing.
+            // Junk line inside a block poisons it; outside any
+            // block it is foreign content (a notes file pointed
+            // at the views path loaded as Ok([]) and a later
+            // save clobbered it). Count it skipped so strict
+            // load refuses.
             if let Some((.., bad)) = cur.as_mut() {
                 *bad = true;
+            } else {
+                skipped += 1;
             }
             continue;
         };
         let Some((name, source, filter, sort, seen, bad)) = cur.as_mut() else {
+            skipped += 1;
             continue;
         };
         // Exact keys, no duplicates, no unknown keys: a second
@@ -322,26 +358,40 @@ pub fn parse_views(text: &str) -> (Vec<SavedView>, usize) {
 /// Default state path: `$CRABBY_EV_VIEWS`, else
 /// `$XDG_CONFIG_HOME/crabby/eventviewer-views.txt`, else
 /// `$HOME/.config/crabby/eventviewer-views.txt`.
+/// Fallible path resolution: a set-but-invalid selector
+/// (relative, empty, non-UTF-8) is a hard error, never a silent
+/// fallback to the real store — that fallback defeated exactly
+/// the test/demo isolation the variable was set for.
+pub fn default_views_path_checked() -> Result<Option<PathBuf>, String> {
+    fn selector(var: &str) -> Result<Option<PathBuf>, String> {
+        match std::env::var_os(var) {
+            None => Ok(None),
+            Some(v) => {
+                let p = PathBuf::from(v);
+                // Absolute only: a relative path resolves against
+                // the cwd, where a planted views file could be
+                // read/overwritten. Non-UTF-8 is not repaired.
+                if p.is_absolute() && p.to_str().is_some() {
+                    Ok(Some(p))
+                } else {
+                    Err(format!(
+                        "{var} is set but is not an absolute UTF-8 path; refusing to fall back"
+                    ))
+                }
+            }
+        }
+    }
+    if let Some(p) = selector("CRABBY_EV_VIEWS")? {
+        return Ok(Some(p));
+    }
+    if let Some(x) = selector("XDG_CONFIG_HOME")? {
+        return Ok(Some(x.join("crabby/eventviewer-views.txt")));
+    }
+    Ok(selector("HOME")?.map(|h| h.join(".config/crabby/eventviewer-views.txt")))
+}
+
 pub fn default_views_path() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("CRABBY_EV_VIEWS") {
-        // Absolute only: a relative path resolves against the cwd,
-        // where a planted views file could be read/overwritten.
-        let p = PathBuf::from(p);
-        if p.is_absolute() {
-            return Some(p);
-        }
-    }
-    if let Ok(x) = std::env::var("XDG_CONFIG_HOME") {
-        let x = PathBuf::from(x);
-        if x.is_absolute() {
-            return Some(x.join("crabby/eventviewer-views.txt"));
-        }
-    }
-    std::env::var("HOME")
-        .ok()
-        .map(PathBuf::from)
-        .filter(|h| h.is_absolute())
-        .map(|h| h.join(".config/crabby/eventviewer-views.txt"))
+    default_views_path_checked().ok().flatten()
 }
 
 /// Effective uid on Unix (no libc crate; the symbol is in the
@@ -447,6 +497,15 @@ pub fn load_views(path: &Path) -> Result<Vec<SavedView>, String> {
             path.display()
         ));
     }
+    // A foreign file (notes, another app's config) must refuse,
+    // not load as an empty list a later save replaces. The
+    // writer always emits the v1 header as the first line.
+    if text.lines().next() != Some("# Crabby Event Viewer saved views v1") {
+        return Err(format!(
+            "saved views {} has no Crabby v1 header; refusing to load or replace a foreign file",
+            path.display()
+        ));
+    }
     let (views, skipped) = parse_views(&text);
     if skipped > 0 {
         // A partially-parseable file must surface as an error,
@@ -496,6 +555,12 @@ pub fn save_views(path: &Path, views: &[SavedView]) -> Result<(), String> {
                 .create(parent)
                 .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
         }
+    }
+    // An existing target must parse strictly as our format
+    // before it is replaced: save alone (no prior load) must
+    // not clobber a foreign/malformed file.
+    if path.exists() {
+        load_views(path)?;
     }
     #[cfg(unix)]
     {
@@ -870,7 +935,7 @@ mod hardening_tests {
         // hand back a shorter list a later save would clobber with.
         std::fs::write(
             &path,
-            "[view]\nname=Good\nlevels=31\n[view]\nname=Bad\nlevels=99\n",
+            "# Crabby Event Viewer saved views v1\n[view]\nname=Good\nlevels=31\n[view]\nname=Bad\nlevels=99\n",
         )
         .unwrap();
         #[cfg(unix)]
@@ -879,8 +944,11 @@ mod hardening_tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
         assert!(load_views(&path).is_err());
+        // Save over the malformed file refuses (no clobber).
+        assert!(save_views(&path, &[view("Two")]).is_err());
         // Hand-built padded name: save serializes the normalized
         // view, so the file loads back instead of poisoning.
+        let path = dir.join("views2.txt");
         let mut padded = view("Padded");
         padded.name = "  Padded  ".into();
         save_views(&path, &[padded]).unwrap();

@@ -91,11 +91,25 @@ impl RetentionPolicy {
 // ------------------------------------------------------------ aggregates
 
 fn counts_by<'a>(events: &'a [Event], key: impl Fn(&'a Event) -> &'a str) -> Vec<(String, usize)> {
-    let mut map: HashMap<&str, usize> = HashMap::new();
-    for e in events {
-        *map.entry(key(e)).or_default() += 1;
+    // Bounded + sanitized identity: unbounded distinct
+    // multi-MiB/control-bearing keys were cloned whole.
+    let mut map: HashMap<String, usize> = HashMap::new();
+    for e in &events[..events.len().min(200_000)] {
+        let raw = key(e);
+        let cleaned = crate::sanitize_log_text(raw, 256);
+        let identity = if raw.chars().count() > 256 {
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in raw.bytes() {
+                hash ^= b as u64;
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            format!("{cleaned}#{hash:016x}")
+        } else {
+            cleaned
+        };
+        *map.entry(identity).or_default() += 1;
     }
-    let mut out: Vec<(String, usize)> = map.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    let mut out: Vec<(String, usize)> = map.into_iter().collect();
     out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     out
 }
@@ -104,7 +118,7 @@ fn counts_by<'a>(events: &'a [Event], key: impl Fn(&'a Event) -> &'a str) -> Vec
 pub fn provider_counts(events: &[Event]) -> Vec<(String, usize)> {
     counts_by(events, |e| {
         if e.provider.is_empty() {
-            "(unknown)"
+            "(no provider)"
         } else {
             &e.provider
         }
@@ -195,6 +209,11 @@ fn parse_csv_rows(text: &str) -> Result<Vec<Vec<String>>, String> {
     // (OOM) before the bound ever ran.
     const MAX_ROWS: usize = 100_001;
     const MAX_FIELDS: usize = 64;
+    // Total-field budget: per-row caps alone let 100k rows of 64
+    // empty fields mint ~6.4M Strings from ~6.4 MiB. The exporter
+    // emits 6 fields/row, so 8/row is generous headroom.
+    const MAX_TOTAL_FIELDS: usize = MAX_ROWS * 8;
+    let mut total_fields = 0usize;
     const MAX_FIELD_CHARS: usize = 65_536;
     let mut rows = Vec::new();
     let mut row: Vec<String> = Vec::new();
@@ -226,11 +245,19 @@ fn parse_csv_rows(text: &str) -> Result<Vec<Vec<String>>, String> {
                     field_started = true;
                 }
                 ',' => {
+                    total_fields += 1;
+                    if total_fields > MAX_TOTAL_FIELDS {
+                        return Err("CSV import exceeds row/field bounds".into());
+                    }
                     row.push(std::mem::take(&mut field));
                     field_started = false;
                     after_quote = false;
                 }
                 '\n' => {
+                    total_fields += 1;
+                    if total_fields > MAX_TOTAL_FIELDS {
+                        return Err("CSV import exceeds row/field bounds".into());
+                    }
                     row.push(std::mem::take(&mut field));
                     field_started = false;
                     after_quote = false;
@@ -403,20 +430,37 @@ pub fn import_events_json(text: &str) -> Result<Vec<Event>, String> {
     }
     let mut out = Vec::new();
     // split('\n'), not lines(): lines() would strip a CR and
-    // repair CRLF into the exporter's LF shape.
-    let mut lines: Vec<&str> = text.split('\n').collect();
-    if lines.last() == Some(&"") {
-        lines.pop(); // the single trailing newline the exporter emits
-    }
-    if lines.len() < 2 || lines.first() != Some(&"[") || lines.last() != Some(&"]") {
+    // repair CRLF into the exporter's LF shape. Streamed with a
+    // one-line lookahead, never collected: collecting 32 MiB of
+    // newlines materialised ~33M slices (~512 MiB) before any
+    // bound ran. Lines are capped at header + 100k objects +
+    // footer + the single trailing newline.
+    let mut split = text.split('\n');
+    if split.next() != Some("[") {
         return Err("JSON import is not a complete [ ... ] array".into());
     }
-    let objects = &lines[1..lines.len() - 1];
-    for (i, line) in objects.iter().enumerate() {
+    let mut pending: Option<&str> = split.next();
+    let mut i = 0usize;
+    loop {
+        let Some(line) = pending.take() else {
+            return Err("JSON import is not a complete [ ... ] array".into());
+        };
+        pending = split.next();
+        if line == "]" {
+            // Only the single trailing newline may follow.
+            if pending.is_some_and(|rest| !rest.is_empty()) || split.next().is_some() {
+                return Err("JSON import is not a complete [ ... ] array".into());
+            }
+            break;
+        }
+        if i >= 100_000 {
+            return Err("JSON import exceeds row/field bounds".into());
+        }
+        let is_last_object = pending == Some("]");
         let bad = |what: &str| format!("JSON line {}: {what}", i + 2);
         // Comma discipline is positional: every object but the
         // last ends `},`, the last ends `}` with no comma.
-        let line = if i + 1 < objects.len() {
+        let line = if !is_last_object {
             line.strip_suffix(',').ok_or_else(|| bad("missing ','"))?
         } else if line.ends_with(',') {
             return Err(bad("trailing ','"));
@@ -475,6 +519,7 @@ pub fn import_events_json(text: &str) -> Result<Vec<Event>, String> {
             message,
             raw: String::new(),
         });
+        i += 1;
     }
     Ok(out)
 }
@@ -588,7 +633,7 @@ mod tests {
             provider_counts(&events),
             vec![
                 ("sshd".to_string(), 2),
-                ("(unknown)".to_string(), 1),
+                ("(no provider)".to_string(), 1),
                 ("cron".to_string(), 1),
             ]
         );
