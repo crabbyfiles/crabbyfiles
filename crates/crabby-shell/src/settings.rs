@@ -474,7 +474,7 @@ impl Settings {
     pub fn from_config(cfg: &Config) -> Self {
         let d = Settings::default();
         let b = |k: &str, f: bool| cfg.get_bool(k).unwrap_or(f);
-        Self {
+        let mut settings = Self {
             brightness_pct: pct(cfg.get_int("display.brightness_pct"), d.brightness_pct),
             night_light: b("display.night_light", d.night_light),
             display_scale_pct: cfg
@@ -612,7 +612,14 @@ impl Settings {
             sticky_keys: b("accessibility.sticky_keys", d.sticky_keys),
             screen_reader: b("accessibility.screen_reader", d.screen_reader),
             do_not_disturb: b("notifications.do_not_disturb", d.do_not_disturb),
+        };
+        // A hand-edited/imported file can hold discoverable on
+        // with the radio off or airplane mode on; that state is
+        // not a preference the shell may resurrect later.
+        if !bluetooth_effective(&settings) {
+            settings.bluetooth_discoverable = false;
         }
+        settings
     }
 
     pub fn to_config(&self) -> Config {
@@ -650,7 +657,9 @@ impl Settings {
         );
         set(
             "bluetooth.discoverable",
-            ConfigValue::Bool(self.bluetooth_discoverable),
+            // Persist the effective state so a contradictory
+            // in-memory value never round-trips back to disk.
+            ConfigValue::Bool(discoverable_effective(self)),
         );
         set(
             "bluetooth.auto_connect",
@@ -2951,12 +2960,26 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
                     radio_desc,
                     s.bluetooth_enabled && !s.airplane_mode,
                 ),
-                toggle(
-                    "bluetooth.discoverable",
-                    "Discoverable",
-                    "Applied via bluetoothctl/blueutil when present, else stored; asks first",
-                    s.bluetooth_discoverable,
-                ),
+                // Child of the radio, like the Devices page:
+                // effective state only, locked while Bluetooth
+                // is off/suppressed (unless a contradictory
+                // stored-on still needs clearing by toggling).
+                Row {
+                    id: "bluetooth.discoverable".into(),
+                    label: "Discoverable".into(),
+                    desc: if s.airplane_mode {
+                        "Off (airplane mode); turn airplane mode off first; asks first".into()
+                    } else if !s.bluetooth_enabled {
+                        "Bluetooth is off; turn Bluetooth on first; asks first".into()
+                    } else {
+                        "Applied via bluetoothctl/blueutil when present, else stored; asks first"
+                            .into()
+                    },
+                    kind: RowKind::Toggle {
+                        on: discoverable_effective(s),
+                        locked: !bluetooth_effective(s) && !s.bluetooth_discoverable,
+                    },
+                },
                 info(
                     "bluetooth.paired",
                     "Paired devices",
@@ -3752,6 +3775,24 @@ fn on_off(b: bool) -> &'static str {
     }
 }
 
+/// Bluetooth radio effectively on: stored preference and not
+/// suppressed by airplane mode. Every surface (row, tile,
+/// confirmation, agent descriptor) reads this, never the raw
+/// stored bit alone.
+fn bluetooth_effective(s: &Settings) -> bool {
+    s.bluetooth_enabled && !s.airplane_mode
+}
+
+/// Discoverable effectively on. Discoverability is a child of
+/// the radio: with Bluetooth off or suppressed by airplane mode
+/// the device cannot be discoverable, whatever a stored or
+/// imported preference says (the Devices model enforces the
+/// same rule: locked row, refused set, cleared on radio-off,
+/// sanitized on load).
+fn discoverable_effective(s: &Settings) -> bool {
+    s.bluetooth_discoverable && bluetooth_effective(s)
+}
+
 /// Toggle fields by row id; returns the new value.
 fn toggle_field(s: &mut Settings, id: &str) -> Option<bool> {
     let field = match id {
@@ -4008,19 +4049,29 @@ pub fn apply(s: &mut Settings, id: &str, action: Action) -> (Effect, String) {
             // off and promises turning it on exits airplane
             // mode. Flipping the stored bit there turned Wi-Fi
             // off and left airplane mode on.
+            let discoverable_suppressed = s.bluetooth_discoverable && !discoverable_effective(s);
             s.wifi = !(s.wifi && !s.airplane_mode);
             if s.wifi {
                 s.airplane_mode = false;
+                if discoverable_suppressed {
+                    // Exiting airplane mode must not resurrect a
+                    // discoverable preference that was suppressed.
+                    s.bluetooth_discoverable = false;
+                }
             }
             // Same backend path as the Quick Settings tile: the
             // shell runs nmcli/rfkill and reports applied vs stored.
             (Effect::Wifi, format!("Wi-Fi {}", on_off(s.wifi)))
         }
         ("network.airplane", Action::Toggle) => {
+            let discoverable_suppressed = s.bluetooth_discoverable && !discoverable_effective(s);
             s.airplane_mode = !s.airplane_mode;
             if s.airplane_mode {
                 s.wifi = false;
                 s.bluetooth_enabled = false;
+                s.bluetooth_discoverable = false;
+            } else if discoverable_suppressed {
+                s.bluetooth_discoverable = false;
             }
             (
                 Effect::Airplane,
@@ -4085,22 +4136,58 @@ pub fn apply(s: &mut Settings, id: &str, action: Action) -> (Effect, String) {
                     "Bluetooth is suppressed by airplane mode; turn airplane mode off first".into(),
                 );
             }
+            let discoverable_suppressed = s.bluetooth_discoverable && !discoverable_effective(s);
             s.bluetooth_enabled = !s.bluetooth_enabled;
+            if !s.bluetooth_enabled || discoverable_suppressed {
+                // Radio off clears discoverable (Devices model
+                // rule); radio back on never resurrects a
+                // suppressed stored-on.
+                s.bluetooth_discoverable = false;
+            }
             (
                 Effect::Bluetooth,
                 format!("Bluetooth {}", on_off(s.bluetooth_enabled)),
             )
         }
         ("network.airplane_radio", Action::Toggle) => {
+            let discoverable_suppressed = s.bluetooth_discoverable && !discoverable_effective(s);
             s.airplane_mode = !s.airplane_mode;
             if s.airplane_mode {
                 s.wifi = false;
                 s.bluetooth_enabled = false;
+                s.bluetooth_discoverable = false;
+            } else if discoverable_suppressed {
+                s.bluetooth_discoverable = false;
             }
             (
                 Effect::Airplane,
                 format!("Airplane mode {}", on_off(s.airplane_mode)),
             )
+        }
+        ("bluetooth.discoverable", Action::Toggle) => {
+            if discoverable_effective(s) {
+                s.bluetooth_discoverable = false;
+                (Effect::SystemPlan, "Discoverable off".into())
+            } else if s.bluetooth_discoverable {
+                // Contradictory stored-on while the radio is
+                // off/suppressed: toggling clears the stored
+                // bit (and plans discoverable-off, never on).
+                s.bluetooth_discoverable = false;
+                (Effect::SystemPlan, "Discoverable off".into())
+            } else if s.airplane_mode {
+                (
+                    Effect::None,
+                    "Bluetooth is suppressed by airplane mode; turn airplane mode off first".into(),
+                )
+            } else if !s.bluetooth_enabled {
+                (
+                    Effect::None,
+                    "Bluetooth is off; turn Bluetooth on first".into(),
+                )
+            } else {
+                s.bluetooth_discoverable = true;
+                (Effect::SystemPlan, "Discoverable on".into())
+            }
         }
         ("accounts.auto_login", Action::Toggle) => {
             s.auto_login = !s.auto_login;
@@ -4716,9 +4803,28 @@ pub fn confirmation_for(
             if s.battery_saver { "Turn off" } else { "Turn on" },
             false,
         ),
+        // No confirmation may promise discoverability while
+        // the radio is off/suppressed and the toggle will be
+        // refused; a suppressed stored-on only confirms
+        // clearing it.
+        ("bluetooth.discoverable", Action::Toggle)
+            if !bluetooth_effective(s) && !s.bluetooth_discoverable =>
+        {
+            None
+        }
         ("bluetooth.discoverable", Action::Toggle) => c(
-            if s.bluetooth_discoverable { "Stop being discoverable?" } else { "Become discoverable?" },
-            "Other Bluetooth devices will be able to see this device while discoverable. Applied via bluetoothctl/blueutil when available; otherwise the preference is only stored.".into(),
+            if discoverable_effective(s) {
+                "Stop being discoverable?"
+            } else if s.bluetooth_discoverable {
+                "Clear stored discoverable preference?"
+            } else {
+                "Become discoverable?"
+            },
+            if s.bluetooth_discoverable && !discoverable_effective(s) {
+                "Bluetooth is off, so this device is not discoverable; this only clears the stored preference so it cannot return when Bluetooth turns back on.".into()
+            } else {
+                "Other Bluetooth devices will be able to see this device while discoverable. Applied via bluetoothctl/blueutil when available; otherwise the preference is only stored.".into()
+            },
             "Apply",
             false,
         ),
@@ -4949,6 +5055,7 @@ pub fn category_setting_ids(cat: Category) -> &'static [&'static str] {
 /// button, locked, dynamic-system, or unknown ids.
 pub fn reset_setting(s: &mut Settings, id: &str) -> bool {
     let d = Settings::default();
+    let discoverable_suppressed = s.bluetooth_discoverable && !discoverable_effective(s);
     match id {
         "display.brightness" => s.brightness_pct = d.brightness_pct,
         "display.scale" => s.display_scale_pct = d.display_scale_pct,
@@ -5033,6 +5140,16 @@ pub fn reset_setting(s: &mut Settings, id: &str) -> bool {
         "accessibility.sticky_keys" => s.sticky_keys = d.sticky_keys,
         "accessibility.screen_reader" => s.screen_reader = d.screen_reader,
         _ => return false,
+    }
+    if discoverable_suppressed
+        && matches!(
+            id,
+            "bluetooth.enabled" | "network.airplane" | "bluetooth.discoverable"
+        )
+    {
+        // Resetting a parent to its default must not resurrect
+        // a discoverable preference that was suppressed.
+        s.bluetooth_discoverable = false;
     }
     if matches!(
         id,
@@ -5289,7 +5406,7 @@ pub fn system_plan_for(
         }
         "power.battery_saver" => pb::plan_battery_saver_for(platform, &caps, s.battery_saver),
         "bluetooth.discoverable" => {
-            pb::plan_bluetooth_discoverable_for(platform, &caps, s.bluetooth_discoverable)
+            pb::plan_bluetooth_discoverable_for(platform, &caps, discoverable_effective(s))
         }
         "printers.duplex" | "printers.color" => {
             let printer = if !s.default_printer.is_empty() {
@@ -5993,8 +6110,11 @@ impl AgentApi {
         // set_inner's value validation per kind.
         match desc.kind {
             "toggle" => {
-                parse_bool(value)
+                let want = parse_bool(value)
                     .ok_or_else(|| format!("expected on/off for {id}, got {value}"))?;
+                if id == "bluetooth.discoverable" && want && !bluetooth_effective(&self.settings) {
+                    return Err("Bluetooth is off; turn Bluetooth on first".into());
+                }
             }
             "choice" => {
                 let ok = if is_dynamic_choice(id) {
@@ -6165,8 +6285,18 @@ impl AgentApi {
             "toggle" => {
                 let want = parse_bool(value)
                     .ok_or_else(|| format!("expected on/off for {id}, got {value}"))?;
+                if id == "bluetooth.discoverable" && want && !bluetooth_effective(&self.settings) {
+                    return Err("Bluetooth is off; turn Bluetooth on first".into());
+                }
                 let current = desc.value == "on";
-                if want == current {
+                // A suppressed stored-on discoverable reads off
+                // but setting it off must still clear the stored
+                // bit, not report "already off".
+                let clears_suppressed = id == "bluetooth.discoverable"
+                    && !want
+                    && self.settings.bluetooth_discoverable
+                    && !discoverable_effective(&self.settings);
+                if want == current && !clears_suppressed {
                     return Ok((
                         Effect::None,
                         format!("{} already {}", desc.label, desc.value),
@@ -7074,6 +7204,128 @@ mod tests {
         // Normal state keeps the confirmation gate.
         s.airplane_mode = false;
         assert!(confirmation_for("bluetooth.enabled", Action::Toggle, &s, &snap).is_some());
+    }
+
+    #[test]
+    fn bluetooth_discoverable_follows_bluetooth_state_on_every_surface() {
+        // The Devices model locks Discoverable while Bluetooth
+        // is off, refuses to set it on, clears it when Bluetooth
+        // turns off, and sanitizes it on load. The core Settings
+        // surface did none of that: the row showed stored-on
+        // while the radio was off/suppressed, toggling claimed
+        // "Discoverable on" and handed the backend a
+        // discoverable-on plan, and turning Bluetooth (or
+        // airplane mode) off left discoverable stored so it
+        // silently resurrected when the radio came back.
+        let snap = test_snapshot();
+        // Bluetooth off: row effective-off + locked, no
+        // confirmation promising discoverability, toggle refused.
+        let mut s = Settings::default();
+        s.bluetooth_enabled = false;
+        let row = rows(Category::Bluetooth, &s, &snap)
+            .into_iter()
+            .find(|r| r.id == "bluetooth.discoverable")
+            .expect("discoverable row");
+        assert!(
+            matches!(
+                row.kind,
+                RowKind::Toggle {
+                    on: false,
+                    locked: true
+                }
+            ),
+            "row must be locked off while Bluetooth is off: {:?}",
+            row.kind
+        );
+        assert!(row.desc.contains("Bluetooth is off"), "{}", row.desc);
+        assert!(
+            confirmation_for("bluetooth.discoverable", Action::Toggle, &s, &snap).is_none(),
+            "no confirmation for a toggle that will be refused"
+        );
+        let before = s.clone();
+        let (fx, status) = apply(&mut s, "bluetooth.discoverable", Action::Toggle);
+        assert_eq!(s, before, "refused toggle must not change settings");
+        assert_eq!(fx, Effect::None);
+        assert!(status.contains("Bluetooth is off"), "{status}");
+        // Agent API agrees: descriptor off + not writable, set on
+        // refused in plan and set, nothing stored.
+        let mut api = AgentApi::new(s.clone(), snap.clone(), AgentPermissions::default());
+        api.apply_system_writes = false;
+        api.permissions.can_write = true;
+        api.settings.agent_access = true;
+        let desc = api.get("bluetooth.discoverable").unwrap();
+        assert_eq!(desc.value, "off");
+        assert!(!desc.writable, "agent must see the locked row");
+        assert!(api.plan_set("bluetooth.discoverable", "on").is_err());
+        assert!(api.set("bluetooth.discoverable", "on", true).is_err());
+        assert!(!api.settings.bluetooth_discoverable);
+        // Contradictory stored-on (airplane on, Bluetooth and
+        // discoverable stored on): every surface reads off, and
+        // toggling clears the stored bit instead of resurrecting
+        // it when airplane mode ends.
+        let mut s = Settings::default();
+        s.airplane_mode = true;
+        s.bluetooth_enabled = true;
+        s.bluetooth_discoverable = true;
+        let row = rows(Category::Bluetooth, &s, &snap)
+            .into_iter()
+            .find(|r| r.id == "bluetooth.discoverable")
+            .expect("discoverable row");
+        assert!(
+            matches!(row.kind, RowKind::Toggle { on: false, .. }),
+            "suppressed discoverable must read off: {:?}",
+            row.kind
+        );
+        assert!(row.desc.contains("airplane"), "{}", row.desc);
+        let (fx, status) = apply(&mut s, "bluetooth.discoverable", Action::Toggle);
+        assert_eq!(fx, Effect::SystemPlan, "{status}");
+        assert!(
+            !s.bluetooth_discoverable,
+            "toggle clears stored-on: {status}"
+        );
+        assert!(status.contains("off"), "{status}");
+        // Turning the parent off clears discoverable, and
+        // turning it back on does not resurrect it.
+        for parent in ["bluetooth.enabled", "network.airplane"] {
+            let mut s = Settings::default();
+            s.bluetooth_discoverable = true;
+            apply(&mut s, parent, Action::Toggle);
+            assert!(
+                !s.bluetooth_discoverable,
+                "{parent} off clears discoverable"
+            );
+            apply(&mut s, parent, Action::Toggle);
+            assert!(
+                !s.bluetooth_discoverable,
+                "{parent} back on must not resurrect discoverable"
+            );
+        }
+        // Load sanitizes contradictory stored values, like the
+        // Devices model parse does.
+        for (bt, airplane) in [(false, false), (true, true)] {
+            let mut cfg = Config::new();
+            cfg.set("bluetooth.enabled", ConfigValue::Bool(bt));
+            cfg.set("network.airplane_mode", ConfigValue::Bool(airplane));
+            cfg.set("bluetooth.discoverable", ConfigValue::Bool(true));
+            assert!(
+                !Settings::from_config(&cfg).bluetooth_discoverable,
+                "bt={bt} airplane={airplane} must load discoverable off"
+            );
+        }
+        // Resetting a parent back to its default must not
+        // resurrect a suppressed stored-on discoverable.
+        let mut s = Settings::default();
+        s.bluetooth_enabled = false;
+        s.bluetooth_discoverable = true;
+        assert!(reset_setting(&mut s, "bluetooth.enabled"));
+        assert!(s.bluetooth_enabled);
+        assert!(!s.bluetooth_discoverable, "reset must not resurrect");
+        // Normal path still works: Bluetooth on, toggle on/off.
+        let mut s = Settings::default();
+        let (fx, status) = apply(&mut s, "bluetooth.discoverable", Action::Toggle);
+        assert_eq!(fx, Effect::SystemPlan, "{status}");
+        assert!(s.bluetooth_discoverable);
+        assert!(confirmation_for("bluetooth.discoverable", Action::Toggle, &s, &snap).is_some());
     }
 
     #[test]
