@@ -212,6 +212,19 @@ pub(crate) fn path_alias_key(path: &str) -> String {
         .join("/")
 }
 
+/// `NAME~<digit>` / `NAME~<digit>.EXT` 8.3 alias shape.
+fn is_short_name_alias(part: &str) -> bool {
+    let stem = part.split('.').next().unwrap_or("");
+    let Some((base, tail)) = stem.rsplit_once('~') else {
+        return false;
+    };
+    !base.is_empty()
+        && base.len() <= 6
+        && !tail.is_empty()
+        && tail.len() <= 4
+        && tail.bytes().all(|b| b.is_ascii_digit())
+}
+
 pub fn manifest_path_ok(path: &str) -> bool {
     if path.is_empty() || path.len() > 4096 {
         return false;
@@ -241,6 +254,22 @@ pub fn manifest_path_ok(path: &str) -> bool {
             && part.len() <= 255
             && !part.ends_with('.')
             && !part.ends_with(' ')
+            // Leading space: some Windows APIs/tools trim it,
+            // aliasing the unspaced name on restore.
+            && !part.starts_with(' ')
+            // 8.3 short-name spelling (PROGRA~1): on a Windows
+            // restore target this can alias a different long
+            // name, so it is not a safe manifest identity.
+            && !is_short_name_alias(part)
+            // NTFS metadata names are reserved by the
+            // filesystem itself, wherever they appear.
+            && !matches!(
+                part.split('.').next().unwrap_or("").to_ascii_uppercase().as_str(),
+                "$MFT" | "$MFTMIRR" | "$LOGFILE" | "$VOLUME" | "$ATTRDEF"
+                    | "$BITMAP" | "$BOOT" | "$BADCLUS" | "$SECURE" | "$UPCASE"
+                    | "$EXTEND" | "$QUOTA" | "$OBJID" | "$REPARSE" | "$RMETA"
+                    | "$TXF" | "$TXFLOG" | "$TOPS" | "$USNJRNL"
+            )
             && !matches!(
                 part.split('.')
                     .next()
@@ -460,9 +489,16 @@ pub fn verify_manifest(manifest: &Manifest, actual: &BTreeMap<String, Vec<u8>>) 
         ..VerifyReport::default()
     };
     let mut seen = std::collections::BTreeSet::new();
+    let mut seen_alias = std::collections::BTreeSet::new();
     for entry in &manifest.entries {
-        if !seen.insert(entry.path.as_str()) {
-            continue; // duplicate: reported above, not re-verified
+        if !seen.insert(entry.path.as_str()) || !seen_alias.insert(path_alias_key(&entry.path)) {
+            continue; // duplicate/alias: reported, not re-verified
+        }
+        if !manifest_path_ok(&entry.path) {
+            // An escaping/invalid entry never counts verified,
+            // however well its bytes match: it is reported in
+            // invalid_paths and refused, not proven safe.
+            continue;
         }
         let Some(expected) = &entry.sha256_hex else {
             report.unverifiable.push(entry.path.clone());
@@ -690,40 +726,52 @@ pub fn plan_restore(target: &Manifest, current: Option<&Manifest>) -> RestorePla
         format!(
             "Verify {} checksums in snapshot {} before touching anything",
             target.checksummed_entries(),
-            sanitize_text(&target.snapshot_id)
+            sanitize_text(&target.snapshot_id.chars().take(256).collect::<String>())
         ),
         "Create a fresh pre-restore snapshot of the current state".to_string(),
     ];
+    // Refused entries (invalid/escaping or duplicate-alias)
+    // are blockers below and must not inflate the counts or
+    // bytes the plan claims it would write/remove.
+    let refused = |m: &Manifest| -> std::collections::BTreeSet<String> {
+        m.invalid_paths()
+            .into_iter()
+            .chain(m.duplicate_paths())
+            .collect()
+    };
+    let target_refused = refused(target);
     let (files_to_restore, files_to_remove, bytes_to_write) = match current {
         Some(current) => {
+            let current_refused = refused(current);
             let diff = diff_manifests(target, current);
-            steps.push(format!(
-                "Revert {} changed file(s), bring back {} removed file(s)",
-                diff.changed.len(),
-                diff.removed.len()
-            ));
-            if !diff.added.is_empty() {
-                steps.push(format!(
-                    "Remove {} file(s) added since the snapshot (listed for review first)",
-                    diff.added.len()
-                ));
-            }
-            steps.push("Re-verify checksums after restore and report mismatches".to_string());
-            // Bytes to write are target-side (changed + removed
-            // target sizes); differing_bytes also counts files
-            // being removed, which are not written.
-            let target_by_path = target.by_path();
-            let bytes_to_write = diff
+            let restore_paths: Vec<&String> = diff
                 .changed
                 .iter()
                 .chain(diff.removed.iter())
+                .filter(|path| !target_refused.contains(*path))
+                .collect();
+            let remove_paths: Vec<&String> = diff
+                .added
+                .iter()
+                .filter(|path| !current_refused.contains(*path))
+                .collect();
+            steps.push(format!(
+                "Revert/bring back {} file(s) (refused entries excluded, see blockers)",
+                restore_paths.len()
+            ));
+            if !remove_paths.is_empty() {
+                steps.push(format!(
+                    "Remove {} file(s) added since the snapshot (listed for review first)",
+                    remove_paths.len()
+                ));
+            }
+            steps.push("Re-verify checksums after restore and report mismatches".to_string());
+            let target_by_path = target.by_path();
+            let bytes_to_write = restore_paths
+                .iter()
                 .filter_map(|path| target_by_path.get(path.as_str()))
                 .fold(0u64, |acc, e| acc.saturating_add(e.size_bytes));
-            (
-                diff.changed.len().saturating_add(diff.removed.len()),
-                diff.added.len(),
-                bytes_to_write,
-            )
+            (restore_paths.len(), remove_paths.len(), bytes_to_write)
         }
         None => {
             steps.push(
@@ -732,7 +780,17 @@ pub fn plan_restore(target: &Manifest, current: Option<&Manifest>) -> RestorePla
                     .to_string(),
             );
             steps.push("Re-verify checksums after restore and report mismatches".to_string());
-            (target.entries.len(), 0, target.total_bytes())
+            let mut seen_alias = std::collections::BTreeSet::new();
+            let mut count = 0usize;
+            let mut bytes = 0u64;
+            for e in &target.entries {
+                if target_refused.contains(&e.path) || !seen_alias.insert(path_alias_key(&e.path)) {
+                    continue;
+                }
+                count += 1;
+                bytes = bytes.saturating_add(e.size_bytes);
+            }
+            (count, 0, bytes)
         }
     };
     let mut blockers = vec![
@@ -1348,5 +1406,54 @@ mod proof81_tests {
             assert!(!manifest_path_ok(bad), "{bad}");
         }
         assert!(manifest_path_ok("dir/ok-name_1.txt"));
+    }
+}
+
+#[cfg(test)]
+mod resume1_tests {
+    use super::*;
+    #[test]
+    fn ntfs_metadata_short_name_and_leading_space_paths_refused() {
+        for bad in [
+            "$MFT",
+            "dir/$Extend",
+            "$UsnJrnl:$J",
+            "PROGRA~1",
+            "dir/LONGFI~1.TXT",
+            " leading.txt",
+            "dir/ also.txt",
+        ] {
+            assert!(!manifest_path_ok(bad), "{bad}");
+        }
+        // Ordinary $ and ~ names stay valid.
+        assert!(manifest_path_ok("dir/$notes.txt"));
+        assert!(manifest_path_ok("dir/backup~final.txt"));
+        assert!(manifest_path_ok("dir/file~1-backup.txt"));
+    }
+    #[test]
+    fn refused_entries_not_counted_or_verified() {
+        let mut m = Manifest {
+            snapshot_id: "s".into(),
+            created_unix: 1_800_000_000,
+            entries: vec![
+                ManifestEntry::from_contents("../escape", b"evil", 1),
+                ManifestEntry::from_contents("ok", b"fine", 1),
+                ManifestEntry::from_contents("OK", b"fine", 1),
+            ],
+        };
+        let mut actual = BTreeMap::new();
+        actual.insert("../escape".to_string(), b"evil".to_vec());
+        actual.insert("ok".to_string(), b"fine".to_vec());
+        actual.insert("OK".to_string(), b"fine".to_vec());
+        let report = verify_manifest(&m, &actual);
+        assert_eq!(report.verified, 1, "{report:?}");
+        assert!(!report.is_clean());
+        let plan = plan_restore(&m, None);
+        assert_eq!(plan.files_to_restore, 0, "{plan:?}");
+        assert_eq!(plan.bytes_to_write, 0);
+        m.entries.retain(|e| e.path != "OK");
+        let plan = plan_restore(&m, None);
+        assert_eq!(plan.files_to_restore, 1);
+        assert_eq!(plan.bytes_to_write, 4);
     }
 }

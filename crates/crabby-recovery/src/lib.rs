@@ -2253,11 +2253,20 @@ pub fn plan_create_point(
         },
     });
     let provider = state.provider(provider_id);
-    let provider_ok = provider.map(|p| p.status.is_usable()).unwrap_or(false);
+    let provider_dup = state
+        .providers
+        .iter()
+        .filter(|p| p.id() == provider_id)
+        .count()
+        > 1;
+    let provider_ok = !provider_dup && provider.map(|p| p.status.is_usable()).unwrap_or(false);
     checks.push(GateCheck {
         name: "Provider available".into(),
         passed: provider_ok,
         detail: match provider {
+            Some(_) if provider_dup => {
+                "Ambiguous provider: duplicate ids, refusing to pick one.".into()
+            }
             Some(p) => format!("{}: {}", p.name(), p.status.label()),
             None => format!(
                 "Unknown provider \"{}\"",
@@ -2338,6 +2347,12 @@ pub fn plan_create_point(
 }
 
 pub fn gate_restore(state: &RecoveryState, point_id: &str) -> Result<(), String> {
+    if state.points.iter().filter(|p| p.id == point_id).count() > 1 {
+        return Err(format!(
+            "Ambiguous restore point \"{}\": duplicate ids, refusing to pick one.",
+            sanitize_text(&point_id.chars().take(128).collect::<String>())
+        ));
+    }
     if state.point(point_id).is_none() {
         return Err(format!(
             "Unknown restore point \"{}\".",
@@ -2348,6 +2363,18 @@ pub fn gate_restore(state: &RecoveryState, point_id: &str) -> Result<(), String>
 }
 
 pub fn gate_reset(state: &RecoveryState, reset_id: &str) -> Result<(), String> {
+    if state
+        .reset_options
+        .iter()
+        .filter(|r| r.id == reset_id)
+        .count()
+        > 1
+    {
+        return Err(format!(
+            "Ambiguous reset option \"{}\": duplicate ids, refusing to pick one.",
+            sanitize_text(&reset_id.chars().take(128).collect::<String>())
+        ));
+    }
     match state.reset_options.iter().find(|r| r.id == reset_id) {
         None => Err(format!(
             "Unknown reset option \"{}\".",
@@ -3095,14 +3122,20 @@ pub fn agent_dispatch(
                     audit,
                     true,
                     "ok",
-                    format!("Found {}.", sanitize_text(target)),
+                    format!(
+                        "Found {}.",
+                        sanitize_text(&target.chars().take(128).collect::<String>())
+                    ),
                     data,
                 ),
                 None => respond(
                     audit,
                     false,
                     "not_found",
-                    format!("No recovery object with id \"{}\".", sanitize_text(target)),
+                    format!(
+                        "No recovery object with id \"{}\".",
+                        sanitize_text(&target.chars().take(128).collect::<String>())
+                    ),
                     Json::Null,
                 ),
             }
@@ -3329,7 +3362,7 @@ pub fn agent_dispatch(
             audit,
             false,
             "unknown_action",
-            format!("Unknown action \"{}\". Known: recovery.summary, recovery.list, recovery.get, recovery.health, recovery.export, recovery.plan_retention, recovery.plan_create, recovery.plan_drive, recovery.execute_create, recovery.restore, recovery.reset, recovery.write_drive.", sanitize_text(other)),
+            format!("Unknown action \"{}\". Known: recovery.summary, recovery.list, recovery.get, recovery.health, recovery.export, recovery.plan_retention, recovery.plan_create, recovery.plan_drive, recovery.execute_create, recovery.restore, recovery.reset, recovery.write_drive.", sanitize_text(&other.chars().take(128).collect::<String>())),
             Json::Null,
         ),
     }
@@ -4222,6 +4255,29 @@ mod tests {
             assert!(gate_reset(&state, &r.id).is_err());
         }
         assert!(gate_reset(&state, "nope").is_err());
+    }
+
+    #[test]
+    fn duplicate_ids_are_ambiguous_not_first_wins() {
+        let mut state = sample_state(1_800_000_000);
+        let point_id = state.points[0].id.clone();
+        state.points.push(state.points[0].clone());
+        assert!(gate_restore(&state, &point_id)
+            .unwrap_err()
+            .contains("Ambiguous"));
+        let reset_id = state.reset_options[0].id.clone();
+        state.reset_options.push(state.reset_options[0].clone());
+        assert!(gate_reset(&state, &reset_id)
+            .unwrap_err()
+            .contains("Ambiguous"));
+        state.providers.push(state.providers[0].clone());
+        let provider_id = state.providers[0].id().to_string();
+        let plan = plan_create_point(&state, &provider_id, "x", true, Some(CREATE_PHRASE));
+        assert!(!plan.gates_passed(), "{plan:?}");
+        assert!(plan
+            .checks
+            .iter()
+            .any(|c| c.detail.contains("Ambiguous provider")));
     }
 
     #[test]
