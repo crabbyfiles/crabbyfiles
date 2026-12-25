@@ -446,6 +446,17 @@ pub fn toggle_tile(
         if !turning_off {
             return Err(reason);
         }
+        if kind == TileKind::Bluetooth && s.airplane_mode {
+            // settings::apply refuses every Bluetooth toggle
+            // under airplane mode (it must never unblock the
+            // radio), so routing this tightening through it
+            // silently left the stored preference on. Clear
+            // the stored bits directly; the returned effect
+            // plans Bluetooth off, never on.
+            s.bluetooth_enabled = false;
+            s.bluetooth_discoverable = false;
+            return Ok((Effect::Bluetooth, "Bluetooth off".into()));
+        }
     }
     Ok(settings::apply(s, kind.apply_id(), Action::Toggle))
 }
