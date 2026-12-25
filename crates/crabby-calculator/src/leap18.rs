@@ -3317,48 +3317,102 @@ fn adaptive_simpson<F: Fn(f64) -> f64>(
     rec(f, a, b, eps, simpson(f, a, b), depth)
 }
 
-/// Adaptive Simpson with double-double sums, for
-/// integrands whose f64 values are accurate but whose
-/// integral needs a tolerance below f64 summation
-/// rounding at the result's magnitude.
-fn adaptive_simpson_dd<F: Fn(f64) -> f64>(
+/// Composite 32-point Gauss-Legendre panels in
+/// double-double over `[a, b]`, panel widths at most
+/// 0.125, optionally geometric (doubling from `w0`) away
+/// from one endpoint for integrands with a sharp
+/// transition there. Adaptive Simpson with an absolute
+/// tolerance could not resolve far-tail integrals whose
+/// magnitude is far below the conditioning bound, and
+/// recursed for seconds trying (proof31).
+fn gauss_legendre_dd<F: Fn(crate::numeric::Dd) -> crate::numeric::Dd>(
     f: &F,
     a: f64,
     b: f64,
-    eps: f64,
-    depth: usize,
-) -> Option<f64> {
+    geometric_from: Option<(bool, f64)>,
+) -> crate::numeric::Dd {
     use crate::numeric::Dd;
-    fn simpson<F: Fn(f64) -> f64>(f: &F, a: f64, b: f64) -> Dd {
-        Dd::from(f(a))
-            .add(Dd::from(f(0.5 * (a + b))).mul_f64(4.0))
-            .add(Dd::from(f(b)))
-            .mul_f64((b - a) / 6.0)
-    }
-    fn rec<F: Fn(f64) -> f64>(
-        f: &F,
-        a: f64,
-        b: f64,
-        eps: f64,
-        whole: Dd,
-        depth: usize,
-    ) -> Option<Dd> {
-        let mid = 0.5 * (a + b);
-        let left = simpson(f, a, mid);
-        let right = simpson(f, mid, b);
-        if !left.is_finite() || !right.is_finite() {
-            return None;
+    const NODES: [(f64, f64); 32] = [
+        (-0.99726386184948157, 0.0070186100094692984),
+        (-0.98561151154526838, 0.016274394730905965),
+        (-0.96476225558750639, 0.025392065309262427),
+        (-0.93490607593773967, 0.034273862913021626),
+        (-0.8963211557660522, 0.042835898022226426),
+        (-0.84936761373256997, 0.050998059262376244),
+        (-0.79448379596794239, 0.058684093478535704),
+        (-0.73218211874028971, 0.065822222776361752),
+        (-0.66304426693021523, 0.072345794108848449),
+        (-0.5877157572407623, 0.078193895787070311),
+        (-0.50689990893222936, 0.083311924226946846),
+        (-0.42135127613063533, 0.087652093004403908),
+        (-0.33186860228212767, 0.091173878695763863),
+        (-0.23928736225213706, 0.093844399080804566),
+        (-0.14447196158279649, 0.095638720079274833),
+        (-0.04830766568773831, 0.096540088514727812),
+        (0.04830766568773831, 0.096540088514727812),
+        (0.14447196158279649, 0.095638720079274833),
+        (0.23928736225213706, 0.093844399080804566),
+        (0.33186860228212767, 0.091173878695763863),
+        (0.42135127613063533, 0.087652093004403908),
+        (0.50689990893222936, 0.083311924226946846),
+        (0.5877157572407623, 0.078193895787070311),
+        (0.66304426693021523, 0.072345794108848449),
+        (0.73218211874028971, 0.065822222776361752),
+        (0.79448379596794239, 0.058684093478535704),
+        (0.84936761373256997, 0.050998059262376244),
+        (0.8963211557660522, 0.042835898022226426),
+        (0.93490607593773967, 0.034273862913021626),
+        (0.96476225558750639, 0.025392065309262427),
+        (0.98561151154526838, 0.016274394730905965),
+        (0.99726386184948157, 0.0070186100094692984),
+    ];
+    let length = b - a;
+    let mut widths: Vec<f64> = Vec::new();
+    match geometric_from {
+        Some((_, w0)) => {
+            let mut remaining = length;
+            let mut width = w0.min(0.125);
+            while remaining > 0.0 {
+                let take = width.min(remaining);
+                widths.push(take);
+                remaining -= take;
+                width = (width * 2.0).min(0.125);
+            }
+            if let Some((false, _)) = geometric_from {
+                widths.reverse();
+            }
         }
-        let diff = left.add(right).sub(whole);
-        if depth == 0 || diff.hi.abs() <= 15.0 * eps {
-            return Some(left.add(right).add(diff.div_f64(15.0)));
+        None => {
+            let panels = (length / 0.125).ceil().max(1.0) as usize;
+            widths = vec![length / panels as f64; panels];
         }
-        let l = rec(f, a, mid, eps / 2.0, left, depth - 1)?;
-        let r = rec(f, mid, b, eps / 2.0, right, depth - 1)?;
-        Some(l.add(r))
     }
-    let whole = simpson(f, a, b);
-    fin(rec(f, a, b, eps, whole, depth)?.value())
+    // Node positions in DD: f64 node rounding at |x| ~ 10
+    // (spacing 1.8e-15) times the integrand slope there
+    // put BVN(-9.9, 0, 0) 1.8e-14 relative off (proof31).
+    let mut total = Dd::from(0.0);
+    let mut start = Dd::from(a);
+    let last = widths.len() - 1;
+    for (i, width) in widths.into_iter().enumerate() {
+        // Last panel ends exactly at b in DD: f64 panel
+        // widths summing to a rounded length shifted the
+        // endpoint by ~1e-15, which the tail slope
+        // amplified to 1.8e-14 relative (proof31).
+        let width_dd = if i == last {
+            Dd::from(b).sub(start)
+        } else {
+            Dd::from(width)
+        };
+        let mid = start.add(width_dd.div_f64(2.0));
+        let mut sum = Dd::from(0.0);
+        for (node, weight) in NODES {
+            let u = mid.add(width_dd.mul_f64(0.5 * node));
+            sum = sum.add(f(u).mul_f64(weight));
+        }
+        total = total.add(sum.mul(width_dd).div_f64(2.0));
+        start = start.add(width_dd);
+    }
+    total
 }
 
 /// Bivariate standard normal CDF `P(X <= h, Y <= k)` with
@@ -3371,37 +3425,96 @@ fn adaptive_simpson_dd<F: Fn(f64) -> f64>(
 /// rho = 1/2 read 0.33333333498 instead of exactly 1/3,
 /// proof26.)
 pub fn bivariate_normal_cdf(h: f64, k: f64, rho: f64) -> Option<f64> {
+    use crate::numeric::Dd;
     if !h.is_finite() || !k.is_finite() || !rho.is_finite() || rho.abs() >= 1.0 {
         return None;
     }
-    if h <= -10.0 || k <= -10.0 {
+    if h > 10.0 && k > 10.0 {
+        // Complement form, so the integration below only
+        // ever runs on a tail/centre conditioning variable.
+        let tail = bivariate_normal_cdf(-h, -k, rho)?;
+        return fin((1.0 - normal_cdf(-h) - normal_cdf(-k) + tail).clamp(0.0, 1.0));
+    }
+    // Condition on the smaller bound (symmetric): the
+    // integral then runs over x <= min(h, k) with the
+    // integrand's mass at the right endpoint in the tail.
+    let (h, k) = if h <= k { (h, k) } else { (k, h) };
+    let bound = normal_cdf(h);
+    if bound == 0.0 {
         return Some(0.0);
     }
-    let s = (1.0 - rho * rho).sqrt();
-    let integrand = |x: f64| {
-        let phi = (-0.5 * x * x).exp() / (2.0 * std::f64::consts::PI).sqrt();
-        // Clamp before the CDF: (k - rho*x)/s overflows to
-        // inf for rho near 1 and huge k, the CDF refused
-        // inf, and unwrap_or(0.0) turned a saturated 1 into
-        // 0. Beyond +-40 the CDF is 0/1 to f64 precision.
-        let z = ((k - rho * x) / s).clamp(-40.0, 40.0);
-        phi * normal_cdf(z)
+    // s = sqrt(1 - rho^2) formed as sqrt((1-rho)(1+rho))
+    // in DD, and the integrand itself in DD: the f64
+    // integrand floored the Simpson tolerance and put
+    // (-6, -6, 0.9) 4.9e-14 relative off (proof31).
+    let s = Dd::from(1.0)
+        .sub(Dd::from(rho))
+        .mul(Dd::from(1.0).add(Dd::from(rho)))
+        .sqrt();
+    let inv_sqrt_two_pi = Dd {
+        hi: 0.398_942_280_401_432_7,
+        lo: -2.492_327_202e-17,
     };
-    let hi = h.min(10.0);
-    // Tolerance scaled to the result's magnitude (the
-    // CDF is at most min(Phi(h), Phi(k))): the flat
-    // 1e-13 absolute tolerance put (0, 0, 1/2) 5.2e-14
-    // relative off the exact 1/3 and the (-3, -3) tail
-    // 2.8e-12 off (proof30). The Simpson sums run in
-    // double-double so the tighter tolerance is not
-    // floored by f64 summation rounding.
-    let bound = normal_cdf(h).min(normal_cdf(k));
-    // (A much tighter eps never satisfies the stopping
-    // criterion: the f64 integrand's own rounding floors
-    // the panel difference at ~20x a 1e-17-relative eps,
-    // recursing to the depth cap everywhere.)
-    let eps = (bound * 5e-16).max(1e-25);
-    let val = adaptive_simpson_dd(&integrand, -10.0, hi, eps, 24)?;
+    let integrand = |x_dd: Dd| {
+        let phi = x_dd.mul(x_dd).div_f64(-2.0).exp_dd().mul(inv_sqrt_two_pi);
+        // Clamp before the CDF: (k - rho*x)/s overflows to
+        // inf for rho near 1 and huge k. Beyond +-40 the
+        // CDF is 0/1 to f64 precision.
+        let num = Dd::from(k).sub(Dd::from(rho).mul(x_dd));
+        if num.hi >= 40.0 * s.value() {
+            phi
+        } else if num.hi <= -40.0 * s.value() {
+            Dd::from(0.0)
+        } else {
+            phi.mul(crate::analysis::normal_cdf_dd_value(num.div(s)))
+        }
+    };
+    // Lower limit 12 sd below the endpoint (and at most
+    // -12): the old flat -10 truncation read (-9.9, 0, 0)
+    // 35% low and refused h <= -10 outright although
+    // (-10, -10, 0.5) is 4.4e-32 (proof31).
+    let lo = (-12.0f64).min(h - 12.0);
+    // Split at the conditional-CDF transition x = k/rho
+    // (width s/|rho|, sharp as rho -> 1) and at the phi
+    // peak, with geometric panels away from the
+    // transition. The old adaptive Simpson's absolute
+    // eps floor capped (-8, 0, 0.5) at 1.2e-8 relative
+    // and (-8, -8, 0.5) at 4.0e-7, and scaling eps to
+    // Phi(h) still left the latter 1.2e-14 off after
+    // seconds of recursion (proof31).
+    let transition = if rho != 0.0 {
+        let x0 = k / rho;
+        (lo < x0 && x0 < h).then_some(x0)
+    } else {
+        None
+    };
+    let mut points = vec![lo, h];
+    if let Some(x0) = transition {
+        points.push(x0);
+    }
+    if lo < 0.0 && 0.0 < h {
+        points.push(0.0);
+    }
+    points.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let w0 = if rho != 0.0 {
+        (s.value() / rho.abs()).clamp(1e-15, 0.125)
+    } else {
+        0.125
+    };
+    let mut total = Dd::from(0.0);
+    for segment in points.windows(2) {
+        let (a, b) = (segment[0], segment[1]);
+        if b <= a {
+            continue;
+        }
+        let geometric = match transition {
+            Some(x0) if a == x0 => Some((true, w0)),
+            Some(x0) if b == x0 => Some((false, w0)),
+            _ => None,
+        };
+        total = total.add(gauss_legendre_dd(&integrand, a, b, geometric));
+    }
+    let val = total.value();
     if !val.is_finite() || val < -1e-9 || val > 1.0 + 1e-9 {
         return None;
     }

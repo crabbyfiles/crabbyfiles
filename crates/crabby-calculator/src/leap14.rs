@@ -3096,28 +3096,31 @@ pub fn kupiec_lr(exceptions: usize, trials: usize, confidence: f64) -> Option<f6
     {
         return None;
     }
-    let n = trials as f64;
-    let x = exceptions as f64;
-    // Null log-likelihood from confidence directly:
-    // ln(1 - confidence) via log1p and ln(confidence)
-    // itself. Forming p = 1 - confidence first rounded to
-    // exactly 1 at subnormal confidence and ln(0) refused
-    // a finite statistic.
-    let mut ll_null = 0.0;
-    if x > 0.0 {
-        ll_null += x * (-confidence).ln_1p();
+    // Log-likelihoods in double-double: in f64 the
+    // ~-12.9-magnitude terms cancelled to the statistic
+    // and put it 3.0e-15 relative off (proof31). Null
+    // from confidence directly: ln(1 - confidence) and
+    // ln(confidence) in DD, so subnormal confidence does
+    // not round p = 1 - confidence to exactly 1.
+    use crate::numeric::Dd;
+    let n = Dd::from(trials as f64);
+    let x = Dd::from(exceptions as f64);
+    let conf = Dd::from(confidence);
+    let mut ll_null = Dd::from(0.0);
+    if exceptions > 0 {
+        ll_null = ll_null.add(x.mul(Dd::from(1.0).sub(conf).ln()));
     }
-    if n - x > 0.0 {
-        ll_null += (n - x) * confidence.ln();
+    if exceptions < trials {
+        ll_null = ll_null.add(n.sub(x).mul(conf.ln()));
     }
-    let mut ll_alt = 0.0;
-    if x > 0.0 {
-        ll_alt += x * (x / n).ln();
+    let mut ll_alt = Dd::from(0.0);
+    if exceptions > 0 {
+        ll_alt = ll_alt.add(x.mul(x.div(n).ln()));
     }
-    if n - x > 0.0 {
-        ll_alt += (n - x) * ((n - x) / n).ln();
+    if exceptions < trials {
+        ll_alt = ll_alt.add(n.sub(x).mul(n.sub(x).div(n).ln()));
     }
-    let lr = -2.0 * (ll_null - ll_alt);
+    let lr = ll_null.sub(ll_alt).mul_f64(-2.0).value();
     fin(lr.max(0.0))
 }
 

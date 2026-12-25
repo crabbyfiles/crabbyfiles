@@ -3761,41 +3761,56 @@ pub fn kepler_solve_elliptic(mean_anomaly: f64, eccentricity: f64) -> Option<f64
     if !fin(mean_anomaly) || !fin(eccentricity) || !(0.0..1.0).contains(&eccentricity) {
         return None;
     }
+    // Safeguarded Newton in double-double with a relative
+    // bracket stop: the f64 form stopped at an absolute
+    // 1e-15 bracket, so E ~ 1e-4 came back 3.7e-14
+    // relative off and the e -> 1 case 5.2e-15 (proof31).
+    let tau = Dd {
+        hi: std::f64::consts::TAU,
+        lo: 2.449_293_598_294_706_4e-16,
+    };
     let turns = (mean_anomaly / (2.0 * std::f64::consts::PI)).round();
-    let m = mean_anomaly - turns * 2.0 * std::f64::consts::PI;
-    // Bracket [m-1, m+1] (E = m + e sin E, e < 1) with
-    // safeguarded Newton: plain Newton from +pi diverged
-    // for m < 0, e -> 1 (first step lands where f' ~ 0,
-    // next jumps hundreds of radians) and refused.
-    let (mut lo, mut hi) = (m - 1.0, m + 1.0);
+    let m = Dd::from(mean_anomaly).sub(tau.mul_f64(turns));
+    // Bracket [m-1, m+1] (E = m + e sin E, e < 1): plain
+    // Newton from +pi diverged for m < 0, e -> 1 (first
+    // step lands where f' ~ 0, next jumps hundreds of
+    // radians) and refused.
+    let (mut lo, mut hi) = (m.sub(Dd::from(1.0)), m.add(Dd::from(1.0)));
     let mut e_anom = if eccentricity < 0.8 {
         m
     } else {
-        std::f64::consts::PI.copysign(m)
+        Dd::from(std::f64::consts::PI.copysign(m.value()))
+    };
+    if e_anom.hi < lo.hi {
+        e_anom = lo;
     }
-    .clamp(lo, hi);
+    if e_anom.hi > hi.hi {
+        e_anom = hi;
+    }
+    let ecc = Dd::from(eccentricity);
     for _ in 0..200 {
-        let f = e_anom - eccentricity * e_anom.sin() - m;
-        if f > 0.0 {
+        let (sin_e, cos_e) = e_anom.sin_cos();
+        let f = e_anom.sub(ecc.mul(sin_e)).sub(m);
+        if f.hi > 0.0 {
             hi = e_anom;
-        } else if f < 0.0 {
+        } else if f.hi < 0.0 {
             lo = e_anom;
         } else {
             break;
         }
-        if hi - lo <= 1e-15 {
-            e_anom = 0.5 * (lo + hi);
+        if hi.sub(lo).hi <= 1e-21 * (1.0 + e_anom.hi.abs()) {
+            e_anom = lo.add(hi).div_f64(2.0);
             break;
         }
-        let fp = 1.0 - eccentricity * e_anom.cos();
-        let newton = e_anom - f / fp;
-        e_anom = if newton > lo && newton < hi {
+        let fp = Dd::from(1.0).sub(ecc.mul(cos_e));
+        let newton = e_anom.sub(f.div(fp));
+        e_anom = if newton.hi > lo.hi && newton.hi < hi.hi {
             newton
         } else {
-            0.5 * (lo + hi)
+            lo.add(hi).div_f64(2.0)
         };
     }
-    let v = e_anom + turns * 2.0 * std::f64::consts::PI;
+    let v = e_anom.add(tau.mul_f64(turns)).value();
     fin(v).then_some(v)
 }
 

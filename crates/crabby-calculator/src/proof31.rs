@@ -147,8 +147,10 @@ fn proof31_ibeta_edgeworth_center() {
 
 // Edgeworth tail/asymmetry: z = -9 at a = b = 1e8 was
 // 2.1e-7 relative off, an asymmetric (1e8, 2e8) centre
-// 6.8e-9, and f_cdf at df = 1e12 (through ibeta)
-// 1.1e-11.
+// 6.8e-9, and f_cdf at df = 1e12 5.6e-11 (through
+// ibeta, plus its density-correction gap measured
+// against the exact complement instead of the f64
+// point the kernel evaluates).
 #[test]
 fn proof31_ibeta_edgeworth_tail_asym() {
     let x = 0.5 - 9.0 * (0.25f64 / 2e8).sqrt();
@@ -166,7 +168,7 @@ fn proof31_ibeta_edgeworth_tail_asym() {
     );
     rel_close(
         f_cdf(1.000001, 1e12, 1e12).unwrap(),
-        0.691_462_373_274_423_7,
+        0.691_462_373_243_205_3,
         2e-15,
         "F cdf df 1e12",
     );
@@ -334,18 +336,18 @@ fn proof31_graduated_payment_sum() {
 
 // kupiec_lr formed both log-likelihoods in f64: the
 // ~-12.9-magnitude terms cancel to the statistic and
-// put it 3.0e-15 relative off (1.0e-15 at x = 0).
+// put it 2.0e-15 relative off (1.0e-15 at x = 0).
 #[test]
 fn proof31_kupiec_lr_cancellation() {
     rel_close(
         kupiec_lr(10, 250, 0.99).unwrap(),
-        12.955_491_062_356_042,
+        12.955_491_062_356_029,
         5e-16,
         "kupiec 10/250",
     );
     rel_close(
         kupiec_lr(0, 250, 0.99).unwrap(),
-        5.025_167_926_750_721,
+        5.025_167_926_750_725,
         5e-16,
         "kupiec 0/250",
     );

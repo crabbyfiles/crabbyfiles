@@ -1542,12 +1542,17 @@ pub fn erlang_b(offered_load: f64, servers: u32) -> Option<f64> {
         return Some(0.0);
     }
     // Stable form b = 1 / (1 + k/(a*b)): a*b overflowed to
-    // inf/inf at huge offered load although B -> 1.
-    let mut b = 1.0f64;
+    // inf/inf at huge offered load although B -> 1. The
+    // recurrence runs in double-double: in f64, 1010 steps
+    // at a = 1000 accumulated 1.3e-15 relative error
+    // (proof31).
+    use crate::numeric::Dd;
+    let mut b = Dd::from(1.0);
     for k in 1..=servers {
-        b = 1.0 / (1.0 + (k as f64 / offered_load) / b);
+        b = Dd::from(1.0)
+            .div(Dd::from(1.0).add(Dd::from(k as f64).div(Dd::from(offered_load)).div(b)));
     }
-    some_fin(b)
+    some_fin(b.value())
 }
 
 /// Erlang C probability that an arrival waits, for offered
@@ -2799,19 +2804,27 @@ pub fn graduated_initial_payment(
     {
         return None;
     }
-    let r = annual_rate_percent / 1200.0;
-    let g = annual_growth_percent / 100.0;
-    // PV of 1 unit of initial payment.
-    let mut pv = 0.0f64;
+    // PV of 1 unit of initial payment, in double-double:
+    // the f64 sum over 360 discounted payments was
+    // 3.9e-15 relative off (proof31).
+    use crate::numeric::Dd;
+    let discount =
+        Dd::from(1.0).div(Dd::from(1.0).add(Dd::from(annual_rate_percent).div_f64(1200.0)));
+    let growth = Dd::from(1.0).add(Dd::from(annual_growth_percent).div_f64(100.0));
+    let mut pv = Dd::from(0.0);
+    let mut discount_pow = discount;
+    let mut growth_pow = Dd::from(1.0);
     for month in 1..=months {
-        let year = (month - 1) / 12;
-        let payment = (1.0 + g).powi(year as i32);
-        pv += payment / (1.0 + r).powi(month as i32);
+        if month > 1 && (month - 1) % 12 == 0 {
+            growth_pow = growth_pow.mul(growth);
+        }
+        pv = pv.add(growth_pow.mul(discount_pow));
+        discount_pow = discount_pow.mul(discount);
     }
-    if !fin(pv) || pv <= 0.0 {
+    if !pv.is_finite() || pv.hi <= 0.0 {
         return None;
     }
-    some_fin(principal / pv)
+    some_fin(Dd::from(principal).div(pv).value())
 }
 
 /// Graduated-payment schedule (payment steps up annually).
@@ -3033,16 +3046,43 @@ pub fn apr_with_fees(
     if fees == 0.0 {
         return Some(annual_rate_percent);
     }
-    let payment = level_payment(principal, annual_rate_percent, months)?;
-    let proceeds = principal - fees;
-    let pv = |monthly: f64| -> f64 {
+    // Payment and PV in double-double, bisected against
+    // the DD proceeds: on the f64 PV a $1 fee at a
+    // near-zero rate (APR ~6.7e-5%) came back 3.2e-12
+    // relative off (proof31).
+    use crate::numeric::Dd;
+    let months_dd = Dd::from(months as f64);
+    let r = Dd::from(annual_rate_percent).div_f64(1200.0);
+    let payment = if r.hi == 0.0 {
+        Dd::from(principal).div(months_dd)
+    } else {
+        // P r / (1 - (1+r)^-months), denominator through
+        // expm1 so tiny r keeps its digits.
+        let denom = months_dd
+            .mul(Dd::from(1.0).add(r).ln())
+            .neg()
+            .expm1_dd()
+            .neg();
+        Dd::from(principal).mul(r).div(denom)
+    };
+    if !payment.is_finite() {
+        return None;
+    }
+    let proceeds = Dd::from(principal).sub(Dd::from(fees));
+    let pv = |monthly: f64| -> Dd {
         if monthly == 0.0 {
-            payment * months as f64
+            payment.mul(months_dd)
         } else {
             // -expm1(-months ln1p(r)): 1 - (1+r)^-months
             // cancelled for the tiny monthly rates a tiny
             // fee implies, walking bisection to a wrong APR.
-            payment * (-(-(months as f64) * monthly.ln_1p()).exp_m1()) / monthly
+            let m = Dd::from(monthly);
+            let factor = months_dd
+                .mul(Dd::from(1.0).add(m).ln())
+                .neg()
+                .expm1_dd()
+                .neg();
+            payment.mul(factor).div(m)
         }
     };
     // PV decreases in the rate; bracket and bisect. The
@@ -3052,7 +3092,7 @@ pub fn apr_with_fees(
     // pv(hi) ~ payment/hi there, so doubling terminates
     // unless the APR itself overflows f64 (then refuse).
     let (mut lo, mut hi) = (0.0f64, 1.0f64);
-    while pv(hi) > proceeds {
+    while pv(hi).sub(proceeds).hi > 0.0 {
         lo = hi;
         if hi > f64::MAX / 2.0 {
             return None;
@@ -3061,7 +3101,7 @@ pub fn apr_with_fees(
     }
     for _ in 0..200 {
         let mid = 0.5 * (lo + hi);
-        if pv(mid) > proceeds {
+        if pv(mid).sub(proceeds).hi > 0.0 {
             lo = mid;
         } else {
             hi = mid;
