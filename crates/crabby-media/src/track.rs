@@ -1413,7 +1413,12 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// unknown), and FNumber never lies below the
 /// minimum F-number it states (a zero minimum
 /// is unknown; neither stated F-number is a
-/// largest F-number). ApertureValue and
+/// largest F-number), nor below the minimum at
+/// its maximum focal length when shot at that
+/// length; a prime lens, its focal bounds one
+/// length, states that one length's minimum
+/// F-number twice, so the two stated values
+/// agree. ApertureValue and
 /// MaxApertureValue
 /// state APEX aperture values (a wider aperture
 /// a smaller value), so a stated ApertureValue
@@ -1560,6 +1565,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let mut max_aperture_value: Option<(u32, u32)> = None;
         let mut f_number: Option<(u32, u32)> = None;
         let mut lens_min_f_number: Option<(u32, u32)> = None;
+        let mut lens_max_focal_min_f_number: Option<(u32, u32)> = None;
         let (mut cell_width, mut cell_length) = (false, false);
         let mut thresholding_value: Option<u16> = None;
         let (mut number_of_inks, mut dot_range_count) = (None::<u64>, None::<u64>);
@@ -3036,14 +3042,20 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     // focal length, then the minimum
                     // F-number at each (0 = unknown); a
                     // stated minimum does not exceed
-                    // its maximum. The focal range is
+                    // its maximum, and a prime lens,
+                    // its focal bounds one length,
+                    // states that one length's minimum
+                    // F-number twice, so its two stated
+                    // values agree. The focal range is
                     // checked below against a stated
                     // FocalLength, and the minimum
-                    // F-number against a stated FNumber.
+                    // F-numbers against a stated
+                    // FNumber.
                     let r = rats(value);
                     if ty == 5 && n == 4 {
                         lens_focal_range = Some((r[0], r[1]));
                         lens_min_f_number = Some(r[2]);
+                        lens_max_focal_min_f_number = Some(r[3]);
                     }
                     let ordered = |lo: (u32, u32), hi: (u32, u32)| {
                         lo.0 == 0
@@ -3051,7 +3063,16 @@ fn png_exif_exact(data: &[u8]) -> bool {
                             || u128::from(lo.0) * u128::from(hi.1)
                                 <= u128::from(hi.0) * u128::from(lo.1)
                     };
-                    ty == 5 && n == 4 && ordered(r[0], r[1]) && ordered(r[2], r[3])
+                    let equal = |a: (u32, u32), b: (u32, u32)| {
+                        u128::from(a.0) * u128::from(b.1) == u128::from(b.0) * u128::from(a.1)
+                    };
+                    let prime_agrees = !(r[0].0 > 0
+                        && r[1].0 > 0
+                        && equal(r[0], r[1])
+                        && r[2].0 > 0
+                        && r[3].0 > 0)
+                        || equal(r[2], r[3]);
+                    ty == 5 && n == 4 && ordered(r[0], r[1]) && ordered(r[2], r[3]) && prime_agrees
                 }
                 // CompositeImage: 1 unknown, 2 not a
                 // composite, 3 composite capture;
@@ -3413,6 +3434,36 @@ fn png_exif_exact(data: &[u8]) -> bool {
         // (unknown) minimum, they state as before.
         if let (Some(f_number), Some(least)) = (f_number, lens_min_f_number) {
             if least.0 > 0
+                && u128::from(f_number.0) * u128::from(least.1)
+                    < u128::from(least.0) * u128::from(f_number.1)
+            {
+                return false;
+            }
+        }
+        // LensSpecification likewise states the
+        // minimum F-number at its maximum focal
+        // length, so an image shot at that stated
+        // maximum (FocalLength) states an FNumber
+        // no wider than that minimum, even when the
+        // lens reaches a wider aperture at a
+        // shorter focal length. Either tag alone,
+        // at that minimum (wide open at maximum
+        // focal length), above it, at a shorter
+        // focal length below it (the minimum
+        // between the stated focal bounds is not
+        // stated here), and beside a zero (unknown)
+        // maximum focal length or minimum F-number,
+        // they state as before.
+        if let (Some(f_number), Some(focal), Some((_, most)), Some(least)) = (
+            f_number,
+            focal_length,
+            lens_focal_range,
+            lens_max_focal_min_f_number,
+        ) {
+            if most.0 > 0
+                && least.0 > 0
+                && u128::from(focal.0) * u128::from(most.1)
+                    == u128::from(most.0) * u128::from(focal.1)
                 && u128::from(f_number.0) * u128::from(least.1)
                     < u128::from(least.0) * u128::from(f_number.1)
             {
