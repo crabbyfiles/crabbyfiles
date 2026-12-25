@@ -212,6 +212,9 @@ pub enum OffsetSource {
     Env,
     SystemDate,
     UtcFallback,
+    /// `CRABBY_TZ_OFFSET_SECS` was present but invalid:
+    /// offset is UTC, but not because nothing was configured.
+    InvalidEnv,
 }
 
 impl OffsetSource {
@@ -221,6 +224,7 @@ impl OffsetSource {
             OffsetSource::Env => "from CRABBY_TZ_OFFSET_SECS",
             OffsetSource::SystemDate => "from system date",
             OffsetSource::UtcFallback => "UTC fallback (no local offset found)",
+            OffsetSource::InvalidEnv => "UTC fallback (CRABBY_TZ_OFFSET_SECS invalid)",
         }
     }
 }
@@ -255,19 +259,33 @@ pub fn parse_env_offset_secs(v: &str) -> Option<i32> {
 #[cfg(unix)]
 fn system_date_offset_min() -> Option<i32> {
     use std::io::Read;
+    // env_clear: an inherited TZ would let whoever launched
+    // the greeter choose the offset mislabelled SystemDate,
+    // and inherited secrets have no business in `date`.
     let mut child = std::process::Command::new("/bin/date")
         .arg("+%z")
+        .env_clear()
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
     let mut stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.by_ref().take(17).read_to_end(&mut buf);
-        let _ = tx.send(buf);
-    });
+    // Builder, not spawn: thread exhaustion must degrade to
+    // UTC fallback, not panic the lock path.
+    if std::thread::Builder::new()
+        .spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.by_ref().take(17).read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        })
+        .is_err()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     let status = loop {
         match child.try_wait() {
@@ -299,13 +317,13 @@ pub fn discover_offset_min() -> (i32, OffsetSource) {
     // absence: it must not fall through to system date.
     if let Some(v) = std::env::var_os("CRABBY_TZ_OFFSET_SECS") {
         let Some(v) = v.to_str() else {
-            return (0, OffsetSource::UtcFallback);
+            return (0, OffsetSource::InvalidEnv);
         };
         // Present-but-invalid explicit config must not silently
         // fall through to a different offset source.
         return match parse_env_offset_secs(&v) {
             Some(min) => (min, OffsetSource::Env),
-            None => (0, OffsetSource::UtcFallback),
+            None => (0, OffsetSource::InvalidEnv),
         };
     }
     #[cfg(unix)]
@@ -332,9 +350,21 @@ pub fn format_countdown(secs: i64) -> String {
     let (h, rem) = (rem / 3600, rem % 3600);
     let (m, s) = (rem / 60, rem % 60);
     if d > 0 {
-        format!("{d} d {h} h")
+        // Ceil the displayed hour: truncating underreports
+        // a lockout by up to 59 minutes.
+        let h = if rem % 3600 > 0 { h + 1 } else { h };
+        if h == 24 {
+            format!("{} d 0 h", d + 1)
+        } else {
+            format!("{d} d {h} h")
+        }
     } else if h > 0 {
-        format!("{h} h {m} min")
+        let m = if s > 0 { m + 1 } else { m };
+        if m == 60 {
+            format!("{} h 0 min", h + 1)
+        } else {
+            format!("{h} h {m} min")
+        }
     } else if m > 0 {
         if s > 0 {
             format!("{m} min {s} s")
@@ -553,7 +583,21 @@ mod auth4_tests {
         let printed = format_date_long(&c);
         assert!(printed.ends_with("10000000"), "{printed}");
         assert_eq!(format_countdown(i64::MAX), "more than 7 days");
-        assert_eq!(format_countdown(3661), "1 h 1 min");
+        assert_eq!(format_countdown(3661), "1 h 2 min");
         assert_eq!(format_countdown(125), "2 min 5 s");
+    }
+}
+
+#[cfg(test)]
+mod auth5_tests {
+    use super::*;
+    #[test]
+    fn auth5_countdown_ceils() {
+        assert_eq!(format_countdown(86_400 + 59 * 60), "1 d 1 h");
+        assert_eq!(format_countdown(3661), "1 h 2 min");
+        assert_eq!(
+            OffsetSource::InvalidEnv.label(),
+            "UTC fallback (CRABBY_TZ_OFFSET_SECS invalid)"
+        );
     }
 }

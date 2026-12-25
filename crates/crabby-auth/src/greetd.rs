@@ -76,9 +76,12 @@ impl SecretAnswer {
             return false;
         }
         let mut buf = [0u8; 4];
-        let encoded = c.encode_utf8(&mut buf).as_bytes().to_vec();
+        let len = c.len_utf8();
+        c.encode_utf8(&mut buf);
+        // Extend from the stack buffer directly: an owned
+        // copy per character left unwiped heap fragments.
+        self.bytes.extend_from_slice(&buf[..len]);
         wipe(&mut buf);
-        self.bytes.extend_from_slice(&encoded);
         true
     }
     pub fn backspace(&mut self) -> bool {
@@ -419,6 +422,23 @@ fn validate_start(cmd: &[String], env: &[String]) -> Result<()> {
             || key.starts_with("GCOV_")
             || key.starts_with("RUST")
             || key.starts_with("GOOGLE_")
+            || key.starts_with("EGL_")
+            || key.starts_with("MESA_")
+            || key.starts_with("LIBGL_")
+            || key.starts_with("PIPEWIRE_")
+            || key.starts_with("ALSA_")
+            || key.starts_with("FONTCONFIG_")
+            || key.starts_with("XCURSOR_")
+            || key.starts_with("XKB_")
+            || key.starts_with("PKG_CONFIG_")
+            || key.starts_with("PIP_")
+            || key.starts_with("LISTEN_")
+            || key.starts_with("GST_")
+            || key.starts_with("GDK_")
+            || key.starts_with("WEBKIT_")
+            || key.starts_with("MOZ_")
+            || key.starts_with("CHROME_")
+            || key.starts_with("ELECTRON_")
             || matches!(
                 key,
                 "IFS"
@@ -541,6 +561,41 @@ fn validate_start(cmd: &[String], env: &[String]) -> Result<()> {
                     | "MFLAGS"
                     | "RUSTFLAGS"
                     | "RUSTDOCFLAGS"
+                    | "VIRTUAL_ENV"
+                    | "GOPATH"
+                    | "GOENV"
+                    | "GOROOT"
+                    | "HTTP_PROXY"
+                    | "HTTPS_PROXY"
+                    | "ALL_PROXY"
+                    | "FTP_PROXY"
+                    | "http_proxy"
+                    | "https_proxy"
+                    | "all_proxy"
+                    | "ftp_proxy"
+                    | "NO_PROXY"
+                    | "no_proxy"
+                    | "REQUESTS_CA_BUNDLE"
+                    | "CURL_CA_BUNDLE"
+                    | "NODE_EXTRA_CA_CERTS"
+                    | "GIT_SSL_CAINFO"
+                    | "CONDA_PREFIX"
+                    | "PYENV_ROOT"
+                    | "NVM_DIR"
+                    | "VOLTA_HOME"
+                    | "ASDF_DIR"
+                    | "MISE_DATA_DIR"
+                    | "SDKMAN_DIR"
+                    | "ANDROID_HOME"
+                    | "ANDROID_SDK_ROOT"
+                    | "JAVA_HOME"
+                    | "OPENSSL_DIR"
+                    | "PKG_CONFIG_PATH"
+                    | "ACLOCAL_PATH"
+                    | "CMAKE_PREFIX_PATH"
+                    | "MESON_PACKAGE_CACHE_DIR"
+                    | "VCPKG_ROOT"
+                    | "CONAN_HOME"
             );
         if !key_ok
             || (loader_var && key != "XDG_SESSION_TYPE")
@@ -1211,8 +1266,7 @@ impl<S: Read + Write> GreetdClient<S> {
             ),
         }
     }
-    fn write_all_deadline(&mut self, mut buf: &[u8]) -> io::Result<()> {
-        let end = std::time::Instant::now() + self.deadline;
+    fn write_all_deadline(&mut self, mut buf: &[u8], end: std::time::Instant) -> io::Result<()> {
         while !buf.is_empty() {
             match self.stream.write(buf) {
                 Ok(0) => {
@@ -1233,6 +1287,9 @@ impl<S: Read + Write> GreetdClient<S> {
                             "greetd request deadline exceeded",
                         ));
                     }
+                    // WouldBlock retry without waiting is a
+                    // busy-spin for the whole deadline.
+                    std::thread::sleep(std::time::Duration::from_millis(1));
                 }
                 Err(e) => return Err(e),
             }
@@ -1242,6 +1299,15 @@ impl<S: Read + Write> GreetdClient<S> {
                     "greetd request deadline exceeded",
                 ));
             }
+        }
+        // Flush inside the same deadline: a flush that
+        // blocks past it is a deadline failure, and flush
+        // errors are not success.
+        if std::time::Instant::now() >= end {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "greetd request deadline exceeded",
+            ));
         }
         self.stream.flush()
     }
@@ -1267,6 +1333,7 @@ impl<S: Read + Write> GreetdClient<S> {
                             "greetd response deadline exceeded",
                         ));
                     }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
                 }
                 Err(e) => return Err(e),
             }
@@ -1301,14 +1368,17 @@ impl<S: Read + Write> GreetdClient<S> {
             _ => {}
         }
         drop(req);
-        let write_result = self.write_all_deadline(&frame);
+        // One deadline for write+flush+read: separate write
+        // and read deadlines doubled the documented bound.
+        let end = std::time::Instant::now() + self.deadline;
+        let write_result = self.write_all_deadline(&frame, end);
         wipe(&mut frame);
         wipe_spare(&mut frame);
         if let Err(e) = write_result {
             self.conversation.mark_transport_failed();
             return Err(GreetdError::Io(e));
         }
-        let resp = match self.read_response() {
+        let resp = match self.read_response(end) {
             Ok(r) => r,
             Err(e) => {
                 self.conversation.mark_transport_failed();
@@ -1318,10 +1388,10 @@ impl<S: Read + Write> GreetdClient<S> {
         self.conversation.on_response(resp)
     }
 
-    fn read_response(&mut self) -> Result<GreetdResponse> {
-        // One deadline for prefix+payload: a trickling peer
-        // cannot reset the clock per byte.
-        let end = std::time::Instant::now() + self.deadline;
+    fn read_response(&mut self, end: std::time::Instant) -> Result<GreetdResponse> {
+        // Caller-supplied deadline covers prefix+payload and
+        // the preceding write: a trickling peer cannot reset
+        // the clock per byte or per phase.
         let mut prefix = [0u8; 4];
         self.read_exact_deadline(&mut prefix, end)?;
         let len = u32::from_ne_bytes(prefix) as usize;
@@ -1390,7 +1460,8 @@ impl<S: Read + Write> GreetdClient<S> {
         // Bypass on_response: state is already Cancelled, and the
         // only legal reply is success.
         let mut frame = encode_request(&GreetdRequest::CancelSession)?;
-        let result = self.write_all_deadline(&frame);
+        let end = std::time::Instant::now() + self.deadline;
+        let result = self.write_all_deadline(&frame, end);
         wipe(&mut frame);
         wipe_spare(&mut frame);
         // Any failure here leaves the cancel reply unconsumed:
@@ -1400,7 +1471,7 @@ impl<S: Read + Write> GreetdClient<S> {
             self.conversation.state = ConversationState::Failed;
             return Err(GreetdError::from(e));
         }
-        match self.read_response() {
+        match self.read_response(end) {
             Ok(GreetdResponse::Success) => Ok(ConversationEvent::Cancelled),
             Ok(_other) => {
                 self.conversation.state = ConversationState::Failed;

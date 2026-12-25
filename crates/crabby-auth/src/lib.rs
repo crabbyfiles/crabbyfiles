@@ -83,15 +83,15 @@ pub fn initials_for(display_name: &str, fallback: &str) -> String {
     // bound applies before split_whitespace, which would
     // otherwise walk a megabyte of leading whitespace whole.
     let bounded: String = display_name.chars().take(4096).collect();
-    let mut budget = 512usize;
     for word in bounded.split_whitespace().take(64) {
-        if out.chars().count() >= 2 || budget == 0 {
+        if out.chars().count() >= 2 {
             break;
         }
-        let found = word.chars().take(budget).find(|c| {
-            budget -= 1;
-            c.is_alphanumeric()
-        });
+        // The 4096-char bound above is the scan cap; a
+        // separate small budget exhausted by leading
+        // punctuation painted the fallback identity's
+        // initial for a name that had its own later.
+        let found = word.chars().find(|c| c.is_alphanumeric());
         if let Some(c) = found {
             if let Some(up) = c.to_uppercase().next() {
                 out.push(up);
@@ -143,7 +143,7 @@ impl NotificationPrivacy {
         match self {
             NotificationPrivacy::ShowAll => NotificationPrivacy::HideBody,
             NotificationPrivacy::HideBody => NotificationPrivacy::HideAll,
-            NotificationPrivacy::HideAll => NotificationPrivacy::HideBody,
+            NotificationPrivacy::HideAll => NotificationPrivacy::HideAll,
         }
     }
 }
@@ -313,11 +313,42 @@ impl LockoutPolicy {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LockoutState {
-    pub consecutive_failures: u32,
-    pub locked_until_unix: Option<i64>,
+    // Private: a hand-built/deserialized state must go
+    // through `restored`, which refuses shapes that would
+    // silently reset throttling.
+    consecutive_failures: u32,
+    locked_until_unix: Option<i64>,
 }
 
 impl LockoutState {
+    pub fn consecutive_failures(&self) -> u32 {
+        self.consecutive_failures
+    }
+    pub fn locked_until_unix(&self) -> Option<i64> {
+        self.locked_until_unix
+    }
+    /// Restore persisted state, fail-closed: absurd failure
+    /// counts and lockout ends more than a day past `now`
+    /// (or before the epoch) are not writer output and yield
+    /// a locked state instead of a reset one.
+    pub fn restored(
+        consecutive_failures: u32,
+        locked_until_unix: Option<i64>,
+        now_unix: i64,
+    ) -> Self {
+        let sane_until =
+            locked_until_unix.is_none_or(|u| (0..=now_unix.saturating_add(86_400)).contains(&u));
+        if consecutive_failures > 1_000 || !sane_until {
+            return Self {
+                consecutive_failures: 1_000,
+                locked_until_unix: Some(now_unix.saturating_add(300)),
+            };
+        }
+        Self {
+            consecutive_failures,
+            locked_until_unix,
+        }
+    }
     pub fn remaining_secs(&self, now_unix: i64) -> i64 {
         self.locked_until_unix
             .map(|until| until.saturating_sub(now_unix).max(0))
@@ -451,7 +482,14 @@ impl Authenticator for DemoAuthenticator {
         }
     }
     fn backend_label(&self) -> &'static str {
-        self.label
+        // The label is not caller-trusted: a demo wired in
+        // with a real backend's name must still read as a
+        // demo wherever it is shown.
+        if self.label.to_ascii_lowercase().contains("demo") {
+            self.label
+        } else {
+            "DEMO authenticator (not a real backend)"
+        }
     }
 }
 
@@ -492,7 +530,7 @@ mod tests {
         assert!(s.is_locked_out(1_000 + p.free_attempts as i64));
         s.record_success();
         assert!(!s.is_locked_out(2_000));
-        assert_eq!(s.consecutive_failures, 0);
+        assert_eq!(s.consecutive_failures(), 0);
     }
 
     #[test]
@@ -544,6 +582,13 @@ mod tests {
             consecutive_failures: 9,
             locked_until_unix: Some(i64::MAX),
         };
+        // Restored hostile state fails closed, never resets.
+        let r = LockoutState::restored(u32::MAX, None, 1_000);
+        assert!(r.is_locked_out(1_000));
+        assert_eq!(
+            LockoutState::restored(2, Some(900), 1_000).consecutive_failures(),
+            2
+        );
         assert_eq!(s.remaining_secs(i64::MIN), i64::MAX);
         // Failure during lockout does not extend or count.
         let before = s;
@@ -796,7 +841,11 @@ mod auth4_tests {
         assert!(e.is_empty() && e.kind() == CredentialKind::Password);
         assert_eq!(
             NotificationPrivacy::HideAll.next(),
-            NotificationPrivacy::HideBody
+            NotificationPrivacy::HideAll
+        );
+        assert_eq!(
+            DemoAuthenticator::new(false, "Windows Hello").backend_label(),
+            "DEMO authenticator (not a real backend)"
         );
         assert!(is_format_spoof('\u{13441}') && is_format_spoof('\u{13442}'));
         // Hostile policy floors are meaningful, not just nonzero.
