@@ -353,6 +353,11 @@ impl TouchpadSettings {
     /// a gesture. The dominant axis wins; diagonals are not a
     /// separate gesture.
     pub fn classify_swipe(fingers: u8, dx: f32, dy: f32, min_distance_px: f32) -> Option<Gesture> {
+        // Non-finite travel/threshold is no gesture: NaN comparisons
+        // are all false, which used to fall through to Swipe*Up.
+        if !dx.is_finite() || !dy.is_finite() || !min_distance_px.is_finite() {
+            return None;
+        }
         if (dx * dx + dy * dy).sqrt() < min_distance_px.max(1.0) {
             return None;
         }
@@ -373,6 +378,9 @@ impl TouchpadSettings {
     /// Pinch scale relative to gesture start (1.0 = unchanged).
     /// A dead zone around 1.0 avoids firing on jitter.
     pub fn classify_pinch(scale: f32) -> Option<Gesture> {
+        if !scale.is_finite() {
+            return None;
+        }
         if scale >= 1.15 {
             Some(Gesture::PinchOut)
         } else if scale <= 0.85 {
@@ -996,13 +1004,22 @@ impl AgentSettings {
         if req.actions_in_last_minute >= self.max_actions_per_minute.max(1) as u32 {
             return deny("agent action rate limit reached");
         }
-        if let Some(app) = &req.app {
-            if self.blocked_apps.iter().any(|a| a == app) {
-                return deny("target app is blocked for agent input");
+        match &req.app {
+            Some(app) => {
+                if self.blocked_apps.iter().any(|a| a == app) {
+                    return deny("target app is blocked for agent input");
+                }
+                if !self.allowed_apps.is_empty() && !self.allowed_apps.iter().any(|a| a == app) {
+                    return deny("target app is not on the agent allow list");
+                }
             }
-            if !self.allowed_apps.is_empty() && !self.allowed_apps.iter().any(|a| a == app) {
-                return deny("target app is not on the agent allow list");
+            // Unknown target + any app list configured: the lists
+            // cannot be checked, so fail closed (proof26) instead
+            // of skipping both checks.
+            None if !self.allowed_apps.is_empty() || !self.blocked_apps.is_empty() => {
+                return deny("target app is unknown; app allow/block lists cannot be checked");
             }
+            None => {}
         }
         if let Some(chord) = &req.chord {
             if chord.is_reserved() {
@@ -2712,5 +2729,60 @@ mod executor_tests {
             out.message
         );
         assert!(out.attempted.iter().all(|a| a[0] != "setxkbmap"));
+    }
+}
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_classify_swipe_non_finite_travel_is_no_gesture() {
+        assert_eq!(
+            TouchpadSettings::classify_swipe(3, f32::NAN, f32::NAN, 30.0),
+            None
+        );
+        assert_eq!(
+            TouchpadSettings::classify_swipe(3, f32::INFINITY, 0.0, 30.0),
+            None
+        );
+        assert_eq!(
+            TouchpadSettings::classify_swipe(3, 60.0, 0.0, f32::NAN),
+            None
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_unknown_target_app_bypasses_no_list() {
+        let mut a = AgentSettings {
+            enabled: true,
+            typing: Permission::Allow,
+            ..Default::default()
+        };
+        a.allowed_apps = vec!["crabbyfiles".into()];
+        assert_eq!(
+            a.authorize(&AgentRequest::new(AgentAction::TypeText))
+                .decision,
+            Permission::Deny,
+            "unknown app allowed despite a non-empty allowlist"
+        );
+        a.allowed_apps.clear();
+        a.blocked_apps = vec!["bank".into()];
+        assert_eq!(
+            a.authorize(&AgentRequest::new(AgentAction::TypeText))
+                .decision,
+            Permission::Deny,
+            "unknown app allowed despite a non-empty blocklist"
+        );
+        // A named, allowed app still works.
+        a.blocked_apps.clear();
+        a.allowed_apps = vec!["crabbyfiles".into()];
+        let mut req = AgentRequest::new(AgentAction::TypeText);
+        req.app = Some("crabbyfiles".into());
+        assert_eq!(a.authorize(&req).decision, Permission::Allow);
     }
 }
