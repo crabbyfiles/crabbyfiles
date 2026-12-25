@@ -655,4 +655,44 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn apply_record_refusal_leaves_book_unchanged() {
+        // Padded document makes whole-book validate() refuse after the
+        // entry/step mutation; a refused apply_record must not stick.
+        let mut book = WriterSectionsBook::demo();
+        book.document = " Annual Report ".into();
+        let before = book.clone();
+        assert!(book
+            .apply_record("Extra|15|16|portrait|A4|H|F|continue|1")
+            .is_err());
+        assert_eq!(book, before, "refused record_entry left entry stuck");
+
+        let mut book = WriterSectionsBook::demo();
+        book.document = " Annual Report ".into();
+        let before = book.clone();
+        assert!(book.apply_record("set-header:Front:New Header").is_err());
+        assert_eq!(book, before, "refused set-header left Front mutated");
+        assert_eq!(
+            book.entries
+                .iter()
+                .find(|e| e.name == "Front")
+                .unwrap()
+                .header_text,
+            "-"
+        );
+
+        let mut book = WriterSectionsBook::demo();
+        book.document = " Annual Report ".into();
+        let before = book.clone();
+        assert!(book.apply_record("set-footer:Body:New Footer").is_err());
+        assert_eq!(book, before, "refused set-footer left Body mutated");
+        assert_eq!(
+            book.entries
+                .iter()
+                .find(|e| e.name == "Body")
+                .unwrap()
+                .footer_text,
+            "Page"
+        );
+    }
 }
