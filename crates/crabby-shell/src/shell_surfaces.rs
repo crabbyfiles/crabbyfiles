@@ -7796,8 +7796,19 @@ impl UpdateState {
                         if f.len() != 4 || !matches!(f[1], "driver" | "optional") {
                             return Err(format!("update state refused: bad optional row {v:?}"));
                         }
+                        // The logical key rides inside the indexed
+                        // row, so duplicate-key refusal on the file
+                        // keys cannot see two rows for one id;
+                        // registering refuses a listed id and
+                        // selecting reads the first match.
+                        let id = clean18("update", "optional id", &unesc18(f[0])?, 128)?;
+                        if state.optional.iter().any(|o| o.id == id) {
+                            return Err(format!(
+                                "update state refused: duplicate optional update {id:?}"
+                            ));
+                        }
                         state.optional.push(OptionalUpdate {
-                            id: clean18("update", "optional id", &unesc18(f[0])?, 128)?,
+                            id,
                             kind: f[1].to_string(),
                             title: clean18("update", "optional title", &unesc18(f[2])?, 160)?,
                             selected: bool18("update", k, f[3])?,
@@ -10283,8 +10294,17 @@ impl AccountsState {
                                 "accounts state refused: bad work/school row {v:?} (connected needs a provider leg)"
                             ));
                         }
+                        // Adding refuses an already-listed label;
+                        // two loaded rows for one label would
+                        // contradict each other.
+                        let label = clean18("accounts", "work/school label", &unesc18(f[0])?, 64)?;
+                        if state.work_school.iter().any(|(l, _, _)| *l == label) {
+                            return Err(format!(
+                                "accounts state refused: duplicate work/school account {label:?}"
+                            ));
+                        }
                         state.work_school.push((
-                            clean18("accounts", "work/school label", &unesc18(f[0])?, 64)?,
+                            label,
                             clean18("accounts", "work/school domain", &unesc18(f[1])?, 128)?,
                             f[2].to_string(),
                         ));
@@ -11081,8 +11101,17 @@ impl PersonalizationState {
                             "personalization state refused: bad saved theme {v:?}"
                         ));
                     }
+                    // Saving replaces a same-name theme and
+                    // applying reads the first match, so two
+                    // loaded rows for one name contradict.
+                    let name = clean18("personalization", "saved theme name", &unesc18(f[0])?, 64)?;
+                    if state.saved_themes.iter().any(|t| t.name == name) {
+                        return Err(format!(
+                            "personalization state refused: duplicate saved theme {name:?}"
+                        ));
+                    }
                     state.saved_themes.push(SavedTheme19 {
-                        name: clean18("personalization", "saved theme name", &unesc18(f[0])?, 64)?,
+                        name,
                         theme: ThemeMode::parse(f[1]).ok_or_else(|| {
                             format!("personalization state refused: bad theme {:?}", f[1])
                         })?,
@@ -11102,6 +11131,17 @@ impl PersonalizationState {
                     let source = unesc18(f[1])?;
                     parse_wallpaper19(&source)
                         .map_err(|e| format!("personalization state refused: {e}"))?;
+                    // Setting replaces a monitor's row; two
+                    // loaded rows for one monitor contradict.
+                    if state
+                        .per_monitor_wallpaper
+                        .iter()
+                        .any(|(m, _)| *m == monitor)
+                    {
+                        return Err(format!(
+                            "personalization state refused: duplicate monitor wallpaper {monitor:?}"
+                        ));
+                    }
                     state.per_monitor_wallpaper.push((monitor, source));
                 }
                 _ => {
@@ -12855,10 +12895,16 @@ impl TimeLanguageState {
                             "time-language state refused: bad additional clock {v:?} (named timezone required)"
                         ));
                     }
-                    state.additional_clocks.push((
-                        clean18("time-language", "clock label", &unesc18(f[0])?, 48)?,
-                        f[1].to_string(),
-                    ));
+                    // Adding refuses an already-listed label;
+                    // two loaded rows for one label would
+                    // contradict each other.
+                    let label = clean18("time-language", "clock label", &unesc18(f[0])?, 48)?;
+                    if state.additional_clocks.iter().any(|(l, _)| *l == label) {
+                        return Err(format!(
+                            "time-language state refused: duplicate additional clock {label:?}"
+                        ));
+                    }
+                    state.additional_clocks.push((label, f[1].to_string()));
                 }
                 _ => {
                     return Err(format!(
@@ -13691,6 +13737,19 @@ impl PrivacyState {
                     let app = unesc18(f[0])?;
                     if !valid_privacy_app_id(&app) {
                         return Err(format!("privacy state refused: bad app id {app:?}"));
+                    }
+                    // Setting replaces the (app, kind) row and
+                    // the preview reads the first match, so two
+                    // loaded rows for one pair contradict.
+                    if state
+                        .extra_decisions
+                        .iter()
+                        .any(|(a, k, _)| *a == app && k == f[1])
+                    {
+                        return Err(format!(
+                            "privacy state refused: duplicate {} decision for {app:?}",
+                            f[1]
+                        ));
                     }
                     state.extra_decisions.push((app, f[1].into(), f[2].into()));
                 }
@@ -21136,6 +21195,107 @@ mod proof6_tests {
         assert!(
             err.contains("org.example.ghost"),
             "refusal names the unlisted app: {err}"
+        );
+    }
+
+    #[test]
+    fn keyed_surface_lists_refuse_duplicate_keys_on_load() {
+        // The indexed extra lists (surface.optional.0, .1, ...)
+        // carry their logical key inside the value, so the
+        // duplicate-key refusal on the file keys cannot see two
+        // rows for the same entry. Every action that writes
+        // these lists treats the key as unique (register/add
+        // refuse "already listed"; save/set replace the old row;
+        // select/apply/preview read the first match), but a
+        // hand-edited file could load two contradictory rows:
+        // state rows then showed both while the effective entry
+        // was whichever came first.
+        let mut update = UpdateState::default();
+        for selected in [true, false] {
+            update.optional.push(OptionalUpdate {
+                id: "driver-1".into(),
+                kind: "driver".into(),
+                title: "Example driver".into(),
+                selected,
+            });
+        }
+        let err = UpdateState::parse_checked(&update.to_text())
+            .expect_err("duplicate optional update id must not round-trip");
+        assert!(err.contains("driver-1"), "refusal names the id: {err}");
+        update.optional[1].id = "driver-2".into();
+        assert!(UpdateState::parse_checked(&update.to_text()).is_ok());
+
+        let mut accounts = AccountsState::default();
+        accounts
+            .work_school
+            .push(("Work".into(), "example.com".into(), "pending".into()));
+        accounts.work_school.push((
+            "Work".into(),
+            "other.example.com".into(),
+            "disconnected".into(),
+        ));
+        let err = AccountsState::parse_checked(&accounts.to_text())
+            .expect_err("duplicate work/school label must not round-trip");
+        assert!(err.contains("Work"), "refusal names the label: {err}");
+        accounts.work_school[1].0 = "School".into();
+        assert!(AccountsState::parse_checked(&accounts.to_text()).is_ok());
+
+        let mut personalization = PersonalizationState::default();
+        for theme in [ThemeMode::Light, ThemeMode::Dark] {
+            personalization.saved_themes.push(SavedTheme19 {
+                name: "Evening".into(),
+                theme,
+                accent: personalization.settings.accent,
+            });
+        }
+        let err = PersonalizationState::parse_checked(&personalization.to_text())
+            .expect_err("duplicate saved theme name must not round-trip");
+        assert!(err.contains("Evening"), "refusal names the theme: {err}");
+        personalization.saved_themes[1].name = "Morning".into();
+        personalization
+            .per_monitor_wallpaper
+            .push(("HDMI-1".into(), "builtin:forest".into()));
+        personalization
+            .per_monitor_wallpaper
+            .push(("HDMI-1".into(), "builtin:dawn".into()));
+        let err = PersonalizationState::parse_checked(&personalization.to_text())
+            .expect_err("duplicate monitor wallpaper must not round-trip");
+        assert!(err.contains("HDMI-1"), "refusal names the monitor: {err}");
+        personalization.per_monitor_wallpaper[1].0 = "DP-1".into();
+        assert!(PersonalizationState::parse_checked(&personalization.to_text()).is_ok());
+
+        let mut time_language = TimeLanguageState::default();
+        time_language
+            .additional_clocks
+            .push(("Home".into(), "Europe/Berlin".into()));
+        time_language
+            .additional_clocks
+            .push(("Home".into(), "America/New_York".into()));
+        let err = TimeLanguageState::parse_checked(&time_language.to_text())
+            .expect_err("duplicate additional clock label must not round-trip");
+        assert!(err.contains("Home"), "refusal names the label: {err}");
+        time_language.additional_clocks[1].0 = "Away".into();
+        assert!(TimeLanguageState::parse_checked(&time_language.to_text()).is_ok());
+
+        // Privacy decisions are keyed by (app, kind): the same
+        // app under the other kind is a distinct row and must
+        // still load.
+        let mut privacy = PrivacyState::default();
+        privacy
+            .extra_decisions
+            .push(("org.example.app".into(), "contacts".into(), "allow".into()));
+        privacy
+            .extra_decisions
+            .push(("org.example.app".into(), "calendar".into(), "deny".into()));
+        assert!(PrivacyState::parse_checked(&privacy.to_text()).is_ok());
+        privacy
+            .extra_decisions
+            .push(("org.example.app".into(), "contacts".into(), "deny".into()));
+        let err = PrivacyState::parse_checked(&privacy.to_text())
+            .expect_err("duplicate contacts decision must not round-trip");
+        assert!(
+            err.contains("org.example.app"),
+            "refusal names the app: {err}"
         );
     }
 
