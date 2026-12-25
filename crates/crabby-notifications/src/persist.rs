@@ -292,7 +292,25 @@ pub fn serialize(center: &Center) -> String {
             clamp_timestamp(e.queued_unix)
         ));
     }
-    for p in center.permissions.iter().take(MAX_PERMISSIONS) {
+    // A hand-grown center can hold more rows than the store
+    // cap (public field); when truncating, keep the most
+    // restrictive rows so a blocked app is never the one
+    // dropped on save, as in the merge path.
+    let mut stored_permissions: Vec<&AppPermission> = center.permissions.iter().collect();
+    if stored_permissions.len() > MAX_PERMISSIONS {
+        stored_permissions.sort_by_key(|p| {
+            (
+                p.allowed,
+                p.banners,
+                p.allow_in_focus,
+                p.keep_history,
+                p.digest,
+                p.sound,
+            )
+        });
+        stored_permissions.truncate(MAX_PERMISSIONS);
+    }
+    for p in &stored_permissions {
         out.push_str(&format!(
             "app\t{}\t{}\t{}\t{}\t{}\t{}\n",
             esc(&sanitize_text(&p.app_id, 128, false)),
@@ -307,7 +325,7 @@ pub fn serialize(center: &Center) -> String {
     // `app` row shape older binaries parse is unchanged (they
     // skip these lines and keep the permission row; the
     // opt-out itself is the only thing a downgrade loses).
-    for p in center.permissions.iter().take(MAX_PERMISSIONS) {
+    for p in &stored_permissions {
         if !p.digest {
             out.push_str(&format!(
                 "digestoptout\t{}\n",
@@ -318,7 +336,7 @@ pub fn serialize(center: &Center) -> String {
     // Per-app sound-off rows, same own-line-kind pattern as
     // digest opt-outs: older binaries skip them and keep the
     // permission row (a downgrade loses only the sound-off).
-    for p in center.permissions.iter().take(MAX_PERMISSIONS) {
+    for p in &stored_permissions {
         if !p.sound {
             out.push_str(&format!(
                 "soundoff\t{}\n",

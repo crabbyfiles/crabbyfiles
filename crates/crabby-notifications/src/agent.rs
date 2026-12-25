@@ -17,8 +17,8 @@ use crate::digest::{
     MAX_DIGEST_THRESHOLD, MIN_DIGEST_INTERVAL_SECS, MIN_DIGEST_MAX_AGE_SECS,
 };
 use crate::model::{
-    sanitize_text, Center, DigestOutcome, FocusMode, HistoryEntry, NewNotification, Notification,
-    PostOutcome, Urgency,
+    sanitize_text, AppPermission, Center, DigestOutcome, FocusMode, HistoryEntry, NewNotification,
+    Notification, PostOutcome, Urgency,
 };
 
 /// Result of an agent `flush_digest`: counts and delivery
@@ -122,9 +122,19 @@ pub struct RedactedNotification {
     pub has_body: bool,
 }
 
+/// The facade owns the center and the grants. Both fields
+/// are private: a public `center` let any holder read bodies
+/// and mutate state (dismiss, restore, reconfigure
+/// permissions) with no gate and no audit, and a public
+/// `permissions` let a holder grant itself every capability.
+/// Grants are fixed at construction by the host; hosts that
+/// need snapshots, undo, or persistence use the gated verbs
+/// (`get`, `snapshot_items`, `restore_items`,
+/// `set_snoozed_until`, `app_permission`, `focus_mode`) or
+/// consume the facade with `into_center`.
 pub struct AgentApi {
-    pub center: Center,
-    pub permissions: AgentPermissions,
+    center: Center,
+    permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
     post_times: Vec<i64>,
 }
@@ -141,6 +151,164 @@ impl AgentApi {
 
     pub fn audit(&self) -> &[AuditEntry] {
         &self.audit
+    }
+
+    /// The grants fixed at construction (read-only; there is
+    /// deliberately no re-grant verb).
+    pub fn permissions(&self) -> AgentPermissions {
+        self.permissions
+    }
+
+    /// Consume the facade and hand the center back to the
+    /// host (e.g. to persist it). Consuming is the point: no
+    /// live facade remains that could be driven ungated.
+    pub fn into_center(self) -> Center {
+        self.center
+    }
+
+    /// One live notification by id, cloned (host undo
+    /// snapshots). Read-gated and audited like `list`:
+    /// titles/bodies are content.
+    pub fn get(&mut self, id: u64, now: i64) -> Result<Option<Notification>, String> {
+        self.gate_read("get", now)?;
+        let item = self.center.get(id).cloned();
+        self.log(
+            now,
+            "get",
+            format!(
+                "id {id}: {}",
+                if item.is_some() { "found" } else { "not found" }
+            ),
+            true,
+            "read only",
+        );
+        Ok(item)
+    }
+
+    /// Clone of every live item (host undo snapshot before
+    /// `clear_all`). Read-gated and audited.
+    pub fn snapshot_items(&mut self, now: i64) -> Result<Vec<Notification>, String> {
+        self.gate_read("snapshot_items", now)?;
+        let items = self.center.items().to_vec();
+        self.log(
+            now,
+            "snapshot_items",
+            format!("{} live", items.len()),
+            true,
+            "read only",
+        );
+        Ok(items)
+    }
+
+    /// Current manual focus mode (host undo bookkeeping).
+    /// Gated by the focus-management grant and audited.
+    pub fn focus_mode(&mut self, now: i64) -> Result<FocusMode, String> {
+        self.gate(
+            "focus_mode",
+            self.permissions.can_manage_focus,
+            "change focus mode for",
+            false,
+            false,
+            now,
+        )?;
+        let mode = self.center.focus;
+        self.log(
+            now,
+            "focus_mode",
+            format!("focus = {}", mode.label()),
+            true,
+            "read only",
+        );
+        Ok(mode)
+    }
+
+    /// One app's permission row, cloned (host undo
+    /// bookkeeping). Gated by the permission-management
+    /// grant and audited.
+    pub fn app_permission(
+        &mut self,
+        app_id: &str,
+        now: i64,
+    ) -> Result<Option<AppPermission>, String> {
+        self.gate(
+            "app_permission",
+            self.permissions.can_manage_permissions,
+            "manage app permissions for",
+            false,
+            false,
+            now,
+        )?;
+        let app_id = sanitize_text(app_id, 128, false);
+        let row = self.center.permission(&app_id).cloned();
+        self.log(
+            now,
+            "app_permission",
+            format!(
+                "{app_id}: {}",
+                if row.is_some() { "found" } else { "no row" }
+            ),
+            true,
+            "read only",
+        );
+        Ok(row)
+    }
+
+    /// Restore previously dismissed/cleared items (host
+    /// undo). Dismiss-class and confirmation-gated: restored
+    /// content re-enters the inbox, so it is never a silent
+    /// side channel around the dismiss gate. Returns how
+    /// many items came back.
+    pub fn restore_items(
+        &mut self,
+        snapshot: Vec<Notification>,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<usize, String> {
+        self.gate(
+            "restore_items",
+            self.permissions.can_dismiss,
+            "dismiss",
+            true,
+            confirmed,
+            now,
+        )?;
+        let restored = self.center.restore_items(snapshot);
+        self.log(
+            now,
+            "restore_items",
+            format!("restored {restored}"),
+            true,
+            "dismiss the restored ids",
+        );
+        Ok(restored)
+    }
+
+    /// Set or clear one live item's snooze deadline (host
+    /// undo of a snooze, replacing the old direct-field
+    /// dismiss+restore hack). Snooze-gated and audited.
+    pub fn set_snoozed_until(
+        &mut self,
+        id: u64,
+        until: Option<i64>,
+        now: i64,
+    ) -> Result<bool, String> {
+        self.gate(
+            "set_snoozed_until",
+            self.permissions.can_snooze,
+            "snooze",
+            false,
+            false,
+            now,
+        )?;
+        let ok = self.center.set_snoozed_until(id, until);
+        self.log(
+            now,
+            "set_snoozed_until",
+            format!("id {id}: {}", if ok { "updated" } else { "not found" }),
+            ok,
+            "snooze again or clear the deadline",
+        );
+        Ok(ok)
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
@@ -626,9 +794,7 @@ impl AgentApi {
             );
             return Err(e);
         }
-        if self.center.permission(&app_id).is_none()
-            && self.center.permissions.len() >= crate::model::MAX_PERMISSIONS
-        {
+        if !self.center.can_store_permission(&app_id) {
             let e = "permission table is full".to_string();
             self.log(
                 now,
@@ -936,6 +1102,48 @@ impl AgentApi {
                 allowed: p.can_manage_permissions,
                 requires_confirmation: p.require_confirmation,
                 reason: confirm_reason(p.can_manage_permissions, "manage app permissions"),
+            },
+            ActionInfo {
+                name: "get",
+                description: "One live notification by id (host undo snapshot)",
+                allowed: p.can_read,
+                requires_confirmation: false,
+                reason: reason(p.can_read, "read notifications"),
+            },
+            ActionInfo {
+                name: "snapshot_items",
+                description: "Clone of every live notification (host undo snapshot)",
+                allowed: p.can_read,
+                requires_confirmation: false,
+                reason: reason(p.can_read, "read notifications"),
+            },
+            ActionInfo {
+                name: "focus_mode",
+                description: "Current manual focus mode",
+                allowed: p.can_manage_focus,
+                requires_confirmation: false,
+                reason: reason(p.can_manage_focus, "change focus mode"),
+            },
+            ActionInfo {
+                name: "app_permission",
+                description: "One app's permission row",
+                allowed: p.can_manage_permissions,
+                requires_confirmation: false,
+                reason: reason(p.can_manage_permissions, "manage app permissions"),
+            },
+            ActionInfo {
+                name: "restore_items",
+                description: "Restore dismissed/cleared notifications from a snapshot (confirmation required)",
+                allowed: p.can_dismiss,
+                requires_confirmation: p.require_confirmation,
+                reason: confirm_reason(p.can_dismiss, "dismiss notifications"),
+            },
+            ActionInfo {
+                name: "set_snoozed_until",
+                description: "Set or clear one notification's snooze deadline",
+                allowed: p.can_snooze,
+                requires_confirmation: false,
+                reason: reason(p.can_snooze, "snooze notifications"),
             },
             ActionInfo {
                 name: "flush_digest",
@@ -1291,6 +1499,95 @@ mod tests {
         assert!(api.audit().iter().any(|a| !a.ok));
         // Health is read-gated.
         assert!(api.health(NOW).is_err());
+    }
+
+    #[test]
+    fn private_fields_gated_snapshot_undo_verbs() {
+        // Deny-by-default: snapshot/undo/config verbs refuse
+        // and audit, exactly like the original verbs. (The
+        // fields themselves are private, so there is no
+        // `api.center` / `api.permissions` bypass to test at
+        // runtime; grants come only from construction.)
+        let mut denied = seeded(AgentPermissions::default());
+        assert_eq!(denied.permissions(), AgentPermissions::default());
+        assert!(denied.get(1, NOW).is_err());
+        assert!(denied.snapshot_items(NOW).is_err());
+        assert!(denied.focus_mode(NOW).is_err());
+        assert!(denied.app_permission("mail", NOW).is_err());
+        assert!(denied.restore_items(Vec::new(), true, NOW).is_err());
+        assert!(denied.set_snoozed_until(1, None, NOW).is_err());
+        assert_eq!(denied.audit().len(), 6);
+        assert!(denied.audit().iter().all(|a| !a.ok));
+        for verb in [
+            "get",
+            "snapshot_items",
+            "focus_mode",
+            "app_permission",
+            "restore_items",
+            "set_snoozed_until",
+        ] {
+            assert!(
+                denied
+                    .actions()
+                    .iter()
+                    .any(|a| a.name == verb && !a.allowed),
+                "{verb}"
+            );
+        }
+
+        // Granted host flow: snapshot, dismiss, restore;
+        // snooze deadline set/clear; config readback.
+        let perms = AgentPermissions {
+            can_read: true,
+            can_dismiss: true,
+            can_snooze: true,
+            can_manage_focus: true,
+            can_manage_permissions: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = seeded(perms);
+        assert_eq!(api.permissions(), perms);
+        let item = api.get(1, NOW).unwrap().expect("seeded item 1");
+        assert_eq!(api.snapshot_items(NOW).unwrap().len(), 7);
+        assert_eq!(api.focus_mode(NOW).unwrap(), FocusMode::Off);
+        assert!(api
+            .app_permission("crabby-calendar", NOW)
+            .unwrap()
+            .is_some());
+        assert!(api.app_permission("nope", NOW).unwrap().is_none());
+        assert!(api.set_snoozed_until(1, Some(NOW + 900), NOW).unwrap());
+        assert_eq!(
+            api.get(1, NOW).unwrap().unwrap().snoozed_until_unix,
+            Some(NOW + 900)
+        );
+        assert!(api.set_snoozed_until(1, None, NOW).unwrap());
+        assert!(!api.set_snoozed_until(999_999, None, NOW).unwrap());
+        assert!(api.dismiss(1, NOW).unwrap());
+        // Restore is confirmation-gated.
+        assert!(api.restore_items(vec![item.clone()], false, NOW).is_err());
+        assert_eq!(api.restore_items(vec![item], true, NOW).unwrap(), 1);
+        assert!(api.get(1, NOW).unwrap().is_some());
+        // Consuming hand-back for host persistence.
+        let center = api.into_center();
+        assert_eq!(center.items().len(), 7);
+    }
+
+    #[test]
+    fn agent_set_app_permission_blockable_on_minted_full_table() {
+        let perms = AgentPermissions {
+            can_manage_permissions: true,
+            ..AgentPermissions::default()
+        };
+        let mut center = Center::default();
+        for i in 0..crate::model::MAX_PERMISSIONS {
+            center.permission_mut(&format!("minted{i}"), "Minted");
+        }
+        let mut api = AgentApi::new(center, perms);
+        // Previously "permission table is full": the spammer
+        // that filled the table could not be blocked.
+        api.set_app_permission("spam", "Spam", "allowed", false, true, NOW)
+            .unwrap();
+        assert!(!api.app_permission("spam", NOW).unwrap().unwrap().allowed);
     }
 
     #[test]

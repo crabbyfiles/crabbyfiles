@@ -464,6 +464,40 @@ pub struct AppPermission {
 }
 
 impl AppPermission {
+    /// True when every flag still holds its default-allow
+    /// value: the row records no user choice, so it is the
+    /// only kind of row a full permission table may evict to
+    /// make room for an explicit new row (evicting a
+    /// customized row could silently unblock a blocked app).
+    pub fn is_pristine_default(&self) -> bool {
+        self.allowed
+            && self.banners
+            && !self.allow_in_focus
+            && self.keep_history
+            && self.digest
+            && self.sound
+    }
+
+    /// Restrictive stand-in for an unknown app posting while
+    /// the permission table is full. Exhaustion must fail
+    /// closed, not default-allow: a poster that minted
+    /// `MAX_PERMISSIONS` app ids must not earn itself (or the
+    /// next new app) an unblockable banner/sound/digest
+    /// channel. The item still lands in the inbox/history so
+    /// nothing is silently lost; it just cannot interrupt.
+    pub(crate) fn overflow_silenced(app_id: &str, app_name: &str) -> Self {
+        Self {
+            app_id: app_id.into(),
+            app_name: app_name.into(),
+            allowed: true,
+            banners: false,
+            allow_in_focus: false,
+            keep_history: true,
+            digest: false,
+            sound: false,
+        }
+    }
+
     pub fn new(app_id: &str, app_name: &str) -> Self {
         Self {
             app_id: app_id.into(),
@@ -846,9 +880,6 @@ impl Center {
             if item.id == 0
                 || item.id > MAX_NOTIFICATION_ID
                 || self.items.iter().any(|n| n.id == item.id)
-                // One shared id space (as in restore): a snapshot
-                // reusing a history id would duplicate on close.
-                || self.history.iter().any(|h| h.id == item.id)
                 || self.items.len() >= self.item_cap()
             {
                 continue;
@@ -878,11 +909,46 @@ impl Center {
             if item.expires_unix.is_some_and(|exp| exp < item.created_unix) {
                 continue;
             }
+            // Undo moves the item back out of history: one
+            // shared id space, so the closed copy must go or
+            // the id would duplicate when it closes again.
+            // (Skipping history ids instead made restore a
+            // no-op for exactly the dismissed/cleared items it
+            // exists to bring back.) A snapshot reusing a
+            // history id with different content is not an
+            // undo, though: refuse it rather than resurrect a
+            // forged item under a closed id.
+            if let Some(closed) = self.history.iter().find(|h| h.id == item.id) {
+                if closed.app_id != item.app_id
+                    || closed.app_name != item.app_name
+                    || closed.title != item.title
+                    || closed.body != item.body
+                    || closed.urgency != item.urgency
+                    || closed.created_unix != item.created_unix
+                {
+                    continue;
+                }
+            }
+            self.history.retain(|h| h.id != item.id);
             self.items.insert(0, item);
             restored += 1;
         }
         restored
     }
+    /// Set or clear one live item's snooze deadline directly
+    /// (agent undo of a snooze). Returns false when the id is
+    /// not live. The deadline is clamped like every restored
+    /// timestamp.
+    pub fn set_snoozed_until(&mut self, id: u64, until: Option<i64>) -> bool {
+        match self.items.iter_mut().find(|n| n.id == id) {
+            Some(item) => {
+                item.snoozed_until_unix = until.map(clamp_timestamp);
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn unread(&self, now_unix: i64) -> usize {
         self.items
             .iter()
@@ -902,6 +968,34 @@ impl Center {
     pub fn permission(&self, app_id: &str) -> Option<&AppPermission> {
         self.permissions.iter().find(|p| p.app_id == app_id)
     }
+
+    /// Whether an explicit permission row for `app_id` can be
+    /// stored: the row exists, the table has room, or a
+    /// pristine default row can be evicted to make room.
+    /// Callers that configure permissions (GUI, agent API)
+    /// check this instead of the raw table length, so a table
+    /// filled with minted default rows never makes a new app
+    /// unblockable.
+    pub fn can_store_permission(&self, app_id: &str) -> bool {
+        let app_id = sanitize_text(app_id, 128, false);
+        if app_id.is_empty() {
+            return false;
+        }
+        self.permission(&app_id).is_some()
+            || self.permissions.len() < MAX_PERMISSIONS
+            || self.evictable_permission().is_some()
+    }
+
+    /// Index of a pristine default row that may be evicted:
+    /// never the digest app's row (its summary must stay
+    /// configurable), preferring an app with no live items.
+    fn evictable_permission(&self) -> Option<usize> {
+        let pristine = |p: &AppPermission| p.is_pristine_default() && p.app_id != DIGEST_APP_ID;
+        self.permissions
+            .iter()
+            .position(|p| pristine(p) && !self.items.iter().any(|n| n.app_id == p.app_id))
+            .or_else(|| self.permissions.iter().position(pristine))
+    }
     pub fn permission_mut(&mut self, app_id: &str, app_name: &str) -> &mut AppPermission {
         // Inputs are sanitized/capped here so no caller (agent
         // API included) can store control/bidi text or megabyte
@@ -914,8 +1008,24 @@ impl Center {
         }
         if !self.permissions.iter().any(|p| p.app_id == app_id) {
             if self.permissions.len() >= MAX_PERMISSIONS {
-                self.overflow_permission = AppPermission::new(&app_id, &app_name);
-                return &mut self.overflow_permission;
+                // Explicit configuration wins over minted
+                // default rows: evict one pristine row so the
+                // caller can always block/tighten a new app.
+                // Only when every row records a user choice
+                // does the mutation land in the overflow row.
+                // (Posting never evicts: `post` silences
+                // unknown apps on a full table instead, so a
+                // poster cannot churn other apps' rows.)
+                match self.evictable_permission() {
+                    Some(idx) => {
+                        self.permissions.remove(idx);
+                    }
+                    None => {
+                        self.overflow_permission =
+                            AppPermission::overflow_silenced(&app_id, &app_name);
+                        return &mut self.overflow_permission;
+                    }
+                }
             }
             self.permissions
                 .push(AppPermission::new(&app_id, &app_name));
@@ -1074,20 +1184,39 @@ impl Center {
             return Err("notification title is empty".into());
         }
         // Bound stored per-app prefs: a poster minting endless
-        // app ids must not grow the store without limit.
-        let perm = if self.permission(&app_id).is_some() || self.permissions.len() < MAX_PERMISSIONS
-        {
-            self.permission_mut(&app_id, &app_name).clone()
+        // app ids must not grow the store without limit. On a
+        // full table an unknown app is silenced (inbox only,
+        // no banner/sound/digest, critical included), never
+        // default-allowed: exhaustion must not become an
+        // unblockable interruption channel. The user/agent
+        // can still create a real row for it afterwards;
+        // `permission_mut` evicts a pristine minted row.
+        let table_full_unknown =
+            self.permission(&app_id).is_none() && self.permissions.len() >= MAX_PERMISSIONS;
+        let perm = if table_full_unknown {
+            AppPermission::overflow_silenced(&app_id, &app_name)
         } else {
-            AppPermission::new(&app_id, &app_name)
+            self.permission_mut(&app_id, &app_name).clone()
         };
-        let delivery = self.decide(&perm, new.urgency);
+        let delivery = if table_full_unknown {
+            Delivery::Silent(
+                "permission table is full; new apps are silenced until a row is freed".into(),
+            )
+        } else {
+            self.decide(&perm, new.urgency)
+        };
         let sound_name = new
             .sound_name
             .as_deref()
             .map(|n| sanitize_text(n, 128, false))
             .filter(|n| !n.is_empty());
-        let sound = self.decide_sound(&perm, &delivery, new.suppress_sound, &sound_name);
+        let sound = if table_full_unknown {
+            SoundDecision::Silent(
+                "permission table is full; new apps are silenced until a row is freed".into(),
+            )
+        } else {
+            self.decide_sound(&perm, &delivery, new.suppress_sound, &sound_name)
+        };
         let expires_unix = match new.expires_in_secs {
             None => Some(clamp_timestamp(now_unix.saturating_add(DEFAULT_TTL_SECS))),
             // Cap at a year and at the sane timestamp ceiling.
@@ -1279,7 +1408,13 @@ impl Center {
         // never queue, and drop any entry queued before the
         // opt-out was set.
         let opted_out = self.items.iter().find(|n| n.id == id).is_some_and(|n| {
-            n.app_id == DIGEST_APP_ID || self.permission(&n.app_id).is_some_and(|p| !p.digest)
+            n.app_id == DIGEST_APP_ID
+                || self.permission(&n.app_id).is_some_and(|p| !p.digest)
+                // Unknown app on a full table was silenced by
+                // exhaustion, not by focus: its titles must not
+                // reappear through the digest summary banner.
+                || (self.permission(&n.app_id).is_none()
+                    && self.permissions.len() >= MAX_PERMISSIONS)
         });
         if opted_out {
             self.digest.remove(id);
@@ -1346,7 +1481,7 @@ impl Center {
         if app_id.is_empty() {
             return Err("app id is empty".into());
         }
-        if self.permission(&app_id).is_none() && self.permissions.len() >= MAX_PERMISSIONS {
+        if !self.can_store_permission(&app_id) {
             return Err("permission table is full".into());
         }
         self.permission_mut(&app_id, app_name).digest = enabled;
@@ -1372,7 +1507,7 @@ impl Center {
         if app_id.is_empty() {
             return Err("app id is empty".into());
         }
-        if self.permission(&app_id).is_none() && self.permissions.len() >= MAX_PERMISSIONS {
+        if !self.can_store_permission(&app_id) {
             return Err("permission table is full".into());
         }
         self.permission_mut(&app_id, app_name).sound = enabled;
@@ -1418,6 +1553,19 @@ impl Center {
                 queued: self.digest.len(),
             };
         }
+        // The summary posts as the digest app; on a full table
+        // with no digest row it would be exhaustion-silenced
+        // after the queue already drained. Claim its row first
+        // (evicting a pristine minted row); if every row is a
+        // user choice, keep the queue intact and say blocked.
+        if self.permission(DIGEST_APP_ID).is_none() {
+            if !self.can_store_permission(DIGEST_APP_ID) {
+                return DigestOutcome::Blocked {
+                    queued: self.digest.len(),
+                };
+            }
+            self.permission_mut(DIGEST_APP_ID, DIGEST_APP_NAME);
+        }
         let Some(summary) = self.digest.take_due(now_unix, true) else {
             return DigestOutcome::Empty;
         };
@@ -1460,6 +1608,8 @@ impl Center {
                     || item.transient
                     || item.app_id == DIGEST_APP_ID
                     || self.permission(&item.app_id).is_some_and(|p| !p.digest)
+                    || (self.permission(&item.app_id).is_none()
+                        && self.permissions.len() >= MAX_PERMISSIONS)
                 {
                     return None;
                 }
@@ -1869,13 +2019,37 @@ impl Center {
         });
         let mut seen_apps = std::collections::HashSet::new();
         let mut deduped: Vec<AppPermission> = Vec::new();
-        for mut p in permissions.into_iter().take(MAX_PERMISSIONS) {
+        // Dedupe before capping (bounded scan): duplicate or
+        // empty rows must not consume slots and push a real
+        // (possibly blocked) row past the cap.
+        for mut p in permissions.into_iter().take(MAX_PERMISSIONS * 4) {
             p.app_id = sanitize_text(&p.app_id, 128, false);
             p.app_name = sanitize_text(&p.app_name, 60, false);
             if !p.app_id.is_empty() && !p.app_name.is_empty() && seen_apps.insert(p.app_id.clone())
             {
                 deduped.push(p);
             }
+        }
+        if deduped.len() > MAX_PERMISSIONS {
+            // Keep the most restrictive rows, as in the store
+            // merge: dropping a blocked row would silently
+            // unblock that app; pristine rows go first.
+            deduped.sort_by_key(|p| {
+                (
+                    p.allowed,
+                    p.banners,
+                    p.allow_in_focus,
+                    p.keep_history,
+                    p.digest,
+                    p.sound,
+                )
+            });
+            deduped.truncate(MAX_PERMISSIONS);
+            deduped.sort_by(|a, b| {
+                a.app_name
+                    .cmp(&b.app_name)
+                    .then_with(|| a.app_id.cmp(&b.app_id))
+            });
         }
         self.next_id = items
             .iter()
@@ -1885,9 +2059,12 @@ impl Center {
             .unwrap_or(0)
             .saturating_add(1);
         self.items = items;
-        self.prune_digest_to_live();
         self.history = history;
+        // Permissions land before the digest prune so opt-out
+        // and exhaustion checks judge the restored rows, not
+        // whatever the previous center held.
         self.permissions = deduped;
+        self.prune_digest_to_live();
         self.focus = focus;
         self.quiet_hours = if quiet_hours.start_min >= 1440
             || quiet_hours.end_min >= 1440
@@ -2557,6 +2734,100 @@ mod tests {
         }
         assert_eq!(c2.permissions.len(), MAX_PERMISSIONS);
         assert!(!c2.permission("blocked").unwrap().allowed);
+    }
+
+    #[test]
+    fn permission_table_exhaustion_silences_new_apps_and_stays_blockable() {
+        // A poster mints MAX_PERMISSIONS default rows.
+        let mut c = Center::default();
+        for i in 0..MAX_PERMISSIONS {
+            c.permission_mut(&format!("minted{i}"), "Minted");
+        }
+        assert_eq!(c.permissions.len(), MAX_PERMISSIONS);
+        // The next new app, even critical, cannot banner,
+        // sound, or ride the digest summary: exhaustion fails
+        // closed, but the item still lands in the inbox.
+        let out = c
+            .post(
+                NewNotification::new("spam", "Spam", "Buy now", "body").urgency(Urgency::Critical),
+                NOW,
+            )
+            .unwrap();
+        assert!(
+            matches!(out.delivery, Delivery::Silent(ref why) if why.contains("permission table is full"))
+        );
+        assert!(matches!(out.sound, SoundDecision::Silent(_)));
+        assert!(out.id.is_some());
+        assert!(c.digest.is_empty(), "overflow app queued for digest");
+        assert!(c.permission("spam").is_none());
+        // Explicit configuration still works: blocking spam
+        // evicts one pristine minted row instead of erroring.
+        assert!(c.can_store_permission("spam"));
+        c.permission_mut("spam", "Spam").allowed = false;
+        assert_eq!(c.permissions.len(), MAX_PERMISSIONS);
+        let out = c
+            .post(NewNotification::new("spam", "Spam", "Again", ""), NOW)
+            .unwrap();
+        assert!(matches!(out.delivery, Delivery::Suppressed(_)));
+        // Digest/sound configuration for another new app also
+        // succeeds by eviction.
+        c.set_app_digest("chat", "Chat", false).unwrap();
+        assert!(!c.permission("chat").unwrap().digest);
+        c.set_app_sound("mail", "Mail", false).unwrap();
+        assert!(!c.permission("mail").unwrap().sound);
+        // Posting alone never evicts: a further unknown app is
+        // still exhaustion-silenced, rows untouched.
+        let before: Vec<String> = c.permissions.iter().map(|p| p.app_id.clone()).collect();
+        let out = c
+            .post(NewNotification::new("newcomer", "New", "Hi", ""), NOW)
+            .unwrap();
+        assert!(matches!(out.delivery, Delivery::Silent(_)));
+        assert_eq!(
+            before,
+            c.permissions
+                .iter()
+                .map(|p| p.app_id.clone())
+                .collect::<Vec<_>>()
+        );
+
+        // When every row is a user choice, nothing is evicted
+        // and configuration honestly errors; posting still
+        // fails closed rather than default-allowing.
+        let mut full = Center::default();
+        for i in 0..MAX_PERMISSIONS {
+            full.permission_mut(&format!("app{i}"), "App").banners = false;
+        }
+        assert!(!full.can_store_permission("spam"));
+        assert!(full.set_app_sound("spam", "Spam", false).is_err());
+        assert!(full.set_app_digest("spam", "Spam", false).is_err());
+        let out = full
+            .post(
+                NewNotification::new("spam", "Spam", "Buy now", "").urgency(Urgency::Critical),
+                NOW,
+            )
+            .unwrap();
+        assert!(matches!(out.delivery, Delivery::Silent(_)));
+        assert_eq!(full.permissions.len(), MAX_PERMISSIONS);
+        assert!(full.permission("app0").is_some());
+
+        // Digest summary on a minted-full table claims its
+        // row by eviction and still banners; it is not
+        // exhaustion-silenced after draining the queue.
+        let mut d = Center::default();
+        d.focus = FocusMode::DoNotDisturb;
+        d.post(NewNotification::new("mail", "Mail", "Hello", ""), NOW)
+            .unwrap();
+        for i in 0..MAX_PERMISSIONS {
+            d.permission_mut(&format!("minted{i}"), "Minted");
+        }
+        d.focus = FocusMode::Off;
+        match d.deliver_due_digest(NOW, true) {
+            DigestOutcome::Delivered { outcome, .. } => {
+                assert!(outcome.delivery.is_banner(), "{:?}", outcome.delivery)
+            }
+            other => panic!("expected delivered digest, got {other:?}"),
+        }
+        assert!(d.permission(DIGEST_APP_ID).is_some());
     }
 
     #[test]
