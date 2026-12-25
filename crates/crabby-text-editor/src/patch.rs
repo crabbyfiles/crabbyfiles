@@ -616,6 +616,22 @@ pub fn parse_patch(text: &str) -> Result<Patch, String> {
             i += 1;
             continue;
         }
+        // A body-shaped line after this file's hunks (even
+        // separated by blank lines) is a stray the header
+        // counts did not cover, not preamble (proof29: it
+        // was silently dropped and the patch applied
+        // without it). Before any hunk it may be mail
+        // preamble prose, which stays skippable.
+        if current.as_ref().is_some_and(|f| !f.hunks.is_empty()) {
+            let stray = (line.starts_with('+') && !line.starts_with("+++ "))
+                || (line.starts_with('-') && !line.starts_with("--- ") && !line.starts_with("-- "))
+                || (line.starts_with(' ') && !line.trim().is_empty());
+            if stray {
+                return Err(format!(
+                    "patch line {lineno}: body line after a complete hunk (header counts too small)"
+                ));
+            }
+        }
         // Git extended headers and preamble: recognised names
         // update nothing we need (---/+++ carry the paths);
         // anything else outside a hunk is skipped preamble.

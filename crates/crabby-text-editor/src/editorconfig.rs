@@ -99,7 +99,20 @@ pub fn parse_editorconfig(text: &str) -> Result<EditorConfig, String> {
                 return Err(".editorconfig has too many sections".into());
             }
             let glob = line[1..end].trim().to_string();
-            if glob.chars().count() > MAX_GLOB_CHARS {
+            // Junk after the closing bracket (other than an
+            // inline comment) means the header is malformed;
+            // applying the section anyway hid the typo
+            // (proof29).
+            let trailing = line[end + 1..].trim();
+            if !trailing.is_empty() && !trailing.starts_with([';', '#']) {
+                config.warnings.push(format!(
+                    "line {lineno}: junk after section header, section ignored"
+                ));
+                current = Some(EditorConfigSection {
+                    glob: String::new(),
+                    properties: Vec::new(),
+                });
+            } else if glob.chars().count() > MAX_GLOB_CHARS {
                 config
                     .warnings
                     .push(format!("line {lineno}: glob too long, section ignored"));

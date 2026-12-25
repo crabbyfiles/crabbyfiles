@@ -175,7 +175,7 @@ pub fn raggedness(lines: &[String], width: usize) -> u64 {
 /// closed by a ``` line inside it, so code was reflowed /
 /// linted / auto-fixed as prose); 4+ spaces of indent is
 /// indented code, not a fence.
-fn fence_marker(line: &str) -> Option<(char, usize)> {
+fn fence_marker(line: &str) -> Option<(char, usize, bool)> {
     let t = line.trim_start_matches(' ');
     if line.len() - t.len() > 3 {
         return None;
@@ -185,7 +185,19 @@ fn fence_marker(line: &str) -> Option<(char, usize)> {
         return None;
     }
     let run = t.chars().take_while(|&c| c == first).count();
-    (run >= 3).then_some((first, run))
+    if run < 3 {
+        return None;
+    }
+    let rest = &t[run..];
+    // A backtick fence's info string may not contain
+    // backticks (that is inline code, not a fence).
+    if first == '`' && rest.contains('`') {
+        return None;
+    }
+    // Third field: nothing but whitespace after the run,
+    // as a closing fence requires (proof29: ```rust inside
+    // a fence closed it).
+    Some((first, run, rest.trim().is_empty()))
 }
 
 /// Advance fence state for one line; true when the line is
@@ -193,11 +205,13 @@ fn fence_marker(line: &str) -> Option<(char, usize)> {
 /// run of the same char).
 fn fence_step(in_fence: &mut Option<(char, usize)>, line: &str) -> bool {
     match (*in_fence, fence_marker(line)) {
-        (None, Some(marker)) => {
-            *in_fence = Some(marker);
+        (None, Some((c, run, _))) => {
+            *in_fence = Some((c, run));
             true
         }
-        (Some((open, open_run)), Some((c, run))) if c == open && run >= open_run => {
+        (Some((open, open_run)), Some((c, run, blank_rest)))
+            if c == open && run >= open_run && blank_rest =>
+        {
             *in_fence = None;
             true
         }
@@ -228,11 +242,31 @@ pub fn reflow_text(text: &str, width: usize, mode: WrapMode) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut i = 0usize;
     let mut in_fence: Option<(char, usize)> = None;
+    // Indented code block state (proof29): 4+ spaces (or a
+    // tab) at a block start is code, passed through
+    // verbatim; an indented lazy continuation of a
+    // paragraph is not.
+    let mut block_start = true;
+    let mut in_indented_code = false;
     while i < src.len() {
         let line = src[i];
         if fence_step(&mut in_fence, line) {
             out.push(line.to_string());
             i += 1;
+            block_start = true;
+            in_indented_code = false;
+            continue;
+        }
+        let indented = line.starts_with("    ") || line.starts_with('\t');
+        if in_fence.is_none()
+            && indented
+            && !line.trim().is_empty()
+            && (block_start || in_indented_code)
+        {
+            out.push(line.to_string());
+            i += 1;
+            in_indented_code = true;
+            block_start = false;
             continue;
         }
         // A heading is its own block: gathering it into the
@@ -240,8 +274,12 @@ pub fn reflow_text(text: &str, width: usize, mode: WrapMode) -> String {
         if in_fence.is_some() || line.trim().is_empty() || is_atx_heading(line) {
             out.push(line.to_string());
             i += 1;
+            block_start = true;
+            in_indented_code = false;
             continue;
         }
+        block_start = false;
+        in_indented_code = false;
         let mut j = i + 1;
         while j < src.len() {
             let next = src[j];

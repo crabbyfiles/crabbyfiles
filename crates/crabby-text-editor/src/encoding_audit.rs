@@ -122,9 +122,25 @@ pub fn audit_utf8(bytes: &[u8]) -> Utf8Audit {
         if i + len > scan.len() {
             if audit.truncated {
                 // Sequence straddles the scan cap: truncated,
-                // not invalid — unless the continuation bytes
-                // already visible are wrong (proof14).
-                if scan[i + 1..].iter().any(|cb| !(0x80..=0xBF).contains(cb)) {
+                // not invalid — unless what is already
+                // visible is wrong (proof14 continuations;
+                // proof29 lead/second-byte ranges: 0xC0/0xC1
+                // and 0xF5.. are never valid leads, and
+                // E0/ED/F0/F4 restrict the second byte).
+                let second = scan.get(i + 1).copied();
+                let (lead_bad, overlong) = match b {
+                    0xC0 | 0xC1 => (true, true),
+                    0xF5..=0xF7 => (true, false),
+                    0xE0 => (second.is_some_and(|cb| cb < 0xA0), true),
+                    0xED => (second.is_some_and(|cb| cb > 0x9F), false),
+                    0xF0 => (second.is_some_and(|cb| cb < 0x90), true),
+                    0xF4 => (second.is_some_and(|cb| cb > 0x8F), false),
+                    _ => (false, false),
+                };
+                if lead_bad || scan[i + 1..].iter().any(|cb| !(0x80..=0xBF).contains(cb)) {
+                    if lead_bad && overlong {
+                        audit.overlong_sequences += 1;
+                    }
                     record_invalid(&mut audit, i);
                 }
             } else {

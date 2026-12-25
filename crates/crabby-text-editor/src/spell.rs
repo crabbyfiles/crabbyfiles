@@ -36,6 +36,28 @@ pub const MAX_SUGGESTIONS: usize = 5;
 /// are still reported, with empty suggestions and
 /// `truncated` set.
 pub const MAX_SUGGESTION_SCAN: usize = 250_000;
+/// Most words each ignore set (permanent / session) will
+/// hold (proof29: they were uncapped while the personal
+/// dictionary was capped).
+pub const MAX_IGNORED_WORDS: usize = MAX_DICTIONARY_WORDS;
+
+/// Lowercase `word` (optionally trimmed) only when it can
+/// possibly be a stored word: the length pre-check runs on
+/// at most `MAX_WORD_CHARS + 1` chars, so a hostile
+/// megabyte token is rejected without allocating its
+/// lowercase copy (proof29). The post-check catches
+/// lowercase expansions (`İ` -> two chars).
+fn bounded_lower(word: &str, trim: bool) -> Option<String> {
+    let word = if trim { word.trim() } else { word };
+    if word.chars().take(MAX_WORD_CHARS + 1).count() > MAX_WORD_CHARS {
+        return None;
+    }
+    let lower = word.to_lowercase();
+    if lower.chars().count() > MAX_WORD_CHARS {
+        return None;
+    }
+    Some(lower)
+}
 
 /// A lowercase word set with the usual editor casing rules.
 #[derive(Clone, Debug, Default)]
@@ -76,9 +98,10 @@ impl Dictionary {
     /// Add one user word. Returns false when the word is
     /// unusable (empty, digits, too long) or already present.
     pub fn add_word(&mut self, word: &str) -> bool {
-        let w = word.trim().to_lowercase();
+        let Some(w) = bounded_lower(word, true) else {
+            return false;
+        };
         if w.is_empty()
-            || w.chars().count() > MAX_WORD_CHARS
             || !w.chars().all(|c| c.is_alphabetic() || c == '\'')
             || self.words.len() >= MAX_DICTIONARY_WORDS
         {
@@ -138,8 +161,11 @@ impl Dictionary {
         if self.contains(word) {
             return Vec::new();
         }
-        let lower: Vec<char> = word.to_lowercase().chars().collect();
-        if lower.is_empty() || lower.len() > MAX_WORD_CHARS {
+        let Some(lower) = bounded_lower(word, false) else {
+            return Vec::new();
+        };
+        let lower: Vec<char> = lower.chars().collect();
+        if lower.is_empty() {
             return Vec::new();
         }
         let max_dist = if lower.len() <= 4 { 1 } else { 2 };
@@ -394,8 +420,13 @@ fn check_text_filtered(
                     Some(cached) => cached.clone(),
                     None => {
                         // Charge the dictionary scan per
-                        // distinct token (proof17).
-                        suggestion_scan = suggestion_scan.saturating_add(dict.len());
+                        // distinct token (proof17), scaled by
+                        // token length (proof29: edit distance
+                        // over 64-char near-matches did ~64x
+                        // the charged work).
+                        suggestion_scan = suggestion_scan.saturating_add(
+                            dict.len().saturating_mul(token.chars().count().max(1)),
+                        );
                         let fresh = if suggestion_scan > MAX_SUGGESTION_SCAN {
                             report.truncated = true;
                             Vec::new()
@@ -678,7 +709,10 @@ use std::collections::HashSet as Leap8Set;
 impl Dictionary {
     /// Remove a word. Returns whether it was present.
     pub fn remove_word(&mut self, word: &str) -> bool {
-        self.words.remove(&word.trim().to_lowercase())
+        match bounded_lower(word, true) {
+            Some(w) => self.words.remove(&w),
+            None => false,
+        }
     }
 
     /// All words, sorted — the deterministic order
@@ -749,7 +783,9 @@ impl UserDictionary {
     pub fn add_personal(&mut self, word: &str) -> bool {
         // A failed add must not mutate: un-ignoring first
         // made a rejected word flaggable (proof13).
-        let lower = word.trim().to_lowercase();
+        let Some(lower) = bounded_lower(word, true) else {
+            return false;
+        };
         let already = self.personal.contains(&lower);
         let added = self.personal.add_word(word);
         if added || already {
@@ -765,8 +801,12 @@ impl UserDictionary {
 
     /// Ignore permanently (persisted with `!` prefix).
     pub fn ignore(&mut self, word: &str) -> bool {
-        let lower = word.trim().to_lowercase();
-        if !ignorable(&lower) {
+        let Some(lower) = bounded_lower(word, true) else {
+            return false;
+        };
+        if !ignorable(&lower)
+            || (!self.ignored.contains(&lower) && self.ignored.len() >= MAX_IGNORED_WORDS)
+        {
             return false;
         }
         let inserted = self.ignored.insert(lower.clone());
@@ -778,16 +818,23 @@ impl UserDictionary {
 
     /// Ignore for this session only.
     pub fn ignore_session(&mut self, word: &str) -> bool {
-        let lower = word.trim().to_lowercase();
-        if !ignorable(&lower) {
+        let Some(lower) = bounded_lower(word, true) else {
+            return false;
+        };
+        if !ignorable(&lower)
+            || (!self.session_ignored.contains(&lower)
+                && self.session_ignored.len() >= MAX_IGNORED_WORDS)
+        {
             return false;
         }
         self.session_ignored.insert(lower)
     }
 
     pub fn unignore(&mut self, word: &str) -> bool {
-        let lower = word.trim().to_lowercase();
-        self.ignored.remove(&lower) | self.session_ignored.remove(&lower)
+        match bounded_lower(word, true) {
+            Some(lower) => self.ignored.remove(&lower) | self.session_ignored.remove(&lower),
+            None => false,
+        }
     }
 
     pub fn clear_session_ignores(&mut self) {
@@ -797,8 +844,10 @@ impl UserDictionary {
     pub fn is_ignored(&self, word: &str) -> bool {
         // Trim like ignore() does (proof28: the same
         // spelling that was ignored reported not-ignored).
-        let lower = word.trim().to_lowercase();
-        self.ignored.contains(&lower) || self.session_ignored.contains(&lower)
+        match bounded_lower(word, true) {
+            Some(lower) => self.ignored.contains(&lower) || self.session_ignored.contains(&lower),
+            None => false,
+        }
     }
 
     pub fn personal_len(&self) -> usize {
@@ -838,7 +887,13 @@ impl UserDictionary {
         let mut user = UserDictionary::new();
         let mut report = WordlistReport::default();
         let mut seen: Leap8Set<String> = Leap8Set::new();
-        for line in text.lines().take(MAX_DICTIONARY_WORDS) {
+        let mut line_count = 0usize;
+        for line in text.lines() {
+            line_count += 1;
+            if line_count > MAX_DICTIONARY_WORDS {
+                report.truncated = true;
+                break;
+            }
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -847,7 +902,13 @@ impl UserDictionary {
                 Some(rest) => (true, rest.trim()),
                 None => (false, line),
             };
-            let key = format!("{}{}", if ignored { "!" } else { "" }, word.to_lowercase());
+            // Over-long lines are skipped without lowercasing
+            // the whole line into the dedupe key (proof29).
+            let Some(lower) = bounded_lower(word, false) else {
+                report.skipped += 1;
+                continue;
+            };
+            let key = format!("{}{}", if ignored { "!" } else { "" }, lower);
             if !seen.insert(key) {
                 report.duplicates += 1;
                 continue;
@@ -866,9 +927,6 @@ impl UserDictionary {
             } else {
                 report.skipped += 1;
             }
-        }
-        if text.lines().count() > MAX_DICTIONARY_WORDS {
-            report.truncated = true;
         }
         (user, report)
     }

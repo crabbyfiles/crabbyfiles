@@ -147,7 +147,39 @@ impl MergeOutcome {
 struct Hunk {
     start: usize,
     end: usize,
-    lines: Vec<String>,
+    /// Replacement lines with their own line endings
+    /// ("\r\n", "\n", or "" for an unterminated final line),
+    /// so mixed-ending files are not normalised to the
+    /// majority ending (proof29).
+    lines: Vec<(String, &'static str)>,
+}
+
+/// Per-line endings of `text`, parallel to `split_lines`.
+fn line_endings(text: &str) -> Vec<&'static str> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let trailing = text.ends_with('\n');
+    let body = if trailing {
+        &text[..text.len() - 1]
+    } else {
+        text
+    };
+    let parts: Vec<&str> = body.split('\n').collect();
+    parts
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let terminated = trailing || i + 1 < parts.len();
+            if !terminated {
+                ""
+            } else if l.ends_with('\r') {
+                "\r\n"
+            } else {
+                "\n"
+            }
+        })
+        .collect()
 }
 
 fn split_lines(text: &str) -> (Vec<String>, bool) {
@@ -264,6 +296,7 @@ fn check_input(name: &str, text: &str) -> Result<(), String> {
 /// insertion point of a pure insert is the base line it
 /// precedes (or one past the end at EOF).
 fn hunks(base: &str, side: &str) -> Vec<Hunk> {
+    let side_endings = line_endings(side);
     let diff = diff_texts(base, side);
     // A coarse Myers diff (delete-all/insert-all past its
     // line cap) groups into one whole-file hunk, turning
@@ -338,7 +371,8 @@ fn hunks(base: &str, side: &str) -> Vec<Hunk> {
                     lines: Vec::new(),
                 });
                 if let Some(line) = new_lines.get(new) {
-                    h.lines.push(line.clone());
+                    h.lines
+                        .push((line.clone(), side_endings.get(new).copied().unwrap_or("\n")));
                 }
             }
         }
@@ -371,8 +405,13 @@ fn overlaps(h: &Hunk, start: usize, end: usize) -> bool {
 /// Apply one side's hunks (all inside `start..end`, sorted)
 /// to the base slice, producing that side's version of the
 /// region.
-fn apply_side(base: &[String], start: usize, end: usize, side: &[Hunk]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+fn apply_side(
+    base: &[(String, &'static str)],
+    start: usize,
+    end: usize,
+    side: &[Hunk],
+) -> Vec<(String, &'static str)> {
+    let mut out: Vec<(String, &'static str)> = Vec::new();
     let mut pos = start;
     for h in side {
         let h_start = h.start.clamp(pos, end);
@@ -382,6 +421,12 @@ fn apply_side(base: &[String], start: usize, end: usize, side: &[Hunk]) -> Vec<S
     }
     out.extend(base[pos..end].iter().cloned());
     out
+}
+
+/// Content-only view of lines with endings, for comparisons
+/// and conflict records.
+fn contents(lines: &[(String, &'static str)]) -> Vec<String> {
+    lines.iter().map(|(l, _)| l.clone()).collect()
 }
 
 /// A label safe to put after a conflict marker: one line,
@@ -409,15 +454,23 @@ fn sanitize_label(label: &str, fallback: &str) -> String {
 
 /// Trim the common prefix/suffix lines two conflict sides
 /// share; returns (prefix, ours_mid, theirs_mid, suffix).
-fn trim_common(ours: &[String], theirs: &[String]) -> (usize, Vec<String>, Vec<String>, usize) {
+fn trim_common(
+    ours: &[(String, &'static str)],
+    theirs: &[(String, &'static str)],
+) -> (
+    usize,
+    Vec<(String, &'static str)>,
+    Vec<(String, &'static str)>,
+    usize,
+) {
     let mut prefix = 0usize;
-    while prefix < ours.len() && prefix < theirs.len() && ours[prefix] == theirs[prefix] {
+    while prefix < ours.len() && prefix < theirs.len() && ours[prefix].0 == theirs[prefix].0 {
         prefix += 1;
     }
     let mut suffix = 0usize;
     while suffix < ours.len() - prefix
         && suffix < theirs.len() - prefix
-        && ours[ours.len() - 1 - suffix] == theirs[theirs.len() - 1 - suffix]
+        && ours[ours.len() - 1 - suffix].0 == theirs[theirs.len() - 1 - suffix].0
     {
         suffix += 1;
     }
@@ -482,13 +535,34 @@ pub fn merge3(
 
     let ours_hunks = hunks(base, ours);
     let theirs_hunks = hunks(base, theirs);
+    let base_with_endings: Vec<(String, &'static str)> =
+        base_lines.iter().cloned().zip(line_endings(base)).collect();
+    // Majority ending (for conflict markers and as the
+    // fallback for a line with no ending of its own), by
+    // three-way logic: the side that converted endings
+    // relative to base wins (proof14).
+    let (base_e, ours_e, theirs_e) = (
+        majority_ending(base),
+        majority_ending(ours),
+        majority_ending(theirs),
+    );
+    let ending = if ours_e != base_e && theirs_e == base_e {
+        ours_e
+    } else if theirs_e != base_e && ours_e == base_e {
+        theirs_e
+    } else if ours_e == theirs_e {
+        ours_e
+    } else {
+        base_e.or(ours_e).or(theirs_e)
+    }
+    .unwrap_or("\n");
 
     let run = marker_run([base, ours, theirs]);
     let ours_label = sanitize_label(&options.ours_label, "ours");
     let theirs_label = sanitize_label(&options.theirs_label, "theirs");
     let base_label = sanitize_label(&options.base_label, "base");
 
-    let mut out: Vec<String> = Vec::new();
+    let mut out: Vec<(String, &'static str)> = Vec::new();
     let mut conflicts: Vec<MergeConflict> = Vec::new();
     let mut stats = MergeStats::default();
     let mut pos = 0usize; // next un-emitted base line
@@ -504,7 +578,11 @@ pub fn merge3(
             (None, None) => break,
         };
         let start = start.max(pos);
-        out.extend(base_lines[pos..start.min(base_lines.len())].iter().cloned());
+        out.extend(
+            base_with_endings[pos..start.min(base_lines.len())]
+                .iter()
+                .cloned(),
+        );
 
         // Gather every hunk overlapping the growing region.
         let mut end = start;
@@ -542,8 +620,8 @@ pub fn merge3(
         }
         let end = end.min(base_lines.len());
         let base_slice: Vec<String> = base_lines[start..end].to_vec();
-        let ours_version = apply_side(&base_lines, start, end, &group_o);
-        let theirs_version = apply_side(&base_lines, start, end, &group_t);
+        let ours_version = apply_side(&base_with_endings, start, end, &group_o);
+        let theirs_version = apply_side(&base_with_endings, start, end, &group_t);
 
         if group_t.is_empty() {
             stats.clean_ours += 1;
@@ -551,13 +629,13 @@ pub fn merge3(
         } else if group_o.is_empty() {
             stats.clean_theirs += 1;
             out.extend(theirs_version);
-        } else if ours_version == theirs_version {
+        } else if contents(&ours_version) == contents(&theirs_version) {
             stats.clean_both += 1;
             out.extend(ours_version);
-        } else if ours_version == base_slice {
+        } else if contents(&ours_version) == base_slice {
             stats.clean_theirs += 1;
             out.extend(theirs_version);
-        } else if theirs_version == base_slice {
+        } else if contents(&theirs_version) == base_slice {
             stats.clean_ours += 1;
             out.extend(ours_version);
         } else {
@@ -574,10 +652,10 @@ pub fn merge3(
             };
             match options.favor {
                 Favor::None => {
-                    out.push(format!("{} {ours_label}", "<".repeat(run)));
+                    out.push((format!("{} {ours_label}", "<".repeat(run)), ending));
                     out.extend(ours_mid.iter().cloned());
                     if options.include_base {
-                        out.push(format!("{} {base_label}", "|".repeat(run)));
+                        out.push((format!("{} {base_label}", "|".repeat(run)), ending));
                         // The base section is the disputed base
                         // region, trimmed only by hoisted edge
                         // lines that actually match base lines
@@ -587,7 +665,7 @@ pub fn merge3(
                         let mut b_start = 0usize;
                         while b_start < prefix
                             && b_start < base_slice.len()
-                            && base_slice[b_start] == ours_version[b_start]
+                            && base_slice[b_start] == ours_version[b_start].0
                         {
                             b_start += 1;
                         }
@@ -596,16 +674,20 @@ pub fn merge3(
                         while trimmed_suffix < suffix
                             && b_end > b_start
                             && base_slice[b_end - 1]
-                                == ours_version[ours_version.len() - 1 - trimmed_suffix]
+                                == ours_version[ours_version.len() - 1 - trimmed_suffix].0
                         {
                             b_end -= 1;
                             trimmed_suffix += 1;
                         }
-                        out.extend(base_slice[b_start..b_end].iter().cloned());
+                        out.extend(
+                            base_with_endings[start + b_start..start + b_end]
+                                .iter()
+                                .cloned(),
+                        );
                     }
-                    out.push("=".repeat(run));
+                    out.push(("=".repeat(run), ending));
                     out.extend(theirs_mid.iter().cloned());
-                    out.push(format!("{} {theirs_label}", ">".repeat(run)));
+                    out.push((format!("{} {theirs_label}", ">".repeat(run)), ending));
                 }
                 Favor::Ours => {
                     stats.favor_resolved += 1;
@@ -627,8 +709,8 @@ pub fn merge3(
                     base_start: start,
                     output_line,
                     base_lines: base_slice,
-                    ours_lines: ours_version,
-                    theirs_lines: theirs_version,
+                    ours_lines: contents(&ours_version),
+                    theirs_lines: contents(&theirs_version),
                     resolved_by,
                 });
             } else {
@@ -637,7 +719,7 @@ pub fn merge3(
         }
         pos = end;
     }
-    out.extend(base_lines[pos..].iter().cloned());
+    out.extend(base_with_endings[pos..].iter().cloned());
 
     // Trailing newline: whichever side changed it relative to
     // base wins; if both or neither changed it, ours decides
@@ -662,32 +744,34 @@ pub fn merge3(
         theirs_trailing
     };
     stats.output_lines = out.len();
-    // Line ending by three-way logic, like the trailing
-    // newline: the side that converted endings relative to
-    // base wins. Base-first majority silently discarded a
-    // clean CRLF<->LF conversion (proof14).
-    let (base_e, ours_e, theirs_e) = (
-        majority_ending(base),
-        majority_ending(ours),
-        majority_ending(theirs),
-    );
-    let ending = if ours_e != base_e && theirs_e == base_e {
-        ours_e
-    } else if theirs_e != base_e && ours_e == base_e {
-        theirs_e
-    } else if ours_e == theirs_e {
-        ours_e
-    } else {
-        base_e.or(ours_e).or(theirs_e)
-    }
-    .unwrap_or("\n");
-    let mut text = out.join(ending);
-    // Key on out, not text: a single empty line joins to ""
-    // but its trailing newline is the whole content — gating
-    // on !text.is_empty() silently dropped that blank line
-    // while still reporting a clean merge.
-    if trailing && !out.is_empty() {
-        text.push_str(ending);
+    // Per-line endings (proof29): untouched lines keep
+    // theirs, inserted/replaced lines keep the authoring
+    // side's. Exception: a uniform base whose ending a
+    // side cleanly converted (proof14) converts the whole
+    // output, as before.
+    let base_uniform = {
+        let mut it = base_with_endings
+            .iter()
+            .map(|(_, e)| *e)
+            .filter(|e| !e.is_empty());
+        match it.next() {
+            Some(first) => it.all(|e| e == first).then_some(first),
+            None => None,
+        }
+    };
+    let convert_all = base_uniform.is_some_and(|u| u != ending);
+    let mut text = String::new();
+    for (idx, (line, line_ending)) in out.iter().enumerate() {
+        text.push_str(line);
+        let last = idx + 1 == out.len();
+        if !last || trailing {
+            let e = if convert_all || line_ending.is_empty() {
+                ending
+            } else {
+                line_ending
+            };
+            text.push_str(e);
+        }
     }
     Ok(MergeOutcome {
         text,

@@ -900,10 +900,41 @@ pub fn validate_table(
             overflow += 1;
         }
     };
+    // Out-of-range columns are one issue each, reported
+    // once (proof29: missing cells read as "" so a numeric
+    // or unique column past the width validated clean, and
+    // duplicate column entries duplicated per-row issues).
+    let width = table.col_count();
+    let dedupe = |cols: &[usize]| -> Vec<usize> {
+        let mut seen = std::collections::HashSet::new();
+        cols.iter().copied().filter(|c| seen.insert(*c)).collect()
+    };
+    let required_cols = dedupe(required_cols);
+    let numeric_cols = dedupe(numeric_cols);
+    let mut reported_oob = std::collections::HashSet::new();
+    for &col in required_cols
+        .iter()
+        .chain(numeric_cols.iter())
+        .chain(unique_col.iter())
+    {
+        if col >= width && reported_oob.insert(col) {
+            push(
+                &mut issues,
+                TableIssue {
+                    row: 0,
+                    col,
+                    message: "column out of range".to_string(),
+                },
+            );
+        }
+    }
+    let required_cols: Vec<usize> = required_cols.into_iter().filter(|&c| c < width).collect();
+    let numeric_cols: Vec<usize> = numeric_cols.into_iter().filter(|&c| c < width).collect();
+    let unique_col = unique_col.filter(|&c| c < width);
     let mut seen_unique: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for (offset, row) in table.rows[start..].iter().enumerate() {
         let r = start + offset;
-        for &col in required_cols {
+        for &col in &required_cols {
             if row.get(col).map_or(true, |c| c.trim().is_empty()) {
                 push(
                     &mut issues,
@@ -915,7 +946,7 @@ pub fn validate_table(
                 );
             }
         }
-        for &col in numeric_cols {
+        for &col in &numeric_cols {
             let cell = row.get(col).map(|s| s.as_str()).unwrap_or("");
             if !cell.trim().is_empty() && parse_cell_number(cell).is_none() {
                 push(

@@ -773,7 +773,7 @@ impl<'a> Matcher<'a> {
                                 n == cap && *a == kids[k].start && *b == kids[k].end
                             }) {
                                 caps.truncate(mark);
-                                if pat.anchored_before {
+                                if pat.anchored_before && !anon(&kids[k]) {
                                     break;
                                 }
                                 k += 1;
@@ -794,7 +794,11 @@ impl<'a> Matcher<'a> {
                         positions.push((k, caps.len()));
                     } else {
                         caps.truncate(mark);
-                        if pat.anchored_before {
+                        // Anchors are relative to named
+                        // children: punctuation/trivia between
+                        // reps does not end an anchored
+                        // repetition (proof29).
+                        if pat.anchored_before && !anon(&kids[k]) {
                             break;
                         }
                         k += 1;

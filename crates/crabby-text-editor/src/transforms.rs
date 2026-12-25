@@ -482,14 +482,16 @@ impl Document {
     /// selection. Returns how many numbers changed; 0 leaves
     /// the text, selection and undo stack untouched.
     ///
-    /// Recognised forms: decimal integers (`42`, `-7`, `007` —
+    /// Recognised forms: decimal integers (`42`, `-7`, `+7`,
+    /// `007` —
     /// zero padding preserved, growing past it when needed),
     /// decimals (`1.25` steps by 0.01, fraction width kept),
     /// and `0x`/`0b`/`0o` literals (prefix and digit width
     /// kept; hex letter case follows the original). A leading
-    /// `-` counts as a sign only when it is not glued to a
-    /// word/number before it, so `a-1` adjusts the `1`, not a
-    /// phantom `-1`. Digits embedded in identifiers (`v2`,
+    /// `-`/`+` counts as a sign only when it is not glued to
+    /// a word/number before it, so `a-1` adjusts the `1`, not
+    /// a phantom `-1` (and `+0` decrements to `-1`, never
+    /// `+-1`: proof29). Digits embedded in identifiers (`v2`,
     /// `abc123`, `1_000`) are never touched, and a token too
     /// large to adjust exactly is skipped rather than rounded.
     /// With no selection the adjusted number becomes selected,
@@ -730,9 +732,12 @@ fn number_tokens(text: &str) -> Vec<(usize, usize)> {
     let mut i = 0usize;
     while i < bytes.len() {
         let c = bytes[i] as char;
-        // Optional sign: '-' directly before a digit, not glued
-        // to a word/number before it.
-        let start = if c == '-' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() && !glued(i)
+        // Optional sign: '-'/'+' directly before a digit, not
+        // glued to a word/number before it.
+        let start = if matches!(c, '-' | '+')
+            && i + 1 < bytes.len()
+            && bytes[i + 1].is_ascii_digit()
+            && !glued(i)
         {
             i
         } else if c.is_ascii_digit() && !glued(i) {
@@ -741,13 +746,13 @@ fn number_tokens(text: &str) -> Vec<(usize, usize)> {
             i += text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
             continue;
         };
-        let digits_start = if bytes[start] == b'-' {
+        let digits_start = if matches!(bytes[start], b'-' | b'+') {
             start + 1
         } else {
             start
         };
         // Radix literals: 0x / 0b / 0o (no sign handling beyond
-        // the '-' already consumed).
+        // the sign already consumed).
         if bytes[digits_start] == b'0'
             && digits_start + 1 < bytes.len()
             && matches!(
@@ -812,10 +817,14 @@ fn number_tokens(text: &str) -> Vec<(usize, usize)> {
 /// None when the value cannot be represented exactly (very
 /// long tokens) — the caller then leaves it untouched.
 fn adjust_token(token: &str, delta: i64) -> Option<String> {
-    let (sign, body) = match token.strip_prefix('-') {
-        Some(rest) => (-1i128, rest),
-        None => (1i128, token),
+    let (sign, body, explicit_plus) = match token.strip_prefix('-') {
+        Some(rest) => (-1i128, rest, false),
+        None => match token.strip_prefix('+') {
+            Some(rest) => (1i128, rest, true),
+            None => (1i128, token, false),
+        },
     };
+    let plus = if explicit_plus { "+" } else { "" };
     // Radix literals.
     if body.len() > 2 && body.starts_with('0') {
         let (radix, digits) = match body.as_bytes()[1] {
@@ -837,7 +846,7 @@ fn adjust_token(token: &str, delta: i64) -> Option<String> {
             return Some(if new < 0 {
                 format!("-{prefix}{padded}")
             } else {
-                format!("{prefix}{padded}")
+                format!("{plus}{prefix}{padded}")
             });
         }
     }
@@ -865,7 +874,7 @@ fn adjust_token(token: &str, delta: i64) -> Option<String> {
         return Some(if new < 0 {
             format!("-{rendered}")
         } else {
-            rendered
+            format!("{plus}{rendered}")
         });
     }
     // Plain decimal integer, zero padding preserved.
@@ -878,7 +887,7 @@ fn adjust_token(token: &str, delta: i64) -> Option<String> {
     Some(if new < 0 {
         format!("-{rendered}")
     } else {
-        rendered
+        format!("{plus}{rendered}")
     })
 }
 
