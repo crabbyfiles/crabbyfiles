@@ -73,6 +73,16 @@ pub enum TotpError {
     /// Verification fails closed on this; it is never treated
     /// as "no code accepted yet".
     ReplayState(String),
+    /// The code matched and was consumed (the in-memory replay
+    /// guard advanced), but persisting that acceptance failed,
+    /// so acceptance is withheld. Distinct from
+    /// [`TotpError::ReplayState`], which is raised before any
+    /// guess is evaluated: callers must not refund a throttle
+    /// reservation for this outcome, or an attacker who can
+    /// break persistence after a correct guess would also erase
+    /// the attempt accounting. The code must not be retried as
+    /// if unconsumed; a fresh code is needed.
+    AcceptedNotPersisted(String),
 }
 
 impl std::fmt::Display for TotpError {
@@ -83,12 +93,46 @@ impl std::fmt::Display for TotpError {
             TotpError::UnsupportedAlgorithm(m) => write!(f, "unsupported TOTP algorithm: {m}"),
             TotpError::Validation(m) => write!(f, "invalid TOTP parameters: {m}"),
             TotpError::ReplayState(m) => write!(f, "TOTP replay state: {m}"),
+            TotpError::AcceptedNotPersisted(m) => write!(
+                f,
+                "TOTP code was consumed but its acceptance could not be persisted, so it is not accepted: {m}"
+            ),
         }
     }
 }
 impl std::error::Error for TotpError {}
 
 pub type TotpResult<T> = Result<T, TotpError>;
+
+/// Volatile wipe of a byte buffer's live bytes.
+fn wipe_bytes(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        // SAFETY: uniquely borrowed byte.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Wipe a byte vector including spare capacity (which can hold
+/// bytes from before a shrink/reallocation), then clear it.
+fn wipe_vec(bytes: &mut Vec<u8>) {
+    wipe_bytes(bytes);
+    for slot in bytes.spare_capacity_mut() {
+        // SAFETY: valid, uniquely borrowed memory.
+        unsafe { std::ptr::write_volatile(slot.as_mut_ptr(), 0) };
+    }
+    bytes.clear();
+}
+
+/// Wipe a string including spare capacity, then clear it.
+fn wipe_string(text: &mut String) {
+    // SAFETY: overwriting in place; cleared immediately after
+    // and never read as UTF-8 again.
+    unsafe { wipe_bytes(text.as_bytes_mut()) };
+    text.clear();
+    let mut v = std::mem::take(text).into_bytes();
+    wipe_vec(&mut v);
+}
 
 /// HMAC-SHA-512 (RFC 2104) over the audited SHA-512. Block size
 /// for SHA-512 is 128 bytes. Verified against RFC 4231 below.
@@ -231,11 +275,14 @@ pub fn seconds_remaining(unix_secs: u64, period_secs: u64) -> u64 {
 const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
 pub fn base32_encode(data: &[u8]) -> String {
-    let mut out = String::new();
+    // Exact capacity up front: growing by reallocation would
+    // copy the encoded secret through freed, unwiped buffers.
+    let mut out = String::with_capacity(data.len().div_ceil(5) * 8);
     for chunk in data.chunks(5) {
         let mut buf = [0u8; 5];
         buf[..chunk.len()].copy_from_slice(chunk);
-        let n = u64::from_be_bytes([0, 0, 0, buf[0], buf[1], buf[2], buf[3], buf[4]]);
+        let mut n = u64::from_be_bytes([0, 0, 0, buf[0], buf[1], buf[2], buf[3], buf[4]]);
+        wipe_bytes(&mut buf);
         let chars = match chunk.len() {
             1 => 2,
             2 => 4,
@@ -251,6 +298,8 @@ pub fn base32_encode(data: &[u8]) -> String {
                 out.push('=');
             }
         }
+        // SAFETY: uniquely borrowed local holding secret bits.
+        unsafe { std::ptr::write_volatile(&mut n, 0) };
     }
     out
 }
@@ -295,12 +344,18 @@ pub fn base32_decode(text: &str) -> TotpResult<Vec<u8>> {
             ));
         }
     }
-    let cleaned: Vec<u8> = body
-        .bytes()
-        .filter(|b| !matches!(b, b' ' | b'-' | b'\t'))
-        .map(|b| b.to_ascii_uppercase())
-        .collect();
+    // `cleaned`/`canonical` are copies of the printed secret
+    // and `out` is the decoded secret: every exit below wipes
+    // the intermediates (including spare capacity), and error
+    // exits wipe the partial `out` too.
+    let mut cleaned: Vec<u8> = Vec::with_capacity(body.len());
+    cleaned.extend(
+        body.bytes()
+            .filter(|b| !matches!(b, b' ' | b'-' | b'\t'))
+            .map(|b| b.to_ascii_uppercase()),
+    );
     if cleaned.is_empty() {
+        wipe_vec(&mut cleaned);
         // Empty input decodes to empty (callers enforce minimum
         // secret length); all-padding input is malformed.
         if trimmed.is_empty() {
@@ -312,9 +367,10 @@ pub fn base32_decode(text: &str) -> TotpResult<Vec<u8>> {
     match cleaned.len() % 8 {
         0 | 2 | 4 | 5 | 7 => {}
         other => {
+            wipe_vec(&mut cleaned);
             return Err(TotpError::InvalidSecret(format!(
                 "base32 length mod 8 = {other} is impossible"
-            )))
+            )));
         }
     }
     let mut out = Vec::with_capacity(cleaned.len() * 5 / 8);
@@ -324,7 +380,13 @@ pub fn base32_decode(text: &str) -> TotpResult<Vec<u8>> {
             let value = match c {
                 b'A'..=b'Z' => c - b'A',
                 b'2'..=b'7' => c - b'2' + 26,
-                _ => return Err(TotpError::InvalidSecret("character is not base32".into())),
+                _ => {
+                    // SAFETY: uniquely borrowed local.
+                    unsafe { std::ptr::write_volatile(&mut acc, 0) };
+                    wipe_vec(&mut cleaned);
+                    wipe_vec(&mut out);
+                    return Err(TotpError::InvalidSecret("character is not base32".into()));
+                }
             };
             acc = (acc << 5) | value as u64;
         }
@@ -335,12 +397,21 @@ pub fn base32_decode(text: &str) -> TotpResult<Vec<u8>> {
         for i in 0..bytes {
             out.push((acc >> (32 - 8 * i)) as u8);
         }
+        // SAFETY: uniquely borrowed local holding secret bits.
+        unsafe { std::ptr::write_volatile(&mut acc, 0) };
     }
     // Re-encoding must reproduce the input (modulo case/spacing):
     // catches non-canonical trailing bits that would let two
     // printed secrets decode to the same bytes.
-    let canonical: Vec<u8> = base32_encode(&out).bytes().filter(|b| *b != b'=').collect();
-    if canonical != cleaned {
+    let mut canonical_text = base32_encode(&out);
+    let mut canonical: Vec<u8> = Vec::with_capacity(canonical_text.len());
+    canonical.extend(canonical_text.bytes().filter(|b| *b != b'='));
+    wipe_string(&mut canonical_text);
+    let canonical_ok = canonical == cleaned;
+    wipe_vec(&mut canonical);
+    wipe_vec(&mut cleaned);
+    if !canonical_ok {
+        wipe_vec(&mut out);
         return Err(TotpError::InvalidSecret(
             "base32 encoding is not canonical".into(),
         ));
@@ -394,7 +465,13 @@ fn percent_decode_plus(text: &str, plus_is_space: bool) -> TotpResult<String> {
             }
         }
     }
-    String::from_utf8(out).map_err(|_| TotpError::InvalidUri("not valid UTF-8".into()))
+    // The decoded bytes can be a secret parameter value; do
+    // not drop them unwiped on the UTF-8 error path.
+    String::from_utf8(out).map_err(|e| {
+        let mut bytes = e.into_bytes();
+        wipe_vec(&mut bytes);
+        TotpError::InvalidUri("not valid UTF-8".into())
+    })
 }
 
 fn parse_canonical_u64(value: &str) -> Option<u64> {
@@ -457,6 +534,15 @@ pub enum VerifyOutcome {
     Rejected,
 }
 
+/// Persist an acceptance that has already consumed the code.
+/// Any failure here is [`TotpError::AcceptedNotPersisted`],
+/// never the pre-evaluation [`TotpError::ReplayState`]: the
+/// distinction is what lets callers refuse to refund throttle
+/// accounting for a consumed code.
+fn persist_acceptance(path: &std::path::Path, state: &[u8]) -> TotpResult<()> {
+    crate::write_atomic_private(path, state).map_err(TotpError::AcceptedNotPersisted)
+}
+
 impl TotpAccount {
     /// Enroll a new account. Periods over
     /// [`MAX_ENROLL_PERIOD_SECS`] are refused: an hour-long
@@ -508,43 +594,53 @@ impl TotpAccount {
     fn with_period_cap(
         issuer: &str,
         account: &str,
-        secret: Vec<u8>,
+        mut secret: Vec<u8>,
         algorithm: TotpAlgorithm,
         digits: u32,
         period_secs: u64,
         max_period_secs: u64,
     ) -> TotpResult<Self> {
-        validate_digits(digits)?;
+        // Every refusal below must wipe the caller's secret
+        // copy instead of dropping it into freed heap.
+        macro_rules! refuse {
+            ($err:expr) => {{
+                wipe_vec(&mut secret);
+                return Err($err);
+            }};
+        }
+        if let Err(e) = validate_digits(digits) {
+            refuse!(e);
+        }
         for (what, value) in [("issuer", issuer), ("account", account)] {
             if value.len() > 256
                 || value
                     .chars()
                     .any(|c| c.is_control() || crate::is_invisible_format_char(c))
             {
-                return Err(TotpError::Validation(format!(
+                refuse!(TotpError::Validation(format!(
                     "{what} is oversized or contains control/format characters"
                 )));
             }
         }
         if account.trim().is_empty() {
-            return Err(TotpError::Validation("account must not be empty".into()));
+            refuse!(TotpError::Validation("account must not be empty".into()));
         }
         // Issuer/account are binding identity for replay and
         // throttle state. Whitespace padding must not mint a
         // second spelling of one identity, nor be silently
         // trimmed into it later: refuse it at enrollment.
         if issuer.trim() != issuer || account.trim() != account {
-            return Err(TotpError::Validation(
+            refuse!(TotpError::Validation(
                 "issuer/account must not have leading or trailing whitespace".into(),
             ));
         }
         if secret.len() < 10 || secret.len() > MAX_SECRET_LEN {
-            return Err(TotpError::InvalidSecret(
+            refuse!(TotpError::InvalidSecret(
                 "secret must be 80..=2048 bits; refusing weak/oversized enrollment".into(),
             ));
         }
         if period_secs == 0 || period_secs > max_period_secs {
-            return Err(TotpError::Validation(format!(
+            refuse!(TotpError::Validation(format!(
                 "period must be 1..={max_period_secs} seconds"
             )));
         }
@@ -686,12 +782,9 @@ impl TotpAccount {
         let mut secret_b32 =
             secret_b32.ok_or_else(|| TotpError::InvalidUri("missing secret parameter".into()))?;
         let secret = base32_decode(&secret_b32);
-        // Best-effort wipe of the printed-secret copy.
-        unsafe {
-            for b in secret_b32.as_bytes_mut() {
-                std::ptr::write_volatile(b, 0);
-            }
-        }
+        // Best-effort wipe of the printed-secret copy,
+        // spare capacity included.
+        wipe_string(&mut secret_b32);
         let secret = secret?;
         Self::new(
             issuer.as_deref().or(label_issuer.as_deref()).unwrap_or(""),
@@ -776,8 +869,13 @@ impl TotpAccount {
         let window = window
             .min(MAX_VERIFY_WINDOW)
             .min(300 / self.period_secs.max(1));
-        let cleaned: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+        // `cleaned` and each `expected` are live codes: reserve
+        // once (no realloc copies) and wipe both, spare
+        // capacity included, on every exit.
+        let mut cleaned = String::with_capacity(code.len());
+        cleaned.extend(code.chars().filter(|c| !c.is_whitespace()));
         if cleaned.len() != self.digits as usize || !cleaned.bytes().all(|b| b.is_ascii_digit()) {
+            wipe_string(&mut cleaned);
             return VerifyOutcome::Rejected;
         }
         let current = counter_at(unix_secs, self.period_secs);
@@ -785,12 +883,14 @@ impl TotpAccount {
         let end = current.saturating_add(window);
         let mut matched: Option<u64> = None;
         for counter in start..=end {
-            if let Ok(expected) = hotp(&self.secret, counter, self.digits, self.algorithm) {
+            if let Ok(mut expected) = hotp(&self.secret, counter, self.digits, self.algorithm) {
                 if constant_time_eq(expected.as_bytes(), cleaned.as_bytes()) {
                     matched = Some(counter);
                 }
+                wipe_string(&mut expected);
             }
         }
+        wipe_string(&mut cleaned);
         match matched {
             None => VerifyOutcome::Rejected,
             Some(counter) => {
@@ -874,8 +974,11 @@ impl TotpAccount {
     /// foreign-account state file is an `Err`, never a reset.
     /// On acceptance the new counter is persisted atomically
     /// *before* `Accepted` is returned; if persisting fails,
-    /// the result is `Err` (the in-memory guard still advances,
-    /// so this process will not accept the code twice).
+    /// the result is [`TotpError::AcceptedNotPersisted`] (the
+    /// in-memory guard still advances, so this process will
+    /// not accept the code twice, and the error states the
+    /// code was consumed but is not accepted). Errors before
+    /// a guess is evaluated are [`TotpError::ReplayState`].
     /// Concurrent verifiers serialize on a lock directory; a
     /// verifier that cannot get the lock fails closed.
     pub fn verify_persistent(
@@ -902,8 +1005,7 @@ impl TotpAccount {
         self.restore_last_accepted_counter(persisted)?;
         let outcome = self.verify(code, unix_secs, window);
         if let VerifyOutcome::Accepted { .. } = outcome {
-            crate::write_atomic_private(path, &self.encode_replay_state())
-                .map_err(TotpError::ReplayState)?;
+            persist_acceptance(path, &self.encode_replay_state())?;
         }
         Ok(outcome)
     }
@@ -1939,5 +2041,50 @@ mod period_and_lock_tests {
         drop(lock);
         assert!(lock_dir.is_dir());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod security3_tests {
+    use super::*;
+
+    #[test]
+    fn accepted_not_persisted_is_distinct_from_pre_evaluation_state_error() {
+        // Persisting an already-consumed acceptance under a
+        // path whose parent is a regular file must fail as
+        // AcceptedNotPersisted (consumed, not accepted), never
+        // as the pre-evaluation ReplayState error callers may
+        // refund throttle accounting for.
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-totp-persist-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        let err = persist_acceptance(&blocker.join("replay.state"), b"state").unwrap_err();
+        assert!(matches!(err, TotpError::AcceptedNotPersisted(_)), "{err:?}");
+        let text = err.to_string();
+        assert!(text.contains("consumed"), "{text}");
+        assert!(text.contains("not accepted"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn base32_wipe_paths_still_decode_and_refuse() {
+        // Exercise the wiped intermediates on success and on
+        // each refusal shape; behavior must be unchanged.
+        let secret = b"12345678901234567890";
+        let encoded = base32_encode(secret);
+        assert_eq!(base32_decode(&encoded).unwrap(), secret);
+        assert_eq!(base32_decode(&encoded.to_lowercase()).unwrap(), secret);
+        assert!(base32_decode("GEZDGNBVGY3TQOJ!").is_err());
+        assert!(base32_decode("GEZ").is_err());
+        // Non-canonical trailing bits.
+        assert!(base32_decode("MZ").is_err());
     }
 }
