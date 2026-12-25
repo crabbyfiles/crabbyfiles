@@ -47665,4 +47665,426 @@ mod proof223b_tests {
             "PNG eXIf DateTime DateTimeOriginal agreement cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof323_png_exif_gps_dest_distance_agreement() {
+        // GPSLatitude/GPSLongitude state the position
+        // and GPSDestLatitude/GPSDestLongitude the
+        // destination point, and GPSDestDistance the
+        // distance to that destination point (in
+        // kilometres, miles, or nautical miles as
+        // GPSDestDistanceRef states), so a stated
+        // distance far from the great-circle distance
+        // between the two stated points (more than a
+        // quarter of it plus a kilometre, allowing
+        // earth-model and rounding differences) states
+        // a destination the coordinates deny. Either
+        // side alone, the agreeing distance in any
+        // stated unit, distances inside that allowance,
+        // and a zero distance to the position itself
+        // state as before. One degree on the equator
+        // is about 111.19 km (69.09 miles, 60.04
+        // nautical miles); one degree of longitude at
+        // 45 degrees latitude is about 78.63 km.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        // IFD0 states only the GPS pointer; the GPS
+        // IFD states the given whole-degree position
+        // and destination, bearing, and distance in
+        // tag order, rationals external and aligned.
+        let gps = |pos: Option<(i32, i32)>,
+                   dest: Option<(i32, i32)>,
+                   bearing: Option<(u8, u32)>,
+                   distance: Option<(u8, (u32, u32))>| {
+            let rats = |pairs: &[(u32, u32)]| {
+                let mut d = Vec::new();
+                for (n, den) in pairs {
+                    d.extend_from_slice(&n.to_le_bytes());
+                    d.extend_from_slice(&den.to_le_bytes());
+                }
+                d
+            };
+            let coord = |v: i32| rats(&[(v.unsigned_abs(), 1), (0, 1), (0, 1)]);
+            let mut entries: Vec<(u16, u16, u32, Option<Vec<u8>>, [u8; 4])> = Vec::new();
+            let point = |entries: &mut Vec<(u16, u16, u32, Option<Vec<u8>>, [u8; 4])>,
+                         base: u16,
+                         (lat, lon): (i32, i32)| {
+                entries.push((
+                    base,
+                    2,
+                    2,
+                    None,
+                    [if lat >= 0 { b'N' } else { b'S' }, 0, 0, 0],
+                ));
+                entries.push((base + 1, 5, 3, Some(coord(lat)), [0; 4]));
+                entries.push((
+                    base + 2,
+                    2,
+                    2,
+                    None,
+                    [if lon >= 0 { b'E' } else { b'W' }, 0, 0, 0],
+                ));
+                entries.push((base + 3, 5, 3, Some(coord(lon)), [0; 4]));
+            };
+            if let Some(pos) = pos {
+                point(&mut entries, 0x0001, pos);
+            }
+            if let Some(dest) = dest {
+                point(&mut entries, 0x0013, dest);
+            }
+            if let Some((reference, degrees)) = bearing {
+                entries.push((0x0017, 2, 2, None, [reference, 0, 0, 0]));
+                entries.push((0x0018, 5, 1, Some(rats(&[(degrees, 1)])), [0; 4]));
+            }
+            if let Some((reference, value)) = distance {
+                entries.push((0x0019, 2, 2, None, [reference, 0, 0, 0]));
+                entries.push((0x001A, 5, 1, Some(rats(&[value])), [0; 4]));
+            }
+            let gps_at = 26usize;
+            let mut external = gps_at + 2 + 12 * entries.len() + 4;
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&1u16.to_le_bytes());
+            let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+                let mut e = tag.to_le_bytes().to_vec();
+                e.extend_from_slice(&ty.to_le_bytes());
+                e.extend_from_slice(&count.to_le_bytes());
+                e.extend_from_slice(&field);
+                e
+            };
+            d.extend_from_slice(&entry(0x8825, 4, 1, (gps_at as u32).to_le_bytes()));
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for (tag, ty, count, value, field) in &entries {
+                let field = match value {
+                    Some(value) => {
+                        let at = external;
+                        external += value.len();
+                        (at as u32).to_le_bytes()
+                    }
+                    None => *field,
+                };
+                d.extend_from_slice(&entry(*tag, *ty, *count, field));
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            for (_, _, _, value, _) in &entries {
+                if let Some(value) = value {
+                    d.extend_from_slice(value);
+                }
+            }
+            rgb(d)
+        };
+        let east =
+            |distance: (u8, (u32, u32))| gps(Some((0, 0)), Some((0, 1)), None, Some(distance));
+        for (png, label) in [
+            (
+                gps(Some((0, 0)), None, None, Some((b'K', (3, 1)))),
+                "pin: dest distance without destination",
+            ),
+            (
+                gps(Some((0, 0)), Some((0, 1)), None, None),
+                "pin: destination without dest distance",
+            ),
+            (east((b'K', (111, 1))), "pin: agreeing kilometres"),
+            (east((b'K', (139, 1))), "pin: inside the allowance above"),
+            (east((b'K', (83, 1))), "pin: inside the allowance below"),
+            (east((b'M', (69, 1))), "pin: agreeing miles"),
+            (east((b'N', (60, 1))), "pin: agreeing nautical miles"),
+            (
+                gps(Some((-1, -1)), Some((-1, 0)), None, Some((b'K', (111, 1)))),
+                "pin: agreeing south-western points",
+            ),
+            (
+                gps(Some((0, 0)), Some((1, 0)), None, Some((b'K', (111, 1)))),
+                "pin: agreeing destination north",
+            ),
+            (
+                gps(Some((45, 0)), Some((45, 1)), None, Some((b'K', (79, 1)))),
+                "pin: agreeing at 45 degrees latitude",
+            ),
+            (
+                gps(Some((0, 0)), Some((0, 0)), None, Some((b'K', (0, 1)))),
+                "pin: zero distance to the position itself",
+            ),
+            (
+                gps(Some((0, 0)), Some((0, 0)), None, Some((b'K', (1, 2)))),
+                "pin: half a kilometre to the position itself",
+            ),
+            (
+                gps(Some((0, 0)), Some((0, 90)), None, Some((b'K', (10007, 1)))),
+                "pin: agreeing quarter circumference",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (east((b'K', (141, 1))), "past the allowance above"),
+            (east((b'K', (82, 1))), "past the allowance below"),
+            (east((b'K', (10, 1))), "ten kilometres for one degree"),
+            (
+                east((b'K', (1000, 1))),
+                "a thousand kilometres for one degree",
+            ),
+            (east((b'M', (111, 1))), "kilometre count stated as miles"),
+            (
+                east((b'N', (111, 1))),
+                "kilometre count stated as nautical miles",
+            ),
+            (
+                gps(Some((45, 0)), Some((45, 1)), None, Some((b'K', (111, 1)))),
+                "equatorial distance at 45 degrees latitude",
+            ),
+            (
+                gps(Some((0, 0)), Some((0, 0)), None, Some((b'K', (100, 1)))),
+                "a hundred kilometres to the position itself",
+            ),
+            (
+                gps(Some((0, 0)), Some((0, 90)), None, Some((b'K', (100, 1)))),
+                "a hundred kilometres for a quarter circumference",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf GPSDestDistance agreement cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof323_png_exif_gps_dest_bearing_agreement() {
+        // GPSDestBearing states the direction to the
+        // destination point, so beside the stated
+        // position and destination a true (T) bearing
+        // far from the initial bearing between those
+        // points states a destination the coordinates
+        // deny. Only a nearby destination (a tenth of
+        // a degree to five degrees away, where the
+        // stated coordinates fix the direction and
+        // earth-model and rhumb-line differences stay
+        // small) is pinned, within ten degrees; a
+        // magnetic (M) bearing states no true
+        // direction here, and the same point states
+        // no direction at all. Either side alone, the
+        // agreeing bearing, and bearings inside that
+        // allowance state as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        // IFD0 states only the GPS pointer; the GPS
+        // IFD states the given whole-degree position
+        // and destination, bearing, and distance in
+        // tag order, rationals external and aligned.
+        let gps = |pos: Option<(i32, i32)>,
+                   dest: Option<(i32, i32)>,
+                   bearing: Option<(u8, u32)>,
+                   distance: Option<(u8, (u32, u32))>| {
+            let rats = |pairs: &[(u32, u32)]| {
+                let mut d = Vec::new();
+                for (n, den) in pairs {
+                    d.extend_from_slice(&n.to_le_bytes());
+                    d.extend_from_slice(&den.to_le_bytes());
+                }
+                d
+            };
+            let coord = |v: i32| rats(&[(v.unsigned_abs(), 1), (0, 1), (0, 1)]);
+            let mut entries: Vec<(u16, u16, u32, Option<Vec<u8>>, [u8; 4])> = Vec::new();
+            let point = |entries: &mut Vec<(u16, u16, u32, Option<Vec<u8>>, [u8; 4])>,
+                         base: u16,
+                         (lat, lon): (i32, i32)| {
+                entries.push((
+                    base,
+                    2,
+                    2,
+                    None,
+                    [if lat >= 0 { b'N' } else { b'S' }, 0, 0, 0],
+                ));
+                entries.push((base + 1, 5, 3, Some(coord(lat)), [0; 4]));
+                entries.push((
+                    base + 2,
+                    2,
+                    2,
+                    None,
+                    [if lon >= 0 { b'E' } else { b'W' }, 0, 0, 0],
+                ));
+                entries.push((base + 3, 5, 3, Some(coord(lon)), [0; 4]));
+            };
+            if let Some(pos) = pos {
+                point(&mut entries, 0x0001, pos);
+            }
+            if let Some(dest) = dest {
+                point(&mut entries, 0x0013, dest);
+            }
+            if let Some((reference, degrees)) = bearing {
+                entries.push((0x0017, 2, 2, None, [reference, 0, 0, 0]));
+                entries.push((0x0018, 5, 1, Some(rats(&[(degrees, 1)])), [0; 4]));
+            }
+            if let Some((reference, value)) = distance {
+                entries.push((0x0019, 2, 2, None, [reference, 0, 0, 0]));
+                entries.push((0x001A, 5, 1, Some(rats(&[value])), [0; 4]));
+            }
+            let gps_at = 26usize;
+            let mut external = gps_at + 2 + 12 * entries.len() + 4;
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&1u16.to_le_bytes());
+            let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+                let mut e = tag.to_le_bytes().to_vec();
+                e.extend_from_slice(&ty.to_le_bytes());
+                e.extend_from_slice(&count.to_le_bytes());
+                e.extend_from_slice(&field);
+                e
+            };
+            d.extend_from_slice(&entry(0x8825, 4, 1, (gps_at as u32).to_le_bytes()));
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for (tag, ty, count, value, field) in &entries {
+                let field = match value {
+                    Some(value) => {
+                        let at = external;
+                        external += value.len();
+                        (at as u32).to_le_bytes()
+                    }
+                    None => *field,
+                };
+                d.extend_from_slice(&entry(*tag, *ty, *count, field));
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            for (_, _, _, value, _) in &entries {
+                if let Some(value) = value {
+                    d.extend_from_slice(value);
+                }
+            }
+            rgb(d)
+        };
+        let east = |bearing: (u8, u32)| gps(Some((0, 0)), Some((0, 1)), Some(bearing), None);
+        for (png, label) in [
+            (
+                gps(Some((0, 0)), None, Some((b'T', 0)), None),
+                "pin: dest bearing without destination",
+            ),
+            (
+                gps(Some((0, 0)), Some((0, 1)), None, None),
+                "pin: destination without dest bearing",
+            ),
+            (east((b'T', 90)), "pin: agreeing true bearing east"),
+            (east((b'T', 100)), "pin: ten degrees past east"),
+            (east((b'T', 80)), "pin: ten degrees before east"),
+            (
+                gps(Some((0, 0)), Some((1, 0)), Some((b'T', 0)), None),
+                "pin: agreeing true bearing north",
+            ),
+            (
+                gps(Some((0, 0)), Some((1, 0)), Some((b'T', 350)), None),
+                "pin: ten degrees before north",
+            ),
+            (
+                gps(Some((0, 0)), Some((-1, 0)), Some((b'T', 180)), None),
+                "pin: agreeing true bearing south",
+            ),
+            (
+                gps(Some((0, 0)), Some((0, -1)), Some((b'T', 270)), None),
+                "pin: agreeing true bearing west",
+            ),
+            (
+                gps(Some((45, 0)), Some((45, 1)), Some((b'T', 90)), None),
+                "pin: agreeing east at 45 degrees latitude",
+            ),
+            (
+                east((b'M', 0)),
+                "pin: magnetic bearing states no true direction",
+            ),
+            (
+                gps(Some((0, 0)), Some((0, 90)), Some((b'T', 0)), None),
+                "pin: far destination bearing not pinned here",
+            ),
+            (
+                gps(Some((0, 0)), Some((0, 0)), Some((b'T', 270)), None),
+                "pin: same point states no direction",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (east((b'T', 101)), "eleven degrees past east"),
+            (east((b'T', 79)), "eleven degrees before east"),
+            (east((b'T', 270)), "west bearing to an eastern destination"),
+            (east((b'T', 0)), "north bearing to an eastern destination"),
+            (
+                gps(Some((0, 0)), Some((1, 0)), Some((b'T', 180)), None),
+                "south bearing to a northern destination",
+            ),
+            (
+                gps(Some((0, 0)), Some((1, 0)), Some((b'T', 349)), None),
+                "eleven degrees before north",
+            ),
+            (
+                gps(Some((0, 0)), Some((-1, 0)), Some((b'T', 0)), None),
+                "north bearing to a southern destination",
+            ),
+            (
+                gps(Some((0, 0)), Some((0, -1)), Some((b'T', 90)), None),
+                "east bearing to a western destination",
+            ),
+            (
+                gps(Some((45, 0)), Some((45, 1)), Some((b'T', 0)), None),
+                "north bearing east at 45 degrees latitude",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf GPSDestBearing agreement cases wrong: {bad:?}"
+        );
+    }
 }
