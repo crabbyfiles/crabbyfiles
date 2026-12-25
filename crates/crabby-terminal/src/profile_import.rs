@@ -754,6 +754,7 @@ pub fn import_windows_terminal(settings_json: &str) -> ImportReport {
         None => empty,
     };
     let mut seen_names: Vec<String> = Vec::new();
+    let mut seen_guids: Vec<String> = Vec::new();
     let mut notes_truncated = false;
     for entry in list.iter() {
         // The cap applies to kept profiles (proof 19):
@@ -797,6 +798,20 @@ pub fn import_windows_terminal(settings_json: &str) -> ImportReport {
                 note_safe(&name)
             ));
             continue;
+        }
+        // GUID identity is unique in the schema
+        // (proof31): a second profile reusing one made
+        // defaultProfile resolve to whichever came last.
+        // The duplicate entry refuses.
+        if let Some(guid) = entry.get("guid").and_then(|v| v.as_str()) {
+            if seen_guids.iter().any(|g| g.eq_ignore_ascii_case(guid)) {
+                report.skipped.push(format!(
+                    "{}: duplicate guid; refusing entry",
+                    note_safe(&name)
+                ));
+                continue;
+            }
+            seen_guids.push(guid.to_string());
         }
         if entry.get("hidden").and_then(|v| v.as_bool()) == Some(true) {
             report
@@ -1096,16 +1111,33 @@ fn toml_string(value: &str) -> Option<String> {
     let mut chars = v[1..].char_indices();
     while let Some((at, c)) = chars.next() {
         if quote == '"' && c == '\\' {
+            // Full TOML escape set (proof31): \uXXXX /
+            // \UXXXXXXXX were kept literal, importing a
+            // different program than written, and an
+            // invalid escape was kept literal instead of
+            // refusing the string.
             match chars.next()?.1 {
                 '"' => inner.push('"'),
                 '\\' => inner.push('\\'),
+                'b' => inner.push('\u{8}'),
+                'e' => inner.push('\u{1b}'),
+                'f' => inner.push('\u{c}'),
                 'n' => inner.push('\n'),
                 't' => inner.push('\t'),
                 'r' => inner.push('\r'),
-                other => {
-                    inner.push('\\');
-                    inner.push(other);
+                kind @ ('x' | 'u' | 'U') => {
+                    let digits = match kind {
+                        'x' => 2,
+                        'u' => 4,
+                        _ => 8,
+                    };
+                    let mut value: u32 = 0;
+                    for _ in 0..digits {
+                        value = value * 16 + chars.next()?.1.to_digit(16)?;
+                    }
+                    inner.push(char::from_u32(value)?);
                 }
+                _ => return None,
             }
         } else if c == quote {
             // Only a comment may follow the closing quote.

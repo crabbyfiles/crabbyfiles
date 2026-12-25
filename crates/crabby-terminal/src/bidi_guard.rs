@@ -328,6 +328,12 @@ impl BidiReport {
         if self.overrides > 0 || self.invisibles > 0 {
             return false;
         }
+        // Nesting past the tracked cap always carries an
+        // ExcessiveNesting finding; claiming it with none
+        // is the same forged-counter shape (proof31).
+        if self.max_depth > MAX_EMBEDDING_DEPTH {
+            return false;
+        }
         self.worst_severity()
             .map(|s| s == Severity::Info)
             .unwrap_or(true)

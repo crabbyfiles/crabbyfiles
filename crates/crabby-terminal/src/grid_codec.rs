@@ -161,7 +161,8 @@ impl Grid {
                                 break 'row;
                             }
                         }
-                        Some(']') | Some('P') | Some('X') | Some('^') | Some('_') => {
+                        Some(intro @ (']' | 'P' | 'X' | '^' | '_')) => {
+                            let intro = *intro;
                             chars.next();
                             // Bounded examined input (proof23):
                             // an unterminated mega-OSC must not
@@ -173,7 +174,13 @@ impl Grid {
                             let mut terminated = false;
                             for c in chars.by_ref().take(8192) {
                                 examined += 1;
-                                if c == '\x07' {
+                                // BEL terminates OSC only
+                                // (proof31): DCS/APC/PM/SOS
+                                // payloads may carry it, and
+                                // ending there printed the
+                                // rest of the payload as
+                                // cells. C1 ST ends any string.
+                                if (c == '\x07' && intro == ']') || c == '\u{9c}' {
                                     terminated = true;
                                     break;
                                 }

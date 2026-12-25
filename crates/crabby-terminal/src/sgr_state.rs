@@ -556,7 +556,17 @@ pub fn downgrade_color(color: Color, depth: ColorDepth) -> Color {
 }
 
 /// Downgrade a whole state to `depth` (flags are depth-free).
-pub fn downgrade(attrs: Attrs, depth: ColorDepth) -> Attrs {
+/// Mutually exclusive flag pairs canonicalise the way
+/// `encode_full`/`transition` render them (rapid over
+/// blink, encircled over framed), so equivalence and
+/// summary counts agree with the rendering (proof31).
+pub fn downgrade(mut attrs: Attrs, depth: ColorDepth) -> Attrs {
+    if attrs.rapid_blink {
+        attrs.blink = false;
+    }
+    if attrs.encircled {
+        attrs.framed = false;
+    }
     Attrs {
         fg: downgrade_color(attrs.fg, depth),
         bg: downgrade_color(attrs.bg, depth),

@@ -1725,6 +1725,16 @@ impl ImageStore {
         // also frees image data. This store holds data, not
         // placements, so a placement-only delete removes
         // nothing here (proof 18: d=a/d=i destroyed data).
+        // All/AllFree encode the freeing bit redundantly
+        // with delete_frees; a forged disagreement (d=a
+        // with the flag set, d=A without it) refuses
+        // rather than freeing on either claim alone
+        // (proof31).
+        if matches!(cmd.delete, Some(KittyDelete::All)) && cmd.delete_frees
+            || matches!(cmd.delete, Some(KittyDelete::AllFree)) && !cmd.delete_frees
+        {
+            return 0;
+        }
         let frees = cmd.delete_frees || cmd.delete == Some(KittyDelete::AllFree);
         if !frees {
             return 0;

@@ -346,8 +346,28 @@ impl PlaybackPlan {
             kept.push(event.clone());
         }
         if events.len() > MAX_EVENTS {
-            audit.dropped_events += events.len() - MAX_EVENTS;
-            audit.osc52_unaudited_events += events.len() - MAX_EVENTS;
+            // Audit the excess by kind (proof31): every
+            // excess event was counted osc52-unaudited
+            // whatever it was, and excess input/resize
+            // events were not counted at all. Kind/byte
+            // counts are cheap; only output payloads are
+            // unaudited.
+            for event in &events[MAX_EVENTS..] {
+                audit.dropped_events += 1;
+                match event.kind {
+                    EventKind::Input => {
+                        audit.input_events += 1;
+                        audit.input_bytes = audit.input_bytes.saturating_add(event.data.len());
+                    }
+                    EventKind::Output => audit.osc52_unaudited_events += 1,
+                    EventKind::Resize => {
+                        if parse_resize(&event.data).is_none() {
+                            audit.bad_resizes += 1;
+                        }
+                    }
+                    EventKind::Marker => audit.chapters_dropped += 1,
+                }
+            }
         }
         // Stable sort by time: players require monotonic time;
         // out-of-order input is counted above, not trusted.

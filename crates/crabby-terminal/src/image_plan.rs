@@ -370,6 +370,12 @@ pub fn parse_iterm2(payload: &[u8]) -> Result<ITerm2Image, String> {
         }
     }
     if let Some(declared) = image.declared_size {
+        // A multipart header declaring zero bytes can
+        // never finish: no parts is an error and any
+        // part mismatches (proof31).
+        if multipart && declared == 0 {
+            return Err("MultipartFile declares size=0".into());
+        }
         if declared > MAX_IMAGE_BYTES as u64 {
             return Err("declared size exceeds image cap".into());
         }
@@ -444,7 +450,7 @@ impl ITerm2Assembler {
             && header.decoded_len == 0
             && header
                 .declared_size
-                .is_none_or(|d| d <= MAX_IMAGE_BYTES as u64)
+                .is_none_or(|d| d >= 1 && d <= MAX_IMAGE_BYTES as u64)
             && header
                 .name
                 .as_ref()
