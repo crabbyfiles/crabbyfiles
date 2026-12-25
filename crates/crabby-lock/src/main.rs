@@ -36,9 +36,9 @@ use crabby_lock::live::{
 use crabby_lock::model::{
     caps_lock_hint, format_media_time, load_family_gate, preview_notification, relative_age,
     shake_offset_ms, AccessibilitySettings, AutoLockPolicy, BatteryState, BatteryStatus,
-    CredentialKind, DemoAuthenticator, EntryFeedback, FamilyGate, LockController, LockNotification,
-    LockPhase, MediaSession, NetworkKind, NetworkStatus, NotificationPrivacy, PlaybackState,
-    SubmitResult, UnavailableAuthenticator, UserAccount,
+    ConfiguredMethods, CredentialKind, DemoAuthenticator, EntryFeedback, FamilyGate,
+    LockController, LockNotification, LockPhase, MediaSession, NetworkKind, NetworkStatus,
+    NotificationPrivacy, PlaybackState, SubmitResult, UnavailableAuthenticator, UserAccount,
 };
 use crabby_lock::persist::{default_path, LockPrefs};
 
@@ -284,19 +284,42 @@ impl App {
                 network_source,
             )
         };
+        // One enforced-policy snapshot for the whole surface:
+        // loading it twice (policy fields, then lockout) let
+        // a file swapped between loads pair fields from two
+        // different policies, and configured_methods was
+        // never applied at all — the PIN pad/password toggle
+        // was offered whatever Settings had configured.
+        let enforced = crabby_auth::lock_policy::load_enforced();
+        let methods =
+            ConfiguredMethods::from_tokens(enforced.configured_methods.iter().map(String::as_str));
         let mut controller = LockController::new(
             users,
-            if auth_chkpwd && !demo {
+            if demo {
+                CredentialKind::Pin
+            } else if auth_chkpwd {
                 CredentialKind::Password
             } else {
-                CredentialKind::Pin
+                methods.preferred_kind().unwrap_or(CredentialKind::Password)
             },
         );
+        if !demo {
+            // Live surface enforces configured methods on
+            // entry, kind switching and submit. Demo stays
+            // unrestricted: it is a labelled simulation that
+            // verifies nothing.
+            controller.set_configured_methods(methods);
+        }
         if auth_chkpwd && !demo {
             controller.enable_secure_entry();
         }
         let status = if demo {
             "Demo auth stub: any entry is accepted. This does not lock your session.".into()
+        } else if let Some(reason) = controller.method_refusal() {
+            // No collectable method (or chkpwd's password is
+            // not configured): say so instead of presenting
+            // a field no backend may check.
+            format!("{reason} This window did not lock your session.")
         } else if auth_chkpwd {
             match &current_user {
                 Some(user) => format!(
@@ -345,7 +368,6 @@ impl App {
                 // present policy file is re-applied after
                 // apply_prefs() below so local prefs cannot
                 // weaken it.
-                let enforced = crabby_auth::lock_policy::load_enforced();
                 AutoLockPolicy {
                     idle_minutes: if enforced.idle_timeout_secs == 0 {
                         None
@@ -383,7 +405,7 @@ impl App {
         // enforced fields (idle/lock-on-sleep/preview/media);
         // prefs still supply accessibility and the remaining
         // policy fields. No policy file = prefs/defaults stand.
-        let enforced = crabby_auth::lock_policy::load_enforced();
+        // Same snapshot as above, never a second load.
         if enforced.from_file {
             app.policy.idle_minutes = if enforced.idle_timeout_secs == 0 {
                 None
@@ -441,18 +463,26 @@ impl App {
             SeedState::Locked => {}
             SeedState::Pin => {
                 for c in "1234".chars() {
-                    self.controller.entry.push(c);
+                    self.controller.entry_push(c);
                 }
-                self.controller.announcement =
-                    "PIN entered. Press Unlock, or Backspace to correct.".into();
+                // Entry goes through the controller gates: a
+                // live password-only policy refuses the seed
+                // PIN, and the announcement must not claim an
+                // entry that was never collected.
+                if !self.controller.entry.is_empty() {
+                    self.controller.announcement =
+                        "PIN entered. Press Unlock, or Backspace to correct.".into();
+                }
             }
             SeedState::Password => {
-                self.controller.entry.set_kind(CredentialKind::Password);
+                self.controller.entry_set_kind(CredentialKind::Password);
                 for c in "password".chars() {
-                    self.controller.entry.push(c);
+                    self.controller.entry_push(c);
                 }
-                self.controller.announcement =
-                    "Password entered. Press Unlock, or Backspace to correct.".into();
+                if !self.controller.entry.is_empty() {
+                    self.controller.announcement =
+                        "Password entered. Press Unlock, or Backspace to correct.".into();
+                }
             }
             SeedState::Lockout => {
                 self.reject_demo = true;
@@ -460,7 +490,7 @@ impl App {
                     DemoAuthenticator::new(true, "Demo stub: accepts any entry, verifies nothing");
                 for i in 0..4 {
                     for c in "1234".chars() {
-                        self.controller.entry.push(c);
+                        self.controller.entry_push(c);
                     }
                     self.controller.submit(&mut auth, now - 4 + i);
                 }
@@ -473,7 +503,7 @@ impl App {
                 let mut auth =
                     DemoAuthenticator::new(true, "Demo stub: accepts any entry, verifies nothing");
                 for c in "1234".chars() {
-                    self.controller.entry.push(c);
+                    self.controller.entry_push(c);
                 }
                 self.controller.submit(&mut auth, now);
                 self.caps_lock = true;
@@ -482,7 +512,7 @@ impl App {
             }
             SeedState::Unlocked => {
                 for c in "1234".chars() {
-                    self.controller.entry.push(c);
+                    self.controller.entry_push(c);
                 }
                 let mut auth =
                     DemoAuthenticator::new(false, "Demo stub: accepts any entry, verifies nothing");
@@ -725,6 +755,11 @@ impl App {
             SubmitResult::FamilyBlocked { reason } => {
                 format!("Family limits: {reason}")
             }
+            SubmitResult::MethodNotConfigured => self
+                .controller
+                .method_refusal()
+                .unwrap_or("That sign-in method is not configured.")
+                .to_string(),
         };
     }
 
@@ -778,8 +813,13 @@ impl App {
         }
         if let Some(d) = id.strip_prefix("pin:") {
             // Same gate as keyboard text: no entry after the
-            // demo unlock (or while not locked).
-            if self.controller.phase != LockPhase::Locked {
+            // demo unlock (or while not locked). PIN-pad ids
+            // also only act in PIN mode: a stale/forged hit
+            // must not type digits into a password field
+            // (secure buffer included).
+            if self.controller.phase != LockPhase::Locked
+                || self.controller.entry.kind != CredentialKind::Pin
+            {
                 return;
             }
             match d {
@@ -832,13 +872,26 @@ impl App {
                 }
             }
             "kind-toggle" if self.auth_chkpwd => {
-                self.status =
-                    "Password entry only in unix_chkpwd mode; PIN entry is disabled.".into();
+                self.status = match self.controller.method_refusal() {
+                    Some(reason) => reason.to_string(),
+                    None => {
+                        "Password entry only in unix_chkpwd mode; PIN entry is disabled.".into()
+                    }
+                };
             }
             "kind-toggle" => {
                 let next = self.controller.entry.kind.other();
-                self.controller.entry_set_kind(next);
-                self.controller.announcement = format!("{} entry. Type to enter.", next.label());
+                if self.controller.method_allowed(next) {
+                    self.controller.entry_set_kind(next);
+                    self.controller.announcement =
+                        format!("{} entry. Type to enter.", next.label());
+                } else if let Some(reason) = self
+                    .controller
+                    .configured_methods()
+                    .and_then(|m| m.refusal(next))
+                {
+                    self.status = reason.to_string();
+                }
             }
             "hour12" => self.hour12 = !self.hour12,
             "caps-toggle" => {
@@ -1173,7 +1226,11 @@ fn draw_lock_panel(
     if entry.is_empty() {
         text.draw_center(
             p,
-            &format!("Enter {}", entry.kind.label()),
+            &if app.controller.method_refusal().is_some() {
+                "Sign-in unavailable".to_string()
+            } else {
+                format!("Enter {}", entry.kind.label())
+            },
             cx + 14.0,
             field.y() + 31.0,
             16.0,
@@ -1196,19 +1253,40 @@ fn draw_lock_panel(
     }
     let caps_chip = draw_caps_chip(text, p, field, app.caps_lock, pal);
     app.hits.push(caps_chip, "caps-toggle");
-    // Kind switch + demo reject toggle.
+    // Kind switch + demo reject toggle. The switch is only
+    // offered when the other kind is actually configured
+    // (demo is unrestricted); otherwise the label states
+    // the configured method instead of inviting entry the
+    // policy would refuse.
     let kind_btn = Rect::new(cx - 180.0, y + 318.0, 176.0, 34.0);
-    chrome::button(
-        text,
-        p,
-        kind_btn,
-        &format!("Use {} instead", entry.kind.other().label()),
-        Btn::Normal,
-        pal,
-        kind_btn.contains(app.hover),
-        13.0,
-    );
-    app.hits.push(kind_btn, "kind-toggle");
+    if app.controller.method_allowed(entry.kind.other()) && !app.auth_chkpwd {
+        chrome::button(
+            text,
+            p,
+            kind_btn,
+            &format!("Use {} instead", entry.kind.other().label()),
+            Btn::Normal,
+            pal,
+            kind_btn.contains(app.hover),
+            13.0,
+        );
+        app.hits.push(kind_btn, "kind-toggle");
+    } else {
+        let label = match app.controller.configured_methods() {
+            Some(m) if !m.any_collectable() => "No sign-in method configured".to_string(),
+            _ if app.auth_chkpwd => "Password entry only (unix_chkpwd)".to_string(),
+            _ => format!("Sign-in method: {} only", entry.kind.label()),
+        };
+        text.draw_center(
+            p,
+            &label,
+            kind_btn.x() + kind_btn.width() / 2.0,
+            kind_btn.y() + 22.0,
+            13.0,
+            pal.faint,
+            false,
+        );
+    }
     if app.demo {
         let r = Rect::new(cx + 4.0, y + 318.0, 176.0, 34.0);
         chrome::button(
@@ -2769,6 +2847,31 @@ mod args_tests {
         assert!(demo_app.prefs_path.is_none());
         assert!(!demo_app.a11y.large_text);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kind_toggle_and_pin_pad_refuse_unconfigured_method() {
+        use super::{App, SeedState};
+        use crabby_lock::model::{ConfiguredMethods, CredentialKind};
+        let mut app = App::new(
+            ui::ThemeKind::Light,
+            true,
+            false,
+            -300,
+            crabby_lock::time::OffsetSource::Explicit,
+            None,
+            SeedState::Locked,
+            None,
+        );
+        // Simulate the live enforced policy: password only.
+        app.controller
+            .set_configured_methods(ConfiguredMethods::from_tokens(["password"]));
+        assert_eq!(app.controller.entry.kind, CredentialKind::Password);
+        app.activate("kind-toggle");
+        assert_eq!(app.controller.entry.kind, CredentialKind::Password);
+        assert!(app.status.contains("PIN entry is not configured"));
+        app.activate("pin:1");
+        assert_eq!(app.controller.entry.len(), 0);
     }
 }
 

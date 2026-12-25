@@ -1287,6 +1287,96 @@ pub enum SubmitResult {
     FamilyBlocked {
         reason: &'static str,
     },
+    /// The entry kind is not in the enforced policy's
+    /// configured methods (or no method this surface can
+    /// collect is configured). The authenticator was not
+    /// consulted and no lockout penalty was recorded; an
+    /// unconfigured method must never reach a backend just
+    /// because the UI happened to offer it.
+    MethodNotConfigured,
+}
+
+/// Sign-in methods the enforced lock policy configured,
+/// reduced to what this surface can actually collect.
+/// Tokens other than `pin`/`password` (biometric,
+/// security-key, picture-password) are remembered as
+/// configured-but-unavailable here: they must not silently
+/// fall back to a PIN/password field the user never
+/// configured, and the UI must say so honestly instead of
+/// inventing a method.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConfiguredMethods {
+    pub pin: bool,
+    pub password: bool,
+    /// A configured method this surface cannot collect.
+    pub other: bool,
+}
+
+impl ConfiguredMethods {
+    /// From enforced-policy method tokens. Unknown tokens
+    /// count as `other` (configured, unavailable), never as
+    /// permission to collect a PIN or password.
+    pub fn from_tokens<'a>(tokens: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut m = ConfiguredMethods::default();
+        for token in tokens {
+            match token {
+                "pin" => m.pin = true,
+                "password" => m.password = true,
+                _ => m.other = true,
+            }
+        }
+        m
+    }
+
+    pub fn allows(&self, kind: CredentialKind) -> bool {
+        match kind {
+            CredentialKind::Pin => self.pin,
+            CredentialKind::Password => self.password,
+        }
+    }
+
+    /// Any method this surface can collect at all.
+    pub fn any_collectable(&self) -> bool {
+        self.pin || self.password
+    }
+
+    /// Entry kind to present first: password when configured
+    /// (the restrictive default and the only kind a real
+    /// backend here verifies), else PIN, else `None` — no
+    /// collectable method, so no credential field is honest.
+    pub fn preferred_kind(&self) -> Option<CredentialKind> {
+        if self.password {
+            Some(CredentialKind::Password)
+        } else if self.pin {
+            Some(CredentialKind::Pin)
+        } else {
+            None
+        }
+    }
+
+    /// Why entry is refused, for the status/announcement
+    /// line, when `kind` is not collectable.
+    pub fn refusal(&self, kind: CredentialKind) -> Option<&'static str> {
+        if self.allows(kind) {
+            None
+        } else if self.any_collectable() {
+            Some(match kind {
+                CredentialKind::Pin => {
+                    "PIN entry is not configured. Use the configured sign-in method."
+                }
+                CredentialKind::Password => {
+                    "Password entry is not configured. Use the configured sign-in method."
+                }
+            })
+        } else if self.other {
+            Some(
+                "The configured sign-in method is not available on this surface. \
+                 No PIN or password entry is configured.",
+            )
+        } else {
+            Some("No sign-in method is configured. Unlock is unavailable.")
+        }
+    }
 }
 
 // ---------- entry feedback (wrong attempt / caps / shake) ----------
@@ -1367,6 +1457,11 @@ pub struct LockController {
     /// Local offset (minutes east of UTC) used to turn `now`
     /// into the civil date/hour the gate is keyed by.
     family_offset_min: i32,
+    /// Enforced configured methods, when the binary installed
+    /// them (live mode). `None` = unrestricted preview/demo
+    /// controller; `Some` = entry, kind switching and submit
+    /// all refuse a kind the policy did not configure.
+    configured_methods: Option<ConfiguredMethods>,
 }
 
 impl LockController {
@@ -1383,6 +1478,55 @@ impl LockController {
             family_gate: None,
             family_gate_error: None,
             family_offset_min: 0,
+            configured_methods: None,
+        }
+    }
+
+    /// Install the enforced policy's configured methods.
+    /// Any entry in progress is wiped: it was typed under a
+    /// method set that may no longer include its kind. When
+    /// the current kind is not configured but another
+    /// collectable kind is, the field switches to it; when
+    /// nothing collectable is configured the field stays
+    /// but entry/submit refuse (see `method_refusal`).
+    pub fn set_configured_methods(&mut self, methods: ConfiguredMethods) {
+        self.entry_clear();
+        self.configured_methods = Some(methods);
+        if !methods.allows(self.entry.kind) {
+            if let Some(kind) = methods.preferred_kind() {
+                self.entry.set_kind(kind);
+            }
+        }
+        self.announcement = self.locked_announcement();
+    }
+
+    pub fn configured_methods(&self) -> Option<ConfiguredMethods> {
+        self.configured_methods
+    }
+
+    /// Is `kind` collectable under the installed methods?
+    /// Unrestricted (demo/preview) controllers allow both.
+    pub fn method_allowed(&self, kind: CredentialKind) -> bool {
+        self.configured_methods
+            .map(|m| m.allows(kind))
+            .unwrap_or(true)
+    }
+
+    /// Why the current entry kind is refused, if it is.
+    pub fn method_refusal(&self) -> Option<&'static str> {
+        self.configured_methods
+            .and_then(|m| m.refusal(self.entry.kind))
+    }
+
+    fn locked_announcement(&self) -> String {
+        match self.configured_methods {
+            None => "Locked. Enter your PIN or password.".into(),
+            Some(m) => match (m.pin, m.password) {
+                (true, true) => "Locked. Enter your PIN or password.".into(),
+                (true, false) => "Locked. Enter your PIN.".into(),
+                (false, true) => "Locked. Enter your password.".into(),
+                (false, false) => m.refusal(self.entry.kind).unwrap_or("Locked.").to_string(),
+            },
         }
     }
 
@@ -1404,6 +1548,13 @@ impl LockController {
         // (proof24): after unlock, or with nobody selected,
         // a typed secret must not park in the buffer.
         if self.phase != LockPhase::Locked || self.current_user().is_none() {
+            return false;
+        }
+        // An unconfigured kind collects nothing: a secret
+        // typed into a field the policy never offered must
+        // not park in the buffer awaiting a submit that
+        // would have to refuse it anyway.
+        if !self.method_allowed(self.entry.kind) {
             return false;
         }
         match &mut self.secure_entry {
@@ -1438,6 +1589,17 @@ impl LockController {
         // mirror length (and, without secure entry, a PIN
         // typed as a password) submittable under the new kind.
         self.entry_clear();
+        if !self.method_allowed(kind) {
+            // Refuse the switch itself, not just the submit:
+            // presenting an unconfigured field invites typing
+            // a secret no backend may ever check. The current
+            // (configured) kind stands; when nothing is
+            // collectable the announcement says why.
+            if let Some(reason) = self.configured_methods.and_then(|m| m.refusal(kind)) {
+                self.announcement = reason.to_string();
+            }
+            return;
+        }
         self.entry.set_kind(kind);
     }
 
@@ -1686,6 +1848,14 @@ impl LockController {
             self.announcement = "Unlock unavailable: secure entry is not enabled.".into();
             return SubmitResult::BackendUnavailable;
         }
+        // Unconfigured kind first: entry_push already refused
+        // to collect it, so the buffer is empty and a
+        // too-short verdict would misdescribe the refusal.
+        if let Some(reason) = self.method_refusal() {
+            self.entry_clear();
+            self.announcement = reason.to_string();
+            return SubmitResult::MethodNotConfigured;
+        }
         // Mirror/secure desync must fail closed: never hand the
         // backend a secret whose length disagrees with the
         // submittable entry the context claims.
@@ -1725,6 +1895,17 @@ impl LockController {
         if self.phase != LockPhase::Locked {
             self.entry_clear();
             return SubmitResult::AlreadyUnlockedDemo;
+        }
+        // Configured methods refuse before family/lockout/
+        // authenticator: an unconfigured kind (e.g. a PIN
+        // field under a password-only policy, or any field
+        // when only biometric is configured) must never
+        // reach a backend, and refusing it is not a wrong
+        // credential, so no lockout penalty.
+        if let Some(reason) = self.method_refusal() {
+            self.entry_clear();
+            self.announcement = reason.to_string();
+            return SubmitResult::MethodNotConfigured;
         }
         // Family limits refuse before lockout/authenticator:
         // not a wrong credential, so no penalty, and the entry
@@ -1830,7 +2011,7 @@ impl LockController {
     pub fn relock(&mut self) {
         self.phase = LockPhase::Locked;
         self.entry_clear();
-        self.announcement = "Locked. Enter your PIN or password.".into();
+        self.announcement = self.locked_announcement();
     }
 }
 
@@ -3764,5 +3945,99 @@ mod resume1_tests {
         };
         p.cycle_idle(true);
         assert_eq!(p.idle_minutes, Some(120));
+    }
+
+    #[test]
+    fn configured_methods_refuse_unconfigured_kind_everywhere() {
+        struct Never;
+        impl Authenticator for Never {
+            fn verify(&mut self, _ctx: &AuthContext<'_>) -> AuthOutcome {
+                panic!("unconfigured method must not reach a backend")
+            }
+            fn backend_label(&self) -> &'static str {
+                "never"
+            }
+        }
+        // Password-only policy on a PIN-first controller:
+        // installing methods switches the field, wipes any
+        // entry, and refuses switching back.
+        let mut c = LockController::new(
+            vec![UserAccount::new("roshan", "Roshan", "", true)],
+            CredentialKind::Pin,
+        );
+        for d in "1234".chars() {
+            assert!(c.entry_push(d));
+        }
+        c.set_configured_methods(ConfiguredMethods::from_tokens(["password"]));
+        assert_eq!(c.entry.kind, CredentialKind::Password);
+        assert_eq!(c.entry.len(), 0, "entry typed under old methods wiped");
+        assert_eq!(c.announcement, "Locked. Enter your password.");
+        c.entry_set_kind(CredentialKind::Pin);
+        assert_eq!(c.entry.kind, CredentialKind::Password, "switch refused");
+        assert!(c.announcement.contains("PIN entry is not configured"));
+        // Password entry still works and submits.
+        assert!(c.entry_push('x'));
+        assert_eq!(
+            c.submit(&mut DemoAuthenticator::new(false, "demo"), 0),
+            SubmitResult::AcceptedDemo
+        );
+        c.relock();
+        assert_eq!(c.announcement, "Locked. Enter your password.");
+
+        // PIN-only: password switch refused, PIN submits.
+        let mut c = LockController::new(
+            vec![UserAccount::new("roshan", "Roshan", "", true)],
+            CredentialKind::Password,
+        );
+        c.set_configured_methods(ConfiguredMethods::from_tokens(["pin"]));
+        assert_eq!(c.entry.kind, CredentialKind::Pin);
+        c.entry_set_kind(CredentialKind::Password);
+        assert_eq!(c.entry.kind, CredentialKind::Pin);
+        for d in "1234".chars() {
+            assert!(c.entry_push(d));
+        }
+
+        // Empty set and biometric-only: nothing collectable,
+        // entry collects nothing, submit refuses by name
+        // without consulting the backend or counting a
+        // failure. Unknown tokens never invent a method.
+        for tokens in [vec![], vec!["biometric"], vec!["security-key", "bogus"]] {
+            let mut c = LockController::new(
+                vec![UserAccount::new("roshan", "Roshan", "", true)],
+                CredentialKind::Password,
+            );
+            c.set_configured_methods(ConfiguredMethods::from_tokens(tokens));
+            assert!(c.method_refusal().is_some());
+            assert!(!c.entry_push('x'), "unconfigured kind collects nothing");
+            assert_eq!(c.entry.len(), 0);
+            assert_eq!(c.submit(&mut Never, 0), SubmitResult::MethodNotConfigured);
+            assert_eq!(c.current_lockout().consecutive_failures, 0);
+            assert_eq!(c.phase, LockPhase::Locked);
+        }
+
+        // Secure path: chkpwd-style password entry when
+        // password is not configured refuses as
+        // MethodNotConfigured, not EntryTooShort, and never
+        // consults the backend.
+        struct NeverSecure;
+        impl SecureAuthenticator for NeverSecure {
+            fn verify_secure(&mut self, _ctx: &AuthContext<'_>, _s: &[u8]) -> AuthOutcome {
+                panic!("unconfigured method must not reach a backend")
+            }
+            fn backend_label(&self) -> &'static str {
+                "never"
+            }
+        }
+        let mut c = LockController::new(
+            vec![UserAccount::new("roshan", "Roshan", "", true)],
+            CredentialKind::Password,
+        );
+        c.set_configured_methods(ConfiguredMethods::from_tokens(["biometric"]));
+        c.enable_secure_entry();
+        assert!(!c.entry_push('x'));
+        assert_eq!(
+            c.submit_secure(&mut NeverSecure, 0),
+            SubmitResult::MethodNotConfigured
+        );
     }
 }
