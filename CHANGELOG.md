@@ -6,6 +6,40 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief cycle 2026-12-25 15:41 EST: correctness fixes
+
+- Core: Windows-normalized parent spellings are
+  archive traversal — entry components made only of
+  dots/spaces (`.. /evil.txt`, `.../evil.txt`) showed
+  as contained rows in the archive browser while
+  extraction refused them and Win32 would resolve
+  them as parent/current; browsing and extraction
+  agree again.
+- Browser: chunked read completion walks the chunk
+  framing instead of substring-scanning for a
+  terminator — terminal-looking bytes inside chunk
+  data no longer end the read early, and terminal
+  chunks the decoder accepts (`00`, `0; done`,
+  trailers after the terminal chunk) no longer hang
+  on keep-alive.
+- Mail (#912): a duplicated `Content-Disposition`
+  quarantines the part as an attachment instead of
+  silently reading as inline — an attachment+inline
+  duplicate previously rendered the part as body
+  HTML with no attachment at all. #912 stays open.
+- Office: XLSX conditional-formatting and
+  data-validation rule text cloned per `sqref` range
+  is charged against the workbook byte budget before
+  cloning — a small sheet part could previously
+  materialise ~128 MiB of rule clones before the
+  count cap applied; over-budget rules truncate with
+  a warning.
+- Shell: an explicit per-app graphics `default` row
+  in a hand-edited settings store is refused on
+  load — default means no stored preference, so the
+  row previously claimed a stored preference (and
+  counted in `graphics_prefs`) for an app with none.
+
 ### Chief cycle 2026-12-25 14:41 EST: correctness fixes
 
 - Core: relative XDG paths never source desktop
