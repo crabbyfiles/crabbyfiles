@@ -2084,9 +2084,17 @@ pub struct SessionProps {
 
 pub fn parse_session_props(text: &str) -> SessionProps {
     let mut props = SessionProps::default();
+    // Duplicate keys: first value wins (proof30); a garbage
+    // duplicate must not zero counts or clear the idle hint.
+    let mut seen: Vec<&str> = Vec::new();
     for line in text.lines() {
         if let Some((key, value)) = line.split_once('=') {
-            match key.trim() {
+            let key = key.trim();
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            match key {
                 "seats" => props.seats = value.trim().parse().unwrap_or(0),
                 "sessions" => props.sessions = value.trim().parse().unwrap_or(0),
                 "active_sessions" => props.active_sessions = value.trim().parse().unwrap_or(0),
@@ -2850,9 +2858,10 @@ mod proof25_tests {
 
     #[test]
     fn proof30_session_props_garbage_duplicate_does_not_zero_counts() {
-        let p = parse_session_props("sessions=2\nsessions=garbage\nidle_hint=true\nidle_hint=garbage\n");
+        let p = parse_session_props(
+            "sessions=2\nsessions=garbage\nidle_hint=true\nidle_hint=garbage\n",
+        );
         assert_eq!(p.sessions, 2, "garbage duplicate zeroed sessions");
         assert!(p.idle_hint, "garbage duplicate cleared idle hint");
     }
-
 }

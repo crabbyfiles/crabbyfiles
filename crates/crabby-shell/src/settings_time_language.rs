@@ -2392,6 +2392,16 @@ impl TimeLanguageSettings {
                 format!("invalid value {value:?}, using default"),
             ));
         };
+        // Duplicate keys: first value wins (proof30), so an
+        // appended duplicate cannot flip agent permissions,
+        // audit/confirm guards, speech privacy, sync/NTP, or
+        // re-seed region defaults over individual overrides.
+        // agent.permission.<action> canonicalises by action:
+        // the action parser is case-insensitive, so a case
+        // alias is the same key. A garbage first value still
+        // claims its key (fail-closed, proof29 rule).
+        let mut seen_keys: Vec<String> = Vec::new();
+        let mut dup_errs: Vec<ValidationError> = Vec::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -2401,6 +2411,21 @@ impl TimeLanguageSettings {
                 continue;
             };
             let (k, v) = (k.trim(), v.trim());
+            let canon = match k
+                .strip_prefix("agent.permission.")
+                .and_then(AgentAction::from_str)
+            {
+                Some(action) => format!("agent.permission.{}", action.as_str()),
+                None => k.to_string(),
+            };
+            if seen_keys.contains(&canon) {
+                dup_errs.push(ValidationError::new(
+                    "config.duplicate",
+                    format!("duplicate key {k:?} ignored; first value wins"),
+                ));
+                continue;
+            }
+            seen_keys.push(canon);
             match k {
                 "time.timezone" => {
                     if valid_timezone(v) {
@@ -2675,6 +2700,7 @@ impl TimeLanguageSettings {
         if let Some(id) = pending_active {
             s.keyboard.set_active_layout(&id);
         }
+        errs.extend(dup_errs);
         (s.normalized(), errs)
     }
 
@@ -4984,9 +5010,18 @@ mod proof26_tests {
              agent.audit.max_entries=10000\nagent.audit.max_entries=100\n",
         );
         assert!(s.agent.confirm_high_risk, "duplicate disabled confirmation");
-        assert!(s.agent.audit.include_denied, "duplicate hid denied attempts");
-        assert_eq!(s.agent.audit.retention_days, 365, "duplicate shrank retention");
-        assert_eq!(s.agent.audit.max_entries, 10_000, "duplicate shrank audit cap");
+        assert!(
+            s.agent.audit.include_denied,
+            "duplicate hid denied attempts"
+        );
+        assert_eq!(
+            s.agent.audit.retention_days, 365,
+            "duplicate shrank retention"
+        );
+        assert_eq!(
+            s.agent.audit.max_entries, 10_000,
+            "duplicate shrank audit cap"
+        );
     }
 
     #[test]
@@ -4997,8 +5032,14 @@ mod proof26_tests {
              language.apply_to_login=false\nlanguage.apply_to_login=true\n",
         );
         assert!(s.speech.offline_only, "duplicate enabled online speech");
-        assert!(!s.speech.dictation_enabled, "duplicate enabled dictation mic");
-        assert!(!s.language.apply_to_login, "duplicate applied language to login");
+        assert!(
+            !s.speech.dictation_enabled,
+            "duplicate enabled dictation mic"
+        );
+        assert!(
+            !s.language.apply_to_login,
+            "duplicate applied language to login"
+        );
     }
 
     #[test]
@@ -5041,5 +5082,4 @@ mod proof26_tests {
             "duplicate replaced keyboard layouts"
         );
     }
-
 }

@@ -135,6 +135,10 @@ pub struct DeviceSpecs {
 /// Parse `/etc/os-release` `KEY=value` lines (values may be quoted).
 pub fn parse_os_release(text: &str) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
+    // Duplicate keys: first value wins (proof30), so an
+    // appended ID/PRETTY_NAME cannot spoof the distro. An
+    // empty first value still claims its key.
+    let mut seen: Vec<String> = Vec::new();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -151,8 +155,12 @@ pub fn parse_os_release(text: &str) -> BTreeMap<String, String> {
             .unwrap_or(v);
         // os-release escapes \" \\ \$ \` inside double quotes.
         let v = v.replace("\\\"", "\"").replace("\\\\", "\\");
-        if !k.trim().is_empty() && !v.is_empty() {
-            out.insert(k.trim().to_string(), v);
+        let k = k.trim();
+        if !k.is_empty() && !seen.iter().any(|s| s == k) {
+            seen.push(k.to_string());
+            if !v.is_empty() {
+                out.insert(k.to_string(), v);
+            }
         }
     }
     out
@@ -4283,5 +4291,4 @@ mod proof28_tests {
         assert_eq!(os["PRETTY_NAME"], "Debian", "duplicate spoofed distro name");
         assert_eq!(os["VERSION_ID"], "13", "duplicate spoofed distro version");
     }
-
 }

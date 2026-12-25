@@ -2362,7 +2362,15 @@ impl PersonalizationSettings {
     /// The result is *not* validated here; call [`Self::validate`].
     pub fn from_key_values<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
         let mut s = PersonalizationSettings::default();
+        // Duplicate keys: first value wins (proof30), so an
+        // appended duplicate cannot expose lock-screen
+        // notifications / recent apps or disable reduce-motion.
+        let mut seen_keys: Vec<&str> = Vec::new();
         for (key, value) in pairs {
+            if seen_keys.contains(&key) {
+                continue;
+            }
+            seen_keys.push(key);
             let v = value.trim();
             match key {
                 "personalization.theme" => {
@@ -2454,17 +2462,22 @@ impl PersonalizationSettings {
                     s.taskbar.show_clock = parse_bool(v, s.taskbar.show_clock)
                 }
                 "personalization.taskbar.pins" => {
-                    s.taskbar.pins = v
-                        .split(';')
-                        .filter(|e| !e.trim().is_empty())
-                        .filter_map(|e| {
-                            let (id, label) = e.split_once('=')?;
-                            Some(PinnedApp {
-                                app_id: id.trim().to_string(),
-                                label: label.trim().to_string(),
-                            })
-                        })
-                        .collect();
+                    // Duplicate pin identities: first wins
+                    // (proof30); validate() flags twins, so the
+                    // parser must not manufacture them.
+                    let mut pins: Vec<PinnedApp> = Vec::new();
+                    for e in v.split(';').filter(|e| !e.trim().is_empty()) {
+                        if let Some((id, label)) = e.split_once('=') {
+                            let id = id.trim().to_string();
+                            if !pins.iter().any(|p| p.app_id == id) {
+                                pins.push(PinnedApp {
+                                    app_id: id,
+                                    label: label.trim().to_string(),
+                                });
+                            }
+                        }
+                    }
+                    s.taskbar.pins = pins;
                 }
                 "personalization.font.family" if !v.is_empty() => s.font.family = v.to_string(),
                 "personalization.font.monospace_family" if !v.is_empty() => {
@@ -2546,21 +2559,25 @@ impl PersonalizationSettings {
                     s.effects.reduce_motion = parse_bool(v, s.effects.reduce_motion)
                 }
                 "personalization.app_overrides" => {
-                    s.app_overrides = v
-                        .split(';')
-                        .filter(|e| !e.trim().is_empty())
-                        .filter_map(|e| {
-                            let mut parts = e.splitn(3, ':');
-                            let app_id = parts.next()?.trim().to_string();
-                            let theme = parts.next().and_then(ThemeMode::parse);
-                            let accent = parts.next().and_then(Accent::parse_config);
-                            Some(AppThemeOverride {
+                    // Duplicate override identities: first wins
+                    // (proof30), like pins above.
+                    let mut overrides: Vec<AppThemeOverride> = Vec::new();
+                    for e in v.split(';').filter(|e| !e.trim().is_empty()) {
+                        let mut parts = e.splitn(3, ':');
+                        let Some(app_id) = parts.next().map(|p| p.trim().to_string()) else {
+                            continue;
+                        };
+                        let theme = parts.next().and_then(ThemeMode::parse);
+                        let accent = parts.next().and_then(Accent::parse_config);
+                        if !overrides.iter().any(|o| o.app_id == app_id) {
+                            overrides.push(AppThemeOverride {
                                 app_id,
                                 theme,
                                 accent,
-                            })
-                        })
-                        .collect();
+                            });
+                        }
+                    }
+                    s.app_overrides = overrides;
                 }
                 _ => {}
             }
@@ -7044,7 +7061,12 @@ mod proof26_tests {
             "personalization.taskbar.pins",
             "org.example.App=First;org.example.App=Second;org.example.Other=Other",
         )]);
-        assert_eq!(s.taskbar.pins.len(), 2, "duplicate pin identity kept: {:?}", s.taskbar.pins);
+        assert_eq!(
+            s.taskbar.pins.len(),
+            2,
+            "duplicate pin identity kept: {:?}",
+            s.taskbar.pins
+        );
         assert_eq!(s.taskbar.pins[0].label, "First", "duplicate pin relabelled");
     }
 
@@ -7062,5 +7084,4 @@ mod proof26_tests {
         );
         assert_eq!(s.app_overrides[0].theme, Some(ThemeMode::Dark));
     }
-
 }

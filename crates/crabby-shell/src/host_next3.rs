@@ -3392,11 +3392,26 @@ pub struct LogindModel {
 
 pub fn parse_logind_fixture(text: &str) -> LogindModel {
     let mut model = LogindModel::default();
+    // Duplicate known keys: first value wins and the copy is
+    // counted refused (proof30), so an appended duplicate
+    // cannot clear LockedHint or escape the lock-screen class.
+    // An invalid first value still claims its key.
+    let mut seen: Vec<&str> = Vec::new();
     for line in text.lines().take(256) {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
         let (key, value) = (key.trim(), value.trim());
+        if matches!(
+            key,
+            "Id" | "Seat" | "Type" | "Class" | "Active" | "LockedHint" | "IdleHint" | "User"
+        ) {
+            if seen.contains(&key) {
+                model.refused_keys += 1;
+                continue;
+            }
+            seen.push(key);
+        }
         match key {
             "Id" => model.session_id_len = value.len().min(64),
             "Seat"
@@ -4790,14 +4805,21 @@ mod tests {
             "Seat=seat0\nClass=lock-screen\nClass=user\n\
              LockedHint=yes\nLockedHint=no\nActive=yes\nActive=no\n",
         );
-        assert_eq!(m.session_class, "lock-screen", "duplicate escaped lock-screen class");
+        assert_eq!(
+            m.session_class, "lock-screen",
+            "duplicate escaped lock-screen class"
+        );
         assert!(m.locked_hint, "duplicate cleared locked hint");
         assert!(m.active, "duplicate cleared active");
         assert!(
             user_switch_plan(&m, "seat0").is_err(),
             "duplicate let lock-screen session switch users"
         );
-        assert!(m.refused_keys >= 3, "duplicates not counted refused: {}", m.refused_keys);
+        assert!(
+            m.refused_keys >= 3,
+            "duplicates not counted refused: {}",
+            m.refused_keys
+        );
     }
 
     #[test]
@@ -4816,5 +4838,4 @@ mod tests {
         assert_eq!(m.session_class, "", "invalid-then-valid class accepted");
         assert_eq!(m.seat, "", "invalid-then-valid seat accepted");
     }
-
 }

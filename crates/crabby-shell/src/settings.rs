@@ -1383,7 +1383,10 @@ pub fn parse_mimeapps(text: &str) -> Vec<(String, String)> {
                 .unwrap_or("")
                 .trim()
                 .trim_end_matches(".desktop");
-            if !k.trim().is_empty() && !id.is_empty() {
+            // Duplicate mime keys: first default wins
+            // (proof30); consumers must not see a twin that a
+            // last-wins reader would resolve differently.
+            if !k.trim().is_empty() && !id.is_empty() && !out.iter().any(|(m, _)| m == k.trim()) {
                 out.push((k.trim().to_string(), id.to_string()));
             }
         }
@@ -8049,5 +8052,4 @@ mod proof28_tests {
             "duplicate mime default kept: {out:?}"
         );
     }
-
 }

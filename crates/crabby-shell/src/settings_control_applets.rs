@@ -1852,6 +1852,10 @@ impl UserState {
     /// only a wholly non-text input is the caller's problem.
     pub fn deserialize(text: &str) -> UserState {
         let mut st = UserState::default();
+        // Duplicate view lines: first wins (proof30), like
+        // launch counts below; favourite/recent repeat by
+        // design (per-identity dedupe at insert).
+        let mut seen_view = false;
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -1862,8 +1866,11 @@ impl UserState {
             };
             match key.trim() {
                 "view" => {
-                    if let Some(v) = ViewMode::from_slug(value.trim()) {
-                        st.view = v;
+                    if !seen_view {
+                        seen_view = true;
+                        if let Some(v) = ViewMode::from_slug(value.trim()) {
+                            st.view = v;
+                        }
                     }
                 }
                 // Unknown ids are dropped at insert time, not
@@ -2953,5 +2960,4 @@ mod proof26_tests {
         let st = UserState::deserialize("view=category\nview=large-icons\n");
         assert_eq!(st.view, ViewMode::Category, "duplicate rewrote view mode");
     }
-
 }
