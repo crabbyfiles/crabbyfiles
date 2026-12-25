@@ -488,18 +488,94 @@ impl DeleteJobPlan {
         )
     }
 
-    /// Token over exactly the identity shown in the plan, so
-    /// execute can only remove the job the human confirmed.
+    /// Token over the *complete* canonical job (every field,
+    /// length-prefixed so field boundaries cannot be forged)
+    /// plus the snapshot count shown in the plan, so execute
+    /// can only remove the exact job the human confirmed --
+    /// a sources/schedule/excludes/orchestration/signing edit
+    /// between plan and execute changes the token, not just a
+    /// rename or destination change. Full SHA-256 hex (the old
+    /// 8-byte truncation and id/name/destination/count-only
+    /// material are gone; tokens from older builds will not
+    /// match and must be re-planned).
     pub fn confirmation_token(&self) -> String {
-        let material = format!(
-            "delete-job\0{}\0{}\0{}\0{}",
-            self.job.id,
-            self.job.name,
-            self.job.destination.display(),
-            self.snapshot_count
+        fn field(material: &mut Vec<u8>, bytes: &[u8]) {
+            material.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            material.extend_from_slice(bytes);
+        }
+        fn path_field(material: &mut Vec<u8>, path: &Path) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                field(material, path.as_os_str().as_bytes());
+            }
+            #[cfg(not(unix))]
+            field(material, path.display().to_string().as_bytes());
+        }
+        let job = &self.job;
+        let mut material: Vec<u8> = Vec::new();
+        field(&mut material, b"delete-job-v2");
+        field(&mut material, job.id.as_bytes());
+        field(&mut material, job.name.as_bytes());
+        field(&mut material, &(job.sources.len() as u64).to_le_bytes());
+        for source in &job.sources {
+            path_field(&mut material, source);
+        }
+        path_field(&mut material, &job.destination);
+        let schedule = match job.schedule {
+            Schedule::Manual => "manual".to_string(),
+            Schedule::Hourly => "hourly".to_string(),
+            Schedule::Daily { hour, minute } => format!("daily {hour} {minute}"),
+            Schedule::Weekly {
+                weekday,
+                hour,
+                minute,
+            } => format!("weekly {weekday} {hour} {minute}"),
+            Schedule::Monthly { day, hour, minute } => {
+                format!("monthly {day} {hour} {minute}")
+            }
+        };
+        field(&mut material, schedule.as_bytes());
+        field(
+            &mut material,
+            format!(
+                "retention {} {:?}",
+                job.retention.keep_last, job.retention.keep_days
+            )
+            .as_bytes(),
         );
-        let digest = sha256(material.as_bytes());
-        crate::hex(&digest[..8])
+        field(&mut material, &[u8::from(job.enabled)]);
+        field(&mut material, &(job.excludes.len() as u64).to_le_bytes());
+        for exclude in &job.excludes {
+            field(&mut material, exclude.as_bytes());
+        }
+        let orch = &job.orchestration;
+        field(
+            &mut material,
+            format!(
+                "orchestration {} {:?} {} {} {} {}",
+                orch.priority,
+                orch.exclusive_group,
+                orch.cpu_units,
+                orch.io_units,
+                orch.est_bytes,
+                orch.est_secs
+            )
+            .as_bytes(),
+        );
+        field(&mut material, &(orch.depends_on.len() as u64).to_le_bytes());
+        for dep in &orch.depends_on {
+            field(&mut material, dep.as_bytes());
+        }
+        match &job.signing_key_file {
+            Some(path) => {
+                field(&mut material, b"signing");
+                path_field(&mut material, path);
+            }
+            None => field(&mut material, b"no-signing"),
+        }
+        field(&mut material, &(self.snapshot_count as u64).to_le_bytes());
+        crate::hex(&sha256(&material))
     }
 }
 
@@ -517,19 +593,30 @@ pub fn plan_delete_job(path: &Path, id: &str) -> Result<DeleteJobPlan> {
     })
 }
 
-/// Execute a delete plan: re-plans against the current file
-/// and refuses if the job changed since planning (token
-/// mismatch). Removes only the jobs-file entry.
+/// Execute a delete plan: loads the jobs file *once*, compares
+/// the token against that same loaded job (no second load for
+/// a racing edit to slip between check and removal), and
+/// refuses if the job changed since planning. Removes only
+/// the jobs-file entry.
+///
+/// Residual race, honestly: the jobs-file API has no lock or
+/// compare-and-swap, so another writer can still replace the
+/// file between this load and the save; the save would then
+/// overwrite that edit. Closing that needs a jobs-file lock /
+/// CAS in `save_jobs_file`, outside this module.
 pub fn execute_delete_job(path: &Path, plan: &DeleteJobPlan) -> Result<BackupJob> {
-    let current = plan_delete_job(path, &plan.job.id)?;
-    if current.confirmation_token() != plan.confirmation_token() {
-        return invalid("job changed since the delete plan was made; re-plan and confirm again");
-    }
     let mut jobs = load_jobs_file(path)?;
     let pos = jobs
         .iter()
         .position(|j| j.id == plan.job.id)
         .ok_or_else(|| crate::BackupError::NotFound(format!("job {:?}", plan.job.id)))?;
+    let current = DeleteJobPlan {
+        snapshot_count: list_snapshots(&jobs[pos]).len(),
+        job: jobs[pos].clone(),
+    };
+    if current.confirmation_token() != plan.confirmation_token() {
+        return invalid("job changed since the delete plan was made; re-plan and confirm again");
+    }
     let removed = jobs.remove(pos);
     save_jobs_file(path, &jobs)?;
     Ok(removed)
@@ -590,6 +677,55 @@ mod tests {
         let stale = plan_delete_job(&path, "my-docs").unwrap();
         update_job_in_file(&path, "my-docs", &draft(&dir, "Changed Again")).unwrap();
         assert!(execute_delete_job(&path, &stale).is_err());
+        assert_eq!(load_jobs_file(&path).unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_token_covers_whole_job_not_just_identity() {
+        let dir = temp_dir("token");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        let path = dir.join("jobs.txt");
+        create_job_in_file(&path, &draft(&dir, "Docs")).unwrap();
+        let plan = plan_delete_job(&path, "docs").unwrap();
+        let token = plan.confirmation_token();
+        assert_eq!(token.len(), 64, "full sha256 hex");
+        // Every field mutation changes the token.
+        let mut mutations: Vec<DeleteJobPlan> = Vec::new();
+        let mut m = plan.clone();
+        m.job.sources.push(dir.join("other"));
+        mutations.push(m);
+        let mut m = plan.clone();
+        m.job.schedule = Schedule::Hourly;
+        mutations.push(m);
+        let mut m = plan.clone();
+        m.job.enabled = false;
+        mutations.push(m);
+        let mut m = plan.clone();
+        m.job.excludes.push("*.log".into());
+        mutations.push(m);
+        let mut m = plan.clone();
+        m.job.retention.keep_last += 1;
+        mutations.push(m);
+        let mut m = plan.clone();
+        m.job.orchestration.priority += 1;
+        mutations.push(m);
+        let mut m = plan.clone();
+        m.job.signing_key_file = Some(dir.join("seed.txt"));
+        mutations.push(m);
+        let mut m = plan.clone();
+        m.snapshot_count += 1;
+        mutations.push(m);
+        for m in mutations {
+            assert_ne!(m.confirmation_token(), token);
+        }
+        // A sources-only edit between plan and execute (same
+        // id/name/destination/count) is refused, job kept.
+        let mut changed = draft(&dir, "Docs");
+        changed.sources = vec![dir.join("src"), dir.join("more")];
+        fs::create_dir_all(dir.join("more")).unwrap();
+        update_job_in_file(&path, "docs", &changed).unwrap();
+        assert!(execute_delete_job(&path, &plan).is_err());
         assert_eq!(load_jobs_file(&path).unwrap().len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }

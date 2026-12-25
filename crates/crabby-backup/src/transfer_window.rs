@@ -112,27 +112,7 @@ impl TransferWindow {
         pause_on_battery: bool,
         updated_unix: u64,
     ) -> Result<TransferWindow, String> {
-        if job_id.trim().is_empty() || job_id.trim() != job_id || job_id.chars().count() > 96 {
-            return Err("transfer window job id is empty, padded or over 96 chars".into());
-        }
-        if job_id.chars().any(|c| c.is_control()) || crate::has_invisible_format(job_id) {
-            return Err("transfer window job id holds control/format characters".into());
-        }
-        if max_kib_per_sec > MAX_KIB_PER_SEC || metered_kib_per_sec > MAX_KIB_PER_SEC {
-            return Err(format!(
-                "throttle over {MAX_KIB_PER_SEC} KiB/s; refusing rather than clamping"
-            ));
-        }
-        if start_minute >= MINUTES_PER_DAY || end_minute >= MINUTES_PER_DAY {
-            return Err("transfer window minutes outside a day; refusing".into());
-        }
-        if metered == MeteredPolicy::Throttle && metered_kib_per_sec == 0 {
-            return Err("metered=throttle needs a non-zero metered throttle".into());
-        }
-        if max_kib_per_sec > 0 && metered_kib_per_sec > max_kib_per_sec {
-            return Err("metered throttle is faster than the normal throttle; refusing".into());
-        }
-        Ok(TransferWindow {
+        let window = TransferWindow {
             job_id: job_id.to_string(),
             max_kib_per_sec,
             metered_kib_per_sec,
@@ -141,7 +121,39 @@ impl TransferWindow {
             metered,
             pause_on_battery,
             updated_unix,
-        })
+        };
+        window.validate()?;
+        Ok(window)
+    }
+
+    /// Whole-value validation (also run before save, so a
+    /// directly-constructed invalid window is never persisted).
+    pub fn validate(&self) -> Result<(), String> {
+        if self.job_id.trim().is_empty()
+            || self.job_id.trim() != self.job_id
+            || self.job_id.chars().count() > 96
+        {
+            return Err("transfer window job id is empty, padded or over 96 chars".into());
+        }
+        if self.job_id.chars().any(|c| c.is_control()) || crate::has_invisible_format(&self.job_id)
+        {
+            return Err("transfer window job id holds control/format characters".into());
+        }
+        if self.max_kib_per_sec > MAX_KIB_PER_SEC || self.metered_kib_per_sec > MAX_KIB_PER_SEC {
+            return Err(format!(
+                "throttle over {MAX_KIB_PER_SEC} KiB/s; refusing rather than clamping"
+            ));
+        }
+        if self.start_minute >= MINUTES_PER_DAY || self.end_minute >= MINUTES_PER_DAY {
+            return Err("transfer window minutes outside a day; refusing".into());
+        }
+        if self.metered == MeteredPolicy::Throttle && self.metered_kib_per_sec == 0 {
+            return Err("metered=throttle needs a non-zero metered throttle".into());
+        }
+        if self.max_kib_per_sec > 0 && self.metered_kib_per_sec > self.max_kib_per_sec {
+            return Err("metered throttle is faster than the normal throttle; refusing".into());
+        }
+        Ok(())
     }
 
     /// Parse `rate=512,metered_rate=64,start=22:00,end=06:00,
@@ -502,7 +514,42 @@ pub fn load_window(job_dir: &Path) -> Result<Option<TransferWindow>, String> {
 }
 
 pub fn save_window(job_dir: &Path, window: &TransferWindow) -> Result<PathBuf, String> {
+    // Validate + encode + prove the encoded form loads back,
+    // all before touching the destination: a save must never
+    // replace a readable book with an unreadable/oversize one.
+    window.validate()?;
+    let encoded = window.encode();
+    if encoded.len() > MAX_WINDOW_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_WINDOW_BYTES} load cap; refusing to save an unreadable book",
+            encoded.len()
+        ));
+    }
+    TransferWindow::decode(&encoded)
+        .map_err(|e| format!("refusing to save a book that would not load back: {e}"))?;
+    // Refuse a symlinked destination directory: create_dir_all
+    // would happily follow it and write outside the named tree.
+    match fs::symlink_metadata(job_dir) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+            return Err(format!(
+                "destination directory {} is not a real directory; refusing to save through it",
+                job_dir.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
     fs::create_dir_all(job_dir).map_err(|e| e.to_string())?;
+    match fs::symlink_metadata(job_dir) {
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+        _ => {
+            return Err(format!(
+                "destination directory {} is not a real directory; refusing",
+                job_dir.display()
+            ));
+        }
+    }
     let path = window_path(job_dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
         if meta.file_type().is_symlink() || !meta.is_file() {
@@ -528,8 +575,7 @@ pub fn save_window(job_dir: &Path, window: &TransferWindow) -> Result<PathBuf, S
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(window.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -550,6 +596,27 @@ pub fn save_window(job_dir: &Path, window: &TransferWindow) -> Result<PathBuf, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn save_refuses_symlinked_destination_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-backup-save-symlink-transfer-window-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let real = base.join("real");
+        fs::create_dir_all(&real).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(save_window(&link, &TransferWindow::demo("docs")).is_err());
+        assert_eq!(
+            fs::read_dir(&real).unwrap().count(),
+            0,
+            "nothing written through the link"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn spec_round_trip_and_bad_specs_refuse() {

@@ -45,7 +45,7 @@ use crate::orchestration::{
 };
 use crate::planning::{assess_job, last_success_from_history, CatchUpPolicy, DueState};
 use crate::{load_history, run_backup, BackupError, BackupJob, Result, Retention, Schedule};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -950,16 +950,25 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
     let mut current: Option<BackupJob> = None;
     let mut seen_destination = false;
     let mut seen_singletons: BTreeSet<&str> = BTreeSet::new();
+    // Membership sets, not rescans: a jobs file near the size
+    // cap with many jobs/sources/excludes must not parse in
+    // quadratic time. Output order is unchanged (the Vecs
+    // still record file order).
+    let mut seen_job_ids: HashSet<String> = HashSet::new();
+    let mut seen_sources: HashSet<String> = HashSet::new();
+    let mut seen_excludes: HashSet<String> = HashSet::new();
+    let mut seen_depends: HashSet<String> = HashSet::new();
     let finish = |jobs: &mut Vec<BackupJob>,
                   current: &mut Option<BackupJob>,
-                  seen_destination: bool|
+                  seen_destination: bool,
+                  seen_job_ids: &mut HashSet<String>|
      -> Result<()> {
         if let Some(job) = current.take() {
             if !seen_destination {
                 return crate::invalid(format!("job {:?} has no destination", job.id));
             }
             job.validate()?;
-            if jobs.iter().any(|j: &BackupJob| j.id == job.id) {
+            if !seen_job_ids.insert(job.id.clone()) {
                 return crate::invalid(format!("duplicate job id {:?}", job.id));
             }
             jobs.push(job);
@@ -979,9 +988,12 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
             crate::BackupError::Invalid(format!("jobs file line {}: {msg}", lineno + 1))
         };
         if key == "job" {
-            finish(&mut jobs, &mut current, seen_destination)?;
+            finish(&mut jobs, &mut current, seen_destination, &mut seen_job_ids)?;
             seen_destination = false;
             seen_singletons.clear();
+            seen_sources.clear();
+            seen_excludes.clear();
+            seen_depends.clear();
             if value.is_empty() || value.contains(char::is_whitespace) {
                 return Err(err("job id must be one slug"));
             }
@@ -1024,7 +1036,7 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
                 if value.is_empty() {
                     return Err(err("source needs a path"));
                 }
-                if job.sources.iter().any(|s| s.as_os_str() == value) {
+                if !seen_sources.insert(value.to_string()) {
                     return Err(err("duplicate source path"));
                 }
                 job.sources.push(PathBuf::from(value));
@@ -1069,7 +1081,7 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
                 if value.is_empty() {
                     return Err(err("exclude needs a pattern"));
                 }
-                if job.excludes.iter().any(|e| e == value) {
+                if !seen_excludes.insert(value.to_string()) {
                     return Err(err("duplicate exclude pattern"));
                 }
                 job.excludes.push(value.to_string());
@@ -1091,7 +1103,7 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
                 if value.is_empty() || value.contains(char::is_whitespace) {
                     return Err(err("depends needs one job id"));
                 }
-                if job.orchestration.depends_on.iter().any(|d| d == value) {
+                if !seen_depends.insert(value.to_string()) {
                     return Err(err("duplicate depends entry"));
                 }
                 job.orchestration.depends_on.push(value.to_string());
@@ -1126,13 +1138,13 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
             other => return Err(err(&format!("unknown key {other:?}"))),
         }
     }
-    finish(&mut jobs, &mut current, seen_destination)?;
+    finish(&mut jobs, &mut current, seen_destination, &mut seen_job_ids)?;
     // Dependencies must name jobs in the same file: a typo'd
     // prerequisite is a config error at load, not a job that
     // defers forever at tick time.
     for job in &jobs {
         for dep in &job.orchestration.depends_on {
-            if !jobs.iter().any(|j| &j.id == dep) {
+            if !seen_job_ids.contains(dep) {
                 return crate::invalid(format!("job {:?} depends on unknown job {dep:?}", job.id));
             }
         }
@@ -1226,30 +1238,52 @@ pub fn serialize_jobs_file(jobs: &[BackupJob]) -> Result<String> {
         if value.chars().any(|c| c.is_control()) || crate::has_invisible_format(value) {
             return crate::invalid(format!("{what} contains a control character"));
         }
+        // The parser trims each line's value, so edge
+        // whitespace would silently change the value on the
+        // next load: refuse by name instead of writing a
+        // config that does not round-trip.
+        if value.starts_with(char::is_whitespace) || value.ends_with(char::is_whitespace) {
+            return crate::invalid(format!(
+                "{what} {value:?} has leading/trailing whitespace the jobs file cannot represent"
+            ));
+        }
         Ok(())
     }
+    fn path_text(what: &str, path: &Path) -> Result<String> {
+        // display() lossy-converts non-UTF-8 paths: writing
+        // that would point the next load at a different
+        // (replacement-char) path. Refuse by name.
+        let Some(text) = path.to_str() else {
+            return crate::invalid(format!(
+                "{what} path {} is not valid UTF-8 and cannot round-trip through the jobs file",
+                path.display()
+            ));
+        };
+        clean(what, text)?;
+        Ok(text.to_string())
+    }
+    let known_ids: HashSet<&str> = jobs.iter().map(|j| j.id.as_str()).collect();
     for job in jobs {
         for dep in &job.orchestration.depends_on {
-            if !jobs.iter().any(|j| &j.id == dep) {
+            if !known_ids.contains(dep.as_str()) {
                 return crate::invalid(format!("job {:?} depends on unknown job {dep:?}", job.id));
             }
         }
     }
     let mut out = String::from("# Crabby Backup jobs (see crates/crabby-backup/README.md)\n");
-    for (i, job) in jobs.iter().enumerate() {
+    let mut seen_ids: HashSet<&str> = HashSet::new();
+    for job in jobs {
         job.validate()?;
-        if jobs[..i].iter().any(|j| j.id == job.id) {
+        if !seen_ids.insert(job.id.as_str()) {
             return crate::invalid(format!("duplicate job id {:?}", job.id));
         }
         clean("job name", &job.name)?;
         out.push_str(&format!("\njob {}\nname {}\n", job.id, job.name));
         for src in &job.sources {
-            let src = src.display().to_string();
-            clean("source path", &src)?;
+            let src = path_text("source", src)?;
             out.push_str(&format!("source {src}\n"));
         }
-        let dest = job.destination.display().to_string();
-        clean("destination path", &dest)?;
+        let dest = path_text("destination", &job.destination)?;
         out.push_str(&format!("destination {dest}\n"));
         let schedule = match job.schedule {
             Schedule::Manual => "manual".to_string(),
@@ -1277,8 +1311,7 @@ pub fn serialize_jobs_file(jobs: &[BackupJob]) -> Result<String> {
             out.push_str(&format!("exclude {pat}\n"));
         }
         if let Some(key) = &job.signing_key_file {
-            let key = key.display().to_string();
-            clean("signing key path", &key)?;
+            let key = path_text("signing key", key)?;
             out.push_str(&format!("signing-key-file {key}\n"));
         }
         let orch = &job.orchestration;
@@ -1306,6 +1339,15 @@ pub fn serialize_jobs_file(jobs: &[BackupJob]) -> Result<String> {
             }
         }
     }
+    // Enforce the load cap at write time too: a jobs file
+    // this build saves must be one it will load back, not a
+    // >cap file every later tick refuses.
+    if out.len() as u64 > MAX_JOBS_FILE_BYTES {
+        return crate::invalid(format!(
+            "serialized jobs file is {} bytes, larger than the {MAX_JOBS_FILE_BYTES}-byte limit; refusing to save a file that would not load",
+            out.len()
+        ));
+    }
     Ok(out)
 }
 
@@ -1314,6 +1356,26 @@ pub fn serialize_jobs_file(jobs: &[BackupJob]) -> Result<String> {
 /// new complete file, never a truncated one the daemon would
 /// refuse (or worse, half-read).
 pub fn save_jobs_file(path: &Path, jobs: &[BackupJob]) -> Result<()> {
+    // A symlinked jobs file is refused, not followed and not
+    // silently replaced by a regular file (rename would do
+    // the latter, leaving the link target stale while the
+    // operator believes it updated). Point --jobs at the
+    // real file, or replace the link deliberately.
+    match fs::symlink_metadata(path) {
+        Ok(md) if md.file_type().is_symlink() => {
+            return crate::invalid(format!(
+                "jobs file {} is a symlink; refusing to save through or replace it (save to its target directly)",
+                path.display()
+            ));
+        }
+        Ok(md) if !md.is_file() => {
+            return crate::invalid(format!(
+                "jobs file {} exists and is not a regular file; refusing to save over it",
+                path.display()
+            ));
+        }
+        _ => {}
+    }
     let text = serialize_jobs_file(jobs)?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -1363,7 +1425,10 @@ pub fn save_jobs_file(path: &Path, jobs: &[BackupJob]) -> Result<()> {
         Ok(()) => Ok(()),
         Err(e) => {
             // Windows rename does not replace an existing file.
-            if path.is_file() {
+            if fs::symlink_metadata(path)
+                .map(|md| md.is_file() && !md.file_type().is_symlink())
+                .unwrap_or(false)
+            {
                 let _ = fs::remove_file(path);
                 match fs::rename(&tmp, path) {
                     Ok(()) => Ok(()),
@@ -2196,6 +2261,90 @@ mod proof100_tests {
         save_daemon_state(&job, &state).unwrap();
         let loaded = load_daemon_state(&job).unwrap();
         assert_eq!(loaded.last_error, "failed now");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod backup3_daemon_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-backup3-daemon-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn job() -> BackupJob {
+        BackupJob::new(
+            "Docs",
+            vec![PathBuf::from("/home/user/Documents")],
+            PathBuf::from("/mnt/backup"),
+        )
+    }
+
+    #[test]
+    fn serialize_refuses_non_round_trippable_and_oversize() {
+        // Edge-whitespace path would be trimmed on reload.
+        let mut j = job();
+        j.sources = vec![PathBuf::from(" /home/user/Documents")];
+        let err = serialize_jobs_file(&[j]).unwrap_err();
+        assert!(err.to_string().contains("whitespace"), "{err}");
+        let mut j = job();
+        j.destination = PathBuf::from("/mnt/backup ");
+        assert!(serialize_jobs_file(&[j]).is_err());
+        // Oversize serialization refuses (save must not write
+        // a file load would refuse).
+        let many: Vec<BackupJob> = (0..2_000)
+            .map(|i| {
+                let mut j = job();
+                j.id = format!("job-{i}");
+                j.destination = PathBuf::from(format!("/mnt/{}", "x".repeat(3_000)));
+                j
+            })
+            .collect();
+        let err = serialize_jobs_file(&many).unwrap_err();
+        assert!(err.to_string().contains("larger than"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn serialize_refuses_non_utf8_path_by_name() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut j = job();
+        j.sources = vec![PathBuf::from(std::ffi::OsStr::from_bytes(
+            b"/home/user/\xff\xfe",
+        ))];
+        let err = serialize_jobs_file(&[j]).unwrap_err();
+        assert!(err.to_string().contains("not valid UTF-8"), "{err}");
+        assert!(err.to_string().contains("source"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_refuses_symlinked_jobs_file_and_leaves_target() {
+        let dir = temp_dir("symlink");
+        let target = dir.join("real-jobs.txt");
+        fs::write(&target, "# original\n").unwrap();
+        let link = dir.join("jobs.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = save_jobs_file(&link, &[job()]).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "# original\n");
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        // Saving to the real path still works and round-trips.
+        save_jobs_file(&target, &[job()]).unwrap();
+        assert_eq!(load_jobs_file(&target).unwrap().len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 }

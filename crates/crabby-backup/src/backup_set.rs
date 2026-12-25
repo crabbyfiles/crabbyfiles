@@ -378,6 +378,38 @@ pub struct BackupSets {
 }
 
 impl BackupSets {
+    /// Whole-book validation for save: every set valid, set
+    /// names unique case-insensitively, job names unique
+    /// across sets (the invariants `record`/import enforce).
+    pub fn validate(&self) -> Result<(), String> {
+        if self.sets.len() > MAX_SETS {
+            return Err(format!(
+                "backup sets record {} sets, over {MAX_SETS}; refusing",
+                self.sets.len()
+            ));
+        }
+        let mut set_names: Vec<String> = Vec::new();
+        let mut job_names: Vec<String> = Vec::new();
+        for set in &self.sets {
+            set.validate()?;
+            let key = set.name.to_ascii_lowercase();
+            if set_names.contains(&key) {
+                return Err(format!("backup sets repeat set {:?}; refusing", set.name));
+            }
+            set_names.push(key);
+            for job in &set.jobs {
+                let key = job.name.to_ascii_lowercase();
+                if job_names.contains(&key) {
+                    return Err(format!(
+                        "backup sets repeat job {:?} across sets; refusing",
+                        job.name
+                    ));
+                }
+                job_names.push(key);
+            }
+        }
+        Ok(())
+    }
     pub fn record(&mut self, set: BackupSet) -> Result<String, String> {
         set.validate()?;
         if self
@@ -961,7 +993,42 @@ pub fn load_backup_sets(dir: &Path) -> Result<Option<BackupSets>, String> {
 }
 
 pub fn save_backup_sets(dir: &Path, book: &BackupSets) -> Result<PathBuf, String> {
+    // Validate + encode + prove the encoded form loads back,
+    // all before touching the destination: a save must never
+    // replace a readable book with an unreadable/oversize one.
+    book.validate()?;
+    let encoded = book.encode();
+    if encoded.len() > MAX_BACKUP_SETS_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_BACKUP_SETS_BYTES} load cap; refusing to save an unreadable book",
+            encoded.len()
+        ));
+    }
+    BackupSets::decode(&encoded)
+        .map_err(|e| format!("refusing to save a book that would not load back: {e}"))?;
+    // Refuse a symlinked destination directory: create_dir_all
+    // would happily follow it and write outside the named tree.
+    match fs::symlink_metadata(dir) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+            return Err(format!(
+                "destination directory {} is not a real directory; refusing to save through it",
+                dir.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    match fs::symlink_metadata(dir) {
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+        _ => {
+            return Err(format!(
+                "destination directory {} is not a real directory; refusing",
+                dir.display()
+            ));
+        }
+    }
     let path = backup_sets_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
         if meta.file_type().is_symlink() || !meta.is_file() {
@@ -987,8 +1054,7 @@ pub fn save_backup_sets(dir: &Path, book: &BackupSets) -> Result<PathBuf, String
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(book.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -1009,6 +1075,27 @@ pub fn save_backup_sets(dir: &Path, book: &BackupSets) -> Result<PathBuf, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn save_refuses_symlinked_destination_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-backup-save-symlink-backup-set-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let real = base.join("real");
+        fs::create_dir_all(&real).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(save_backup_sets(&link, &BackupSets::demo()).is_err());
+        assert_eq!(
+            fs::read_dir(&real).unwrap().count(),
+            0,
+            "nothing written through the link"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn export_import_round_trip_and_conflict_plans() {

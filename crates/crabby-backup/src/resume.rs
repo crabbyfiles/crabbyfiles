@@ -57,8 +57,8 @@ use foundation::crypto::Sha256;
 
 use crate::dedup::ChunkRef;
 use crate::{
-    check_rel_path, escape, hex, invalid, is_lower_sha256_hex, open_regular_no_follow,
-    parse_canonical_u64, unescape, BackupJob, FileEntry, Result,
+    apply_no_follow, check_rel_path, escape, hex, invalid, is_lower_sha256_hex,
+    open_regular_no_follow, parse_canonical_u64, unescape, BackupJob, FileEntry, Result,
 };
 
 /// Checkpoint journal file name inside a `.partial-` directory.
@@ -133,6 +133,35 @@ pub fn job_fingerprint(job: &BackupJob) -> String {
     hex(&hasher.finalize())
 }
 
+/// Identity (device + inode on unix) of a metadata record, so
+/// an opened handle can be proven to be the file that was
+/// checked, not a symlink target swapped in between.
+fn identity_of(md: &fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((md.dev(), md.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = md;
+        None
+    }
+}
+
+/// The partial directory itself must be a real directory:
+/// writing a checkpoint through a symlinked partial would
+/// truncate/append a file outside the snapshots tree.
+fn require_real_partial_dir(partial_dir: &Path) -> Result<()> {
+    match fs::symlink_metadata(partial_dir) {
+        Ok(md) if md.is_dir() && !md.file_type().is_symlink() => Ok(()),
+        _ => invalid(format!(
+            "partial directory {} is not a real directory; refusing",
+            partial_dir.display()
+        )),
+    }
+}
+
 fn done_line(entry: &FileEntry) -> String {
     let chunks: Vec<String> = entry
         .chunks
@@ -164,6 +193,7 @@ impl CheckpointWriter {
         snapshot_id: &str,
         started_unix: u64,
     ) -> Result<Self> {
+        require_real_partial_dir(partial_dir)?;
         let path = partial_dir.join(CHECKPOINT_NAME);
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create_new(true);
@@ -199,15 +229,37 @@ impl CheckpointWriter {
     /// completed record, and appending after it would splice
     /// two records into one corrupt line.
     pub fn resume(partial_dir: &Path) -> Result<Self> {
+        require_real_partial_dir(partial_dir)?;
         let path = partial_dir.join(CHECKPOINT_NAME);
-        let mut file = fs::OpenOptions::new().read(true).write(true).open(&path)?;
-        if !file.metadata()?.is_file() {
+        // Never follow a symlinked checkpoint.txt: the torn-tail
+        // truncation + append below would otherwise rewrite
+        // whatever file the link points at. Pre-check, open with
+        // O_NOFOLLOW, then prove the handle is the checked file.
+        let checked = fs::symlink_metadata(&path)?;
+        if checked.file_type().is_symlink() || !checked.is_file() {
             return invalid(format!(
-                "checkpoint {} is not a regular file; refusing to resume",
+                "checkpoint {} is not a regular non-symlink file; refusing to resume",
                 path.display()
             ));
         }
-        let len = file.metadata()?.len();
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true).write(true);
+        apply_no_follow(&mut opts);
+        let mut file = opts.open(&path)?;
+        let opened = file.metadata()?;
+        if !opened.is_file() || identity_of(&opened) != identity_of(&checked) {
+            return invalid(format!(
+                "checkpoint {} changed identity while opening; refusing to resume",
+                path.display()
+            ));
+        }
+        let len = opened.len();
+        if len > MAX_CHECKPOINT_BYTES {
+            return invalid(format!(
+                "checkpoint {} is larger than {MAX_CHECKPOINT_BYTES} bytes; refusing to resume",
+                path.display()
+            ));
+        }
         if len > 0 {
             // The torn tail is at most one record; scan back a
             // bounded window for the last newline.
@@ -401,10 +453,96 @@ pub fn load_checkpoint(partial_dir: &Path) -> Option<Checkpoint> {
     if !md.is_file() || md.file_type().is_symlink() || md.len() > MAX_CHECKPOINT_BYTES {
         return None;
     }
-    let mut file = open_regular_no_follow(&path).ok()?;
-    let mut text = String::new();
-    file.read_to_string(&mut text).ok()?;
+    let file = open_regular_no_follow(&path).ok()?;
+    if identity_of(&file.metadata().ok()?) != identity_of(&md) {
+        return None;
+    }
+    // Bounded read: metadata length is a hint, not a promise --
+    // a file growing (or a lying filesystem) must not turn this
+    // into an unbounded allocation. One byte past the cap
+    // proves oversize.
+    let mut bytes = Vec::new();
+    file.take(MAX_CHECKPOINT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_CHECKPOINT_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
     parse_checkpoint(&text).ok()
+}
+
+/// Count complete `done` records in a checkpoint without
+/// parsing it (listing/discard surfaces only need the count;
+/// full parse allocates a map of every file). Streaming,
+/// bounded by [`MAX_CHECKPOINT_BYTES`], symlink-refusing.
+/// `None` when absent, not a regular file, oversize, or the
+/// header line is not a checkpoint header. This counts
+/// records; it does not validate them -- adoption still goes
+/// through [`load_checkpoint`].
+pub fn checkpoint_file_count(partial_dir: &Path) -> Option<usize> {
+    let path = partial_dir.join(CHECKPOINT_NAME);
+    let md = fs::symlink_metadata(&path).ok()?;
+    if !md.is_file() || md.file_type().is_symlink() || md.len() > MAX_CHECKPOINT_BYTES {
+        return None;
+    }
+    let file = open_regular_no_follow(&path).ok()?;
+    if identity_of(&file.metadata().ok()?) != identity_of(&md) {
+        return None;
+    }
+    let mut reader = file.take(MAX_CHECKPOINT_BYTES + 1);
+    let mut buf = [0u8; 8192];
+    let mut total: u64 = 0;
+    let mut count: usize = 0;
+    let mut first_line: Vec<u8> = Vec::new();
+    let mut header_checked = false;
+    let mut at_line_start = true;
+    // Bytes of "done\t" matched at the current line start;
+    // usize::MAX once the line is known not to be a done record.
+    let mut done_match: usize = usize::MAX;
+    loop {
+        let n = reader.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > MAX_CHECKPOINT_BYTES {
+            return None;
+        }
+        for &b in &buf[..n] {
+            if !header_checked {
+                if b == b'\n' {
+                    if first_line != b"crabby-backup-checkpoint\t1" {
+                        return None;
+                    }
+                    header_checked = true;
+                } else {
+                    first_line.push(b);
+                    if first_line.len() > 64 {
+                        return None;
+                    }
+                }
+            }
+            if at_line_start {
+                done_match = 0;
+                at_line_start = false;
+            }
+            if done_match < 5 {
+                if b == b"done\t"[done_match] {
+                    done_match += 1;
+                } else {
+                    done_match = usize::MAX;
+                }
+            }
+            if b == b'\n' {
+                if done_match == 5 {
+                    count += 1;
+                }
+                at_line_start = true;
+            }
+        }
+    }
+    header_checked.then_some(count)
 }
 
 /// Find the newest partial this job may adopt: a real
@@ -415,7 +553,16 @@ pub fn load_checkpoint(partial_dir: &Path) -> Option<Checkpoint> {
 pub fn find_resumable(job: &BackupJob, snapshots_dir: &Path) -> Option<ResumablePartial> {
     let fingerprint = job_fingerprint(job);
     let mut best: Option<ResumablePartial> = None;
+    // Bounded scan: a snapshots dir stuffed with partials must
+    // not turn every backup run into an unbounded checkpoint
+    // parse. Past the cap, later partials are simply not
+    // adopted this run (discard/list surfaces name them).
+    let mut examined = 0usize;
     for entry in fs::read_dir(snapshots_dir).ok()?.flatten() {
+        examined += 1;
+        if examined > crate::retention_integrity::MAX_PARTIAL_SNAPSHOTS {
+            break;
+        }
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(id) = name.strip_prefix(".partial-") else {
             continue;
@@ -668,6 +815,57 @@ mod tests {
         let report = run_backup(&job, 1_700_100_000).unwrap();
         assert_eq!(report.resumed_from_snapshot_id, None);
         assert!(partial.exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn resume_writer_refuses_symlinked_checkpoint_and_victim_is_intact() {
+        let dir = TempDir::new("victim");
+        let partial = dir.path().join(".partial-20231114-221320");
+        fs::create_dir_all(&partial).unwrap();
+        // Victim outside the partial, with a torn tail the old
+        // writer would have truncated before appending.
+        let victim = dir.path().join("victim.txt");
+        let victim_bytes = b"important data with no trailing newline";
+        fs::write(&victim, victim_bytes).unwrap();
+        std::os::unix::fs::symlink(&victim, partial.join(CHECKPOINT_NAME)).unwrap();
+        assert!(CheckpointWriter::resume(&partial).is_err());
+        assert_eq!(fs::read(&victim).unwrap(), victim_bytes);
+        assert_eq!(load_checkpoint(&partial), None);
+        assert_eq!(checkpoint_file_count(&partial), None);
+        // Symlinked partial dir itself is refused too.
+        let link = dir.path().join(".partial-link");
+        std::os::unix::fs::symlink(&partial, &link).unwrap();
+        assert!(CheckpointWriter::resume(&link).is_err());
+        assert_eq!(fs::read(&victim).unwrap(), victim_bytes);
+    }
+
+    #[test]
+    fn checkpoint_count_streams_without_parsing_and_load_is_bounded() {
+        let dir = TempDir::new("count");
+        let (job, _src) = job_with_files(
+            &dir,
+            &[
+                ("a.txt", b"alpha".as_slice()),
+                ("b.txt", b"beta".as_slice()),
+            ],
+        );
+        let partial = simulate_crash(&job, "20231114-221320", &["0-src/a.txt", "0-src/b.txt"]);
+        assert_eq!(checkpoint_file_count(&partial), Some(2));
+        // Torn tail does not count.
+        let checkpoint = partial.join(CHECKPOINT_NAME);
+        let mut text = fs::read_to_string(&checkpoint).unwrap();
+        text.push_str("done\ttorn");
+        fs::write(&checkpoint, &text).unwrap();
+        assert_eq!(checkpoint_file_count(&partial), Some(2));
+        // Oversize (sparse) checkpoint: refused by both readers
+        // without reading it into memory.
+        let f = fs::File::create(&checkpoint).unwrap();
+        f.set_len(MAX_CHECKPOINT_BYTES + 1).unwrap();
+        drop(f);
+        assert_eq!(load_checkpoint(&partial), None);
+        assert_eq!(checkpoint_file_count(&partial), None);
+        assert!(CheckpointWriter::resume(&partial).is_err());
     }
 
     #[test]

@@ -123,6 +123,99 @@ impl HookFailure {
     }
 }
 
+/// Why an env name may not be allowlisted for a hook:
+/// `Some("loader")` for variables that redirect program /
+/// interpreter loading or config lookup, `Some("secret")`
+/// for credential-shaped names, `None` when the name is
+/// ordinary configuration. Segment-based (split on `_`) so
+/// `BACKUP_JOB` and `HOOK_MARKER` pass while `DATABASE_URL`,
+/// `AWS_ACCESS_KEY_ID` and `GITHUB_PAT` refuse: a `*_URL`
+/// value routinely embeds credentials, and any KEY / AUTH /
+/// CRED / SESSION / COOKIE / BEARER / PAT / DSN segment is
+/// credential-shaped wherever it sits.
+fn env_name_refusal(upper: &str) -> Option<&'static str> {
+    if matches!(
+        upper,
+        "PATH"
+            | "LD_PRELOAD"
+            | "LD_LIBRARY_PATH"
+            | "DYLD_INSERT_LIBRARIES"
+            | "DYLD_LIBRARY_PATH"
+            | "PYTHONPATH"
+            | "PYTHONHOME"
+            | "PYTHONSTARTUP"
+            | "NODE_OPTIONS"
+            | "NODE_PATH"
+            | "RUBYOPT"
+            | "RUBYLIB"
+            | "PERL5OPT"
+            | "PERL5LIB"
+            | "PERLLIB"
+            | "BASH_ENV"
+            | "ENV"
+            | "ZDOTDIR"
+            | "JAVA_TOOL_OPTIONS"
+            | "JDK_JAVA_OPTIONS"
+            | "_JAVA_OPTIONS"
+            | "CLASSPATH"
+            | "GCONV_PATH"
+            | "OPENSSL_CONF"
+            | "OPENSSL_MODULES"
+            | "SSL_CERT_FILE"
+            | "SSL_CERT_DIR"
+            | "LUA_PATH"
+            | "LUA_CPATH"
+            | "GEM_PATH"
+            | "GEM_HOME"
+            | "GIT_SSH"
+            | "GIT_SSH_COMMAND"
+            | "GIT_ASKPASS"
+            | "SSH_ASKPASS"
+            | "SUDO_ASKPASS"
+            | "LESSOPEN"
+            | "LESSPIPE"
+            | "KUBECONFIG"
+            | "DOCKER_CONFIG"
+            | "GNUPGHOME"
+            | "NETRC"
+    ) || upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+    {
+        return Some("loader");
+    }
+    for marker in [
+        "PASSWORD",
+        "PASSWD",
+        "TOKEN",
+        "SECRET",
+        "API_KEY",
+        "PRIVATE",
+        "CREDENTIAL",
+    ] {
+        if upper.contains(marker) {
+            return Some("secret");
+        }
+    }
+    for segment in upper.split('_') {
+        if matches!(
+            segment,
+            "KEY"
+                | "AUTH"
+                | "CRED"
+                | "CREDS"
+                | "SESSION"
+                | "COOKIE"
+                | "BEARER"
+                | "PAT"
+                | "DSN"
+                | "URL"
+        ) {
+            return Some("secret");
+        }
+    }
+    None
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hook {
     pub id: String,
@@ -203,37 +296,24 @@ impl Hook {
             let upper = name.to_ascii_uppercase();
             // Loader/interpreter variables would let the env
             // redirect execution despite the absolute program
-            // path (LD_PRELOAD, PATH for env-shebangs, ...).
-            if matches!(
-                upper.as_str(),
-                "PATH"
-                    | "LD_PRELOAD"
-                    | "LD_LIBRARY_PATH"
-                    | "DYLD_INSERT_LIBRARIES"
-                    | "DYLD_LIBRARY_PATH"
-                    | "PYTHONPATH"
-                    | "PYTHONHOME"
-                    | "NODE_OPTIONS"
-                    | "RUBYOPT"
-                    | "PERL5OPT"
-                    | "BASH_ENV"
-                    | "ENV"
-                    | "ZDOTDIR"
-            ) || upper.starts_with("LD_")
-                || upper.starts_with("DYLD_")
-            {
-                return Err(format!(
-                    "hook {:?} env name {name:?} can redirect program loading; refusing",
-                    self.id
-                ));
-            }
-            for marker in ["PASSWORD", "TOKEN", "SECRET", "API_KEY", "PRIVATE"] {
-                if upper.contains(marker) {
+            // path (LD_PRELOAD, PATH for env-shebangs, ...),
+            // and credential-shaped names would hand the hook
+            // a secret the record-time guardrails exist to keep
+            // out. Both refuse by category.
+            match env_name_refusal(&upper) {
+                Some("loader") => {
+                    return Err(format!(
+                        "hook {:?} env name {name:?} can redirect program loading; refusing",
+                        self.id
+                    ));
+                }
+                Some(_) => {
                     return Err(format!(
                         "hook {:?} env name {name:?} is secret-shaped; refusing",
                         self.id
                     ));
                 }
+                None => {}
             }
             if seen.contains(&upper) {
                 return Err(format!(
@@ -759,42 +839,78 @@ fn run_one_hook(
     if let Some(dir) = cwd {
         command.current_dir(dir);
     }
+    // Own process group on Unix so a timeout kill reaches
+    // grandchildren too: killing only the direct child left
+    // a backgrounded grandchild holding the stdout/stderr
+    // pipes, and the drain joins below then blocked until
+    // the grandchild exited — the recorded timeout was not
+    // a bound on execute_phase at all.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(e) => return refused(format!("spawn failed: {e}")),
     };
     // Drain both pipes on threads, bounded, so a chatty
     // hook cannot deadlock on a full pipe or exhaust memory.
+    // Captured bytes live in a shared buffer: collection
+    // below is time-bounded, so a grandchild that keeps a
+    // pipe open after the hook exits cannot hang the caller
+    // — whatever was captured by then is reported and the
+    // drain thread is detached.
     let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut kept: Vec<u8> = Vec::new();
+        let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&kept);
+        let thread = std::thread::spawn(move || {
             if let Some(mut pipe) = pipe {
                 let mut chunk = [0u8; 8192];
                 loop {
                     match pipe.read(&mut chunk) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
+                            let mut kept = sink.lock().unwrap_or_else(|e| e.into_inner());
                             let room = MAX_HOOK_OUTPUT_BYTES.saturating_sub(kept.len());
                             kept.extend_from_slice(&chunk[..n.min(room)]);
                         }
                     }
                 }
             }
-            kept
-        })
+        });
+        (thread, kept)
     };
-    let stdout_thread = drain(
+    let (stdout_thread, stdout_buf) = drain(
         child
             .stdout
             .take()
             .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
     );
-    let stderr_thread = drain(
+    let (stderr_thread, stderr_buf) = drain(
         child
             .stderr
             .take()
             .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
     );
+    // Kill the whole process group where the platform lets
+    // us name it (std-only: /bin/kill with a negative pid);
+    // fall back to killing the direct child. A grandchild
+    // that setsid()s away escapes the group — the bounded
+    // drain collection below still bounds the caller.
+    let kill_tree = |child: &mut std::process::Child| {
+        #[cfg(unix)]
+        {
+            let group = format!("-{}", child.id());
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-KILL", group.as_str()])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        let _ = child.kill();
+    };
     let deadline = started + std::time::Duration::from_secs(hook.timeout_secs);
     let (status, exit_code, detail) = loop {
         match child.try_wait() {
@@ -817,7 +933,7 @@ fn run_one_hook(
             }
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
+                    kill_tree(&mut child);
                     let _ = child.wait();
                     break (
                         HookRunStatus::TimedOut,
@@ -828,11 +944,35 @@ fn run_one_hook(
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             Err(e) => {
-                let _ = child.kill();
+                kill_tree(&mut child);
                 let _ = child.wait();
                 break (HookRunStatus::Failed, None, format!("wait failed: {e}"));
             }
         }
+    };
+    // Bounded collection: pipes close when the hook (and,
+    // on timeout, its group) dies, so drains normally finish
+    // at once. A surviving grandchild holding a pipe gets a
+    // short grace, then its drain thread is detached and the
+    // output captured so far is reported as truncated.
+    let collect_deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while (!stdout_thread.is_finished() || !stderr_thread.is_finished())
+        && std::time::Instant::now() < collect_deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let detached = !stdout_thread.is_finished() || !stderr_thread.is_finished();
+    let stdout = stdout_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let stderr = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let detail = if detached {
+        if detail.is_empty() {
+            "output truncated: a background process kept stdout/stderr open after the hook exited"
+                .to_string()
+        } else {
+            format!("{detail}; output truncated: a background process kept stdout/stderr open")
+        }
+    } else {
+        detail
     };
     HookRunOutcome {
         id: hook.id.clone(),
@@ -841,8 +981,8 @@ fn run_one_hook(
         exit_code,
         elapsed_ms: started.elapsed().as_millis() as u64,
         detail,
-        stdout: sanitize_output(&stdout_thread.join().unwrap_or_default()),
-        stderr: sanitize_output(&stderr_thread.join().unwrap_or_default()),
+        stdout: sanitize_output(&stdout),
+        stderr: sanitize_output(&stderr),
     }
 }
 
@@ -1162,6 +1302,95 @@ mod tests {
             assert!(Hook::parse_spec(bad).is_err(), "spec {bad:?}");
         }
         assert!(Hook::parse_spec("h1|pre|/usr/bin/a|30|continue|yes|FOO").is_ok());
+    }
+
+    #[test]
+    fn credential_and_loader_env_shapes_refuse_demo_still_records() {
+        for env in [
+            "DATABASE_URL",
+            "AWS_ACCESS_KEY_ID",
+            "GITHUB_PAT",
+            "APP_AUTH",
+            "DB_CRED",
+            "SESSION_ID",
+            "COOKIE_JAR",
+            "BEARER_VALUE",
+            "PG_DSN",
+            "WEBHOOK_URL",
+            "JAVA_TOOL_OPTIONS",
+            "GCONV_PATH",
+            "OPENSSL_CONF",
+            "PERL5LIB",
+            "NODE_PATH",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "CLASSPATH",
+            "GIT_SSH_COMMAND",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+        ] {
+            let spec = format!("h|pre|/bin/true|10|abort|yes|{env}");
+            assert!(Hook::parse_spec(&spec).is_err(), "{env}");
+        }
+        // Ordinary configuration still records, demo included.
+        for env in ["BACKUP_JOB", "HOOK_MARKER", "REGION", "PWD"] {
+            let spec = format!("h|pre|/bin/true|10|abort|yes|{env}");
+            assert!(Hook::parse_spec(&spec).is_ok(), "{env}");
+        }
+        assert_eq!(HooksBook::demo().hooks.len(), 3);
+        HooksBook::demo().validate().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grandchild_holding_stdout_does_not_defeat_timeout_or_exit() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-backup-hooks-grandchild-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let write_script = |name: &str, body: &str| {
+            let path = dir.join(name);
+            fs::write(&path, body).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        // Hook exits at once; background grandchild keeps the
+        // stdout pipe open for 30s. Collection must detach
+        // after the grace, not wait the grandchild out.
+        let leaver = write_script("leaver.sh", "#!/bin/sh\nsleep 30 &\necho started\n");
+        let book = book_of(&[&format!("leaver|pre|{}|10|continue|yes|", leaver.display())]);
+        let started = std::time::Instant::now();
+        let report = book.execute_phase("pre", None, &|_| None).unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "grandchild held execute_phase for {:?}",
+            started.elapsed()
+        );
+        assert_eq!(report.outcomes[0].status, HookRunStatus::Succeeded);
+        assert_eq!(report.outcomes[0].stdout, "started");
+        assert!(
+            report.outcomes[0].detail.contains("truncated"),
+            "{}",
+            report.outcomes[0].detail
+        );
+        // Timeout: foreground + background sleep; the group
+        // kill must end both near the 1s timeout.
+        let sleeper = write_script("sleeper.sh", "#!/bin/sh\nsleep 30 &\nsleep 30\n");
+        let book = book_of(&[&format!(
+            "sleeper|pre|{}|1|continue|yes|",
+            sleeper.display()
+        )]);
+        let started = std::time::Instant::now();
+        let report = book.execute_phase("pre", None, &|_| None).unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "timeout kill took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(report.outcomes[0].status, HookRunStatus::TimedOut);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

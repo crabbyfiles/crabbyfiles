@@ -415,11 +415,13 @@ pub fn combine_shares(shares: &[Share]) -> Result<Vec<u8>> {
         .ok_or_else(|| BackupError::Invalid("no shares given".into()))?;
     // Share fields are public, so decode-time invariants do
     // not hold here: threshold 0 panicked in interpolation,
-    // and index 0 is the secret point itself (one such share
-    // plus a dummy bypassed the threshold). Validate shape.
-    if first.threshold == 0
-        || first.count < first.threshold
-        || !(16..=64).contains(&first.bytes.len())
+    // index 0 is the secret point itself (one such share
+    // plus a dummy bypassed the threshold), a hand-built
+    // threshold-1 share *is* the secret, and count > 16 is
+    // outside the printable format. Run the same shape check
+    // split/decode enforce, not a weaker local copy.
+    check_shape(first.threshold, first.count)?;
+    if !(MIN_SECRET_BYTES..=MAX_SECRET_BYTES).contains(&first.bytes.len())
         || shares.len() > first.count as usize
     {
         return invalid("share shape is invalid (threshold/count/secret length); refusing");
@@ -623,6 +625,28 @@ mod tests {
             bytes: vec![9; 32],
         };
         assert!(combine_shares(&[secret_point, dummy]).is_err());
+        // Threshold 1 with a well-formed secret length: the
+        // single share is the secret; check_shape must refuse
+        // even though the length check alone would pass.
+        let one_of_one = Share {
+            threshold: 1,
+            count: 1,
+            index: 1,
+            split_id: [1; 4],
+            bytes: secret(),
+        };
+        assert!(combine_shares(&[one_of_one]).is_err());
+        // Count above the printable-format limit, hand-built.
+        let too_many: Vec<Share> = (1..=2)
+            .map(|index| Share {
+                threshold: 2,
+                count: MAX_SHARES + 1,
+                index,
+                split_id: [1; 4],
+                bytes: vec![9; 32],
+            })
+            .collect();
+        assert!(combine_shares(&too_many).is_err());
         let oversized = Share {
             threshold: 1,
             count: 1,

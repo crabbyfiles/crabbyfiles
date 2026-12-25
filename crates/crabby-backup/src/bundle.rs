@@ -516,7 +516,7 @@ fn inspect_bundle_full(
     if head.len > crate::MAX_MANIFEST_BYTES {
         return invalid("bundle manifest exceeds the manifest size bound");
     }
-    let mut manifest_bytes = Vec::with_capacity(head.len as usize);
+    let mut manifest_bytes = Vec::new();
     let digest = reader.consume(head.len, Some(&mut manifest_bytes))?;
     if digest != head.sha256_hex {
         return invalid("bundle manifest payload does not match its digest");
@@ -548,7 +548,7 @@ fn inspect_bundle_full(
             if head.len > MAX_SIGNATURE_BYTES {
                 return invalid("bundle signature record exceeds the sidecar size bound");
             }
-            let mut bytes = Vec::with_capacity(head.len as usize);
+            let mut bytes = Vec::new();
             let digest = reader.consume(head.len, Some(&mut bytes))?;
             if digest != head.sha256_hex {
                 return invalid("bundle signature payload does not match its digest");
@@ -702,8 +702,9 @@ pub struct BundleImportReport {
 /// Execute a bundle import: re-verifies the bundle while
 /// streaming it in (a bundle swapped after planning cannot
 /// smuggle unverified bytes), under the per-job lock. Chunks
-/// already in the store are reused only after a size check and
-/// are never overwritten; the snapshot lands via a `.partial-`
+/// already in the store are reused only after their stored
+/// bytes hash-verify against their name and are never
+/// overwritten; the snapshot lands via a `.partial-`
 /// directory rename. Refuses when the snapshot already exists.
 pub fn execute_bundle_import(bundle: &Path, destination: &Path) -> Result<BundleImportReport> {
     execute_bundle_import_with_trust(bundle, destination, &BundleTrustPolicy::default())
@@ -790,7 +791,7 @@ pub fn execute_bundle_import_with_trust(
                 {
                     return invalid("bundle signature record is duplicated or oversized");
                 }
-                let mut bytes = Vec::with_capacity(head.len as usize);
+                let mut bytes = Vec::new();
                 let digest = reader.consume(head.len, Some(&mut bytes))?;
                 if digest != head.sha256_hex {
                     return invalid("bundle signature payload digest mismatch");
@@ -835,6 +836,19 @@ pub fn execute_bundle_import_with_trust(
                         BackupError::Invalid("bundle chunk record is oversized".into())
                     })?;
                     if chunk_present(&store, &head.name, plain_len) {
+                        // Presence is size/container shape only:
+                        // a same-size corrupt chunk must not be
+                        // reused on trust, or the imported
+                        // snapshot lands referencing bytes that
+                        // do not hash to their name. Verify the
+                        // stored bytes; refuse (never silently
+                        // overwrite) when they do not check out.
+                        if read_chunk_plain(&store, &head.name, plain_len).is_none() {
+                            return invalid(format!(
+                                "chunk store corrupt: chunk {} is present but does not hash-verify; refusing to reuse it",
+                                head.name
+                            ));
+                        }
                         let digest = reader.consume(head.len, None)?;
                         if digest != head.sha256_hex {
                             return invalid("bundle chunk payload digest mismatch");
@@ -849,12 +863,20 @@ pub fn execute_bundle_import_with_trust(
                             head.name, head.len
                         ));
                     } else {
-                        let mut bytes = Vec::with_capacity(head.len as usize);
+                        let mut bytes = Vec::new();
                         let digest = reader.consume(head.len, Some(&mut bytes))?;
                         if digest != head.sha256_hex {
                             return invalid("bundle chunk payload digest mismatch");
                         }
                         let (is_new, _stored) = store_chunk_plain(&store, &bytes, &head.name)?;
+                        if !is_new && read_chunk_plain(&store, &head.name, plain_len).is_none() {
+                            // Appeared between the presence check
+                            // and the store: same reuse rule.
+                            return invalid(format!(
+                                "chunk store corrupt: chunk {} is present but does not hash-verify; refusing to reuse it",
+                                head.name
+                            ));
+                        }
                         if is_new {
                             report.new_chunks += 1;
                         } else {
@@ -1445,5 +1467,50 @@ mod chief0025_bundle_tests {
             assert!(!valid_component(bad), "{bad:?}");
         }
         assert!(valid_component("job-1_2.3"));
+    }
+}
+
+#[cfg(test)]
+mod backup3_bundle_tests {
+    use super::*;
+    use crate::{list_snapshots, run_backup, BackupJob};
+
+    #[test]
+    fn import_refuses_same_size_corrupt_chunk_already_in_store() {
+        let root = std::env::temp_dir().join(format!(
+            "crabby-backup3-bundle-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), vec![b'x'; 5000]).unwrap();
+        let job = BackupJob::new("Docs", vec![src], root.join("dest"));
+        run_backup(&job, 1_700_000_000).unwrap();
+        let snap = list_snapshots(&job).pop().unwrap();
+        let bundle = root.join("snap.crabbundle");
+        let info = export_bundle(&snap.dir, &bundle).unwrap();
+        // Pre-plant a same-size corrupt chunk in the import
+        // destination store: reuse must hash-verify and refuse,
+        // not land a snapshot referencing corrupt bytes.
+        let chunk = &snap.manifest.files[0].chunks[0];
+        let dest2 = root.join("dest2");
+        let store = dest2.join(&info.job_id).join("chunks");
+        let path = chunk_path(&store, &chunk.sha256_hex).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, vec![b'y'; chunk.len as usize]).unwrap();
+        let err = execute_bundle_import(&bundle, &dest2).unwrap_err();
+        assert!(err.to_string().contains("hash-verify"), "{err}");
+        // Corrupt chunk untouched, no snapshot landed.
+        assert_eq!(fs::read(&path).unwrap(), vec![b'y'; chunk.len as usize]);
+        assert!(!dest2
+            .join(&info.job_id)
+            .join("snapshots")
+            .join(&info.snapshot_id)
+            .exists());
+        let _ = fs::remove_dir_all(&root);
     }
 }
