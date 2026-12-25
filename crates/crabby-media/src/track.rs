@@ -1321,7 +1321,10 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// 8-bit samples only, and 14, lossless sequential,
 /// coding 2- to 16-bit samples, so never beside a
 /// stated BitsPerSample depth outside that
-/// precision), InkSet states 1 or 2 (1, CMYK,
+/// precision; Compression 6, JPEG encoding,
+/// likewise never beside a depth outside 2 to 16
+/// bits or a palette photometric, whose indices
+/// JPEG does not code), InkSet states 1 or 2 (1, CMYK,
 /// stating four inks against a stated ink/name/
 /// DotRange count; the ink tags state a separated
 /// image, one sample per ink, so never beside
@@ -4582,6 +4585,28 @@ fn png_exif_exact(data: &[u8]) -> bool {
             if depths.iter().any(|depth| !coded(depth)) {
                 return false;
             }
+        }
+        // Compression 6 states JPEG encoding itself,
+        // whose processes code samples of 2 to 16
+        // bits (baseline 8, extended 12, lossless 2
+        // to 16), so beside it a stated
+        // BitsPerSample depth outside that precision
+        // states samples JPEG cannot code, even with
+        // no JPEGProc stated. JPEG likewise codes
+        // component samples, never palette indices,
+        // so beside it a stated palette photometric
+        // (3) states samples it does not code.
+        // Either side alone, uncompressed beside any
+        // depth or palette, and 2- to 16-bit depths
+        // or a grayscale/RGB/YCbCr photometric beside
+        // JPEG state as before.
+        if compression == Some(6)
+            && (bps_values
+                .as_ref()
+                .is_some_and(|depths| depths.iter().any(|depth| !(2..=16).contains(depth)))
+                || photometric == Some(3))
+        {
+            return false;
         }
         // A stated JPEG table lies whole in the
         // profile, as a strip does: a quantization
@@ -49902,31 +49927,35 @@ mod proof223b_tests {
         // PhotometricInterpretation, then
         // SamplesPerPixel, in tag order, each a
         // SHORT inline.
-        let exif = |depth: Option<u16>, compression: Option<u16>, photo: Option<u16>, spp: Option<u16>| {
-            let mut built = Vec::new();
-            if let Some(depth) = depth {
-                built.push(entry(0x0102, 3, 1, sh(depth)));
-            }
-            if let Some(compression) = compression {
-                built.push(entry(0x0103, 3, 1, sh(compression)));
-            }
-            if let Some(photo) = photo {
-                built.push(entry(0x0106, 3, 1, sh(photo)));
-            }
-            if let Some(spp) = spp {
-                built.push(entry(0x0115, 3, 1, sh(spp)));
-            }
-            let mut d = b"II*\0".to_vec();
-            d.extend_from_slice(&8u32.to_le_bytes());
-            d.extend_from_slice(&(built.len() as u16).to_le_bytes());
-            for e in &built {
-                d.extend_from_slice(e);
-            }
-            d.extend_from_slice(&0u32.to_le_bytes());
-            rgb(d)
-        };
+        let exif =
+            |depth: Option<u16>, compression: Option<u16>, photo: Option<u16>, spp: Option<u16>| {
+                let mut built = Vec::new();
+                if let Some(depth) = depth {
+                    built.push(entry(0x0102, 3, 1, sh(depth)));
+                }
+                if let Some(compression) = compression {
+                    built.push(entry(0x0103, 3, 1, sh(compression)));
+                }
+                if let Some(photo) = photo {
+                    built.push(entry(0x0106, 3, 1, sh(photo)));
+                }
+                if let Some(spp) = spp {
+                    built.push(entry(0x0115, 3, 1, sh(spp)));
+                }
+                let mut d = b"II*\0".to_vec();
+                d.extend_from_slice(&8u32.to_le_bytes());
+                d.extend_from_slice(&(built.len() as u16).to_le_bytes());
+                for e in &built {
+                    d.extend_from_slice(e);
+                }
+                d.extend_from_slice(&0u32.to_le_bytes());
+                rgb(d)
+            };
         for (png, label) in [
-            (exif(None, Some(6), None, None), "pin: JPEG compression alone"),
+            (
+                exif(None, Some(6), None, None),
+                "pin: JPEG compression alone",
+            ),
             (exif(None, None, Some(3), None), "pin: palette alone"),
             (
                 exif(None, Some(1), Some(3), None),
