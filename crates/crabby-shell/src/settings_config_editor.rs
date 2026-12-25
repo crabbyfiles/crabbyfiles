@@ -95,7 +95,7 @@ impl ConfigValue {
         }
     }
     fn from_text(text: &str) -> Option<ConfigValue> {
-        let (kind, rest) = text.split_once(':')?;
+        let (kind, rest) = split_kind_colon(text)?;
         // Kind case is framing too (`Bool:True`, `STR:dark`
         // from an autocapitalizing editor): only the token
         // before the colon is folded, so a str:/list:
@@ -109,8 +109,18 @@ impl ConfigValue {
         // the same hand-edit framing as space after it and
         // around `=`: only the kind token's ends are
         // trimmed, so the internal space in `string list`
-        // survives and the payload stays byte-exact.
-        match kind.trim().to_ascii_lowercase().as_str() {
+        // survives and the payload stays byte-exact. An
+        // internal whitespace run in that two-word name
+        // (`string  list:`, tab between the words) is the
+        // same framing, so the token's whitespace runs
+        // collapse to single spaces before matching.
+        match kind
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase()
+            .as_str()
+        {
             // str:/list: are exact to end of line; num:/bool:
             // have no whitespace-, `#`-, or `;`-bearing form,
             // so hand-edited space around the scalar payload
@@ -121,11 +131,20 @@ impl ConfigValue {
             // junk inside the payload still fails the
             // parse/match below.
             "str" | "string" => Some(ConfigValue::Str(unesc(rest))),
-            "num" | "number" => strip_scalar_comment(rest)
-                .trim()
-                .parse()
-                .ok()
-                .map(ConfigValue::Number),
+            // A leading Unicode minus U+2212 (copied from
+            // rendered docs/web) is the sign: after the
+            // trim/comment-strip the payload must be an
+            // optionally signed digit run, so it is
+            // unambiguous. Doubled/non-leading forms, the
+            // en-dash, and fullwidth digits still fail.
+            "num" | "number" => {
+                let payload = strip_scalar_comment(rest).trim();
+                match payload.strip_prefix('\u{2212}') {
+                    Some(digits) => format!("-{digits}").parse().ok(),
+                    None => payload.parse().ok(),
+                }
+                .map(ConfigValue::Number)
+            }
             "bool" | "boolean" => match strip_scalar_comment(rest)
                 .trim()
                 .to_ascii_lowercase()
@@ -454,7 +473,7 @@ impl ConfigTree {
                 continue;
             }
             let ok = (|| {
-                let (path, value) = line.split_once('=')?;
+                let (path, value) = split_key_value(line)?;
                 // Whitespace around `=` is framing, as with
                 // the leading line whitespace above: valid
                 // paths contain none, and a typed value must
@@ -481,6 +500,28 @@ impl ConfigTree {
     }
 }
 
+/// Split at the first of `separators`, skipping the
+/// separator itself. The fullwidth forms U+FF1D (`=`) and
+/// U+FF1A (`:`) are the same framing typed/pasted with CJK
+/// input: a valid path contains neither, no kind token
+/// contains either colon form, and the first separator-form
+/// on the line is the framing one, so either form inside a
+/// str:/list: payload (after the ASCII separator) stays
+/// data. Near-misses (U+2248, U+2236) stay corrupt.
+fn split_first_separator<'a>(text: &'a str, separators: &[char]) -> Option<(&'a str, &'a str)> {
+    text.char_indices()
+        .find(|(_, c)| separators.contains(c))
+        .map(|(i, c)| (&text[..i], &text[i + c.len_utf8()..]))
+}
+
+fn split_key_value(line: &str) -> Option<(&str, &str)> {
+    split_first_separator(line, &['=', '\u{ff1d}'])
+}
+
+fn split_kind_colon(text: &str) -> Option<(&str, &str)> {
+    split_first_separator(text, &[':', '\u{ff1a}'])
+}
+
 /// Lines split on \n, \r\n, or a lone \r. `str::lines()`
 /// misses the lone-CR ending some editors write, which
 /// collapsed the whole file into one corrupt line and lost
@@ -488,24 +529,30 @@ impl ConfigTree {
 /// value (esc emits %0D, and validate_value refuses the raw
 /// control char), so a raw CR is always line framing. The
 /// empty segment a \r\n pair yields is a blank line, which
-/// import already skips uncounted.
+/// import already skips uncounted. VT/FF/NEL are the same
+/// framing from other editors/tools: validate_value refuses
+/// them raw in a value and esc never emits them, so they
+/// are never data. U+2028/U+2029 are not control chars,
+/// are accepted in payloads, and stay data.
 fn config_lines(text: &str) -> impl Iterator<Item = &str> {
-    text.split(['\n', '\r'])
+    text.split(['\n', '\r', '\u{b}', '\u{c}', '\u{85}'])
 }
 
 /// Drop a whitespace-separated inline `#`/`;` comment after
 /// a scalar (num:/bool:/wrapper) payload. Only a marker
-/// preceded by a space or tab starts the comment: a glued
-/// `num:5#note`/`num:5;note` stays corrupt, and an empty
-/// payload before the comment (`num: # note`) still fails
-/// its parse. Never applied to str:/list:, where both
-/// markers are data.
+/// preceded by whitespace (space, tab, or the Unicode
+/// whitespace rendered text carries, e.g. NBSP/em space)
+/// starts the comment: a glued `num:5#note`/`num:5;note`
+/// stays corrupt, and an empty payload before the comment
+/// (`num: # note`) still fails its parse. Never applied
+/// to str:/list:, where both markers are data.
 fn strip_scalar_comment(rest: &str) -> &str {
-    let bytes = rest.as_bytes();
-    for i in 1..bytes.len() {
-        if matches!(bytes[i], b'#' | b';') && matches!(bytes[i - 1], b' ' | b'\t') {
+    let mut prev: Option<char> = None;
+    for (i, c) in rest.char_indices() {
+        if matches!(c, '#' | ';') && prev.is_some_and(|p| p.is_whitespace()) {
             return &rest[..i];
         }
+        prev = Some(c);
     }
     rest
 }
@@ -591,7 +638,7 @@ impl ConfigEditorSettings {
             // Same `=` framing as ConfigTree::import: a space
             // before it must not make the wrapper line fall
             // through to the tree and flip the pref to default.
-            match line.trim().split_once('=').map(|(k, v)| (k.trim_end(), v)) {
+            match split_key_value(line.trim()).map(|(k, v)| (k.trim_end(), v)) {
                 // Bool case folds here exactly as in
                 // ConfigValue::from_text, or `=False` would
                 // flip the pref back to its default. The
@@ -615,7 +662,7 @@ impl ConfigEditorSettings {
                     // inserted space cannot shift the
                     // payload slice. A junk kind falls back
                     // to the whole value and counts below.
-                    let bool_text = match v.split_once(':') {
+                    let bool_text = match split_kind_colon(v) {
                         Some((head, rest))
                             if head.trim().eq_ignore_ascii_case("bool")
                                 || head.trim().eq_ignore_ascii_case("boolean") =>
@@ -1623,6 +1670,326 @@ mod tests {
                 .unwrap();
         assert!(settings.show_protected, "junk wrapper kind applied");
         assert_eq!(skipped, 1);
+    }
+
+    #[test]
+    fn chief0411_fullwidth_equals_separator_round_trip() {
+        // A line typed/pasted with CJK input can carry the
+        // fullwidth equals sign U+FF1D where ASCII `=` belongs:
+        // no ASCII separator exists, so the setting counted
+        // corrupt and was lost — on the wrapper line, silently
+        // flipping the pref back to its default. A valid path
+        // contains only [a-z0-9_.-], so U+FF1D is never key
+        // data, and the separator is the first `=`-form on the
+        // line, so one inside a str: payload stays data below.
+        let (settings, skipped) = ConfigEditorSettings::from_text_counted(
+            "config_editor.show_protected\u{ff1d}false\n\
+             ui.size\u{ff1d}num:5\n\
+             ui.theme \u{ff1d} str:dark\n\
+             ui.expr\u{ff1d}str:x=y",
+        )
+        .unwrap();
+        assert_eq!(skipped, 0, "fullwidth-equals lines counted corrupt");
+        assert!(!settings.show_protected, "wrapper pref lost to fullwidth =");
+        assert_eq!(settings.tree.get("ui.size"), Some(&ConfigValue::Number(5)));
+        assert_eq!(
+            settings.tree.get("ui.theme"),
+            Some(&ConfigValue::Str("dark".into()))
+        );
+        assert_eq!(
+            settings.tree.get("ui.expr"),
+            Some(&ConfigValue::Str("x=y".into())),
+            "ASCII = in payload after fullwidth separator must stay exact"
+        );
+        // Tolerance must not become a bypass: a fullwidth
+        // duplicate still counts (first wins), protected and
+        // reserved lines still refuse, and the near-miss
+        // almost-equal sign U+2248 stays corrupt.
+        let (tree, skipped) = ConfigTree::import(
+            "ui.a=str:x\u{ff1d}y\n\
+             ui.size=num:5\n\
+             ui.size\u{ff1d}num:9\n\
+             system.version\u{ff1d}num:1\n\
+             config_editor.show_protected.x\u{ff1d}bool:true\n\
+             ui.b\u{2248}num:5",
+        )
+        .unwrap();
+        assert_eq!(
+            tree.get("ui.a"),
+            Some(&ConfigValue::Str("x\u{ff1d}y".into())),
+            "fullwidth = in payload is data, not a separator"
+        );
+        assert_eq!(
+            tree.get("ui.size"),
+            Some(&ConfigValue::Number(5)),
+            "fullwidth duplicate overrode the first value"
+        );
+        assert_eq!(tree.get("system.version"), None);
+        assert_eq!(tree.entries.len(), 2);
+        assert_eq!(skipped, 4);
+    }
+
+    #[test]
+    fn chief0341_unicode_minus_number_round_trip() {
+        // A negative number copied from rendered docs/web
+        // carries the Unicode minus sign U+2212, which
+        // i64::from_str rejects: the line counted corrupt
+        // while ASCII -5 imports. After trim/comment-strip
+        // the num payload must be an optionally signed digit
+        // run, so a leading U+2212 is unambiguously the sign;
+        // str: payloads never pass through that arm.
+        let (tree, skipped) = ConfigTree::import(
+            "ui.offset=num:\u{2212}5\n\
+             ui.big=number: \u{2212}42\n\
+             ui.comment=num:\u{2212}7 # below\n\
+             ui.note=str:\u{2212}5",
+        )
+        .unwrap();
+        assert_eq!(skipped, 0, "unicode-minus lines counted corrupt");
+        assert_eq!(tree.get("ui.offset"), Some(&ConfigValue::Number(-5)));
+        assert_eq!(tree.get("ui.big"), Some(&ConfigValue::Number(-42)));
+        assert_eq!(tree.get("ui.comment"), Some(&ConfigValue::Number(-7)));
+        assert_eq!(
+            tree.get("ui.note"),
+            Some(&ConfigValue::Str("\u{2212}5".into())),
+            "str: payload minus must stay byte-exact"
+        );
+        // Narrow tolerance: doubled/non-leading U+2212, the
+        // en-dash U+2013, and fullwidth digits stay corrupt;
+        // duplicate/protected/reserved lines still refuse.
+        let (tree, skipped) = ConfigTree::import(
+            "ui.offset=num:\u{2212}5\n\
+             ui.offset=num:\u{2212}9\n\
+             ui.a=num:\u{2212}\u{2212}5\n\
+             ui.b=num:5\u{2212}3\n\
+             ui.c=num:\u{2013}5\n\
+             ui.d=num:\u{ff15}\n\
+             system.version=num:\u{2212}1\n\
+             config_editor.show_protected.x=num:\u{2212}1",
+        )
+        .unwrap();
+        assert_eq!(
+            tree.get("ui.offset"),
+            Some(&ConfigValue::Number(-5)),
+            "unicode-minus duplicate overrode the first value"
+        );
+        assert_eq!(tree.get("system.version"), None);
+        assert_eq!(tree.entries.len(), 1);
+        assert_eq!(skipped, 7);
+    }
+
+    #[test]
+    fn chief0311_vt_ff_nel_line_separator_round_trip() {
+        // VT/FF/NEL are line separators some editors/tools
+        // write; splitting only on \n/\r collapsed the whole
+        // file into one line, validate_value refused the raw
+        // control char, and every setting was lost. Own
+        // exports never carry literal VT/FF/NEL in a value
+        // (validate_value refuses control chars except tab),
+        // so a raw one is always framing. U+2028/U+2029 are
+        // not control chars and stay payload data below.
+        let (settings, skipped) = ConfigEditorSettings::from_text_counted(
+            "config_editor.show_protected=false\u{c}ui.theme=str:dark \u{b}ui.size=num:5\u{85}ui.glass=bool:true",
+        )
+        .unwrap();
+        assert_eq!(skipped, 0, "VT/FF/NEL-separated lines counted corrupt");
+        assert!(
+            !settings.show_protected,
+            "wrapper pref lost to FF separator"
+        );
+        assert_eq!(
+            settings.tree.get("ui.theme"),
+            Some(&ConfigValue::Str("dark ".into())),
+            "trailing space before VT is str: data"
+        );
+        assert_eq!(settings.tree.get("ui.size"), Some(&ConfigValue::Number(5)));
+        assert_eq!(
+            settings.tree.get("ui.glass"),
+            Some(&ConfigValue::Bool(true))
+        );
+        // Separators must not become a bypass: duplicate,
+        // protected, and reserved lines across VT/FF/NEL
+        // still count, and U+2028 inside a str: payload
+        // stays data rather than splitting the line.
+        let (tree, skipped) = ConfigTree::import(
+            "ui.theme=str:dark\u{c}ui.theme=str:light\u{b}system.version=num:1\u{85}config_editor.show_protected.x=bool:true\nui.note=str:a\u{2028}b",
+        )
+        .unwrap();
+        assert_eq!(
+            tree.get("ui.theme"),
+            Some(&ConfigValue::Str("dark".into())),
+            "FF-separated duplicate overrode the first value"
+        );
+        assert_eq!(
+            tree.get("ui.note"),
+            Some(&ConfigValue::Str("a\u{2028}b".into())),
+            "U+2028 in payload is data, not a separator"
+        );
+        assert_eq!(tree.entries.len(), 2);
+        assert_eq!(skipped, 3);
+    }
+
+    #[test]
+    fn chief0311_string_list_internal_whitespace_round_trip() {
+        // The full kind name `string list` is accepted, but
+        // only with exactly one internal space: a hand editor
+        // writing `string  list:` or a tab between the words
+        // counted corrupt. The kind token is never data, so
+        // collapsing its internal whitespace run is framing;
+        // the list payload after the colon stays byte-exact.
+        let (tree, skipped) = ConfigTree::import(
+            "ui.a=string  list:x|y\nui.b=string\tlist:p|q\nui.c=String   List:m\nui.d=string  list : a|b ",
+        )
+        .unwrap();
+        assert_eq!(skipped, 0, "string-list whitespace lines counted corrupt");
+        assert_eq!(
+            tree.get("ui.a"),
+            Some(&ConfigValue::List(vec!["x".into(), "y".into()]))
+        );
+        assert_eq!(
+            tree.get("ui.b"),
+            Some(&ConfigValue::List(vec!["p".into(), "q".into()]))
+        );
+        assert_eq!(tree.get("ui.c"), Some(&ConfigValue::List(vec!["m".into()])));
+        assert_eq!(
+            tree.get("ui.d"),
+            Some(&ConfigValue::List(vec![" a".into(), "b ".into()])),
+            "list: payload spaces eaten as framing"
+        );
+        // Near-miss kinds stay corrupt, and duplicate,
+        // protected, and reserved lines still refuse.
+        let (tree, skipped) = ConfigTree::import(
+            "ui.a=string  list:x|y\nui.a=string\tlist:z\nui.e=string lists:x\nui.f=stringlist:x\nui.g=str ing:x\nsystem.version=string  list:x\nconfig_editor.show_protected.x=string  list:x",
+        )
+        .unwrap();
+        assert_eq!(
+            tree.get("ui.a"),
+            Some(&ConfigValue::List(vec!["x".into(), "y".into()])),
+            "whitespace-variant duplicate overrode the first value"
+        );
+        assert_eq!(tree.entries.len(), 1);
+        assert_eq!(skipped, 6);
+    }
+
+    #[test]
+    fn chief0311_unicode_whitespace_scalar_comment_round_trip() {
+        // A scalar inline comment is tolerated after a space
+        // or tab, but the same comment after Unicode
+        // whitespace (NBSP, em/thin space from rendered text)
+        // counted corrupt — on the wrapper line, flipping the
+        // pref back to its default. Glued markers stay
+        // corrupt and str: payloads never strip comments.
+        let (settings, skipped) = ConfigEditorSettings::from_text_counted(
+            "config_editor.show_protected=false\u{a0}# hidden\n\
+             ui.size=num:5\u{a0}# size\n\
+             ui.glass=bool:true\u{2003}; on\n\
+             ui.offset=num:-3\u{2009}; below\n\
+             ui.note=str:a\u{a0}#b",
+        )
+        .unwrap();
+        assert_eq!(skipped, 0, "unicode-whitespace comment lines corrupt");
+        assert!(
+            !settings.show_protected,
+            "wrapper pref lost to NBSP comment"
+        );
+        assert_eq!(settings.tree.get("ui.size"), Some(&ConfigValue::Number(5)));
+        assert_eq!(
+            settings.tree.get("ui.glass"),
+            Some(&ConfigValue::Bool(true))
+        );
+        assert_eq!(
+            settings.tree.get("ui.offset"),
+            Some(&ConfigValue::Number(-3))
+        );
+        assert_eq!(
+            settings.tree.get("ui.note"),
+            Some(&ConfigValue::Str("a\u{a0}#b".into())),
+            "str: payload comment marker is data"
+        );
+        // Glued markers stay corrupt; duplicate, protected,
+        // and reserved lines with such comments still refuse.
+        let (tree, skipped) = ConfigTree::import(
+            "ui.size=num:5\u{a0}# size\n\
+             ui.size=num:9\u{a0}# dup\n\
+             ui.a=num:5#glued\n\
+             ui.b=bool:true;glued\n\
+             system.version=num:1\u{a0}# x\n\
+             config_editor.show_protected.x=bool:true\u{2003}; x",
+        )
+        .unwrap();
+        assert_eq!(
+            tree.get("ui.size"),
+            Some(&ConfigValue::Number(5)),
+            "commented duplicate overrode the first value"
+        );
+        assert_eq!(tree.entries.len(), 1);
+        assert_eq!(skipped, 5);
+    }
+
+    #[test]
+    fn chief0411_fullwidth_colon_kind_separator_round_trip() {
+        // The kind/payload colon has the same CJK-input
+        // fullwidth form as `=`: U+FF1A. With no ASCII colon
+        // before the payload the kind match failed and the
+        // setting counted corrupt — on the wrapper line,
+        // flipping the pref back to its default. The value
+        // must start with a known kind token containing no
+        // colon in either form, so the first colon-form is
+        // always the framing separator and one inside a str:
+        // payload stays data below.
+        let (settings, skipped) = ConfigEditorSettings::from_text_counted(
+            "config_editor.show_protected=bool\u{ff1a}false\n\
+             ui.size=num\u{ff1a}5\n\
+             ui.theme=str\u{ff1a}dark\n\
+             ui.expr=str\u{ff1a}x:y\n\
+             ui.tags=string list\u{ff1a}a|b\n\
+             ui.big=number \u{ff1a} 42",
+        )
+        .unwrap();
+        assert_eq!(skipped, 0, "fullwidth-colon lines counted corrupt");
+        assert!(!settings.show_protected, "wrapper pref lost to fullwidth :");
+        assert_eq!(settings.tree.get("ui.size"), Some(&ConfigValue::Number(5)));
+        assert_eq!(
+            settings.tree.get("ui.theme"),
+            Some(&ConfigValue::Str("dark".into()))
+        );
+        assert_eq!(
+            settings.tree.get("ui.expr"),
+            Some(&ConfigValue::Str("x:y".into())),
+            "ASCII : in payload after fullwidth separator must stay exact"
+        );
+        assert_eq!(
+            settings.tree.get("ui.tags"),
+            Some(&ConfigValue::List(vec!["a".into(), "b".into()]))
+        );
+        assert_eq!(settings.tree.get("ui.big"), Some(&ConfigValue::Number(42)));
+        // Tolerance must not become a bypass: duplicate,
+        // protected, and reserved lines still refuse, junk
+        // kinds stay corrupt, and the near-miss ratio sign
+        // U+2236 stays corrupt.
+        let (tree, skipped) = ConfigTree::import(
+            "ui.a=str:x\u{ff1a}y\n\
+             ui.size=num:5\n\
+             ui.size=num\u{ff1a}9\n\
+             system.version=num\u{ff1a}1\n\
+             config_editor.show_protected.x=bool\u{ff1a}true\n\
+             ui.b=foo\u{ff1a}bar\n\
+             ui.c=num\u{2236}5",
+        )
+        .unwrap();
+        assert_eq!(
+            tree.get("ui.a"),
+            Some(&ConfigValue::Str("x\u{ff1a}y".into())),
+            "fullwidth : in payload is data, not a separator"
+        );
+        assert_eq!(
+            tree.get("ui.size"),
+            Some(&ConfigValue::Number(5)),
+            "fullwidth-colon duplicate overrode the first value"
+        );
+        assert_eq!(tree.get("system.version"), None);
+        assert_eq!(tree.entries.len(), 2);
+        assert_eq!(skipped, 5);
     }
 
     #[test]
