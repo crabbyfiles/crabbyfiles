@@ -392,6 +392,159 @@ fn scaled_dot(a: &[f64], b: &[f64]) -> Option<f64> {
     .to_f64()
 }
 
+/// Correctly rounded mean of finite values: the exact sum
+/// is accumulated in fixed point (units of 2^-1074, as in
+/// the engine/analysis exact sums), divided by the count
+/// in integer arithmetic, and rounded once to f64.
+/// Rounding the exact sum to f64 first and then dividing
+/// double-rounds (1 ulp off in a large fraction of cases,
+/// proof33), and a wide-float sum loses tiny terms when
+/// huge terms cancel. The mean of finite values is always
+/// finite. Empty input is NaN; non-finite input propagates
+/// plainly (callers refuse it before calling).
+pub(crate) fn exact_mean(values: &[f64]) -> f64 {
+    if values.is_empty() || values.iter().any(|v| !v.is_finite()) {
+        return values.iter().sum::<f64>() / values.len() as f64;
+    }
+    // IEEE signed zero: mean of all -0 is -0.
+    if values.iter().all(|v| *v == 0.0 && v.is_sign_negative()) {
+        return -0.0;
+    }
+    const LIMBS: usize = 40;
+    let mut pos = [0u64; LIMBS];
+    let mut neg = [0u64; LIMBS];
+    fn add_shifted(acc: &mut [u64; 40], mantissa: u64, shift: usize) {
+        let word = shift / 64;
+        let bit = shift % 64;
+        let mut carry: u128 = 0;
+        let mut addend = (mantissa as u128) << bit;
+        let mut i = word;
+        while (addend != 0 || carry != 0) && i < acc.len() {
+            let total = acc[i] as u128 + (addend as u64) as u128 + carry;
+            acc[i] = total as u64;
+            carry = total >> 64;
+            addend >>= 64;
+            i += 1;
+        }
+    }
+    for &v in values {
+        if v == 0.0 {
+            continue;
+        }
+        let bits = v.to_bits();
+        let exp_field = ((bits >> 52) & 0x7ff) as usize;
+        let frac = bits & ((1u64 << 52) - 1);
+        let (mantissa, shift) = if exp_field == 0 {
+            (frac, 0usize)
+        } else {
+            (frac | (1u64 << 52), exp_field - 1)
+        };
+        if bits >> 63 != 0 {
+            add_shifted(&mut neg, mantissa, shift);
+        } else {
+            add_shifted(&mut pos, mantissa, shift);
+        }
+    }
+    let cmp = pos.iter().rev().cmp(neg.iter().rev());
+    if cmp == std::cmp::Ordering::Equal {
+        return 0.0;
+    }
+    let (big, small, negative) = if cmp == std::cmp::Ordering::Greater {
+        (pos, neg, false)
+    } else {
+        (neg, pos, true)
+    };
+    let mut mag = [0u64; LIMBS];
+    let mut borrow = 0i128;
+    for i in 0..LIMBS {
+        let d = big[i] as i128 - small[i] as i128 - borrow;
+        if d < 0 {
+            mag[i] = (d + (1i128 << 64)) as u64;
+            borrow = 1;
+        } else {
+            mag[i] = d as u64;
+            borrow = 0;
+        }
+    }
+    // Divide the magnitude by the count: quotient limbs
+    // plus a remainder fraction rem / n of one unit.
+    let n = values.len() as u128;
+    let mut quot = [0u64; LIMBS];
+    let mut rem: u128 = 0;
+    for i in (0..LIMBS).rev() {
+        let cur = (rem << 64) | mag[i] as u128;
+        quot[i] = (cur / n) as u64;
+        rem = cur % n;
+    }
+    let sign_bit = if negative { 1u64 << 63 } else { 0 };
+    let top = quot
+        .iter()
+        .rposition(|w| *w != 0)
+        .map(|w| w * 64 + (63 - quot[w].leading_zeros() as usize));
+    // Compare the dropped fraction against one half.
+    // `frac_cmp` is the comparison of rem/n with 1/2.
+    let frac_cmp = (2 * rem).cmp(&n);
+    let Some(top) = top else {
+        // Magnitude below one smallest subnormal: rounds
+        // to it only when the fraction exceeds one half.
+        return if frac_cmp == std::cmp::Ordering::Greater {
+            f64::from_bits(sign_bit | 1)
+        } else {
+            f64::from_bits(sign_bit)
+        };
+    };
+    if top < 52 {
+        // Subnormal (or boundary) grid: round the integer
+        // unit count, ties to even on the fraction.
+        let mut units = quot[0];
+        if frac_cmp == std::cmp::Ordering::Greater
+            || (frac_cmp == std::cmp::Ordering::Equal && units % 2 != 0)
+        {
+            units += 1;
+        }
+        return f64::from_bits(sign_bit | units);
+    }
+    let shift = top - 52;
+    let bit_at = |i: usize| -> u64 { (quot[i / 64] >> (i % 64)) & 1 };
+    let mut kept: u64 = 0;
+    for i in 0..53 {
+        kept |= bit_at(shift + i) << i;
+    }
+    // Dropped part: bits below `shift`, plus rem/n of a
+    // unit. It exceeds half an ulp when the round bit is
+    // set and anything below it (or the fraction) is
+    // nonzero, or when shift == 0 and the fraction itself
+    // exceeds one half; it is exactly half only in the
+    // complementary tie cases.
+    let (over_half, exactly_half) = if shift == 0 {
+        (
+            frac_cmp == std::cmp::Ordering::Greater,
+            frac_cmp == std::cmp::Ordering::Equal,
+        )
+    } else {
+        let round_bit = bit_at(shift - 1) != 0;
+        let sticky = rem != 0 || (0..shift - 1).any(|i| bit_at(i) != 0);
+        (round_bit && sticky, round_bit && !sticky)
+    };
+    let mut exponent = top as i64 - 1074;
+    if over_half || (exactly_half && kept % 2 != 0) {
+        kept += 1;
+        if kept >> 53 != 0 {
+            kept >>= 1;
+            exponent += 1;
+        }
+    }
+    if exponent > 1023 {
+        return if negative {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+    }
+    let exp_field = (exponent + 1023) as u64;
+    f64::from_bits(sign_bit | (exp_field << 52) | (kept & ((1u64 << 52) - 1)))
+}
+
 // ---------- directed rounding helpers ----------
 
 /// Next representable f64 strictly above `v` (toward +inf).

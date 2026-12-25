@@ -4313,19 +4313,40 @@ pub fn gilbert_varshamov_exists(n: u64, k: u64, d: u64) -> Option<bool> {
     Some(volume < (1u128 << (n - k)))
 }
 
-/// Binary entropy H(p) in bits.
-pub fn binary_entropy(p: f64) -> Option<f64> {
+/// Binary entropy H(p) in bits, in double-double.
+fn binary_entropy_dd(p: f64) -> Option<crate::numeric::Dd> {
+    use crate::numeric::Dd;
     let p = prob(p)?;
     if p == 0.0 || p == 1.0 {
-        return Some(0.0);
+        return Some(Dd::from(0.0));
     }
-    fin(-p * p.log2() - (1.0 - p) * (1.0 - p).log2())
+    // DD throughout: forming (1 - p) in f64 erased the
+    // second term entirely at p = 1e-17 (H read 2.5%
+    // low), and the f64 logs' rounding is what
+    // bsc_capacity's 1 - H cancellation amplifies near
+    // p = 1/2 (proof33).
+    let pd = Dd::from(p);
+    let qd = Dd::from(1.0).sub(pd);
+    let ln2 = Dd {
+        hi: std::f64::consts::LN_2,
+        lo: 2.319_046_813_846_3e-17,
+    };
+    Some(pd.mul(pd.ln()).add(qd.mul(qd.ln())).neg().div(ln2))
+}
+
+pub fn binary_entropy(p: f64) -> Option<f64> {
+    fin(binary_entropy_dd(p)?.value())
 }
 
 /// Capacity (bits per channel use) of a binary symmetric
-/// channel with crossover probability p: 1 − H(p).
+/// channel with crossover probability p: 1 − H(p),
+/// formed in double-double so the cancellation near
+/// p = 1/2 keeps full relative accuracy (the f64 form
+/// was 5.3e-14 relative off at p = 0.49 and pure noise
+/// nearer 1/2, proof33).
 pub fn bsc_capacity(p: f64) -> Option<f64> {
-    fin(1.0 - binary_entropy(p)?)
+    use crate::numeric::Dd;
+    fin(Dd::from(1.0).sub(binary_entropy_dd(p)?).value())
 }
 
 /// Capacity of a binary erasure channel with erasure

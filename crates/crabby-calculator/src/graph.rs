@@ -250,7 +250,10 @@ fn bisect(expr: &str, mut a: f64, mut b: f64, fa: f64, fb: f64) -> Option<f64> {
         }
         match f(expr, mid) {
             Some(fm) => {
-                if accept(fm) && (b - a) <= 1e-9 * (1.0 + mid.abs()) {
+                // Bracket to ~f64 resolution: stopping at
+                // 1e-9 reported the sin(100x) root 8e-11
+                // away from pi/100 (proof33).
+                if accept(fm) && (b - a) <= 4e-14 * (1.0 + mid.abs()) {
                     return Some(mid);
                 }
                 if fm == 0.0 {
@@ -341,7 +344,45 @@ pub fn find_extrema(expr: &str, lo: f64, hi: f64) -> Vec<Extremum> {
         };
         let x0 = grid_x(lo, hi, i - 1, GRID);
         let x1 = grid_x(lo, hi, i + 1, GRID);
-        let x = ternary(expr, x0, x1, kind == ExtremumKind::Minimum);
+        // Refine by bisecting on the derivative's sign
+        // where it brackets: ternary search on the flat
+        // function values locates sin(100x)'s extremum
+        // only to ~1e-10 (proof33), while the derivative
+        // crosses zero linearly. Fall back to ternary
+        // where the derivative does not bracket (kinks,
+        // domain edges, noise), keeping whichever point
+        // is actually more extreme.
+        let minimize = kind == ExtremumKind::Minimum;
+        let x_ternary = ternary(expr, x0, x1, minimize);
+        let x = match (derivative(expr, x0), derivative(expr, x1)) {
+            (Some(d0), Some(d1))
+                if (minimize && d0 < 0.0 && d1 > 0.0) || (!minimize && d0 > 0.0 && d1 < 0.0) =>
+            {
+                let (mut a, mut b) = (x0, x1);
+                for _ in 0..80 {
+                    let mid = lerp(a, b, 0.5);
+                    if mid <= a || mid >= b {
+                        break;
+                    }
+                    match derivative(expr, mid) {
+                        Some(dm) if (dm < 0.0) == minimize => a = mid,
+                        Some(_) => b = mid,
+                        None => break,
+                    }
+                }
+                let cand = lerp(a, b, 0.5);
+                // Trust the derivative bracket once it is
+                // narrow: comparing function values cannot
+                // arbitrate, since the ternary point's
+                // value rounds to the same extremum.
+                if b - a <= 1e-12 * (1.0 + cand.abs()) {
+                    cand
+                } else {
+                    x_ternary
+                }
+            }
+            _ => x_ternary,
+        };
         if let Some(y) = f(expr, x) {
             // Pole guard: ternary search happily climbs a
             // vertical asymptote (1/abs(x - c)) and would
@@ -478,8 +519,15 @@ pub fn derivative(expr: &str, x: f64) -> Option<f64> {
             first_gap = Some(gap);
         }
         if gap <= 0.02 * scale
+            || gap <= 0.1 * first_gap.unwrap_or(gap)
             || (gap <= 0.01 * first_gap.unwrap_or(gap) && gap <= 1e-7 * (1.0 + scale))
         {
+            // A gap that shrank tenfold with h is smooth
+            // evidence by itself: a kink's gap is constant
+            // and a jump's grows. Without it, sin(100x)
+            // reached its noise floor before the 0.02
+            // relative-gap latch and derivative returned
+            // None at ordinary points (proof33).
             smooth = true;
         }
         // A step that straddles a kink/jump/pole beside x
@@ -619,9 +667,18 @@ fn integrate_scaled(expr: &str, lo: f64, hi: f64) -> Option<ScaledFloat> {
         .into_iter()
         .max_by(|a, b| a.cmp_abs(*b))
         .unwrap_or_else(ScaledFloat::zero);
-    let eps = scale.mul_f64(1e-10);
-    let mut budget = 100_000usize;
-    adapt(expr, lo, hi, fa, fm, fb, whole, eps, 20, &mut budget)
+    // 5e-13 relative scale (was 1e-10): exp(10x) read
+    // 3.1e-13 relative off and sqrt(x) 1.2e-11 (proof33).
+    // The delta/15 extrapolation makes the delivered
+    // error far smaller than the acceptance scale on
+    // smooth integrands; depth 30 lets the segment
+    // beside an endpoint derivative singularity
+    // (sqrt(x) at 0) shrink until its own error is
+    // negligible, and the budget still refuses wildly
+    // oscillatory integrands rather than fake a value.
+    let eps = scale.mul_f64(5e-13);
+    let mut budget = 400_000usize;
+    adapt(expr, lo, hi, fa, fm, fb, whole, eps, 30, &mut budget)
 }
 
 /// Tanh-sinh (double-exponential) quadrature for convergent
@@ -636,15 +693,17 @@ fn integrate_tanh_sinh(expr: &str, lo: f64, hi: f64) -> Option<ScaledFloat> {
     let half = hi / 2.0 - lo / 2.0;
     let mut prev: Option<ScaledFloat> = None;
     let mut prev_diff: Option<ScaledFloat> = None;
-    for level in 0..11 {
+    for level in 0..13 {
         let h = 0.5 / (1u32 << level) as f64;
         let mut sum = ScaledFloat::zero();
         let mut abs_sum = ScaledFloat::zero();
         let mut k = 0i32;
         loop {
-            // Symmetric nodes t = +/- k*h, |t| <= 3.5.
+            // Symmetric nodes t = +/- k*h, |t| <= 4.5: at
+            // 3.5 the truncated tail of 1/sqrt(x) alone
+            // was ~7e-12 (proof33).
             let t = k as f64 * h;
-            if t > 3.5 {
+            if t > 4.5 {
                 break;
             }
             for sign in if k == 0 {
@@ -654,8 +713,28 @@ fn integrate_tanh_sinh(expr: &str, lo: f64, hi: f64) -> Option<ScaledFloat> {
             } {
                 let t = sign * t;
                 let sinh_t = t.sinh();
-                let u = (std::f64::consts::FRAC_PI_2 * sinh_t).tanh();
-                let x = mid + half * u;
+                let z = std::f64::consts::FRAC_PI_2 * sinh_t;
+                // Node from its endpoint distance, formed
+                // without cancellation: 1 + tanh(z) =
+                // 2e^{2z}/(1 + e^{2z}) for z < 0 (and the
+                // mirror at hi). Forming mid + half*tanh(z)
+                // collapsed every node within ~5e-17 of an
+                // endpoint onto it, truncating 1/sqrt(x)'s
+                // tail at ~1e-8 (proof33). At a nonzero
+                // endpoint the f64 spacing there still
+                // bounds how close a node can sit; a
+                // singularity whose missing tail exceeds
+                // the acceptance scale then refuses below
+                // instead of reporting the plateau.
+                let x = if t < 0.0 {
+                    let e = (2.0 * z).exp();
+                    lo + half * (2.0 * e / (1.0 + e))
+                } else if t > 0.0 {
+                    let e = (-2.0 * z).exp();
+                    hi - half * (2.0 * e / (1.0 + e))
+                } else {
+                    mid
+                };
                 if x <= lo || x >= hi {
                     continue;
                 }
@@ -686,7 +765,7 @@ fn integrate_tanh_sinh(expr: &str, lo: f64, hi: f64) -> Option<ScaledFloat> {
             // for a 1e-150 integrand.
             let scale = abs_sum.mul_f64(h);
             let tol = |rel: f64| scale.mul_f64(rel);
-            if diff.cmp_abs(tol(1e-12)) != std::cmp::Ordering::Greater {
+            if diff.cmp_abs(tol(1e-14)) != std::cmp::Ordering::Greater {
                 return Some(est);
             }
             // Geometric error decay: Richardson-extrapolate
@@ -695,8 +774,13 @@ fn integrate_tanh_sinh(expr: &str, lo: f64, hi: f64) -> Option<ScaledFloat> {
             if let Some(pd) = prev_diff {
                 if !pd.is_zero() {
                     if let Some(ratio) = diff.div(pd).to_f64() {
+                        // Extrapolate only once the diff
+                        // itself is at the 1e-13 scale: at
+                        // 1e-7 the ratio estimate was not yet
+                        // stable and 1/sqrt(x) extrapolated
+                        // 4.6e-9 relative low (proof33).
                         if (0.0..0.9).contains(&ratio)
-                            && diff.cmp_abs(tol(1e-7)) != std::cmp::Ordering::Greater
+                            && diff.cmp_abs(tol(1e-13)) != std::cmp::Ordering::Greater
                         {
                             return Some(est.add(diff.mul_f64(ratio / (1.0 - ratio))));
                         }
@@ -764,50 +848,197 @@ fn adapt(
     )
 }
 
-/// Numeric second derivative at `x` (central second
-/// difference at shrinking steps). Successive estimates must
-/// agree: at a kink (`abs(x)` at 0) or jump the estimate
-/// diverges like 1/h as the step shrinks, so it is refused
-/// instead of reporting a huge plausible-looking number.
-/// `None` where the function is undefined at or near `x`.
+/// Numeric second derivative at `x`: central second
+/// differences at halving steps with Romberg extrapolation,
+/// accepted only when successive diagonal extrapolations
+/// agree. Accepting the first estimate whose successor
+/// agreed to 0.1% reported sin(1000x) at x = 0.001 with
+/// (kh)^2/12 truncation, 2.1e-4 relative off, and ln(x)
+/// at 0.001 3.1e-4 off (proof33); near an inflection the
+/// old agreement test also returned `None` outright as
+/// rounding noise grew like 1/h^2, which silently emptied
+/// [`find_inflections`] for oscillatory functions. At a
+/// kink (`abs(x)` at 0) or jump the estimates grow like
+/// 1/h or 1/h^2 as the step shrinks, so they never agree
+/// and are refused instead of reporting a huge
+/// plausible-looking number. `None` where the function is
+/// undefined at or near `x`.
 pub fn second_derivative(expr: &str, x: f64) -> Option<f64> {
+    second_derivative_impl(expr, x, 1e-8)
+}
+
+/// Second derivative with a caller-chosen fallback
+/// acceptance for the best diagonal's estimated relative
+/// error. `find_inflections` bisects on the sign, which
+/// stays reliable (estimated error a tenth of the value)
+/// long after the value itself stops being reportable
+/// near the inflection, where f'' -> 0 against a fixed
+/// evaluation-noise floor.
+fn second_derivative_impl(expr: &str, x: f64, fallback_rel: f64) -> Option<f64> {
     if !x.is_finite() {
         return None;
     }
     let fx = f(expr, x)?;
-    let base = 1e-4 * x.abs().max(1.0);
-    let mut prev: Option<f64> = None;
-    for shrink in [1.0, 0.5, 0.25, 0.125] {
-        let h = base * shrink;
+    // Larger starting step than `derivative`: evaluation
+    // noise amplifies as 1/h^2 here, so the tableau needs
+    // more large-h rows to cancel truncation before the
+    // noise floor (exp(100x) at 0.01, proof33).
+    let base = x.abs().max(1.0) / 512.0;
+    // Romberg tableau previous row and diagonal, as in
+    // `derivative`: the central second difference has an
+    // h^2 error expansion, so the same 4^m - 1 factors
+    // cancel successive truncation terms.
+    let mut prev_row: Vec<f64> = Vec::new();
+    let mut prev_diagonal: Option<f64> = None;
+    // Best diagonal by estimated total error, for the
+    // rounding-noise floor where smaller steps only
+    // amplify f64 evaluation noise (eps*|f|/h^2).
+    let mut best: Option<(f64, f64)> = None; // (value, estimated relative error)
+    let mut prev_err: Option<f64> = None;
+    let mut err_increases = 0u32;
+    let mut prev_est: Option<f64> = None;
+    let mut growth_steps = 0u32;
+    for k in 0..=24u32 {
+        let h = base / (1u64 << k) as f64;
+        if x + h == x || x - h == x {
+            break;
+        }
+        let (Some(a), Some(b)) = (f(expr, x - h), f(expr, x + h)) else {
+            // Undefined at this step (domain boundary or
+            // overflow beside x): a smaller step may be
+            // defined. The tableau restarts.
+            prev_row.clear();
+            prev_diagonal = None;
+            best = None;
+            prev_err = None;
+            prev_est = None;
+            continue;
+        };
         // Scaled arithmetic: h*h overflows for |x| > ~1e154,
         // making every estimate finite/inf = 0, and successive
         // zeros agreed into a fabricated zero derivative.
-        let est = ScaledFloat::from_f64(f(expr, x + h)?)
+        let Some(est) = ScaledFloat::from_f64(b)
             .sub(ScaledFloat::from_f64(fx).mul_f64(2.0))
-            .add(ScaledFloat::from_f64(f(expr, x - h)?))
+            .add(ScaledFloat::from_f64(a))
             .div_f64(h)
             .div_f64(h)
-            .to_f64()?;
+            .to_f64()
+        else {
+            prev_row.clear();
+            prev_diagonal = None;
+            continue;
+        };
         if !est.is_finite() {
-            return None;
+            prev_row.clear();
+            prev_diagonal = None;
+            continue;
         }
-        if let Some(p) = prev {
-            // Agreement to 0.1% relative, with an absolute
-            // floor so a genuinely zero second derivative
-            // (x^4 at 0, estimates ~h^2) is accepted as ~0.
-            // The floor only applies while estimates shrink:
-            // a kink's estimates grow like 1/h however small
-            // the kink is scaled (1e-12*abs(x) at 0), and an
-            // absolute floor alone accepted those.
-            if (est - p).abs() <= 1e-3 * est.abs().max(p.abs())
-                || ((est - p).abs() <= 1e-6 && est.abs() <= p.abs())
-            {
-                return Some(est);
+        // Kink/jump signature: the raw estimate grows
+        // geometrically as h halves (1/h at a kink, 1/h^2
+        // at a jump) instead of settling. Three successive
+        // growth steps refuse outright, however small the
+        // kink is scaled.
+        if let Some(p) = prev_est {
+            if p != 0.0 && est.abs() >= 1.8 * p.abs() {
+                growth_steps += 1;
+                if growth_steps >= 3 {
+                    // Unless a diagonal already converged:
+                    // at tiny h the noise in a near-zero
+                    // second derivative also grows
+                    // geometrically, long after the best
+                    // diagonal was settled (proof33).
+                    return match best {
+                        Some((value, rel)) if rel <= fallback_rel => Some(value),
+                        _ => None,
+                    };
+                }
+            } else {
+                growth_steps = 0;
             }
         }
-        prev = Some(est);
+        prev_est = Some(est);
+        let mut row = vec![est];
+        let mut overflowed = false;
+        for m in 1..=prev_row.len() {
+            let denom = 4f64.powi(m as i32) - 1.0;
+            let value = ScaledFloat::from_f64(row[m - 1])
+                .add(
+                    ScaledFloat::from_f64(row[m - 1])
+                        .sub(ScaledFloat::from_f64(prev_row[m - 1]))
+                        .div_f64(denom),
+                )
+                .to_f64();
+            match value {
+                Some(v) => row.push(v),
+                None => {
+                    overflowed = true;
+                    break;
+                }
+            }
+        }
+        if overflowed {
+            prev_row.clear();
+            prev_diagonal = None;
+            continue;
+        }
+        let diagonal = *row.last().unwrap();
+        if let Some(prev_diag) = prev_diagonal {
+            let err = (diagonal - prev_diag).abs();
+            let denom = diagonal.abs().max(prev_diag.abs());
+            // Estimated total error: truncation from the
+            // successive-error ratio, plus evaluation
+            // noise amplified by 1/h^2. Selecting the
+            // diagonal by successive agreement alone
+            // picked a noise-dominated later diagonal for
+            // ln(x) at 0.001 (7.6e-12 relative off) over
+            // an earlier one 30x closer (proof33).
+            let ratio = match prev_err {
+                Some(pe) if pe > 0.0 => (err / pe).min(0.9),
+                _ => 0.5,
+            };
+            let f_scale = fx.abs().max(a.abs()).max(b.abs());
+            let noise = 2.0 * f64::EPSILON * f_scale / (h * h);
+            let estimated = err * ratio / (1.0 - ratio) + noise;
+            let rel_estimated = if denom > 0.0 {
+                estimated / denom
+            } else {
+                estimated
+            };
+            if best.is_none_or(|(_, best_rel)| rel_estimated < best_rel) {
+                best = Some((diagonal, rel_estimated));
+            }
+            if err == 0.0 || estimated <= 1e-13 * denom {
+                return Some(diagonal);
+            }
+            // Noise floor: successive-agreement error
+            // growing again means smaller steps only
+            // amplify evaluation noise; keep the best.
+            if prev_err.is_some_and(|pe| err > pe) {
+                err_increases += 1;
+                // Break at the noise floor only once the
+                // best diagonal is already acceptable:
+                // err fluctuates at noise level before
+                // that (sqrt(x) at 1), and smaller steps
+                // can still land on the exact value.
+                if err_increases >= 2 && best.is_some_and(|(_, rel)| rel <= fallback_rel.min(1e-10))
+                {
+                    break;
+                }
+            } else {
+                err_increases = 0;
+            }
+            prev_err = Some(err);
+        }
+        prev_diagonal = Some(diagonal);
+        prev_row = row;
     }
-    None
+    // Rounding-noise floor or step exhaustion: accept the
+    // best diagonal only if it demonstrably converged.
+    // Kinks/jumps/cusps never do.
+    match best {
+        Some((value, rel_estimated)) if rel_estimated <= fallback_rel => Some(value),
+        _ => None,
+    }
 }
 
 /// Tangent line at `x` as (slope, intercept), from
@@ -981,7 +1212,7 @@ pub fn arc_length(expr: &str, lo: f64, hi: f64) -> Option<f64> {
     if !coarse.is_finite() {
         return None;
     }
-    let mut budget = 100_000usize;
+    let mut budget = 400_000usize;
     arc_rec(
         expr,
         lo,
@@ -991,7 +1222,10 @@ pub fn arc_length(expr: &str, lo: f64, hi: f64) -> Option<f64> {
         40,
         // Relative to the coarse length, no absolute floor:
         // a 1e-12-scale arc needs 1e-12-scale tolerance, not
-        // acceptance of its first chord sum.
+        // acceptance of its first chord sum. The density
+        // bounds the chord-sum gap; the Richardson
+        // extrapolation in arc_rec then delivers far
+        // better than the gap on smooth arcs (proof33).
         1e-9 * coarse / (hi - lo),
         &mut budget,
     )
@@ -1030,8 +1264,19 @@ fn arc_rec(
     // first levels always split: a midpoint that happens
     // to land on the chord (sin over a full period) must
     // not accept the chord sum for the whole arc.
-    if depth == 0 || (depth <= 34 && refined - (b - a).hypot(fb - fa) <= tol * (b - a)) {
-        return Some(refined);
+    // Accepted segments report the Richardson extrapolation
+    // refined + (refined - chord)/3: chord error expands
+    // as c*w^3, so the two half-chords carry a quarter of
+    // the whole segment's error and the extrapolation
+    // cancels it. Reporting the refined sum itself read
+    // sin's arc 1.5e-10 relative low, and the tighter
+    // density that would fix that by subdivision alone
+    // exhausted the budget on sin(10x) (proof33). At a
+    // kink/jump the extrapolation overshoots by at most
+    // a third of the accepted gap, still density-bounded.
+    let chord = (b - a).hypot(fb - fa);
+    if depth == 0 || (depth <= 34 && refined - chord <= tol * (b - a)) {
+        return Some(refined + (refined - chord) / 3.0);
     }
     Some(
         arc_rec(expr, a, fa, m, fm, depth - 1, tol, budget)?
@@ -1055,7 +1300,7 @@ pub fn find_inflections(expr: &str, lo: f64, hi: f64) -> Vec<(f64, f64)> {
     }
     let step = hi / GRID as f64 - lo / GRID as f64;
     let seconds: Vec<Option<f64>> = (0..=GRID)
-        .map(|i| second_derivative(expr, grid_x(lo, hi, i, GRID)))
+        .map(|i| second_derivative_impl(expr, grid_x(lo, hi, i, GRID), 0.1))
         .collect();
     let mut out: Vec<(f64, f64)> = Vec::new();
     // Exact-zero grid points (x^3 at 0 on a symmetric range)
@@ -1086,9 +1331,15 @@ pub fn find_inflections(expr: &str, lo: f64, hi: f64) -> Vec<(f64, f64)> {
         let (mut a, mut b) = (grid_x(lo, hi, i, GRID), grid_x(lo, hi, i + 1, GRID));
         let mut fa = sa;
         let mut ok = true;
-        for _ in 0..60 {
+        for _ in 0..80 {
+            if b - a <= 4e-14 * (1.0 + a.abs().max(b.abs())) {
+                break;
+            }
             let m = lerp(a, b, 0.5);
-            match second_derivative(expr, m) {
+            if m <= a || m >= b {
+                break;
+            }
+            match second_derivative_impl(expr, m, 0.1) {
                 Some(sm) if sm != 0.0 => {
                     if (sm < 0.0) == (fa < 0.0) {
                         a = m;
@@ -1103,8 +1354,39 @@ pub fn find_inflections(expr: &str, lo: f64, hi: f64) -> Vec<(f64, f64)> {
                     break;
                 }
                 None => {
-                    ok = false;
-                    break;
+                    // Undefined second derivative at the
+                    // midpoint (noise floor beside the
+                    // inflection itself): probe the quarter
+                    // points and keep whichever sub-bracket
+                    // still brackets a sign change, instead
+                    // of discarding the candidate whole —
+                    // that emptied sin(10x)'s inflections
+                    // (proof33).
+                    let mut narrowed = false;
+                    for t in [0.25, 0.75] {
+                        let q = lerp(a, b, t);
+                        if let Some(sq) = second_derivative_impl(expr, q, 0.1) {
+                            if sq == 0.0 {
+                                a = q;
+                                b = q;
+                            } else if (sq < 0.0) == (fa < 0.0) {
+                                a = q;
+                                fa = sq;
+                            } else {
+                                b = q;
+                            }
+                            narrowed = true;
+                            break;
+                        }
+                    }
+                    if !narrowed {
+                        // Bracket already narrow: the
+                        // verification below decides.
+                        if b - a > step * 0.01 {
+                            ok = false;
+                        }
+                        break;
+                    }
                 }
             }
         }
@@ -1116,13 +1398,23 @@ pub fn find_inflections(expr: &str, lo: f64, hi: f64) -> Vec<(f64, f64)> {
         let delta = step * 0.25;
         let (Some(y), Some(sl), Some(sr)) = (
             f(expr, x),
-            second_derivative(expr, x - delta),
-            second_derivative(expr, x + delta),
+            second_derivative_impl(expr, x - delta, 0.1),
+            second_derivative_impl(expr, x + delta, 0.1),
         ) else {
             continue;
         };
         if sl == 0.0 || sr == 0.0 || (sl < 0.0) == (sr < 0.0) {
             continue;
+        }
+        // Pole guard: concavity also flips across a pole
+        // between grid points, but there the bisected
+        // point sits on the singularity and |y| dwarfs
+        // its delta-neighbours, unlike a genuine
+        // inflection of a resolved function.
+        if let (Some(yl), Some(yr)) = (f(expr, x - delta), f(expr, x + delta)) {
+            if y.abs() > 1e6 * yl.abs().max(yr.abs()) && y.abs() > 1.0 {
+                continue;
+            }
         }
         if out
             .last()
@@ -1500,7 +1792,10 @@ fn bisect_diff(a: &str, b: &str, mut lo: f64, mut hi: f64, dlo: f64, dhi: f64) -
         if dm.abs() > 100.0 * initial_scale {
             return None;
         }
-        if (hi - lo) < 1e-11 * (1.0 + mid.abs()) {
+        // Bracket to ~f64 resolution: stopping at 1e-11
+        // reported sin vs cos crossing 1.3e-12 away from
+        // pi/4 (proof33).
+        if (hi - lo) < 4e-14 * (1.0 + mid.abs()) {
             let ok = dm.abs()
                 <= (1e-7 * initial_scale).max(
                     1e-12
@@ -1577,6 +1872,15 @@ fn refine_tangent(
     // derivative does not bracket (kinks the central
     // difference cannot sign, domain edges, noise).
     let deriv = |x: f64| -> Option<f64> {
+        // The Romberg derivative of each curve where it
+        // resolves, else a fixed-step central difference
+        // of the gap: at a smooth touch each curve's own
+        // derivative is near its noise floor and returns
+        // None, while the gap's central difference still
+        // signs correctly.
+        if let (Some(da), Some(db)) = (derivative(a, x), derivative(b, x)) {
+            return Some(da - db);
+        }
         let h = 1e-6 * (1.0 + x.abs());
         Some((diff(a, b, x + h)? - diff(a, b, x - h)?) / (2.0 * h))
     };
@@ -1622,7 +1926,7 @@ fn refine_tangent(
 /// Intersections of every pair of visible, non-empty functions
 /// in `[lo, hi]`, sorted by x. Numeric only: sign changes of
 /// the difference on a 1000-cell grid, refined by bisection
-/// (x tolerance ~1e-11 relative), plus tangential touches
+/// (x tolerance ~4e-14 relative), plus tangential touches
 /// (same-sign local minima of `|f - g|`, ternary/derivative
 /// refined, accepted only at `|f - g| <= 1e-9` and
 /// `<= 1e-7` of the neighbouring magnitude; see
