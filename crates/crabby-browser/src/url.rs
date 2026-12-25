@@ -416,7 +416,9 @@ fn modifier_letter_ascii(c: char) -> Option<char> {
 /// the fullwidth range) to `.`, fullwidth ASCII
 /// (U+FF01..=U+FF5E) to ASCII, and the enclosed/script
 /// forms that map to plain ASCII alphanumerics (circled
-/// digits U+2460..=U+2473 and U+24EA, circled letters
+/// digits U+2460..=U+2473 and U+24EA, circled numbers
+/// 21..=50 at U+3251..=U+325F and U+32B1..=U+32BF,
+/// circled letters
 /// U+24B6..=U+24E9, squared capitals U+1F130..=U+1F149,
 /// superscript/subscript digits and the ASCII letters of
 /// that block), and the mathematical alphanumeric
@@ -491,6 +493,16 @@ fn decode_host_spelling(host: &str) -> Option<String> {
                 mapped.push_str(&(c as u32 - 0x2460 + 1).to_string());
             }
             '\u{24ea}' => mapped.push('0'),
+            // Circled numbers 21..=35 and 36..=50, in
+            // their two later blocks (the neighbours
+            // U+3250 partnership sign and U+32C0 month
+            // sign map to non-digits and stay unmapped).
+            '\u{3251}'..='\u{325f}' => {
+                mapped.push_str(&(c as u32 - 0x3251 + 21).to_string());
+            }
+            '\u{32b1}'..='\u{32bf}' => {
+                mapped.push_str(&(c as u32 - 0x32b1 + 36).to_string());
+            }
             // Circled capitals, circled smalls, squared capitals.
             '\u{24b6}'..='\u{24cf}' => {
                 mapped.push(char::from_u32(c as u32 - 0x24b6 + 'A' as u32).unwrap_or(c))
