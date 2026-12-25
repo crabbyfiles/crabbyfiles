@@ -5177,39 +5177,54 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 // stated uncompressed Compression, a
                 // stated YCbCr photometric with a
                 // stated YCbCrSubSampling [H, V],
-                // three stated samples and depths,
-                // and stated chunky planar
+                // at least three stated samples and
+                // depths, and stated chunky planar
                 // configuration, a strip holds
                 // ceil(width / H) units across by
                 // ceil(strip rows / V) unit rows, a
                 // unit stating H * V luma samples
                 // then one Cb and one Cr at their
-                // stated depths, the width and a
-                // short last strip padded to whole
-                // units. A RowsPerStrip stating
-                // neither whole unit rows nor a
-                // single strip, a fourth sample, and
-                // any side alone state as before;
-                // planar YCbCr states per plane
-                // below.
+                // stated depths; an extra sample
+                // past the three colour components
+                // is a sample of each pixel, not
+                // subsampled, so the unit also
+                // states H * V of each extra sample
+                // at its stated depth. The width
+                // and a short last strip are padded
+                // to whole units. A RowsPerStrip
+                // stating neither whole unit rows
+                // nor a single strip and any side
+                // alone state as before; planar
+                // YCbCr states per plane below.
                 if compression == Some(1)
                     && photometric == Some(6)
                     && planar == Some(1)
-                    && spp_value == Some(3)
+                    && spp_value.is_some_and(|spp| spp >= 3)
                 {
-                    if let (Some(width), Some(length), Some(rows), Some(bps), Some((h, v))) = (
+                    if let (
+                        Some(width),
+                        Some(length),
+                        Some(rows),
+                        Some(bps),
+                        Some(spp),
+                        Some((h, v)),
+                    ) = (
                         image_width,
                         image_length,
                         rows_per_strip,
                         &bps_values,
+                        spp_value,
                         ycbcr_subsampling,
                     ) {
-                        if bps.len() == 3
+                        if bps.len() == usize::from(spp)
                             && rows > 0
                             && (rows % u64::from(v) == 0 || rows >= length)
                             && counts.len() as u64 == length.div_ceil(rows)
                         {
-                            let unit_bits = u128::from(h) * u128::from(v) * u128::from(bps[0])
+                            let unit_bits = u128::from(h)
+                                * u128::from(v)
+                                * (u128::from(bps[0])
+                                    + bps[3..].iter().map(|v| u128::from(*v)).sum::<u128>())
                                 + u128::from(bps[1])
                                 + u128::from(bps[2]);
                             let unit_row_bytes =
@@ -5415,23 +5430,32 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 // units beside the same stated
                 // geometry: TileWidth / H units
                 // across by TileLength / V unit
-                // rows, edge tiles included. A
-                // fourth sample and any side alone
-                // state as before; planar YCbCr
+                // rows, edge tiles included, an
+                // extra sample stating H * V
+                // samples a unit like the luma, as
+                // strips state. Any side alone
+                // states as before; planar YCbCr
                 // states per plane below.
                 if compression == Some(1)
                     && photometric == Some(6)
                     && planar == Some(1)
-                    && spp_value == Some(3)
+                    && spp_value.is_some_and(|spp| spp >= 3)
                 {
-                    if let (Some(tile_w), Some(tile_l), Some(bps), Some((h, v))) =
-                        (tile_width, tile_length, &bps_values, ycbcr_subsampling)
-                    {
-                        if bps.len() == 3
+                    if let (Some(tile_w), Some(tile_l), Some(bps), Some(spp), Some((h, v))) = (
+                        tile_width,
+                        tile_length,
+                        &bps_values,
+                        spp_value,
+                        ycbcr_subsampling,
+                    ) {
+                        if bps.len() == usize::from(spp)
                             && tile_w % u64::from(h) == 0
                             && tile_l % u64::from(v) == 0
                         {
-                            let unit_bits = u128::from(h) * u128::from(v) * u128::from(bps[0])
+                            let unit_bits = u128::from(h)
+                                * u128::from(v)
+                                * (u128::from(bps[0])
+                                    + bps[3..].iter().map(|v| u128::from(*v)).sum::<u128>())
                                 + u128::from(bps[1])
                                 + u128::from(bps[2]);
                             let unit_row_bytes =
@@ -53775,10 +53799,11 @@ mod proof223b_tests {
         // the last strip holding only the rows that
         // remain (padded to whole units). Either
         // side alone (no stated compression,
-        // subsampling, or planar configuration),
-        // a fourth sample, and the exact counts
-        // state as before; planar YCbCr states
-        // per plane (proof336).
+        // subsampling, or planar configuration)
+        // and the exact counts state as before;
+        // planar YCbCr states per plane
+        // (proof336) and an extra sample states
+        // per pixel (proof338).
         let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
         let mut cases: Vec<(bool, bool, &str)> = Vec::new();
         let mut add = |value: &[u8], want: bool, label: &'static str| {
@@ -54117,8 +54142,8 @@ mod proof223b_tests {
                 Some(1),
                 2,
                 Some((2, 2)),
-                &[13],
-                "pin: fourth sample strip unpinned",
+                &[20],
+                "pin: fourth sample strip exact (proof338)",
             ),
         ];
         for (w, l, bps, comp, spp, planar, rows, sub, counts, label) in pins {
@@ -54311,10 +54336,11 @@ mod proof223b_tests {
         // data units beside the same stated
         // geometry: TileWidth / H units across by
         // TileLength / V unit rows, edge tiles
-        // included. Either side alone, a fourth
-        // sample, and the exact counts state as
-        // before; planar YCbCr states per plane
-        // (proof336).
+        // included. Either side alone and the
+        // exact counts state as before; planar
+        // YCbCr states per plane (proof336) and
+        // an extra sample states per pixel
+        // (proof338).
         let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
         let mut cases: Vec<(bool, bool, &str)> = Vec::new();
         let mut add = |value: &[u8], want: bool, label: &'static str| {
@@ -54602,8 +54628,8 @@ mod proof223b_tests {
                 4,
                 Some(1),
                 Some((2, 2)),
-                &[383],
-                "pin: fourth sample tile unpinned",
+                &[640],
+                "pin: fourth sample tile exact (proof338)",
             ),
         ];
         for (w, l, bps, comp, spp, planar, sub, counts, label) in pins {
@@ -56308,8 +56334,8 @@ mod proof223b_tests {
                 4,
                 Some(1),
                 Some((2, 2)),
-                &[100],
-                "pin: chunky extra sample tile unpinned",
+                &[640],
+                "pin: chunky extra sample tile exact (proof338)",
             ),
         ];
         for (w, l, bps, comp, spp, planar, sub, counts, label) in pins {
@@ -57047,7 +57073,7 @@ mod proof223b_tests {
                 4,
                 Some(1),
                 Some((1, 1)),
-                &[1280],
+                &[1024],
                 "pin: chunky 1x1 extra sample tile exact",
             ),
             (
@@ -57166,7 +57192,7 @@ mod proof223b_tests {
                 4,
                 Some(1),
                 Some((1, 1)),
-                &[1279],
+                &[1023],
                 "chunky 1x1 extra sample tile short",
             ),
             (
