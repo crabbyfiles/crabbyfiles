@@ -222,53 +222,186 @@ impl Default for MaintenancePolicy {
 // ---------------------------------------------------------------- exclusions
 
 /// Privacy exclusion matching over a root-relative label.
-/// Supported forms, deliberately small and auditable:
-/// - `name/` or `name` — any path component equal to `name`
-///   (case-insensitive), e.g. `.git`, `node_modules`.
-/// - `*.ext` — file-name suffix, e.g. `*.key`, `*.pem`.
-/// - `prefix/**` — everything under a directory prefix.
-/// - otherwise exact label match (case-insensitive).
-/// No other glob syntax: a pattern the user cannot predict
-/// is a privacy bug waiting to happen.
+/// Component-glob grammar, deliberately small and auditable:
+/// - A single-component pattern (`name`, `*.key`, `key*`,
+///   `a*b`) matches any path component it glob-matches
+///   (case-insensitive), so an excluded directory name or
+///   suffix prunes the whole subtree under it. A bare `*`
+///   is refused (it matches everything and is almost
+///   certainly a mistake); a bare `**` is the explicit
+///   match-everything form.
+/// - A multi-component pattern is anchored at the label
+///   root and matches a prefix of the label: everything
+///   under a matched directory is excluded. `*` inside a
+///   component matches any run of characters within that
+///   one component (`private/*`, `private/*.key`); a whole
+///   `**` component matches zero or more components
+///   (`**/*.key` at any depth, `*.key/**` a root-level key
+///   directory and its subtree, `private/**` the directory
+///   itself and everything under it).
+/// - `prefix/**` additionally matches at any depth (the
+///   prefix directory wherever it sits), preserving the
+///   long-standing form: `private/**` covers
+///   `home/private/notes.txt`.
+/// No other glob syntax (`?`, `[...]`, `{...}` are literal):
+/// a pattern the user cannot predict is a privacy bug
+/// waiting to happen. Callers checking a root itself (or
+/// entries under a root whose own path completes a
+/// multi-component pattern, e.g. root `.../private` with
+/// `private/*.key`) must supply root-context labels; see
+/// `index_executor`'s root-context matching.
 pub fn pattern_matches(pattern: &str, label: &str) -> bool {
-    let pattern = pattern.trim().trim_matches('/');
+    // Component grammar, not string grammar: redundant
+    // separators, `.` components and a trailing slash spell
+    // the same path, and a privacy exclusion must not be
+    // evaded by respelling it. `..` stays a real component
+    // (it changes where the path points). Case folding is
+    // full Unicode lowercase plus ß->ss, matching how the
+    // filesystems this guards fold names.
+    fn fold(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for c in s.chars() {
+            if matches!(c, 'ß' | 'ẞ') {
+                out.push_str("ss");
+            } else {
+                out.extend(c.to_lowercase());
+            }
+        }
+        out
+    }
+    fn components(s: &str) -> Vec<String> {
+        s.replace('\\', "/")
+            .split('/')
+            .filter(|c| !c.is_empty() && *c != ".")
+            .map(fold)
+            .collect()
+    }
+    /// `*` glob within one component (both sides folded).
+    fn component_matches(pattern: &str, component: &str) -> bool {
+        if !pattern.contains('*') {
+            return pattern == component;
+        }
+        // Classic two-pointer wildcard match over chars;
+        // linear-ish, no recursion, bounded by component
+        // length (labels and patterns are both capped by
+        // callers before this is reached in bulk).
+        let p: Vec<char> = pattern.chars().collect();
+        let c: Vec<char> = component.chars().collect();
+        let (mut pi, mut ci) = (0usize, 0usize);
+        let (mut star, mut retry) = (usize::MAX, 0usize);
+        while ci < c.len() {
+            if pi < p.len() && p[pi] == c[ci] {
+                pi += 1;
+                ci += 1;
+            } else if pi < p.len() && p[pi] == '*' {
+                star = pi;
+                retry = ci;
+                pi += 1;
+            } else if star != usize::MAX {
+                pi = star + 1;
+                retry += 1;
+                ci = retry;
+            } else {
+                return false;
+            }
+        }
+        while pi < p.len() && p[pi] == '*' {
+            pi += 1;
+        }
+        pi == p.len()
+    }
+    /// Anchored match of `pattern` against a prefix of
+    /// `label` (a matched ancestor excludes its subtree).
+    /// `**` consumes zero or more components. Memoised on
+    /// (pattern, label) indices so multiple `**` cannot
+    /// blow up combinatorially on a hostile pattern.
+    fn anchored_matches(pattern: &[String], label: &[String]) -> bool {
+        fn go(
+            pattern: &[String],
+            label: &[String],
+            pi: usize,
+            li: usize,
+            memo: &mut std::collections::HashMap<(usize, usize), bool>,
+        ) -> bool {
+            if pi == pattern.len() {
+                // Pattern matched a prefix: the label is
+                // the excluded path or under it.
+                return true;
+            }
+            if let Some(hit) = memo.get(&(pi, li)) {
+                return *hit;
+            }
+            let result = if pattern[pi] == "**" {
+                // Zero components, or consume one and stay.
+                go(pattern, label, pi + 1, li, memo)
+                    || (li < label.len() && go(pattern, label, pi, li + 1, memo))
+            } else {
+                li < label.len()
+                    && component_matches(&pattern[pi], &label[li])
+                    && go(pattern, label, pi + 1, li + 1, memo)
+            };
+            memo.insert((pi, li), result);
+            result
+        }
+        go(pattern, label, 0, 0, &mut Default::default())
+    }
+    let pattern = pattern.trim().replace('\\', "/");
+    let pattern = pattern.trim_matches('/');
     if pattern.is_empty() || label.is_empty() {
         return false;
     }
-    let label_norm = label.replace('\\', "/");
-    let label_lower = label_norm.to_ascii_lowercase();
-    let pattern_lower = pattern.to_ascii_lowercase();
-    if let Some(prefix) = pattern_lower.strip_suffix("/**") {
-        let prefix = prefix.trim_matches('/');
-        return label_lower == prefix
-            || label_lower.starts_with(&format!("{prefix}/"))
-            || label_lower.contains(&format!("/{prefix}/"));
+    let label_parts = components(label);
+    if label_parts.is_empty() {
+        return false;
     }
-    if let Some(suffix) = pattern_lower.strip_prefix('*') {
-        // "*.key" style only; a bare "*" matches everything
-        // and is almost certainly a mistake, so refuse it.
-        if suffix.is_empty() || !suffix.starts_with('.') {
+    let pattern_parts = components(pattern);
+    if pattern_parts.is_empty() {
+        return false;
+    }
+    if pattern_parts.len() == 1 {
+        let only = &pattern_parts[0];
+        if only == "*" {
             return false;
         }
-        let file_name = label_lower.rsplit('/').next().unwrap_or(&label_lower);
-        return file_name.ends_with(suffix) && file_name.len() > suffix.len();
+        if only == "**" {
+            return true;
+        }
+        // Any component: `*.key` covers the dotfile named
+        // `.key`, a `x.key` directory and everything under
+        // it, not only a final file name.
+        return label_parts.iter().any(|c| component_matches(only, c));
     }
-    if pattern_lower.contains('/') {
-        return label_lower == pattern_lower
-            || label_lower.starts_with(&format!("{pattern_lower}/"));
+    if anchored_matches(&pattern_parts, &label_parts) {
+        return true;
     }
-    label_lower
-        .split('/')
-        .any(|component| component == pattern_lower)
+    // Legacy any-depth form: `prefix/**` (literal prefix,
+    // no other glob) matches the prefix directory wherever
+    // it sits in the label.
+    if pattern_parts.last().is_some_and(|c| c == "**")
+        && pattern_parts[..pattern_parts.len() - 1]
+            .iter()
+            .all(|c| !c.contains('*'))
+    {
+        let prefix = &pattern_parts[..pattern_parts.len() - 1];
+        if !prefix.is_empty() {
+            return label_parts.windows(prefix.len()).any(|w| w == prefix);
+        }
+    }
+    false
 }
-
 /// First exclusion pattern covering `label`, if any.
-/// Patterns are capped and length-limited before matching.
+/// Every supplied pattern is honoured: silently dropping
+/// patterns past a count/length cap would leave the files
+/// they were meant to exclude indexed and searchable (a
+/// privacy leak, not a performance guard). Patterns are
+/// trusted local policy, so matching cost linear in the
+/// pattern count is the caller's own configuration choice;
+/// only absurdly long patterns (which cannot match any
+/// bounded label this crate produces) are skipped.
 pub fn exclusion_for<'a>(patterns: &'a [String], label: &str) -> Option<&'a str> {
     patterns
         .iter()
-        .take(MAX_PATTERNS)
-        .filter(|p| p.chars().count() <= MAX_PATTERN_CHARS)
+        .filter(|p| p.chars().count() <= 8192)
         .find(|p| pattern_matches(p, label))
         .map(|p| p.as_str())
 }
@@ -455,20 +588,29 @@ pub fn assess_index_health(
     };
     let mut penalty: i64 = 0;
     for root in roots.iter().take(MAX_ROOTS) {
-        health.total_indexed_files += root.indexed_files;
-        health.total_changed_files += root.changed_files;
-        health.total_error_files += root.error_files;
-        health.total_excluded_indexed_files += root.excluded_indexed_files;
+        health.total_indexed_files = health
+            .total_indexed_files
+            .saturating_add(root.indexed_files);
+        health.total_changed_files = health
+            .total_changed_files
+            .saturating_add(root.changed_files);
+        health.total_error_files = health.total_error_files.saturating_add(root.error_files);
+        health.total_excluded_indexed_files = health
+            .total_excluded_indexed_files
+            .saturating_add(root.excluded_indexed_files);
         let age = root.last_indexed_at.map(|at| now.saturating_sub(at));
         if root.last_indexed_at.is_none() {
             health.never_indexed_roots += 1;
         }
-        if staleness_permille(age, policy) >= 1000 {
+        if staleness_permille(age, policy) >= 1000 || age.is_some_and(|a| a < -300) {
             health.stale_roots += 1;
         }
         // Per-root penalty, capped so one bad root cannot
         // zero an otherwise healthy index on its own.
         let mut root_penalty = (staleness_permille(age, policy) / 40) as i64; // 0..=25
+        if age.is_some_and(|a| a < -300) {
+            root_penalty += 25; // far-future timestamp: untrusted
+        }
         root_penalty += (root.error_permille() / 20) as i64; // 0..=50
         if root.excluded_indexed_files > 0 {
             root_penalty += 15;
@@ -621,6 +763,17 @@ pub fn plan_index_maintenance(
                 ),
                 root.indexed_files.max(root.changed_files),
             )
+        } else if age.is_some_and(|a| a < -300) {
+            // Far-future last-indexed is untrusted (clock
+            // skew/hostile stats), never "fresh".
+            (
+                RootAction::Incremental,
+                format!(
+                    "last indexed {}s in the future; timestamp untrusted, refreshing",
+                    age.unwrap_or(0).saturating_neg()
+                ),
+                root.changed_files,
+            )
         } else if stale_pm >= 1000 || root.changed_files > 0 {
             (
                 RootAction::Incremental,
@@ -723,8 +876,8 @@ pub fn plan_index_maintenance(
         // Purges ignore the budget: privacy first, and a
         // purge is deletion, not indexing work.
         if plan.action == RootAction::PurgeExcluded {
-            planned_files += plan.estimated_files;
-            planned_ms += plan.estimated_ms;
+            planned_files = planned_files.saturating_add(plan.estimated_files);
+            planned_ms = planned_ms.saturating_add(plan.estimated_ms);
             continue;
         }
         let over_files =
@@ -750,8 +903,8 @@ pub fn plan_index_maintenance(
                 plan.label
             ));
         }
-        planned_files += plan.estimated_files;
-        planned_ms += plan.estimated_ms;
+        planned_files = planned_files.saturating_add(plan.estimated_files);
+        planned_ms = planned_ms.saturating_add(plan.estimated_ms);
     }
     // Re-sort after budget deferrals so actionable work
     // stays ahead of deferred work in the reported order.
@@ -983,5 +1136,131 @@ mod tests {
         let b = plan_index_maintenance(&roots, &conditions(), &MaintenancePolicy::default());
         assert_eq!(a, b);
         assert_eq!(a.roots.len(), MAX_ROOTS);
+    }
+}
+
+#[cfg(test)]
+mod proof82_tests {
+    use super::*;
+    #[test]
+    fn proof82_pattern_backslash_dotfile_future_and_overflow() {
+        // Windows-spelled patterns match like POSIX ones.
+        assert!(pattern_matches("home\\secret", "home/secret/file.txt"));
+        assert!(pattern_matches("private\\**", "private/notes.txt"));
+        // `*.key` covers the dotfile literally named `.key`.
+        assert!(pattern_matches("*.key", "certs/.key"));
+        assert!(!pattern_matches("*.key", "certs/key"));
+        // A last-indexed time far in the future is untrusted,
+        // never "fresh".
+        let mut future = RootState::new("future", RootKind::Documents);
+        future.indexed_files = 10;
+        future.last_indexed_at = Some(NOW + 86_400);
+        future.schema_version = 1;
+        let cond = MaintenanceConditions {
+            now: NOW,
+            ..MaintenanceConditions::default()
+        };
+        let plan = plan_index_maintenance(&[future], &cond, &MaintenancePolicy::default());
+        assert_ne!(plan.roots[0].action, RootAction::SkipFresh);
+        // Hostile counts saturate instead of overflowing.
+        let mut a = RootState::new("a", RootKind::Documents);
+        a.indexed_files = u64::MAX;
+        a.changed_files = u64::MAX;
+        a.error_files = u64::MAX;
+        a.excluded_indexed_files = u64::MAX;
+        let mut b = a.clone();
+        b.label = "b".into();
+        let health =
+            assess_index_health(&[a.clone(), b.clone()], &MaintenancePolicy::default(), NOW);
+        assert_eq!(health.total_indexed_files, u64::MAX);
+        let plan = plan_index_maintenance(&[a, b], &cond, &MaintenancePolicy::default());
+        assert_eq!(plan.planned_files, u64::MAX);
+    }
+    const NOW: i64 = 1_700_000_000;
+}
+
+#[cfg(test)]
+mod chief0025_lane5_tests {
+    use super::*;
+    #[test]
+    fn chief0025_pattern_component_grammar_privacy() {
+        // Privacy exclusions must not be evaded by spelling the
+        // same path with redundant separators / dot components,
+        // a trailing slash on the excluded directory itself, or
+        // non-ASCII case folding.
+        assert!(pattern_matches("*.key", "certs/x.key/"));
+        assert!(pattern_matches("*.key", "certs/x.key/."));
+        assert!(pattern_matches("private/**", "a/private"));
+        assert!(pattern_matches("private/**", "a/private/"));
+        assert!(pattern_matches("home/secret", "home//secret/id"));
+        assert!(pattern_matches("home/secret", "home/./secret/id"));
+        assert!(pattern_matches("home/secret", "./home/secret/id"));
+        assert!(pattern_matches("straße/**", "STRASSE/id"));
+        assert!(pattern_matches("strasse", "Straße/id"));
+        assert!(pattern_matches("geheim", "GEHEIM/id"));
+        // Anchoring / suffix exactness pins stay.
+        assert!(!pattern_matches("home/secret", "x/home/secret"));
+        assert!(!pattern_matches("*.key", "certs/x.key.bak"));
+        assert!(!pattern_matches("private/**", "privatex/id"));
+        assert!(!pattern_matches("private/**", "a/privatex"));
+        assert!(!pattern_matches("home/secret", "home/../secret/id"));
+    }
+}
+
+#[cfg(test)]
+mod search2_tests {
+    use super::*;
+    #[test]
+    fn exclusion_patterns_beyond_old_caps_still_enforced() {
+        // A privacy pattern past the old 128-pattern /
+        // 256-char caps must not be silently dropped.
+        let mut patterns: Vec<String> = (0..200).map(|i| format!("dir{i}")).collect();
+        patterns.push("*.key".into());
+        assert_eq!(exclusion_for(&patterns, "certs/server.key"), Some("*.key"));
+        let long = format!("{}/**", "a".repeat(300));
+        assert!(exclusion_for(&[long], &format!("{}/file", "a".repeat(300))).is_some());
+    }
+}
+
+#[cfg(test)]
+mod exclusion_glob_tests {
+    use super::*;
+
+    #[test]
+    fn component_globs_star_and_double_star() {
+        // `**/*.key`: key files/dirs at any depth, and
+        // everything under a key directory.
+        assert!(pattern_matches("**/*.key", "server.key"));
+        assert!(pattern_matches("**/*.key", "a/b/server.key"));
+        assert!(pattern_matches("**/*.key", "a/b.key/inner.txt"));
+        assert!(!pattern_matches("**/*.key", "a/server.key.bak"));
+        assert!(!pattern_matches("**/*.key", "a/key"));
+        // `*.key/**`: root-level key directory itself and
+        // its subtree; anchored, so a nested key dir is
+        // the `**/*.key` form's job, not this one's.
+        assert!(pattern_matches("*.key/**", "server.key"));
+        assert!(pattern_matches("*.key/**", "server.key/inner.txt"));
+        assert!(!pattern_matches("*.key/**", "a/server.key/inner.txt"));
+        assert!(!pattern_matches("*.key/**", "server.keyx/inner.txt"));
+        // `private/*`: exactly one component under private,
+        // plus everything below that component.
+        assert!(pattern_matches("private/*", "private/notes"));
+        assert!(pattern_matches("private/*", "private/notes/todo.txt"));
+        assert!(!pattern_matches("private/*", "private"));
+        assert!(!pattern_matches("private/*", "x/private/notes"));
+        assert!(!pattern_matches("private/*", "privateer/notes"));
+        // `*` inside a component, and mid-pattern `**`.
+        assert!(pattern_matches("private/*.key", "private/server.key"));
+        assert!(!pattern_matches("private/*.key", "private/server.txt"));
+        assert!(pattern_matches("a/**/secret", "a/secret"));
+        assert!(pattern_matches("a/**/secret", "a/b/c/secret/file"));
+        assert!(!pattern_matches("a/**/secret", "a/b/public/file"));
+        assert!(pattern_matches("backup-*", "x/backup-2024/f.txt"));
+        assert!(pattern_matches("**", "anything/at/all"));
+        // Anchoring pin: multi-component literal patterns
+        // do not float to any depth (root-context handling
+        // in the executor is what protects a root itself).
+        assert!(!pattern_matches("home/secret", "x/home/secret"));
+        assert!(pattern_matches("home/secret", "home/secret"));
     }
 }

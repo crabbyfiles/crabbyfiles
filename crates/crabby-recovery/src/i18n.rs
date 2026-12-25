@@ -12,12 +12,118 @@ pub enum Locale {
 
 impl Locale {
     pub fn parse(s: &str) -> Option<Locale> {
-        match s
-            .to_ascii_lowercase()
-            .split(['-', '_'])
-            .next()
-            .unwrap_or("")
-        {
+        // Well-formed shape only: lang[-_]region[.codeset]
+        // [@modifier], every part non-empty and in its
+        // charset. Splitting on the first separator accepted
+        // any trailing junk ("de-", "de@", "fr-<snowman>").
+        if s.is_empty() || s.len() > 64 || !s.is_ascii() {
+            return None;
+        }
+        let (rest, modifier) = match s.split_once('@') {
+            Some((r, m)) => (r, Some(m)),
+            None => (s, None),
+        };
+        if modifier.is_some_and(|m| {
+            m.is_empty()
+                || !m
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        }) {
+            return None;
+        }
+        let (base, codeset) = match rest.split_once('.') {
+            Some((r, c)) => (r, Some(c)),
+            None => (rest, None),
+        };
+        if codeset.is_some_and(|c| {
+            c.is_empty()
+                || !c
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        }) {
+            return None;
+        }
+        // Subtags after the language, BCP 47 order with POSIX
+        // "_" separators allowed: [script] [region] [variant...]
+        // [extension...] [x-private...]. A script subtag
+        // ("fr-Latn-FR", "de_Latn_DE") names the same language;
+        // treating "Latn" as a malformed region silently fell
+        // back to English. The glibc variant spelling
+        // ("en_US_POSIX", "ca_ES_valencia") is a variant here.
+        let mut subtags = base.split(['-', '_']);
+        let lang = subtags.next().unwrap_or("");
+        let rest: Vec<&str> = subtags.collect();
+        let alnum = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric());
+        let is_script = |t: &str| t.len() == 4 && t.bytes().all(|b| b.is_ascii_alphabetic());
+        let is_region = |t: &str| {
+            (t.len() == 2 && t.bytes().all(|b| b.is_ascii_alphabetic()))
+                || (t.len() == 3 && t.bytes().all(|b| b.is_ascii_digit()))
+        };
+        let is_variant = |t: &str| {
+            alnum(t)
+                && ((5..=8).contains(&t.len())
+                    || (t.len() == 4
+                        && t.as_bytes()[0].is_ascii_digit()
+                        && t[1..].bytes().all(|b| b.is_ascii_alphanumeric())))
+        };
+        let mut i = 0;
+        if rest.get(i).is_some_and(|t| is_script(t)) {
+            i += 1;
+        }
+        let mut region_seen = false;
+        if rest.get(i).is_some_and(|t| is_region(t)) {
+            region_seen = true;
+            i += 1;
+        }
+        // Variants: BCP 47 spellings, plus the short alphabetic
+        // glibc variant ("en_US_POSIX" is 5, "ca_ES_valencia" 8;
+        // a 2..=4 alpha tail after a region is the legacy form).
+        let mut seen_variant = false;
+        while let Some(t) = rest.get(i) {
+            let glibc_variant = region_seen
+                && (2..=8).contains(&t.len())
+                && t.bytes().all(|b| b.is_ascii_alphabetic());
+            if is_variant(t) || (glibc_variant && !seen_variant) {
+                seen_variant = true;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        // Extensions: a singleton (not "x") plus 2..=8-char
+        // subtags ("en-Latn-US-u-ca-gregory"); then optional
+        // private use ("x-..."). Anything else is trailing junk.
+        while let Some(t) = rest.get(i) {
+            if t.eq_ignore_ascii_case("x") {
+                i += 1;
+                let start = i;
+                while rest.get(i).is_some_and(|t| alnum(t) && t.len() <= 8) {
+                    i += 1;
+                }
+                if i == start {
+                    return None;
+                }
+                break;
+            }
+            if t.len() != 1 || !alnum(t) {
+                return None;
+            }
+            i += 1;
+            let start = i;
+            while rest
+                .get(i)
+                .is_some_and(|t| (2..=8).contains(&t.len()) && alnum(t))
+            {
+                i += 1;
+            }
+            if i == start {
+                return None;
+            }
+        }
+        if i != rest.len() {
+            return None;
+        }
+        match lang.to_ascii_lowercase().as_str() {
             "en" => Some(Locale::En),
             "fr" => Some(Locale::Fr),
             "de" => Some(Locale::De),
@@ -37,11 +143,14 @@ impl Locale {
         Self::from_vars(
             std::env::var("CRABBY_RECOVERY_LOCALE").ok().as_deref(),
             std::env::var("LC_ALL").ok().as_deref(),
+            std::env::var("LC_MESSAGES").ok().as_deref(),
             std::env::var("LANG").ok().as_deref(),
         )
     }
 
-    /// Precedence: explicit override, then LC_ALL, then LANG.
+    /// Precedence: explicit override, then LC_ALL, then
+    /// LC_MESSAGES (these are UI messages), then LANG — the
+    /// POSIX category order.
     /// A set-but-unparseable LC_ALL (C, POSIX, an unsupported
     /// language) decides English — POSIX locale precedence says
     /// it overrides LANG, so falling through would resurrect a
@@ -50,12 +159,13 @@ impl Locale {
     fn from_vars(
         override_: Option<&str>,
         lc_all: Option<&str>,
+        lc_messages: Option<&str>,
         lang: Option<&str>,
     ) -> Locale {
         if let Some(l) = override_.and_then(Locale::parse) {
             return l;
         }
-        for v in [lc_all, lang] {
+        for v in [lc_all, lc_messages, lang] {
             if let Some(v) = v.filter(|v| !v.trim().is_empty()) {
                 return Locale::parse(v).unwrap_or(Locale::En);
             }
@@ -211,20 +321,107 @@ mod tests {
         assert_ne!(tr(Locale::Fr, Key::Reset), tr(Locale::En, Key::Reset));
         // LC_ALL=C/POSIX overrides LANG instead of falling through.
         assert_eq!(
-            Locale::from_vars(None, Some("C.UTF-8"), Some("fr_FR.UTF-8")),
+            Locale::from_vars(
+                None,
+                Some("C.UTF-8"),
+                Some("fr_FR.UTF-8"),
+                Some("fr_FR.UTF-8")
+            ),
             Locale::En
         );
         assert_eq!(
-            Locale::from_vars(None, Some("de_DE.UTF-8"), Some("fr_FR.UTF-8")),
+            Locale::from_vars(None, Some("de_DE.UTF-8"), None, Some("fr_FR.UTF-8")),
             Locale::De
         );
         assert_eq!(
-            Locale::from_vars(Some("es"), Some("de_DE.UTF-8"), None),
+            Locale::from_vars(Some("es"), Some("de_DE.UTF-8"), None, None),
             Locale::Es
         );
         assert_eq!(
-            Locale::from_vars(Some("bogus"), None, Some("fr_FR.UTF-8")),
+            Locale::from_vars(Some("bogus"), None, None, Some("fr_FR.UTF-8")),
             Locale::Fr
         );
+        // LC_MESSAGES beats LANG; LC_ALL=C beats both.
+        assert_eq!(
+            Locale::from_vars(None, None, Some("fr_FR.UTF-8"), Some("de_DE.UTF-8")),
+            Locale::Fr
+        );
+        assert_eq!(
+            Locale::from_vars(None, Some("C"), Some("fr_FR.UTF-8"), None),
+            Locale::En
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof49_tests {
+    use super::*;
+
+    #[test]
+    fn proof49_locale_encoding_and_modifier_suffixes() {
+        assert_eq!(Locale::parse("fr@euro"), Some(Locale::Fr));
+        assert_eq!(Locale::parse("de.UTF-8"), Some(Locale::De));
+        assert_eq!(Locale::parse("es_ES.UTF-8@valencia"), Some(Locale::Es));
+        assert_eq!(Locale::parse("C.UTF-8"), None);
+        assert_eq!(Locale::parse("fr\tevil"), None);
+    }
+}
+
+#[cfg(test)]
+mod proof144_tests {
+    use super::*;
+
+    #[test]
+    fn proof144_locale_shape_not_trailing_junk() {
+        // Splitting on the first separator accepted any junk
+        // after it: "de-", "de@", "fr-<snowman>" all named a
+        // language. Only a well-formed locale shape does.
+        for bad in [
+            "de-",
+            "de_",
+            "de@",
+            "de.",
+            "de..UTF-8",
+            "fr-\u{2603}",
+            "es_ES@",
+            "de_DE.UTF-8@euro@x",
+            "de_DE.UTF-8@",
+            "fr_FR.UTF-8 ",
+            " fr_FR.UTF-8",
+        ] {
+            assert_eq!(Locale::parse(bad), None, "{bad:?}");
+        }
+        assert_eq!(Locale::parse("es_ES.UTF-8@valencia"), Some(Locale::Es));
+        assert_eq!(Locale::parse("de-DE"), Some(Locale::De));
+    }
+}
+
+#[cfg(test)]
+mod resume2_tests {
+    use super::*;
+
+    #[test]
+    fn script_subtag_locales_parse() {
+        // BCP 47 lang-script-region (and the POSIX "_" spelling)
+        // names the language; "Latn" is not a malformed region.
+        assert_eq!(Locale::parse("fr-Latn-FR"), Some(Locale::Fr));
+        assert_eq!(Locale::parse("de_Latn_DE.UTF-8"), Some(Locale::De));
+        assert_eq!(Locale::parse("es-Latn-419"), Some(Locale::Es));
+        assert_eq!(Locale::parse("en-Latn-US"), Some(Locale::En));
+        assert_eq!(Locale::parse("fr-Latn"), Some(Locale::Fr));
+        assert_eq!(Locale::parse("en-Latn-US-u-ca-gregory"), Some(Locale::En));
+        assert_eq!(Locale::parse("de-DE-1996"), Some(Locale::De));
+        assert_eq!(Locale::parse("en_US_POSIX"), Some(Locale::En));
+        for bad in [
+            "fr-Latn-FRA",
+            "fr--FR",
+            "fr-Latn-Latn",
+            "fr-TOOLONGSUBTAG",
+            "fr-abc",
+            "fr-Latn-FR-u",
+            "fr-Latn-FR-x",
+        ] {
+            assert_eq!(Locale::parse(bad), None, "{bad}");
+        }
     }
 }

@@ -45,7 +45,7 @@ use crate::orchestration::{
 };
 use crate::planning::{assess_job, last_success_from_history, CatchUpPolicy, DueState};
 use crate::{load_history, run_backup, BackupError, BackupJob, Result, Retention, Schedule};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -165,7 +165,8 @@ pub fn load_daemon_state(job: &BackupJob) -> Result<DaemonJobState> {
     // Bounded read: the size check must not come after reading
     // a hostile/runaway file whole into memory.
     let mut bytes = Vec::new();
-    match fs::File::open(&path) {
+    // Symlinked state would let an outside file reset backoff.
+    match crate::open_regular_no_follow(&path) {
         Ok(f) => {
             f.take(64 * 1024 + 1).read_to_end(&mut bytes)?;
         }
@@ -177,12 +178,17 @@ pub fn load_daemon_state(job: &BackupJob) -> Result<DaemonJobState> {
     }
     let text = String::from_utf8(bytes)
         .map_err(|_| BackupError::Invalid(format!("{} is not valid UTF-8", path.display())))?;
+    // Writer shape is exact: LF-terminated, no blank lines, no
+    // CR, no trailing space (proof79).
+    if !text.ends_with('\n') || text.contains('\r') {
+        return crate::invalid(format!("{}: not writer-shaped", path.display()));
+    }
     let mut state = DaemonJobState::default();
     let mut seen_header = false;
     let mut seen_keys: BTreeSet<&str> = BTreeSet::new();
     for line in text.lines() {
-        if line.is_empty() {
-            continue;
+        if line.is_empty() || line.ends_with(' ') {
+            return crate::invalid(format!("{}: bad line {line:?}", path.display()));
         }
         if !seen_header {
             if line != "crabby-backup-daemon-state v1" {
@@ -201,22 +207,26 @@ pub fn load_daemon_state(job: &BackupJob) -> Result<DaemonJobState> {
         }
         match key {
             "failures" => {
-                state.consecutive_failures = value.parse().map_err(|_| {
-                    BackupError::Invalid(format!("{}: bad failures", path.display()))
-                })?
+                state.consecutive_failures = crate::parse_canonical_u64(value)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| {
+                        BackupError::Invalid(format!("{}: bad failures", path.display()))
+                    })?
             }
             "last-failure" => {
-                state.last_failure_unix = Some(value.parse().map_err(|_| {
-                    BackupError::Invalid(format!("{}: bad last-failure", path.display()))
-                })?)
+                state.last_failure_unix =
+                    Some(crate::parse_canonical_u64(value).ok_or_else(|| {
+                        BackupError::Invalid(format!("{}: bad last-failure", path.display()))
+                    })?)
             }
             "next-retry" => {
-                state.next_retry_unix = Some(value.parse().map_err(|_| {
-                    BackupError::Invalid(format!("{}: bad next-retry", path.display()))
-                })?)
+                state.next_retry_unix =
+                    Some(crate::parse_canonical_u64(value).ok_or_else(|| {
+                        BackupError::Invalid(format!("{}: bad next-retry", path.display()))
+                    })?)
             }
             "error" => {
-                if value.chars().any(|c| c.is_control()) {
+                if value.chars().any(|c| c.is_control()) || crate::has_invisible_format(value) {
                     return crate::invalid(format!(
                         "{}: error contains a control character",
                         path.display()
@@ -227,8 +237,22 @@ pub fn load_daemon_state(job: &BackupJob) -> Result<DaemonJobState> {
             other => return crate::invalid(format!("{}: unknown key {other:?}", path.display())),
         }
     }
-    if !seen_header {
+    if !seen_header || !seen_keys.contains("failures") {
         return crate::invalid(format!("{}: empty state file", path.display()));
+    }
+    // Coherence: failure stamps exist only with failures, and
+    // a retry is never scheduled before the failure it follows.
+    if state.consecutive_failures == 0
+        && (state.last_failure_unix.is_some()
+            || state.next_retry_unix.is_some()
+            || !state.last_error.is_empty())
+    {
+        return crate::invalid(format!("{}: incoherent clean state", path.display()));
+    }
+    if let (Some(last), Some(next)) = (state.last_failure_unix, state.next_retry_unix) {
+        if next < last {
+            return crate::invalid(format!("{}: retry before failure", path.display()));
+        }
     }
     Ok(state)
 }
@@ -241,7 +265,7 @@ fn save_daemon_state(job: &BackupJob, state: &DaemonJobState) -> Result<()> {
     let error: String = state
         .last_error
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !crate::is_invisible_format_char(*c))
         .take(512)
         .collect();
     let mut text = format!(
@@ -365,7 +389,7 @@ fn classify(
 /// Run one due candidate: `run_backup` (which takes the
 /// per-job lock) plus backoff bookkeeping. A lock held by
 /// another run is not a failure and records no backoff.
-fn run_candidate(job: &BackupJob, now_unix: u64, state: &DaemonJobState) -> JobOutcome {
+pub(crate) fn run_candidate(job: &BackupJob, now_unix: u64, state: &DaemonJobState) -> JobOutcome {
     match run_backup(job, now_unix) {
         Ok(report) => {
             clear_daemon_state(job);
@@ -926,16 +950,25 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
     let mut current: Option<BackupJob> = None;
     let mut seen_destination = false;
     let mut seen_singletons: BTreeSet<&str> = BTreeSet::new();
+    // Membership sets, not rescans: a jobs file near the size
+    // cap with many jobs/sources/excludes must not parse in
+    // quadratic time. Output order is unchanged (the Vecs
+    // still record file order).
+    let mut seen_job_ids: HashSet<String> = HashSet::new();
+    let mut seen_sources: HashSet<String> = HashSet::new();
+    let mut seen_excludes: HashSet<String> = HashSet::new();
+    let mut seen_depends: HashSet<String> = HashSet::new();
     let finish = |jobs: &mut Vec<BackupJob>,
                   current: &mut Option<BackupJob>,
-                  seen_destination: bool|
+                  seen_destination: bool,
+                  seen_job_ids: &mut HashSet<String>|
      -> Result<()> {
         if let Some(job) = current.take() {
             if !seen_destination {
                 return crate::invalid(format!("job {:?} has no destination", job.id));
             }
             job.validate()?;
-            if jobs.iter().any(|j: &BackupJob| j.id == job.id) {
+            if !seen_job_ids.insert(job.id.clone()) {
                 return crate::invalid(format!("duplicate job id {:?}", job.id));
             }
             jobs.push(job);
@@ -955,9 +988,12 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
             crate::BackupError::Invalid(format!("jobs file line {}: {msg}", lineno + 1))
         };
         if key == "job" {
-            finish(&mut jobs, &mut current, seen_destination)?;
+            finish(&mut jobs, &mut current, seen_destination, &mut seen_job_ids)?;
             seen_destination = false;
             seen_singletons.clear();
+            seen_sources.clear();
+            seen_excludes.clear();
+            seen_depends.clear();
             if value.is_empty() || value.contains(char::is_whitespace) {
                 return Err(err("job id must be one slug"));
             }
@@ -990,10 +1026,18 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
             return Err(err(&format!("duplicate key {key:?}")));
         }
         match key {
-            "name" => job.name = value.to_string(),
+            "name" => {
+                if value.is_empty() || crate::has_invisible_format(value) {
+                    return Err(err("name is empty or holds format characters"));
+                }
+                job.name = value.to_string()
+            }
             "source" => {
                 if value.is_empty() {
                     return Err(err("source needs a path"));
+                }
+                if !seen_sources.insert(value.to_string()) {
+                    return Err(err("duplicate source path"));
                 }
                 job.sources.push(PathBuf::from(value));
             }
@@ -1016,10 +1060,13 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
                 let mut parts = value.split_whitespace();
                 let keep_last: usize = parts
                     .next()
-                    .and_then(|s| s.parse().ok())
-                    .ok_or_else(|| err("retention needs keep_last"))?;
+                    .and_then(crate::parse_canonical_u64)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or_else(|| err("retention needs canonical keep_last"))?;
                 let keep_days = match parts.next() {
-                    Some(s) => Some(s.parse().map_err(|_| err("bad keep_days"))?),
+                    Some(s) => {
+                        Some(crate::parse_canonical_u64(s).ok_or_else(|| err("bad keep_days"))?)
+                    }
                     None => None,
                 };
                 if parts.next().is_some() {
@@ -1034,6 +1081,9 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
                 if value.is_empty() {
                     return Err(err("exclude needs a pattern"));
                 }
+                if !seen_excludes.insert(value.to_string()) {
+                    return Err(err("duplicate exclude pattern"));
+                }
                 job.excludes.push(value.to_string());
             }
             "signing-key-file" => {
@@ -1046,11 +1096,15 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
                 };
             }
             "priority" => {
-                job.orchestration.priority = value.parse().map_err(|_| err("bad priority"))?;
+                job.orchestration.priority =
+                    crate::parse_canonical_i32(value).ok_or_else(|| err("bad priority"))?;
             }
             "depends" => {
                 if value.is_empty() || value.contains(char::is_whitespace) {
                     return Err(err("depends needs one job id"));
+                }
+                if !seen_depends.insert(value.to_string()) {
+                    return Err(err("duplicate depends entry"));
                 }
                 job.orchestration.depends_on.push(value.to_string());
             }
@@ -1064,27 +1118,33 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
                 };
             }
             "cpu-units" => {
-                job.orchestration.cpu_units = value.parse().map_err(|_| err("bad cpu-units"))?;
+                job.orchestration.cpu_units = crate::parse_canonical_u64(value)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| err("bad cpu-units"))?;
             }
             "io-units" => {
-                job.orchestration.io_units = value.parse().map_err(|_| err("bad io-units"))?;
+                job.orchestration.io_units = crate::parse_canonical_u64(value)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| err("bad io-units"))?;
             }
             "est-bytes" => {
-                job.orchestration.est_bytes = value.parse().map_err(|_| err("bad est-bytes"))?;
+                job.orchestration.est_bytes =
+                    crate::parse_canonical_u64(value).ok_or_else(|| err("bad est-bytes"))?;
             }
             "est-secs" => {
-                job.orchestration.est_secs = value.parse().map_err(|_| err("bad est-secs"))?;
+                job.orchestration.est_secs =
+                    crate::parse_canonical_u64(value).ok_or_else(|| err("bad est-secs"))?;
             }
             other => return Err(err(&format!("unknown key {other:?}"))),
         }
     }
-    finish(&mut jobs, &mut current, seen_destination)?;
+    finish(&mut jobs, &mut current, seen_destination, &mut seen_job_ids)?;
     // Dependencies must name jobs in the same file: a typo'd
     // prerequisite is a config error at load, not a job that
     // defers forever at tick time.
     for job in &jobs {
         for dep in &job.orchestration.depends_on {
-            if !jobs.iter().any(|j| &j.id == dep) {
+            if !seen_job_ids.contains(dep) {
                 return crate::invalid(format!("job {:?} depends on unknown job {dep:?}", job.id));
             }
         }
@@ -1093,9 +1153,24 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
 }
 
 fn parse_schedule(value: &str) -> std::result::Result<Schedule, ()> {
+    // Canonical HH:MM and canonical day numbers only: `1:5`,
+    // `+01:05` and `weekly 01` are second spellings of a
+    // schedule the writer never emits.
     let hm = |s: &str| -> std::result::Result<(u8, u8), ()> {
         let (h, m) = s.split_once(':').ok_or(())?;
+        if h.len() != 2
+            || m.len() != 2
+            || !h.bytes().all(|b| b.is_ascii_digit())
+            || !m.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(());
+        }
         Ok((h.parse().map_err(|_| ())?, m.parse().map_err(|_| ())?))
+    };
+    let day = |s: &str| -> std::result::Result<u8, ()> {
+        crate::parse_canonical_u64(s)
+            .and_then(|v| u8::try_from(v).ok())
+            .ok_or(())
     };
     let parts: Vec<&str> = value.split_whitespace().collect();
     let schedule = match parts.as_slice() {
@@ -1108,7 +1183,7 @@ fn parse_schedule(value: &str) -> std::result::Result<Schedule, ()> {
         ["weekly", d, t] => {
             let (hour, minute) = hm(t)?;
             Schedule::Weekly {
-                weekday: d.parse().map_err(|_| ())?,
+                weekday: day(d)?,
                 hour,
                 minute,
             }
@@ -1116,7 +1191,7 @@ fn parse_schedule(value: &str) -> std::result::Result<Schedule, ()> {
         ["monthly", d, t] => {
             let (hour, minute) = hm(t)?;
             Schedule::Monthly {
-                day: d.parse().map_err(|_| ())?,
+                day: day(d)?,
                 hour,
                 minute,
             }
@@ -1160,33 +1235,55 @@ pub fn load_jobs_file(path: &Path) -> Result<Vec<BackupJob>> {
 /// than a silently corrupted config.
 pub fn serialize_jobs_file(jobs: &[BackupJob]) -> Result<String> {
     fn clean(what: &str, value: &str) -> Result<()> {
-        if value.chars().any(|c| c.is_control()) {
+        if value.chars().any(|c| c.is_control()) || crate::has_invisible_format(value) {
             return crate::invalid(format!("{what} contains a control character"));
+        }
+        // The parser trims each line's value, so edge
+        // whitespace would silently change the value on the
+        // next load: refuse by name instead of writing a
+        // config that does not round-trip.
+        if value.starts_with(char::is_whitespace) || value.ends_with(char::is_whitespace) {
+            return crate::invalid(format!(
+                "{what} {value:?} has leading/trailing whitespace the jobs file cannot represent"
+            ));
         }
         Ok(())
     }
+    fn path_text(what: &str, path: &Path) -> Result<String> {
+        // display() lossy-converts non-UTF-8 paths: writing
+        // that would point the next load at a different
+        // (replacement-char) path. Refuse by name.
+        let Some(text) = path.to_str() else {
+            return crate::invalid(format!(
+                "{what} path {} is not valid UTF-8 and cannot round-trip through the jobs file",
+                path.display()
+            ));
+        };
+        clean(what, text)?;
+        Ok(text.to_string())
+    }
+    let known_ids: HashSet<&str> = jobs.iter().map(|j| j.id.as_str()).collect();
     for job in jobs {
         for dep in &job.orchestration.depends_on {
-            if !jobs.iter().any(|j| &j.id == dep) {
+            if !known_ids.contains(dep.as_str()) {
                 return crate::invalid(format!("job {:?} depends on unknown job {dep:?}", job.id));
             }
         }
     }
     let mut out = String::from("# Crabby Backup jobs (see crates/crabby-backup/README.md)\n");
-    for (i, job) in jobs.iter().enumerate() {
+    let mut seen_ids: HashSet<&str> = HashSet::new();
+    for job in jobs {
         job.validate()?;
-        if jobs[..i].iter().any(|j| j.id == job.id) {
+        if !seen_ids.insert(job.id.as_str()) {
             return crate::invalid(format!("duplicate job id {:?}", job.id));
         }
         clean("job name", &job.name)?;
         out.push_str(&format!("\njob {}\nname {}\n", job.id, job.name));
         for src in &job.sources {
-            let src = src.display().to_string();
-            clean("source path", &src)?;
+            let src = path_text("source", src)?;
             out.push_str(&format!("source {src}\n"));
         }
-        let dest = job.destination.display().to_string();
-        clean("destination path", &dest)?;
+        let dest = path_text("destination", &job.destination)?;
         out.push_str(&format!("destination {dest}\n"));
         let schedule = match job.schedule {
             Schedule::Manual => "manual".to_string(),
@@ -1214,8 +1311,7 @@ pub fn serialize_jobs_file(jobs: &[BackupJob]) -> Result<String> {
             out.push_str(&format!("exclude {pat}\n"));
         }
         if let Some(key) = &job.signing_key_file {
-            let key = key.display().to_string();
-            clean("signing key path", &key)?;
+            let key = path_text("signing key", key)?;
             out.push_str(&format!("signing-key-file {key}\n"));
         }
         let orch = &job.orchestration;
@@ -1243,6 +1339,15 @@ pub fn serialize_jobs_file(jobs: &[BackupJob]) -> Result<String> {
             }
         }
     }
+    // Enforce the load cap at write time too: a jobs file
+    // this build saves must be one it will load back, not a
+    // >cap file every later tick refuses.
+    if out.len() as u64 > MAX_JOBS_FILE_BYTES {
+        return crate::invalid(format!(
+            "serialized jobs file is {} bytes, larger than the {MAX_JOBS_FILE_BYTES}-byte limit; refusing to save a file that would not load",
+            out.len()
+        ));
+    }
     Ok(out)
 }
 
@@ -1251,6 +1356,26 @@ pub fn serialize_jobs_file(jobs: &[BackupJob]) -> Result<String> {
 /// new complete file, never a truncated one the daemon would
 /// refuse (or worse, half-read).
 pub fn save_jobs_file(path: &Path, jobs: &[BackupJob]) -> Result<()> {
+    // A symlinked jobs file is refused, not followed and not
+    // silently replaced by a regular file (rename would do
+    // the latter, leaving the link target stale while the
+    // operator believes it updated). Point --jobs at the
+    // real file, or replace the link deliberately.
+    match fs::symlink_metadata(path) {
+        Ok(md) if md.file_type().is_symlink() => {
+            return crate::invalid(format!(
+                "jobs file {} is a symlink; refusing to save through or replace it (save to its target directly)",
+                path.display()
+            ));
+        }
+        Ok(md) if !md.is_file() => {
+            return crate::invalid(format!(
+                "jobs file {} exists and is not a regular file; refusing to save over it",
+                path.display()
+            ));
+        }
+        _ => {}
+    }
     let text = serialize_jobs_file(jobs)?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -1300,7 +1425,10 @@ pub fn save_jobs_file(path: &Path, jobs: &[BackupJob]) -> Result<()> {
         Ok(()) => Ok(()),
         Err(e) => {
             // Windows rename does not replace an existing file.
-            if path.is_file() {
+            if fs::symlink_metadata(path)
+                .map(|md| md.is_file() && !md.file_type().is_symlink())
+                .unwrap_or(false)
+            {
                 let _ = fs::remove_file(path);
                 match fs::rename(&tmp, path) {
                     Ok(()) => Ok(()),
@@ -1599,6 +1727,51 @@ enabled false
         );
     }
 
+    #[test]
+    fn proof79_daemon_state_canonical_coherent_no_follow() {
+        let dir = temp_dir("proof79");
+        let job = BackupJob {
+            id: "j".into(),
+            name: "j".into(),
+            sources: vec![dir.join("src")],
+            destination: dir.join("dest"),
+            schedule: Schedule::Hourly,
+            retention: Retention::default(),
+            enabled: true,
+            excludes: Vec::new(),
+            orchestration: Default::default(),
+            signing_key_file: None,
+        };
+        fs::create_dir_all(job.job_dir()).unwrap();
+        let path = daemon_state_path(&job);
+        for bad in [
+            "crabby-backup-daemon-state v1\nfailures 00\n",
+            "crabby-backup-daemon-state v1\nfailures +1\n",
+            "crabby-backup-daemon-state v1\nfailures 0\nlast-failure 10\n",
+            "crabby-backup-daemon-state v1\nfailures 1\nnext-retry 5\nlast-failure 10\n",
+            "crabby-backup-daemon-state v1\nfailures 1\nerror boom\u{061c}\n",
+            "crabby-backup-daemon-state v1\n\nfailures 1\n",
+            "crabby-backup-daemon-state v1\r\nfailures 1\r\n",
+            "crabby-backup-daemon-state v1\nfailures 1 \n",
+            "crabby-backup-daemon-state v1\nfailures 1",
+        ] {
+            fs::write(&path, bad).unwrap();
+            assert!(load_daemon_state(&job).is_err(), "{bad:?}");
+        }
+        fs::write(&path, "crabby-backup-daemon-state v1\nfailures 1\nlast-failure 10\nnext-retry 20\nerror boom\n").unwrap();
+        assert_eq!(load_daemon_state(&job).unwrap().consecutive_failures, 1);
+        #[cfg(unix)]
+        {
+            let outside = dir.join("outside-state");
+            fs::write(&outside, "crabby-backup-daemon-state v1\nfailures 0\n").unwrap();
+            fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(&outside, &path).unwrap();
+            assert!(
+                load_daemon_state(&job).is_err(),
+                "symlinked daemon state followed"
+            );
+        }
+    }
     #[test]
     fn failure_backoff_persists_and_clears_on_success() {
         let dir = temp_dir("backoff");
@@ -2035,6 +2208,143 @@ enabled false
         }
         fs::write(daemon_state_path(&job), vec![b'x'; 64 * 1024 + 1]).unwrap();
         assert!(load_daemon_state(&job).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof54_jobs_canonical_numbers_schedule_and_duplicates() {
+        let ok = "job a\nsource /x\ndestination /y\n";
+        for bad in [
+            format!("{ok}retention 07\n"),
+            format!("{ok}retention +7\n"),
+            format!("{ok}priority +1\n"),
+            format!("{ok}priority 01\n"),
+            format!("{ok}cpu-units 01\n"),
+            format!("{ok}est-bytes +9\n"),
+            format!("{ok}schedule daily 1:5\n"),
+            format!("{ok}schedule daily +01:05\n"),
+            format!("{ok}schedule weekly 01 01:05\n"),
+            format!("{ok}schedule monthly +1 01:05\n"),
+            "job a\nsource /x\nsource /x\ndestination /y\n".to_string(),
+            "job a\nsource /x\ndestination /y\nexclude *.tmp\nexclude *.tmp\n".to_string(),
+            "job a\nsource /x\ndestination /y\ndepends a\ndepends a\n".to_string(),
+            format!("{ok}name bad\u{202e}name\n"),
+        ] {
+            assert!(parse_jobs_file(&bad).is_err(), "{bad:?}");
+        }
+        assert!(parse_jobs_file(&format!(
+            "{ok}schedule daily 01:05\nretention 7 30\npriority -1\n"
+        ))
+        .is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof100_tests {
+    use super::*;
+
+    #[test]
+    fn proof100_daemon_state_error_sanitizer_strips_format() {
+        // save_daemon_state filtered only is_control, so a
+        // format-spoofed error was written into a state file
+        // load_daemon_state then refused: false-ready save.
+        let dir =
+            std::env::temp_dir().join(format!("crabby-proof100-daemon-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let job = BackupJob::new("Docs", vec![dir.join("src")], dir.join("dst"));
+        let state = DaemonJobState {
+            consecutive_failures: 1,
+            last_failure_unix: Some(10),
+            next_retry_unix: Some(20),
+            last_error: "fail\u{202e}ed\u{e0100} now".into(),
+        };
+        save_daemon_state(&job, &state).unwrap();
+        let loaded = load_daemon_state(&job).unwrap();
+        assert_eq!(loaded.last_error, "failed now");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod backup3_daemon_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-backup3-daemon-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn job() -> BackupJob {
+        BackupJob::new(
+            "Docs",
+            vec![PathBuf::from("/home/user/Documents")],
+            PathBuf::from("/mnt/backup"),
+        )
+    }
+
+    #[test]
+    fn serialize_refuses_non_round_trippable_and_oversize() {
+        // Edge-whitespace path would be trimmed on reload.
+        let mut j = job();
+        j.sources = vec![PathBuf::from(" /home/user/Documents")];
+        let err = serialize_jobs_file(&[j]).unwrap_err();
+        assert!(err.to_string().contains("whitespace"), "{err}");
+        let mut j = job();
+        j.destination = PathBuf::from("/mnt/backup ");
+        assert!(serialize_jobs_file(&[j]).is_err());
+        // Oversize serialization refuses (save must not write
+        // a file load would refuse).
+        let many: Vec<BackupJob> = (0..2_000)
+            .map(|i| {
+                let mut j = job();
+                j.id = format!("job-{i}");
+                j.destination = PathBuf::from(format!("/mnt/{}", "x".repeat(3_000)));
+                j
+            })
+            .collect();
+        let err = serialize_jobs_file(&many).unwrap_err();
+        assert!(err.to_string().contains("larger than"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn serialize_refuses_non_utf8_path_by_name() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut j = job();
+        j.sources = vec![PathBuf::from(std::ffi::OsStr::from_bytes(
+            b"/home/user/\xff\xfe",
+        ))];
+        let err = serialize_jobs_file(&[j]).unwrap_err();
+        assert!(err.to_string().contains("not valid UTF-8"), "{err}");
+        assert!(err.to_string().contains("source"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_refuses_symlinked_jobs_file_and_leaves_target() {
+        let dir = temp_dir("symlink");
+        let target = dir.join("real-jobs.txt");
+        fs::write(&target, "# original\n").unwrap();
+        let link = dir.join("jobs.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = save_jobs_file(&link, &[job()]).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "# original\n");
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        // Saving to the real path still works and round-trips.
+        save_jobs_file(&target, &[job()]).unwrap();
+        assert_eq!(load_jobs_file(&target).unwrap().len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 }

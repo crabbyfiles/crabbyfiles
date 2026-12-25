@@ -7,7 +7,9 @@
 //!    stack ([`crabby_core::net::HttpClient`]). Plain HTTP is refused
 //!    except to loopback (local fixture / developer servers), and
 //!    every redirect hop is re-validated *before* it is followed, so
-//!    an HTTPS URL cannot be downgraded to plain HTTP off-loopback.
+//!    an HTTPS URL can never be downgraded to plain HTTP — not even
+//!    to loopback; plain-HTTP loopback hops are followed only when
+//!    the original URL was itself plain-HTTP loopback.
 //! 2. The manifest envelope carries an **Ed25519 signature** over its
 //!    canonical bytes, verified against a caller-pinned public key.
 //!    A compromised server/CDN cannot forge entries without the
@@ -38,8 +40,9 @@
 //! silently retried against another mirror), and typed
 //! retryable errors (429/503 with `Retry-After`, 5xx) so
 //! the scheduler, not a hidden retry loop, decides when to
-//! try again. Validators are dropped when a redirect
-//! changes host, so they never leak to another origin.
+//! try again. Validators are sanitized before they are sent
+//! and dropped when a redirect changes origin (scheme, host,
+//! or port), so they never leak to another origin.
 //!
 //! Install staging here means: verified bytes land in
 //! `<stage>/<app-id>/<version>/artifact.bin` with a marker, then
@@ -243,9 +246,12 @@ fn validate_mirrors(primary: &str, mirrors: &[String]) -> Result<Vec<String>> {
     }
     let mut out: Vec<String> = Vec::new();
     for mirror in mirrors {
-        let mirror = mirror.trim();
-        if mirror.is_empty() {
-            return invalid("manifest mirror URL must not be empty");
+        // Exact entries: a padded mirror is refused, not
+        // trim-repaired into a configured trust endpoint.
+        // (The env list grammar trims at its comma split.)
+        let mirror = mirror.as_str();
+        if mirror.is_empty() || mirror.trim() != mirror {
+            return invalid("manifest mirror URL must not be empty or padded");
         }
         require_secure_url(mirror)?;
         if mirror == primary || out.iter().any(|m| m == mirror) {
@@ -287,7 +293,10 @@ pub fn resolve_remote_config_with_mirrors(
         let mirrors = match env_mirrors.map(str::trim).filter(|m| !m.is_empty()) {
             Some(list) => validate_mirrors(
                 url,
-                &list.split(',').map(str::to_string).collect::<Vec<_>>(),
+                &list
+                    .split(',')
+                    .map(|m| m.trim().to_string())
+                    .collect::<Vec<_>>(),
             )?,
             None => Vec::new(),
         };
@@ -332,8 +341,13 @@ pub fn remote_config_from_env() -> Result<Option<RemoteConfig>> {
 }
 
 pub fn parse_pubkey_hex(hex: &str) -> Result<[u8; 32]> {
-    let bytes = hex_decode(hex.trim())
-        .ok_or_else(|| RemoteError::Invalid("public key is not hex".into()))?;
+    // Exact hex only: padded key material is refused, not
+    // trim-repaired (hex_decode itself trims, so guard here).
+    if hex.trim() != hex {
+        return invalid("public key is not hex");
+    }
+    let bytes =
+        hex_decode(hex).ok_or_else(|| RemoteError::Invalid("public key is not hex".into()))?;
     <[u8; 32]>::try_from(bytes.as_slice())
         .map_err(|_| RemoteError::Invalid("public key must be 32 bytes (64 hex chars)".into()))
 }
@@ -398,7 +412,12 @@ impl Validators {
     }
     fn sanitized(value: Option<&str>) -> Option<String> {
         let value = value?.trim();
-        if value.is_empty() || value.len() > 512 || value.chars().any(|c| c.is_control()) {
+        if value.is_empty()
+            || value.len() > 512
+            || value
+                .chars()
+                .any(|c| c.is_control() || crate::is_format_char(c))
+        {
             return None;
         }
         Some(value.to_string())
@@ -409,6 +428,46 @@ impl Validators {
             last_modified: Self::sanitized(last_modified),
         }
     }
+    /// Caller-supplied validators are untrusted header values
+    /// until sanitized: control/format-bearing or oversized
+    /// values are dropped, never sent verbatim.
+    fn sanitized_copy(&self) -> Self {
+        Self::from_headers(self.etag.as_deref(), self.last_modified.as_deref())
+    }
+}
+
+/// Origin identity for validator scoping: scheme, host
+/// (case-insensitive, trailing dot ignored), and port. A
+/// redirect that changes any of the three is a different
+/// origin and must not receive the previous origin's
+/// validators.
+fn origin_of(url: &Url) -> (String, String, u16) {
+    (
+        url.scheme.clone(),
+        url.host.trim_end_matches('.').to_ascii_lowercase(),
+        url.port,
+    )
+}
+
+/// Validate one redirect hop before it is followed. On top of
+/// [`require_secure_url`] for the target itself: HTTPS never
+/// downgrades to plain HTTP, not even to loopback, and a
+/// plain-HTTP (loopback) hop is allowed only when the
+/// *original* URL was plain-HTTP loopback — an HTTPS start,
+/// or an upgrade to HTTPS along the way, cannot come back
+/// down to HTTP.
+fn validate_redirect(original: &Url, current: &Url, next: &Url) -> Result<Url> {
+    let next = require_secure_url(&url_to_string(next))?;
+    if next.scheme == "http" {
+        let original_http_loopback = original.scheme == "http" && is_loopback_host(&original.host);
+        if current.scheme == "https" || !original_http_loopback {
+            return invalid(format!(
+                "refusing redirect downgrade from {} to plain http://{}",
+                current.scheme, next.host
+            ));
+        }
+    }
+    Ok(next)
 }
 
 /// Outcome of a conditional fetch: fresh bytes, or the
@@ -428,7 +487,13 @@ pub enum FetchOutcome {
 /// HTTP-date form returns `None` rather than guessing a
 /// clock conversion here.
 pub fn parse_retry_after(value: Option<&str>) -> Option<u64> {
-    let secs: u64 = value?.trim().parse().ok()?;
+    // Delta-seconds grammar is 1*DIGIT: no sign, no padding
+    // repair (`+60` / ` 60` are not a Retry-After value).
+    let value = value?;
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let secs: u64 = value.parse().ok()?;
     (secs <= 86_400).then_some(secs)
 }
 
@@ -457,9 +522,10 @@ pub fn fetch_bytes(client: &HttpClient, url: &str, max_bytes: u64) -> Result<Vec
 /// Conditional GET (Leap-18): sends `If-None-Match` /
 /// `If-Modified-Since` from `validators`, returns
 /// [`FetchOutcome::NotModified`] on 304, and captures the
-/// response validators either way. Validators are dropped
-/// when a redirect changes host, so one origin's ETag is
-/// never presented to another. Transient statuses become
+/// response validators either way. Validators are sanitized
+/// before sending and dropped when a redirect changes origin
+/// (scheme, host, or port), so one origin's ETag is never
+/// presented to another. Transient statuses become
 /// [`RemoteError::Retryable`]; no retry loop lives here.
 pub fn fetch_bytes_conditional(
     client: &HttpClient,
@@ -468,7 +534,10 @@ pub fn fetch_bytes_conditional(
     validators: &Validators,
 ) -> Result<FetchOutcome> {
     let mut current = require_secure_url(url)?;
-    let original_host = current.host.clone();
+    let original = current.clone();
+    // Never send caller-supplied validators verbatim: a
+    // control-bearing value would be header injection.
+    let validators = validators.sanitized_copy();
     let mut send_validators = !validators.is_empty();
     // Clone with redirects disabled; we follow them ourselves so a
     // downgrade hop is refused before any bytes are requested.
@@ -497,13 +566,19 @@ pub fn fetch_bytes_conditional(
             let next = current
                 .resolve(location)
                 .map_err(|e| RemoteError::Invalid(format!("bad redirect: {e}")))?;
-            // Validate the *next* hop before following it. This is
-            // the downgrade guard: https -> http off-loopback dies
-            // here, unfetched.
-            current = require_secure_url(&url_to_string(&next))?;
-            if current.host != original_host {
+            // Validate the *next* hop before following it. This
+            // is the downgrade guard: https -> http dies here,
+            // unfetched, even to loopback; http loopback hops
+            // need an http-loopback original.
+            let next = validate_redirect(&original, &current, &next)?;
+            if origin_of(&next) != origin_of(&current) {
+                // Scheme/host/port changed: the previous
+                // origin's validators stay behind, permanently
+                // for this fetch (a hop back does not revive
+                // them).
                 send_validators = false;
             }
+            current = next;
             continue;
         }
         if response.status == 304 {
@@ -650,9 +725,19 @@ fn marker_text(
 ) -> String {
     // Source is informational only; strip newlines so the marker
     // stays one-field-per-line parseable.
+    // Never persist URL query/fragment (signed-URL tokens)
+    // or userinfo in the world-readable-by-umask marker.
+    let source = source.split(['?', '#']).next().unwrap_or("");
+    let source = match source.split_once("://") {
+        Some((scheme, rest)) => match rest.split_once('@') {
+            Some((_, host)) => format!("{scheme}://{host}"),
+            None => source.to_string(),
+        },
+        None => source.to_string(),
+    };
     let source: String = source
         .chars()
-        .filter(|c| *c != '\n' && *c != '\r')
+        .filter(|c| !c.is_control() && !crate::is_format_char(*c))
         .collect();
     format!(
         "crabby-store-staged v1\napp: {app_id}\nversion: {}\nsha256: {sha256_hex}\nsize: {size}\nsource: {source}\n",
@@ -664,11 +749,16 @@ fn parse_marker(text: &str, header: &str) -> Result<(String, Version, String, u6
     // Same strictness as the library audit parser: exact header,
     // each field once, no unknown lines except source:, canonical
     // version/size/hash spellings, bounded size.
+    // Writer grammar only: LF endings, final LF present.
+    if !text.ends_with('\n') || text.contains('\r') {
+        return invalid("bad staged marker grammar");
+    }
     let mut lines = text.lines();
     if lines.next() != Some(header) {
         return invalid("bad staged marker header");
     }
-    let (mut app, mut version, mut sha, mut size) = (None, None, None, None);
+    let (mut app, mut version, mut sha, mut size, mut source_seen) =
+        (None, None, None, None, false);
     for line in lines {
         let slot = if let Some(v) = line.strip_prefix("app: ") {
             app.replace(v.to_string()).map(|_| ())
@@ -689,7 +779,16 @@ fn parse_marker(text: &str, header: &str) -> Result<(String, Version, String, u6
                 }
                 _ => return invalid("bad staged marker size"),
             }
-        } else if line.starts_with("source: ") {
+        } else if let Some(v) = line.strip_prefix("source: ") {
+            // Exactly one source line, control/format-free:
+            // a second source line is not writer grammar.
+            if source_seen
+                || v.chars()
+                    .any(|c| c.is_control() || crate::is_format_char(c))
+            {
+                return invalid("bad staged marker source");
+            }
+            source_seen = true;
             None
         } else {
             return invalid(format!("unknown staged marker line {line:?}"));
@@ -730,6 +829,17 @@ fn verify_bytes(entry: &ManifestEntry, bytes: &[u8]) -> Result<()> {
 fn verify_file(path: &Path, sha256_hex: &str, size: u64) -> Result<()> {
     // Streaming: a 512 MiB artifact must not be loaded whole
     // just to re-hash it (install does this three times).
+    // A symlinked artifact is refused even when its target
+    // hashes correctly: bytes reached through a planted link
+    // are not the store's staged/installed tree (the batch
+    // installer's verify_file already refuses them).
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return invalid(format!(
+            "artifact {} is not a regular file (symlinks refused)",
+            path.display()
+        ));
+    }
     let mut file = fs::File::open(path)?;
     let mut hasher = foundation::crypto::Sha256::new();
     let mut buf = [0u8; 64 * 1024];
@@ -776,9 +886,17 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     {
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
+        // If create_new fails the temp is not ours (e.g. it
+        // already exists); never delete another writer's file.
         let mut file = options.open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
+        let written = file.write_all(bytes).and_then(|()| file.sync_all());
+        // Close before cleanup so removal also works where an
+        // open handle blocks it.
+        drop(file);
+        if let Err(e) = written {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
     }
     #[cfg(unix)]
     {
@@ -792,7 +910,13 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         };
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
     }
-    fs::rename(&tmp, path)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        // No orphaned temp on the error path: a failed install
+        // must not leave a full artifact copy behind under a
+        // name nothing will ever clean up.
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     #[cfg(unix)]
     if let Some(parent) = path.parent() {
         if let Ok(dir) = fs::File::open(parent) {
@@ -802,12 +926,19 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Refuse when any existing component of `<root>/<app>/<version>`
-/// below the root is a symlink: staging/installing/uninstalling
-/// must never write or delete through a planted link into another
-/// directory. The root itself is the caller's chosen home.
+/// Refuse when the root itself or any existing component of
+/// `<root>/<app>/<version>` is a symlink: staging/installing/
+/// uninstalling must never write or delete through a planted
+/// link into another directory. Callers pass `<home>/stage` or
+/// `<home>/install` as the root, so the root is an ancestor
+/// component inside the store home, not the chosen home itself
+/// (the library audit refuses a symlinked root the same way).
 fn ensure_no_symlink_components(root: &Path, app_id: &str, version: &Version) -> Result<()> {
-    for dir in [root.join(app_id), root.join(app_id).join(&version.raw)] {
+    for dir in [
+        root.to_path_buf(),
+        root.join(app_id),
+        root.join(app_id).join(&version.raw),
+    ] {
         if let Ok(meta) = fs::symlink_metadata(&dir) {
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return invalid(format!(
@@ -840,6 +971,18 @@ fn existing_len(path: &Path) -> u64 {
     fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
+/// Refuse a zero-size or over-cap signed size before any
+/// transfer: fetching first would let a hostile/broken entry
+/// spend bandwidth and disk on bytes that can never stage.
+fn ensure_artifact_size(size_bytes: u64, what: &str) -> Result<()> {
+    if size_bytes == 0 || size_bytes > MAX_ARTIFACT_BYTES {
+        return invalid(format!(
+            "{what} size {size_bytes} is zero or over the {MAX_ARTIFACT_BYTES}-byte artifact cap; refusing before download"
+        ));
+    }
+    Ok(())
+}
+
 /// Refuse a yanked offered build before any transfer, staging,
 /// or install copy. The entry comes from a signature-verified
 /// manifest, so its `revoked:` lines are publisher-signed; a
@@ -867,6 +1010,18 @@ pub fn stage_artifact_bytes(
     ensure_not_revoked(entry)?;
     if entry.size_bytes > MAX_ARTIFACT_BYTES {
         return invalid(format!("artifact for {} exceeds size cap", entry.app_id));
+    }
+    // The source label lands verbatim in the staged marker,
+    // whose parser refuses control/format characters and
+    // which pending_staged reads under a size bound: refuse
+    // here rather than staging an install that can never be
+    // read back.
+    if source_label.chars().count() > crate::MAX_ARTIFACT_URL_CHARS
+        || source_label
+            .chars()
+            .any(|c| c.is_control() || crate::is_format_char(c))
+    {
+        return invalid("source label is not marker-safe");
     }
     verify_bytes(entry, bytes)?;
     ensure_no_symlink_components(stage_root, &entry.app_id, &entry.version)?;
@@ -907,12 +1062,34 @@ pub fn pending_staged(
     app_id: &str,
     version: &Version,
 ) -> Result<Option<StagedInstall>> {
+    // Same symlink discipline as stage/install/discard: a
+    // symlinked stage dir must not redirect the read outside
+    // the stage root.
+    ensure_no_symlink_components(stage_root, app_id, version)?;
     let dir = stage_dir_for(stage_root, app_id, version)?;
     let marker_path = dir.join("staged.txt");
-    if !marker_path.is_file() {
-        return Ok(None);
+    let marker_meta = match fs::symlink_metadata(&marker_path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if marker_meta.file_type().is_symlink() || !marker_meta.is_file() {
+        return invalid("staged marker is not a regular file (symlinks refused)");
     }
-    let text = fs::read_to_string(&marker_path)?;
+    // Bounded read: a planted multi-gigabyte marker must not
+    // be slurped whole before parse_marker can refuse it.
+    let text = {
+        use std::io::Read as _;
+        let mut buf = Vec::new();
+        fs::File::open(&marker_path)?
+            .take(64 * 1024 + 1)
+            .read_to_end(&mut buf)?;
+        if buf.len() > 64 * 1024 {
+            return invalid("staged marker is oversized; refusing");
+        }
+        String::from_utf8(buf)
+            .map_err(|_| RemoteError::Invalid("staged marker is not UTF-8".into()))?
+    };
     let (m_app, m_version, sha, size) = parse_marker(&text, "crabby-store-staged v1")?;
     if m_app != app_id || m_version != *version {
         return invalid("staged marker does not match requested app/version");
@@ -932,9 +1109,37 @@ pub fn pending_staged(
 pub fn discard_staged(stage_root: &Path, app_id: &str, version: &Version) -> Result<()> {
     ensure_no_symlink_components(stage_root, app_id, version)?;
     let dir = stage_dir_for(stage_root, app_id, version)?;
-    let _ = fs::remove_file(dir.join("artifact.bin"));
-    let _ = fs::remove_file(dir.join("staged.txt"));
-    Ok(())
+    // Propagate real removal failures (a staged artifact that
+    // could not be deleted is still on disk and the caller
+    // must know); only "already gone" is success. Both files
+    // are attempted even if the first removal fails.
+    let mut first_err: Option<RemoteError> = None;
+    for name in ["artifact.bin", "staged.txt"] {
+        match fs::remove_file(dir.join(name)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e.into());
+                }
+            }
+        }
+    }
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Read at most `max_len + 1` bytes, so an oversized file is
+/// detected by the caller's length check without ever being
+/// slurped whole.
+fn read_file_bounded(path: &Path, max_len: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(max_len.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// Move a verified staged artifact into the install root,
@@ -980,9 +1185,22 @@ pub fn install_staged(
             .single_copy_bytes()
             .saturating_add(existing_len(&dest)),
     )?;
-    let bytes = fs::read(&staged.staged_path)?;
-    // Re-verify the exact bytes being installed (TOCTOU guard).
-    verify_file(&staged.staged_path, &staged.sha256_hex, staged.size_bytes)?;
+    // Bounded read: pending_staged verified the size a moment
+    // ago, but a swap since then must not make install slurp
+    // an unbounded file. size+1 lets the length check below
+    // catch an oversized replacement.
+    let bytes = read_file_bounded(&staged.staged_path, staged.size_bytes)?;
+    // Verify the exact in-memory bytes being installed, not
+    // the path again: a swap between read and path-verify
+    // must not clobber the destination with unverified bytes.
+    if bytes.len() as u64 != staged.size_bytes
+        || hex_encode(&foundation::crypto::sha256(&bytes)) != staged.sha256_hex
+    {
+        return Err(RemoteError::HashMismatch {
+            expected: staged.sha256_hex.clone(),
+            actual: hex_encode(&foundation::crypto::sha256(&bytes)),
+        });
+    }
     write_atomic(&dest, &bytes)?;
     verify_file(&dest, &staged.sha256_hex, staged.size_bytes)?;
     write_atomic(
@@ -1023,6 +1241,7 @@ pub fn download_and_stage(
     progress: &mut dyn FnMut(DownloadProgress) -> bool,
 ) -> Result<StagedInstall> {
     ensure_not_revoked(entry)?;
+    ensure_artifact_size(entry.size_bytes, &format!("artifact for {}", entry.app_id))?;
     // Preflight before any transfer: peak is staged + installed
     // copies on the stage volume (shipped layout keeps both
     // under one home). Refusing here costs no bandwidth and
@@ -1067,7 +1286,24 @@ fn resolve_relative(base: &Path, rel: &str) -> Result<PathBuf> {
     {
         return invalid(format!("relative artifact path escapes base: {rel:?}"));
     }
-    Ok(base.join(rel_path))
+    // Component checks cannot see a symlink planted inside
+    // the base pointing out of it ("artifacts -> /elsewhere"
+    // or a linked file): canonicalize both sides and require
+    // containment, so a relative signed path can only ever
+    // name bytes under the distribution directory the caller
+    // chose. The hash check would catch wrong bytes, but the
+    // read itself must not leave the base.
+    let joined = base.join(rel_path);
+    let canonical_base =
+        fs::canonicalize(base).map_err(|e| RemoteError::Io(format!("{}: {e}", base.display())))?;
+    let canonical = fs::canonicalize(&joined)
+        .map_err(|e| RemoteError::Io(format!("{}: {e}", joined.display())))?;
+    if !canonical.starts_with(&canonical_base) {
+        return invalid(format!(
+            "relative artifact path escapes base through a symlink: {rel:?}"
+        ));
+    }
+    Ok(canonical)
 }
 
 fn read_file_with_progress(
@@ -1157,6 +1393,14 @@ pub fn download_delta_and_stage(
     progress: &mut dyn FnMut(DownloadProgress) -> bool,
 ) -> Result<StagedInstall> {
     ensure_not_revoked(entry)?;
+    // Both the reconstructed artifact and the delta file
+    // itself must be in bounds before any fetch: an over-cap
+    // delta size would otherwise set the download cap.
+    ensure_artifact_size(entry.size_bytes, &format!("artifact for {}", entry.app_id))?;
+    ensure_artifact_size(
+        delta_entry.size_bytes,
+        &format!("delta for {}", entry.app_id),
+    )?;
     // Refuse before any network traffic when the installed bytes
     // are not the base this delta was signed for.
     let base_sha = hex_encode(&foundation::crypto::sha256(base_bytes));
@@ -1298,6 +1542,29 @@ pub fn save_cached_validators(cache_dir: &Path, url: &str, validators: &Validato
             Err(e) => return Err(e.into()),
         }
     }
+    // Sidecar fields are single-line records: a newline in
+    // the URL or a validator would inject records bound to
+    // another URL. Refuse rather than write them.
+    let clean = |value: &str| {
+        !value.is_empty()
+            && value.len() <= 2048
+            && value.trim() == value
+            && !value
+                .chars()
+                .any(|c| c.is_control() || crate::is_format_char(c))
+    };
+    if !clean(url)
+        || validators
+            .etag
+            .as_deref()
+            .is_some_and(|v| Validators::sanitized(Some(v)).as_deref() != Some(v))
+        || validators
+            .last_modified
+            .as_deref()
+            .is_some_and(|v| Validators::sanitized(Some(v)).as_deref() != Some(v))
+    {
+        return invalid("validators carry control/format characters; refusing to persist");
+    }
     fs::create_dir_all(cache_dir)?;
     let mut text = format!("crabby-store-validators v1\nurl {url}\n");
     if let Some(etag) = &validators.etag {
@@ -1320,10 +1587,26 @@ pub fn save_cached_validators(cache_dir: &Path, url: &str, validators: &Validato
 /// unconditional fetch), never an error: validators are an
 /// optimisation, and the signature/gates decide trust.
 pub fn load_cached_validators(cache_dir: &Path, url: &str) -> Validators {
-    let Ok(text) = fs::read_to_string(cache_dir.join(VALIDATORS_FILE)) else {
+    let path = cache_dir.join(VALIDATORS_FILE);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Validators::default()
+        }
+        Ok(_) => {}
+        Err(_) => return Validators::default(),
+    }
+    let Ok(file) = fs::File::open(&path) else {
         return Validators::default();
     };
-    if text.len() > 16 * 1024 {
+    let mut buf = Vec::new();
+    if file.take(16 * 1024 + 1).read_to_end(&mut buf).is_err() || buf.len() > 16 * 1024 {
+        return Validators::default();
+    }
+    let Ok(text) = String::from_utf8(buf) else {
+        return Validators::default();
+    };
+    // Writer grammar only: LF endings, final LF present.
+    if !text.ends_with('\n') || text.contains('\r') {
         return Validators::default();
     }
     let mut lines = text.lines();
@@ -1332,14 +1615,31 @@ pub fn load_cached_validators(cache_dir: &Path, url: &str) -> Validators {
     }
     let mut stored_url: Option<String> = None;
     let mut validators = Validators::default();
+    let (mut seen_etag, mut seen_modified) = (false, false);
     for line in lines {
         let Some((key, value)) = line.split_once(' ') else {
             return Validators::default();
         };
+        // Duplicate keys refuse (empty), never last-wins — and
+        // a first invalid value does not leave the slot open
+        // for a duplicate. Values must already be in sanitized
+        // form; padded values are not trim-repaired.
         match key {
-            "url" => stored_url = Some(value.to_string()),
-            "etag" => validators.etag = Validators::sanitized(Some(value)),
-            "last-modified" => validators.last_modified = Validators::sanitized(Some(value)),
+            "url" if stored_url.is_none() => stored_url = Some(value.to_string()),
+            "etag" if !seen_etag => {
+                seen_etag = true;
+                match Validators::sanitized(Some(value)) {
+                    Some(clean) if clean == value => validators.etag = Some(clean),
+                    _ => return Validators::default(),
+                }
+            }
+            "last-modified" if !seen_modified => {
+                seen_modified = true;
+                match Validators::sanitized(Some(value)) {
+                    Some(clean) if clean == value => validators.last_modified = Some(clean),
+                    _ => return Validators::default(),
+                }
+            }
             _ => return Validators::default(),
         }
     }
@@ -2122,6 +2422,211 @@ mod tests {
     }
 
     #[test]
+    fn redirect_never_downgrades_https_and_origin_is_scheme_host_port() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        let https = u("https://example.invalid/manifest.txt");
+        // https -> http is refused even to loopback.
+        assert!(validate_redirect(&https, &https, &u("http://127.0.0.1/manifest.txt")).is_err());
+        assert!(validate_redirect(&https, &https, &u("http://localhost/manifest.txt")).is_err());
+        // https -> https and http-loopback -> https are fine.
+        assert!(validate_redirect(&https, &https, &u("https://mirror.invalid/m")).is_ok());
+        let http_loopback = u("http://127.0.0.1:8080/manifest.txt");
+        assert!(validate_redirect(
+            &http_loopback,
+            &http_loopback,
+            &u("https://example.invalid/m")
+        )
+        .is_ok());
+        // http loopback only because the original was http
+        // loopback; off-loopback http still dies.
+        assert!(validate_redirect(
+            &http_loopback,
+            &http_loopback,
+            &u("http://127.0.0.1:9090/m")
+        )
+        .is_ok());
+        assert!(validate_redirect(
+            &http_loopback,
+            &http_loopback,
+            &u("http://example.invalid/m")
+        )
+        .is_err());
+        // Upgraded to https mid-chain: no coming back down,
+        // even though the original was http loopback.
+        let upgraded = u("https://127.0.0.1/manifest.txt");
+        assert!(validate_redirect(&http_loopback, &upgraded, &u("http://127.0.0.1/m")).is_err());
+
+        // Origin identity is the whole tuple.
+        assert_eq!(
+            origin_of(&u("https://Example.Invalid/m")),
+            origin_of(&u("https://example.invalid./other"))
+        );
+        assert_ne!(
+            origin_of(&u("https://example.invalid/m")),
+            origin_of(&u("http://example.invalid/m"))
+        );
+        assert_ne!(
+            origin_of(&u("https://example.invalid/m")),
+            origin_of(&u("https://other.invalid/m"))
+        );
+        assert_ne!(
+            origin_of(&u("http://127.0.0.1:8080/m")),
+            origin_of(&u("http://127.0.0.1:9090/m"))
+        );
+    }
+
+    #[test]
+    fn validators_sanitized_and_dropped_on_origin_change() {
+        // Redirect to a different port (different origin): the
+        // second server must not see the first origin's
+        // validators.
+        let fx_a = header_fixture(1);
+        let fx_b = header_fixture(2);
+        fx_a.routes.lock().unwrap().push((
+            "/redir".into(),
+            302,
+            Vec::new(),
+            vec![("Location".into(), format!("{}/final", fx_b.base))],
+        ));
+        fx_b.routes
+            .lock()
+            .unwrap()
+            .push(("/final".into(), 200, b"final".to_vec(), Vec::new()));
+        fx_b.routes
+            .lock()
+            .unwrap()
+            .push(("/plain".into(), 200, b"plain".to_vec(), Vec::new()));
+        let validators = Validators {
+            etag: Some("\"v1\"".into()),
+            last_modified: Some("Wed, 21 Oct 2026 07:28:00 GMT".into()),
+        };
+        let client = HttpClient::default();
+        let outcome =
+            fetch_bytes_conditional(&client, &format!("{}/redir", fx_a.base), 1024, &validators)
+                .unwrap();
+        assert!(matches!(outcome, FetchOutcome::Body { .. }));
+        assert!(
+            fx_a.requests.lock().unwrap()[0].contains("If-None-Match: \"v1\""),
+            "{}",
+            fx_a.requests.lock().unwrap()[0]
+        );
+        let second = fx_b.requests.lock().unwrap()[0].clone();
+        assert!(!second.contains("If-None-Match"), "{second}");
+        assert!(!second.contains("If-Modified-Since"), "{second}");
+
+        // Control-bearing validators are dropped before
+        // sending, never injected as extra headers.
+        let evil = Validators {
+            etag: Some("x\r\nInjected: 1".into()),
+            last_modified: Some("y\nInjected: 2".into()),
+        };
+        let outcome =
+            fetch_bytes_conditional(&client, &format!("{}/plain", fx_b.base), 1024, &evil).unwrap();
+        assert!(matches!(outcome, FetchOutcome::Body { .. }));
+        let request = fx_b.requests.lock().unwrap()[1].clone();
+        assert!(!request.contains("If-None-Match"), "{request}");
+        assert!(!request.contains("Injected"), "{request}");
+    }
+
+    #[test]
+    fn zero_and_oversize_sizes_refused_before_any_fetch() {
+        // Zero requests are served: any fetch would hang/fail
+        // differently, and hits must stay empty.
+        let fx = fixture(0);
+        let client = HttpClient::default();
+        let dir = temp_dir("size-gate");
+        for size in [0, MAX_ARTIFACT_BYTES + 1] {
+            let mut entry = entry_for(format!("{}/a.bin", fx.base), b"artifact");
+            entry.size_bytes = size;
+            let mut progress_calls = 0;
+            let err = download_and_stage(&client, &entry, &dir.join("stage"), None, &mut |_| {
+                progress_calls += 1;
+                true
+            })
+            .unwrap_err();
+            assert!(matches!(err, RemoteError::Invalid(_)), "{err}");
+            assert_eq!(progress_calls, 0);
+        }
+        // Delta path: over-cap/zero delta size, and over-cap
+        // target size, likewise refuse before fetching.
+        let base = b"installed-artifact";
+        let entry = entry_for(format!("{}/full.bin", fx.base), b"target-artifact");
+        for (entry_size, delta_size) in [
+            (entry.size_bytes, 0),
+            (entry.size_bytes, MAX_ARTIFACT_BYTES + 1),
+            (MAX_ARTIFACT_BYTES + 1, 16),
+            (0, 16),
+        ] {
+            let mut entry = entry.clone();
+            entry.size_bytes = entry_size;
+            let delta_entry = DeltaEntry {
+                from_version: Version::parse("0.1.3").unwrap(),
+                from_sha256_hex: hex_encode(&foundation::crypto::sha256(base)),
+                size_bytes: delta_size,
+                sha256_hex: "a".repeat(64),
+                url: format!("{}/update.crabdlt", fx.base),
+            };
+            let mut progress_calls = 0;
+            let err = download_delta_and_stage(
+                &client,
+                &entry,
+                &delta_entry,
+                base,
+                &dir.join("stage"),
+                None,
+                &mut |_| {
+                    progress_calls += 1;
+                    true
+                },
+            )
+            .unwrap_err();
+            assert!(matches!(err, RemoteError::Invalid(_)), "{err}");
+            assert_eq!(progress_calls, 0);
+        }
+        assert!(fx.hits.lock().unwrap().is_empty(), "nothing was fetched");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_cleans_temp_and_discard_propagates_errors() {
+        let dir = temp_dir("atomic-discard");
+        // Rename onto an existing directory fails; the temp
+        // file must not be left behind.
+        let dest = dir.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        assert!(write_atomic(&dest, b"bytes").is_err());
+        let names: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["dest".to_string()], "temp cleaned up");
+
+        // Bounded read returns at most limit+1 bytes.
+        let file = dir.join("file.bin");
+        fs::write(&file, b"0123456789").unwrap();
+        assert_eq!(read_file_bounded(&file, 4).unwrap().len(), 5);
+        assert_eq!(read_file_bounded(&file, 10).unwrap().len(), 10);
+
+        // Discard: a removal failure propagates (artifact.bin
+        // replaced by a directory), the other file is still
+        // attempted, and already-gone is success.
+        let entry = entry_for("artifacts/a.bin".into(), b"artifact");
+        let stage = dir.join("stage");
+        let staged = stage_artifact_bytes(&entry, b"artifact", &stage, "test").unwrap();
+        fs::remove_file(&staged.staged_path).unwrap();
+        fs::create_dir_all(&staged.staged_path).unwrap();
+        assert!(discard_staged(&stage, &entry.app_id, &entry.version).is_err());
+        assert!(
+            !staged.stage_dir.join("staged.txt").exists(),
+            "marker removal still attempted"
+        );
+        fs::remove_dir_all(&staged.staged_path).unwrap();
+        discard_staged(&stage, &entry.app_id, &entry.version).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn https_url_to_plain_server_fails_tls_not_downgraded() {
         let fx = fixture(1);
         let https = fx.base.replacen("http://", "https://", 1);
@@ -2346,6 +2851,14 @@ mod tests {
         assert!(parse_marker(&dup, "crabby-store-staged v1").is_err());
         let unknown = format!("{good}evil: 1\n");
         assert!(parse_marker(&unknown, "crabby-store-staged v1").is_err());
+        // Proof152: writer grammar only — one source line, LF
+        // endings, final LF, no format-spoofed source.
+        let dup_source = format!("{good}source: other\n");
+        assert!(parse_marker(&dup_source, "crabby-store-staged v1").is_err());
+        assert!(parse_marker(&good.replace('\n', "\r\n"), "crabby-store-staged v1").is_err());
+        assert!(parse_marker(good.trim_end_matches('\n'), "crabby-store-staged v1").is_err());
+        let spoof = good.replace("source: test", "source: te\u{200b}st");
+        assert!(parse_marker(&spoof, "crabby-store-staged v1").is_err());
     }
 
     /// Header-aware loopback fixture (Leap-18): routes carry
@@ -2492,6 +3005,46 @@ mod tests {
         save_cached_validators(&dir, &url, &Validators::default()).unwrap();
         assert!(load_cached_validators(&dir, &url).is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof51_validators_injection_and_pending_staged_symlink_refuse() {
+        let dir = temp_dir("validators51");
+        let url = "https://example.invalid/manifest.txt";
+        // A newline in a validator must not inject sidecar
+        // records bound to another URL.
+        let evil = Validators {
+            etag: Some("x\nurl https://other.invalid/m\netag \"evil\"".into()),
+            last_modified: None,
+        };
+        assert!(save_cached_validators(&dir, url, &evil).is_err());
+        assert!(load_cached_validators(&dir, "https://other.invalid/m").is_empty());
+        // Duplicate keys in a hand-written sidecar refuse
+        // (empty validators), never last-wins.
+        fs::write(
+            dir.join(VALIDATORS_FILE),
+            format!("crabby-store-validators v1\nurl {url}\netag \"a\"\netag \"b\"\n"),
+        )
+        .unwrap();
+        assert!(load_cached_validators(&dir, url).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+
+        // pending_staged must not follow a symlinked stage dir.
+        #[cfg(unix)]
+        {
+            let root = temp_dir("pending51");
+            let stage = root.join("stage");
+            let entry = entry_for("artifacts/a.bin".into(), b"artifact");
+            let staged = stage_artifact_bytes(&entry, b"artifact", &stage, "test").unwrap();
+            assert!(pending_staged(&stage, &entry.app_id, &entry.version)
+                .unwrap()
+                .is_some());
+            let outside = root.join("outside");
+            fs::rename(&staged.stage_dir, &outside).unwrap();
+            std::os::unix::fs::symlink(&outside, &staged.stage_dir).unwrap();
+            assert!(pending_staged(&stage, &entry.app_id, &entry.version).is_err());
+            let _ = fs::remove_dir_all(&root);
+        }
     }
 
     #[test]
@@ -2645,6 +3198,88 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(cfg.mirror_urls.len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof56_ancestor_root_symlink_refused() {
+        // The stage/install root itself (home/stage, home/install)
+        // is an ancestor component inside the store home: a
+        // planted symlink there must not redirect writes,
+        // reads, discards, or uninstalls outside.
+        let root = temp_dir("ancestor56");
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let stage_link = root.join("stage");
+        std::os::unix::fs::symlink(&outside, &stage_link).unwrap();
+        let entry = entry_for("artifacts/a.bin".into(), b"artifact");
+        assert!(stage_artifact_bytes(&entry, b"artifact", &stage_link, "test").is_err());
+        assert!(pending_staged(&stage_link, &entry.app_id, &entry.version).is_err());
+        assert!(discard_staged(&stage_link, &entry.app_id, &entry.version).is_err());
+        assert!(!outside.join(&entry.app_id).exists());
+
+        let victim = outside.join(&entry.app_id).join(&entry.version.raw);
+        fs::create_dir_all(&victim).unwrap();
+        fs::write(victim.join("artifact.bin"), "outside").unwrap();
+        fs::write(victim.join("installed.txt"), "marker").unwrap();
+        let install_link = root.join("install");
+        std::os::unix::fs::symlink(&outside, &install_link).unwrap();
+        assert!(uninstall_artifact(&install_link, &entry.app_id, &entry.version).is_err());
+        assert!(victim.join("artifact.bin").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_artifact_symlink_escape_and_marker_symlink_refused() {
+        let dir = temp_dir("symlink-escape");
+        let base = dir.join("dist");
+        let outside = dir.join("outside");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let artifact = b"artifact-bytes";
+        fs::write(outside.join("app.zip"), artifact).unwrap();
+        // A linked file and a linked directory inside the
+        // distribution base must not let a relative signed
+        // path read outside it.
+        std::os::unix::fs::symlink(outside.join("app.zip"), base.join("app.zip")).unwrap();
+        assert!(resolve_relative(&base, "app.zip").is_err());
+        std::os::unix::fs::symlink(&outside, base.join("linked")).unwrap();
+        assert!(resolve_relative(&base, "linked/app.zip").is_err());
+        // A real file inside the base still resolves.
+        fs::write(base.join("real.zip"), artifact).unwrap();
+        assert!(resolve_relative(&base, "real.zip").is_ok());
+
+        // Staged marker/artifact symlinks refuse in
+        // pending_staged even when the target is genuine.
+        let entry = entry_for("real.zip".into(), artifact);
+        let stage_root = dir.join("stage");
+        let staged = stage_artifact_bytes(&entry, artifact, &stage_root, "real.zip").unwrap();
+        assert!(pending_staged(&stage_root, &entry.app_id, &entry.version)
+            .unwrap()
+            .is_some());
+        let marker = staged.stage_dir.join("staged.txt");
+        let marker_copy = dir.join("marker-copy.txt");
+        fs::copy(&marker, &marker_copy).unwrap();
+        fs::remove_file(&marker).unwrap();
+        std::os::unix::fs::symlink(&marker_copy, &marker).unwrap();
+        assert!(pending_staged(&stage_root, &entry.app_id, &entry.version).is_err());
+        fs::remove_file(&marker).unwrap();
+        fs::copy(&marker_copy, &marker).unwrap();
+        let artifact_copy = dir.join("artifact-copy.bin");
+        fs::copy(&staged.staged_path, &artifact_copy).unwrap();
+        fs::remove_file(&staged.staged_path).unwrap();
+        std::os::unix::fs::symlink(&artifact_copy, &staged.staged_path).unwrap();
+        assert!(pending_staged(&stage_root, &entry.app_id, &entry.version).is_err());
+
+        // A marker-unsafe source label refuses before staging
+        // instead of writing a marker pending_staged rejects.
+        assert!(
+            stage_artifact_bytes(&entry, artifact, &dir.join("stage2"), "bad\u{200b}label")
+                .is_err()
+        );
+        assert!(!dir.join("stage2").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -511,7 +511,9 @@ impl TileLayout {
     /// panel. A file with a valid header and at least one known
     /// tile is honoured as written.
     pub fn from_text(text: &str) -> TileLayout {
-        let mut lines = text.lines().take(MAX_VISIBLE_TILES + 64);
+        // Scan past junk lines (proof25): a junk prefix must
+        // not hide the real tiles. Still bounded.
+        let mut lines = text.lines().take(4096);
         if lines.next() != Some(LAYOUT_HEADER) {
             return TileLayout::default();
         }
@@ -575,12 +577,13 @@ impl TileLayout {
     }
 
     pub fn load_from(path: &Path) -> TileLayout {
-        // Bounded read: the file is tiny by construction.
-        match std::fs::read(path) {
-            Ok(bytes) if bytes.len() <= 4096 => {
-                TileLayout::from_text(&String::from_utf8_lossy(&bytes))
-            }
-            _ => TileLayout::default(),
+        // Bounded read enforced while reading (the file is
+        // tiny by construction), not after slurping it whole.
+        let text = crate::core::read_text_bounded(path, 4096);
+        if text.is_empty() {
+            TileLayout::default()
+        } else {
+            TileLayout::from_text(&text)
         }
     }
 }
@@ -595,7 +598,7 @@ pub fn grid_shape(count: usize, width_px: u32) -> (usize, usize) {
     if count == 0 {
         return (0, 0);
     }
-    let cols = ((width_px + 8) / 120).clamp(2, 6) as usize;
+    let cols = (width_px.saturating_add(8) / 120).clamp(2, 6) as usize;
     let cols = cols.min(count);
     (cols, count.div_ceil(cols))
 }
@@ -635,7 +638,9 @@ impl SliderKind {
     pub fn pct(self, s: &Settings) -> u8 {
         match self {
             SliderKind::Volume => s.volume_pct.min(100),
-            SliderKind::Brightness => s.brightness_pct.min(100),
+            // The panel floor applies to the shown value too
+            // (proof25), not only to drags.
+            SliderKind::Brightness => s.brightness_pct.clamp(BRIGHTNESS_FLOOR_PCT, 100),
         }
     }
 
@@ -1033,6 +1038,33 @@ mod tests {
     }
 
     #[test]
+    fn wifi_tile_under_airplane_with_stored_on_turns_on_not_off() {
+        // Contradictory stored state (imported/hand-edited
+        // file: airplane on, Wi-Fi stored on — the health
+        // check flags exactly this). The tile shows Wi-Fi
+        // off and promises turning it on exits airplane
+        // mode, so one tap must do that; flipping the stored
+        // preference instead turned Wi-Fi off and left
+        // airplane mode on, contradicting the tile.
+        let mut s = Settings::default();
+        s.airplane_mode = true;
+        s.wifi = true;
+        let view = tile_view(TileKind::Wifi, &s, &ctx());
+        assert!(!view.on, "tile must show effective off");
+        // The confirmation gate on the live path must agree
+        // on the direction before anything is applied.
+        let confirmation =
+            settings::confirmation_for("network.wifi", Action::Toggle, &s, &Snapshot::default())
+                .expect("wifi toggle is confirmation-gated");
+        assert_eq!(confirmation.title, "Turn Wi-Fi on?");
+        assert_eq!(confirmation.confirm_label, "Turn on");
+        let (_, status) = toggle_tile(TileKind::Wifi, &mut s, &ctx()).unwrap();
+        assert!(s.wifi && !s.airplane_mode, "status: {status}");
+        assert!(status.contains("on"), "status: {status}");
+        assert!(tile_view(TileKind::Wifi, &s, &ctx()).on);
+    }
+
+    #[test]
     fn wifi_on_without_interface_is_degraded_not_fake_connected() {
         let s = Settings::default();
         let mut c = ctx();
@@ -1246,5 +1278,25 @@ mod tests {
             .collect();
         assert_eq!(names, ["quick-settings-tiles.txt"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    #[test]
+    fn proof25_grid_slider_floor_and_layout_junk_prefix() {
+        assert_eq!(grid_shape(12, u32::MAX), (6, 2));
+        let mut s = Settings::default();
+        s.brightness_pct = 0;
+        assert_eq!(SliderKind::Brightness.pct(&s), BRIGHTNESS_FLOOR_PCT);
+        // Junk lines before the real tiles must not hide them.
+        let mut text = String::from(LAYOUT_HEADER);
+        text.push('\n');
+        for _ in 0..200 {
+            text.push_str("junk\n");
+        }
+        text.push_str("tile\twifi\n");
+        assert_eq!(TileLayout::from_text(&text).visible(), [TileKind::Wifi]);
     }
 }
