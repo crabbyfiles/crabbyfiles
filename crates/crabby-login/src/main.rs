@@ -36,8 +36,9 @@ use crabby_auth::greetd::AuthMessageKind;
 use crabby_login::discover::{discover_sessions, discover_users};
 use crabby_login::encode_png_argb;
 use crabby_login::live::{
-    apply_keyboard, build_session_env, logind_power, parse_exec_argv, resolve_program,
-    A11yLauncher, A11yTool, GreetdSession, GreetdStep, GreetdStream,
+    apply_keyboard, build_session_env, logind_power, parse_exec_argv, resolve_program_for_user,
+    system_offset_min, validate_greetd_sock_shape, A11yLauncher, A11yTool, GreetdSession,
+    GreetdStep, GreetdStream,
 };
 use crabby_login::model::{
     caps_lock_hint, load_family_gate, sample_sessions, sample_users, shake_offset_ms,
@@ -46,6 +47,7 @@ use crabby_login::model::{
     SubmitResult, UnavailableAuthenticator,
 };
 use crabby_login::persist::{default_path, GreeterPrefs};
+use crabby_login::sanitize_display_text;
 
 /// Family-limits gate from `CRABBY_FAMILY_GATE_FILE`, when set:
 /// `(gate, load_error)`. An explicitly configured file that
@@ -71,8 +73,9 @@ fn family_gate_from_path(
         Ok(gate) => (Some(gate), None),
         Err(e) => {
             eprintln!(
-                "crabby-login: warning: family gate file {path:?} failed to load: {e}; \
-                 failing closed"
+                "crabby-login: warning: the configured family gate file failed to load: {}; \
+                 failing closed",
+                clean(&e.to_string(), 160)
             );
             (None, Some(e.to_string()))
         }
@@ -89,35 +92,58 @@ use ui::ThemeKind;
 
 const DEMO_NOW_UNIX: i64 = 1_797_372_330; // Tue 2026-12-15 17:05:30 at UTC-5
 
+/// Sanitize + cap a display string (user/session names,
+/// sources, announcements, error text) before it reaches the
+/// screen or stderr: control/bidi/format-spoof characters
+/// from passwd/desktop files or a PAM message must not spoof
+/// the greeter, and no string is echoed unbounded.
+fn clean(text: &str, max_chars: usize) -> String {
+    sanitize_display_text(text, max_chars)
+}
+
+/// Wipe a `String` copy of a visible PAM answer after drawing.
+fn wipe_string(value: &mut String) {
+    // SAFETY: overwriting the bytes in place with ASCII zeroes
+    // keeps the buffer valid UTF-8; length is unchanged.
+    for byte in unsafe { value.as_bytes_mut() } {
+        *byte = 0;
+    }
+    value.clear();
+}
+
+/// How long a PAM prompt (or a typed-but-unsubmitted greetd
+/// entry) may sit idle before the conversation is cancelled
+/// and the secure buffer wiped.
+const PROMPT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Clock source. Frozen only for demo/render QA (`--now`,
+/// `--state`, `--demo`); otherwise the wall clock is read
+/// fresh on every call, so an NTP step or manual clock change
+/// is honoured by the family gate, lockout, display and
+/// power-confirm expiry instead of a startup+monotonic
+/// approximation drifting away from civil time.
 struct TimeSource {
-    base_unix: i64,
-    start: Instant,
-    frozen: bool,
+    frozen: Option<i64>,
 }
 
 impl TimeSource {
     fn real() -> Self {
-        Self {
-            base_unix: crabby_login::now_unix(),
-            start: Instant::now(),
-            frozen: false,
-        }
+        Self { frozen: None }
     }
     fn frozen(unix_secs: i64) -> Self {
         Self {
-            base_unix: unix_secs,
-            start: Instant::now(),
-            frozen: true,
+            frozen: Some(unix_secs),
         }
     }
     fn now_unix(&self) -> i64 {
-        if self.frozen {
-            self.base_unix
-        } else {
-            self.base_unix
-                .saturating_add(self.start.elapsed().as_secs() as i64)
-        }
+        resolve_now(self.frozen, crabby_login::now_unix())
     }
+}
+
+/// Pure core of `TimeSource::now_unix` (testable without
+/// waiting for the wall clock to move).
+fn resolve_now(frozen: Option<i64>, wall_unix: i64) -> i64 {
+    frozen.unwrap_or(wall_unix)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -145,6 +171,19 @@ struct App {
     greetd_session: Option<GreetdSession<GreetdStream>>,
     /// Outstanding PAM prompt kind awaiting an answer.
     prompt: Option<AuthMessageKind>,
+    /// Idle deadline for the outstanding prompt / typed entry.
+    prompt_deadline: Option<Instant>,
+    /// User/session/locale/keyboard the in-progress greetd
+    /// conversation was begun for; a change mid-prompt cancels
+    /// it, and session start re-checks the binding.
+    pending_auth: Option<PendingAuth>,
+    /// When the preview "planned, not executed" power dialog
+    /// auto-expires (the confirming phase uses the model's
+    /// own deadline).
+    power_planned_deadline: Option<Instant>,
+    /// Last entry keystroke, for idle wiping of a typed but
+    /// unsubmitted greetd entry.
+    last_entry_input: Option<Instant>,
     a11y_launcher: A11yLauncher,
     should_exit: bool,
     time: TimeSource,
@@ -166,6 +205,59 @@ struct App {
     /// only — see persist module security note.
     prefs_path: Option<std::path::PathBuf>,
     prefs_dirty: bool,
+    /// Prefs as applied at startup (or last saved): only
+    /// fields changed since this baseline are written back,
+    /// merged over a fresh reload, so an external edit to
+    /// another field is never clobbered (login3).
+    prefs_baseline: GreeterPrefs,
+}
+
+/// Binding for an in-progress greetd conversation.
+#[derive(Clone, PartialEq, Eq)]
+struct PendingAuth {
+    username: String,
+    uid: u32,
+    session_id: String,
+    locale_code: String,
+    keyboard_code: String,
+}
+
+/// Merge desired prefs over the on-disk prefs, field by
+/// field: a field is taken from `desired` only when it
+/// changed since `baseline`; otherwise the on-disk value
+/// (possibly externally edited) wins.
+fn merge_prefs(
+    baseline: &GreeterPrefs,
+    on_disk: &GreeterPrefs,
+    desired: &GreeterPrefs,
+) -> GreeterPrefs {
+    GreeterPrefs {
+        last_user: if desired.last_user != baseline.last_user {
+            desired.last_user.clone()
+        } else {
+            on_disk.last_user.clone()
+        },
+        last_session: if desired.last_session != baseline.last_session {
+            desired.last_session.clone()
+        } else {
+            on_disk.last_session.clone()
+        },
+        locale_code: if desired.locale_code != baseline.locale_code {
+            desired.locale_code.clone()
+        } else {
+            on_disk.locale_code.clone()
+        },
+        keyboard_code: if desired.keyboard_code != baseline.keyboard_code {
+            desired.keyboard_code.clone()
+        } else {
+            on_disk.keyboard_code.clone()
+        },
+        accessibility: if desired.accessibility != baseline.accessibility {
+            desired.accessibility
+        } else {
+            on_disk.accessibility
+        },
+    }
 }
 
 impl App {
@@ -231,6 +323,10 @@ impl App {
             greetd: greetd && !demo,
             greetd_session: None,
             prompt: None,
+            prompt_deadline: None,
+            pending_auth: None,
+            power_planned_deadline: None,
+            last_entry_input: None,
             a11y_launcher: A11yLauncher::new(),
             should_exit: false,
             time,
@@ -242,7 +338,10 @@ impl App {
             a11y: AccessibilitySettings::default(),
             power: PowerMenu {
                 phase: PowerPhase::Idle,
-                other_sessions: 1,
+                // Unknown, not 1: we do not query logind for other
+                // sessions, so no count is claimed (the dialog
+                // says so instead of warning about a made-up 1).
+                other_sessions: 0,
                 confirm_deadline_unix: None,
             },
             reject_demo: false,
@@ -250,8 +349,10 @@ impl App {
             shake_started: None,
             prefs_path: if demo { None } else { prefs_path },
             prefs_dirty: false,
+            prefs_baseline: GreeterPrefs::default(),
         };
         app.apply_prefs();
+        app.prefs_baseline = app.desired_prefs();
         let (family_gate, family_gate_error) = family_gate_from_env();
         match family_gate_error {
             Some(error) => app
@@ -287,6 +388,28 @@ impl App {
         }
         app.seed(seed, now);
         app
+    }
+
+    /// Honest mode label for status lines.
+    fn mode_prefix(&self) -> &'static str {
+        if self.greetd {
+            "greetd mode: sign-in relays PAM prompts from greetd."
+        } else if self.demo {
+            "Preview only: does not log you in (demo)."
+        } else {
+            "Preview only: does not log you in."
+        }
+    }
+
+    /// The prefs this app would write now.
+    fn desired_prefs(&self) -> GreeterPrefs {
+        GreeterPrefs {
+            last_user: self.controller.current_user().map(|u| u.username.clone()),
+            last_session: self.controller.current_session().map(|s| s.id.clone()),
+            locale_code: Some(self.locale.locale().code.to_string()),
+            keyboard_code: Some(self.locale.keyboard().code.to_string()),
+            accessibility: self.a11y,
+        }
     }
 
     /// Load remembered choices and apply them, validated
@@ -363,7 +486,9 @@ impl App {
             }
         }
         if !notes.is_empty() {
-            self.status = format!("Preview only: does not log you in. {}.", notes.join("; "));
+            // Mode-aware: in greetd mode this must not claim
+            // "preview only / does not log you in".
+            self.status = format!("{} {}.", self.mode_prefix(), notes.join("; "));
         }
     }
 
@@ -378,17 +503,28 @@ impl App {
         let Some(path) = self.prefs_path.clone() else {
             return;
         };
-        let prefs = GreeterPrefs {
-            last_user: self.controller.current_user().map(|u| u.username.clone()),
-            last_session: self.controller.current_session().map(|s| s.id.clone()),
-            locale_code: Some(self.locale.locale().code.to_string()),
-            keyboard_code: Some(self.locale.keyboard().code.to_string()),
-            accessibility: self.a11y,
-        };
-        match prefs.save_to(&path) {
-            Ok(()) => self.prefs_dirty = false,
+        // Reload-merge: only fields changed since the baseline
+        // are written, over whatever is on disk now, so an
+        // external change to another field (or a remembered
+        // user we merely fell back from) is not clobbered.
+        let desired = self.desired_prefs();
+        let on_disk = GreeterPrefs::load_from(&path);
+        let merged = merge_prefs(&self.prefs_baseline, &on_disk, &desired);
+        if merged == on_disk {
+            self.prefs_baseline = desired;
+            self.prefs_dirty = false;
+            return;
+        }
+        match merged.save_to(&path) {
+            Ok(()) => {
+                self.prefs_baseline = desired;
+                self.prefs_dirty = false;
+            }
             Err(e) => {
-                self.status = format!("Could not save remembered choices: {e}");
+                self.status = format!(
+                    "Could not save remembered choices: {}",
+                    clean(&e.to_string(), 160)
+                );
             }
         }
     }
@@ -529,18 +665,95 @@ impl App {
 
     /// Cancel any in-progress greetd conversation (user/session
     /// switch, Escape, exit). The secure buffer is wiped.
+    /// Cancel any in-progress greetd conversation (user/session
+    /// switch, Escape, power, settings change, idle, exit).
+    /// The secure buffer is wiped and the prompt forgotten
+    /// before the cancel is sent. The socket is kept only on
+    /// an exact `Cancelled` step: any other reply (or an
+    /// error) means the stream state is unknown, so it is
+    /// dropped and the next attempt reconnects.
     fn cancel_greetd(&mut self, reason: &str) {
         self.controller.entry_clear();
         self.prompt = None;
+        self.prompt_deadline = None;
+        self.pending_auth = None;
+        self.last_entry_input = None;
+        let Some(session) = &mut self.greetd_session else {
+            return;
+        };
+        if !session.is_active() {
+            return;
+        }
+        match session.cancel() {
+            Ok(GreetdStep::Cancelled) => {
+                self.status = format!("greetd conversation cancelled ({reason}).");
+            }
+            Ok(_) => {
+                self.greetd_session = None;
+                self.status = format!(
+                    "greetd cancel ({reason}) got an unexpected reply; connection dropped."
+                );
+            }
+            Err(e) => {
+                self.greetd_session = None;
+                self.status = format!(
+                    "greetd cancel failed ({reason}): {}; connection dropped.",
+                    clean(&e, 160)
+                );
+            }
+        }
+    }
+
+    /// Best-effort cancel, then drop the socket: used on
+    /// answer/start errors so greetd is not left holding an
+    /// authenticated-but-abandoned conversation (login3).
+    fn drop_greetd_with_cancel(&mut self) {
+        self.controller.entry_clear();
+        self.prompt = None;
+        self.prompt_deadline = None;
+        self.pending_auth = None;
         if let Some(session) = &mut self.greetd_session {
             if session.is_active() {
-                match session.cancel() {
-                    Ok(_) => self.status = format!("greetd conversation cancelled ({reason})."),
-                    Err(e) => {
-                        self.status = format!("greetd cancel failed ({reason}): {e}");
-                        self.greetd_session = None;
-                    }
+                let _ = session.cancel();
+            }
+        }
+        self.greetd_session = None;
+    }
+
+    /// Per-frame housekeeping: prompt idle deadline (cancel +
+    /// wipe), typed-entry idle wipe, and power-dialog
+    /// auto-expiry. Called from the event loop every frame.
+    fn tick(&mut self) {
+        let now = Instant::now();
+        if self.greetd && self.prompt.is_some() && self.prompt_deadline.is_some_and(|d| now >= d) {
+            self.cancel_greetd("prompt idle timeout");
+            self.status = "PAM prompt timed out; conversation cancelled and entry wiped.".into();
+            self.controller.announcement = "Prompt timed out. Press Sign in to retry.".into();
+        } else if self.greetd
+            && self.prompt.is_none()
+            && self.controller.entry.len() > 0
+            && self
+                .last_entry_input
+                .is_some_and(|t| now.duration_since(t) >= PROMPT_IDLE_TIMEOUT)
+        {
+            self.controller.entry_clear();
+            self.last_entry_input = None;
+            self.status = "Typed entry wiped after idle timeout.".into();
+        }
+        // Power dialog auto-expires in the loop, not only on a
+        // confirm click minutes later.
+        if self.power.phase != PowerPhase::Idle {
+            let expired = match self.power.phase {
+                PowerPhase::Confirming(_) => self.power.confirmation_expired(self.time.now_unix()),
+                PowerPhase::PlannedNotExecuted(_) => {
+                    self.power_planned_deadline.is_some_and(|d| now >= d)
                 }
+                PowerPhase::Idle => false,
+            };
+            if expired {
+                self.power.cancel();
+                self.power_planned_deadline = None;
+                self.status = "Power confirmation expired; nothing was planned or executed.".into();
             }
         }
     }
@@ -549,8 +762,20 @@ impl App {
         let now = self.time.now_unix();
         // Answering an outstanding PAM prompt.
         if let Some(kind) = self.prompt {
+            // A missing secure entry must never become an empty
+            // answer: refuse and cancel the conversation.
+            if matches!(kind, AuthMessageKind::Secret | AuthMessageKind::Visible)
+                && self.controller.secure_entry().is_none()
+            {
+                self.cancel_greetd("secure entry unavailable");
+                self.status =
+                    "Refused: secure entry buffer unavailable; conversation cancelled.".into();
+                return;
+            }
             let Some(session) = &mut self.greetd_session else {
                 self.prompt = None;
+                self.prompt_deadline = None;
+                self.pending_auth = None;
                 self.controller.entry_clear();
                 self.status = "greetd connection lost; press Sign in to retry.".into();
                 return;
@@ -570,11 +795,17 @@ impl App {
             entry.clear();
             self.controller.entry_clear();
             self.prompt = None;
+            self.prompt_deadline = None;
             match result {
-                Ok(step) => self.handle_greetd_step(step, now),
+                Ok(step) => self.handle_greetd_step(step),
                 Err(e) => {
-                    self.greetd_session = None;
-                    self.status = format!("greetd answer failed: {e}. Press Sign in to retry.");
+                    // Cancel before dropping: greetd must not be
+                    // left holding the conversation.
+                    self.drop_greetd_with_cancel();
+                    self.status = format!(
+                        "greetd answer failed: {}. Press Sign in to retry.",
+                        clean(&e, 160)
+                    );
                 }
             }
             return;
@@ -601,9 +832,13 @@ impl App {
                     .into();
             return;
         }
-        if let Err(e) = parse_exec_argv(&session_info.exec).and_then(|argv| resolve_program(&argv))
+        if let Err(e) = parse_exec_argv(&session_info.exec)
+            .and_then(|argv| resolve_program_for_user(&argv, Some(user.uid)))
         {
-            self.status = format!("Refused: selected session cannot be started: {e}");
+            self.status = format!(
+                "Refused: selected session cannot be started: {}",
+                clean(&e, 200)
+            );
             return;
         }
         if let Some(reason) = self.controller.greetd_blocked_reason(now) {
@@ -625,7 +860,7 @@ impl App {
             match GreetdSession::connect_env() {
                 Ok(session) => self.greetd_session = Some(session),
                 Err(e) => {
-                    self.status = format!("greetd unavailable: {e}");
+                    self.status = format!("greetd unavailable: {}", clean(&e, 200));
                     return;
                 }
             }
@@ -633,17 +868,24 @@ impl App {
         // Anything typed before the first prompt is not an answer
         // to anything; wipe it rather than sending it as one.
         self.controller.entry_clear();
+        self.pending_auth = Some(PendingAuth {
+            username: user.username.clone(),
+            uid: user.uid,
+            session_id: session_info.id.clone(),
+            locale_code: self.locale.locale().code.to_string(),
+            keyboard_code: self.locale.keyboard().code.to_string(),
+        });
         let session = self.greetd_session.as_mut().expect("connected above");
         match session.begin(&user.username) {
-            Ok(step) => self.handle_greetd_step(step, now),
+            Ok(step) => self.handle_greetd_step(step),
             Err(e) => {
-                self.greetd_session = None;
-                self.status = format!("greetd create_session failed: {e}");
+                self.drop_greetd_with_cancel();
+                self.status = format!("greetd create_session failed: {}", clean(&e, 200));
             }
         }
     }
 
-    fn handle_greetd_step(&mut self, step: GreetdStep, now: i64) {
+    fn handle_greetd_step(&mut self, step: GreetdStep) {
         let mut step = step;
         // Info/error prompts are shown, then acknowledged; loop
         // (bounded by the conversation prompt cap) to the next
@@ -660,6 +902,7 @@ impl App {
                     } else {
                         message
                     };
+                    let message = clean(&message, 240);
                     self.controller.announcement = message.clone();
                     match kind {
                         AuthMessageKind::Info | AuthMessageKind::Error => {
@@ -670,14 +913,18 @@ impl App {
                             match session.answer_none() {
                                 Ok(next) => step = next,
                                 Err(e) => {
-                                    self.greetd_session = None;
-                                    self.status = format!("greetd acknowledgement failed: {e}");
+                                    self.drop_greetd_with_cancel();
+                                    self.status = format!(
+                                        "greetd acknowledgement failed: {}",
+                                        clean(&e, 200)
+                                    );
                                     return;
                                 }
                             }
                         }
                         AuthMessageKind::Secret | AuthMessageKind::Visible => {
                             self.prompt = Some(kind);
+                            self.prompt_deadline = Some(Instant::now() + PROMPT_IDLE_TIMEOUT);
                             self.controller.entry_clear();
                             self.status = if kind == AuthMessageKind::Secret {
                                 "greetd/PAM secret prompt: type your answer and press Sign in."
@@ -706,23 +953,45 @@ impl App {
                         self.controller.announcement = reason.into();
                         return;
                     }
-                    let username = self
-                        .controller
-                        .current_user()
-                        .map(|u| u.username.clone())
-                        .unwrap_or_default();
-                    self.controller.note_auth_success(&username);
+                    // Binding re-check: the conversation must
+                    // still be for the user/session/locale/
+                    // keyboard it was begun for. (Changes
+                    // mid-prompt already cancel; this is the
+                    // defence in depth at session start.)
+                    let binding_ok = match (
+                        &self.pending_auth,
+                        self.controller.current_user(),
+                        self.controller.current_session(),
+                    ) {
+                        (Some(pending), Some(user), Some(session)) => {
+                            pending.username == user.username
+                                && pending.uid == user.uid
+                                && pending.session_id == session.id
+                                && pending.locale_code == self.locale.locale().code
+                                && pending.keyboard_code == self.locale.keyboard().code
+                        }
+                        _ => false,
+                    };
+                    if !binding_ok {
+                        self.cancel_greetd("selection changed during authentication");
+                        self.status =
+                            "Selection changed during authentication; conversation cancelled."
+                                .into();
+                        return;
+                    }
+                    let auth_uid = self.pending_auth.as_ref().map(|p| p.uid);
                     let Some(session_info) = self.controller.current_session().cloned() else {
                         self.cancel_greetd("no session selected after authentication");
                         return;
                     };
                     let cmd = match parse_exec_argv(&session_info.exec)
-                        .and_then(|argv| resolve_program(&argv))
+                        .and_then(|argv| resolve_program_for_user(&argv, auth_uid))
                     {
                         Ok(cmd) => cmd,
                         Err(e) => {
                             self.cancel_greetd("session Exec refused after authentication");
-                            self.status = format!("Authenticated, but session refused: {e}");
+                            self.status =
+                                format!("Authenticated, but session refused: {}", clean(&e, 200));
                             return;
                         }
                     };
@@ -734,14 +1003,23 @@ impl App {
                     match session.start(&cmd, &env) {
                         Ok(next) => step = next,
                         Err(e) => {
-                            self.greetd_session = None;
-                            self.status = format!("greetd start_session failed: {e}");
+                            self.drop_greetd_with_cancel();
+                            self.status =
+                                format!("greetd start_session failed: {}", clean(&e, 200));
                             return;
                         }
                     }
                 }
                 GreetdStep::Started => {
+                    // Success is recorded only now: an
+                    // authenticated conversation whose session
+                    // start then failed must not clear the
+                    // lockout counters.
+                    if let Some(pending) = self.pending_auth.take() {
+                        self.controller.note_auth_success(&pending.username);
+                    }
                     self.prompt = None;
+                    self.prompt_deadline = None;
                     self.controller.entry_clear();
                     self.status = "Session started by greetd. Exiting the greeter.".into();
                     self.controller.announcement = "Session started.".into();
@@ -750,14 +1028,19 @@ impl App {
                 }
                 GreetdStep::AuthFailed { description } => {
                     let username = self
-                        .controller
-                        .current_user()
-                        .map(|u| u.username.clone())
+                        .pending_auth
+                        .take()
+                        .map(|p| p.username)
+                        .or_else(|| self.controller.current_user().map(|u| u.username.clone()))
                         .unwrap_or_default();
-                    let (failures, lockout_secs) =
-                        self.controller.note_auth_failure(&username, now);
+                    // Fresh wall time at the failure, not the
+                    // timestamp from when the prompt was opened.
+                    let (failures, lockout_secs) = self
+                        .controller
+                        .note_auth_failure(&username, self.time.now_unix());
                     self.shake_started = Some(Instant::now());
                     self.prompt = None;
+                    self.prompt_deadline = None;
                     self.controller.entry_clear();
                     self.status = if lockout_secs > 0 {
                         format!(
@@ -767,21 +1050,31 @@ impl App {
                     } else if description.is_empty() {
                         format!("Authentication failed ({failures} failures). Try again.")
                     } else {
-                        format!("{description} ({failures} failures). Try again.")
+                        format!(
+                            "{} ({failures} failures). Try again.",
+                            clean(&description, 200)
+                        )
                     };
                     self.controller.announcement = "Authentication failed.".into();
                     return;
                 }
                 GreetdStep::Failed { description } => {
                     self.prompt = None;
+                    self.prompt_deadline = None;
+                    self.pending_auth = None;
                     self.controller.entry_clear();
                     // Stream may be desynced; reconnect on retry.
                     self.greetd_session = None;
-                    self.status = format!("greetd failed: {description}. Press Sign in to retry.");
+                    self.status = format!(
+                        "greetd failed: {}. Press Sign in to retry.",
+                        clean(&description, 200)
+                    );
                     return;
                 }
                 GreetdStep::Cancelled => {
                     self.prompt = None;
+                    self.prompt_deadline = None;
+                    self.pending_auth = None;
                     self.controller.entry_clear();
                     self.status = "greetd conversation cancelled.".into();
                     return;
@@ -829,6 +1122,37 @@ impl App {
         {
             return;
         }
+        // The signed-in (demo) dialog is modal too: only its
+        // own "Back to greeter" acts; underlying hits must not
+        // switch user/session or change settings behind it.
+        if self.controller.phase == GreeterPhase::SignedInDemo && id != "signout" {
+            return;
+        }
+        // Locale/keyboard/accessibility/theme changes mid-PAM-
+        // prompt cancel the conversation first (login3): the
+        // prompt was issued under the old layout/language, and
+        // answering it after a layout switch is how passwords
+        // get typed wrong toward lockout. The entry is wiped
+        // by the cancel; the change itself then applies.
+        let settings_change = id.starts_with("theme:")
+            || matches!(
+                id,
+                "locale-prev"
+                    | "locale-next"
+                    | "kb-prev"
+                    | "kb-next"
+                    | "a11y-large"
+                    | "a11y-contrast"
+                    | "a11y-motion"
+                    | "a11y-announce"
+                    | "a11y-reader"
+                    | "a11y-osk"
+                    | "a11y-magnifier"
+                    | "hour12"
+            );
+        if settings_change && self.greetd && self.prompt.is_some() {
+            self.cancel_greetd("settings change during PAM prompt");
+        }
         if let Some(name) = id.strip_prefix("theme:") {
             if let Some(k) = chrome::theme_from_str(name) {
                 self.kind = k;
@@ -844,6 +1168,7 @@ impl App {
             {
                 return;
             }
+            self.last_entry_input = Some(Instant::now());
             match d {
                 "back" => {
                     self.controller.entry_backspace();
@@ -865,10 +1190,13 @@ impl App {
                 if self.controller.select_user(i) {
                     self.status = format!(
                         "Selected {}. Entry cleared; lockout counters are per user.",
-                        self.controller
-                            .current_user()
-                            .map(|u| u.display_name.as_str())
-                            .unwrap_or("")
+                        clean(
+                            self.controller
+                                .current_user()
+                                .map(|u| u.display_name.as_str())
+                                .unwrap_or(""),
+                            64
+                        )
                     );
                 }
             }
@@ -883,7 +1211,7 @@ impl App {
                     let s = self.controller.current_session();
                     self.status = format!(
                         "Session: {} ({}){}",
-                        s.map(|s| s.name.as_str()).unwrap_or(""),
+                        clean(s.map(|s| s.name.as_str()).unwrap_or(""), 64),
                         s.map(|s| s.kind.label()).unwrap_or(""),
                         if s.map(|s| s.is_sample()).unwrap_or(false) {
                             " - sample, not a real desktop file"
@@ -903,14 +1231,35 @@ impl App {
                 _ => None,
             };
             if let Some(action) = action {
+                // Opening power cancels any PAM conversation
+                // and wipes the entry first: a secret must not
+                // sit in the buffer behind a power dialog, and
+                // confirming must not race an outstanding prompt.
+                let had_prompt = self.prompt.is_some()
+                    || self
+                        .greetd_session
+                        .as_ref()
+                        .is_some_and(|session| session.is_active());
+                if self.greetd && had_prompt {
+                    self.cancel_greetd("power action requested");
+                } else {
+                    self.controller.entry_clear();
+                }
+                self.power_planned_deadline = None;
                 // Deadline-bound confirmation: a stale dialog
                 // must not be confirmable minutes later.
                 self.power.request_at(action, self.time.now_unix());
+                let cancelled_note = if had_prompt {
+                    " PAM conversation cancelled and entry wiped."
+                } else {
+                    ""
+                };
                 self.status = if self.greetd {
                     format!(
-                        "{}: confirmation required. Confirming asks logind to {}.",
+                        "{}: confirmation required. Confirming asks logind to {}.{}",
                         action.label(),
-                        action.label().to_lowercase()
+                        action.label().to_lowercase(),
+                        cancelled_note
                     )
                 } else {
                     format!(
@@ -924,6 +1273,9 @@ impl App {
         match id {
             "signin" => self.submit(),
             "signout" => {
+                if self.controller.phase != GreeterPhase::SignedInDemo {
+                    return;
+                }
                 self.controller.sign_out_demo();
                 self.status = "Back at the greeter preview. No session was started.".into();
             }
@@ -958,6 +1310,15 @@ impl App {
             }
             "hour12" => self.hour12 = !self.hour12,
             "caps-toggle" => {
+                if self.greetd {
+                    // No simulation in the real greeter: a fake
+                    // Caps state over a real PAM prompt misleads.
+                    self.caps_lock = false;
+                    self.status =
+                        "Caps Lock simulation is disabled in greetd mode; check your keyboard."
+                            .into();
+                    return;
+                }
                 self.caps_lock = !self.caps_lock;
                 self.status = if self.caps_lock {
                     "Caps Lock simulation on (preview does not sense the keyboard).".into()
@@ -966,6 +1327,9 @@ impl App {
                 };
             }
             "reject-toggle" => {
+                if !self.demo {
+                    return;
+                }
                 self.reject_demo = !self.reject_demo;
                 self.status = if self.reject_demo {
                     "Demo stub will reject entries, to preview lockout.".into()
@@ -1076,7 +1440,8 @@ impl App {
             "a11y-motion" => self.a11y.reduce_motion = !self.a11y.reduce_motion,
             "a11y-announce" => self.a11y.announcements = !self.a11y.announcements,
             "a11y-reader" => {
-                self.a11y.screen_reader = !self.a11y.screen_reader;
+                let prev = self.a11y.screen_reader;
+                self.a11y.screen_reader = !prev;
                 if self.demo {
                     self.status =
                         "Screen reader toggle is a model only in demo; no reader is started."
@@ -1088,14 +1453,17 @@ impl App {
                     {
                         Ok(msg) => self.status = msg,
                         Err(e) => {
-                            self.a11y.screen_reader = false;
-                            self.status = e;
+                            // Roll back to the previous flag: a
+                            // failed stop means it is still on.
+                            self.a11y.screen_reader = prev;
+                            self.status = clean(&e, 240);
                         }
                     }
                 }
             }
             "a11y-osk" => {
-                self.a11y.on_screen_keyboard = !self.a11y.on_screen_keyboard;
+                let prev = self.a11y.on_screen_keyboard;
+                self.a11y.on_screen_keyboard = !prev;
                 if self.demo {
                     self.status = "On-screen keyboard toggle is a model only in demo.".into();
                 } else {
@@ -1105,14 +1473,15 @@ impl App {
                     {
                         Ok(msg) => self.status = msg,
                         Err(e) => {
-                            self.a11y.on_screen_keyboard = false;
-                            self.status = e;
+                            self.a11y.on_screen_keyboard = prev;
+                            self.status = clean(&e, 240);
                         }
                     }
                 }
             }
             "a11y-magnifier" => {
-                self.a11y.magnifier = !self.a11y.magnifier;
+                let prev = self.a11y.magnifier;
+                self.a11y.magnifier = !prev;
                 if self.demo {
                     self.status = "Magnifier toggle is a model only in demo.".into();
                 } else {
@@ -1122,17 +1491,32 @@ impl App {
                     {
                         Ok(msg) => self.status = msg,
                         Err(e) => {
-                            self.a11y.magnifier = !self.a11y.magnifier;
-                            self.status = e;
+                            self.a11y.magnifier = prev;
+                            self.status = clean(&e, 240);
                         }
                     }
                 }
             }
             "power-cancel" => {
                 self.power.cancel();
+                self.power_planned_deadline = None;
                 self.status = "Power action cancelled. Nothing was executed.".into();
             }
             "power-confirm" => {
+                // Defence in depth: confirming power also
+                // cancels/wipes any conversation that somehow
+                // started behind the dialog.
+                if self.greetd
+                    && (self.prompt.is_some()
+                        || self
+                            .greetd_session
+                            .as_ref()
+                            .is_some_and(|session| session.is_active()))
+                {
+                    self.cancel_greetd("power action confirmed");
+                } else {
+                    self.controller.entry_clear();
+                }
                 let action = match self.power.phase {
                     PowerPhase::Confirming(a) => Some(a),
                     _ => None,
@@ -1143,12 +1527,14 @@ impl App {
                         self.power.cancel();
                         self.status = match action {
                             Some(action) => match logind_power(action) {
-                                Ok(msg) => msg,
-                                Err(e) => e,
+                                Ok(msg) => clean(&msg, 240),
+                                Err(e) => clean(&e, 240),
                             },
                             None => "Power action lost; nothing was executed.".into(),
                         };
                     } else {
+                        self.power_planned_deadline =
+                            Some(Instant::now() + Duration::from_secs(30));
                         self.status = format!("Planned, not executed: {plan}");
                     }
                 } else {
@@ -1158,6 +1544,7 @@ impl App {
             }
             "power-ok" => {
                 self.power.cancel();
+                self.power_planned_deadline = None;
                 self.status = "Preview only: no power action was executed.".into();
             }
             _ => {}
@@ -1166,6 +1553,17 @@ impl App {
 }
 
 // ---------- drawing ----------
+
+/// Start index of a `visible`-row window that contains
+/// `selected` (sessions/users beyond the first page stay
+/// reachable and visibly selected, login3).
+fn window_start(len: usize, selected: usize, visible: usize) -> usize {
+    if len <= visible || visible == 0 {
+        return 0;
+    }
+    let selected = selected.min(len - 1);
+    selected.saturating_sub(visible / 2).min(len - visible)
+}
 
 /// Rich OS-style hero backdrop inside the main panel: a soft
 /// vertical gradient wash, two translucent glow orbs (Crabby
@@ -1310,7 +1708,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         &mut p,
         w,
         h,
-        &app.status.clone(),
+        &clean(&app.status, 240),
         if app.greetd {
             "greetd mode: real sign-in"
         } else {
@@ -1408,21 +1806,32 @@ fn draw_greeter_panel(
         p.circle(center, 34.0, CRAB);
         p.circle_border(center, 34.0, 2.0, Color::WHITE.with_alpha(200));
         p.circle_border(center, 40.0, 1.2, CRAB.with_alpha(120));
-        text.draw_center(p, &user.initials(), cx, y + 176.0, 22.0, Color::WHITE, true);
         text.draw_center(
             p,
-            &user.display_name,
+            &clean(&user.initials(), 4),
+            cx,
+            y + 176.0,
+            22.0,
+            Color::WHITE,
+            true,
+        );
+        text.draw_center(
+            p,
+            &clean(&user.display_name, 64),
             cx,
             y + 218.0,
             21.0 * ts,
             pal.ink,
             true,
         );
-        let sub = format!(
-            "{}{} - {}",
-            user.username,
-            if user.sample { " (sample)" } else { "" },
-            user.hint
+        let sub = clean(
+            &format!(
+                "{}{} - {}",
+                user.username,
+                if user.sample { " (sample)" } else { "" },
+                user.hint
+            ),
+            96,
         );
         text.draw_center(
             p,
@@ -1472,16 +1881,20 @@ fn draw_greeter_panel(
         None
     };
     if let Some(visible) = &visible_answer {
-        // Visible PAM prompt: the answer is shown, by definition.
+        // Visible PAM prompt: the answer is shown, by
+        // definition. The fitted copy is wiped after drawing
+        // instead of being dropped with the answer in it.
+        let mut fitted = text.fit(visible, 16.0, 280.0);
         text.draw_center(
             p,
-            &text.fit(visible, 16.0, 280.0),
+            &fitted,
             cx + 14.0,
             field.y() + 31.0,
             16.0,
             pal.ink,
             false,
         );
+        wipe_string(&mut fitted);
     } else if entry.is_empty() {
         text.draw_center(
             p,
@@ -1505,8 +1918,10 @@ fn draw_greeter_panel(
         }
     }
 
-    let caps_chip = draw_caps_chip(text, p, field, app.caps_lock, pal);
-    app.hits.push(caps_chip, "caps-toggle");
+    let caps_chip = draw_caps_chip(text, p, field, app.caps_lock && !app.greetd, pal);
+    if !app.greetd {
+        app.hits.push(caps_chip, "caps-toggle");
+    }
     let kind_btn = Rect::new(cx - 180.0, y + 314.0, 170.0, 32.0);
     chrome::button(
         text,
@@ -1556,10 +1971,11 @@ fn draw_greeter_panel(
     }
 
     if app.a11y.announcements {
-        let announcement = match caps_lock_hint(app.caps_lock, entry.kind) {
+        let announcement = match caps_lock_hint(app.caps_lock && !app.greetd, entry.kind) {
             Some(hint) => format!("{} · {hint}.", app.controller.announcement),
             None => app.controller.announcement.clone(),
         };
+        let announcement = clean(&announcement, 240);
         let msg = text.fit(&announcement, 13.0 * ts, w - 48.0);
         let (color, bold) = match feedback {
             EntryFeedback::Ready => (pal.muted, false),
@@ -1602,7 +2018,7 @@ fn draw_greeter_panel(
         let session_name = app
             .controller
             .current_session()
-            .map(|s| format!("{} ({})", s.name, s.kind.label()))
+            .map(|s| clean(&format!("{} ({})", s.name, s.kind.label()), 80))
             .unwrap_or_else(|| "none".into());
         let lines: [String; 8] = if app.greetd {
             [
@@ -1613,7 +2029,7 @@ fn draw_greeter_panel(
                 String::new(),
                 format!("Session: {session_name}"),
                 "Enter answers, Escape cancels the".into(),
-                "conversation, Tab switches user.".into(),
+                "conversation, Tab user, Ctrl+Tab session.".into(),
             ]
         } else {
             [
@@ -1716,7 +2132,7 @@ fn draw_greeter_panel(
     }
     text.draw_center(
         p,
-        &text.fit(&app.controller.users_source, 11.5, w - 32.0),
+        &text.fit(&clean(&app.controller.users_source, 120), 11.5, w - 32.0),
         cx,
         y + h - 40.0,
         11.5,
@@ -1756,7 +2172,7 @@ fn draw_side_cards(
     chrome::heading(text, p, "Users", x + 16.0, y + 28.0, pal);
     text.draw_right(
         p,
-        &text.fit(&app.controller.users_source, 11.5, w - 140.0),
+        &text.fit(&clean(&app.controller.users_source, 120), 11.5, w - 140.0),
         x + w - 16.0,
         y + 28.0,
         11.5,
@@ -1764,7 +2180,15 @@ fn draw_side_cards(
         false,
     );
     let mut ry = y + 42.0;
-    for (i, u) in app.controller.users.iter().take(3).enumerate() {
+    let user_start = window_start(app.controller.users.len(), app.controller.selected_user, 3);
+    for (i, u) in app
+        .controller
+        .users
+        .iter()
+        .enumerate()
+        .skip(user_start)
+        .take(3)
+    {
         let row = Rect::new(x + 12.0, ry, w - 24.0, 44.0);
         let selected = i == app.controller.selected_user;
         if selected {
@@ -1779,21 +2203,35 @@ fn draw_side_cards(
         );
         text.draw_center(
             p,
-            &u.initials(),
+            &clean(&u.initials(), 4),
             row.x() + 26.0,
             ry + 27.0,
             11.0,
             Color::WHITE,
             true,
         );
-        text.draw_bold(p, &u.display_name, row.x() + 52.0, ry + 20.0, 14.5, pal.ink);
+        text.draw_bold(
+            p,
+            &text.fit(&clean(&u.display_name, 64), 14.5, w - 160.0),
+            row.x() + 52.0,
+            ry + 20.0,
+            14.5,
+            pal.ink,
+        );
         text.draw(
             p,
-            &format!(
-                "{}{} - {}",
-                u.username,
-                if u.sample { " (sample)" } else { "" },
-                u.hint
+            &text.fit(
+                &clean(
+                    &format!(
+                        "{}{} - {}",
+                        u.username,
+                        if u.sample { " (sample)" } else { "" },
+                        u.hint
+                    ),
+                    96,
+                ),
+                12.0,
+                w - 160.0,
             ),
             row.x() + 52.0,
             ry + 37.0,
@@ -1818,8 +2256,10 @@ fn draw_side_cards(
         text.draw(
             p,
             &format!(
-                "+ {} more user(s) (Tab cycles)",
-                app.controller.users.len() - 3
+                "Showing {}-{} of {} users (Tab cycles)",
+                user_start + 1,
+                (user_start + 3).min(app.controller.users.len()),
+                app.controller.users.len()
             ),
             x + 16.0,
             y + users_h - 8.0,
@@ -1830,12 +2270,16 @@ fn draw_side_cards(
 
     // Sessions.
     let sy = y + users_h + 12.0;
-    let sessions_h = 164.0;
+    let sessions_h = 188.0;
     chrome::card(p, Rect::new(x, sy, w, sessions_h), pal, glass);
     chrome::heading(text, p, "Desktop session", x + 16.0, sy + 28.0, pal);
     text.draw_right(
         p,
-        &text.fit(&app.controller.sessions_source, 11.5, w - 220.0),
+        &text.fit(
+            &clean(&app.controller.sessions_source, 120),
+            11.5,
+            w - 220.0,
+        ),
         x + w - 16.0,
         sy + 28.0,
         11.5,
@@ -1843,7 +2287,19 @@ fn draw_side_cards(
         false,
     );
     let mut ry = sy + 42.0;
-    for (i, s) in app.controller.sessions.iter().take(3).enumerate() {
+    let session_start = window_start(
+        app.controller.sessions.len(),
+        app.controller.selected_session,
+        3,
+    );
+    for (i, s) in app
+        .controller
+        .sessions
+        .iter()
+        .enumerate()
+        .skip(session_start)
+        .take(3)
+    {
         let row = Rect::new(x + 12.0, ry, w - 24.0, 36.0);
         let selected = i == app.controller.selected_session;
         if selected {
@@ -1871,12 +2327,22 @@ fn draw_side_cards(
             2.0,
             pal.muted,
         );
-        text.draw_bold(p, &s.name, row.x() + 54.0, ry + 23.0, 14.0, pal.ink);
-        let right = if s.is_sample() {
-            format!("{} - sample", s.kind.label())
-        } else {
-            format!("{} - {}", s.kind.label(), s.id)
-        };
+        text.draw_bold(
+            p,
+            &text.fit(&clean(&s.name, 64), 14.0, w - 260.0),
+            row.x() + 54.0,
+            ry + 23.0,
+            14.0,
+            pal.ink,
+        );
+        let right = clean(
+            &if s.is_sample() {
+                format!("{} - sample", s.kind.label())
+            } else {
+                format!("{} - {}", s.kind.label(), s.id)
+            },
+            64,
+        );
         text.draw_right(
             p,
             &right,
@@ -1888,6 +2354,22 @@ fn draw_side_cards(
         );
         app.hits.push(row, format!("session:{i}"));
         ry += 40.0;
+    }
+
+    if app.controller.sessions.len() > 3 {
+        text.draw(
+            p,
+            &format!(
+                "Showing {}-{} of {} sessions (Ctrl+Tab cycles)",
+                session_start + 1,
+                (session_start + 3).min(app.controller.sessions.len()),
+                app.controller.sessions.len()
+            ),
+            x + 16.0,
+            sy + sessions_h - 10.0,
+            11.5,
+            pal.faint,
+        );
     }
 
     // Language/keyboard + accessibility + power.
@@ -2160,16 +2642,20 @@ fn draw_signed_in_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h:
         19.0,
         Color::WHITE,
     );
-    let user = app
-        .controller
-        .current_user()
-        .map(|u| u.display_name.clone())
-        .unwrap_or_default();
-    let session = app
-        .controller
-        .current_session()
-        .map(|s| format!("{} ({})", s.name, s.kind.label()))
-        .unwrap_or_default();
+    let user = clean(
+        &app.controller
+            .current_user()
+            .map(|u| u.display_name.clone())
+            .unwrap_or_default(),
+        64,
+    );
+    let session = clean(
+        &app.controller
+            .current_session()
+            .map(|s| format!("{} ({})", s.name, s.kind.label()))
+            .unwrap_or_default(),
+        80,
+    );
     let lines = [
         "The demo stub accepted the entry without verifying".to_string(),
         "anything. No credential was checked, nothing was".into(),
@@ -2228,9 +2714,11 @@ fn draw_power_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
             lines.push("It cannot sleep, restart or shut down".into());
             lines.push("anything - there is no execution path.".into());
         }
+        lines.push("Other signed-in sessions: not queried;".into());
+        lines.push("this greeter claims no count for them.".into());
         if let Some(warning) = app.power.warning() {
             lines.push(String::new());
-            for l in text.wrap(&warning, 13.5, dw - 120.0, 3) {
+            for l in text.wrap(&clean(&warning, 240), 13.5, dw - 120.0, 3) {
                 lines.push(l);
             }
         }
@@ -2315,7 +2803,8 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
     // missing value, not a path/theme/state).
     fn flag(inline: &Option<String>, name: &str) -> Result<(), String> {
         match inline {
-            Some(v) => Err(format!("{name} takes no value, got {v:?}")),
+            // Never echo the value: argv can carry anything.
+            Some(_) => Err(format!("{name} takes no value")),
             None => Ok(()),
         }
     }
@@ -2334,6 +2823,15 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         !digits.is_empty()
             && digits.chars().all(|c| c.is_ascii_digit())
             && ((digits == "0" && !v.starts_with('-')) || !digits.starts_with('0'))
+    }
+    fn check_path_value(name: &str, v: &str) -> Result<(), String> {
+        if v.trim().is_empty() {
+            return Err(format!("{name} needs a non-blank path"));
+        }
+        if v.len() > 4096 || v.chars().any(|c| c.is_control()) {
+            return Err(format!("{name} path is oversize or contains controls"));
+        }
+        Ok(())
     }
     while let Some(arg) = it.next() {
         count += 1;
@@ -2403,12 +2901,14 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 let v = value(&mut it, "--theme", false)?;
                 a.theme = Some(
                     chrome::theme_from_str(&v)
-                        .ok_or_else(|| format!("unknown theme {v:?} (light|dark|glass)"))?,
+                        .ok_or_else(|| "unknown theme (light|dark|glass)".to_string())?,
                 );
             }
             "--render" => {
                 dup(a.render.is_some(), "--render")?;
-                a.render = Some(value(&mut it, "--render", false)?);
+                let v = value(&mut it, "--render", false)?;
+                check_path_value("--render", &v)?;
+                a.render = Some(v);
             }
             "--state" => {
                 dup(seen_state, "--state")?;
@@ -2416,54 +2916,60 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 let v = value(&mut it, "--state", false)?;
                 // Documented lowercase state names only
                 // (proof17): no case-folded aliases.
-                a.state = match v.as_str() {
-                    "greeter" => SeedState::Greeter,
-                    "password" => SeedState::Password,
-                    "pin" => SeedState::Pin,
-                    "lockout" => SeedState::Lockout,
-                    "error" => SeedState::Error,
-                    "power" => SeedState::Power,
-                    "signed-in" => SeedState::SignedIn,
-                    _ => return Err(format!("unknown state {v:?}")),
-                };
+                a.state =
+                    match v.as_str() {
+                        "greeter" => SeedState::Greeter,
+                        "password" => SeedState::Password,
+                        "pin" => SeedState::Pin,
+                        "lockout" => SeedState::Lockout,
+                        "error" => SeedState::Error,
+                        "power" => SeedState::Power,
+                        "signed-in" => SeedState::SignedIn,
+                        _ => return Err(
+                            "unknown state (greeter|password|pin|error|lockout|power|signed-in)"
+                                .into(),
+                        ),
+                    };
                 a.demo = true;
             }
             "--offset-min" => {
                 dup(a.offset_min.is_some(), "--offset-min")?;
                 let v = value(&mut it, "--offset-min", true)?;
                 if !canonical_number(&v) {
-                    return Err(format!("--offset-min needs minutes, got {v:?}"));
+                    return Err("--offset-min needs minutes".into());
                 }
                 let n: i32 = v
                     .parse()
-                    .map_err(|_| format!("--offset-min needs minutes, got {v:?}"))?;
+                    .map_err(|_| "--offset-min needs minutes".to_string())?;
                 if !(-720..=840).contains(&n) {
-                    return Err(format!("--offset-min out of range -720..=840, got {n}"));
+                    return Err("--offset-min out of range -720..=840".into());
                 }
                 a.offset_min = Some(n);
             }
             "--prefs" => {
                 dup(a.prefs.is_some(), "--prefs")?;
-                a.prefs = Some(value(&mut it, "--prefs", false)?);
+                let v = value(&mut it, "--prefs", false)?;
+                check_path_value("--prefs", &v)?;
+                a.prefs = Some(v);
             }
             "--now" => {
                 dup(a.now.is_some(), "--now")?;
                 let v = value(&mut it, "--now", true)?;
                 if !canonical_number(&v) {
-                    return Err(format!("--now needs Unix seconds, got {v:?}"));
+                    return Err("--now needs Unix seconds".into());
                 }
                 let n: i64 = v
                     .parse()
-                    .map_err(|_| format!("--now needs Unix seconds, got {v:?}"))?;
+                    .map_err(|_| "--now needs Unix seconds".to_string())?;
                 // Bounded so civil-date conversion and seed
                 // arithmetic stay in range: an i64::MAX freeze
                 // time is a panic path, not a QA clock.
                 if !(0..=253_402_300_799).contains(&n) {
-                    return Err(format!("--now out of range 0..=253402300799, got {n}"));
+                    return Err("--now out of range 0..=253402300799".into());
                 }
                 a.now = Some(n);
             }
-            other => return Err(format!("unknown argument {other:?} (try --help)")),
+            _other => return Err("unknown argument (try --help)".into()),
         }
     }
     if a.help && count > 1 {
@@ -2471,6 +2977,22 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
     }
     if a.greetd && (a.demo || a.render.is_some()) {
         return Err("--greetd cannot be combined with --demo/--state/--render".into());
+    }
+    if a.greetd && a.offset_min.is_some() {
+        // The greeter's civil time must come from the system,
+        // not an argv override (login3).
+        return Err("--offset-min cannot be combined with --greetd".into());
+    }
+    if a.prefs.is_some() && (a.demo || a.render.is_some()) {
+        // Explicit prefs are live-mode only; silently ignoring
+        // them in demo/render is false-ready.
+        return Err("--prefs cannot be combined with --demo/--state/--render".into());
+    }
+    if a.now.is_some() && !a.demo && a.render.is_none() {
+        // A frozen clock outside demo/render would freeze the
+        // family gate, lockout and power deadlines in a live
+        // preview; --state implies demo and is covered.
+        return Err("--now requires --demo, --state or --render".into());
     }
     if a.greetd && a.now.is_some() {
         // A frozen clock would freeze family-gate evaluation,
@@ -2497,7 +3019,9 @@ Usage: crabby-login [--theme light|dark|glass] [--demo] [--real]
                    verifies nothing; Simulate reject previews
                    lockout). Accessibility/keyboard are model-only.
   --greetd         Real greeter mode. Requires GREETD_SOCK
-                   (refused honestly when absent). Relays PAM
+                   (shape-checked and connected at startup;
+                   refused honestly when absent/invalid).
+                   Window Close is ignored. Relays PAM
                    prompts from greetd, answers from a wiped
                    secure buffer, starts the selected session
                    via greetd, and sends confirmed power actions
@@ -2507,12 +3031,15 @@ Usage: crabby-login [--theme light|dark|glass] [--demo] [--real]
                    readout even with --demo/--render
   --state <name>   Seed a preview state (implies --demo)
   --offset-min <n> Local UTC offset in minutes (default: env
-                   CRABBY_TZ_OFFSET_SECS, else system date, else UTC)
-  --now <unix>     Freeze the clock at this Unix time (QA)
+                   CRABBY_TZ_OFFSET_SECS, else system date, else
+                   UTC; refused with --greetd, where the system
+                   offset is always used and the env is ignored)
+  --now <unix>     Freeze the clock at this Unix time (QA;
+                   requires --demo, --state or --render)
   --prefs <path>   Remembered user/session/locale/keyboard/
                    accessibility file (env CRABBY_LOGIN_PREFS;
                    default: Crabby config directory; live
-                   mode only, never in demo/render)
+                   mode only, refused with demo/render)
   --render <path>  Render one frame headlessly to a PNG and exit
                    (demo state; env CRABBY_LOGIN_RENDER too)
   --help           This text
@@ -2530,15 +3057,18 @@ read-back. See docs/LOGIN_SCREEN.md.
 /// the destination file itself and every existing parent component must
 /// be plain (macOS canonical /tmp, /var, /etc links exempt).
 fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
+    // Depth cap: a render path is a screenshot destination,
+    // not an arbitrary deep tree to create.
+    if path.components().count() > 64 {
+        return Err("refusing render destination: path is too deep".into());
+    }
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(format!(
-                "refusing symlinked/non-regular render destination {}",
-                path.display()
-            ));
+            return Err("refusing symlinked/non-regular render destination".into());
         }
     }
     let mut cur = path.parent();
+    let mut missing = 0usize;
     while let Some(dir) = cur {
         if dir.as_os_str().is_empty() {
             break;
@@ -2553,25 +3083,71 @@ fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
                             .map(|c| c.starts_with("/private/"))
                             .unwrap_or(false);
                     if !exempt {
-                        return Err(format!(
-                            "refusing symlinked render parent {}",
-                            dir.display()
-                        ));
+                        return Err("refusing symlinked render parent".into());
                     }
                 } else if !meta.is_dir() {
-                    return Err(format!(
-                        "render parent is not a directory: {}",
-                        dir.display()
-                    ));
+                    return Err("render parent is not a directory".into());
                 }
             }
             // A missing component must not stop the walk: a
             // symlinked ancestor above it would otherwise be
-            // missed until create_dir_all had already created
-            // directories inside the link target.
-            Err(_) => {}
+            // missed until directories had already been created
+            // inside the link target. Creation depth is capped.
+            Err(_) => {
+                missing += 1;
+                if missing > 8 {
+                    return Err(
+                        "refusing render destination: too many missing parent directories".into(),
+                    );
+                }
+            }
         }
         cur = dir.parent();
+    }
+    Ok(())
+}
+
+/// Create missing render parent directories one component at
+/// a time, mode 0700 on Unix, re-checking each component is
+/// not a symlink as we go. (Std-only: no openat/dirfd, so a
+/// same-user race swapping a component between check and
+/// create is narrowed, not eliminated; the destination file
+/// itself is opened O_NOFOLLOW|create_new.)
+fn create_render_parents(parent: &std::path::Path) -> Result<(), String> {
+    let mut missing: Vec<std::path::PathBuf> = Vec::new();
+    let mut cur = Some(parent);
+    while let Some(dir) = cur {
+        if dir.as_os_str().is_empty() || dir.exists() {
+            break;
+        }
+        missing.push(dir.to_path_buf());
+        cur = dir.parent();
+    }
+    for dir in missing.iter().rev() {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(dir) {
+            Ok(()) => {}
+            // Lost a race with a concurrent creator: accept
+            // only if it is now a real directory (checked
+            // again by check_render_destination afterwards).
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(format!(
+                    "create render parent: {}",
+                    clean(&e.to_string(), 160)
+                ))
+            }
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(dir) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err("refusing symlinked render parent".into());
+            }
+        }
     }
     Ok(())
 }
@@ -2581,7 +3157,7 @@ fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
     check_render_destination(dest)?;
     if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("create render parent: {e}"))?;
+            create_render_parents(parent)?;
             check_render_destination(dest)?;
         }
     }
@@ -2602,9 +3178,57 @@ fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
     use std::io::Write;
     let mut file = options
         .open(dest)
-        .map_err(|e| format!("write screenshot png: {e}"))?;
-    file.write_all(png)
-        .map_err(|e| format!("write screenshot png: {e}"))
+        .map_err(|e| format!("write screenshot png: {}", clean(&e.to_string(), 160)))?;
+    // A partial file must not survive a failed write: it
+    // would look like a finished screenshot.
+    if let Err(e) = file.write_all(png).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(dest);
+        return Err(format!(
+            "write screenshot png: {}",
+            clean(&e.to_string(), 160)
+        ));
+    }
+    Ok(())
+}
+
+/// Read an env var strictly: unset is `None`; set-but-non-UTF8
+/// or set-but-blank is an error (never silently ignored, and
+/// the value is never echoed).
+fn env_string(name: &str) -> Result<Option<String>, String> {
+    match std::env::var_os(name) {
+        None => Ok(None),
+        Some(v) => match v.into_string() {
+            Ok(v) if !v.trim().is_empty() => Ok(Some(v)),
+            Ok(_) => Err(format!("{name} is set but blank")),
+            Err(_) => Err(format!("{name} is set but not valid UTF-8")),
+        },
+    }
+}
+
+/// Framebuffer pixel cap for the window loop: a hostile or
+/// corrupt window size/scale must not force an unbounded
+/// allocation every frame. Dimensions are clamped
+/// proportionally; the buffer itself is reused across frames
+/// at the same size.
+const MAX_FB_PIXELS: u64 = 16_777_216; // 4096x4096
+
+fn capped_fb_size(w: u32, h: u32, scale: f32) -> (u32, u32) {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale.min(4.0)
+    } else {
+        1.0
+    };
+    let mut pw = ((w as f32 * scale) as u32).max(1);
+    let mut ph = ((h as f32 * scale) as u32).max(1);
+    while u64::from(pw) * u64::from(ph) > MAX_FB_PIXELS {
+        pw = (pw / 2).max(1);
+        ph = (ph / 2).max(1);
+        if pw == 1 && ph == 1 {
+            break;
+        }
+    }
+    (pw, ph)
 }
 
 fn main() {
@@ -2612,14 +3236,14 @@ fn main() {
     let argv = match utf8_args(std::env::args_os().skip(1)) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("crabby-login: {e}");
+            eprintln!("crabby-login: {}", clean(&e, 200));
             std::process::exit(2);
         }
     };
     let args = match parse_args(argv) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("crabby-login: {e}");
+            eprintln!("crabby-login: {}", clean(&e, 200));
             std::process::exit(2);
         }
     };
@@ -2627,50 +3251,109 @@ fn main() {
         print!("{HELP}");
         return;
     }
-    let kind = args
-        .theme
-        .or_else(|| {
-            std::env::var("CRABBY_LOGIN_THEME")
-                .ok()
-                .and_then(|v| chrome::theme_from_str(&v))
-        })
-        .unwrap_or(ThemeKind::Light);
-    let render = args.render.clone().or_else(|| {
-        std::env::var("CRABBY_LOGIN_RENDER")
-            .ok()
-            .filter(|v| !v.is_empty())
-    });
+    // Set-but-invalid env is an error, not a silent default.
+    let env_or_exit = |name: &str| match env_string(name) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("crabby-login: {e}");
+            std::process::exit(2);
+        }
+    };
+    let kind = match args.theme {
+        Some(k) => k,
+        None => match env_or_exit("CRABBY_LOGIN_THEME") {
+            Some(v) => match chrome::theme_from_str(&v) {
+                Some(k) => k,
+                None => {
+                    eprintln!(
+                        "crabby-login: CRABBY_LOGIN_THEME is set but is not light|dark|glass"
+                    );
+                    std::process::exit(2);
+                }
+            },
+            None => ThemeKind::Light,
+        },
+    };
+    let render = match args.render.clone() {
+        Some(r) => Some(r),
+        None => match env_or_exit("CRABBY_LOGIN_RENDER") {
+            Some(v) => {
+                if v.len() > 4096 || v.chars().any(|c| c.is_control()) {
+                    eprintln!("crabby-login: CRABBY_LOGIN_RENDER is oversize or contains controls");
+                    std::process::exit(2);
+                }
+                Some(v)
+            }
+            None => None,
+        },
+    };
     let demo = args.demo || render.is_some();
     if args.greetd && demo {
         eprintln!("crabby-login: --greetd cannot be combined with --demo/--render");
         std::process::exit(2);
     }
-    if args.greetd
-        && std::env::var_os("GREETD_SOCK")
-            .map(|v| v.is_empty())
-            .unwrap_or(true)
-    {
-        eprintln!(
-            "crabby-login: --greetd requires GREETD_SOCK (set by greetd); refusing to fake a greeter"
-        );
-        std::process::exit(2);
+    // greetd socket: shape-validated, then actually connected
+    // at startup (no session begun) so a dead/planted socket
+    // is refused now, not after the user types a password.
+    let mut greetd_session = None;
+    if args.greetd {
+        if let Err(e) = validate_greetd_sock_shape(std::env::var_os("GREETD_SOCK").as_deref()) {
+            eprintln!("crabby-login: {e}");
+            std::process::exit(2);
+        }
+        match GreetdSession::connect_env() {
+            Ok(session) => greetd_session = Some(session),
+            Err(e) => {
+                eprintln!(
+                    "crabby-login: greetd socket check failed: {}",
+                    clean(&e, 200)
+                );
+                std::process::exit(2);
+            }
+        }
     }
-    let (offset_min, offset_source) = match args.offset_min {
-        Some(n) => (n, OffsetSource::Explicit),
-        None if demo => (-300, OffsetSource::Explicit),
-        None => discover_offset_min(),
+    let (offset_min, offset_source) = if args.greetd {
+        // System offset only: --offset-min is refused with
+        // --greetd and CRABBY_TZ_OFFSET_SECS is ignored.
+        system_offset_min()
+    } else {
+        match args.offset_min {
+            Some(n) => (n, OffsetSource::Explicit),
+            None if demo => (-300, OffsetSource::Explicit),
+            None => {
+                // A set-but-invalid offset env is an error in
+                // live preview, not a silent UTC fallback.
+                if let Some(v) = env_or_exit("CRABBY_TZ_OFFSET_SECS") {
+                    if crabby_login::time::parse_env_offset_secs(&v).is_none() {
+                        eprintln!(
+                            "crabby-login: CRABBY_TZ_OFFSET_SECS is set but invalid or out of range"
+                        );
+                        std::process::exit(2);
+                    }
+                }
+                discover_offset_min()
+            }
+        }
     };
     let prefs_path = if demo {
+        if env_or_exit("CRABBY_LOGIN_PREFS").is_some() {
+            eprintln!("crabby-login: warning: CRABBY_LOGIN_PREFS is ignored in demo/render mode");
+        }
         None
     } else {
+        let env_prefs = match env_or_exit("CRABBY_LOGIN_PREFS") {
+            Some(v) => {
+                if v.len() > 4096 || v.chars().any(|c| c.is_control()) {
+                    eprintln!("crabby-login: CRABBY_LOGIN_PREFS is oversize or contains controls");
+                    std::process::exit(2);
+                }
+                Some(v)
+            }
+            None => None,
+        };
         args.prefs
             .clone()
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| {
-                std::env::var("CRABBY_LOGIN_PREFS")
-                    .ok()
-                    .filter(|v| !v.trim().is_empty())
-            })
+            .or(env_prefs)
             .map(std::path::PathBuf::from)
             .or_else(default_path)
     };
@@ -2685,6 +3368,12 @@ fn main() {
         args.state,
         prefs_path,
     );
+    if args.greetd {
+        app.greetd_session = greetd_session;
+        if app.status.starts_with("greetd mode:") {
+            app.status = "greetd mode: socket verified at startup; sign-in relays PAM prompts from greetd and starts the selected session.".into();
+        }
+    }
     let text = Text::load();
 
     if let Some(path) = render {
@@ -2693,10 +3382,11 @@ fn main() {
         draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
         let png = encode_png_argb(fb.pixels(), w, h);
         if let Err(e) = write_render_png(&path, &png) {
-            eprintln!("crabby-login: {e}");
+            eprintln!("crabby-login: {}", clean(&e, 240));
             std::process::exit(2);
         }
-        println!("rendered {path} ({w}x{h})");
+        // No raw path echo.
+        println!("rendered screenshot ({w}x{h})");
         return;
     }
 
@@ -2712,19 +3402,27 @@ fn main() {
     let mut window = match create_window(&config) {
         Ok(w) => w,
         Err(e) => {
-            eprintln!("crabby-login: {e}");
+            eprintln!("crabby-login: {}", clean(&e.to_string(), 200));
             std::process::exit(1);
         }
     };
     let (mut w, mut h) = window.size();
+    let mut fb: Option<Framebuffer> = None;
     loop {
+        app.tick();
         match window.next_event(Duration::from_millis(250)) {
             Some(Event::Close) => {
-                if app.greetd {
-                    app.cancel_greetd("exit");
+                // A greeter must not be closable out from under
+                // greetd: Close is ignored in greetd mode
+                // (except once the session has Started, when
+                // should_exit already ends the loop).
+                if app.greetd && !app.should_exit {
+                    app.status =
+                        "Close ignored in greetd mode; sign in or use the power menu.".into();
+                } else {
+                    app.persist_prefs();
+                    break;
                 }
-                app.persist_prefs();
-                break;
             }
             Some(Event::Resize { width, height }) => {
                 w = width;
@@ -2743,20 +3441,27 @@ fn main() {
             }
             Some(Event::Text(s)) => {
                 // Counted for masked dots; stored only in the
-                // secure buffer in greetd mode.
+                // secure buffer in greetd mode. Modal dialogs
+                // (power, signed-in demo) take no entry.
                 if app.controller.phase == GreeterPhase::Greeter
                     && app.power.phase == PowerPhase::Idle
                 {
+                    app.last_entry_input = Some(Instant::now());
                     for c in s.chars().take(256) {
                         app.controller.entry_push(c);
                     }
                 }
             }
             Some(Event::Key {
-                key, pressed: true, ..
+                key,
+                pressed: true,
+                modifiers,
             }) => match key {
                 PKey::Backspace => {
-                    if app.power.phase == PowerPhase::Idle {
+                    if app.power.phase == PowerPhase::Idle
+                        && app.controller.phase == GreeterPhase::Greeter
+                    {
+                        app.last_entry_input = Some(Instant::now());
                         app.controller.entry_backspace();
                     }
                 }
@@ -2779,21 +3484,44 @@ fn main() {
                     }
                 }
                 PKey::Tab => {
-                    if app.power.phase == PowerPhase::Idle {
-                        let next =
-                            (app.controller.selected_user + 1) % app.controller.users.len().max(1);
-                        app.activate(&format!("user:{next}"));
+                    if app.power.phase == PowerPhase::Idle
+                        && app.controller.phase == GreeterPhase::Greeter
+                    {
+                        if modifiers.ctrl {
+                            // Ctrl+Tab cycles sessions (all of
+                            // them, not just the visible three).
+                            let len = app.controller.sessions.len().max(1);
+                            let next = if modifiers.shift {
+                                (app.controller.selected_session + len - 1) % len
+                            } else {
+                                (app.controller.selected_session + 1) % len
+                            };
+                            app.activate(&format!("session:{next}"));
+                        } else {
+                            let len = app.controller.users.len().max(1);
+                            let next = if modifiers.shift {
+                                (app.controller.selected_user + len - 1) % len
+                            } else {
+                                (app.controller.selected_user + 1) % len
+                            };
+                            app.activate(&format!("user:{next}"));
+                        }
                     }
                 }
                 _ => {}
             },
             _ => {}
         }
+        app.tick();
         let scale = window.scale_factor();
-        let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
-        let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
-        draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
-        window.present(fb.pixels(), pw, ph);
+        let (pw, ph) = capped_fb_size(w, h, scale);
+        // Reuse the framebuffer across frames at the same size.
+        let frame = fb.get_or_insert_with(|| Framebuffer::new(pw, ph));
+        if frame.width() != pw || frame.height() != ph {
+            *frame = Framebuffer::new(pw, ph);
+        }
+        draw(&mut app, &text, frame, w as f32, h as f32, scale);
+        window.present(frame.pixels(), pw, ph);
         if app.should_exit {
             // greetd started the session; the greeter exits.
             app.persist_prefs();
@@ -2813,7 +3541,7 @@ mod args_tests {
         assert!(p(&[]).is_ok());
         assert!(p(&["--demo", "--theme", "dark", "--render", "x.png"]).is_ok());
         assert!(p(&["--state", "password"]).is_ok());
-        assert!(p(&["--offset-min", "-300", "--now", "0"]).is_ok());
+        assert!(p(&["--demo", "--offset-min", "-300", "--now", "0"]).is_ok());
         for bad in [
             vec!["--theme", "dark", "--theme", "light"],
             vec!["--render", "a.png", "--render", "b.png"],
@@ -2978,10 +3706,10 @@ mod args_tests {
         app.activate("a11y-contrast");
         let saved = GreeterPrefs::load_from(&path);
         assert!(saved.accessibility.high_contrast);
-        assert_eq!(
-            saved.last_user,
-            app.controller.current_user().map(|u| u.username.clone())
-        );
+        // Reload-merge (login3): changing only accessibility
+        // must not overwrite the remembered user we merely
+        // fell back from.
+        assert_eq!(saved.last_user.as_deref(), Some("ghost-user"));
         let demo_app = App::new(
             ui::ThemeKind::Light,
             true,
@@ -3168,7 +3896,7 @@ mod proof17_tests {
             vec!["--offset-min=60"],
             vec!["--offset-min=-60"],
             vec!["--offset-min=0"],
-            vec!["--now=1"],
+            vec!["--demo", "--now=1"],
             vec!["--state=greeter"],
         ] {
             assert!(p(&good).is_ok(), "canonical {good:?} refused");
@@ -3273,5 +4001,217 @@ mod proof23_tests {
         assert!(p(&["--offset-min", "-800"]).is_err());
         assert!(p(&["--offset-min", "-720"]).is_ok());
         assert!(p(&["--offset-min", "840"]).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod login3_tests {
+    use super::*;
+    use crabby_login::time::OffsetSource;
+
+    fn p(v: &[&str]) -> Result<Args, String> {
+        parse_args(v.iter().map(|s| s.to_string()).collect())
+    }
+    fn demo_app() -> App {
+        App::new(
+            ThemeKind::Light,
+            true,
+            false,
+            false,
+            -300,
+            OffsetSource::Explicit,
+            None,
+            SeedState::Greeter,
+            None,
+        )
+    }
+
+    #[test]
+    fn login3_args_refusals_and_no_echo() {
+        // --offset-min / --now / --prefs mode refusals.
+        assert!(p(&["--greetd", "--offset-min", "60"]).is_err());
+        assert!(p(&["--now", "1000"]).is_err());
+        assert!(p(&["--demo", "--now", "1000"]).is_ok());
+        assert!(p(&["--render", "x.png", "--now", "1000"]).is_ok());
+        assert!(p(&["--state", "greeter", "--now", "1000"]).is_ok());
+        assert!(p(&["--demo", "--prefs", "x.txt"]).is_err());
+        assert!(p(&["--render", "x.png", "--prefs", "x.txt"]).is_err());
+        assert!(p(&["--prefs", "   "]).is_err());
+        assert!(p(&["--prefs", "x.txt"]).is_ok());
+        // Errors never echo raw argv values.
+        for bad in [
+            vec!["--theme", "secret-theme-value"],
+            vec!["--bogus-secret-value"],
+            vec!["--demo=secret-value"],
+            vec!["--state", "secret-state"],
+        ] {
+            let err = match p(&bad) {
+                Ok(_) => panic!("{bad:?} accepted"),
+                Err(e) => e,
+            };
+            assert!(!err.contains("secret"), "{bad:?} echoed: {err}");
+        }
+    }
+
+    #[test]
+    fn login3_time_source_reads_wall_fresh() {
+        assert_eq!(resolve_now(None, 12345), 12345);
+        assert_eq!(resolve_now(Some(999), 12345), 999);
+        let real = TimeSource::real();
+        let before = crabby_login::now_unix();
+        let got = real.now_unix();
+        let after = crabby_login::now_unix();
+        assert!((before..=after).contains(&got));
+    }
+
+    #[test]
+    fn login3_power_cancels_and_wipes_entry() {
+        let mut app = demo_app();
+        for c in "password".chars() {
+            app.controller.entry.push(c);
+        }
+        assert!(app.controller.entry.len() > 0);
+        app.activate("power:shutdown");
+        assert_eq!(app.controller.entry.len(), 0, "entry survived power open");
+        assert!(matches!(app.power.phase, PowerPhase::Confirming(_)));
+        // Auto-expire in tick, not only on confirm.
+        app.power.confirm_deadline_unix = Some(app.time.now_unix() - 1);
+        app.tick();
+        assert_eq!(app.power.phase, PowerPhase::Idle);
+        assert!(app.status.contains("expired"), "{}", app.status);
+        assert_eq!(app.power.other_sessions, 0, "hardcoded other_sessions");
+    }
+
+    #[test]
+    fn login3_signed_in_dialog_is_modal() {
+        let mut app = App::new(
+            ThemeKind::Light,
+            true,
+            false,
+            false,
+            -300,
+            OffsetSource::Explicit,
+            None,
+            SeedState::SignedIn,
+            None,
+        );
+        assert_eq!(app.controller.phase, GreeterPhase::SignedInDemo);
+        let user0 = app.controller.selected_user;
+        let locale0 = app.locale;
+        for id in [
+            "user:1",
+            "session:1",
+            "locale-next",
+            "a11y-large",
+            "power:sleep",
+        ] {
+            app.activate(id);
+        }
+        assert_eq!(app.controller.selected_user, user0);
+        assert_eq!(app.locale, locale0);
+        assert_eq!(app.power.phase, PowerPhase::Idle);
+        app.activate("signout");
+        assert_eq!(app.controller.phase, GreeterPhase::Greeter);
+    }
+
+    #[test]
+    fn login3_caps_simulation_disabled_in_greetd() {
+        let mut app = demo_app();
+        app.greetd = true;
+        app.activate("caps-toggle");
+        assert!(!app.caps_lock);
+        assert!(app.status.contains("disabled in greetd"), "{}", app.status);
+    }
+
+    #[test]
+    fn login3_prompt_idle_deadline_cancels_and_wipes() {
+        let mut app = demo_app();
+        app.greetd = true;
+        app.controller.enable_secure_entry();
+        app.prompt = Some(AuthMessageKind::Secret);
+        app.prompt_deadline = Some(Instant::now() - Duration::from_secs(1));
+        for c in "hunter2".chars() {
+            app.controller.entry.push(c);
+        }
+        app.tick();
+        assert!(app.prompt.is_none());
+        assert_eq!(app.controller.entry.len(), 0);
+        assert!(app.status.contains("timed out"), "{}", app.status);
+    }
+
+    #[test]
+    fn login3_settings_change_mid_prompt_cancels() {
+        let mut app = demo_app();
+        app.greetd = true;
+        app.controller.enable_secure_entry();
+        app.prompt = Some(AuthMessageKind::Secret);
+        app.prompt_deadline = Some(Instant::now() + Duration::from_secs(60));
+        for c in "hunter2".chars() {
+            app.controller.entry.push(c);
+        }
+        app.activate("locale-next");
+        assert!(app.prompt.is_none(), "prompt survived locale change");
+        assert_eq!(app.controller.entry.len(), 0);
+    }
+
+    #[test]
+    fn login3_merge_prefs_only_changed_fields() {
+        let mut baseline = GreeterPrefs::default();
+        baseline.last_user = Some("alice".into());
+        baseline.locale_code = Some("en_US.UTF-8".into());
+        let mut on_disk = baseline.clone();
+        on_disk.last_user = Some("external".into());
+        on_disk.last_session = Some("external-session".into());
+        let mut desired = baseline.clone();
+        desired.locale_code = Some("de_DE.UTF-8".into());
+        let merged = merge_prefs(&baseline, &on_disk, &desired);
+        assert_eq!(merged.last_user.as_deref(), Some("external"));
+        assert_eq!(merged.last_session.as_deref(), Some("external-session"));
+        assert_eq!(merged.locale_code.as_deref(), Some("de_DE.UTF-8"));
+    }
+
+    #[test]
+    fn login3_window_start_and_fb_cap() {
+        assert_eq!(window_start(2, 1, 3), 0);
+        assert_eq!(window_start(10, 0, 3), 0);
+        assert_eq!(window_start(10, 5, 3), 4);
+        assert_eq!(window_start(10, 9, 3), 7);
+        assert_eq!(window_start(10, 99, 3), 7);
+        let (pw, ph) = capped_fb_size(100_000, 100_000, 4.0);
+        assert!(u64::from(pw) * u64::from(ph) <= MAX_FB_PIXELS);
+        assert_eq!(capped_fb_size(1280, 820, 1.0), (1280, 820));
+        assert_eq!(capped_fb_size(0, 0, f32::NAN), (1, 1));
+    }
+
+    #[test]
+    fn login3_render_parents_created_private_and_depth_capped() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-login-login3-render-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let dest = base.join("a/b/out.png");
+        write_render_png(dest.to_str().unwrap(), b"png-bytes").unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"png-bytes");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(base.join("a"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700, "created parent not 0700");
+        }
+        // Too many missing components refused.
+        let deep = base.join("1/2/3/4/5/6/7/8/9/out.png");
+        assert!(check_render_destination(&deep).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn login3_env_string_strict() {
+        // env_string reads the process env; use a name nobody
+        // sets for the unset case. Set-but-invalid paths are
+        // covered by construction (blank/non-UTF8 branches).
+        assert_eq!(env_string("CRABBY_LOGIN_TEST_UNSET_XYZ").unwrap(), None);
     }
 }

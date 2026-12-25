@@ -33,8 +33,11 @@ pub use crabby_suite_ui::png;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, LoginSnapshot};
 pub use discover::{
-    discover_sessions, discover_sessions_in, discover_users, parse_desktop_session, parse_passwd,
-    session_dirs,
+    discover_sessions, discover_sessions_in, discover_sessions_in_with_status,
+    discover_sessions_with_status, discover_users, discover_users_with_status, is_valid_session_id,
+    is_valid_username, parse_desktop_session, parse_desktop_session_bytes, parse_passwd,
+    parse_passwd_with_status, session_dirs, PasswdParseStatus, SessionDiscoveryStatus,
+    UsersDiscoveryStatus,
 };
 pub use live::{
     a11y_command, apply_keyboard, build_session_env, logind_power, parse_exec_argv,
@@ -49,7 +52,7 @@ pub use model::{
     SessionKind, SubmitResult, UnavailableAuthenticator, KEYBOARDS, LOCALES,
     POWER_CONFIRM_TIMEOUT_SECS,
 };
-pub use persist::{default_path, default_path_from, GreeterPrefs};
+pub use persist::{default_path, default_path_from, GreeterPrefs, PrefsLoadStatus};
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use shell::{
     accessibility_tree, diagnose, initial_focus, is_clean_label, is_healthy, next_focus,
@@ -60,10 +63,30 @@ pub use time::{
     OffsetSource,
 };
 
-/// Wall-clock Unix seconds.
+/// Wall-clock Unix seconds, saturating instead of wrapping
+/// for times beyond `i64::MAX` seconds (a wrapping cast
+/// would turn a far-future clock into a negative time and
+/// expire every lockout/deadline at once). Pre-epoch clocks
+/// read as 0.
 pub fn now_unix() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
+        .map(|d| saturating_unix_secs(d.as_secs()))
         .unwrap_or(0)
+}
+
+fn saturating_unix_secs(secs: u64) -> i64 {
+    i64::try_from(secs).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::saturating_unix_secs;
+
+    #[test]
+    fn now_unix_cast_saturates() {
+        assert_eq!(saturating_unix_secs(0), 0);
+        assert_eq!(saturating_unix_secs(i64::MAX as u64), i64::MAX);
+        assert_eq!(saturating_unix_secs(u64::MAX), i64::MAX);
+    }
 }
