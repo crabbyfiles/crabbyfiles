@@ -475,6 +475,8 @@ pub struct ResolvedStatus {
 
 pub fn parse_resolvectl_status(text: &str) -> ResolvedStatus {
     let mut st = ResolvedStatus::default();
+    let mut dot_poisoned = false;
+    let mut dnssec_poisoned = false;
     for line in text.lines().take(512) {
         let t = line.trim();
         if let Some(v) = t.strip_prefix("DNS Servers:") {
@@ -490,16 +492,22 @@ pub fn parse_resolvectl_status(text: &str) -> ResolvedStatus {
                     st.search_domains.push(d.to_string());
                 }
             }
-        } else if t.starts_with("Protocols:") {
-            if t.contains("+DNSOverTLS") {
-                st.dns_over_tls = Some(true);
-            } else if t.contains("-DNSOverTLS") {
-                st.dns_over_tls = Some(false);
-            }
-            if t.contains("+DNSSEC") {
-                st.dnssec = Some(true);
-            } else if t.contains("-DNSSEC") {
-                st.dnssec = Some(false);
+        } else if let Some(v) = t.strip_prefix("Protocols:") {
+            // Whole tokens only, contradictions poison
+            // (proof32): +DNSSECfoo is not DNSSEC, and a
+            // later block never overwrites an earlier one.
+            for token in v.split_whitespace() {
+                let (slot, poisoned, value) = match token {
+                    "+DNSOverTLS" => (&mut st.dns_over_tls, &mut dot_poisoned, true),
+                    "-DNSOverTLS" => (&mut st.dns_over_tls, &mut dot_poisoned, false),
+                    "+DNSSEC" => (&mut st.dnssec, &mut dnssec_poisoned, true),
+                    "-DNSSEC" => (&mut st.dnssec, &mut dnssec_poisoned, false),
+                    _ => continue,
+                };
+                if slot.is_some_and(|prev| prev != value) {
+                    *poisoned = true;
+                }
+                *slot = if *poisoned { None } else { Some(value) };
             }
         }
     }
@@ -862,6 +870,9 @@ pub fn plan_hotspot(
             }
         }
         WifiSecurity::Wep => return Err("WEP hotspot is refused (weak security)".into()),
+        // Unknown security (proof32) is never planned as a
+        // secured hotspot.
+        WifiSecurity::Unknown => return Err("hotspot with unknown security is refused".into()),
         _ => match password {
             Some(p) if valid_passphrase(p) => {}
             _ => return Err("secured hotspot needs a transient password (never stored)".into()),
@@ -1235,5 +1246,32 @@ mod proof24_tests {
             "forged active claimed firewall on"
         );
         assert_eq!(parse_ufw_status("Status: inactive (something)\n"), None);
+    }
+}
+
+#[cfg(test)]
+mod proof32_tests {
+    use super::*;
+
+    #[test]
+    fn proof32_resolvectl_contradictory_or_suffixed_protocols_unknown() {
+        let st = parse_resolvectl_status(
+            "Global\n  Protocols: -DNSOverTLS -DNSSEC\n  DNS Servers: 1.1.1.1\nLink 2 (wlan0)\n  Protocols: +DNSOverTLS +DNSSECfoo\n",
+        );
+        assert_eq!(
+            st.dns_over_tls, None,
+            "contradictory DoT blocks resolved last-wins: {st:?}"
+        );
+        assert_eq!(
+            st.dnssec,
+            Some(false),
+            "+DNSSECfoo flipped the definite -DNSSEC: {st:?}"
+        );
+        let st = parse_resolvectl_status("Global\n  Protocols: +DNSOverTLS -DNSOverTLS +DNSSEC\n");
+        assert_eq!(st.dns_over_tls, None, "same-line contradiction resolved on");
+        assert_eq!(st.dnssec, Some(true));
+        let st = parse_resolvectl_status("Global\n  Protocols: -DNSOverTLS +DNSSEC\n");
+        assert_eq!(st.dns_over_tls, Some(false));
+        assert_eq!(st.dnssec, Some(true));
     }
 }

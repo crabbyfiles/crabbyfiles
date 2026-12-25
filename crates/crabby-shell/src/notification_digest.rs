@@ -458,6 +458,16 @@ impl DigestPolicy {
                             .ok()
                             .filter(|v| *v <= MAX_DUE_WINDOW_MINS),
                     );
+                    // max_per_app past max_items is invalid
+                    // (proof32): refuse the policy line whole
+                    // instead of keeping a policy validate()
+                    // would flag.
+                    let parsed = match parsed {
+                        (Some(e), Some(c), Some(r), Some(mi), Some(mpa), Some(d)) if mpa <= mi => {
+                            (Some(e), Some(c), Some(r), Some(mi), Some(mpa), Some(d))
+                        }
+                        _ => (None, None, None, None, None, None),
+                    };
                     if let (Some(e), Some(c), Some(r), Some(mi), Some(mpa), Some(d)) = parsed {
                         policy.enabled = e;
                         policy.critical_bypass = c;
@@ -494,9 +504,16 @@ impl DigestPolicy {
                 ["rule", app, mode] if policy.app_rules.len() < MAX_APP_RULES => {
                     let app = unesc(app);
                     if let Some(mode) = AppDigestMode::from_id(mode) {
+                        // Case-insensitive identity
+                        // (proof32), matching validate();
+                        // escaped control chars round-trip
+                        // by design and stay legal.
                         if !app.trim().is_empty()
                             && app.chars().count() <= MAX_APP_CHARS
-                            && !policy.app_rules.iter().any(|r| r.app == app)
+                            && !policy
+                                .app_rules
+                                .iter()
+                                .any(|r| r.app.eq_ignore_ascii_case(&app))
                         {
                             policy.app_rules.push(AppDigestRule { app, mode });
                         }
@@ -505,7 +522,12 @@ impl DigestPolicy {
                 _ => {}
             }
         }
-        if policy.schedules.is_empty() && !schedules_explicitly_empty {
+        // The explicit-empty marker wins over schedule
+        // lines in either order (proof32): a contradiction
+        // never resurrects releases the marker cancelled.
+        if schedules_explicitly_empty {
+            policy.schedules.clear();
+        } else if policy.schedules.is_empty() {
             policy.schedules = DigestPolicy::default().schedules;
         }
         policy
@@ -1458,5 +1480,47 @@ mod proof24_tests {
         ];
         let plan = plan_notification_digest(&items, &p, &proof24_clock());
         assert_eq!(plan.deliver_now, vec![7], "duplicate id delivered twice");
+    }
+}
+
+#[cfg(test)]
+mod proof32_tests {
+    use super::*;
+
+    #[test]
+    fn proof32_digest_explicit_empty_schedules_not_overridden() {
+        let p = DigestPolicy::from_text(
+            "crabby-notification-digest\t1\npolicy\t1\t0\t0\t10\t5\t60\nschedules\t0\nschedule\tcustom\t600\t127\t1\n",
+        );
+        assert!(
+            p.schedules.is_empty(),
+            "schedule line overrode the explicit empty marker: {:?}",
+            p.schedules
+        );
+        let p = DigestPolicy::from_text(
+            "crabby-notification-digest\t1\npolicy\t1\t0\t0\t10\t5\t60\nschedule\tcustom\t600\t127\t1\nschedules\t0\n",
+        );
+        assert!(
+            p.schedules.is_empty(),
+            "explicit empty marker after schedules ignored: {:?}",
+            p.schedules
+        );
+    }
+
+    #[test]
+    fn proof32_digest_case_duplicate_rules_and_incoherent_caps_not_kept() {
+        let p = DigestPolicy::from_text(
+            "crabby-notification-digest\t1\npolicy\t1\t0\t0\t2\t5\t60\nschedule\tbad%09id\t600\t127\t1\nrule\tMail\timmediate\nrule\tmail\tdigest\nrule\tbad%0Aapp\timmediate\n",
+        );
+        assert_eq!(
+            p.app_rules.len(),
+            2,
+            "case-duplicate app rule kept: {:?}",
+            p.app_rules
+        );
+        assert!(
+            p.max_per_app <= p.max_items,
+            "max_per_app > max_items kept: {p:?}"
+        );
     }
 }

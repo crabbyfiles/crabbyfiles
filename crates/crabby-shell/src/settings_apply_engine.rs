@@ -615,6 +615,11 @@ pub enum ReadBackExpect {
     /// `xrandr --query`: `output`'s current (`*`) mode is
     /// `mode`. A merely-advertised mode does not pass.
     DisplayMode { output: String, mode: String },
+    /// `powercfg /QUERY`: the AC (or DC) index line reads
+    /// exactly this value. Parsed per side (proof32): a
+    /// substring match let swapped AC/DC values verify each
+    /// other and an AC write verify off the DC line.
+    PowerCfgIndex { ac: Option<u32>, dc: Option<u32> },
 }
 
 /// Which audio tool's query output a volume read-back parses.
@@ -1008,20 +1013,86 @@ fn rfkill_matches(kind: &str, blocked: bool, stdout: &str) -> bool {
 /// Current mode of `output` in `xrandr --query`: the mode
 /// line carrying `*` inside that output's block.
 fn xrandr_current_mode_is(output: &str, mode: &str, stdout: &str) -> bool {
+    // Exactly one starred rate token in the output's block,
+    // on the claimed mode (proof32): two starred modes are
+    // contradictory, and a star glued to a garbage token is
+    // not a current-mode marker.
     let mut in_output = false;
+    let mut starred: Vec<&str> = Vec::new();
     for line in stdout.lines() {
         if !line.starts_with(char::is_whitespace) {
             in_output = line.split_whitespace().next() == Some(output);
             continue;
         }
-        if in_output {
-            let mut fields = line.split_whitespace();
-            if fields.next() == Some(mode) && line.contains('*') {
-                return true;
+        if !in_output {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        let Some(line_mode) = fields.next() else {
+            continue;
+        };
+        for token in fields {
+            if !token.contains('*') {
+                continue;
             }
+            let rate = token.strip_suffix('+').unwrap_or(token);
+            let Some(rate) = rate.strip_suffix('*') else {
+                return false;
+            };
+            let valid_rate = !rate.is_empty()
+                && rate.split_once('.').map_or(
+                    rate.bytes().all(|b| b.is_ascii_digit()),
+                    |(a, b)| {
+                        !a.is_empty()
+                            && !b.is_empty()
+                            && a.bytes().all(|c| c.is_ascii_digit())
+                            && b.bytes().all(|c| c.is_ascii_digit())
+                    },
+                );
+            if !valid_rate {
+                return false;
+            }
+            starred.push(line_mode);
         }
     }
-    false
+    starred == [mode]
+}
+
+/// `powercfg /QUERY` index for one side (proof32): the
+/// `Current AC/DC Power Setting Index: 0x…` line for the
+/// written side must read exactly `value`; a missing,
+/// malformed, or contradictory line for that side never
+/// verifies, and the other side's line is never consulted.
+fn powercfg_index_matches(ac: Option<u32>, dc: Option<u32>, stdout: &str) -> bool {
+    // Every written side must match its own line.
+    [(true, ac), (false, dc)]
+        .into_iter()
+        .all(|(is_ac, want)| want.is_none_or(|v| powercfg_side_matches(is_ac, v, stdout)))
+}
+
+fn powercfg_side_matches(ac: bool, value: u32, stdout: &str) -> bool {
+    let prefix = if ac {
+        "Current AC Power Setting Index:"
+    } else {
+        "Current DC Power Setting Index:"
+    };
+    let mut seen: Option<u32> = None;
+    for line in stdout.lines() {
+        let Some(rest) = line.trim().strip_prefix(prefix) else {
+            continue;
+        };
+        let token = rest.trim();
+        let parsed = token
+            .strip_prefix("0x")
+            .filter(|h| !h.is_empty() && h.len() <= 8 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|h| u32::from_str_radix(h, 16).ok());
+        match (seen, parsed) {
+            (_, None) => return false,
+            (Some(prev), Some(v)) if prev != v => return false,
+            (_, Some(v)) => seen = Some(v),
+        }
+    }
+    seen == Some(value)
 }
 
 /// Read-back for one fixed-template PowerShell write.
@@ -1269,12 +1340,17 @@ pub fn read_back_checks(plan: &BackendPlan, via: &str) -> Vec<ReadBackCheck> {
                 }
             }
             ["osascript", ..] => osascript_volume_check(&a),
-            ["powercfg", "/SETACVALUEINDEX" | "/SETDCVALUEINDEX", scheme, sub, setting, value] => {
+            ["powercfg", verb @ ("/SETACVALUEINDEX" | "/SETDCVALUEINDEX"), scheme, sub, setting, value] =>
+            {
                 value.parse::<u32>().ok().map(|v| ReadBackCheck {
                     argv: argv(&["powercfg", "/QUERY", scheme, sub, setting]),
                     // Query prints "Current AC Power Setting
-                    // Index: 0x00000001" (and the DC twin).
-                    expect: ReadBackExpect::Contains(format!("0x{v:08x}")),
+                    // Index: 0x00000001" (and the DC twin);
+                    // only the written side's line counts.
+                    expect: ReadBackExpect::PowerCfgIndex {
+                        ac: (*verb == "/SETACVALUEINDEX").then_some(v),
+                        dc: (*verb == "/SETDCVALUEINDEX").then_some(v),
+                    },
                     label: format!("powercfg {setting}"),
                 })
             }
@@ -1380,7 +1456,10 @@ pub fn read_back_checks(plan: &BackendPlan, via: &str) -> Vec<ReadBackCheck> {
                 ) {
                     (Some((sub, setting)), Some(secs)) => Some(ReadBackCheck {
                         argv: argv(&["powercfg", "/QUERY", "SCHEME_CURRENT", sub, setting]),
-                        expect: ReadBackExpect::Contains(format!("0x{secs:08x}")),
+                        expect: ReadBackExpect::PowerCfgIndex {
+                            ac: kind.ends_with("-ac").then_some(secs),
+                            dc: kind.ends_with("-dc").then_some(secs),
+                        },
                         label: format!(
                             "powercfg {}",
                             kind.trim_end_matches("-ac").trim_end_matches("-dc")
@@ -1402,8 +1481,30 @@ pub fn read_back_checks(plan: &BackendPlan, via: &str) -> Vec<ReadBackCheck> {
         };
         if let Some(check) = check {
             // AC+DC powercfg writes derive the same query;
-            // run it once.
-            if !checks.contains(&check) {
+            // merge them into one check verifying both
+            // sides (proof32), last write per side wins.
+            let merged = match &check.expect {
+                ReadBackExpect::PowerCfgIndex { ac, dc } => checks
+                    .iter_mut()
+                    .find(|c| {
+                        c.argv == check.argv
+                            && matches!(c.expect, ReadBackExpect::PowerCfgIndex { .. })
+                    })
+                    .map(|existing| {
+                        if let ReadBackExpect::PowerCfgIndex { ac: e_ac, dc: e_dc } =
+                            &mut existing.expect
+                        {
+                            if ac.is_some() {
+                                *e_ac = *ac;
+                            }
+                            if dc.is_some() {
+                                *e_dc = *dc;
+                            }
+                        }
+                    }),
+                _ => None,
+            };
+            if merged.is_none() && !checks.contains(&check) {
                 checks.push(check);
             }
         }
@@ -1458,6 +1559,9 @@ pub fn verify_plan(runner: &dyn CommandRunner, plan: &BackendPlan, via: &str) ->
             ReadBackExpect::Rfkill { kind, blocked } => rfkill_matches(kind, *blocked, &out.stdout),
             ReadBackExpect::DisplayMode { output, mode } => {
                 xrandr_current_mode_is(output, mode, &out.stdout)
+            }
+            ReadBackExpect::PowerCfgIndex { ac, dc } => {
+                powercfg_index_matches(*ac, *dc, &out.stdout)
             }
         };
         if !matched {
@@ -2915,7 +3019,10 @@ mod tests {
         assert_eq!(checks.len(), 1, "AC+DC dedupe to one query");
         assert_eq!(
             checks[0].expect,
-            ReadBackExpect::Contains("0x00000258".into())
+            ReadBackExpect::PowerCfgIndex {
+                ac: Some(600),
+                dc: Some(600)
+            }
         );
         // Honestly unverifiable shapes derive nothing.
         for (via, write) in [
@@ -3347,5 +3454,114 @@ mod proof25_tests {
             verify_plan(&r, &p, "xset"),
             VerifyOutcome::Verified { .. }
         ));
+    }
+}
+
+#[cfg(test)]
+mod proof32_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, MockRunner};
+
+    fn plan_via(id: &'static str, via: &'static str, steps: &[&[&str]]) -> BackendPlan {
+        BackendPlan {
+            id,
+            label: id.to_string(),
+            alternatives: vec![(
+                via,
+                steps
+                    .iter()
+                    .map(|argv| argv.iter().map(|s| s.to_string()).collect())
+                    .collect(),
+            )],
+            confirmation_required: false,
+        }
+    }
+
+    #[test]
+    fn proof32_powercfg_ac_dc_swapped_indexes_never_verify() {
+        let p = plan_via(
+            "power.sleep",
+            "powercfg",
+            &[
+                &["powercfg", "/change", "standby-timeout-ac", "1"],
+                &["powercfg", "/change", "standby-timeout-dc", "2"],
+            ],
+        );
+        // AC holds the DC value and vice versa: both writes are
+        // wrong, yet each hex string appears somewhere.
+        let r = MockRunner::new().on(
+            &["powercfg", "/QUERY", "SCHEME_CURRENT", "SUB_SLEEP", "STANDBYIDLE"],
+            CommandOutput::ok(
+                "Current AC Power Setting Index: 0x00000078\nCurrent DC Power Setting Index: 0x0000003c\n",
+            ),
+        );
+        assert!(
+            matches!(
+                verify_plan(&r, &p, "powercfg"),
+                VerifyOutcome::Mismatch { .. }
+            ),
+            "swapped AC/DC indexes verified"
+        );
+        // A lone AC write must not verify off the DC line.
+        let p = plan_via(
+            "power.sleep",
+            "powercfg",
+            &[&[
+                "powercfg",
+                "/SETACVALUEINDEX",
+                "SCHEME_CURRENT",
+                "SUB_SLEEP",
+                "STANDBYIDLE",
+                "60",
+            ]],
+        );
+        let r = MockRunner::new().on(
+            &["powercfg", "/QUERY", "SCHEME_CURRENT", "SUB_SLEEP", "STANDBYIDLE"],
+            CommandOutput::ok(
+                "Current AC Power Setting Index: 0x00000078\nCurrent DC Power Setting Index: 0x0000003c\n",
+            ),
+        );
+        assert!(
+            matches!(
+                verify_plan(&r, &p, "powercfg"),
+                VerifyOutcome::Mismatch { .. }
+            ),
+            "AC write verified off the DC line"
+        );
+        // Correct sides still verify.
+        let p = plan_via(
+            "power.sleep",
+            "powercfg",
+            &[
+                &["powercfg", "/change", "standby-timeout-ac", "1"],
+                &["powercfg", "/change", "standby-timeout-dc", "2"],
+            ],
+        );
+        let r = MockRunner::new().on(
+            &["powercfg", "/QUERY", "SCHEME_CURRENT", "SUB_SLEEP", "STANDBYIDLE"],
+            CommandOutput::ok(
+                "Current AC Power Setting Index: 0x0000003c\nCurrent DC Power Setting Index: 0x00000078\n",
+            ),
+        );
+        assert!(matches!(
+            verify_plan(&r, &p, "powercfg"),
+            VerifyOutcome::Verified { .. }
+        ));
+    }
+
+    #[test]
+    fn proof32_xrandr_two_current_modes_or_garbage_star_not_current() {
+        let two = "eDP-1 connected 1920x1080+0+0\n   1920x1080 60.00*\n   1280x720 60.00*\n";
+        assert!(
+            !xrandr_current_mode_is("eDP-1", "1920x1080", two),
+            "two starred modes read as a definite current mode"
+        );
+        let garbage = "eDP-1 connected\n   1920x1080 60.00 garbage*\n";
+        assert!(
+            !xrandr_current_mode_is("eDP-1", "1920x1080", garbage),
+            "star glued to a garbage token counted as current"
+        );
+        let ok = "eDP-1 connected 1920x1080+0+0\n   1920x1080 60.00*+ 59.94\n   1280x720 60.00\n";
+        assert!(xrandr_current_mode_is("eDP-1", "1920x1080", ok));
     }
 }

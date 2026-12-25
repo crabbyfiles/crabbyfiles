@@ -696,6 +696,7 @@ pub struct RadioState {
 pub fn parse_nmcli_radio(text: &str) -> RadioState {
     let mut st = RadioState::default();
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let mut seen_wwan_column = false;
     if lines.len() >= 2 && lines[0].contains("WIFI") {
         let heads: Vec<&str> = lines[0].split_whitespace().collect();
         let vals: Vec<&str> = lines[1].split_whitespace().collect();
@@ -716,14 +717,20 @@ pub fn parse_nmcli_radio(text: &str) -> RadioState {
                 }
                 "WWAN" if !seen_wwan => {
                     seen_wwan = true;
+                    seen_wwan_column = true;
                     st.wwan = on;
                 }
                 _ => {}
             }
         }
     }
+    // Airplane derives only when WWAN is known or the column
+    // is absent (proof32): a present-but-garbage WWAN value
+    // is unknown, not off.
     if let (Some(w), wwan) = (st.wifi, st.wwan) {
-        st.airplane = Some(!w && wwan != Some(true));
+        if wwan.is_some() || !seen_wwan_column {
+            st.airplane = Some(!w && wwan != Some(true));
+        }
     }
     st
 }
@@ -2563,5 +2570,30 @@ mod proof24_tests {
         let st = parse_localectl("System Locale: LANG=en_US.UTF-8\nVC Keymap: us\n");
         assert_eq!(st.locale.as_deref(), Some("en_US.UTF-8"));
         assert_eq!(st.keymap.as_deref(), Some("us"));
+    }
+}
+
+#[cfg(test)]
+mod proof32_tests {
+    use super::*;
+
+    #[test]
+    fn proof32_nmcli_radio_garbage_wwan_airplane_unknown() {
+        let st = parse_nmcli_radio(
+            "WIFI-HW  WIFI     WWAN-HW  WWAN\nenabled  disabled enabled  bogus\n",
+        );
+        assert_eq!(st.wifi, Some(false));
+        assert_eq!(st.wwan, None);
+        assert_eq!(
+            st.airplane, None,
+            "airplane derived definite-on from garbage WWAN: {st:?}"
+        );
+        let st = parse_nmcli_radio(
+            "WIFI-HW  WIFI     WWAN-HW  WWAN\nenabled  disabled enabled  disabled\n",
+        );
+        assert_eq!(st.airplane, Some(true));
+        // No WWAN column at all may still derive.
+        let st = parse_nmcli_radio("WIFI-HW  WIFI\nenabled  disabled\n");
+        assert_eq!(st.airplane, Some(true));
     }
 }
