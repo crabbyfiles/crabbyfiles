@@ -18150,10 +18150,51 @@ fn read_capped(stream: &mut dyn Read, kind: FetchKind) -> FetchResult<Vec<u8>> {
     Ok(raw)
 }
 
+/// One status line, strictly: `HTTP-version SP status-code
+/// [SP reason-phrase]` (RFC 9112 section 4), where
+/// HTTP-version is `HTTP "/" DIGIT "." DIGIT` (the name is
+/// case-sensitive) and status-code is exactly 3DIGIT. Parsing
+/// the code as a bare integer and ignoring the version would
+/// accept spellings a strict intermediary rejects -- and
+/// reinterpret them: `0204`/`+204` acquiring bodyless
+/// framing, `+103` skipped as an interim head, `GARBAGE 200`
+/// treated as HTTP at all. That is a framing differential,
+/// not leniency. An omitted reason phrase stays accepted
+/// (servers send it, and it changes no framing); control
+/// bytes other than HTAB are not reason-phrase content.
+fn parse_status_line(line: &str) -> Option<(u16, &str)> {
+    let bytes = line.as_bytes();
+    // Fixed layout: "HTTP/" DIGIT "." DIGIT SP 3DIGIT, then
+    // end-of-line or SP reason-phrase.
+    if bytes.len() < 12
+        || &bytes[..5] != b"HTTP/"
+        || !bytes[5].is_ascii_digit()
+        || bytes[6] != b'.'
+        || !bytes[7].is_ascii_digit()
+        || bytes[8] != b' '
+        || !bytes[9..12].iter().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let status: u16 = line[9..12].parse().ok()?;
+    let reason = match bytes.get(12) {
+        None => "",
+        Some(b' ') => &line[13..],
+        Some(_) => return None,
+    };
+    if reason
+        .bytes()
+        .any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+    {
+        return None;
+    }
+    Some((status, reason))
+}
+
 /// Status code from a response head's status line, parsed the
 /// same way `parse_http_response` parses it.
 fn head_status(head: &str) -> Option<u16> {
-    head.lines().next()?.splitn(3, ' ').nth(1)?.parse().ok()
+    parse_status_line(head.lines().next()?).map(|(status, _)| status)
 }
 
 /// Informational responses (RFC 9110 section 15.2) precede the
@@ -18376,8 +18417,18 @@ fn response_complete(raw: &[u8]) -> bool {
         let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
             return false;
         };
-        let head = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
-        let status = head_status(&head).unwrap_or(0);
+        // Not lowercased: the status line's `HTTP` name is
+        // case-sensitive, and the field-name checks below are
+        // already case-insensitive.
+        let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+        // A malformed status line is decided by the head
+        // alone, like a malformed field line below: stop
+        // reading so `parse_http_response` can reject it
+        // instead of waiting for a body framed under a status
+        // (`0204`, `+103`, `GARBAGE 200`) it will not honour.
+        let Some(status) = head_status(&head) else {
+            return true;
+        };
         if is_interim_status(status) {
             raw = &raw[split + 4..];
             continue;
@@ -18492,13 +18543,9 @@ pub fn parse_http_response(raw: &[u8]) -> FetchResult<HttpResponse> {
     let head = String::from_utf8_lossy(&raw[..split]).into_owned();
     let mut lines = head.lines();
     let status_line = lines.next().unwrap_or("");
-    let mut parts = status_line.splitn(3, ' ');
-    let _version = parts.next();
-    let status: u16 = parts
-        .next()
-        .and_then(|s| s.parse().ok())
+    let (status, reason) = parse_status_line(status_line)
         .ok_or_else(|| FetchError::Io(format!("bad HTTP status line: {status_line:?}")))?;
-    let reason = parts.next().unwrap_or("").to_string();
+    let reason = reason.to_string();
     // Every field line must be well-formed (see
     // `parse_field_line`): trimming a name into validity or
     // dropping a colon-less line would let this client frame
@@ -20077,6 +20124,87 @@ mod tests {
                 .unwrap();
         assert_eq!(resp.status, 204);
         assert!(resp.body.is_empty());
+    }
+
+    #[test]
+    fn http_response_rejects_malformed_status_line() {
+        // The status line is `HTTP-version SP status-code SP
+        // [reason-phrase]` with HTTP-version `HTTP "/" DIGIT "."
+        // DIGIT` and status-code exactly 3DIGIT (RFC 9112
+        // section 4). Parsing the code as a bare integer and
+        // ignoring the version accepts spellings a strict
+        // intermediary rejects -- and, worse, reinterprets them:
+        // `0204`/`+204` become bodyless here, `+103` is skipped
+        // as an interim head, and `GARBAGE 200` is not HTTP at
+        // all. That is a framing differential, not leniency.
+        for raw in [
+            &b"GARBAGE 200 OK\r\nContent-Length: 5\r\n\r\nhello"[..],
+            b"http/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+            b"HTTP/1.10 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+            b"HTTP/1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+            b"HTTP/1.1 +200 OK\r\nContent-Length: 5\r\n\r\nhello",
+            b"HTTP/1.1 0200 OK\r\nContent-Length: 5\r\n\r\nhello",
+            b"HTTP/1.1 2000 OK\r\nContent-Length: 5\r\n\r\nhello",
+            b"HTTP/1.1 99 Weird\r\nContent-Length: 5\r\n\r\nhello",
+            // Bodyless/interim statuses under a non-3DIGIT
+            // spelling must not acquire bodyless/interim
+            // framing this client alone honours.
+            b"HTTP/1.1 0204 No Content\r\nContent-Length: 5\r\n\r\nhello",
+            b"HTTP/1.1 +204 No Content\r\nContent-Length: 5\r\n\r\nhello",
+            b"HTTP/1.1 0101 Switching Protocols\r\nContent-Length: 5\r\n\r\nhello",
+            b"HTTP/1.1 +103 Early Hints\r\n\r\n\
+              HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+            // Control bytes are not reason-phrase content
+            // (only HTAB/SP/VCHAR/obs-text are).
+            b"HTTP/1.1 200 O\x01K\r\nContent-Length: 5\r\n\r\nhello",
+            b"HTTP/1.1 200 O\x0cK\r\nContent-Length: 5\r\n\r\nhello",
+        ] {
+            assert!(
+                parse_http_response(raw).is_err(),
+                "accepted malformed status line: {:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+        // The read loop must agree: a malformed status line is
+        // decided by the head alone, so stop reading and let
+        // the parser reject it instead of waiting for a body
+        // framed under a status this client will not honour
+        // (or treating a `+103` head as an interim to skip).
+        assert!(response_complete(
+            b"GARBAGE 200 OK\r\nContent-Length: 5\r\n\r\nhel"
+        ));
+        assert!(response_complete(b"HTTP/1.1 +103 Early Hints\r\n\r\n"));
+        // Well-formed status lines still parse: HTTP/1.0, an
+        // omitted reason phrase, a trailing SP with empty
+        // reason, an unknown 3DIGIT extension code, and
+        // HTAB/obs-text in the reason.
+        for (raw, status) in [
+            (
+                &b"HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nhello"[..],
+                200,
+            ),
+            (b"HTTP/1.1 200\r\nContent-Length: 5\r\n\r\nhello", 200),
+            (b"HTTP/1.1 204 \r\nContent-Length: 5\r\n\r\nhello", 204),
+            (b"HTTP/1.1 599 Weird\r\nContent-Length: 5\r\n\r\nhello", 599),
+        ] {
+            let resp = parse_http_response(raw).unwrap();
+            assert_eq!(resp.status, status);
+        }
+        let resp = parse_http_response(
+            "HTTP/1.1 200 caf\u{e9}\tOK\r\nContent-Length: 5\r\n\r\nhello".as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"hello");
+        // A valid head still waits for its Content-Length body
+        // in the read loop (the strict check must not decide
+        // every head early).
+        assert!(!response_complete(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhel"
+        ));
+        assert!(response_complete(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"
+        ));
     }
 
     #[test]
