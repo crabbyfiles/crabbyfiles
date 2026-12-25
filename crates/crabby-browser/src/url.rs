@@ -432,8 +432,13 @@ fn modifier_letter_ascii(c: char) -> Option<char> {
 /// non-ASCII and stay unmapped), and the modifier
 /// letters whose compatibility form is a single ASCII
 /// letter (spacing modifiers, phonetic-extension
-/// modifier capitals/smalls, subscript i/r/u/v), so
-/// such a spelling is the same host as the plain form
+/// modifier capitals/smalls, subscript i/r/u/v), and
+/// the characters UTS46 maps to nothing (soft hyphen,
+/// combining grapheme joiner, Hangul/Khmer/Mongolian
+/// fillers, zero-width space, word joiner and the
+/// invisible/format controls, variation selectors
+/// including the supplement, BOM), which are dropped,
+/// so such a spelling is the same host as the plain form
 /// (enclosed/script
 /// loopback included),
 /// never a distinct origin. Forms UTS46 maps to
@@ -540,6 +545,34 @@ fn decode_host_spelling(host: &str) -> Option<String> {
                 const LIGATURES: [&str; 7] = ["ff", "fi", "fl", "ffi", "ffl", "st", "st"];
                 mapped.push_str(LIGATURES[(c as u32 - 0xfb00) as usize]);
             }
+            // Characters UTS46 maps to nothing (ignored):
+            // soft hyphen, combining grapheme joiner,
+            // Hangul/Khmer fillers, Mongolian variation
+            // selectors and vowel separator, zero-width
+            // space, word joiner / invisible operators /
+            // format controls, Hangul filler, variation
+            // selectors, BOM, halfwidth Hangul filler,
+            // shorthand and musical format controls, and
+            // the variation-selector supplement. Dropped,
+            // so the spelling is the host without them.
+            // ZWNJ/ZWJ and the bidi controls are not in
+            // this set (context-checked / disallowed) and
+            // stay refused by the label rules.
+            '\u{ad}'
+            | '\u{34f}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{206a}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0100}'..='\u{e01ef}' => {}
             c => match mathematical_alphanumeric_ascii(c).or_else(|| modifier_letter_ascii(c)) {
                 Some(ascii) => mapped.push(ascii),
                 None => mapped.push(c),
@@ -3204,6 +3237,110 @@ mod tests {
         // A modifier localhost file host is the empty host.
         assert_eq!(
             parse_absolute(&format!("file://{modifier_localhost}/share"))
+                .unwrap()
+                .host,
+            ""
+        );
+    }
+
+    #[test]
+    fn uts46_ignored_host_characters_canonicalize() {
+        // Next UTS46 class after modifier letters: the
+        // characters domain-to-ASCII maps to nothing
+        // (ignored) -- soft hyphen, combining grapheme
+        // joiner, Hangul/Khmer/Mongolian fillers and
+        // variation selectors, zero-width space, word
+        // joiner and invisible operators, variation
+        // selectors (including the supplement), BOM,
+        // shorthand/musical format controls. They are
+        // the same host as the spelling without them,
+        // never a distinct origin or a refusal -- and
+        // localhost with one inside is loopback, not a
+        // public domain. (Verified against Node's
+        // WHATWG URL parser, codepoint by codepoint,
+        // in localhost/example/loopback spellings.)
+        const IGNORED: &[(u32, u32)] = &[
+            (0x00ad, 0x00ad),
+            (0x034f, 0x034f),
+            (0x115f, 0x1160),
+            (0x17b4, 0x17b5),
+            (0x180b, 0x180f),
+            (0x200b, 0x200b),
+            (0x2060, 0x2064),
+            (0x206a, 0x206f),
+            (0x3164, 0x3164),
+            (0xfe00, 0xfe0f),
+            (0xfeff, 0xfeff),
+            (0xffa0, 0xffa0),
+            (0x1bca0, 0x1bca3),
+            (0x1d173, 0x1d17a),
+            (0xe0100, 0xe01ef),
+        ];
+        for (first, last) in IGNORED {
+            for cp in *first..=*last {
+                let raw = char::from_u32(cp).unwrap();
+                let u = parse_absolute(&format!("https://x{raw}y.example.com/a"))
+                    .unwrap_or_else(|| panic!("U+{cp:04X}"));
+                assert_eq!(u.host, "xy.example.com", "U+{cp:04X}");
+                assert!(!u.is_local(), "U+{cp:04X}");
+            }
+        }
+        // Ignored characters compose inside a label and
+        // at its edges, mixed with plain ASCII;
+        // percent-encoded UTF-8 decodes, then drops.
+        for (raw, host) in [
+            ("https://exam\u{200b}ple.com/a", "example.com"),
+            ("https://\u{00ad}example.com/a", "example.com"),
+            ("https://example\u{fe0f}.com/a", "example.com"),
+            (
+                "https://local%c2%adhost.example.com/a",
+                "localhost.example.com",
+            ),
+            ("https://exam%e2%80%8bple.com/a", "example.com"),
+            // Loopback digits with an ignored character
+            // inside are still the loopback address.
+            ("http://127\u{00ad}.0.0.1/a", "127.0.0.1"),
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, host, "{raw}");
+        }
+        assert!(parse_absolute("http://127\u{00ad}.0.0.1/a")
+            .unwrap()
+            .is_local());
+        // Neighbours UTS46 does not ignore stay refused
+        // or distinct, never silently dropped: ZWNJ/ZWJ
+        // are context-checked (Node throws here), and
+        // the katakana-hiragana prolonged sound mark is
+        // a real label character (Node punycodes it).
+        assert!(parse_absolute("https://local\u{200c}host/a").is_none());
+        assert!(parse_absolute("https://local\u{200d}host/a").is_none());
+        assert_eq!(
+            parse_absolute("https://\u{30fc}.example.com/a")
+                .unwrap()
+                .host,
+            "\u{30fc}.example.com"
+        );
+        // Removal happens before the ends-in-a-number
+        // rule, so an ignored character cannot smuggle
+        // a hex TLD past it.
+        assert!(parse_absolute("https://example.0x7f\u{00ad}/a").is_none());
+        // Localhost with ignored characters inside
+        // canonicalizes and classifies local in every
+        // entry point.
+        let ignored_localhost = "local\u{00ad}h\u{200b}ost";
+        let local = parse_absolute(&format!("http://{ignored_localhost}/app")).unwrap();
+        assert_eq!(local.host, "localhost");
+        assert!(local.is_local());
+        assert!(is_local_host(ignored_localhost));
+        assert!(is_local_host(&format!("dev.{ignored_localhost}")));
+        assert_eq!(
+            web(&format!("{ignored_localhost}:8080/app")).display(),
+            "http://localhost:8080/app"
+        );
+        // An ignored-character localhost file host is
+        // the empty host.
+        assert_eq!(
+            parse_absolute(&format!("file://{ignored_localhost}/share"))
                 .unwrap()
                 .host,
             ""
