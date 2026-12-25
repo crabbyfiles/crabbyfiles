@@ -605,7 +605,36 @@ fn canonical_u64(text: &str) -> Option<u64> {
 }
 
 impl MergeJobs {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.entries.len() > MAX_JOBS {
+            return Err(format!("merge jobs file is full ({MAX_JOBS}); refusing"));
+        }
+        for (i, job) in self.entries.iter().enumerate() {
+            valid_label(&job.name, "name")?;
+            valid_label(&job.template_label, "template label")?;
+            valid_label(&job.source_label, "source label")?;
+            if !job.mapping_spec.is_empty() {
+                valid_label_max(&job.mapping_spec, "mapping", 2_048)?;
+            }
+            if self.entries[..i]
+                .iter()
+                .any(|j| j.name.eq_ignore_ascii_case(&job.name))
+            {
+                return Err(format!("merge job {:?} already exists", job.name));
+            }
+        }
+        Ok(())
+    }
+
     pub fn add(&mut self, job: MergeJob) -> Result<MergeJob, String> {
+        let mut candidate = self.clone();
+        let out = candidate.add_candidate(job)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(out)
+    }
+
+    fn add_candidate(&mut self, job: MergeJob) -> Result<MergeJob, String> {
         valid_label(&job.name, "name")?;
         valid_label(&job.template_label, "template label")?;
         valid_label(&job.source_label, "source label")?;
@@ -682,6 +711,7 @@ impl MergeJobs {
         if !text.ends_with('\n') || text.contains('\r') || jobs.encode() != text {
             return Err("mail-merge jobs file has a non-canonical shape; refusing".into());
         }
+        jobs.validate()?;
         Ok(jobs)
     }
 }
@@ -751,6 +781,7 @@ pub fn load_merge_jobs(dir: &Path) -> Result<Option<MergeJobs>, String> {
 }
 
 pub fn save_merge_jobs(dir: &Path, jobs: &MergeJobs) -> Result<PathBuf, String> {
+    jobs.validate()?;
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = merge_jobs_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -970,5 +1001,36 @@ mod tests {
             check!(MergeJobs::decode(&bad).is_err(), "decode accepts {bad:?}");
         }
         assert!(fails.is_empty(), "proof91 failures: {fails:?}");
+    }
+
+    #[test]
+    fn seed_invalid_book_refuses_mutation_and_save_unchanged() {
+        let mut jobs = MergeJobs::default();
+        for name in ["Welcome", "welcome"] {
+            jobs.entries.push(MergeJob {
+                name: name.into(),
+                template_label: "password=hunter2".into(),
+                source_label: "List".into(),
+                mapping_spec: String::new(),
+                at_unix: 42,
+            });
+        }
+        let snapshot = jobs.clone();
+        assert!(jobs
+            .add(MergeJob {
+                name: "Fresh".into(),
+                template_label: "Template".into(),
+                source_label: "List".into(),
+                mapping_spec: String::new(),
+                at_unix: 43,
+            })
+            .is_err());
+        assert_eq!(jobs, snapshot);
+        let dir =
+            std::env::temp_dir().join(format!("crabby-office-jobs-seed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(save_merge_jobs(&dir, &jobs).is_err());
+        assert!(!merge_jobs_path(&dir).exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

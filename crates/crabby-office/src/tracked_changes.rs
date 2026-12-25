@@ -137,6 +137,101 @@ pub struct TrackedChanges {
 }
 
 impl TrackedChanges {
+    pub fn validate(&self) -> Result<(), String> {
+        valid_text(&self.title, "title", false)?;
+        if self.base.len() > MAX_BLOCKS {
+            return Err(format!(
+                "tracked changes base has {} blocks; {MAX_BLOCKS} max, refusing",
+                self.base.len()
+            ));
+        }
+        for block in &self.base {
+            valid_text(block, "base block", true)?;
+        }
+        if self.changes.len() > MAX_CHANGES {
+            return Err(format!(
+                "tracked changes already hold {MAX_CHANGES} changes; refusing"
+            ));
+        }
+        for (i, change) in self.changes.iter().enumerate() {
+            if change.id != format!("chg-{}", i + 1) {
+                return Err(format!(
+                    "tracked-change id {:?} out of sequence; refusing",
+                    change.id
+                ));
+            }
+            valid_author(&change.author)?;
+            valid_text(&change.before, "before text", true)?;
+            valid_text(&change.after, "after text", true)?;
+            valid_text(&change.note, "note", true)?;
+            match change.kind {
+                TrackedKind::Insert => {
+                    if !change.before.is_empty() || change.after.trim().is_empty() {
+                        return Err("insert change needs empty before and non-empty after".into());
+                    }
+                    if change.block > self.base.len() {
+                        return Err(format!(
+                            "insert anchor block {} past base end {}; refusing",
+                            change.block,
+                            self.base.len()
+                        ));
+                    }
+                }
+                TrackedKind::Delete | TrackedKind::Replace | TrackedKind::Format => {
+                    if change.block >= self.base.len() {
+                        return Err(format!(
+                            "{} anchor block {} outside base of {}; refusing",
+                            change.kind.token(),
+                            change.block,
+                            self.base.len()
+                        ));
+                    }
+                    if change.before != self.base[change.block] {
+                        return Err(format!(
+                            "{} before text does not match base block {}; refusing",
+                            change.kind.token(),
+                            change.block
+                        ));
+                    }
+                    match change.kind {
+                        TrackedKind::Delete if !change.after.is_empty() => {
+                            return Err("delete change needs empty after text".into());
+                        }
+                        TrackedKind::Replace
+                            if change.after.trim().is_empty() || change.after == change.before =>
+                        {
+                            return Err(
+                                "replace change needs different non-empty after text".into()
+                            );
+                        }
+                        TrackedKind::Format
+                            if change.after != change.before || change.note.trim().is_empty() =>
+                        {
+                            return Err(
+                                "format change keeps the text and needs a note naming the formatting"
+                                    .into(),
+                            );
+                        }
+                        _ => {}
+                    }
+                    if change.state == ChangeState::Pending
+                        && self.changes[..i].iter().any(|c| {
+                            c.state == ChangeState::Pending
+                                && c.kind != TrackedKind::Insert
+                                && c.block == change.block
+                        })
+                    {
+                        return Err(format!(
+                            "base block {} already has a pending structural change; refusing",
+                            change.block
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn new(title: &str, base: Vec<String>) -> Result<TrackedChanges, String> {
         valid_text(title, "title", false)?;
         if base.len() > MAX_BLOCKS {
@@ -263,6 +358,23 @@ impl TrackedChanges {
         note: &str,
         now: u64,
     ) -> Result<String, String> {
+        let mut candidate = self.clone();
+        let out = candidate.push_change_candidate(author, kind, block, before, after, note, now)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(out)
+    }
+
+    fn push_change_candidate(
+        &mut self,
+        author: &str,
+        kind: TrackedKind,
+        block: usize,
+        before: String,
+        after: String,
+        note: &str,
+        now: u64,
+    ) -> Result<String, String> {
         valid_author(author)?;
         valid_text(&before, "before text", true)?;
         valid_text(&after, "after text", true)?;
@@ -361,6 +473,14 @@ impl TrackedChanges {
     /// Accept/reject one change. Already-resolved or unknown
     /// ids refuse; the state is never silently re-decided.
     pub fn resolve(&mut self, id: &str, accept: bool) -> Result<String, String> {
+        let mut candidate = self.clone();
+        let out = candidate.resolve_candidate(id, accept)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(out)
+    }
+
+    fn resolve_candidate(&mut self, id: &str, accept: bool) -> Result<String, String> {
         let change = self
             .changes
             .iter_mut()
@@ -389,6 +509,18 @@ impl TrackedChanges {
     /// Accept/reject every pending change (optionally only
     /// one author's). Nothing pending in scope refuses.
     pub fn resolve_scope(&mut self, author: Option<&str>, accept: bool) -> Result<usize, String> {
+        let mut candidate = self.clone();
+        let out = candidate.resolve_scope_candidate(author, accept)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(out)
+    }
+
+    fn resolve_scope_candidate(
+        &mut self,
+        author: Option<&str>,
+        accept: bool,
+    ) -> Result<usize, String> {
         if let Some(author) = author {
             valid_author(author)?;
         }
@@ -615,6 +747,7 @@ impl TrackedChanges {
                 last.state = state;
             }
         }
+        doc.validate()?;
         Ok(doc)
     }
 }
@@ -684,6 +817,7 @@ pub fn load_tracked(dir: &Path) -> Result<Option<TrackedChanges>, String> {
 }
 
 pub fn save_tracked(dir: &Path, doc: &TrackedChanges) -> Result<PathBuf, String> {
+    doc.validate()?;
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = tracked_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -847,6 +981,26 @@ mod tests {
             assert!(load_tracked(&dir).is_err());
             assert!(save_tracked(&dir, &doc()).is_err());
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seed_invalid_book_refuses_mutation_and_save_unchanged() {
+        let mut doc = TrackedChanges::demo();
+        let mut rogue = doc.changes[0].clone();
+        rogue.id = "chg-99".into();
+        rogue.before = "not the base block".into();
+        doc.changes.push(rogue);
+        let snapshot = doc.clone();
+        assert!(doc.resolve("chg-1", true).is_err());
+        assert_eq!(doc, snapshot);
+        assert!(doc.resolve_scope(None, true).is_err());
+        assert_eq!(doc, snapshot);
+        let dir =
+            std::env::temp_dir().join(format!("crabby-office-tracked-seed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(save_tracked(&dir, &doc).is_err());
+        assert!(!tracked_path(&dir).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }
