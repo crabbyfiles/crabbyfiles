@@ -298,7 +298,23 @@ impl Prefs {
     }
     pub fn load() -> Prefs {
         // Bounded load: a hostile/huge prefs file must not be read whole.
+        // Parent components must not be symlinks (same rule as
+        // save): a redirected parent reads a different file.
         Self::path_from_env()
+            .filter(|p| {
+                let mut cur = std::path::PathBuf::new();
+                if let Some(dir) = p.parent() {
+                    for comp in dir.components() {
+                        cur.push(comp);
+                        if std::fs::symlink_metadata(&cur)
+                            .is_ok_and(|md| md.file_type().is_symlink())
+                        {
+                            return false;
+                        }
+                    }
+                }
+                true
+            })
             .and_then(|p| {
                 // Open once, no-follow + non-blocking, fstat the
                 // handle: check-then-open let a FIFO swap hang the
@@ -525,7 +541,12 @@ pub fn export_csv(devices: &[Device]) -> String {
     let mut out =
         String::from("id,name,category,status,manufacturer,driver,bus,location,severity\n");
     for d in devices.iter().take(crate::inventory::EXPORT_MAX_ROWS) {
-        let f = |v: &str| csv_field(&crate::inventory::redact_win_field(&d.id, v));
+        let f = |v: &str| {
+            csv_field(&crate::inventory::redact_win_field(
+                &d.id,
+                &crate::inventory::export_field(v),
+            ))
+        };
         let fields = [
             f(&d.id),
             f(&d.name),
@@ -560,7 +581,10 @@ pub fn export_text(devices: &[Device]) -> String {
     }
     out.push('\n');
     for d in devices.iter().take(crate::inventory::EXPORT_MAX_ROWS) {
-        let summary = crate::inventory::redact_win_field(&d.id, &d.summary());
+        let summary = crate::inventory::redact_win_field(
+            &d.id,
+            &crate::sanitize_untrusted(&d.summary(), 512),
+        );
         let capped = crate::sanitize_untrusted(&summary, 512);
         out.push_str(&capped);
         if summary.chars().count() > 512 {
@@ -632,11 +656,16 @@ pub fn accessibility_tree(
             role: "listitem",
             label: format!(
                 "{}, {}, driver {}",
-                crate::sanitize_untrusted(&d.name, 256),
+                crate::inventory::redact_win_field(&d.id, &crate::sanitize_untrusted(&d.name, 256)),
                 locale.status(d.status),
-                crate::sanitize_untrusted(d.driver.as_deref().unwrap_or("none"), 256)
+                crate::inventory::redact_win_field(
+                    &d.id,
+                    &crate::sanitize_untrusted(d.driver.as_deref().unwrap_or("none"), 256)
+                )
             ),
-            selected: selected == Some(d.id.as_str()),
+            // Duplicate ids: none is "the" selected device.
+            selected: selected == Some(d.id.as_str())
+                && devices.iter().filter(|x| x.id == d.id).count() == 1,
             level: 2,
         });
     }
@@ -653,7 +682,7 @@ pub fn accessibility_tree(
 pub fn announcement(d: &Device, locale: Locale) -> String {
     format!(
         "{} — {}, {}",
-        crate::sanitize_untrusted(&d.name, 256),
+        crate::inventory::redact_win_field(&d.id, &crate::sanitize_untrusted(&d.name, 256)),
         locale.status(d.status),
         crate::sanitize_untrusted(&diagnose(d).headline, 256)
     )
