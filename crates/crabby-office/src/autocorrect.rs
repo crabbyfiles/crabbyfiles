@@ -30,15 +30,92 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     if text.chars().count() > max {
         return Err(format!("autocorrect {what} over {max} chars; refusing"));
     }
-    if text.chars().any(|c| c.is_control()) {
-        return Err(format!("autocorrect {what} holds control characters"));
+    // Canonical invisible/format set (incl. noncharacters):
+    // a recorded identity must not visually impersonate
+    // another or hide credential material from review.
+    let format = |c: char| {
+        (c as u32 & 0xffff) >= 0xfffe
+            || matches!(c,
+                '\u{00ad}' | '\u{034f}' | '\u{061c}'
+                | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
+                | '\u{180b}'..='\u{180f}' | '\u{13430}'..='\u{1343f}'
+                | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
+                | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
+                | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+    };
+    if text.chars().any(|c| {
+        c.is_control() || format(c) || (c.is_whitespace() && c != ' ')
+    }) {
+        return Err(format!(
+            "autocorrect {what} holds control or format characters"
+        ));
     }
-    let lower = text.to_ascii_lowercase();
-    for marker in ["password=", "token=", "secret=", "api_key=", "private key"] {
+    // Credential scan on a normalized copy: fullwidth ASCII
+    // folded, lowercased, whitespace removed, so
+    // "password = x" and fullwidth spellings cannot slip a
+    // secret into a recorded model past the plain patterns.
+    let lower: String = text
+        .chars()
+        .map(|c| {
+            let u = c as u32;
+            if (0xff01..=0xff5e).contains(&u) {
+                char::from_u32(u - 0xfee0).unwrap_or(c)
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    for marker in [
+        "password=",
+        "password:",
+        "passwd=",
+        "passwd:",
+        "pwd=",
+        "pwd:",
+        "token=",
+        "token:",
+        "secret=",
+        "secret:",
+        "api_key=",
+        "api_key:",
+        "apikey=",
+        "apikey:",
+        "api-key=",
+        "api-key:",
+        "access_token",
+        "refresh_token",
+        "client_secret",
+        "authorization:",
+        "cookie:",
+        "privatekey",
+        "private_key",
+        "-----begin",
+        "bearer",
+    ] {
         if lower.contains(marker) {
             return Err(format!(
-                "autocorrect {what} carries {marker} material; refusing to store secrets"
+                "autocorrect {what} carries credential-shaped material; refusing to store secrets"
             ));
+        }
+    }
+    // URL credentials, with or without a scheme: an authority
+    // carrying '@' (or an encoded separator) before the path.
+    for marker in ["://", "//"] {
+        if let Some(pos) = lower.find(marker) {
+            let authority = lower[pos + marker.len()..].split('/').next().unwrap_or("");
+            if authority.contains('@') || authority.contains("%40") {
+                return Err(format!(
+                    "autocorrect {what} carries URL credentials; refusing to store secrets"
+                ));
+            }
         }
     }
     Ok(())
@@ -770,4 +847,23 @@ mod tests {
         assert!(!autocorrect_path(&dir).exists());
         let _ = fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn seed_spaced_fullwidth_credential_and_format_chars_refuse() {
+        // Spaced/fullwidth credential spellings and invisible
+        // format chars must refuse whole-book validation, not
+        // slip past the plain "password=" pattern into a
+        // recorded/saved book.
+        for bad in [
+            "password = hunter2",
+            "pass\u{200b}word=hunter2",
+            "\u{ff50}\u{ff41}\u{ff53}\u{ff53}\u{ff57}\u{ff4f}\u{ff52}\u{ff44}\u{ff1d}hunter2",
+            "Report\u{202e}2026",
+            "https://user:pass@example.invalid/x",
+        ] {
+            let mut book = AutocorrectBook::demo();
+            book.profile = bad.into();
+            assert!(book.validate().is_err(), "{bad:?} must refuse");
+        }
+    }
+
 }
