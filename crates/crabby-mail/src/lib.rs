@@ -6982,20 +6982,27 @@ fn collect_parts(
     }
     .map(|f| sanitize_attachment_filename(&decode_header_value(&f)));
     let encoding = get_header(headers, "content-transfer-encoding");
-    // A duplicated Content-Disposition is refused whole
-    // by get_header (neither copy read), but that refusal
-    // must not fabricate the inline reading: falling
-    // back to "" would render/walk a part one copy
-    // called an attachment. Quarantine it as an
-    // attachment instead -- bytes preserved as a file,
-    // under no copy's filename -- in either order and
-    // even when the copies agree.
-    let disposition_duplicated = headers
-        .iter()
-        .filter(|h| h.name == "content-disposition")
-        .count()
-        > 1;
-    let disposition_attachment = disposition_duplicated
+    // A duplicated part-defining singleton
+    // (Content-Disposition, Content-Type, or
+    // Content-Transfer-Encoding) is refused whole by
+    // get_header (neither copy read), but that refusal
+    // must not fabricate the default reading: falling
+    // back to "" / the default type / no decoding
+    // would render, walk, expand, or silently drop a
+    // part one copy called an attachment, a multipart,
+    // or an encoded body another reader would decode
+    // differently. Quarantine it as an attachment
+    // instead -- bytes preserved raw as a file, under
+    // no duplicated copy's filename or type -- in
+    // either order and even when the copies agree.
+    // Absent headers keep their defaults above; only
+    // duplication quarantines.
+    let duplicated = |name: &str| headers.iter().filter(|h| h.name == name).count() > 1;
+    let content_type_duplicated = duplicated("content-type");
+    let quarantined = content_type_duplicated
+        || duplicated("content-disposition")
+        || duplicated("content-transfer-encoding");
+    let disposition_attachment = quarantined
         || disposition
             .trim()
             .to_ascii_lowercase()
@@ -7076,6 +7083,7 @@ fn collect_parts(
     // being flattened into body text or an attachment.
     if (ctype == "message/delivery-status" || ctype == "message/disposition-notification")
         && report.is_none()
+        && !quarantined
     {
         let (bytes, _) = decode_transfer_capped(body, encoding, crate::dsn::MAX_DSN_BYTES);
         *report = Some(String::from_utf8_lossy(&bytes).trim().to_string());
@@ -7085,10 +7093,11 @@ fn collect_parts(
     // attachments and body Outlook hid inside it. On decode
     // failure the part falls through as a plain attachment
     // with the failure named in the summary, never silently.
-    let is_tnef_part = ctype == "application/ms-tnef"
-        || filename
-            .as_deref()
-            .is_some_and(|f| f.eq_ignore_ascii_case("winmail.dat"));
+    let is_tnef_part = !quarantined
+        && (ctype == "application/ms-tnef"
+            || filename
+                .as_deref()
+                .is_some_and(|f| f.eq_ignore_ascii_case("winmail.dat")));
     if is_tnef_part {
         let (bytes, total) = decode_transfer_capped(body, encoding, crate::tnef::MAX_TNEF_BYTES);
         if total <= crate::tnef::MAX_TNEF_BYTES as u64 {
@@ -7138,7 +7147,7 @@ fn collect_parts(
     // exists); the part itself stays as an attachment so the
     // original bytes are never lost. Chain trust is never
     // claimed in the summary.
-    if crate::smime::is_smime_content_type(&ctype) {
+    if !quarantined && crate::smime::is_smime_content_type(&ctype) {
         let (bytes, total) = decode_transfer_capped(body, encoding, crate::smime::MAX_SMIME_BYTES);
         if total <= crate::smime::MAX_SMIME_BYTES as u64 {
             match crate::smime::assess_smime(&bytes, None, 0) {
@@ -7184,12 +7193,20 @@ fn collect_parts(
                 "attachment".into()
             }
         });
+        // A duplicated Content-Type establishes no type:
+        // label the quarantined file unknown rather than
+        // the default type neither copy agreed on.
+        let attachment_ctype = if content_type_duplicated {
+            "application/octet-stream"
+        } else {
+            ctype.as_str()
+        };
         let att = if total > cap as u64 {
             // Metadata only, honest size, re-fetchable by section.
-            Attachment::metadata(&name, &ctype, total)
+            Attachment::metadata(&name, attachment_ctype, total)
         } else {
             budget.stored_attachment_bytes += bytes.len();
-            Attachment::with_data(&name, &ctype, bytes)
+            Attachment::with_data(&name, attachment_ctype, bytes)
         };
         attachments.push(att.with_remote_part(part_section, encoding));
         return;
@@ -7248,8 +7265,15 @@ fn collect_parts_owned(
 pub fn parse_mime_message(raw: &str) -> ParsedMessage {
     let (headers, body) = parse_headers(raw);
     let decoded = |name: &str| get_header(&headers, name).map(decode_header_value);
-    let (content_type, _) =
-        parse_content_type(get_header(&headers, "content-type").unwrap_or("text/plain"));
+    // A duplicated top-level Content-Type is unknown,
+    // not the absent-header text/plain default: neither
+    // copy is read (collect_parts quarantines the body
+    // as an attachment the same way).
+    let (content_type, _) = if headers.iter().filter(|h| h.name == "content-type").count() > 1 {
+        ("application/octet-stream".to_string(), Vec::new())
+    } else {
+        parse_content_type(get_header(&headers, "content-type").unwrap_or("text/plain"))
+    };
     let mut text = None;
     let mut html = None;
     let mut report = None;
@@ -16248,9 +16272,11 @@ mod address_list_corpus_912_tests {
         assert_eq!(parsed.date_unix, None);
         assert_eq!(parsed.message_id, None);
 
-        // Duplicate Content-Type in either order falls
-        // back to the text/plain default: the body is
-        // never read as the HTML one copy claimed.
+        // Duplicate Content-Type in either order is
+        // refused whole and quarantined, not defaulted
+        // to text/plain: the body is never read as the
+        // HTML (or plain text) one copy claimed, and
+        // the bytes survive as an unknown-type file.
         for raw in [
             "From: a@example.com\r\nContent-Type: text/plain\r\n\
              Content-Type: text/html\r\n\r\n<b>hi</b>",
@@ -16258,9 +16284,14 @@ mod address_list_corpus_912_tests {
              Content-Type: text/plain\r\n\r\n<b>hi</b>",
         ] {
             let parsed = parse_mime_message(raw);
-            assert_eq!(parsed.content_type, "text/plain", "input {raw:?}");
-            assert_eq!(parsed.body_text, "<b>hi</b>", "input {raw:?}");
+            assert_eq!(
+                parsed.content_type, "application/octet-stream",
+                "input {raw:?}"
+            );
+            assert_eq!(parsed.body_text, "", "input {raw:?}");
             assert_eq!(parsed.body_html, None, "input {raw:?}");
+            assert_eq!(parsed.attachments.len(), 1, "input {raw:?}");
+            assert_eq!(parsed.attachments[0].data, b"<b>hi</b>", "input {raw:?}");
         }
 
         // Pins: singletons that occur once read exactly
@@ -16576,5 +16607,174 @@ mod address_list_corpus_912_tests {
         assert_eq!(parsed.attachments.len(), 1);
         assert_eq!(parsed.attachments[0].filename, "page.html");
         assert_eq!(parsed.attachments[0].data, b"<b>hi</b>");
+    }
+
+    /// Issue #912 follow-up: the sibling of the
+    /// duplicated-`Content-Disposition` quarantine.
+    /// `get_header` refuses both copies of a duplicated
+    /// `Content-Type` / `Content-Transfer-Encoding` too,
+    /// but `collect_parts` read those refusals as the
+    /// defaults -- `text/plain` (or `message/rfc822`
+    /// inside a digest) and no transfer decoding -- so
+    /// a part one copy called an `application/*`
+    /// attachment, a multipart, or base64 HTML was
+    /// presented as trusted body text/HTML with no
+    /// attachment at all, while a first-/last-wins
+    /// reader kept it as a file, walked it, or decoded
+    /// it differently. A part whose type or encoding
+    /// header is duplicated is quarantined as an
+    /// attachment instead, in either order and even
+    /// when the copies agree: bytes preserved raw as a
+    /// file, never rendered, walked, or expanded, and
+    /// no copy's type/name parameters trusted. Absent
+    /// headers keep their RFC defaults and single
+    /// copies keep their exact readings.
+    #[test]
+    fn issue912_duplicate_content_type_or_encoding_quarantined_not_defaulted() {
+        // Duplicate Content-Type on a part, either order
+        // and agreeing: never body, always one
+        // attachment of unknown type; the neighbour
+        // text part still reads and no copy's `name`
+        // parameter is trusted as the filename.
+        for raw in [
+            "From: a@example.com\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n\
+             --B\r\nContent-Type: text/plain\r\n\r\nsee attached\r\n\
+             --B\r\nContent-Type: text/html; name=\"evil.html\"\r\n\
+             Content-Type: application/octet-stream\r\n\r\n<b>hi</b>\r\n--B--\r\n",
+            "From: a@example.com\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n\
+             --B\r\nContent-Type: text/plain\r\n\r\nsee attached\r\n\
+             --B\r\nContent-Type: application/octet-stream\r\n\
+             Content-Type: text/html; name=\"evil.html\"\r\n\r\n<b>hi</b>\r\n--B--\r\n",
+            "From: a@example.com\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n\
+             --B\r\nContent-Type: text/plain\r\n\r\nsee attached\r\n\
+             --B\r\nContent-Type: text/html\r\n\
+             Content-Type: text/html\r\n\r\n<b>hi</b>\r\n--B--\r\n",
+        ] {
+            let parsed = parse_mime_message(raw);
+            assert_eq!(parsed.body_text, "see attached", "input {raw:?}");
+            assert_eq!(parsed.body_html, None, "input {raw:?}");
+            assert_eq!(parsed.attachments.len(), 1, "input {raw:?}");
+            let att = &parsed.attachments[0];
+            assert_eq!(att.filename, "attachment", "input {raw:?}");
+            assert_eq!(
+                att.content_type, "application/octet-stream",
+                "input {raw:?}"
+            );
+            assert_eq!(att.data, b"<b>hi</b>", "input {raw:?}");
+        }
+
+        // Duplicate Content-Type at the top level is
+        // not the absent-header text/plain default
+        // either: no body is fabricated from either
+        // copy and the message type is unknown.
+        for raw in [
+            "From: a@example.com\r\nContent-Type: text/plain\r\n\
+             Content-Type: text/html\r\n\r\n<b>hi</b>",
+            "From: a@example.com\r\nContent-Type: text/html\r\n\
+             Content-Type: text/plain\r\n\r\n<b>hi</b>",
+        ] {
+            let parsed = parse_mime_message(raw);
+            assert_eq!(
+                parsed.content_type, "application/octet-stream",
+                "input {raw:?}"
+            );
+            assert_eq!(parsed.body_text, "", "input {raw:?}");
+            assert_eq!(parsed.body_html, None, "input {raw:?}");
+            assert_eq!(parsed.attachments.len(), 1, "input {raw:?}");
+            assert_eq!(parsed.attachments[0].data, b"<b>hi</b>", "input {raw:?}");
+        }
+
+        // Duplicate Content-Type naming a multipart:
+        // preserved whole as an attachment, never
+        // walked into the body one copy implied.
+        let parsed = parse_mime_message(
+            "From: a@example.com\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n\
+             --B\r\nContent-Type: multipart/alternative; boundary=C\r\n\
+             Content-Type: text/plain\r\n\r\n\
+             --C\r\nContent-Type: text/plain\r\n\r\ninner text\r\n--C--\r\n--B--\r\n",
+        );
+        assert_eq!(parsed.body_text, "");
+        assert_eq!(parsed.body_html, None);
+        assert_eq!(parsed.attachments.len(), 1);
+        assert_eq!(
+            parsed.attachments[0].content_type,
+            "application/octet-stream"
+        );
+        assert!(
+            String::from_utf8_lossy(&parsed.attachments[0].data).contains("inner text"),
+            "multipart bytes preserved: {:?}",
+            parsed.attachments[0].data
+        );
+
+        // Duplicate Content-Transfer-Encoding on an
+        // HTML part, either order: the raw bytes are
+        // not rendered as body HTML one copy's 7bit
+        // reading would produce, nor decoded under the
+        // other copy's base64; they are preserved as a
+        // file and the neighbour still reads.
+        for raw in [
+            "From: a@example.com\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n\
+             --B\r\nContent-Type: text/plain\r\n\r\nsee attached\r\n\
+             --B\r\nContent-Type: text/html\r\n\
+             Content-Transfer-Encoding: base64\r\n\
+             Content-Transfer-Encoding: 7bit\r\n\r\n<b>hi</b>\r\n--B--\r\n",
+            "From: a@example.com\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n\
+             --B\r\nContent-Type: text/plain\r\n\r\nsee attached\r\n\
+             --B\r\nContent-Type: text/html\r\n\
+             Content-Transfer-Encoding: 7bit\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n<b>hi</b>\r\n--B--\r\n",
+        ] {
+            let parsed = parse_mime_message(raw);
+            assert_eq!(parsed.body_text, "see attached", "input {raw:?}");
+            assert_eq!(parsed.body_html, None, "input {raw:?}");
+            assert_eq!(parsed.attachments.len(), 1, "input {raw:?}");
+            let att = &parsed.attachments[0];
+            assert_eq!(att.content_type, "text/html", "input {raw:?}");
+            assert_eq!(att.data, b"<b>hi</b>", "input {raw:?}");
+        }
+
+        // A quarantined part is never expanded by a
+        // filename-driven path either: a duplicated
+        // type beside `winmail.dat` stays a plain
+        // preserved file, with no TNEF verdict built
+        // on a type neither copy established.
+        let parsed = parse_mime_message(
+            "From: a@example.com\r\nContent-Type: text/plain\r\n\
+             Content-Type: application/ms-tnef\r\n\
+             Content-Disposition: attachment; filename=\"winmail.dat\"\r\n\r\nrawbytes",
+        );
+        assert_eq!(parsed.body_text, "");
+        assert_eq!(parsed.attachments.len(), 1);
+        assert_eq!(parsed.attachments[0].filename, "winmail.dat");
+        assert_eq!(parsed.attachments[0].data, b"rawbytes");
+        assert_eq!(parsed.tnef_summary, None);
+
+        // Pins: absent Content-Type keeps the RFC
+        // text/plain default, a single type/encoding
+        // pair decodes and renders exactly as before,
+        // and a single attachment type stays a named
+        // file.
+        let parsed = parse_mime_message("From: a@example.com\r\n\r\nhello");
+        assert_eq!(parsed.content_type, "text/plain");
+        assert_eq!(parsed.body_text, "hello");
+        assert!(parsed.attachments.is_empty());
+        let parsed = parse_mime_message(
+            "From: a@example.com\r\nContent-Type: text/html\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\nPGI+aGk8L2I+",
+        );
+        assert_eq!(parsed.body_html.as_deref(), Some("<b>hi</b>"));
+        assert!(parsed.attachments.is_empty());
+        let parsed = parse_mime_message(
+            "From: a@example.com\r\nContent-Type: application/octet-stream\r\n\
+             Content-Disposition: attachment; filename=\"data.bin\"\r\n\r\nrawbytes",
+        );
+        assert_eq!(parsed.body_text, "");
+        assert_eq!(parsed.attachments.len(), 1);
+        assert_eq!(parsed.attachments[0].filename, "data.bin");
+        assert_eq!(
+            parsed.attachments[0].content_type,
+            "application/octet-stream"
+        );
+        assert_eq!(parsed.attachments[0].data, b"rawbytes");
     }
 }
