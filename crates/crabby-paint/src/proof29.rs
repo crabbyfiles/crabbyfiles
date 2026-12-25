@@ -582,7 +582,10 @@ mod tests {
         for chunk in chunks {
             png.extend(chunk.iter());
         }
-        png.extend(png_chunk(b"IDAT", &[0x78, 0x9c, 0x00]));
+        png.extend(png_chunk(
+            b"IDAT",
+            &crate::codecs::png_test_idat(1, 1, 8, 6, false),
+        ));
         png.extend(png_chunk(b"IEND", &[]));
         png
     }
@@ -609,7 +612,9 @@ mod tests {
         // zTXt payload likewise.
         let bad = png_with(&[png_chunk(b"zTXt", b"Key\0\0\x00\x00\x00")]);
         assert!(parse_png_metadata(&bad).is_err(), "non-zlib zTXt certified");
-        let ok = png_with(&[png_chunk(b"zTXt", b"Key\0\0\x78\x9c\x00")]);
+        let mut ztxt = b"Key\0\0".to_vec();
+        ztxt.extend(crate::codecs::zlib_test_stream(b"hello"));
+        let ok = png_with(&[png_chunk(b"zTXt", &ztxt)]);
         assert!(parse_png_metadata(&ok).is_ok(), "zlib zTXt refused");
         // Compressed iTXt payload likewise.
         let bad = png_with(&[png_chunk(b"iTXt", b"Key\0\x01\0en\0Key\0\x00\x00\x00")]);

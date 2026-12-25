@@ -1417,6 +1417,33 @@ fn jpeg_progressive_complete(sof_ids: &[u8], dc_done: &[u8], ac_mask: &[(u8, u64
         })
 }
 
+/// APP2 ICC completeness + payload (proof34): the set
+/// must be whole, and reassembled by sequence number it
+/// must be a profile `parse_icc` accepts — a complete
+/// sequence of garbage is not a colour profile.
+fn validate_jpeg_icc(icc_chunks: &Option<(u8, Vec<(u8, Vec<u8>)>)>) -> Result<(), String> {
+    let Some((count, chunks)) = icc_chunks else {
+        return Ok(());
+    };
+    if chunks.len() != *count as usize {
+        return Err("JPEG ICC APP2 sequence is incomplete".into());
+    }
+    let total: usize = chunks.iter().map(|(_, data)| data.len()).sum();
+    if total > MAX_ICC_BYTES {
+        return Err("JPEG ICC APP2 profile is too large".into());
+    }
+    let mut profile = Vec::with_capacity(total);
+    for seq in 1..=*count {
+        let (_, data) = chunks
+            .iter()
+            .find(|(seen, _)| *seen == seq)
+            .ok_or("JPEG ICC APP2 sequence is incomplete")?;
+        profile.extend_from_slice(data);
+    }
+    parse_icc(&profile).map_err(|e| format!("JPEG ICC APP2 profile is invalid: {e}"))?;
+    Ok(())
+}
+
 /// List JPEG segments up to SOS (scan data is not walked).
 /// Bounded and checked against truncation.
 pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
@@ -1464,9 +1491,11 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
     // Restart interval (proof30): unique DRI, and restart
     // markers in the scan only when one is set.
     let mut restart_interval: Option<u16> = None;
-    // APP2 ICC_PROFILE sequence state (proof30):
-    // (declared chunk count, sequence numbers seen).
-    let mut icc_chunks: Option<(u8, Vec<u8>)> = None;
+    // APP2 ICC_PROFILE sequence state (proof30, payload
+    // proof34): (declared chunk count, (sequence, bytes)
+    // chunks seen). The reassembled payload must be a
+    // profile parse_icc accepts.
+    let mut icc_chunks: Option<(u8, Vec<(u8, Vec<u8>)>)> = None;
     let mut at = 2usize;
     loop {
         if segments.len() >= MAX_METADATA_ITEMS {
@@ -1487,11 +1516,7 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
             if at + 2 != bytes.len() {
                 return Err("trailing bytes after JPEG EOI".into());
             }
-            if let Some((count, seen)) = &icc_chunks {
-                if seen.len() != *count as usize {
-                    return Err("JPEG ICC APP2 sequence is incomplete".into());
-                }
-            }
+            validate_jpeg_icc(&icc_chunks)?;
             if seen_sof
                 && sof_marker == 0xC2
                 && !jpeg_progressive_complete(&sof_ids, &dc_done, &ac_mask)
@@ -1711,11 +1736,7 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
                 if !seen_sof {
                     return Err("JPEG SOS segment has no preceding frame".into());
                 }
-                if let Some((count, seen)) = &icc_chunks {
-                    if seen.len() != *count as usize {
-                        return Err("JPEG ICC APP2 sequence is incomplete".into());
-                    }
-                }
+                validate_jpeg_icc(&icc_chunks)?;
                 let components = payload[0] as usize;
                 // Sequential: one scan, every component.
                 // Progressive (proof31): many scans, each a
@@ -1935,8 +1956,15 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
                 // APP2 ICC_PROFILE chunks (proof30): the
                 // sequence/count bytes must form one
                 // complete, consistent set by SOS/EOI; a
-                // partial profile is not a profile.
+                // partial profile is not a profile. The
+                // payload itself must parse (proof34), and
+                // it must arrive before the first scan —
+                // a profile after image data has started
+                // is not the frame's profile.
                 if let Some(rest) = payload.strip_prefix(b"ICC_PROFILE\0") {
+                    if scan_count > 0 {
+                        return Err("JPEG ICC APP2 profile follows the first scan".into());
+                    }
                     if rest.len() < 3 {
                         return Err("JPEG ICC APP2 chunk is truncated".into());
                     }
@@ -1945,12 +1973,14 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
                         return Err("JPEG ICC APP2 sequence is inconsistent".into());
                     }
                     match &mut icc_chunks {
-                        None => icc_chunks = Some((count, vec![seq])),
+                        None => icc_chunks = Some((count, vec![(seq, rest[2..].to_vec())])),
                         Some((declared, seen)) => {
-                            if *declared != count || seen.contains(&seq) {
+                            if *declared != count
+                                || seen.iter().any(|(seen_seq, _)| *seen_seq == seq)
+                            {
                                 return Err("JPEG ICC APP2 sequence is inconsistent".into());
                             }
-                            seen.push(seq);
+                            seen.push((seq, rest[2..].to_vec()));
                         }
                     }
                 }
@@ -2059,11 +2089,7 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
                         if i + 2 != bytes.len() {
                             return Err("trailing bytes after JPEG EOI".into());
                         }
-                        if let Some((count, seen)) = &icc_chunks {
-                            if seen.len() != *count as usize {
-                                return Err("JPEG ICC APP2 sequence is incomplete".into());
-                            }
-                        }
+                        validate_jpeg_icc(&icc_chunks)?;
                         // EOI certifies a complete frame: a
                         // progressive file missing DC or AC
                         // coverage is truncated, not done
@@ -2654,9 +2680,10 @@ fn validate_exif_structure_tag(
         }
     };
     match tag {
-        // ImageWidth / ImageLength / RowsPerStrip: one
+        // ImageWidth / ImageLength / RowsPerStrip /
+        // TileWidth / TileLength (proof34): one
         // SHORT/LONG, nonzero.
-        0x0100 | 0x0101 | 0x0116 => {
+        0x0100 | 0x0101 | 0x0116 | 0x0142 | 0x0143 => {
             if dim(ty, count, raw).is_none_or(|v| v == 0) {
                 return err("is not one nonzero SHORT/LONG dimension");
             }
@@ -2687,9 +2714,10 @@ fn validate_exif_structure_tag(
                 return err("is not a known PhotometricInterpretation");
             }
         }
-        // StripOffsets / StripByteCounts: SHORT/LONG array
+        // StripOffsets / StripByteCounts / TileOffsets /
+        // TileByteCounts (proof34): SHORT/LONG array
         // (pairing and ranges checked by the caller).
-        0x0111 | 0x0117 => {
+        0x0111 | 0x0117 | 0x0144 | 0x0145 => {
             if !matches!(ty, 3 | 4) || count == 0 {
                 return err("is not a SHORT/LONG array");
             }
@@ -2738,6 +2766,38 @@ fn validate_exif_structure_tag(
                 return err("rational denominator is zero");
             }
         }
+        // SampleFormat (proof34): SHORT(s), each unsigned
+        // (1), signed (2) or IEEE float (3); count vs
+        // SamplesPerPixel checked by the caller.
+        0x0153 => {
+            if ty != 3 || count == 0 || raw.chunks_exact(2).any(|c| !(1..=3).contains(&short(c))) {
+                return err("is not SHORT SampleFormat value(s) in 1..=3");
+            }
+        }
+        // ASCII structure tags (proof34): ImageDescription,
+        // Make, Model, Software, DateTime, Artist,
+        // HostComputer, Copyright. Same rules IFD0 known
+        // tags already had, now in every IFD that carries
+        // them: printable ASCII, no junk after the NUL,
+        // present-but-blank is not a value, length capped.
+        0x010e | 0x010f | 0x0110 | 0x0131 | 0x0132 | 0x013b | 0x013c | 0x8298 => {
+            if ty != 2 || count == 0 || raw.len() > MAX_METADATA_STRING_CHARS + 1 {
+                return err("is not capped ASCII text");
+            }
+            let text: &[u8] = match raw.iter().position(|&b| b == 0) {
+                Some(nul) => {
+                    if raw[nul + 1..].iter().any(|&b| b != 0) {
+                        return err("has junk after its NUL terminator");
+                    }
+                    &raw[..nul]
+                }
+                None => raw,
+            };
+            if text.iter().any(|&b| !(0x20..=0x7e).contains(&b)) || text.iter().all(|&b| b == b' ')
+            {
+                return err("ASCII value is not printable text");
+            }
+        }
         // JPEGInterchangeFormat / Length: one LONG each
         // (pairing and the embedded JPEG checked by the
         // caller).
@@ -2751,13 +2811,16 @@ fn validate_exif_structure_tag(
     Ok(())
 }
 
-/// Sibling-tag rules for one IFD (proof33):
-/// BitsPerSample count matches SamplesPerPixel,
-/// StripOffsets/StripByteCounts pair up with ranges
-/// inside the block, and JPEGInterchangeFormat/Length
-/// pair up around a whole embedded JPEG. `forbidden`
-/// ranges (header, IFD0, this IFD) may not be aliased
-/// by strip/thumbnail data.
+/// Sibling-tag rules for one IFD (proof33, extended
+/// proof34): BitsPerSample/SampleFormat counts match
+/// SamplesPerPixel, StripOffsets/StripByteCounts and
+/// TileOffsets/TileByteCounts pair up with ranges inside
+/// the block (strips and tiles do not both claim the
+/// image; strip/tile counts match the declared
+/// geometry), and JPEGInterchangeFormat/Length pair up
+/// around a whole embedded JPEG. `forbidden` ranges
+/// (header, IFD0, this IFD) may not be aliased by
+/// strip/tile/thumbnail data.
 fn validate_exif_pairing(
     bytes: &[u8],
     little: bool,
@@ -2794,6 +2857,21 @@ fn validate_exif_pairing(
             return Err("EXIF BitsPerSample count does not match SamplesPerPixel".into());
         }
     }
+    if let (Some(format), Some(spp)) = (find(0x0153), find(0x0115)) {
+        if format.2 != values(spp)[0] as u32 {
+            return Err("EXIF SampleFormat count does not match SamplesPerPixel".into());
+        }
+    }
+    // One dimension tag's value, when present and whole.
+    let dim =
+        |tag: u16| -> Option<u64> { find(tag).and_then(|entry| values(entry).first().copied()) };
+    // PlanarConfiguration 2 stores one strip/tile set per
+    // sample; chunky (or undeclared) stores one set.
+    let planes = if dim(0x011c) == Some(2) {
+        dim(0x0115).unwrap_or(1)
+    } else {
+        1
+    };
     let range_ok = |offset: u64, len: u64| -> bool {
         let (offset, len) = (offset as usize, len as usize);
         len > 0
@@ -2805,17 +2883,45 @@ fn validate_exif_pairing(
                 .iter()
                 .all(|&(a, b)| offset >= b || offset + len <= a)
     };
-    match (find(0x0111), find(0x0117)) {
-        (Some(offsets), Some(counts)) => {
-            let (offsets, counts) = (values(offsets), values(counts));
-            if offsets.len() != counts.len()
-                || offsets.iter().zip(&counts).any(|(&o, &c)| !range_ok(o, c))
-            {
-                return Err("EXIF strip offsets/byte counts are inconsistent".into());
+    // Strip and tile data ranges, paired and in-block.
+    let data_ranges =
+        |offsets_tag: u16, counts_tag: u16, what: &str| -> Result<Option<usize>, String> {
+            match (find(offsets_tag), find(counts_tag)) {
+                (Some(offsets), Some(counts)) => {
+                    let (offsets, counts) = (values(offsets), values(counts));
+                    if offsets.len() != counts.len()
+                        || offsets.iter().zip(&counts).any(|(&o, &c)| !range_ok(o, c))
+                    {
+                        return Err(format!("EXIF {what} offsets/byte counts are inconsistent"));
+                    }
+                    Ok(Some(offsets.len()))
+                }
+                (None, None) => Ok(None),
+                _ => Err(format!("EXIF {what} offsets/byte counts are not paired")),
             }
+        };
+    let strips = data_ranges(0x0111, 0x0117, "strip")?;
+    let tiles = data_ranges(0x0144, 0x0145, "tile")?;
+    if strips.is_some() && tiles.is_some() {
+        return Err("EXIF image data is both strips and tiles".into());
+    }
+    // Declared geometry fixes the strip/tile count
+    // (proof34): a count that cannot cover the image is
+    // a truncated image, an excess is unclaimed data.
+    if let (Some(strips), Some(height), Some(rows)) = (strips, dim(0x0101), dim(0x0116)) {
+        if rows > 0 && strips as u64 != height.div_ceil(rows) * planes {
+            return Err("EXIF strip count does not match RowsPerStrip geometry".into());
         }
-        (None, None) => {}
-        _ => return Err("EXIF StripOffsets/StripByteCounts are not paired".into()),
+    }
+    if let (Some(tiles), Some(width), Some(height), Some(tile_w), Some(tile_h)) =
+        (tiles, dim(0x0100), dim(0x0101), dim(0x0142), dim(0x0143))
+    {
+        if tile_w > 0
+            && tile_h > 0
+            && tiles as u64 != width.div_ceil(tile_w) * height.div_ceil(tile_h) * planes
+        {
+            return Err("EXIF tile count does not match tile geometry".into());
+        }
     }
     match (find(0x0201), find(0x0202)) {
         (Some(format), Some(length)) => {

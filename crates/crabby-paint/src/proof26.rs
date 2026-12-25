@@ -513,7 +513,10 @@ mod tests {
         for c in chunks {
             png.extend_from_slice(c);
         }
-        png.extend_from_slice(&png_chunk(b"IDAT", &[0x78, 0x9c, 0x00]));
+        png.extend_from_slice(&png_chunk(
+            b"IDAT",
+            &crate::codecs::png_test_idat(1, 1, depth, color_type, false),
+        ));
         png.extend_from_slice(&png_chunk(b"IEND", &[]));
         png
     }

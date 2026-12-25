@@ -120,7 +120,7 @@ mod tests {
             .expect("honest zTXt refused");
         assert_eq!(meta.text.len(), 1);
         assert_eq!(meta.text[0].key, "Title");
-        assert_eq!(meta.text[0].value, "café end");
+        assert_eq!(meta.text[0].value, "café  end"); // control -> space
         for payload in [&[0x78, 0x9c, 0x00][..], &[0x78, 0x9c, 0x07, 0x00, 0x00][..]] {
             let mut data = b"Title\0\0".to_vec();
             data.extend_from_slice(payload);

@@ -269,7 +269,10 @@ mod tests {
         ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
         png.extend(png_chunk(b"IHDR", &ihdr));
         png.extend(png_chunk(b"iCCP", payload));
-        png.extend(png_chunk(b"IDAT", &[0x78, 0x9c, 0x00]));
+        png.extend(png_chunk(
+            b"IDAT",
+            &crate::codecs::png_test_idat(1, 1, 8, 6, false),
+        ));
         png.extend(png_chunk(b"IEND", &[]));
         png
     }

@@ -638,14 +638,17 @@ mod tests {
             p.extend_from_slice(data);
             seg(0xe2, &p)
         };
+        // Honest chunks carry a real profile (proof34).
+        let profile = crate::color_mgmt::icc_test_profile();
+        let (half_a, half_b) = profile.split_at(profile.len() / 2);
         assert!(
-            list_jpeg_segments(&jpeg(&[app2(1, 1, b"icc"), sof0(), sos_ok()])).is_ok(),
+            list_jpeg_segments(&jpeg(&[app2(1, 1, &profile), sof0(), sos_ok()])).is_ok(),
             "single-chunk ICC APP2 refused"
         );
         assert!(
             list_jpeg_segments(&jpeg(&[
-                app2(1, 2, b"aa"),
-                app2(2, 2, b"bb"),
+                app2(1, 2, half_a),
+                app2(2, 2, half_b),
                 sof0(),
                 sos_ok()
             ]))
@@ -753,7 +756,10 @@ mod tests {
 
     fn png_with(chunks: &[Vec<u8>]) -> Vec<u8> {
         let mut all: Vec<Vec<u8>> = chunks.to_vec();
-        all.push(png_chunk(b"IDAT", &[0x78, 0x9c, 0x00]));
+        all.push(png_chunk(
+            b"IDAT",
+            &crate::codecs::png_test_idat(1, 1, 8, 6, false),
+        ));
         all.push(png_chunk(b"IEND", &[]));
         png(6, &all)
     }
@@ -836,7 +842,7 @@ mod tests {
         let late = png(
             6,
             &[
-                png_chunk(b"IDAT", &[0x78, 0x9c, 0x00]),
+                png_chunk(b"IDAT", &crate::codecs::png_test_idat(1, 1, 8, 6, false)),
                 splt(b"pal", 8, &[(255, 0, 0, 255, 10)]),
                 png_chunk(b"IEND", &[]),
             ],
@@ -887,7 +893,7 @@ mod tests {
         let late = png(
             6,
             &[
-                png_chunk(b"IDAT", &[0x78, 0x9c, 0x00]),
+                png_chunk(b"IDAT", &crate::codecs::png_test_idat(1, 1, 8, 6, false)),
                 cicp.clone(),
                 png_chunk(b"IEND", &[]),
             ],
@@ -928,7 +934,7 @@ mod tests {
         let plte = png_chunk(b"PLTE", &[255, 0, 0]);
         let bkgd = png_chunk(b"bKGD", &[0, 1, 0, 2, 0, 3]);
         let trns = png_chunk(b"tRNS", &[0, 1, 0, 2, 0, 3]);
-        let idat = png_chunk(b"IDAT", &[0x78, 0x9c, 0x00]);
+        let idat = png_chunk(b"IDAT", &crate::codecs::png_test_idat(1, 1, 8, 2, false));
         let iend = png_chunk(b"IEND", &[]);
         for chunks in [
             vec![plte.clone(), bkgd.clone(), idat.clone(), iend.clone()],

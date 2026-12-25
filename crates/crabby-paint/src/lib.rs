@@ -457,6 +457,7 @@ pub use codecs::{
     decode_interchange, decode_netpbm, decode_qoi, decode_tga, encode_pgm, encode_ppm, encode_qoi,
     encode_tga, parse_png_metadata, sniff_format, ImageFormat, PngMetadata, PngTextEntry,
     MAX_CODEC_BYTES, MAX_CODEC_PIXELS, MAX_PNG_CHUNKS, MAX_PNG_TEXT_CHARS, MAX_PNG_TEXT_ENTRIES,
+    MAX_PNG_TEXT_INFLATED_BYTES,
 };
 pub use effects::{
     apply_blend_if, apply_clipping_mask, apply_effects, drop_shadow, inner_shadow, outer_glow,
