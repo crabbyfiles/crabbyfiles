@@ -43704,4 +43704,136 @@ mod proof223b_tests {
             "PNG eXIf FNumber lens specification agreement cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof312_png_exif_interop_index_color_space_agreement() {
+        // InteroperabilityIndex R98 states a DCF
+        // basic file, the sRGB interoperability
+        // rule, so beside it a stated ColorSpace
+        // states sRGB (1): 2 (Adobe RGB) or
+        // 0xFFFF (uncalibrated) states a colour
+        // space the R98 rule denies. Either alone,
+        // R98 beside sRGB, and THM (a DCF thumbnail
+        // file, stating no colour space here)
+        // beside sRGB, they state as before; an
+        // InteropVersion beside R98 rescues
+        // neither denial.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        // IFD0 states only the Exif pointer (at 26);
+        // the Exif entries state in tag order
+        // (ColorSpace, then the Interoperability
+        // pointer), and the Interoperability IFD
+        // follows it, stating the index and,
+        // when asked, its version.
+        let exif = |color: Option<u16>, index: Option<&[u8; 4]>, version: bool| {
+            let exif_count = usize::from(color.is_some()) + usize::from(index.is_some());
+            let interop_at = 26 + 2 + 12 * exif_count + 4;
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&1u16.to_le_bytes());
+            d.extend_from_slice(&entry(0x8769, 4, 1, 26u32.to_le_bytes()));
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&(exif_count as u16).to_le_bytes());
+            if let Some(color) = color {
+                let mut field = color.to_le_bytes().to_vec();
+                field.extend_from_slice(&[0, 0]);
+                d.extend_from_slice(&entry(0xA001, 3, 1, field.try_into().unwrap()));
+            }
+            if index.is_some() {
+                d.extend_from_slice(&entry(0xA005, 4, 1, (interop_at as u32).to_le_bytes()));
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            if let Some(index) = index {
+                let interop_count = 1 + usize::from(version);
+                d.extend_from_slice(&(interop_count as u16).to_le_bytes());
+                d.extend_from_slice(&entry(0x0001, 2, 4, *index));
+                if version {
+                    d.extend_from_slice(&entry(0x0002, 7, 4, *b"0100"));
+                }
+                d.extend_from_slice(&0u32.to_le_bytes());
+            }
+            rgb(d)
+        };
+        for (png, label) in [
+            (exif(Some(1), None, false), "pin: ColorSpace sRGB alone"),
+            (exif(Some(2), None, false), "pin: ColorSpace Adobe RGB alone"),
+            (
+                exif(Some(0xFFFF), None, false),
+                "pin: ColorSpace uncalibrated alone",
+            ),
+            (exif(None, Some(b"R98\0"), false), "pin: InteropIndex R98 alone"),
+            (exif(None, Some(b"THM\0"), false), "pin: InteropIndex THM alone"),
+            (
+                exif(Some(1), Some(b"R98\0"), false),
+                "pin: R98 beside sRGB",
+            ),
+            (
+                exif(Some(1), Some(b"R98\0"), true),
+                "pin: R98 beside sRGB with version",
+            ),
+            (
+                exif(Some(1), Some(b"THM\0"), false),
+                "pin: THM beside sRGB",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (
+                exif(Some(2), Some(b"R98\0"), false),
+                "R98 beside Adobe RGB",
+            ),
+            (
+                exif(Some(0xFFFF), Some(b"R98\0"), false),
+                "R98 beside uncalibrated",
+            ),
+            (
+                exif(Some(2), Some(b"R98\0"), true),
+                "R98 beside Adobe RGB with version",
+            ),
+            (
+                exif(Some(0xFFFF), Some(b"R98\0"), true),
+                "R98 beside uncalibrated with version",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf InteropIndex ColorSpace agreement cases wrong: {bad:?}"
+        );
+    }
 }
