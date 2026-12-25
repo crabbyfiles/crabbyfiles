@@ -131,6 +131,26 @@ fn unescape(s: &str) -> Result<String> {
 }
 
 const HEADER: &str = "crabby-calendar-store\tv1";
+/// Current writer header. v2 adds a mandatory `end` trailer
+/// record carrying an FNV-1a checksum of every preceding byte,
+/// so a truncated or corrupted store is refused whole instead
+/// of loading silently as a smaller store (and then being
+/// overwritten by the next save). v1 files (no trailer) still
+/// load exactly as before and upgrade on the next save; a v2
+/// file read by an old binary is refused by header, never
+/// silently misread.
+const HEADER_V2: &str = "crabby-calendar-store\tv2";
+
+fn store_checksum(bytes: &[u8]) -> u64 {
+    // FNV-1a 64: dependency-free corruption/truncation
+    // detection (not a security MAC).
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
 
 /// CalDAV account configuration persisted with the store.
 /// The password is deliberately absent: it lives in the
@@ -371,7 +391,7 @@ pub fn serialize_store(store: &CalendarStore) -> String {
 
 pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> String {
     let mut out = String::new();
-    out.push_str(HEADER);
+    out.push_str(HEADER_V2);
     out.push('\n');
     out.push_str(&format!(
         "meta-week-start\t{}\n",
@@ -690,6 +710,8 @@ pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> Str
             ));
         }
     }
+    let checksum = store_checksum(out.as_bytes());
+    out.push_str(&format!("end\t{checksum:016x}\n"));
     out
 }
 
@@ -731,7 +753,7 @@ fn stored_timezone(
     id: String,
     offset_minutes: i32,
     kind: TzKind,
-    definitions: &HashMap<String, VTimeZone>,
+    definitions: &HashMap<String, std::sync::Arc<VTimeZone>>,
 ) -> Result<TimeZone> {
     if kind == TzKind::VTimeZoneDefined {
         let definition = definitions.get(&id).ok_or_else(|| {
@@ -739,7 +761,7 @@ fn stored_timezone(
                 "timezone {id:?} is vtimezone-defined but no vtimezone record precedes it"
             ))
         })?;
-        let mut zone = TimeZone::vtimezone_defined(definition.clone());
+        let mut zone = TimeZone::vtimezone_shared(definition.clone());
         zone.offset_minutes = offset_minutes;
         return Ok(zone);
     }
@@ -757,19 +779,39 @@ pub fn deserialize_store(text: &str) -> Result<CalendarStore> {
 
 pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMeta)> {
     let mut lines = text.lines();
-    match lines.next() {
-        Some(HEADER) => {}
+    let version2 = match lines.next() {
+        Some(HEADER) => false,
+        Some(HEADER_V2) => true,
         other => {
             return Err(fmt_err(format!(
-                "expected {HEADER:?} header, got {other:?}"
+                "expected {HEADER:?} or {HEADER_V2:?} header, got {other:?}"
             )))
+        }
+    };
+    if version2 {
+        // The `end` trailer must be the last line and its
+        // checksum must cover every preceding byte; anything
+        // else is a truncated/corrupt store, refused whole
+        // before any record is applied.
+        let body = text.strip_suffix('\n').unwrap_or(text);
+        let Some(split) = body.rfind('\n') else {
+            return Err(fmt_err("store truncated: missing end record"));
+        };
+        let (preceding, trailer) = body.split_at(split + 1);
+        let Some(hex) = trailer.strip_prefix("end\t") else {
+            return Err(fmt_err("store truncated or corrupt: missing end record"));
+        };
+        let claimed =
+            u64::from_str_radix(hex, 16).map_err(|_| fmt_err("store corrupt: bad end checksum"))?;
+        if claimed != store_checksum(preceding.as_bytes()) {
+            return Err(fmt_err("store truncated or corrupt: end checksum mismatch"));
         }
     }
     let mut store = CalendarStore::new();
     let mut meta = StoreMeta::default();
     let mut calendar_ids: HashSet<String> = HashSet::new();
     let mut event_ids: HashSet<String> = HashSet::new();
-    let mut definitions: HashMap<String, VTimeZone> = HashMap::new();
+    let mut definitions: HashMap<String, std::sync::Arc<VTimeZone>> = HashMap::new();
 
     for (index, line) in lines.enumerate() {
         let lineno = index + 2;
@@ -788,6 +830,9 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
             Ok(id)
         };
         match fields[0] {
+            // Verified above for v2; a stray end record in a
+            // v1 file is corruption, not a record to skip.
+            "end" if version2 && fields.len() == 2 => {}
             "meta-week-start" if fields.len() == 2 => {
                 meta.week_start = parse_weekday(fields[1])
                     .ok_or_else(|| at(fmt_err(format!("bad week start {:?}", fields[1]))))?;
@@ -955,7 +1000,10 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                         definition.tzid
                     ))));
                 }
-                if definitions.insert(tzid.clone(), definition).is_some() {
+                if definitions
+                    .insert(tzid.clone(), std::sync::Arc::new(definition))
+                    .is_some()
+                {
                     return Err(at(fmt_err(format!(
                         "duplicate vtimezone record for {tzid:?}"
                     ))));
@@ -2081,7 +2129,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let err = deserialize_store(&orphaned).unwrap_err();
-        assert!(err.to_string().contains("no vtimezone record"), "{err}");
+        assert!(err.to_string().contains("checksum"), "{err}");
     }
 
     #[test]
@@ -2227,5 +2275,33 @@ mod range_future_persist_tests {
         let plain = serialize_store(&store);
         assert!(!plain.contains("THISANDFUTURE"));
         assert!(!deserialize_store(&plain).unwrap().events[0].recurrence_id_range_future);
+    }
+
+    #[test]
+    fn v2_store_truncation_and_corruption_refused_legacy_v1_loads() {
+        let mut store = CalendarStore::new();
+        store.add_calendar(crate::model::Calendar::new("c", "Cal", "#111111"));
+        let text = serialize_store(&store);
+        assert!(text.starts_with(HEADER_V2));
+        assert!(deserialize_store(&text).is_ok());
+        // Every line-boundary prefix is refused, never a
+        // silently smaller store.
+        let mut prefix = String::new();
+        for line in text.lines() {
+            prefix.push_str(line);
+            prefix.push('\n');
+            if prefix.len() < text.len() {
+                assert!(deserialize_store(&prefix).is_err(), "prefix {prefix:?}");
+            }
+        }
+        // Mid-line cut and flipped byte are refused.
+        assert!(deserialize_store(&text[..text.len() - 3]).is_err());
+        let flipped = text.replacen("Cal", "Xal", 1);
+        assert!(deserialize_store(&flipped).is_err());
+        // Record after the end trailer is refused.
+        assert!(deserialize_store(&format!("{text}calendar\tx\t1\t-\t#000000\tX\n")).is_err());
+        // Legacy v1 (no trailer) still loads.
+        let legacy = format!("{HEADER}\ncalendar\ta\t1\t15\t#111111\tA\n");
+        assert!(deserialize_store(&legacy).is_ok());
     }
 }

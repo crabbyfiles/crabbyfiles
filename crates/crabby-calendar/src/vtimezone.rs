@@ -130,6 +130,16 @@ impl Observance {
             .collect();
         onsets.sort();
         onsets.dedup();
+        // Aggregate bound: a hostile sub-daily rule (refused at
+        // ICS import, but constructible via the model API) must
+        // not make every offset query materialise the full
+        // 50k recurrence cap. Keep the *latest* onsets, which
+        // are the ones offset resolution in/after the window
+        // depends on.
+        const MAX_ONSETS_PER_QUERY: usize = 4_096;
+        if onsets.len() > MAX_ONSETS_PER_QUERY {
+            onsets.drain(..onsets.len() - MAX_ONSETS_PER_QUERY);
+        }
         onsets
     }
 }
@@ -335,6 +345,11 @@ impl VTimeZone {
         let wall_start = utc_start.add_days(-2);
         let wall_end = utc_end.add_days(2);
         let mut out: Vec<(usize, VtzTransition)> = Vec::new();
+        // Aggregate bound across observances (import allows
+        // 512): stop collecting once the transition list is
+        // far beyond any civil definition, keeping the latest
+        // transitions by re-sorting/truncating below.
+        const MAX_TRANSITIONS_PER_QUERY: usize = 16_384;
         for (index, obs) in self.observances.iter().enumerate() {
             for onset in obs.onsets_between(wall_start, wall_end) {
                 let utc = onset.add_seconds(-(obs.offset_from_seconds as i64));
@@ -354,6 +369,9 @@ impl VTimeZone {
             }
         }
         out.sort_by_key(|(index, t)| (t.utc, *index));
+        if out.len() > MAX_TRANSITIONS_PER_QUERY {
+            out.drain(..out.len() - MAX_TRANSITIONS_PER_QUERY);
+        }
         // Same-instant duplicates: keep the last (highest observance
         // index, per the sort), drop the rest.
         let mut deduped: Vec<VtzTransition> = Vec::with_capacity(out.len());
