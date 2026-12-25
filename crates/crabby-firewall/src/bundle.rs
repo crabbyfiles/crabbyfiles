@@ -48,7 +48,7 @@ fn split_parent_file(path: &Path) -> Option<(PathBuf, std::ffi::OsString)> {
     Some((parent, file))
 }
 
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn canonical_macos_parent(parent: &Path) -> PathBuf {
     for link in ["/tmp", "/var", "/etc"] {
         let link_path = Path::new(link);
@@ -62,6 +62,26 @@ fn canonical_macos_parent(parent: &Path) -> PathBuf {
         }
     }
     parent.to_path_buf()
+}
+
+/// Short temp-file name for atomic saves: the destination name
+/// itself can approach NAME_MAX (255 bytes), so embedding it in
+/// `.{name}.tmp-...` overflowed and made long-named prefs/audit
+/// files unsaveable. A hashed fixed-length name stays far below
+/// NAME_MAX regardless of the destination name.
+fn short_temp_name(file_name: &str, nonce: u128, seq: u64, attempt: u32) -> String {
+    // FNV-1a over the destination name: uniqueness only needs to
+    // separate concurrent saves, and O_EXCL creation plus the
+    // pid/nonce/seq/attempt suffixes do the rest.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in file_name.bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!(
+        ".cfw-{hash:016x}-{}-{nonce:x}-{seq}-{attempt}.tmp",
+        std::process::id()
+    )
 }
 
 /// What a write expects to find at the destination, re-verified
@@ -79,7 +99,9 @@ pub(crate) enum Expected<'a> {
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 mod fdio {
-    use super::{canonical_macos_parent, split_parent_file, Expected};
+    #[cfg(target_os = "macos")]
+    use super::canonical_macos_parent;
+    use super::{short_temp_name, split_parent_file, Expected};
     use std::ffi::{CString, OsStr};
     use std::fs::File;
     use std::io::{self, Read, Write};
@@ -149,6 +171,7 @@ mod fdio {
     /// non-directory component fails the walk at the moment of
     /// use, not at an earlier check.
     fn open_parent(parent: &Path, create: bool) -> io::Result<File> {
+        #[cfg(target_os = "macos")]
         let parent = canonical_macos_parent(parent);
         let mut cur = if parent.is_absolute() {
             File::open("/")?
@@ -308,10 +331,11 @@ mod fdio {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         for attempt in 0..16u32 {
-            let tmp_name = format!(
-                ".{file_name}.tmp-{}-{nonce}-{}-{attempt}",
-                std::process::id(),
-                SEQ.fetch_add(1, Ordering::Relaxed)
+            let tmp_name = short_temp_name(
+                &file_name,
+                nonce,
+                SEQ.fetch_add(1, Ordering::Relaxed),
+                attempt,
             );
             let tmp = OsStr::new(&tmp_name);
             let mut handle = match open_at(
@@ -550,11 +574,16 @@ fn write_bytes_atomic_fallback(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "crabby-firewall".into());
-    for _ in 0..16 {
-        let tmp = path.with_file_name(format!(
-            ".{name}.tmp-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
+    for attempt in 0..16u32 {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = path.with_file_name(short_temp_name(
+            &name,
+            nonce,
+            SEQ.fetch_add(1, Ordering::Relaxed),
+            attempt,
         ));
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
@@ -831,7 +860,17 @@ impl Prefs {
         // key against a later canonical one.
         for line in s.split('\n').take(1024) {
             if let Some((k, v)) = line.split_once('=') {
-                if !matches!(k, "theme" | "profile" | "locale") || !seen.insert(k) {
+                // Only a valid value claims the key: an invalid
+                // first occurrence (`theme=evil`) must not block a
+                // later valid one, while a valid first occurrence
+                // still wins over later duplicates.
+                let valid = matches!(
+                    (k, v),
+                    ("theme", "light" | "dark" | "glass")
+                        | ("profile", "all" | "home" | "public")
+                        | ("locale", "en" | "fr" | "de" | "es")
+                );
+                if !valid || !seen.insert(k) {
                     continue;
                 }
                 match (k, v) {
@@ -1103,15 +1142,44 @@ pub fn save_audit_checkpoint(
     anchor_seq: u64,
     anchor_hash: &str,
 ) -> Result<(), String> {
-    // No-clobber: never overwrite an existing log that is newer
-    // than (or diverges from) the one being saved — two GUI
-    // instances, or a stale session, must not silently roll the
-    // audit trail back. A corrupt existing log is evidence and
-    // is preserved, not replaced. The exact bytes verified here
-    // are bound into the write: they are re-read in the pinned
-    // directory immediately before the rename, so a log swapped
-    // in after verification is refused instead of clobbered
-    // (and a log appearing where none existed likewise).
+    // Self-poison guard: the proposed log must survive the exact
+    // serialize -> parse -> hash-verify round trip a later load
+    // performs, before anything is written. A crafted entry with
+    // ESC/bidi/control characters, an oversized field, a broken
+    // seq/hash chain, a dropped/anchor mismatch, or an anchor the
+    // writer would silently drop must be refused here instead of
+    // persisting a log no future run can load (or, worse, one
+    // that re-roots the chain). A checkpoint header with no
+    // entries at all is likewise refused: it claims dropped
+    // history nothing in the file can vouch for.
+    if entries.is_empty() && anchor_seq > 0 {
+        return Err("refusing to save a checkpoint-only audit log (anchor with no entries)".into());
+    }
+    let proposed_text = audit_to_text_checkpoint(entries, dropped, anchor_seq, anchor_hash);
+    if proposed_text.len() > 16 * 1024 * 1024 {
+        return Err("proposed audit log exceeds the loadable size cap; not saved".into());
+    }
+    let (parsed, parsed_dropped, parsed_anchor_seq, parsed_anchor_hash) =
+        verify_audit_text(&proposed_text)
+            .map_err(|e| format!("proposed audit log failed verification; not saved: {e}"))?;
+    if parsed != entries
+        || parsed_dropped != dropped
+        || parsed_anchor_seq != anchor_seq
+        || parsed_anchor_hash != anchor_hash
+    {
+        return Err("proposed audit log does not round-trip exactly; not saved".into());
+    }
+    // No-clobber: never overwrite an existing log that is not an
+    // ancestor of the one being saved — two GUI instances, or a
+    // stale session, must not silently roll the audit trail back
+    // or fork it, even with a longer divergent chain. A corrupt
+    // existing log is evidence and is preserved, not replaced.
+    // The exact bytes verified here are bound into the write:
+    // they are re-read in the pinned directory immediately
+    // before the rename, so a log swapped in after verification
+    // is refused instead of clobbered (and a log appearing where
+    // none existed likewise). Every refusal leaves the existing
+    // file byte-for-byte unchanged.
     let existing_raw = match read_text_bounded(path, 16 * 1024 * 1024) {
         Ok(text) => Some(text),
         Err(e) if e.ends_with(": not found") => None,
@@ -1126,24 +1194,86 @@ pub fn save_audit_checkpoint(
             .map_err(|e| {
                 format!("existing audit log not overwritten (it failed verification: {e})")
             })?;
-        let existing_head = existing.last().map(|e| (e.seq, e.hash.as_str()));
-        let new_head = entries.last().map(|e| (e.seq, e.hash.as_str()));
-        let existing_tip = existing_head
-            .map(|(seq, _)| seq)
+        // Ancestor check. Each side is an anchor (seq + hash of
+        // the last dropped entry, genesis at 0) plus the entries
+        // after it. The existing log is an ancestor of the
+        // proposed one only when they agree everywhere both have
+        // evidence: overlapping entries identical, and each
+        // side's anchor hash matching the other side's hash at
+        // that seq when the other side covers it.
+        let existing_tip = existing
+            .last()
+            .map(|e| e.seq)
             .unwrap_or(existing_anchor_seq);
-        let new_tip = new_head.map(|(seq, _)| seq).unwrap_or(anchor_seq);
-        if existing_tip > new_tip {
+        let proposed_tip = entries.last().map(|e| e.seq).unwrap_or(anchor_seq);
+        if proposed_tip < existing_tip {
             return Err(format!(
-                "existing audit log is newer (seq {existing_tip} > {new_tip}); not overwritten"
+                "existing audit log is newer (seq {existing_tip} > {proposed_tip}); not overwritten"
             ));
         }
-        if existing_tip == new_tip {
-            let existing_hash = existing_head
-                .map(|(_, h)| h)
-                .unwrap_or(existing_anchor_hash.as_str());
-            let new_hash = new_head.map(|(_, h)| h).unwrap_or(anchor_hash);
-            if existing_hash != new_hash {
-                return Err("existing audit log diverges at the same seq; not overwritten".into());
+        if anchor_seq > existing_tip {
+            // Checkpoint jump: the proposed anchor claims history
+            // past everything the existing log can vouch for, so
+            // accepting it would silently discard the existing
+            // entries for an unverifiable anchor.
+            return Err(format!(
+                "proposed audit checkpoint (anchor seq {anchor_seq}) jumps past the existing log (tip seq {existing_tip}); not overwritten"
+            ));
+        }
+        let hash_at = |entries: &[AuditEntry],
+                       anchor_seq: u64,
+                       anchor_hash: &str,
+                       seq: u64|
+         -> Option<String> {
+            if seq == anchor_seq {
+                Some(anchor_hash.to_string())
+            } else if seq > anchor_seq {
+                usize::try_from(seq - anchor_seq - 1)
+                    .ok()
+                    .and_then(|i| entries.get(i))
+                    .filter(|e| e.seq == seq)
+                    .map(|e| e.hash.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(h) = hash_at(entries, anchor_seq, anchor_hash, existing_anchor_seq) {
+            if h != existing_anchor_hash {
+                return Err(
+                    "existing audit log diverges from the proposed log at its checkpoint; not overwritten"
+                        .into(),
+                );
+            }
+        }
+        if let Some(h) = hash_at(
+            &existing,
+            existing_anchor_seq,
+            &existing_anchor_hash,
+            anchor_seq,
+        ) {
+            if h != anchor_hash {
+                return Err(
+                    "proposed audit checkpoint diverges from the existing log; not overwritten"
+                        .into(),
+                );
+            }
+        }
+        // Overlapping entries must be identical, not merely end
+        // at the same tip hash: a longer fork that rewrites an
+        // earlier entry is refused even though its tip is newer.
+        for e in &existing {
+            if e.seq > anchor_seq {
+                let proposed = usize::try_from(e.seq - anchor_seq - 1)
+                    .ok()
+                    .and_then(|i| entries.get(i));
+                if let Some(proposed) = proposed {
+                    if proposed.seq == e.seq && proposed != e {
+                        return Err(format!(
+                            "existing audit log diverges from the proposed log at seq {}; not overwritten",
+                            e.seq
+                        ));
+                    }
+                }
             }
         }
     }
@@ -1151,12 +1281,7 @@ pub fn save_audit_checkpoint(
         Some(raw) => Expected::Contents(raw.as_bytes()),
         None => Expected::Absent,
     };
-    write_bytes_atomic(
-        path,
-        audit_to_text_checkpoint(entries, dropped, anchor_seq, anchor_hash).as_bytes(),
-        0o600,
-        expected,
-    )
+    write_bytes_atomic(path, proposed_text.as_bytes(), 0o600, expected)
 }
 /// Load and verify the hash chain (seq from 1, prev-hash linkage,
 /// recomputed entry hashes): a tampered, reordered, or mid-log-
@@ -1255,15 +1380,23 @@ pub fn parse_log(text: &str) -> Vec<LogEvent> {
             .min_by_key(|(pos, _)| *pos)
             .map(|(_, a)| a);
         let tokens: Vec<&str> = up.split(' ').filter(|w| !w.is_empty()).collect();
-        let action = match bracket {
-            Some(a) => Some(*a),
-            // Plain shape is `ACTION IN|OUT ...` as whole
-            // tokens; a stray action word in prose is not one.
-            None => tokens.windows(2).find_map(|w| {
-                (["BLOCK", "ALLOW", "DENY", "LIMIT", "LOG"].contains(&w[0])
-                    && matches!(w[1], "IN" | "OUT"))
-                .then_some(w[0])
-            }),
+        // Plain shape is `ACTION IN|OUT ...` as whole tokens;
+        // that structural pair is also the only prose-free
+        // direction evidence a plain line carries. A bracketed
+        // verdict gets its direction from IN=/OUT= interface
+        // fields only: a stray " IN "/" OUT " in a comment must
+        // never fabricate a direction for it.
+        let plain = tokens.windows(2).find_map(|w| {
+            (["BLOCK", "ALLOW", "DENY", "LIMIT", "LOG"].contains(&w[0])
+                && matches!(w[1], "IN" | "OUT"))
+            .then_some((w[0], w[1]))
+        });
+        let (action, plain_direction) = match bracket {
+            Some(a) => (Some(*a), None),
+            None => match plain {
+                Some((a, d)) => (Some(a), Some(d)),
+                None => (None, None),
+            },
         };
         let Some(action) = action else { continue };
         let has_field_token = tokens.iter().any(|w| {
@@ -1316,16 +1449,26 @@ pub fn parse_log(text: &str) -> Vec<LogEvent> {
             "inbound"
         } else if out_nonempty {
             "outbound"
-        } else if !has_iface && tokens.contains(&"IN") {
+        } else if !has_iface && plain_direction == Some("IN") {
             "inbound"
-        } else if !has_iface && tokens.contains(&"OUT") {
+        } else if !has_iface && plain_direction == Some("OUT") {
             "outbound"
         } else {
             "unknown"
         };
-        let mut raw_end = line.len().min(1024);
-        while !line.is_char_boundary(raw_end) {
-            raw_end -= 1;
+        // Raw is untrusted terminal-bound text: strip control
+        // (incl. ESC) and bidi/format characters so a log line
+        // cannot inject terminal escapes or disguise itself,
+        // and cap it at 1024 bytes on a char boundary.
+        let mut raw = String::new();
+        for c in line.chars() {
+            if c.is_control() || crate::has_identity_format_char(&c.to_string()) {
+                continue;
+            }
+            if raw.len() + c.len_utf8() > 1024 {
+                break;
+            }
+            raw.push(c);
         }
         // Address/proto fields are validated, not copied on
         // trust: a hostname/garbage/empty value is unknown.
@@ -1344,7 +1487,7 @@ pub fn parse_log(text: &str) -> Vec<LogEvent> {
             proto,
             spt: field("SPT=").and_then(|v| parse_log_port(&v)),
             dpt: field("DPT=").and_then(|v| parse_log_port(&v)),
-            raw: line[..raw_end].to_string(),
+            raw,
         });
     }
     out
@@ -1450,11 +1593,28 @@ pub fn announcement(snap: &Snapshot, locale: Locale) -> String {
 }
 
 // ------------------------------------------------------ agent read helpers
+/// Local JSON string escape (lib's is private): quotes,
+/// backslash and controls can never break out of the string.
+fn json_escape_local(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
 pub fn health_json(snap: &Snapshot) -> String {
     let (total, allow, block) = snap.counts();
     let other = total - allow - block;
     format!("{{\"backend\":\"{}\",\"available\":{},\"enabled\":{},\"rules\":{},\"allow\":{},\"block\":{},\"other\":{},\"privileged\":{}}}",
-        snap.status.backend.label(), snap.status.available,
+        json_escape_local(snap.status.backend.label()), snap.status.available,
         snap.status.enabled.map(|b| b.to_string()).unwrap_or_else(|| "null".into()),
         snap.rules.len(), allow, block, other, snap.status.privileged)
 }
@@ -2053,5 +2213,137 @@ mod firewall2_toctou_tests {
         write_atomic(&nested, "theme=dark").unwrap();
         assert_eq!(read_text_bounded(&nested, 1024).unwrap(), "theme=dark");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod resume2_bundle_tests {
+    use super::*;
+
+    fn entry(seq: u64, prev: &str, detail: &str) -> AuditEntry {
+        let mut e = AuditEntry {
+            seq,
+            unix: 42,
+            actor: "a".into(),
+            action: "x".into(),
+            target: "-".into(),
+            outcome: "read".into(),
+            detail: detail.into(),
+            prev_hash: prev.into(),
+            hash: String::new(),
+        };
+        e.hash = crate::audit_hash(&e);
+        e
+    }
+
+    fn fixture(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-fw-resume2-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn audit_save_rejects_longer_fork_and_checkpoint_jump() {
+        let dir = fixture("fork");
+        let path = dir.join("audit.txt");
+        let e1 = entry(1, "genesis", "d");
+        let e2 = entry(2, &e1.hash, "d");
+        save_audit(&path, &[e1.clone(), e2.clone()]).unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        // Longer fork: rewrites seq 2 and extends past the tip.
+        // A tip-only comparison accepted this and discarded e2.
+        let fork2 = entry(2, &e1.hash, "fork");
+        let fork3 = entry(3, &fork2.hash, "d");
+        assert!(save_audit(&path, &[e1.clone(), fork2, fork3]).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        // Checkpoint jump: anchor claims history past the tip.
+        let jumped = entry(100, "forgedanchor", "d");
+        assert!(save_audit_checkpoint(&path, &[jumped], 99, 99, "forgedanchor").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        // Checkpoint-only: no entries vouch for the anchor.
+        assert!(save_audit_checkpoint(&path, &[], 2, 2, &e2.hash).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        // Legitimate extension and retention-style compaction
+        // (anchor at the existing tip, then a new entry) pass.
+        let e3 = entry(3, &e2.hash, "d");
+        save_audit(&path, &[e1.clone(), e2.clone(), e3.clone()]).unwrap();
+        let e4 = entry(4, &e3.hash, "d");
+        save_audit_checkpoint(&path, &[e4.clone()], 3, 3, &e3.hash).unwrap();
+        assert_eq!(load_audit(&path).unwrap(), vec![e4]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_save_rejects_self_poisoning_entries() {
+        let dir = fixture("poison");
+        let path = dir.join("audit.txt");
+        let e1 = entry(1, "genesis", "d");
+        save_audit(&path, &[e1.clone()]).unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        // ESC in detail: hash is self-consistent, but no later
+        // load would accept the field, so saving must refuse.
+        let esc = entry(2, &e1.hash, "bad\u{1b}[31mred");
+        assert!(save_audit(&path, &[e1.clone(), esc]).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        // Bidi/format and oversized fields likewise.
+        let bidi = entry(2, &e1.hash, "bad\u{202e}name");
+        assert!(save_audit(&path, &[e1.clone(), bidi]).is_err());
+        let big = entry(2, &e1.hash, &"x".repeat(crate::AUDIT_FIELD_CAP + 1));
+        assert!(save_audit(&path, &[e1.clone(), big]).is_err());
+        // Broken hash chain in the proposal itself.
+        let mut broken = entry(2, &e1.hash, "d");
+        broken.hash = "deadbeef".into();
+        assert!(save_audit(&path, &[e1.clone(), broken]).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefs_invalid_first_value_does_not_claim_key() {
+        let p = Prefs::from_text(
+            "theme=evil\ntheme=dark\nprofile=nope\nprofile=public\nlocale=xx\nlocale=fr\n",
+        );
+        assert_eq!(p.theme, "dark");
+        assert_eq!(p.profile, Profile::Public);
+        assert_eq!(p.locale, Locale::Fr);
+        // A valid first value still wins over later duplicates.
+        assert_eq!(Prefs::from_text("theme=dark\ntheme=light\n").theme, "dark");
+    }
+
+    #[test]
+    fn log_direction_not_fabricated_from_prose_and_raw_sanitized() {
+        // Bracket verdict with no interface fields: prose IN/OUT
+        // is not direction evidence.
+        let ev = parse_log("[UFW BLOCK] SRC=1.1.1.1 DST=2.2.2.2 DPT=22 seen IN comment\n");
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].direction, "unknown");
+        let ev = parse_log("[UFW ALLOW] SRC=1.1.1.1 DST=2.2.2.2 DPT=22 going OUT now\n");
+        assert_eq!(ev[0].direction, "unknown");
+        // Structural plain shape still carries its direction.
+        let ev = parse_log("BLOCK OUT SRC=1.1.1.1 DST=2.2.2.2 DPT=22\n");
+        assert_eq!(ev[0].direction, "outbound");
+        // Raw strips ESC/bidi and stays capped.
+        let line = format!(
+            "[UFW BLOCK] IN=eth0 SRC=1.1.1.1 DST=2.2.2.2 DPT=22 \u{1b}[31m\u{202e}{}",
+            "x".repeat(5000)
+        );
+        let ev = parse_log(&line);
+        assert_eq!(ev.len(), 1);
+        assert!(!ev[0].raw.contains('\u{1b}'), "{:?}", ev[0].raw);
+        assert!(!ev[0].raw.contains('\u{202e}'), "{:?}", ev[0].raw);
+        assert!(ev[0].raw.len() <= 1024);
+    }
+
+    #[test]
+    fn temp_name_stays_short_for_long_destinations() {
+        let long = "a".repeat(255);
+        let tmp = short_temp_name(&long, u128::MAX, u64::MAX, 15);
+        assert!(tmp.len() < 100, "{tmp}");
+        assert_ne!(
+            short_temp_name("prefs.txt", 1, 1, 0),
+            short_temp_name("audit.txt", 1, 1, 0)
+        );
     }
 }
