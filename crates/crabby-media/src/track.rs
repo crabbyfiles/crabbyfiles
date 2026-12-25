@@ -1419,7 +1419,14 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// RowsPerStrip) strips (times SamplesPerPixel
 /// under planar configuration 2) when that geometry
 /// states, and TileOffsets states the tile columns
-/// and rows covering the stated image size likewise.
+/// and rows covering the stated image size likewise;
+/// beside a stated uncompressed Compression, a
+/// stated non-YCbCr photometric, and the stated
+/// sample geometry, StripByteCounts states each
+/// strip's packed rows (the last strip only the
+/// rows that remain) and TileByteCounts each
+/// tile's whole padded block, per sample plane
+/// under planar configuration 2.
 /// GPS references pair with their values (latitude,
 /// longitude, altitude, speed, track, image
 /// direction, and destination latitude, longitude,
@@ -5096,6 +5103,60 @@ fn png_exif_exact(data: &[u8]) -> bool {
                         return false;
                     }
                 }
+                // StripByteCounts states each strip's
+                // bytes: beside a stated uncompressed
+                // Compression (1), a stated non-YCbCr
+                // photometric (subsampling states a
+                // different row), and stated width,
+                // length, RowsPerStrip, BitsPerSample,
+                // SamplesPerPixel, and
+                // PlanarConfiguration, a strip holds
+                // its stated rows of packed samples,
+                // ceil(width * sample bits / 8) bytes
+                // a row, the last strip only the rows
+                // that remain, and planar strips one
+                // sample plane each in turn. Any side
+                // alone states as before. (Counts
+                // already agree above, so each plane
+                // is the depth at its index.)
+                if compression == Some(1)
+                    && matches!(photometric, Some(0 | 1 | 2 | 3))
+                    && planar.is_some()
+                {
+                    if let (Some(width), Some(length), Some(rows), Some(bps), Some(spp)) = (
+                        image_width,
+                        image_length,
+                        rows_per_strip,
+                        &bps_values,
+                        spp_value,
+                    ) {
+                        if bps.len() == usize::from(spp) && rows > 0 {
+                            let per_plane = length.div_ceil(rows);
+                            let planes = if planar == Some(2) { u64::from(spp) } else { 1 };
+                            if counts.len() as u64 == per_plane * planes {
+                                let packed = counts.iter().enumerate().all(|(i, count)| {
+                                    let i = i as u64;
+                                    let plane = if planar == Some(2) {
+                                        (i / per_plane) as usize
+                                    } else {
+                                        0
+                                    };
+                                    let strip_rows = rows.min(length - (i % per_plane) * rows);
+                                    let bits: u128 = if planar == Some(2) {
+                                        u128::from(bps[plane])
+                                    } else {
+                                        bps.iter().map(|v| u128::from(*v)).sum()
+                                    };
+                                    let row_bytes = (u128::from(width) * bits).div_ceil(8);
+                                    u128::from(*count) == row_bytes * u128::from(strip_rows)
+                                });
+                                if !packed {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
                 // Strips lie in the profile, in whichever
                 // IFD states the pair, as thumbnail strips
                 // do in IFD1.
@@ -5164,6 +5225,52 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     }
                     if offsets.len() as u128 != expected {
                         return false;
+                    }
+                }
+                // TileByteCounts likewise states each
+                // tile's bytes beside the same stated
+                // geometry: a whole padded TileWidth
+                // by TileLength block of packed
+                // samples, edge tiles included, and
+                // planar tiles one sample plane each
+                // in turn beside the stated image
+                // size. Any side alone states as
+                // before.
+                if compression == Some(1)
+                    && matches!(photometric, Some(0 | 1 | 2 | 3))
+                    && planar.is_some()
+                {
+                    if let (Some(tile_w), Some(tile_l), Some(bps), Some(spp)) =
+                        (tile_width, tile_length, &bps_values, spp_value)
+                    {
+                        if bps.len() == usize::from(spp) {
+                            let per_plane = match (image_width, image_length) {
+                                (Some(width), Some(length)) => {
+                                    Some(width.div_ceil(tile_w) * length.div_ceil(tile_l))
+                                }
+                                _ => None,
+                            };
+                            let packed = counts.iter().enumerate().all(|(i, count)| {
+                                let bits: u128 = if planar == Some(2) {
+                                    match per_plane {
+                                        Some(per_plane) if per_plane > 0 => {
+                                            match bps.get(i / per_plane as usize) {
+                                                Some(depth) => u128::from(*depth),
+                                                None => return true,
+                                            }
+                                        }
+                                        _ => return true,
+                                    }
+                                } else {
+                                    bps.iter().map(|v| u128::from(*v)).sum()
+                                };
+                                let row_bytes = (u128::from(tile_w) * bits).div_ceil(8);
+                                u128::from(*count) == row_bytes * u128::from(tile_l)
+                            });
+                            if !packed {
+                                return false;
+                            }
+                        }
                     }
                 }
                 for (offset, count) in offsets.iter().zip(counts) {
