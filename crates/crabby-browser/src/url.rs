@@ -355,8 +355,12 @@ fn mathematical_alphanumeric_ascii(c: char) -> Option<char> {
 /// under UTS46, or `None`: the spacing modifiers
 /// (U+02B0..=U+02E3), phonetic-extension modifier
 /// capitals/smalls and subscript i/r/u/v
-/// (U+1D2C..=U+1D65), and modifier small c/f/z
-/// (U+1D9C, U+1DA0, U+1DBB). Only the forms whose
+/// (U+1D2C..=U+1D65), modifier small c/f/z
+/// (U+1D9C, U+1DA0, U+1DBB), and the later-block
+/// forms subscript j and modifier capital V
+/// (U+2C7C, U+2C7D), modifier capitals S/C/F/Q
+/// (U+A7F1..=U+A7F4), and modifier small q
+/// (U+107A5). Only the forms whose
 /// compatibility decomposition is a single ASCII
 /// letter are listed (capitals keep their case;
 /// callers lowercase); neighbours such as U+1D2F map
@@ -405,6 +409,13 @@ fn modifier_letter_ascii(c: char) -> Option<char> {
         '\u{1d9c}' => 'c',
         '\u{1da0}' => 'f',
         '\u{1dbb}' => 'z',
+        '\u{2c7c}' => 'j',
+        '\u{2c7d}' => 'V',
+        '\u{a7f1}' => 'S',
+        '\u{a7f2}' => 'C',
+        '\u{a7f3}' => 'F',
+        '\u{a7f4}' => 'Q',
+        '\u{107a5}' => 'q',
         _ => return None,
     })
 }
@@ -465,7 +476,9 @@ fn modifier_letter_ascii(c: char) -> Option<char> {
 /// forms map to non-ASCII and stay unmapped), and the modifier
 /// letters whose compatibility form is a single ASCII
 /// letter (spacing modifiers, phonetic-extension
-/// modifier capitals/smalls, subscript i/r/u/v), and
+/// modifier capitals/smalls, subscript i/r/u/v, and
+/// the later-block subscript j, modifier capitals
+/// V/S/C/F/Q, and modifier small q), and
 /// the letterlike symbols UTS46 maps to ASCII letters
 /// (numero, service mark, telephone sign, trademark
 /// and facsimile sign expanding to two-to-three
@@ -3529,6 +3542,66 @@ mod tests {
         for cp in [
             0x0131, 0x0134, 0x01c4, 0x01c5, 0x01c6, 0x01cd, 0x01f0, 0x01f4,
         ] {
+            let c = char::from_u32(cp).unwrap();
+            let u = parse_absolute(&format!("https://a{c}b.example.com/a"))
+                .unwrap_or_else(|| panic!("U+{cp:04X}"));
+            let kept: String = c.to_lowercase().collect();
+            assert_eq!(u.host, format!("a{kept}b.example.com"), "U+{cp:04X}");
+        }
+    }
+
+    #[test]
+    fn late_modifier_letter_host_spellings_canonicalize() {
+        // The modifier/subscript Latin letters outside
+        // the blocks `modifier_letter_ascii` already
+        // covers -- subscript j (U+2C7C), modifier
+        // capital V (U+2C7D), modifier capitals S/C/F/Q
+        // (U+A7F1..=U+A7F4), and modifier small q
+        // (U+107A5) -- map to a single plain ASCII
+        // letter under UTS46, so they are the same host
+        // as the ASCII spelling, never a distinct
+        // origin. (Verified against Node v24.22.1's
+        // WHATWG URL parser, codepoint by codepoint:
+        // all seven map lowercased as sole label,
+        // embedded, as the TLD, and percent-encoded.
+        // Neighbours such as U+2C7B, U+2C7E, U+A7F5,
+        // U+107A4, and U+107A6 map to non-ASCII, stay
+        // distinct punycode hosts in Node, and stay
+        // unmapped here.)
+        for (cp, expansion) in [
+            (0x2c7c, "j"),
+            (0x2c7d, "v"),
+            (0xa7f1, "s"),
+            (0xa7f2, "c"),
+            (0xa7f3, "f"),
+            (0xa7f4, "q"),
+            (0x107a5, "q"),
+        ] {
+            let c = char::from_u32(cp).unwrap();
+            let raw = format!("https://{c}.example.com/a");
+            let u = parse_absolute(&raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, format!("{expansion}.example.com"), "{raw}");
+            assert!(!u.is_local(), "{raw}");
+            let raw = format!("https://x{c}y.example.com/a");
+            let u = parse_absolute(&raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, format!("x{expansion}y.example.com"), "{raw}");
+            let raw = format!("https://example.{c}/a");
+            let u = parse_absolute(&raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, format!("example.{expansion}"), "{raw}");
+        }
+        // Percent-encoded UTF-8 decodes, then maps
+        // (U+2C7C, U+A7F1, U+107A5).
+        for (raw, host) in [
+            ("https://a%e2%b1%bcb.example.com/a", "ajb.example.com"),
+            ("https://a%ea%9f%b1b.example.com/a", "asb.example.com"),
+            ("https://a%f0%90%9e%a5b.example.com/a", "aqb.example.com"),
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, host, "{raw}");
+        }
+        // Non-ASCII neighbours stay unmapped: kept as
+        // typed (lowercased), never folded to ASCII.
+        for cp in [0x2c7b, 0x2c7e, 0xa7f5, 0x107a4, 0x107a6] {
             let c = char::from_u32(cp).unwrap();
             let u = parse_absolute(&format!("https://a{c}b.example.com/a"))
                 .unwrap_or_else(|| panic!("U+{cp:04X}"));
