@@ -567,7 +567,7 @@ pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &
     // whole is sensitive, not clean (proof29 rule).
     let mut folded = String::new();
     for field in [category, app, title, body] {
-        if field.chars().count() > 4096 {
+        if field.chars().take(4097).count() > 4096 {
             return true;
         }
         folded.push_str(&fold_for_sensitivity(field));
@@ -1143,7 +1143,11 @@ pub struct SecureEntry {
 impl SecureEntry {
     pub fn new() -> Self {
         Self {
-            bytes: Vec::new(),
+            // Preallocate the maximum (128 chars x 4 bytes):
+            // growth reallocation would copy the typed prefix
+            // into a new allocation and free the old one
+            // unwiped, leaving secret residue in freed heap.
+            bytes: Vec::with_capacity(512),
             chars: 0,
         }
     }
@@ -1399,7 +1403,7 @@ impl LockController {
         // Entry only while locked with a user to authenticate
         // (proof24): after unlock, or with nobody selected,
         // a typed secret must not park in the buffer.
-        if self.phase != LockPhase::Locked || self.users.is_empty() {
+        if self.phase != LockPhase::Locked || self.current_user().is_none() {
             return false;
         }
         match &mut self.secure_entry {
@@ -1441,8 +1445,14 @@ impl LockController {
     /// is the local fixed offset the gate's date/hour are in.
     /// Installing a gate clears any recorded load error.
     pub fn set_family_gate(&mut self, gate: Option<FamilyGate>, offset_min: i32) {
+        // Installing no gate (e.g. file now missing) must not
+        // clear a recorded corrupt-load error: that would
+        // silently lift the fail-closed block. Only a gate
+        // that actually loaded clears it.
+        if gate.is_some() {
+            self.family_gate_error = None;
+        }
         self.family_gate = gate;
-        self.family_gate_error = None;
         // Clamp to real timezone offsets (-12h..=+14h): an
         // absurd offset (CLI/env) would shift the gate's
         // civil date/hour by days and evaluate bedtime /
@@ -1456,8 +1466,15 @@ impl LockController {
     /// the child identity inside a corrupt file is unknowable,
     /// so the block is not scoped to one account.
     pub fn set_family_gate_load_error(&mut self, error: Option<String>, offset_min: i32) {
+        // Clearing via None here would also lift a fail-closed
+        // block; only a successfully loaded gate clears it
+        // (see set_family_gate). A None error is a no-op for
+        // the recorded error, but still drops any gate the
+        // caller says is no longer valid.
         self.family_gate = None;
-        self.family_gate_error = error;
+        if error.is_some() {
+            self.family_gate_error = error;
+        }
         // Clamp to real timezone offsets (-12h..=+14h): an
         // absurd offset (CLI/env) would shift the gate's
         // civil date/hour by days and evaluate bedtime /
@@ -1677,13 +1694,17 @@ impl LockController {
             .as_ref()
             .map(|e| e.char_len())
             .unwrap_or(0);
-        if secure_len != self.entry.len()
-            || secure_len < self.entry.kind.min_len()
-            || secure_len > self.entry.kind.max_len()
-        {
+        if secure_len != self.entry.len() || secure_len > self.entry.kind.max_len() {
             self.entry_clear();
             self.announcement = "Unlock unavailable: entry state is inconsistent.".into();
             return SubmitResult::BackendUnavailable;
+        }
+        if secure_len < self.entry.kind.min_len() {
+            // Merely too short is not a backend failure, and
+            // the entry stays so the user can keep typing
+            // (parity with the length-only path).
+            self.announcement = format!("Enter at least {} characters.", self.entry.kind.min_len());
+            return SubmitResult::EntryTooShort;
         }
         self.submit_with(now_unix, true, |ctx, secret| {
             auth.verify_secure(ctx, secret.unwrap_or(&[]))
@@ -1738,7 +1759,25 @@ impl LockController {
             entry_len: self.entry.len(),
         };
         let secret = self.secure_entry.as_ref().map(|e| e.as_bytes());
-        let outcome = verify(&ctx, secret);
+        // A panicking backend must not leave the secret parked
+        // or dodge lockout accounting if the caller catches
+        // the unwind and reuses the controller.
+        let outcome =
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| verify(&ctx, secret))) {
+                Ok(outcome) => outcome,
+                Err(_) => {
+                    self.entry_clear();
+                    let policy = self.policy;
+                    let state = self.lockout_mut(&user_id);
+                    let lockout_secs = state.record_failure(&policy, now_unix);
+                    let failures = state.consecutive_failures;
+                    self.announcement = "Unlock unavailable: authentication backend failed.".into();
+                    return SubmitResult::Rejected {
+                        failures,
+                        lockout_secs,
+                    };
+                }
+            };
         // The entry (and any secret) is cleared/wiped on every
         // submit path that reached verification.
         self.entry_clear();
@@ -1879,10 +1918,13 @@ impl AutoLockPolicy {
         // disables auto-lock), and stepping up from Never
         // stays Never.
         self.idle_minutes = if forward {
+            // Never step a finite timeout up into Never: a
+            // custom/forged value above the top preset (e.g.
+            // 120) would silently disable auto-lock.
             PRESETS
                 .iter()
                 .copied()
-                .find(|p| rank(*p) > current)
+                .find(|p| p.is_some() && rank(*p) > current)
                 .unwrap_or(self.idle_minutes)
         } else {
             PRESETS
@@ -3642,5 +3684,85 @@ mod proof24_tests {
         };
         p.cycle_idle(true);
         assert_eq!(p.idle_minutes, None, "plus-step wrapped Never to a timeout");
+    }
+}
+
+#[cfg(test)]
+mod resume1_tests {
+    use super::*;
+
+    #[test]
+    fn secure_entry_preallocated_no_realloc_residue() {
+        let e = SecureEntry::new();
+        assert!(e.bytes.capacity() >= 512, "max-size preallocation");
+    }
+
+    #[test]
+    fn family_gate_none_does_not_clear_load_error() {
+        let mut c = LockController::new(
+            vec![UserAccount::new("roshan", "Roshan", "", true)],
+            CredentialKind::Pin,
+        );
+        c.set_family_gate_load_error(Some("corrupt".into()), 0);
+        c.set_family_gate(None, 0);
+        assert_eq!(c.family_gate_error(), Some("corrupt"));
+        c.set_family_gate_load_error(None, 0);
+        assert_eq!(c.family_gate_error(), Some("corrupt"));
+    }
+
+    #[test]
+    fn secure_too_short_is_not_backend_failure_and_keeps_entry() {
+        struct Never;
+        impl SecureAuthenticator for Never {
+            fn verify_secure(&mut self, _ctx: &AuthContext<'_>, _s: &[u8]) -> AuthOutcome {
+                panic!("must not be consulted for a too-short entry")
+            }
+            fn backend_label(&self) -> &'static str {
+                "never"
+            }
+        }
+        let mut c = LockController::new(
+            vec![UserAccount::new("roshan", "Roshan", "", true)],
+            CredentialKind::Pin,
+        );
+        c.enable_secure_entry();
+        assert!(c.entry_push('1'));
+        assert!(c.entry_push('2'));
+        assert_eq!(c.submit_secure(&mut Never, 0), SubmitResult::EntryTooShort);
+        assert_eq!(c.entry.len(), 2, "entry kept for more typing");
+    }
+
+    #[test]
+    fn panicking_backend_clears_entry_and_counts_failure() {
+        struct Boom;
+        impl Authenticator for Boom {
+            fn verify(&mut self, _ctx: &AuthContext<'_>) -> AuthOutcome {
+                panic!("backend exploded")
+            }
+            fn backend_label(&self) -> &'static str {
+                "boom"
+            }
+        }
+        let mut c = LockController::new(
+            vec![UserAccount::new("roshan", "Roshan", "", true)],
+            CredentialKind::Pin,
+        );
+        for d in "1234".chars() {
+            assert!(c.entry_push(d));
+        }
+        let result = c.submit(&mut Boom, 0);
+        assert!(matches!(result, SubmitResult::Rejected { failures: 1, .. }));
+        assert_eq!(c.entry.len(), 0);
+        assert_eq!(c.phase, LockPhase::Locked);
+    }
+
+    #[test]
+    fn cycle_idle_never_steps_finite_into_never() {
+        let mut p = AutoLockPolicy {
+            idle_minutes: Some(120),
+            ..AutoLockPolicy::default()
+        };
+        p.cycle_idle(true);
+        assert_eq!(p.idle_minutes, Some(120));
     }
 }

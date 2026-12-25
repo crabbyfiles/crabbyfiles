@@ -629,7 +629,7 @@ impl App {
         };
         match mpris_set_volume(conn, &bus, &session, next) {
             Ok(()) => {
-                self.status = format!("MPRIS volume set to {next}%.");
+                self.status = format!("MPRIS volume request sent ({next}%).");
                 self.refresh_media();
             }
             Err(e) => self.status = format!("MPRIS volume failed: {e}"),
@@ -638,6 +638,12 @@ impl App {
 
     fn click(&mut self, pt: Point) {
         if let Some(id) = self.hits.hit(pt).map(str::to_string) {
+            // The unlocked dialog is modal: hits registered
+            // for the panels beneath it must not activate
+            // (policy toggles behind it would persist).
+            if self.controller.phase != LockPhase::Locked && id != "relock" {
+                return;
+            }
             self.activate(&id);
         }
     }
@@ -732,7 +738,14 @@ impl App {
         self.activate_inner(id);
         if (self.policy, self.a11y) != before {
             self.prefs_dirty = true;
-            self.persist_prefs();
+            // Accessibility changes at a live locked screen
+            // are session-only: an unauthenticated person
+            // must not persistently disable announcements or
+            // change contrast/motion. They persist on the
+            // next post-unlock change via prefs_dirty.
+            if self.demo || self.controller.phase != LockPhase::Locked {
+                self.persist_prefs();
+            }
         }
     }
 
@@ -817,6 +830,10 @@ impl App {
                         Err(e) => e,
                     };
                 }
+            }
+            "kind-toggle" if self.auth_chkpwd => {
+                self.status =
+                    "Password entry only in unix_chkpwd mode; PIN entry is disabled.".into();
             }
             "kind-toggle" => {
                 let next = self.controller.entry.kind.other();
@@ -2567,9 +2584,15 @@ fn main() {
                 key, pressed: true, ..
             }) => match key {
                 PKey::Backspace => {
-                    app.controller.entry_backspace();
+                    if app.controller.phase == LockPhase::Locked {
+                        app.controller.entry_backspace();
+                    }
                 }
-                PKey::Enter => app.submit(),
+                PKey::Enter => {
+                    if app.controller.phase == LockPhase::Locked {
+                        app.submit();
+                    }
+                }
                 PKey::Escape => {
                     if app.controller.phase != LockPhase::Locked {
                         app.activate("relock");
@@ -2578,7 +2601,8 @@ fn main() {
                     }
                 }
                 PKey::Tab => {
-                    if app.policy.allow_user_switching {
+                    if app.controller.phase == LockPhase::Locked && app.policy.allow_user_switching
+                    {
                         let next =
                             (app.controller.selected + 1) % app.controller.users.len().max(1);
                         app.activate(&format!("user:{next}"));

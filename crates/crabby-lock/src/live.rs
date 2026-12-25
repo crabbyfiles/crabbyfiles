@@ -1590,6 +1590,8 @@ impl SecureAuthenticator for UnixChkpwdAuthenticator {
             return AuthOutcome::BackendUnavailable;
         }
         let mut child = match std::process::Command::new(&self.helper)
+            .env_clear()
+            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
             .arg(&self.current_user)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
@@ -1623,7 +1625,11 @@ impl SecureAuthenticator for UnixChkpwdAuthenticator {
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                Err(_) => break None,
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
             }
         };
         let _ = writer.join();
@@ -2117,18 +2123,12 @@ pub fn request_system_lock() -> Result<String, String> {
              The system owns the lock surface; this window did not lock the session."
             .into());
     }
-    conn.call_timeout(
-        Some("org.freedesktop.login1"),
-        "/org/freedesktop/login1",
-        Some("org.freedesktop.login1.Manager"),
-        "LockSessions",
-        &[],
-        DBUS_TIMEOUT,
-    )
-    .map_err(|e| format!("logind refused the lock request: {}", clean_error(&e)))?;
-    Ok(
-        "Lock requested from the system for all sessions (logind LockSessions). \
-         The system owns the lock surface; this window did not lock the session."
+    // Fail closed: escalating a failed per-session lookup
+    // to LockSessions would lock every session without the
+    // user asking for that scope.
+    Err(
+        "System lock request unavailable: could not resolve this session via logind; \
+         no lock was requested."
             .into(),
     )
 }
