@@ -1438,7 +1438,9 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// extra sample planes whole and each chroma
 /// plane subsampled by H across and V down; a
 /// planar tile beside no stated image size
-/// still states some stated plane's block, and
+/// still states its plane's block in sequence
+/// beside a count divisible by the stated
+/// samples (some stated plane's otherwise), and
 /// a strip beside no stated ImageLength still
 /// states whole RowsPerStrip rows (the last
 /// chunky strip a whole number of rows up to
@@ -5786,8 +5788,12 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 // stated samples and each plane's
                 // consecutive block states that
                 // plane; beside no stated image
-                // size the tiles per plane are
-                // unknown, but each tile still
+                // size a planar count divisible by
+                // the stated samples likewise
+                // states the tiles a plane, so
+                // each plane's consecutive block
+                // states that plane, and a count
+                // stating no whole tiles a plane
                 // states some stated plane's whole
                 // block at its stated depth. Any
                 // side alone states as before.
@@ -5806,6 +5812,13 @@ fn png_exif_exact(data: &[u8]) -> bool {
                                 (Some(width), None) | (None, Some(width))
                                     if width > 0
                                         && planar == Some(2)
+                                        && spp > 0
+                                        && counts.len() % usize::from(spp) == 0 =>
+                                {
+                                    Some((counts.len() / usize::from(spp)) as u64)
+                                }
+                                (None, None)
+                                    if planar == Some(2)
                                         && spp > 0
                                         && counts.len() % usize::from(spp) == 0 =>
                                 {
@@ -5902,10 +5915,14 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 // count over the stated samples
                 // long, states that plane, as the
                 // non-YCbCr planar tiles above do;
-                // beside no stated image size each
-                // tile still states some stated
-                // plane's block. Any side alone
-                // states as before.
+                // beside no stated image size a
+                // count divisible by the stated
+                // samples likewise states each
+                // plane's block, and a count
+                // stating no whole tiles a plane
+                // states some stated plane's
+                // block. Any side alone states as
+                // before.
                 if compression == Some(1)
                     && photometric == Some(6)
                     && planar == Some(2)
@@ -5936,6 +5953,9 @@ fn png_exif_exact(data: &[u8]) -> bool {
                                 (Some(width), None) | (None, Some(width))
                                     if width > 0 && counts.len() % usize::from(spp) == 0 =>
                                 {
+                                    Some((counts.len() / usize::from(spp)) as u64)
+                                }
+                                (None, None) if counts.len() % usize::from(spp) == 0 => {
                                     Some((counts.len() / usize::from(spp)) as u64)
                                 }
                                 _ => None,
