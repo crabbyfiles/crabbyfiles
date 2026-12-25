@@ -201,6 +201,32 @@ impl Hook {
                 ));
             }
             let upper = name.to_ascii_uppercase();
+            // Loader/interpreter variables would let the env
+            // redirect execution despite the absolute program
+            // path (LD_PRELOAD, PATH for env-shebangs, ...).
+            if matches!(
+                upper.as_str(),
+                "PATH"
+                    | "LD_PRELOAD"
+                    | "LD_LIBRARY_PATH"
+                    | "DYLD_INSERT_LIBRARIES"
+                    | "DYLD_LIBRARY_PATH"
+                    | "PYTHONPATH"
+                    | "PYTHONHOME"
+                    | "NODE_OPTIONS"
+                    | "RUBYOPT"
+                    | "PERL5OPT"
+                    | "BASH_ENV"
+                    | "ENV"
+                    | "ZDOTDIR"
+            ) || upper.starts_with("LD_")
+                || upper.starts_with("DYLD_")
+            {
+                return Err(format!(
+                    "hook {:?} env name {name:?} can redirect program loading; refusing",
+                    self.id
+                ));
+            }
             for marker in ["PASSWORD", "TOKEN", "SECRET", "API_KEY", "PRIVATE"] {
                 if upper.contains(marker) {
                     return Err(format!(
@@ -1136,5 +1162,18 @@ mod tests {
             assert!(Hook::parse_spec(bad).is_err(), "spec {bad:?}");
         }
         assert!(Hook::parse_spec("h1|pre|/usr/bin/a|30|continue|yes|FOO").is_ok());
+    }
+
+    #[test]
+    fn loader_env_names_refuse() {
+        for env in [
+            "LD_PRELOAD",
+            "PATH",
+            "DYLD_INSERT_LIBRARIES",
+            "NODE_OPTIONS",
+        ] {
+            let spec = format!("h|pre|/bin/true|10|abort|yes|{env}");
+            assert!(Hook::parse_spec(&spec).is_err(), "{env}");
+        }
     }
 }

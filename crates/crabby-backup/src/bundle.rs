@@ -157,7 +157,7 @@ fn hash_stream<R: Read>(mut r: R, sink: Option<&mut dyn Write>) -> Result<(u64, 
         if let Some(w) = sink.as_deref_mut() {
             w.write_all(&buf[..n])?;
         }
-        total += n as u64;
+        total = total.saturating_add(n as u64);
     }
     Ok((total, hex(&hasher.finalize())))
 }
@@ -293,11 +293,14 @@ pub fn export_bundle(snapshot_dir: &Path, out_path: &Path) -> Result<BundleInfo>
                     ))
                 }
             }
-            let file = fs::File::open(&path).map_err(|e| {
+            // No-follow open + bounded stream: a swapped
+            // symlink/FIFO or a growing file must not hang
+            // export or fill the disk before the size check.
+            let file = crate::open_regular_no_follow(&path).map_err(|e| {
                 BackupError::NotFound(format!("legacy file {} missing: {e}", f.rel_path))
             })?;
             write_record_header(&mut out, b'F', &f.rel_path, f.size, &f.sha256_hex)?;
-            let (n, digest) = hash_stream(file, Some(&mut out))?;
+            let (n, digest) = hash_stream(file.take(f.size.saturating_add(1)), Some(&mut out))?;
             if n != f.size || digest != f.sha256_hex {
                 return invalid(format!(
                     "legacy file {} on disk does not match the manifest; bundle not written",

@@ -413,6 +413,25 @@ pub fn combine_shares(shares: &[Share]) -> Result<Vec<u8>> {
     let first = shares
         .first()
         .ok_or_else(|| BackupError::Invalid("no shares given".into()))?;
+    // Share fields are public, so decode-time invariants do
+    // not hold here: threshold 0 panicked in interpolation,
+    // and index 0 is the secret point itself (one such share
+    // plus a dummy bypassed the threshold). Validate shape.
+    if first.threshold == 0
+        || first.count < first.threshold
+        || !(16..=64).contains(&first.bytes.len())
+        || shares.len() > first.count as usize
+    {
+        return invalid("share shape is invalid (threshold/count/secret length); refusing");
+    }
+    for share in shares {
+        if share.index == 0 || share.index > share.count {
+            return invalid(format!(
+                "share index {} is outside 1..={}; refusing",
+                share.index, share.count
+            ));
+        }
+    }
     for share in shares {
         if share.threshold != first.threshold
             || share.count != first.count
@@ -576,5 +595,41 @@ mod tests {
         for share in &a {
             assert_ne!(share.bytes, secret());
         }
+    }
+
+    #[test]
+    fn combine_rejects_hand_built_shape_bypasses() {
+        // threshold 0 used to panic; index 0 is the secret point.
+        let zero = Share {
+            threshold: 0,
+            count: 1,
+            index: 1,
+            split_id: [1; 4],
+            bytes: vec![7; 32],
+        };
+        assert!(combine_shares(&[zero]).is_err());
+        let secret_point = Share {
+            threshold: 2,
+            count: 3,
+            index: 0,
+            split_id: [1; 4],
+            bytes: secret(),
+        };
+        let dummy = Share {
+            threshold: 2,
+            count: 3,
+            index: 1,
+            split_id: [1; 4],
+            bytes: vec![9; 32],
+        };
+        assert!(combine_shares(&[secret_point, dummy]).is_err());
+        let oversized = Share {
+            threshold: 1,
+            count: 1,
+            index: 1,
+            split_id: [1; 4],
+            bytes: vec![7; 65],
+        };
+        assert!(combine_shares(&[oversized]).is_err());
     }
 }
