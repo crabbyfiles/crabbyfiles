@@ -286,6 +286,7 @@ pub mod proof29;
 pub mod proof3;
 pub mod proof30;
 pub mod proof31;
+pub mod proof32;
 pub mod proof4;
 pub mod proof5;
 pub mod proof6;
