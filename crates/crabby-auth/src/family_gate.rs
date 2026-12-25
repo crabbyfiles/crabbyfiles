@@ -286,6 +286,12 @@ impl GateVerdict {
                 "Family limits could not be read, so sign-in stays paused. \
                  Ask a parent to review the limits.",
             ),
+            // Hand-built Blocked(_) with a non-blocking decision
+            // still blocks: it must still explain itself.
+            GateVerdict::Blocked(_) => Some(
+                "Family limits pause sign-in right now. \
+                 Ask a parent to review the limits.",
+            ),
             GateVerdict::AppNotAllowed => {
                 Some("This app is not on the allowed-apps list for this account.")
             }
@@ -1860,5 +1866,23 @@ mod auth2_family_fail_open_tests {
         g.decision = GateDecision::CategoryBlocked;
         g.remaining_mins = None;
         assert!(g.evaluate("roshan", "2026-12-18", 21).blocks_login());
+    }
+}
+
+#[cfg(test)]
+mod auth3_tests {
+    use super::*;
+
+    #[test]
+    fn auth3_every_blocking_verdict_has_reason() {
+        for decision in [
+            GateDecision::Allowed,
+            GateDecision::NoProfile,
+            GateDecision::AppNotAllowed,
+        ] {
+            let verdict = GateVerdict::Blocked(decision);
+            assert!(verdict.blocks_login());
+            assert!(verdict.reason().is_some(), "{decision:?}");
+        }
     }
 }

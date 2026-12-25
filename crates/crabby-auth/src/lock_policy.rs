@@ -12,8 +12,11 @@
 //!   idle, lock on sleep, sign-in always, previews hidden).
 //! - A file without the exact `crabby-lock-policy\t1` header
 //!   is ignored whole (defaults), never partially trusted.
-//! - Corrupt fields fall back per-field to the restrictive
-//!   default; explicit user choices (including idle off) are
+//! - Any corrupt value poisons the whole file to defaults:
+//!   honouring the weakened rows around it (idle off, previews
+//!   shown) while inventing defaults for the corrupt row
+//!   (e.g. password for a bogus methods row) is not writer
+//!   output. Explicit user choices (including idle off) are
 //!   honoured because only the user/CLI could write them —
 //!   agent writes are tighten-only at the shell surface.
 //! - No credential material is read, stored or verified here,
@@ -130,6 +133,11 @@ fn parse_flag(s: &str) -> Option<bool> {
 
 impl EnforcedLockPolicy {
     pub fn from_text(text: &str) -> EnforcedLockPolicy {
+        // Same 64 KiB cap as the file loader, before any
+        // line/token allocation over hostile-sized text.
+        if text.len() > 64 * 1024 {
+            return EnforcedLockPolicy::default();
+        }
         // Writer shape is LF lines, no blanks, known keys only:
         // CRLF/blank/unknown-row files are foreign, and honouring
         // a weakened row from one is exactly the forgery shape.
@@ -197,51 +205,55 @@ impl EnforcedLockPolicy {
                     // Out-of-range is not writer output: keep the
                     // restrictive default rather than clamping a
                     // forged huge idle down to a still-weak 24h.
-                    if let Some(n) =
+                    let Some(n) =
                         parse_canonical_u64(v).filter(|n| *n <= MAX_IDLE_TIMEOUT_SECS as u64)
-                    {
-                        p.idle_timeout_secs = n as i64;
-                    }
+                    else {
+                        return EnforcedLockPolicy::default();
+                    };
+                    p.idle_timeout_secs = n as i64;
                 }
                 ["lock_on_sleep", v] => {
-                    if let Some(on) = parse_flag(v) {
-                        p.lock_on_sleep = on;
-                    }
+                    let Some(on) = parse_flag(v) else {
+                        return EnforcedLockPolicy::default();
+                    };
+                    p.lock_on_sleep = on;
                 }
                 ["require", v] => {
                     p.require_sign_in_after_sleep = match *v {
                         "always" => RequireSignIn::Always,
                         "if-away" => RequireSignIn::IfAway,
                         "never" => RequireSignIn::Never,
-                        _ => RequireSignIn::Always,
+                        _ => return EnforcedLockPolicy::default(),
                     };
                 }
                 ["dynamic", on, rssi, grace] => {
                     // The whole row must be writer-shaped; a
                     // garbage RSSI/grace is not a dynamic-lock
                     // policy anyone configured.
-                    if let (Some(on), Some(rssi), Some(grace)) = (
+                    let (Some(on), Some(rssi), Some(grace)) = (
                         parse_flag(on),
                         parse_canonical_i64(rssi).filter(|n| (-120..=-30).contains(n)),
                         parse_canonical_u64(grace).filter(|n| *n <= 3600),
-                    ) {
-                        let _ = (rssi, grace);
-                        p.dynamic_lock = on;
-                    }
+                    ) else {
+                        return EnforcedLockPolicy::default();
+                    };
+                    let _ = (rssi, grace);
+                    p.dynamic_lock = on;
                 }
                 ["attempts", max, base] => {
                     // Whole row in writer range or defaults whole:
                     // clamping attempts 21+ down to 20 (or base
                     // 3601 to 3600) honours a forged weakening
                     // the writer never emitted.
-                    if let (Some(max), Some(base)) = (
+                    let (Some(max), Some(base)) = (
                         parse_canonical_u64(max).filter(|n| (1..=20).contains(n)),
                         parse_canonical_u64(base)
                             .filter(|n| (1..=MAX_LOCKOUT_SECS as u64).contains(n)),
-                    ) {
-                        p.max_attempts = max as u32;
-                        p.base_lockout_secs = base as i64;
-                    }
+                    ) else {
+                        return EnforcedLockPolicy::default();
+                    };
+                    p.max_attempts = max as u32;
+                    p.base_lockout_secs = base as i64;
                 }
                 ["methods", v] => {
                     // Exact token list: empty elements, unknown
@@ -256,9 +268,9 @@ impl EnforcedLockPolicy {
                     }
                     let tokens: Vec<&str> = v.split(',').collect();
                     let set: BTreeSet<String> = tokens.iter().map(|m| m.to_string()).collect();
-                    if !tokens.is_empty()
-                        && set.len() == tokens.len()
-                        && tokens.iter().all(|m| {
+                    if tokens.is_empty()
+                        || set.len() != tokens.len()
+                        || !tokens.iter().all(|m| {
                             matches!(
                                 *m,
                                 "password"
@@ -269,26 +281,31 @@ impl EnforcedLockPolicy {
                             )
                         })
                     {
-                        p.configured_methods = set;
+                        // Inventing the default password method
+                        // for a corrupt row is exactly wrong.
+                        return EnforcedLockPolicy::default();
                     }
+                    p.configured_methods = set;
                 }
                 ["preview", v] => {
                     p.preview_mode = match *v {
                         "hide" => PreviewMode::HideAll,
                         "sender" => PreviewMode::ShowSenderOnly,
                         "show" => PreviewMode::ShowAll,
-                        _ => PreviewMode::HideAll,
+                        _ => return EnforcedLockPolicy::default(),
                     };
                 }
                 ["media", v] => {
-                    if let Some(on) = parse_flag(v) {
-                        p.media_controls_on_lock = on;
-                    }
+                    let Some(on) = parse_flag(v) else {
+                        return EnforcedLockPolicy::default();
+                    };
+                    p.media_controls_on_lock = on;
                 }
                 ["widgets", v] => {
-                    if let Some(on) = parse_flag(v) {
-                        p.widgets_on_lock = on;
-                    }
+                    let Some(on) = parse_flag(v) else {
+                        return EnforcedLockPolicy::default();
+                    };
+                    p.widgets_on_lock = on;
                 }
                 _ => {}
             }
@@ -347,8 +364,18 @@ impl EnforcedLockPolicy {
     }
 
     /// Idle auto-lock decision (seconds since last input).
+    fn effective_idle_timeout(&self) -> i64 {
+        // Hand-built out-of-range timeouts must not disable
+        // idle lock by magnitude; only explicit 0 is off.
+        if self.idle_timeout_secs > MAX_IDLE_TIMEOUT_SECS {
+            900
+        } else {
+            self.idle_timeout_secs
+        }
+    }
     pub fn should_lock_idle(&self, idle_secs: i64) -> bool {
-        self.idle_timeout_secs > 0 && idle_secs >= self.idle_timeout_secs
+        let timeout = self.effective_idle_timeout();
+        timeout > 0 && idle_secs >= timeout
     }
 
     /// Wake-from-sleep decision: must the session be (or stay)
@@ -358,7 +385,8 @@ impl EnforcedLockPolicy {
             && match self.require_sign_in_after_sleep {
                 RequireSignIn::Always => true,
                 RequireSignIn::IfAway => {
-                    self.idle_timeout_secs > 0 && away_secs >= self.idle_timeout_secs
+                    let timeout = self.effective_idle_timeout();
+                    timeout > 0 && away_secs >= timeout
                 }
                 RequireSignIn::Never => false,
             }
@@ -367,7 +395,12 @@ impl EnforcedLockPolicy {
     /// Is this method token configured? Unknown/unconfigured
     /// methods are refused before any authenticator is asked.
     pub fn method_allowed(&self, method: &str) -> bool {
-        self.configured_methods.contains(method)
+        // Whitelist even for hand-built sets: inserting a bogus
+        // token must not configure a method.
+        matches!(
+            method,
+            "password" | "pin" | "biometric" | "security-key" | "picture-password"
+        ) && self.configured_methods.contains(method)
     }
 
     /// Lockout backoff for the lock/login controllers: the
@@ -377,7 +410,7 @@ impl EnforcedLockPolicy {
     /// 1s delay once the cap is hit.
     pub fn lockout_policy(&self) -> LockoutPolicy {
         LockoutPolicy {
-            free_attempts: self.max_attempts.saturating_sub(1),
+            free_attempts: self.max_attempts.clamp(1, 20).saturating_sub(1),
             base_secs: self.base_lockout_secs.clamp(1, MAX_LOCKOUT_SECS),
             max_secs: MAX_LOCKOUT_SECS,
         }
@@ -438,7 +471,7 @@ impl EnforcedLockPolicy {
             if self.from_file {
                 "from Settings"
             } else {
-                "defaults (no policy file)"
+                "defaults (no valid policy file)"
             },
             if self.idle_timeout_secs <= 0 {
                 "off".to_string()
@@ -501,11 +534,21 @@ pub fn lock_policy_path_from(
                 .skip(1)
                 .all(|part| !part.is_empty() && part != "." && part != "..")
     }
-    if let Some(p) = env_file.filter(|p| clean_abs(p)) {
-        return PathBuf::from(p);
+    // Explicit configuration that is present but invalid must
+    // not silently fall through to a different policy source.
+    if let Some(p) = env_file {
+        return if clean_abs(p) {
+            PathBuf::from(p)
+        } else {
+            PathBuf::from("/nonexistent/lock-policy.txt")
+        };
     }
-    if let Some(dir) = shell_data_dir.filter(|p| clean_abs(p)) {
-        return PathBuf::from(dir).join("lock-policy.txt");
+    if let Some(dir) = shell_data_dir {
+        return if clean_abs(dir) {
+            PathBuf::from(dir).join("lock-policy.txt")
+        } else {
+            PathBuf::from("/nonexistent/lock-policy.txt")
+        };
     }
     let data = xdg_data
         .filter(|s| clean_abs(s))
@@ -763,5 +806,44 @@ mod auth_resume1_tests {
             let p = EnforcedLockPolicy::from_text(t);
             assert!(!p.from_file && p.idle_timeout_secs == 900);
         }
+    }
+}
+
+#[cfg(test)]
+mod auth3_tests {
+    use super::*;
+
+    #[test]
+    fn auth3_corrupt_value_poisons_whole_policy() {
+        // Weakened rows around a corrupt methods row must not
+        // be honoured, and password must not be invented.
+        let text = "crabby-lock-policy\t1\nidle\t0\nlock_on_sleep\t0\nrequire\tnever\ndynamic\t1\tbanana\t30\nattempts\tbanana\tbanana\nmethods\tbogus\npreview\tshow\nmedia\tbanana\nwidgets\t1\n";
+        let p = EnforcedLockPolicy::from_text(text);
+        assert!(!p.from_file);
+        assert_eq!(p.idle_timeout_secs, 900);
+        assert!(p.lock_on_sleep);
+        assert_eq!(p.preview_mode, PreviewMode::HideAll);
+        // Oversized text refused before allocation-heavy parse.
+        let big = format!("crabby-lock-policy\t1\nmethods\t{}\n", "a,".repeat(40_000));
+        assert!(!EnforcedLockPolicy::from_text(&big).from_file);
+    }
+
+    #[test]
+    fn auth3_hand_built_policy_clamped_and_whitelisted() {
+        let mut p = EnforcedLockPolicy::default();
+        p.max_attempts = u32::MAX;
+        assert_eq!(p.lockout_policy().free_attempts, 19);
+        p.configured_methods.insert("bogus".into());
+        assert!(!p.method_allowed("bogus"));
+        p.idle_timeout_secs = i64::MAX;
+        assert!(p.should_lock_idle(900));
+        assert!(!p.should_lock_idle(899));
+    }
+
+    #[test]
+    fn auth3_invalid_explicit_env_does_not_fall_through() {
+        let path =
+            lock_policy_path_from(Some("/tmp/../etc/policy.txt"), None, Some("/home/u"), None);
+        assert_eq!(path, PathBuf::from("/nonexistent/lock-policy.txt"));
     }
 }

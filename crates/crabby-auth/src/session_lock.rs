@@ -89,13 +89,14 @@ pub enum LockState {
 /// generation that started it. A result from before a relock or
 /// hotplug is stale and must not unlock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct VerifyToken(u64);
+pub struct VerifyToken(u64, u64);
 
 // No Clone: a cloned machine could retain `Unlocking` after
 // the original was revoked (hotplug/finished), forging a
 // may_unlock the compositor state no longer supports.
 #[derive(Debug)]
 pub struct SessionLockMachine {
+    instance: u64,
     backend: LockBackend,
     state: LockState,
     outputs: BTreeSet<u32>,
@@ -113,7 +114,12 @@ pub struct SessionLockMachine {
 
 impl SessionLockMachine {
     pub fn new(backend: LockBackend) -> Self {
+        // Process-unique instance id: a token issued by one
+        // machine must never unlock another that happens to be
+        // at the same generation (misrouted async result).
+        static NEXT_INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         SessionLockMachine {
+            instance: NEXT_INSTANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             backend,
             state: LockState::Unlocked,
             outputs: BTreeSet::new(),
@@ -135,7 +141,10 @@ impl SessionLockMachine {
         self.compositor_confirmed
             && matches!(
                 self.state,
-                LockState::Locked | LockState::Verifying | LockState::FailedLocked
+                LockState::Locked
+                    | LockState::Verifying
+                    | LockState::Unlocking
+                    | LockState::FailedLocked
             )
     }
     /// The only state in which the caller may tell the
@@ -219,8 +228,17 @@ impl SessionLockMachine {
         if !matches!(
             self.state,
             LockState::Locking | LockState::Locked | LockState::FailedLocked
-        ) || !self.outputs.contains(&output)
-        {
+        ) {
+            return false;
+        }
+        if !self.outputs.contains(&output) {
+            // A covered surface for an output we never tracked
+            // means our topology omitted a real output: latch
+            // failed and require re-covering everything tracked
+            // before verification may proceed.
+            self.generation = self.generation.wrapping_add(1);
+            self.covered.clear();
+            self.state = LockState::FailedLocked;
             return false;
         }
         self.covered.insert(output);
@@ -283,13 +301,16 @@ impl SessionLockMachine {
     pub fn on_output_removed(&mut self, output: u32) {
         let was_present = self.outputs.remove(&output);
         self.covered.remove(&output);
-        if !was_present && matches!(self.state, LockState::Verifying | LockState::Unlocking) {
+        if !was_present && self.state != LockState::Unlocked {
             // Removal of an output this machine never tracked
-            // is a topology/model mismatch: stale the attempt
-            // and revoke any pending unlock, as a known
-            // removal does.
+            // is a topology/model mismatch in any active state,
+            // not just mid-verify: forgetting it while Locked
+            // would let verification unlock over a topology we
+            // demonstrably mis-modelled. Latch failed, require
+            // re-covering every tracked output.
             self.generation = self.generation.wrapping_add(1);
-            self.state = LockState::Locked;
+            self.covered.clear();
+            self.state = LockState::FailedLocked;
         }
         if was_present && self.state == LockState::Unlocking {
             self.generation = self.generation.wrapping_add(1);
@@ -321,6 +342,11 @@ impl SessionLockMachine {
             LockState::Locking | LockState::Locked | LockState::Verifying | LockState::Unlocking
         ) {
             self.generation = self.generation.wrapping_add(1);
+            // The retained covered set is exactly what a surface
+            // failure makes untrustworthy: recovery requires
+            // re-covering every tracked output, not re-marking
+            // any one of them.
+            self.covered.clear();
             self.state = LockState::FailedLocked;
         }
     }
@@ -336,14 +362,17 @@ impl SessionLockMachine {
         // attempt must not unlock this one.
         self.generation = self.generation.wrapping_add(1);
         self.state = LockState::Verifying;
-        Some(VerifyToken(self.generation))
+        Some(VerifyToken(self.instance, self.generation))
     }
 
     /// Verification outcome. Success unlocks only with the
     /// current token, still verifying, still fully covered.
     /// Anything else leaves the session locked.
     pub fn on_verify_result(&mut self, token: VerifyToken, outcome: super::AuthOutcome) -> bool {
-        if self.state != LockState::Verifying || token.0 != self.generation {
+        if self.state != LockState::Verifying
+            || token.0 != self.instance
+            || token.1 != self.generation
+        {
             return false;
         }
         match outcome {
@@ -525,10 +554,12 @@ mod tests {
         assert_eq!(m.state(), LockState::FailedLocked);
         assert!(m.is_locked_claimable());
         assert!(m.begin_verify().is_none());
-        // Re-covering all outputs recovers to Locked. (Covered
-        // set was retained; marking again is idempotent, and the
-        // last mark flips FailedLocked -> Locked.)
+        // Failure invalidates the covered set: re-marking one
+        // output does not recover; re-covering all does.
         assert!(m.mark_output_covered(1));
+        assert_eq!(m.state(), LockState::FailedLocked);
+        assert_eq!(m.uncovered_outputs(), vec![2]);
+        assert!(m.mark_output_covered(2));
         assert_eq!(m.state(), LockState::Locked);
         // Empty output set cannot lock.
         let mut m = SessionLockMachine::new(LockBackend::ExtSessionLock);
@@ -588,13 +619,63 @@ mod proof173_tests {
         // and revoke a pending unlock like a known removal.
         let token = m.begin_verify().unwrap();
         m.on_output_removed(99);
-        assert_eq!(m.state(), LockState::Locked);
+        assert_eq!(m.state(), LockState::FailedLocked);
         assert!(!m.on_verify_result(token, AuthOutcome::Accepted));
+        assert!(m.begin_verify().is_none(), "must re-cover first");
+        assert!(m.mark_output_covered(1));
+        assert!(m.mark_output_covered(2));
+        assert_eq!(m.state(), LockState::Locked);
         let token = m.begin_verify().unwrap();
         assert!(m.on_verify_result(token, AuthOutcome::Accepted));
         assert!(m.may_unlock());
+        assert!(
+            m.is_locked_claimable(),
+            "unlocking still held by compositor"
+        );
         m.on_output_removed(99);
         assert!(!m.may_unlock(), "unknown removal revokes unlock");
+        assert_eq!(m.state(), LockState::FailedLocked);
+    }
+}
+
+#[cfg(test)]
+mod auth3_tests {
+    use super::*;
+    use crate::AuthOutcome;
+
+    fn locked() -> SessionLockMachine {
+        let mut m = SessionLockMachine::new(LockBackend::ExtSessionLock);
+        assert!(m.request_lock([1, 2]));
+        assert!(m.on_compositor_locked());
+        assert!(m.mark_output_covered(1));
+        assert!(m.mark_output_covered(2));
+        m
+    }
+
+    #[test]
+    fn auth3_unknown_topology_while_locked_latches() {
+        let mut m = locked();
+        assert!(!m.mark_output_covered(99));
+        assert_eq!(m.state(), LockState::FailedLocked);
+        assert!(m.begin_verify().is_none());
+        assert!(m.mark_output_covered(1));
+        assert!(m.mark_output_covered(2));
         assert_eq!(m.state(), LockState::Locked);
+        m.on_output_removed(99);
+        assert_eq!(m.state(), LockState::FailedLocked);
+        assert!(m.begin_verify().is_none());
+    }
+
+    #[test]
+    fn auth3_token_bound_to_machine_instance() {
+        let mut a = locked();
+        let mut b = locked();
+        let token_a = a.begin_verify().unwrap();
+        let token_b = b.begin_verify().unwrap();
+        assert_ne!(token_a, token_b);
+        assert!(!b.on_verify_result(token_a, AuthOutcome::Accepted));
+        assert!(!b.may_unlock());
+        assert!(b.on_verify_result(token_b, AuthOutcome::Accepted));
+        assert!(b.may_unlock());
     }
 }

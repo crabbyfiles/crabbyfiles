@@ -345,10 +345,9 @@ fn validate_start(cmd: &[String], env: &[String]) -> Result<()> {
     // Individually-legal entries can still overflow the frame
     // cap in total (with JSON escaping); refuse up front so
     // encode cannot fail after the state machine advanced.
-    let escaped_len = cmd
-        .iter()
-        .chain(env.iter())
-        .fold(64usize, |acc, s| acc.saturating_add(6 * s.len() + 3));
+    let escaped_len = cmd.iter().chain(env.iter()).fold(64usize, |acc, s| {
+        acc.saturating_add(s.len().saturating_mul(6).saturating_add(3))
+    });
     if escaped_len > MAX_PAYLOAD {
         return Err(GreetdError::Invalid(
             "start_session frame exceeds payload cap".into(),
@@ -381,8 +380,28 @@ fn validate_start(cmd: &[String], env: &[String]) -> Result<()> {
         let loader_var = key.starts_with("LD_")
             || key.starts_with("DYLD_")
             || key.starts_with("PAM_")
-            || key.starts_with("GIT_CONFIG_")
+            || key.starts_with("GIT_")
             || key.starts_with("MALLOC_")
+            || key.starts_with("XDG_")
+            || key.starts_with("SYSTEMD_")
+            || key.starts_with("DBUS_")
+            || key.starts_with("QT_")
+            || key.starts_with("GTK_")
+            || key.starts_with("GIO_")
+            || key.starts_with("VK_")
+            || key.starts_with("OPENSSL_")
+            || key.starts_with("KRB5")
+            || key.starts_with("SUDO_")
+            || key.starts_with("LUA_INIT")
+            || key.starts_with("PYTHON")
+            || key.starts_with("NODE_")
+            || key.starts_with("PERL")
+            || key.starts_with("RUBY")
+            || key.starts_with("JAVA")
+            || key.starts_with("DOTNET_")
+            || key.starts_with("CORECLR_")
+            || key.starts_with("AWS_")
+            || key.starts_with("GOOGLE_")
             || matches!(
                 key,
                 "IFS"
@@ -457,9 +476,49 @@ fn validate_start(cmd: &[String], env: &[String]) -> Result<()> {
                     | "HOSTALIASES"
                     | "RESOLV_HOST_CONF"
                     | "TZDIR"
+                    | "TMPDIR"
+                    | "XAUTHORITY"
+                    | "ICEAUTHORITY"
+                    | "GNUPGHOME"
+                    | "SSL_CERT_FILE"
+                    | "SSL_CERT_DIR"
+                    | "CLASSPATH"
+                    | "MAVEN_OPTS"
+                    | "GRADLE_OPTS"
+                    | "GEM_HOME"
+                    | "GEM_PATH"
+                    | "DOCKER_HOST"
+                    | "KUBECONFIG"
+                    | "CARGO_HOME"
+                    | "RUSTUP_HOME"
+                    | "HISTFILE"
+                    | "INPUTRC"
+                    | "FPATH"
+                    | "NOTIFY_SOCKET"
+                    | "LISTEN_FDS"
+                    | "LISTEN_PID"
+                    | "DESKTOP_SESSION"
+                    | "PULSE_SERVER"
+                    | "PIPEWIRE_REMOTE"
+                    | "FONTCONFIG_FILE"
+                    | "PHPRC"
+                    | "PHP_INI_SCAN_DIR"
+                    | "R_PROFILE_USER"
+                    | "ERL_FLAGS"
+                    | "GOFLAGS"
+                    | "RUSTC_WRAPPER"
+                    | "MAKEFLAGS"
+                    | "FCEDIT"
+                    | "TERMCAP"
+                    | "LOCALE_ARCHIVE"
+                    | "RANDFILE"
+                    | "QML2_IMPORT_PATH"
+                    | "GST_PLUGIN_SCANNER"
+                    | "GDK_PIXBUF_MODULE_FILE"
+                    | "LIBVA_DRIVERS_PATH"
             );
         if !key_ok
-            || loader_var
+            || (loader_var && key != "XDG_SESSION_TYPE")
             || entry.len() > 8192
             || entry
                 .chars()
@@ -1278,13 +1337,23 @@ impl GreetdClient<std::os::unix::net::UnixStream> {
             let md = std::fs::symlink_metadata(path).map_err(GreetdError::from)?;
             if !md.file_type().is_socket() || md.mode() & 0o022 != 0 {
                 return Err(GreetdError::Invalid(
-                    "GREETD_SOCK is not a non-world-writable socket".into(),
+                    "GREETD_SOCK is not a socket free of group/world write".into(),
                 ));
             }
             // On Linux the ownership check must not fail open:
             // an unreadable/unparseable /proc/self/status means
             // we cannot prove the socket is ours or root's, so
             // refuse rather than connect a password to it.
+            // greetd is Linux-only and the ownership proof
+            // below is Linux-shaped (/proc/self/status): on
+            // other Unixes refuse rather than fail open to any
+            // clean absolute socket path.
+            #[cfg(not(target_os = "linux"))]
+            {
+                return Err(GreetdError::Invalid(
+                    "GREETD_SOCK connect is only supported on Linux".into(),
+                ));
+            }
             #[cfg(target_os = "linux")]
             {
                 let euid = std::fs::read_to_string("/proc/self/status")
@@ -1295,19 +1364,29 @@ impl GreetdClient<std::os::unix::net::UnixStream> {
                             "cannot determine effective uid for GREETD_SOCK ownership".into(),
                         )
                     })?;
-                // Parent dir must not be group/world-writable
-                // (socket swap between check and connect) nor
-                // owned by another user.
-                if let Some(parent) = path.parent() {
-                    let pmd = std::fs::symlink_metadata(parent).map_err(GreetdError::from)?;
+                // Every ancestor dir must be a real directory
+                // (symlink_metadata: a symlinked ancestor fails
+                // is_dir), not group/world-writable (socket swap
+                // between check and connect through a writable
+                // grandparent), nor owned by another user.
+                let mut ancestor = path.parent();
+                while let Some(dir) = ancestor {
+                    if dir.as_os_str().is_empty() {
+                        break;
+                    }
+                    let pmd = std::fs::symlink_metadata(dir).map_err(GreetdError::from)?;
                     if !pmd.is_dir()
                         || pmd.mode() & 0o022 != 0
                         || (pmd.uid() != 0 && pmd.uid() != euid)
                     {
                         return Err(GreetdError::Invalid(
-                            "GREETD_SOCK parent directory is writable by others".into(),
+                            "GREETD_SOCK ancestor directory is writable by others".into(),
                         ));
                     }
+                    if dir == std::path::Path::new("/") {
+                        break;
+                    }
+                    ancestor = dir.parent();
                 }
                 if md.uid() != 0 && md.uid() != euid {
                     return Err(GreetdError::Invalid(
@@ -1928,5 +2007,38 @@ mod auth_resume1_tests {
         // Escaped-length accounting includes overhead/6x escape.
         let arg = "\"".repeat(50_000);
         assert!(validate_start(&["/bin/true".into(), arg], &[]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod auth3_tests {
+    use super::*;
+
+    #[test]
+    fn auth3_env_denylist_bypass_class_refused() {
+        for entry in [
+            "NODE_TLS_REJECT_UNAUTHORIZED=0",
+            "GIT_EXEC_PATH=/tmp/evil",
+            "TMPDIR=/tmp/evil",
+            "XAUTHORITY=/tmp/evil",
+            "KRB5CCNAME=/tmp/evil",
+            "SSL_CERT_FILE=/tmp/evil",
+            "PYTHONBREAKPOINT=evil",
+            "DOCKER_HOST=tcp://evil",
+            "XDG_SESSION_ID=1",
+            "SUDO_USER=root",
+            "LUA_INIT=@/tmp/evil",
+        ] {
+            assert!(
+                validate_start(&["/usr/bin/crabby-shell".into()], &[entry.into()]).is_err(),
+                "{entry} must be refused"
+            );
+        }
+        // Benign session env still passes.
+        assert!(validate_start(
+            &["/usr/bin/crabby-shell".into()],
+            &["LANG=en_US.UTF-8".into(), "XDG_SESSION_TYPE=wayland".into()],
+        )
+        .is_ok());
     }
 }
