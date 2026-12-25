@@ -215,9 +215,33 @@ impl Manifest {
     }
     /// Atomic save: temp file in the same directory + rename,
     /// so a crash mid-write keeps the previous manifest.
+    /// Refuses a symlink or non-regular destination
+    /// (FIFO, directory, device): rename would silently
+    /// destroy the link/FIFO instead of writing through
+    /// it, which is never what a planted or misconfigured
+    /// manifest path should cause. A regular file is
+    /// replaced even if its header is corrupt/foreign --
+    /// the manifest path is internal state, and rebuilding
+    /// over a corrupt manifest is the recovery path.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "manifest path {} is not a regular file; refusing to replace it",
+                        path.display()
+                    ),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
         // Unique create_new temp: a planted symlink at a
         // predictable temp name is never written through.
@@ -252,6 +276,17 @@ impl Manifest {
             .and_then(|()| {
                 drop(file);
                 std::fs::rename(&tmp, path)
+            })
+            .and_then(|()| {
+                // Make the rename itself durable, not just the
+                // file contents (Unix directory fsync).
+                #[cfg(unix)]
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::File::open(parent)?.sync_all()?;
+                    }
+                }
+                Ok(())
             });
         if result.is_err() {
             let _ = std::fs::remove_file(&tmp);
@@ -260,11 +295,14 @@ impl Manifest {
     }
     pub fn load(path: &Path) -> std::io::Result<Manifest> {
         use std::io::Read;
-        // Bounded read: the entry cap bounds a real manifest
-        // far below this; a runaway file is truncated and its
-        // partial tail fails validation line by line.
+        // Bounded read of a regular file only, opened
+        // non-blocking: a FIFO/device at the manifest path
+        // fails fast instead of hanging the host. The entry
+        // cap bounds a real manifest far below this; a
+        // runaway file is truncated and its partial tail
+        // fails validation line by line.
         let mut bytes = Vec::new();
-        std::fs::File::open(path)?
+        crate::store_paths::open_regular_file(path)?
             .take(256 * 1024 * 1024)
             .read_to_end(&mut bytes)?;
         let text = match std::str::from_utf8(&bytes) {
@@ -285,6 +323,13 @@ pub struct ScanReport {
     pub entries: Vec<ManifestEntry>,
     pub dirs_visited: u64,
     pub error_entries: u64,
+    /// Root-relative paths (`` = the root itself) whose
+    /// contents the scan could not prove: unreadable
+    /// directory, failed metadata, unrepresentable name.
+    /// Absence under one of these is not evidence of
+    /// removal, so the diff must not declare removals
+    /// there. Bounded; overflow marks the scan truncated.
+    pub error_paths: Vec<String>,
     /// Files skipped because an exclusion pattern matched.
     pub excluded_skipped: u64,
     pub symlinks_skipped: u64,
@@ -292,11 +337,56 @@ pub struct ScanReport {
     pub truncated: bool,
 }
 
+impl ScanReport {
+    /// A scan that saw everything: no cap hit, no errors.
+    /// Only a complete scan may replace a manifest whole
+    /// or prove entries were removed.
+    pub fn is_complete(&self) -> bool {
+        !self.truncated && self.error_entries == 0
+    }
+    fn record_error(&mut self, rel: &str) {
+        self.error_entries += 1;
+        if self.error_paths.len() < 1024 {
+            if !self.error_paths.iter().any(|p| p == rel) {
+                self.error_paths.push(rel.to_string());
+            }
+        } else {
+            // Too many unknown subtrees to track precisely:
+            // the scan is partial everywhere.
+            self.truncated = true;
+        }
+    }
+    /// True when absence of `rel` is unproven because the
+    /// scan errored at or above it (or errored without a
+    /// recorded path, e.g. a hand-built report).
+    fn absence_unproven(&self, rel: &str) -> bool {
+        if self.truncated {
+            return true;
+        }
+        if self.error_entries > 0 && self.error_paths.is_empty() {
+            return true;
+        }
+        self.error_paths
+            .iter()
+            .any(|p| p.is_empty() || rel == p || rel.starts_with(&format!("{p}/")))
+    }
+}
+
 /// Bounded recursive scan. Excluded paths are pruned at
 /// directory level when the pattern matches the directory
 /// label, so `node_modules` costs one match, not a subtree.
 pub fn scan_root(root: &Path, exclusion_patterns: &[String]) -> ScanReport {
     let mut report = ScanReport::default();
+    // The root itself excluded (e.g. scanning `~/.ssh` with
+    // a `.ssh` pattern): relative entry paths would not
+    // carry the excluded component, so without this check
+    // the whole tree would enter the manifest. Privacy
+    // patterns match any path component, root included.
+    let root_label = root.to_string_lossy().replace('\\', "/");
+    if exclusion_for(exclusion_patterns, &root_label).is_some() {
+        report.excluded_skipped = 1;
+        return report;
+    }
     let mut stack: Vec<(PathBuf, String, usize)> = vec![(root.to_path_buf(), String::new(), 0)];
     while let Some((dir, rel, depth)) = stack.pop() {
         // Breadth bound: millions of empty dirs must not keep
@@ -309,7 +399,7 @@ pub fn scan_root(root: &Path, exclusion_patterns: &[String]) -> ScanReport {
         let read = match std::fs::read_dir(&dir) {
             Ok(r) => r,
             Err(_) => {
-                report.error_entries += 1;
+                report.record_error(&rel);
                 continue;
             }
         };
@@ -329,17 +419,26 @@ pub fn scan_root(root: &Path, exclusion_patterns: &[String]) -> ScanReport {
                 return report;
             }
             let Ok(entry) = child else {
-                report.error_entries += 1;
+                // Unknown name in this directory: absence
+                // anywhere under it is unproven.
+                report.record_error(&rel);
                 continue;
             };
-            let name = entry.file_name().to_string_lossy().into_owned();
+            // A name that is not valid UTF-8 cannot be
+            // represented in the manifest; lossy spelling
+            // would index a path that does not exist and
+            // could collide with a sibling. Skip honestly.
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                report.record_error(&rel);
+                continue;
+            };
             let child_rel = if rel.is_empty() {
                 name.clone()
             } else {
                 format!("{rel}/{name}")
             };
             let Ok(ft) = entry.file_type() else {
-                report.error_entries += 1;
+                report.record_error(&child_rel);
                 continue;
             };
             if ft.is_symlink() {
@@ -350,15 +449,26 @@ pub fn scan_root(root: &Path, exclusion_patterns: &[String]) -> ScanReport {
                 report.excluded_skipped += 1;
                 continue;
             }
+            if !valid_rel_path(&child_rel) {
+                // Control/format/backslash in a name: the
+                // manifest format cannot carry it, so it
+                // must not enter the in-memory index either
+                // (it would vanish on save and re-add every
+                // run, and query would show a forged path).
+                report.record_error(&child_rel);
+                continue;
+            }
             if ft.is_dir() {
                 if depth + 1 > MAX_SCAN_DEPTH {
+                    // Cap, not an error: truncated already
+                    // blocks removal claims everywhere.
                     report.truncated = true;
                     continue;
                 }
                 stack.push((entry.path(), child_rel, depth + 1));
             } else if ft.is_file() {
                 if child_rel.chars().count() > MAX_REL_PATH_CHARS {
-                    report.error_entries += 1;
+                    report.record_error(&child_rel);
                     continue;
                 }
                 match entry.metadata() {
@@ -375,7 +485,7 @@ pub fn scan_root(root: &Path, exclusion_patterns: &[String]) -> ScanReport {
                             mtime_unix: mtime,
                         });
                     }
-                    Err(_) => report.error_entries += 1,
+                    Err(_) => report.record_error(&child_rel),
                 }
             }
         }
@@ -425,13 +535,30 @@ pub fn diff_manifest(
     for rel in manifest.entries.keys() {
         if exclusion_for(exclusion_patterns, rel).is_some() {
             diff.now_excluded.push(rel.clone());
-        } else if !scanned.contains_key(rel.as_str()) && !scan.truncated {
-            // A truncated scan cannot prove absence; only a
-            // complete scan may declare removals.
+        } else if !scanned.contains_key(rel.as_str()) && !scan.absence_unproven(rel) {
+            // A truncated or errored scan cannot prove
+            // absence where it could not look: an unreadable
+            // directory must not declare everything under it
+            // removed (that would purge live entries from
+            // the index on a transient permission error).
             diff.removed.push(rel.clone());
         }
     }
     diff
+}
+
+/// True when the root itself is covered by an exclusion
+/// pattern, by label or by any component of its path.
+/// Relative entry paths inside such a root do not carry
+/// the excluded component, so entry-level matching alone
+/// would never purge them.
+fn root_is_excluded(label: &str, root: &Path, exclusion_patterns: &[String]) -> bool {
+    exclusion_for(exclusion_patterns, label).is_some()
+        || exclusion_for(
+            exclusion_patterns,
+            &root.to_string_lossy().replace('\\', "/"),
+        )
+        .is_some()
 }
 
 /// Real planner input for one root: scan + diff against the
@@ -445,6 +572,34 @@ pub fn root_state_from_disk(
     exclusion_patterns: &[String],
 ) -> (RootState, ScanReport, ManifestDiff) {
     let available = root.is_dir();
+    if root_is_excluded(label, root, exclusion_patterns) {
+        // Do not even scan an excluded root, and every
+        // indexed entry under it is now-excluded: the
+        // planner's purge must empty the manifest, not
+        // just the entries whose relative path happens to
+        // match a pattern on its own.
+        let diff = ManifestDiff {
+            now_excluded: manifest.entries.keys().cloned().collect(),
+            ..ManifestDiff::default()
+        };
+        let state = RootState {
+            label: label.to_string(),
+            kind,
+            indexed_files: manifest.entries.len() as u64,
+            changed_files: 0,
+            error_files: 0,
+            excluded_indexed_files: diff.now_excluded.len() as u64,
+            last_indexed_at: if manifest.built_at_unix > 0 {
+                Some(manifest.built_at_unix)
+            } else {
+                None
+            },
+            schema_version: manifest.schema_version,
+            recent_query_hits: 0,
+            available,
+        };
+        return (state, ScanReport::default(), diff);
+    }
     let scan = if available {
         scan_root(root, exclusion_patterns)
     } else {
@@ -554,6 +709,19 @@ pub fn run_maintenance(
             &policy.exclusion_patterns,
         ));
     }
+    // Two roots sharing one manifest path would overwrite
+    // each other's index on every save. Detect it up front
+    // and refuse those saves by name instead of clobbering.
+    let shared_manifest_paths: std::collections::BTreeSet<PathBuf> = {
+        let mut seen: std::collections::BTreeSet<PathBuf> = Default::default();
+        let mut shared: std::collections::BTreeSet<PathBuf> = Default::default();
+        for r in roots.iter() {
+            if !seen.insert(r.manifest_path.clone()) {
+                shared.insert(r.manifest_path.clone());
+            }
+        }
+        shared
+    };
     let states: Vec<RootState> = measured.iter().map(|(s, _, _)| s.clone()).collect();
     let plan = plan_index_maintenance(&states, &conditions, policy);
     let mut report = ExecutionReport::default();
@@ -594,6 +762,24 @@ pub fn run_maintenance(
                 for rel in diff.removed.iter().chain(diff.now_excluded.iter()) {
                     root.manifest.entries.remove(rel);
                 }
+                if root.manifest.entries.len() > MAX_SCAN_ENTRIES {
+                    // Same round-trip cap as partial rebuild:
+                    // scanned entries win over retained ones.
+                    let scanned: std::collections::BTreeSet<&str> =
+                        scan.entries.iter().map(|e| e.rel_path.as_str()).collect();
+                    let excess = root.manifest.entries.len() - MAX_SCAN_ENTRIES;
+                    let drop_keys: Vec<String> = root
+                        .manifest
+                        .entries
+                        .keys()
+                        .filter(|k| !scanned.contains(k.as_str()))
+                        .take(excess)
+                        .cloned()
+                        .collect();
+                    for k in drop_keys {
+                        root.manifest.entries.remove(&k);
+                    }
+                }
                 exec.added = diff.added.len();
                 exec.changed = diff.changed.len();
                 exec.removed = diff.removed.len();
@@ -601,19 +787,56 @@ pub fn run_maintenance(
                 true
             }
             RootAction::FullRebuild => {
-                root.manifest.entries = scan
-                    .entries
-                    .iter()
-                    .map(|e| (e.rel_path.clone(), e.clone()))
-                    .collect();
-                exec.added = scan.entries.len();
-                exec.purged = diff.now_excluded.len();
-                if scan.truncated {
+                if scan.is_complete() {
+                    root.manifest.entries = scan
+                        .entries
+                        .iter()
+                        .map(|e| (e.rel_path.clone(), e.clone()))
+                        .collect();
+                    exec.added = scan.entries.len();
+                    exec.removed = diff.removed.len();
+                } else {
+                    // Incomplete scan (cap hit or unreadable
+                    // subtrees): replacing the manifest whole
+                    // would clobber every previously indexed
+                    // entry the scan could not reach. Merge
+                    // instead, retaining prior entries except
+                    // now-excluded ones (privacy still wins),
+                    // and say the index is partial.
+                    for rel in &diff.now_excluded {
+                        root.manifest.entries.remove(rel);
+                    }
+                    for e in &scan.entries {
+                        root.manifest.entries.insert(e.rel_path.clone(), e.clone());
+                    }
+                    // Manifest cap: retained + scanned must
+                    // not exceed what a save/load round-trip
+                    // can carry, or the tail would silently
+                    // vanish on reload. Scanned entries win.
+                    if root.manifest.entries.len() > MAX_SCAN_ENTRIES {
+                        let scanned: std::collections::BTreeSet<&str> =
+                            scan.entries.iter().map(|e| e.rel_path.as_str()).collect();
+                        let excess = root.manifest.entries.len() - MAX_SCAN_ENTRIES;
+                        let drop_keys: Vec<String> = root
+                            .manifest
+                            .entries
+                            .keys()
+                            .filter(|k| !scanned.contains(k.as_str()))
+                            .take(excess)
+                            .cloned()
+                            .collect();
+                        for k in drop_keys {
+                            root.manifest.entries.remove(&k);
+                        }
+                    }
+                    exec.added = diff.added.len();
+                    exec.changed = diff.changed.len();
                     exec.note = format!(
-                        "{} (scan truncated at {} entries; index is partial)",
-                        root_plan.reason, MAX_SCAN_ENTRIES
+                        "{} (partial scan: {} error(s), truncated={}; previous entries retained, index is partial)",
+                        root_plan.reason, scan.error_entries, scan.truncated
                     );
                 }
+                exec.purged = diff.now_excluded.len();
                 true
             }
             RootAction::PurgeExcluded => {
@@ -626,10 +849,22 @@ pub fn run_maintenance(
             RootAction::SkipFresh | RootAction::Defer | RootAction::Unavailable => false,
         };
         if acted {
-            root.manifest.built_at_unix = conditions.now;
+            // Only a complete scan earns a fresh built_at:
+            // advancing it after a partial scan would label
+            // a partial index fresh and defer the retry that
+            // would complete it until the stale threshold.
+            if scan.is_complete() {
+                root.manifest.built_at_unix = conditions.now;
+            }
             root.manifest.schema_version = MANIFEST_VERSION;
             root.manifest.root_label = root.label.clone();
-            if let Err(e) = root.manifest.save(&root.manifest_path) {
+            if shared_manifest_paths.contains(&root.manifest_path) {
+                exec.note = format!(
+                    "{} (manifest not saved: {} is shared by multiple roots)",
+                    exec.note,
+                    root.manifest_path.display()
+                );
+            } else if let Err(e) = root.manifest.save(&root.manifest_path) {
                 exec.note = format!("{} (manifest save failed: {e})", exec.note);
             }
         }
@@ -654,7 +889,17 @@ pub struct IndexHit {
 /// (case-insensitive substring), `ext:pdf` filters extension.
 /// Ranking: exact file-name match > name prefix > name
 /// substring > path substring, then newest first.
-pub fn query_manifests(roots: &[ManagedRoot], query: &str, limit: usize) -> Vec<IndexHit> {
+/// Exclusion patterns are enforced at query time as well
+/// as index time: an entry indexed before a pattern was
+/// added (purge not yet run, or its save failed) must not
+/// surface, and neither must anything under an excluded
+/// root.
+pub fn query_manifests(
+    roots: &[ManagedRoot],
+    query: &str,
+    limit: usize,
+    exclusion_patterns: &[String],
+) -> Vec<IndexHit> {
     let limit = limit.clamp(1, MAX_QUERY_RESULTS);
     let mut terms: Vec<String> = Vec::new();
     let mut ext: Option<String> = None;
@@ -681,7 +926,13 @@ pub fn query_manifests(roots: &[ManagedRoot], query: &str, limit: usize) -> Vec<
     }
     let mut hits = Vec::new();
     for root in roots {
+        if root_is_excluded(&root.label, &root.root, exclusion_patterns) {
+            continue;
+        }
         for e in root.manifest.entries.values() {
+            if exclusion_for(exclusion_patterns, &e.rel_path).is_some() {
+                continue;
+            }
             let path_l = e.rel_path.to_lowercase();
             let name_l = path_l.rsplit('/').next().unwrap_or(&path_l).to_string();
             if let Some(ext) = &ext {
@@ -774,7 +1025,11 @@ pub fn root_signature(root: &Path) -> Vec<(String, i64)> {
         let Ok(read) = std::fs::read_dir(&dir) else {
             continue;
         };
-        let mut children: Vec<_> = read.flatten().collect();
+        // Bounded enumeration: a directory with millions of
+        // names must not allocate unboundedly on every poll
+        // tick. Past the bound the signature is partial and
+        // the scheduled stale rescan is the backstop.
+        let mut children: Vec<_> = read.flatten().take(8192).collect();
         children.sort_by_key(|e| e.file_name());
         for child in children {
             let Ok(ft) = child.file_type() else { continue };
@@ -836,7 +1091,7 @@ pub fn collect_watch_dirs(
         let Ok(read) = std::fs::read_dir(&dir) else {
             continue;
         };
-        let mut children: Vec<_> = read.flatten().collect();
+        let mut children: Vec<_> = read.flatten().take(8192).collect();
         children.sort_by_key(|e| e.file_name());
         for child in children {
             let Ok(ft) = child.file_type() else { continue };
@@ -1140,9 +1395,17 @@ impl IndexHost {
             _ => {}
         }
         for root in &self.roots {
-            if ev.path == root.manifest_path
-                || ev.path == root.manifest_path.with_extension("manifest.tmp")
-            {
+            // Our own manifest and its unique temp siblings
+            // (`.{file}.tmp-{pid}-{counter}-{attempt}`).
+            let is_manifest_temp = ev.path.parent() == root.manifest_path.parent()
+                && root.manifest_path.file_name().is_some_and(|name| {
+                    ev.path.file_name().is_some_and(|ev_name| {
+                        ev_name
+                            .to_string_lossy()
+                            .starts_with(&format!(".{}.tmp-", name.to_string_lossy()))
+                    })
+                });
+            if ev.path == root.manifest_path || is_manifest_temp {
                 return false;
             }
             if let Ok(rel) = ev.path.strip_prefix(&root.root) {
@@ -1266,6 +1529,11 @@ impl IndexHost {
 
     pub fn next_run_at(&self) -> Option<i64> {
         self.next_run_at
+    }
+    /// Query the managed manifests with this host's privacy
+    /// exclusions enforced (see [`query_manifests`]).
+    pub fn query(&self, query: &str, limit: usize) -> Vec<IndexHit> {
+        query_manifests(&self.roots, query, limit, &self.policy.exclusion_patterns)
     }
     /// Seconds until the armed run (None = nothing armed,
     /// 0 = due now). The host loop can sleep this long.
@@ -1410,6 +1678,19 @@ pub fn manifest_path_for(state_dir: &Path, label: &str) -> PathBuf {
     state_dir.join(format!("{safe}-{hash:016x}.manifest"))
 }
 
+/// Manifest path keyed to a specific root: same-basename
+/// roots (`~/a/Documents`, `~/b/Documents`) get distinct
+/// manifests instead of overwriting each other, while the
+/// visible filename still carries only the label.
+pub fn manifest_path_for_root(state_dir: &Path, label: &str, root: &Path) -> PathBuf {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in root.to_string_lossy().bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    manifest_path_for(state_dir, &format!("{label}-{hash:016x}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1545,12 +1826,12 @@ mod tests {
             dir.with_extension("m.manifest"),
         )];
         run_maintenance(&mut roots, &policy(), conditions(1_000));
-        let hits = query_manifests(&roots, "report ext:pdf", 10);
+        let hits = query_manifests(&roots, "report ext:pdf", 10, &[]);
         assert_eq!(hits.len(), 2);
         assert!(hits.iter().all(|h| h.rel_path.ends_with(".pdf")));
-        let hits = query_manifests(&roots, "docs report", 10);
+        let hits = query_manifests(&roots, "docs report", 10, &[]);
         assert_eq!(hits.len(), 2);
-        assert!(query_manifests(&roots, "nonexistent", 10).is_empty());
+        assert!(query_manifests(&roots, "nonexistent", 10, &[]).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1963,7 +2244,7 @@ mod proof82_tests {
                 mtime_unix: 1,
             },
         );
-        assert!(query_manifests(&[root], "ext:", 10).is_empty());
+        assert!(query_manifests(&[root], "ext:", 10, &[]).is_empty());
         let mut root2 = ManagedRoot::open(
             "r",
             RootKind::Documents,
@@ -1979,9 +2260,13 @@ mod proof82_tests {
             },
         );
         // 17th token is a real constraint, not dropped.
-        assert!(
-            query_manifests(&[root2], "a b c d e f g h i j k l m n o p zzzmissing", 10).is_empty()
-        );
+        assert!(query_manifests(
+            &[root2],
+            "a b c d e f g h i j k l m n o p zzzmissing",
+            10,
+            &[]
+        )
+        .is_empty());
         // Distinct labels must not share one manifest file.
         assert_ne!(
             manifest_path_for(Path::new("/state"), "a/b"),
@@ -1993,5 +2278,209 @@ mod proof82_tests {
             manifest_path_for(Path::new("/state"), &long_a),
             manifest_path_for(Path::new("/state"), &long_b)
         );
+    }
+}
+
+#[cfg(test)]
+mod search2_tests {
+    use super::*;
+
+    fn temp_root(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-index-search2-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+    fn write(root: &Path, rel: &str, contents: &str) {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, contents).unwrap();
+    }
+    fn policy(patterns: &[&str]) -> MaintenancePolicy {
+        MaintenancePolicy {
+            stale_after_secs: 0,
+            exclusion_patterns: patterns.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+    fn conditions(now: i64) -> MaintenanceConditions {
+        MaintenanceConditions {
+            now,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn excluded_root_purges_everything_and_query_hides_it() {
+        // Root is itself the excluded directory: relative
+        // paths (`id_rsa`) do not carry the `.ssh`
+        // component, so entry-level matching alone would
+        // leave them indexed and searchable forever.
+        let dir = temp_root("excl-root");
+        let ssh = dir.join(".ssh");
+        write(&ssh, "id_rsa", "secret");
+        write(&ssh, "config", "host");
+        let manifest_path = dir.join("state.manifest");
+        let mut roots = vec![ManagedRoot::open(
+            ".ssh",
+            RootKind::Documents,
+            ssh.clone(),
+            manifest_path,
+        )];
+        // Index without exclusions first.
+        run_maintenance(&mut roots, &policy(&[]), conditions(1_000));
+        assert_eq!(roots[0].manifest.entries.len(), 2);
+        // Query-time enforcement hides them even before purge.
+        assert!(query_manifests(&roots, "id_rsa", 10, &[".ssh".into()]).is_empty());
+        // Purge empties the manifest whole.
+        let (_p, report) = run_maintenance(&mut roots, &policy(&[".ssh"]), conditions(2_000));
+        assert_eq!(report.roots[0].action, RootAction::PurgeExcluded);
+        assert_eq!(report.roots[0].purged, 2);
+        assert!(roots[0].manifest.entries.is_empty());
+        // And a fresh excluded root never enters at all.
+        let mut roots = vec![ManagedRoot::open(
+            ".ssh",
+            RootKind::Documents,
+            ssh,
+            dir.join("state2.manifest"),
+        )];
+        run_maintenance(&mut roots, &policy(&[".ssh"]), conditions(3_000));
+        assert!(roots[0].manifest.entries.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incomplete_scan_does_not_declare_removals_under_errors() {
+        let mut manifest = Manifest::new("home");
+        for rel in ["locked/keep.txt", "gone.txt", "stay.txt"] {
+            manifest.entries.insert(
+                rel.into(),
+                ManifestEntry {
+                    rel_path: rel.into(),
+                    size: 1,
+                    mtime_unix: 1,
+                },
+            );
+        }
+        let mut scan = ScanReport::default();
+        scan.entries.push(ManifestEntry {
+            rel_path: "stay.txt".into(),
+            size: 1,
+            mtime_unix: 1,
+        });
+        scan.record_error("locked");
+        let diff = diff_manifest(&manifest, &scan, &[]);
+        // Absence under the unreadable directory is unproven;
+        // the sibling removal is proven by the complete
+        // scan of its directory.
+        assert_eq!(diff.removed, vec!["gone.txt".to_string()]);
+        assert!(!scan.is_complete());
+    }
+
+    #[test]
+    fn partial_rebuild_retains_previous_entries_and_stays_stale() {
+        let dir = temp_root("partial");
+        write(&dir, "a.txt", "a");
+        write(&dir, "deep/b.txt", "b");
+        let mut roots = vec![ManagedRoot::open(
+            "home",
+            RootKind::Documents,
+            dir.clone(),
+            dir.join("state.manifest"),
+        )];
+        run_maintenance(&mut roots, &policy(&[]), conditions(1_000));
+        assert_eq!(roots[0].manifest.entries.len(), 2);
+        assert_eq!(roots[0].manifest.built_at_unix, 1_000);
+        // Schema drift plans FullRebuild; a depth-exceeding
+        // tree makes that rebuild's scan genuinely partial.
+        let mut deep = dir.clone();
+        for i in 0..30 {
+            deep = deep.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("bottom.txt"), "x").unwrap();
+        roots[0].manifest.schema_version = 0;
+        let (_p, report) = run_maintenance(&mut roots, &policy(&[]), conditions(2_000));
+        assert_eq!(report.roots[0].action, RootAction::FullRebuild);
+        // Previous entries retained, partial noted, and the
+        // index is not labelled fresh.
+        assert!(roots[0].manifest.entries.contains_key("a.txt"));
+        assert!(roots[0].manifest.entries.contains_key("deep/b.txt"));
+        assert!(report.roots[0].note.contains("partial"));
+        assert_eq!(roots[0].manifest.built_at_unix, 1_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_save_refuses_symlink_destination_recovers_corrupt() {
+        let dir = temp_root("clobber");
+        // Corrupt/foreign regular manifest: rebuilding over
+        // it is the recovery path.
+        let foreign = dir.join("foreign.manifest");
+        std::fs::write(&foreign, "corrupt\n").unwrap();
+        let m = Manifest::new("home");
+        m.save(&foreign).unwrap();
+        assert!(std::fs::read_to_string(&foreign)
+            .unwrap()
+            .starts_with("crabby-index-manifest"));
+        // Empty and valid-manifest destinations may be replaced.
+        let empty = dir.join("empty.manifest");
+        std::fs::write(&empty, "").unwrap();
+        m.save(&empty).unwrap();
+        m.save(&empty).unwrap();
+        #[cfg(unix)]
+        {
+            let victim = dir.join("victim.txt");
+            std::fs::write(&victim, "keep").unwrap();
+            let link = dir.join("link.manifest");
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            assert!(m.save(&link).is_err());
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+            assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_load_fifo_fails_fast() {
+        let dir = temp_root("fifo");
+        let fifo = dir.join("manifest.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo available on unix test hosts");
+        assert!(status.success());
+        // Would hang forever on a plain File::open.
+        assert!(Manifest::load(&fifo).is_err());
+        assert!(crate::store_paths::open_regular_file(&fifo).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_manifest_path_is_not_saved() {
+        let dir = temp_root("shared");
+        write(&dir, "a/x.txt", "x");
+        write(&dir, "b/y.txt", "y");
+        let shared = dir.join("shared.manifest");
+        let mut roots = vec![
+            ManagedRoot::open("a", RootKind::Documents, dir.join("a"), shared.clone()),
+            ManagedRoot::open("b", RootKind::Documents, dir.join("b"), shared.clone()),
+        ];
+        let (_p, report) = run_maintenance(&mut roots, &policy(&[]), conditions(1_000));
+        assert!(!shared.exists(), "shared manifest must not be written");
+        assert!(report
+            .roots
+            .iter()
+            .all(|r| r.note.contains("shared by multiple roots")));
+        // Same-basename roots get distinct manifest paths.
+        assert_ne!(
+            manifest_path_for_root(Path::new("/state"), "Documents", Path::new("/a/Documents")),
+            manifest_path_for_root(Path::new("/state"), "Documents", Path::new("/b/Documents"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

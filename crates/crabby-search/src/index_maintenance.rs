@@ -301,12 +301,18 @@ pub fn pattern_matches(pattern: &str, label: &str) -> bool {
     label_parts.iter().any(|c| c == &pattern_parts[0])
 }
 /// First exclusion pattern covering `label`, if any.
-/// Patterns are capped and length-limited before matching.
+/// Every supplied pattern is honoured: silently dropping
+/// patterns past a count/length cap would leave the files
+/// they were meant to exclude indexed and searchable (a
+/// privacy leak, not a performance guard). Patterns are
+/// trusted local policy, so matching cost linear in the
+/// pattern count is the caller's own configuration choice;
+/// only absurdly long patterns (which cannot match any
+/// bounded label this crate produces) are skipped.
 pub fn exclusion_for<'a>(patterns: &'a [String], label: &str) -> Option<&'a str> {
     patterns
         .iter()
-        .take(MAX_PATTERNS)
-        .filter(|p| p.chars().count() <= MAX_PATTERN_CHARS)
+        .filter(|p| p.chars().count() <= 8192)
         .find(|p| pattern_matches(p, label))
         .map(|p| p.as_str())
 }
@@ -1109,5 +1115,20 @@ mod chief0025_lane5_tests {
         assert!(!pattern_matches("private/**", "privatex/id"));
         assert!(!pattern_matches("private/**", "a/privatex"));
         assert!(!pattern_matches("home/secret", "home/../secret/id"));
+    }
+}
+
+#[cfg(test)]
+mod search2_tests {
+    use super::*;
+    #[test]
+    fn exclusion_patterns_beyond_old_caps_still_enforced() {
+        // A privacy pattern past the old 128-pattern /
+        // 256-char caps must not be silently dropped.
+        let mut patterns: Vec<String> = (0..200).map(|i| format!("dir{i}")).collect();
+        patterns.push("*.key".into());
+        assert_eq!(exclusion_for(&patterns, "certs/server.key"), Some("*.key"));
+        let long = format!("{}/**", "a".repeat(300));
+        assert!(exclusion_for(&[long], &format!("{}/file", "a".repeat(300))).is_some());
     }
 }

@@ -585,7 +585,10 @@ fn read_capped(path: &Path) -> Option<String> {
     // Read one byte past the cap: a file that grew after the
     // metadata check must be refused, not parsed truncated as
     // if it were the whole entry.
-    std::fs::File::open(path)
+    // Non-blocking regular-file open: the metadata check
+    // above and this open are not atomic, and a FIFO
+    // swapped in between must not hang the app scan.
+    crate::store_paths::open_regular_file(path)
         .ok()?
         .take(MAX_ENTRY_FILE_BYTES + 1)
         .read_to_end(&mut buf)

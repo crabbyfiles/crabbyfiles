@@ -42,7 +42,42 @@
 //! store appearing at the canonical path goes live without
 //! a restart (stamp-refresh, see `providers`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// Open `path` for reading only if it is a regular file,
+/// without ever blocking on a FIFO/device planted (or
+/// swapped in) at a store/manifest path: the open is
+/// non-blocking on Unix and the opened handle is fstat-
+/// checked, so a path swapped to a FIFO between any
+/// caller's metadata check and this open fails fast
+/// instead of hanging the overlay at startup/refresh.
+/// Symlinks to regular files are followed (a user may
+/// legitimately link a store); the handle check is what
+/// matters.
+pub fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK raw value (no libc dep): Linux/Android
+        // 0o4000, macOS/BSD 0x0004. The Linux value is
+        // O_EXCL on macOS, so a FIFO would block the open.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let nonblock = 0o4000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let nonblock = 0x0004;
+        options.custom_flags(nonblock);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    Ok(file)
+}
 
 /// Env override for the saved-searches store path.
 pub const SAVED_SEARCHES_ENV: &str = "CRABBY_SEARCH_SAVED_SEARCHES";
