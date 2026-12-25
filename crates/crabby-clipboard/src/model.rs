@@ -3874,6 +3874,78 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
             {
                 return true;
             }
+            // Round-31 verb forms: `unlock (it) by
+            // using/entering/typing the pin/passcode/code
+            // X`, `enter/type/use X when it asks/prompts
+            // for it`, `password to key in is X`,
+            // `log/sign in by typing/keying/entering in
+            // X`, `unlock (it) by typing/keying/entering
+            // in X`. Same value guard, so `log in by
+            // typing in your email`, `unlock by typing
+            // in carefully` and status values stay
+            // visible.
+            if word(i) == "unlock"
+                && ((word(i + 1) == "by"
+                    && matches!(word(i + 2), "using" | "entering" | "typing")
+                    && word(i + 3) == "the"
+                    && matches!(word(i + 4), "pin" | "passcode" | "code")
+                    && value_ok(i + 5)
+                    && i + 6 == tokens.len())
+                    || (word(i + 1) == "it"
+                        && word(i + 2) == "by"
+                        && matches!(word(i + 3), "using" | "entering" | "typing")
+                        && word(i + 4) == "the"
+                        && matches!(word(i + 5), "pin" | "passcode" | "code")
+                        && value_ok(i + 6)
+                        && i + 7 == tokens.len()))
+            {
+                return true;
+            }
+            if matches!(word(i), "enter" | "type" | "use")
+                && value_ok(i + 1)
+                && word(i + 2) == "when"
+                && word(i + 3) == "it"
+                && matches!(word(i + 4), "asks" | "prompts")
+                && word(i + 5) == "for"
+                && word(i + 6) == "it"
+                && i + 7 == tokens.len()
+            {
+                return true;
+            }
+            if matches!(word(i), "password" | "passphrase" | "pin")
+                && word(i + 1) == "to"
+                && word(i + 2) == "key"
+                && word(i + 3) == "in"
+                && word(i + 4) == "is"
+                && value_ok(i + 5)
+            {
+                return true;
+            }
+            if matches!(word(i), "log" | "sign")
+                && word(i + 1) == "in"
+                && word(i + 2) == "by"
+                && matches!(word(i + 3), "typing" | "keying" | "entering")
+                && word(i + 4) == "in"
+                && value_ok(i + 5)
+                && i + 6 == tokens.len()
+            {
+                return true;
+            }
+            if word(i) == "unlock"
+                && ((word(i + 1) == "by"
+                    && matches!(word(i + 2), "typing" | "keying" | "entering")
+                    && word(i + 3) == "in"
+                    && value_ok(i + 4)
+                    && i + 5 == tokens.len())
+                    || (word(i + 1) == "it"
+                        && word(i + 2) == "by"
+                        && matches!(word(i + 3), "typing" | "keying" | "entering")
+                        && word(i + 4) == "in"
+                        && value_ok(i + 5)
+                        && i + 6 == tokens.len()))
+            {
+                return true;
+            }
             // Round-24 verb forms: `password was/has been
             // changed|set to X`, `password set/updated to
             // X`, `changed/set/update (the|your) password
@@ -4582,6 +4654,13 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                         | "health_insurance_id"
                         | "bank-account-id"
                         | "bank_account_id"
+                        // Round-31 glued labels.
+                        | "medical-record-number"
+                        | "medical_record_number"
+                        | "insurance-member-id"
+                        | "insurance_member_id"
+                        | "gift-card-number"
+                        | "gift_card_number"
                 ) =>
                 {
                     Some((1, 3))
