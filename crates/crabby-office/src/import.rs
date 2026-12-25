@@ -2925,15 +2925,51 @@ fn xlsx_sheet(
     }
     let mut sheet = Sheet::new(name);
     if let Some(cols) = root.child("cols") {
+        // One <col> expands to a col_widths entry per column
+        // in its range, so clamp ranges to the 16,384-column
+        // grid the rest of the importer enforces: stepping
+        // ranges past it otherwise materialise millions of
+        // entries from a small part (and a min near u32::MAX
+        // overflowed the range arithmetic). Ranges are then
+        // applied last-wins in reverse over a next-unfilled
+        // union-find, so each grid column is inserted once
+        // however many ranges overlap it.
+        let mut ranges: Vec<(u32, u32, f32)> = Vec::new();
         for col in cols.children_named("col") {
-            let min = attr_i64(col, "min").unwrap_or(1).max(1) as u32;
-            let max = attr_i64(col, "max").unwrap_or(min as i64).max(1) as u32;
+            let min = attr_i64(col, "min").unwrap_or(1);
+            let max = attr_i64(col, "max").unwrap_or(min);
             if let Some(width) = attr_f64(col, "width") {
-                // Excel width units are ~7px of the default font.
-                let px = (width * 7.0 + 5.0).clamp(24.0, 480.0) as f32;
-                for c in (min - 1)..=(max - 1).min(min + 255) {
-                    sheet.col_widths.insert(c, px);
+                let lo = min.max(1);
+                let hi = max.min(16_384);
+                if lo <= hi {
+                    // Excel width units are ~7px of the
+                    // default font.
+                    let px = (width * 7.0 + 5.0).clamp(24.0, 480.0) as f32;
+                    ranges.push(((lo - 1) as u32, (hi - 1) as u32, px));
                 }
+            }
+        }
+        // parent[c] = next column at or after c not yet
+        // filled by a later range; 16,384 is the sentinel.
+        let mut parent: Vec<u32> = (0..=16_384).collect();
+        fn next_unfilled(parent: &mut [u32], mut c: u32) -> u32 {
+            let mut root = c;
+            while parent[root as usize] != root {
+                root = parent[root as usize];
+            }
+            while parent[c as usize] != root {
+                let next = parent[c as usize];
+                parent[c as usize] = root;
+                c = next;
+            }
+            root
+        }
+        for (lo, hi, px) in ranges.into_iter().rev() {
+            let mut c = next_unfilled(&mut parent, lo);
+            while c <= hi {
+                sheet.col_widths.insert(c, px);
+                parent[c as usize] = c + 1;
+                c = next_unfilled(&mut parent, c);
             }
         }
     }
@@ -8651,6 +8687,71 @@ mod tests {
                 report.warnings
             );
         }
+    }
+
+    #[test]
+    fn xlsx_column_width_ranges_stay_inside_the_grid() {
+        // Each <col> expands into one col_widths entry per
+        // column in its range. Without a grid clamp, a few
+        // thousand stepping ranges (a ~150 KiB sheet part)
+        // materialise over a million map entries for columns
+        // far past the 16,384-column grid the rest of the
+        // importer enforces, and a min near u32::MAX overflows
+        // the range arithmetic outright.
+        let workbook = r#"<workbook xmlns="urn:x" xmlns:r="urn:r">
+<sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+        let rels = r#"<Relationships xmlns="urn:x">
+<Relationship Id="rId1" Type="urn:worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#;
+        let import_cols = |cols: &str| {
+            let sheet =
+                format!(r#"<worksheet xmlns="urn:x"><cols>{cols}</cols><sheetData/></worksheet>"#);
+            let bytes = zip(&[
+                (
+                    "[Content_Types].xml",
+                    r#"<Types xmlns="urn:x"><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>"#,
+                ),
+                ("xl/workbook.xml", workbook),
+                ("xl/_rels/workbook.xml.rels", rels),
+                ("xl/worksheets/sheet1.xml", &sheet),
+            ]);
+            import_xlsx_bytes(&bytes).unwrap().0.remove(0)
+        };
+        let mut hostile = String::new();
+        for i in 0..2_000u32 {
+            let min = 1 + i * 257;
+            hostile.push_str(&format!(
+                r#"<col min="{min}" max="{}" width="20"/>"#,
+                min + 256
+            ));
+        }
+        let sheet = import_cols(&hostile);
+        assert!(
+            sheet.col_widths.len() <= 16_384,
+            "column widths must stay inside the grid, got {} entries",
+            sheet.col_widths.len()
+        );
+        assert!(
+            sheet.col_widths.keys().all(|c| *c <= 16_383),
+            "no width may be stored past the last grid column"
+        );
+        // Legitimate ranges keep working: a full-grid range
+        // applies past the first 256 columns, a later range
+        // overrides an earlier one, a range running past the
+        // grid clamps to its edge, and an out-of-grid or
+        // overflowing range is ignored instead of panicking.
+        let sheet = import_cols(
+            r#"<col min="1" max="16384" width="20"/><col min="2" max="3" width="10"/>"#,
+        );
+        assert_eq!(sheet.col_widths.len(), 16_384);
+        assert!(sheet.col_width(0) > 100.0);
+        assert!(sheet.col_width(1) < sheet.col_width(0));
+        assert!(sheet.col_width(16_383) > 100.0);
+        let sheet = import_cols(
+            r#"<col min="16380" max="99999" width="20"/><col min="4294967295" max="4294967295" width="20"/>"#,
+        );
+        assert_eq!(sheet.col_widths.len(), 5);
+        assert!(sheet.col_width(16_383) > 100.0);
     }
 
     #[test]
