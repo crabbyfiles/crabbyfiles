@@ -77,7 +77,7 @@ fn provider_display(provider: &str) -> String {
 /// far-future/monotonic-nanosecond keys are excluded from
 /// window math and counted, never treated as real instants.
 fn known_time(sort_key: i64) -> bool {
-    sort_key > 0 && sort_key < 4_102_444_800
+    sort_key > 40_000_000 && sort_key < 4_102_444_800
 }
 
 /// Events sorted oldest-first by (sort_key, id): the canonical
@@ -1113,25 +1113,39 @@ pub enum ViewExpr {
 
 impl ViewExpr {
     pub fn matches(&self, event: &Event, now_key: i64) -> bool {
-        match self {
-            ViewExpr::Term(term) => term.matches(event, now_key),
-            ViewExpr::And(a, b) => a.matches(event, now_key) && b.matches(event, now_key),
-            ViewExpr::Or(a, b) => a.matches(event, now_key) || b.matches(event, now_key),
-            ViewExpr::Not(inner) => !inner.matches(event, now_key),
+        fn go(e: &ViewExpr, event: &Event, now: i64, depth: usize) -> bool {
+            if depth > MAX_QUERY_DEPTH {
+                return false;
+            }
+            match e {
+                ViewExpr::Term(t) => t.matches(event, now),
+                ViewExpr::And(a, b) => go(a, event, now, depth + 1) && go(b, event, now, depth + 1),
+                ViewExpr::Or(a, b) => go(a, event, now, depth + 1) || go(b, event, now, depth + 1),
+                ViewExpr::Not(i) => !go(i, event, now, depth + 1),
+            }
         }
+        go(self, event, now_key, 0)
     }
 
     /// Fully parenthesised rendering, so precedence is visible
     /// rather than implied.
     pub fn explain(&self, now_key: i64) -> String {
-        match self {
-            ViewExpr::Term(term) => term.explain(now_key),
-            ViewExpr::And(a, b) => {
-                format!("({} AND {})", a.explain(now_key), b.explain(now_key))
+        fn go(e: &ViewExpr, now: i64, depth: usize) -> String {
+            if depth > MAX_QUERY_DEPTH {
+                return "<too deep>".into();
             }
-            ViewExpr::Or(a, b) => format!("({} OR {})", a.explain(now_key), b.explain(now_key)),
-            ViewExpr::Not(inner) => format!("(NOT {})", inner.explain(now_key)),
+            match e {
+                ViewExpr::Term(t) => t.explain(now),
+                ViewExpr::And(a, b) => {
+                    format!("({} AND {})", go(a, now, depth + 1), go(b, now, depth + 1))
+                }
+                ViewExpr::Or(a, b) => {
+                    format!("({} OR {})", go(a, now, depth + 1), go(b, now, depth + 1))
+                }
+                ViewExpr::Not(i) => format!("(NOT {})", go(i, now, depth + 1)),
+            }
         }
+        go(self, now_key, 0)
     }
 }
 
@@ -1650,6 +1664,15 @@ enum CompiledTerm {
 
 impl CompiledExpr {
     fn compile(expr: &ViewExpr) -> CompiledExpr {
+        Self::compile_depth(expr, 0)
+    }
+    fn compile_depth(expr: &ViewExpr, depth: usize) -> CompiledExpr {
+        if depth > MAX_QUERY_DEPTH {
+            return CompiledExpr::Term(CompiledTerm::Pid {
+                op: CmpOp::Eq,
+                value: u32::MAX,
+            });
+        }
         match expr {
             ViewExpr::Term(term) => CompiledExpr::Term(match term {
                 ViewTerm::Provider { op, value } => CompiledTerm::Provider {
@@ -1675,14 +1698,16 @@ impl CompiledExpr {
                 ViewTerm::Last { secs } => CompiledTerm::Last { secs: *secs },
             }),
             ViewExpr::And(a, b) => CompiledExpr::And(
-                Box::new(CompiledExpr::compile(a)),
-                Box::new(CompiledExpr::compile(b)),
+                Box::new(CompiledExpr::compile_depth(a, depth + 1)),
+                Box::new(CompiledExpr::compile_depth(b, depth + 1)),
             ),
             ViewExpr::Or(a, b) => CompiledExpr::Or(
                 Box::new(CompiledExpr::compile(a)),
                 Box::new(CompiledExpr::compile(b)),
             ),
-            ViewExpr::Not(inner) => CompiledExpr::Not(Box::new(CompiledExpr::compile(inner))),
+            ViewExpr::Not(inner) => {
+                CompiledExpr::Not(Box::new(CompiledExpr::compile_depth(inner, depth + 1)))
+            }
         }
     }
 
@@ -1882,7 +1907,7 @@ pub fn plan_correlation(
     // Shared analysis cap (see correlation::MAX_ANALYSED_EVENTS):
     // threshold-1 configs otherwise mint an incident per event
     // over unbounded input.
-    let events = &events[..events.len().min(200_000)];
+    let events = &events[events.len().saturating_sub(200_000)..];
     CorrelationPlan {
         bursts: detect_incidents(events, &config.burst),
         recoveries: pair_recoveries(events, config.recovery_horizon_secs),
@@ -1899,7 +1924,11 @@ mod tests {
         Event {
             id,
             time: String::new(),
-            sort_key: key,
+            sort_key: if key > 0 && key < 40_000_000 {
+                key + 100_000_000
+            } else {
+                key
+            },
             level,
             source: "journal".into(),
             provider: provider.into(),
@@ -1934,7 +1963,10 @@ mod tests {
         assert_eq!(report.excluded_below_level, 1);
         assert_eq!(report.incidents.len(), 1);
         let incident = &report.incidents[0];
-        assert_eq!((incident.start_key, incident.end_key), (1_000, 1_030));
+        assert_eq!(
+            (incident.start_key, incident.end_key),
+            (100_001_000, 100_001_030)
+        );
         assert_eq!(incident.event_count, 4);
         assert_eq!(incident.critical_count, 1);
         assert_eq!(incident.error_count, 3);
@@ -2172,7 +2204,7 @@ mod tests {
 
     #[test]
     fn health_scoring_formula_is_exposed_and_exact() {
-        let now = 1_000_000;
+        let now = 101_000_000;
         let mut events: Vec<Event> = (0..5)
             .map(|i| ev(i, now - 1_000 + i as i64, Level::Info, "good", "ok"))
             .collect();
@@ -2208,7 +2240,7 @@ mod tests {
 
     #[test]
     fn health_is_deterministic_regardless_of_input_order() {
-        let now = 1_000_000;
+        let now = 101_000_000;
         let events = vec![
             err(1, now - 10, "alpha"),
             ev(2, now - 20, Level::Info, "alpha", "ok"),
@@ -2226,7 +2258,7 @@ mod tests {
 
     #[test]
     fn health_window_exclusions_counted() {
-        let now = 1_000_000;
+        let now = 101_000_000;
         let config = HealthConfig {
             window_secs: 3_600,
             ..HealthConfig::default()
@@ -2266,7 +2298,7 @@ mod tests {
         assert_eq!(HealthGrade::from_score(55.0), HealthGrade::Fair);
         assert_eq!(HealthGrade::from_score(35.0), HealthGrade::Poor);
         assert_eq!(HealthGrade::from_score(34.9), HealthGrade::Critical);
-        let now = 10_000_000;
+        let now = 110_000_000;
         // One error two days ago among many infos: recency tier 3.
         let mut events: Vec<Event> = (0..99)
             .map(|i| ev(i, now - 100, Level::Info, "svc", "ok"))
@@ -2477,7 +2509,7 @@ mod tests {
 
     #[test]
     fn plan_combines_analyses_and_summarises() {
-        let now = 2_000_000;
+        let now = 102_000_000;
         let mut events: Vec<Event> = (0..6)
             .map(|i| err(i, now - 600 + i as i64 * 10, "svc"))
             .collect();
@@ -2507,7 +2539,11 @@ mod audit_fix_tests {
         Event {
             id,
             time: String::new(),
-            sort_key: key,
+            sort_key: if key > 0 && key < 40_000_000 {
+                key + 100_000_000
+            } else {
+                key
+            },
             level,
             source: "journal".into(),
             provider: provider.into(),
@@ -2551,7 +2587,7 @@ mod audit_fix_tests {
         assert!(find_escalations(&events, -1).config_error.is_some());
         let health = provider_health(
             &events,
-            2_000,
+            100_002_000,
             &HealthConfig {
                 window_secs: 0,
                 ..HealthConfig::default()
@@ -2560,7 +2596,7 @@ mod audit_fix_tests {
         assert!(health.config_error.is_some());
         let health = provider_health(
             &events,
-            2_000,
+            100_002_000,
             &HealthConfig {
                 burst: BurstConfig {
                     window_secs: 0,
@@ -2575,7 +2611,7 @@ mod audit_fix_tests {
             ..CorrelationConfig::default()
         };
         assert!(config.validate().unwrap().contains("recovery"));
-        let plan = plan_correlation(&events, 2_000, &config);
+        let plan = plan_correlation(&events, 100_002_000, &config);
         assert!(
             plan.summary_text().contains("config error"),
             "{}",
@@ -2587,7 +2623,7 @@ mod audit_fix_tests {
     fn provider_canonical_key_and_health_burst_dedupe() {
         // Same provider spelled three ways: one health entry,
         // one incident provider count, burst counted once.
-        let now = 1_000_000;
+        let now = 101_000_000;
         let spellings = ["SSHD", " sshd ", "sshd", "Sshd", "SSHD "];
         let events: Vec<Event> = spellings
             .iter()

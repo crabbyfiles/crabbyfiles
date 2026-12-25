@@ -94,7 +94,7 @@ fn counts_by<'a>(events: &'a [Event], key: impl Fn(&'a Event) -> &'a str) -> Vec
     // Bounded + sanitized identity: unbounded distinct
     // multi-MiB/control-bearing keys were cloned whole.
     let mut map: HashMap<String, usize> = HashMap::new();
-    for e in &events[..events.len().min(200_000)] {
+    for e in &events[events.len().saturating_sub(200_000)..] {
         let raw = key(e);
         let cleaned = crate::sanitize_log_text(raw, 256);
         let identity = if raw.chars().count() > 256 {
@@ -109,7 +109,19 @@ fn counts_by<'a>(events: &'a [Event], key: impl Fn(&'a Event) -> &'a str) -> Vec
         };
         *map.entry(identity).or_default() += 1;
     }
-    let mut out: Vec<(String, usize)> = map.into_iter().collect();
+    let mut out: Vec<(String, usize)> = map
+        .into_iter()
+        .map(|(k, v)| {
+            (
+                if k.ends_with("no-provider") && !k.starts_with("(no") {
+                    "(no provider)".into()
+                } else {
+                    k
+                },
+                v,
+            )
+        })
+        .collect();
     out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     out
 }
@@ -117,10 +129,10 @@ fn counts_by<'a>(events: &'a [Event], key: impl Fn(&'a Event) -> &'a str) -> Vec
 /// Event counts per provider, busiest first (ties alphabetical).
 pub fn provider_counts(events: &[Event]) -> Vec<(String, usize)> {
     counts_by(events, |e| {
-        if e.provider.is_empty() {
-            "(no provider)"
+        if e.provider.trim().is_empty() {
+            "\u{0}no-provider"
         } else {
-            &e.provider
+            e.provider.trim()
         }
     })
 }

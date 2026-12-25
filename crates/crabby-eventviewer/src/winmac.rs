@@ -819,6 +819,9 @@ pub(crate) fn load_mac_unified(limit: usize) -> Result<Vec<Event>, String> {
     if out.timed_out {
         return Err("log show timed out after 30s".into());
     }
+    if out.truncated {
+        return Err("log show output truncated at capture cap; refusing partial log".into());
+    }
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(if err.is_empty() {
@@ -975,10 +978,13 @@ pub(crate) fn load_windows_channel(channel: &str, limit: usize) -> Result<Vec<Ev
     let source_id = format!("win:{channel}");
     let mut newest_first: Vec<Event> = Vec::new();
     let mut scanned = 0usize;
+    let mut incomplete = false;
+    let mut retained_bytes = 0usize;
     while newest_first.len() < limit {
         // Unrenderable/unparseable events must not scan the
         // whole channel looking for `limit` good ones.
         if scanned > limit.saturating_mul(4).saturating_add(1024) {
+            incomplete = true;
             break;
         }
         let want = (limit - newest_first.len()).min(64) as u32;
@@ -994,6 +1000,7 @@ pub(crate) fn load_windows_channel(channel: &str, limit: usize) -> Result<Vec<Ev
             if newest_first.is_empty() {
                 return Err(format!("EvtNext({channel}) failed (Win32 error {code})"));
             }
+            incomplete = true;
             break;
         }
         // Unchecked FFI count must not panic the slice, and
@@ -1010,15 +1017,27 @@ pub(crate) fn load_windows_channel(channel: &str, limit: usize) -> Result<Vec<Ev
                 continue;
             }
             let _event_guard = EvtGuard(handle);
-            if let Some(xml) = render_event_xml(handle) {
-                if let Some(ev) = parse_windows_event_xml(&xml, &source_id, 0) {
+            match render_event_xml(handle)
+                .and_then(|xml| parse_windows_event_xml(&xml, &source_id, 0))
+            {
+                Some(ev) => {
+                    retained_bytes =
+                        retained_bytes.saturating_add(ev.message.len() + ev.raw.len() + 256);
+                    if retained_bytes > 64 * 1024 * 1024 {
+                        incomplete = true;
+                        break;
+                    }
                     newest_first.push(ev);
                 }
+                None => incomplete = true,
             }
         }
         if returned == 0 {
             break;
         }
+    }
+    if incomplete {
+        return Err(format!("EvtNext({channel}) partial scan: unrenderable/truncated events; refusing partial channel"));
     }
     newest_first.reverse();
     for (i, e) in newest_first.iter_mut().enumerate() {

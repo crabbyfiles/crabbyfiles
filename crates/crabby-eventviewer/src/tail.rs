@@ -181,6 +181,12 @@ impl TailWatcher {
             ));
         }
         let (identity, owner) = identity_owner(&meta);
+        if self.owner.is_some() && owner != self.owner {
+            return Err(format!(
+                "cannot follow {}: owner changed; refusing",
+                self.path.display()
+            ));
+        }
         // Work on locals; commit to self only at the end.
         let mut offset = self.offset;
         let mut partial = self.partial.clone();
@@ -193,10 +199,14 @@ impl TailWatcher {
             // a symlink, e.g. /var/log/syslog; a swap to one
             // mid-follow may not redirect the tail.)
             if self.missing || identity_changed {
+                // Same original symlink (link identity checked at
+                // poll start) may rotate its target; a newly
+                // appearing symlink may not.
                 #[cfg(unix)]
-                if std::fs::symlink_metadata(&self.path)
-                    .map(|m| m.file_type().is_symlink())
-                    .unwrap_or(false)
+                if self.link_identity.is_none()
+                    && std::fs::symlink_metadata(&self.path)
+                        .map(|m| m.file_type().is_symlink())
+                        .unwrap_or(false)
                 {
                     return Err(format!(
                         "cannot follow {}: rotated to a symlink; refusing",
