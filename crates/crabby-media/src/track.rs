@@ -1437,6 +1437,13 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// FNumber more than a full stop wider than
 /// it states shooting wider than that lens
 /// can reach (a zero value is unknown).
+/// ApertureValue and MaxApertureValue likewise
+/// never lie more than a full stop below the
+/// APEX value of the minimum F-number
+/// LensSpecification states (its widest
+/// aperture; a narrower stated maximum, the
+/// smallest F-number at a longer focal length,
+/// is not pinned here).
 /// FocalLength lies inside the focal range
 /// LensSpecification states (a zero bound is
 /// unknown), and FNumber never lies below the
@@ -2762,8 +2769,9 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 0x9202 | 0x9205 => {
                     // ApertureValue / MaxApertureValue:
                     // APEX aperture values, checked
-                    // below against each other and a
-                    // stated FNumber.
+                    // below against each other, a
+                    // stated FNumber, and a stated
+                    // LensSpecification minimum.
                     if ty == 5 && n == 1 {
                         if tag == 0x9202 {
                             aperture_value = Some(rats(value)[0]);
@@ -3142,7 +3150,8 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     // checked below against a stated
                     // FocalLength, and the minimum
                     // F-numbers against a stated
-                    // FNumber.
+                    // FNumber and stated APEX
+                    // aperture values.
                     let r = rats(value);
                     if ty == 5 && n == 4 {
                         lens_focal_range = Some((r[0], r[1]));
@@ -3696,6 +3705,36 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 let stated = f64::from(widest.0) / f64::from(widest.1);
                 let exact = 2.0 * (f64::from(f_number.0) / f64::from(f_number.1)).log2();
                 if exact < stated - 1.0 {
+                    return false;
+                }
+            }
+        }
+        // ApertureValue states the aperture shot
+        // at and MaxApertureValue the smallest
+        // F-number of the lens, both in APEX units,
+        // and LensSpecification states that lens's
+        // minimum F-number at its minimum focal
+        // length (its widest aperture, the minimum
+        // at maximum focal length being no wider),
+        // so either APEX value more than a full
+        // stop below that minimum's APEX value
+        // (2 * log2(minimum F-number)) states an
+        // aperture wider than the lens the other
+        // tag describes can reach. Either alone,
+        // wide open at the minimum, stopped down
+        // or a narrower stated maximum, a full
+        // stop wider but not past it, and a zero
+        // (unknown) value on either side state as
+        // before; the rounding a camera states
+        // inside the stop is not pinned here.
+        if let Some(least) = lens_min_f_number.filter(|least| least.0 > 0) {
+            let widest = 2.0 * (f64::from(least.0) / f64::from(least.1)).log2();
+            for stated in [aperture_value, max_aperture_value]
+                .into_iter()
+                .flatten()
+                .filter(|stated| stated.0 > 0)
+            {
+                if f64::from(stated.0) / f64::from(stated.1) < widest - 1.0 {
                     return false;
                 }
             }
